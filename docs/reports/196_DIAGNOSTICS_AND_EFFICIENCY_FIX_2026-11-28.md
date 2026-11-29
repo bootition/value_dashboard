@@ -106,9 +106,48 @@ audit-method: 1000 份运行日志取证 + 源侧直连复现 + 4 个并行 work
 
 1. **限速**（`rate_limit_interval.tencent 0.2`）：用户明确"限速先不跑"。历史证据：并发已饱和（`reports/118` + 全局锁），0.2 s 是校准过的最低档（`evidence-source-rates-2026-08-07.json`），0.1 s 有 baostock 90 s 惩罚先例（`reports/57`）。要动必须走有界小样本校准 + evidence 回写。
 2. **体检改增量账本（D1）**：设计已出（`.planning/2026-11-28-memory/audit.md`），但需要所有写路径记账，漏一处就是假绿，须单独立项。
-3. **存量 57 只的历史补齐要跑一次命令**（需停 Web 服务，因为 DuckDB 单进程独占）：
-   `vd.bat data replenish_missing_core_data`（返回体里看 `history_backfill`）。本轮只交付代码与入口，**未在正式库执行**。
+3. ~~存量 57 只的历史补齐要跑一次命令~~ → **2026-11-29 已在正式库执行完毕**，见 §6。
 4. **`test_update_structure.py::test_getsource_sites_match_registry` 在 HEAD 就是红的**（`tests/regression/test_floating_blacklist_rules.py:238` 用了 `inspect.getsource` 未登记），与本轮无关，未擅自改动。
+
+---
+
+## 6. 正式库执行记录（2026-11-29，停服窗口）
+
+服务已停（端口 8765 释放、无 python 进程、`data/.locks` 为空）后按顺序执行，全部有前后对照：
+
+| 步骤 | 命令 | 结果 |
+|---|---|---|
+| ① 单只微验证 | `refetch_financial_trio("920025")` | 期数 **1/1/1 → 31/33/33**，三表均 `status=success` |
+| ② 存量补齐 | `vd.bat data replenish_missing_core_data` | **targeted 43 / completed 43 / failed 0**；`history_backfill: candidates 37, succeeded 37, failed []`；`snapshot_recompute: 43/43 success, not_ready 0` |
+| ③ 补 920025 指标 | `_recompute_snapshots(["920025"])` | 1/1 success（微验证那只没进 ② 的 completed_codes，故单独重算） |
+| ④ 股本口径验证 | `vd.bat data refresh_universe` | 5,581 只、`share_capital_missing 0`；10 只带后缀股**全部通过名称校验**（实测 10 接受 / 0 拒绝） |
+| ⑤ 股本指标重算 | `_recompute_snapshots(<10 只代码>)` | 10/10 success |
+
+### 前后对照（正式库实测）
+
+| 指标 | before | after |
+|---|---|---|
+| `balance_sheet` 行数 | 361,484 | **361,986**（+502） |
+| `income_statement` 行数 | 371,252 | **371,841**（+589） |
+| `cash_flow` 行数 | 358,862 | **359,449**（+587） |
+| 已上市但某表 **<5 期** 的股票 | **44 只** | **0 只** |
+| `indicator_snapshot.revenue_yoy` 为空 | **38** | **0 / 5,581** |
+| 发布门禁 `snapshot_publish_gate` | — | `ready=true, hard_block=false, violation_count=0, quarantined=[]`（5,581 只） |
+
+重点股（期数）：`920025` 1→31/33/33；`301660` 1→8/9/9；`601123` 1→17/18/18；`688836` 1→8/10/10；`920298` 1→10/12/12。
+
+### 股本口径变化（需要业务方复核的 3 只）
+
+10 只带 `-U/-W` 后缀的科创板股名称校验通过后，SSE 路径用腾讯行情覆盖了本地股本。其中 4 只有实质变化：
+
+| 代码 | 本地 → 腾讯 | 幅度 |
+|---|---|---|
+| 688031 星环科技 | total 121,135,916 → **135,146,716** | +11.6% |
+| 688062 迈威生物 | circ 230,240,000 → **399,600,000** | **+73.6%** |
+| 688197 首药控股 | circ 64,004,882 → **148,719,343** | **+132%** |
+| 688158 / 688213 | total、circ 均有小幅变化 | +0.3% / +9.6% |
+
+688062、688197 的流通股本跳升明显（疑与 A+H 口径或解禁有关），**建议业务侧复核这两只的流通市值口径**；已确认发布门禁不受影响（`circ<=total` 全部成立）。
 
 ---
 
