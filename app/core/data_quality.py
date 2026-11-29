@@ -2285,7 +2285,60 @@ def _missing_lineage_coverage(duck: DuckDBStore, readiness_rows: list[dict]) -> 
 
 
 _ARCHIVE_HASH_CACHE_TTL_SECONDS = 60.0
+#: 回退路径（DuckDB 无 sha256 标量时）的键集分页大小：单页只把这么多行的
+#: payload 拉进 Python，避免把整个归档（正式库 26GB BLOB）物化进内存。
+_ARCHIVE_HASH_SCAN_PAGE_ROWS = 500
 _archive_hash_mismatch_cache: dict[str, tuple[float, int]] = {}
+
+#: 2026-11-28（reports/196）：校验改**在 DuckDB 内**算 SHA-256 并与登记 hash 比较。
+#: 旧实现 `SELECT raw_response_hash, payload ...` 把命中的 payload 全部拉回 Python
+#: 逐行 hashlib 比对——只要未标记 verified 的历史行有上百万条，就把几十 GB BLOB
+#: 拖进进程内存（实测 Web 进程峰值工作集 6,775 MB / 峰值私有 7,686 MB）。
+#: 现在只回一个 COUNT，内存由 DuckDB 的流式聚合承担；语义完全不变：
+#: payload 为 NULL 不计、hash 为 NULL 计失配、其余按小写十六进制逐字节比对。
+_MISMATCH_SQL_VERIFIED = (
+    "SELECT COUNT(*) AS n FROM raw_response_archive_all "
+    "WHERE payload IS NOT NULL AND COALESCE(integrity_verified, FALSE) = FALSE "
+    "AND (raw_response_hash IS NULL "
+    "OR lower(CAST(raw_response_hash AS VARCHAR)) <> sha256(CAST(payload AS BLOB)))"
+)
+_MISMATCH_SQL_ANY = (
+    "SELECT COUNT(*) AS n FROM raw_response_archive_all "
+    "WHERE payload IS NOT NULL "
+    "AND (raw_response_hash IS NULL "
+    "OR lower(CAST(raw_response_hash AS VARCHAR)) <> sha256(CAST(payload AS BLOB)))"
+)
+
+
+def _archive_mismatch_count_paged(duck: DuckDBStore) -> int:
+    """回退路径：按 `raw_response_hash` 键集分页校验，内存与表规模无关。
+
+    仅在 DuckDB 没有 `sha256` 标量（或 payload 类型意外）时使用；语义与
+    SQL 路径一致。分页键用十六进制 hash 的字典序，不会漏行也不会重复。
+    """
+    total = 0
+    null_hash = duck.read_query(
+        "SELECT COUNT(*) AS n FROM raw_response_archive_all "
+        "WHERE payload IS NOT NULL AND raw_response_hash IS NULL"
+    )
+    total += int(null_hash[0]["n"] or 0)
+    last = ""
+    while True:
+        rows = duck.read_query(
+            "SELECT raw_response_hash, payload FROM raw_response_archive_all "
+            "WHERE payload IS NOT NULL AND raw_response_hash IS NOT NULL "
+            "AND raw_response_hash > ? ORDER BY raw_response_hash LIMIT ?",
+            [last, _ARCHIVE_HASH_SCAN_PAGE_ROWS],
+        )
+        if not rows:
+            return total
+        for archive in rows:
+            payload = archive["payload"]
+            if not isinstance(payload, bytes) or (
+                hashlib.sha256(payload).hexdigest() != archive["raw_response_hash"]
+            ):
+                total += 1
+        last = str(rows[-1]["raw_response_hash"])
 
 
 def _archive_hash_mismatch_rows(
@@ -2306,23 +2359,21 @@ def _archive_hash_mismatch_rows(
         if cached is not None and now - cached[0] < _ARCHIVE_HASH_CACHE_TTL_SECONDS:
             return cached[1], True
     try:
-        try:
-            rows = duck.read_query(
-                "SELECT raw_response_hash, payload FROM raw_response_archive_all "
-                "WHERE payload IS NOT NULL AND COALESCE(integrity_verified, FALSE) = FALSE"
-            )
-        except Exception:
-            # 兼容尚无 integrity_verified 列的旧测试库/历史 schema。
-            rows = duck.read_query(
-                "SELECT raw_response_hash, payload FROM raw_response_archive_all WHERE payload IS NOT NULL"
-            )
-        mismatches = sum(
-            1
-            for archive in rows
-            if not isinstance(archive["payload"], bytes)
-            or hashlib.sha256(archive["payload"]).hexdigest() != archive["raw_response_hash"]
-        )
+        mismatches: int | None = None
+        for sql in (_MISMATCH_SQL_VERIFIED, _MISMATCH_SQL_ANY):
+            try:
+                rows = duck.read_query(sql)
+            except Exception:
+                # 缺 integrity_verified 列（旧 schema / 测试库）→ 退到下一条。
+                continue
+            mismatches = int(rows[0]["n"] or 0)
+            break
+        if mismatches is None:
+            mismatches = _archive_mismatch_count_paged(duck)
     except Exception:
+        logger.warning(
+            "归档 payload 校验失败，按 fail-closed 计 1 行失配", exc_info=True,
+        )
         return 1, False
     _archive_hash_mismatch_cache[cache_key] = (now, mismatches)
     return mismatches, False

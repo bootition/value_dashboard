@@ -174,6 +174,7 @@ def run_auto_update_child(duck: DuckDBStore, sqlite: SQLiteStore) -> bool:
             return False
         _auto_update_child_active = True
 
+    from app.core.log_setup import open_child_log
     from app.core.update import IncrementalUpdater
 
     try:
@@ -182,7 +183,9 @@ def run_auto_update_child(duck: DuckDBStore, sqlite: SQLiteStore) -> bool:
         log_path = Path(os.environ.get("VD_LOG_DIR", "data/logs")) / "auto-update-child.log"
         logger.info("启动自动更新子进程（PRD §7.3）...")
         try:
-            with log_path.open("a", encoding="utf-8") as child_log:
+            # 打开前按大小轮转：该文件是子进程 stdout 的重定向目标，logging
+            # handler 的计数看不到子进程的写入，只能用文件大小判断。
+            with open_child_log(log_path) as child_log:
                 # Popen（而不是 subprocess.run）+ wait：我们要拿到子进程 pid，
                 # 这样它异常退出时能用"刚被我 wait 到的 pid"作证据回收僵尸锁，
                 # 不再靠 _pid_exists 猜死活（reports/152）。
@@ -569,6 +572,20 @@ def _run_startup_maintenance(
         gc_operational_tables(sqlite)
     except Exception as error:
         logger.warning("运维清理失败(非致命): %s", error)
+
+    # 2026-11-28（reports/196）：更新后的筛选体检是全天最重的一次全库聚合，
+    # 实测把进程峰值工作集推到 6,775 MB，且算完之后私有内存停在 1.38 GB 不归还。
+    # 这里在结论已经落库之后把不用的内存还给系统（释放缓存只读连接 → CHECKPOINT
+    # → gc）。best-effort：拿不到写锁就静默跳过，绝不会影响上面的就绪结论。
+    try:
+        released = duck.release_memory()
+        logger.info(
+            "更新后内存归还: gc=%s 回收对象, checkpoint=%s",
+            released.get("gc_collected"),
+            "ok" if released.get("checkpoint_ok") else "skipped",
+        )
+    except Exception as error:
+        logger.debug("更新后内存归还失败(非致命): %s", error)
     return current
 
 
@@ -1022,6 +1039,13 @@ def run_server() -> None:
         level=logging.INFO,
         format="%(asctime)s [%(levelname)s] %(name)s: %(message)s",
     )
+
+    # 已知噪音抑制（pandas SettingWithCopyWarning / httpx 请求行）。放在
+    # basicConfig 之后：它只调 logger 级别和 warnings 过滤器，不装 handler。
+    # 函数内 import 避免启动期循环导入。
+    from app.core.log_setup import silence_known_noise
+
+    silence_known_noise()
 
     from app.core.backup.manager import recover_pending_restore
 

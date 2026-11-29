@@ -9,6 +9,7 @@ from __future__ import annotations
 import logging
 import threading
 import time
+from collections.abc import Callable
 from datetime import UTC, datetime, timedelta
 from typing import Any, Final, get_args
 
@@ -56,6 +57,17 @@ _CIRCUIT_NEUTRAL_ERROR_KINDS: Final[frozenset[str]] = frozenset(
 #: 2026-11-13 P1-b：>=N 只股票的批量请求若整批 0 行且标记 legal_empty，
 #: 视为“疑似风控空表”（空 DataFrame 而非抛错），升级为 source_unavailable。
 _SUSPICIOUS_EMPTY_BATCH_THRESHOLD: Final[int] = 10
+
+#: 逐请求“尝试/成功/进度”这类 INFO 的降级白名单：价格类每个请求两行，
+#: 实测占 auto-update-child.log 全量 41%（53 万行），降 DEBUG 后仍可按需打开
+#: （--log-level DEBUG）；其它 data_type 的低频逐请求日志保持 INFO。
+_QUIET_REQUEST_DATA_TYPES: Final[frozenset[str]] = frozenset({"price_daily"})
+
+
+def _request_log(data_type: str) -> Callable[..., None]:
+    """逐请求进度类日志的发射器：价格类降 DEBUG，其余保持 INFO。"""
+    return logger.debug if data_type in _QUIET_REQUEST_DATA_TYPES else logger.info
+
 
 # ─── 适配器优先级配置 ───────────────────────────────────────────────
 ADAPTER_ALIASES: Final[dict[str, str]] = {"akshare": "akshare_eastmoney"}
@@ -596,6 +608,7 @@ class AdapterManager:
         attempt_adapters: list[str] = []
         tried_adapters: list[str] = []
         tripped: dict[str, float] = {}
+        request_log = _request_log(request.data_type)
 
         for adapter_name in priority_list:
             adapter = self._adapters.get(adapter_name)
@@ -614,7 +627,7 @@ class AdapterManager:
                 continue
 
             tried_adapters.append(adapter_name)
-            logger.info(f"尝试 {adapter_name} 获取 {request.data_type}...")
+            request_log(f"尝试 {adapter_name} 获取 {request.data_type}...")
 
             try:
                 result = adapter.fetch(request)
@@ -660,7 +673,7 @@ class AdapterManager:
                 self._record_circuit_success(adapter_name, request.data_type)
 
             if self._is_clean_success(metadata, result.data):
-                logger.info(
+                request_log(
                     f"{adapter_name} 成功获取 {request.data_type}: "
                     f"{len(result.data)} 行, confidence={metadata.confidence}"
                 )
@@ -924,11 +937,12 @@ class AdapterManager:
     ) -> list[FetchResult]:
         """批量抓取：对每只股票分别调用 fetch"""
         results: list[FetchResult] = []
+        progress_log = _request_log(data_type)
         for i, code in enumerate(stock_codes):
             result = self.fetch_single(data_type, code, **kwargs)
             results.append(result)
             if (i + 1) % 100 == 0:
-                logger.info(f"批量抓取 {data_type} 进度: {i + 1}/{len(stock_codes)}")
+                progress_log(f"批量抓取 {data_type} 进度: {i + 1}/{len(stock_codes)}")
         return results
 
     @property

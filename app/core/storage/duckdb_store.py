@@ -1371,3 +1371,74 @@ class DuckDBStore:
     @property
     def db_path(self) -> Path:
         return self._db_path
+
+    def release_memory(self) -> dict[str, Any]:
+        """尽力把更新后不再需要的内存还给系统（**绝不抛异常**、幂等、可重复调用）。
+
+        为什么需要它（2026-11-28 实测，Web 进程 PID 49884）：
+          * 每轮自动更新结束后的「筛选就绪体检预热」把**峰值工作集**推到
+            **6775 MB**、峰值私有内存 **7686 MB**（单次预热 28.4 s）；
+          * 预热跑完、更新子进程退出后工作集回落到 428 MB，但**私有内存停在
+            1.38 GB 不归还** —— 那是分配器（Windows 堆 / Python 对象池）留下的
+            空闲页，不是还有人在用。
+        于是需要一次显式、代价可控的收尾。只做三件低风险的事，**不做任何配置
+        变更** —— 尤其**不**调 :meth:`memory_limit`（其 docstring 明令 Web 进程
+        禁用；同进程两套连接配置会让普通请求 500，见本文件 346 行注释）：
+          1. ``gc.collect()``：先真正释放 Python 侧成环的大对象（体检时按行物化
+             的 dict 列表 / 中间态），让第 2 步面对尽量小的堆；
+          2. 用**本进程统一配置**（``_connection_config()``）开一条写连接执行
+             ``CHECKPOINT``：让 DuckDB 把 WAL 落盘并释放 checkpoint 期间的临时
+             缓冲与旧 row-group 引用。拿不到写锁（更新子进程正在写）就**直接
+             放弃**，零等待、零重试 —— 回收内存不值得去和更新抢写窗口；
+          3. 再 ``gc.collect()`` 一次，收掉第 2 步自己造的临时对象。
+
+        **并发纪律**：可写的 ``CHECKPOINT`` 需要独占库文件，所以只应在"确实
+        空闲"的时机调用（主控在 post_update 预热之后调）。本方法不写任何数据、
+        不推进 content_epoch（走 ``_store_connect``，绕过裸 connect 守卫的记账），
+        因此**不会**让刚预热好的筛选就绪指纹失效 —— 否则一次"回收内存"要换
+        20-80 s 的就绪体检重算。
+
+        精度边界（不夸大）：本方法无法命令 Windows 堆把空闲页立刻还给 OS；它
+        保证的是"该释放的确实释放"（gc + CHECKPOINT + 关闭连接、销毁 Database
+        实例）。真实归还曲线由 ``scripts/measure_memory.py`` 采样验证。
+
+        Returns:
+            ``{"gc_collected": int, "checkpoint_ok": bool}``：两轮 ``gc.collect()``
+            回收对象数之和，以及 CHECKPOINT 是否真的执行成功。任何一步失败都只
+            ``logger.debug`` 留痕并继续，绝不抛出。
+        """
+        collected = 0
+        checkpoint_ok = False
+        try:
+            import gc
+
+            collected += int(gc.collect())
+        except Exception:  # noqa: BLE001 - 回收失败绝不能让后台线程炸
+            logger.debug("release_memory: 第一轮 gc.collect() 失败(非致命)", exc_info=True)
+
+        try:
+            self._revalidate()
+            # 同进程 read_only 与读写连接不能共存（见本模块「只读连接复用」约束 1）：
+            # 先关掉本进程内该库文件的缓存只读连接（正式环境默认无缓存 = 空操作），
+            # 否则可写连接必撞 "different configuration"。最多等 2s 让在跑的读查询归还。
+            self._invalidate_read_caches(wait_seconds=_WRITE_DRAIN_WAIT_SECONDS)
+            # 零等待试锁：拿到就 CHECKPOINT，拿不到（外部更新子进程在写）立刻放弃。
+            with self._write_lock(timeout=0.0):
+                conn = _store_connect(str(self._db_path), config=self._connection_config())
+                try:
+                    conn.execute("CHECKPOINT")
+                finally:
+                    _close_quietly(conn)
+            checkpoint_ok = True
+        except Exception:  # noqa: BLE001 - 尽力而为：失败只留 debug 痕迹
+            logger.debug(
+                "release_memory: CHECKPOINT 未执行(非致命；写锁被占/连接不可用)",
+                exc_info=True,
+            )
+
+        try:
+            collected += int(gc.collect())
+        except Exception:  # noqa: BLE001 - 见上
+            logger.debug("release_memory: 第二轮 gc.collect() 失败(非致命)", exc_info=True)
+
+        return {"gc_collected": collected, "checkpoint_ok": checkpoint_ok}
