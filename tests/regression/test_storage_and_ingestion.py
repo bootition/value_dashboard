@@ -338,7 +338,9 @@ def test_replenish_only_refetches_missing_current_stock_inputs(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     seed = Seed(duckdb_store)
-    # 000001：四类核心输入齐全 —— 补齐逻辑不该再回补它。
+    # 000001：四类核心输入齐全。它只有 1 期财报 → 属于"财报历史不足"（2026-11
+    # 新股 TTM 事故的存量形态），所以只该被历史补齐抓走，不该被当成"缺核心输入"
+    # 重新抓一遍三表 + 价格。
     seed.stock("000001", name="ready", exchange="SZSE", is_listed=True)
     seed.balance("000001", "2025-03-31", total_assets=100, total_liabilities=20, total_equity=80)
     seed.income("000001", "2025-03-31", revenue=100, parent_net_profit=10)
@@ -352,29 +354,39 @@ def test_replenish_only_refetches_missing_current_stock_inputs(
     updater.duck = duckdb_store
     updater.sqlite = sqlite_store
     requested: list[tuple[str, str]] = []
+    history_requested: list[str] = []
 
     def refetch(stock_code: str, data_type: str) -> dict[str, str]:
         requested.append((stock_code, data_type))
         return {"status": "success"}
 
+    def refetch_trio(stock_code: str) -> list[dict[str, str]]:
+        history_requested.append(stock_code)
+        return [{"status": "success"}]
+
     monkeypatch.setattr(updater, "refetch_one", refetch)
+    monkeypatch.setattr(updater, "refetch_financial_trio", refetch_trio)
 
     report = updater.replenish_missing_core_data()
 
     assert report == {
         "status": "success",
-        "targeted": 1,
-        "completed": 1,
-        "completed_codes": ["000002"],
+        "targeted": 2,
+        "completed": 2,
+        "completed_codes": ["000001", "000002"],
         "failed": 0,
         "failed_codes": [],
+        # 000001 = 薄历史存量补齐（只走三表整段重取），000002 = 缺核心输入
+        "history_backfill": {"candidates": 1, "succeeded": 1, "failed": []},
     }
+    # 价格/三表的"缺核心输入"路径仍然只补 000002，不重抓全市场、不碰已退市。
     assert requested == [
         ("000002", "balance_sheet"),
         ("000002", "income_statement"),
         ("000002", "cash_flow"),
         ("000002", "price_daily"),
     ]
+    assert history_requested == ["000001"]
 
 
 def test_initializer_qfq_failure_preserves_old_prices_and_records_retry(

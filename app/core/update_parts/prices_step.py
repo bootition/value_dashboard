@@ -626,6 +626,9 @@ def qfq_lag_summary(
             "qfq_lag_error": str(error),
         }
     lag_codes: list[str] = []
+    # 源侧 raw 未到目标日的具体代码（2026-11：只打只数时无法判断是哪几只，
+    # 实测 600381 *ST春天 / 603398 *ST沐邦 属正常停牌，日志得能自证）。
+    raw_lag_codes: list[str] = []
     raw_lag = 0
     qfq_below_target = 0
     for row in rows:
@@ -637,6 +640,7 @@ def qfq_lag_summary(
             lag_codes.append(code)
         if latest_raw is None or latest_raw < target_date:
             raw_lag += 1
+            raw_lag_codes.append(code)
         if latest_qfq is None or latest_qfq < target_date:
             qfq_below_target += 1
     return {
@@ -646,6 +650,7 @@ def qfq_lag_summary(
         # 源侧水位（可观测性，不参与降级）
         "raw_lag_count": raw_lag,
         "qfq_below_target_count": qfq_below_target,
+        "raw_lag_codes": raw_lag_codes[:10],
     }
 
 
@@ -1484,11 +1489,12 @@ def _finalize_price_step(
         )
     elif qfq_lag.get("raw_lag_count"):
         logger.info(
-            "[增量] 源侧尚未发布到目标日 %s：raw 未到 %d 只 / qfq 未到 %d 只"
+            "[增量] 源侧尚未发布到目标日 %s：raw 未到 %d 只 / qfq 未到 %d 只 codes=%s"
             "（qfq 与自己的 raw 齐平 → 不算滞后，不降级）",
             scope.target_date,
             qfq_lag.get("raw_lag_count", 0),
             qfq_lag.get("qfq_below_target_count", 0),
+            qfq_lag.get("raw_lag_codes", []),
         )
     # 2026-11-14 P0 J6（依据 S7 §2.2）：qfq 落后自己 raw 的股票必须写进"技术指标待重算
     # 名单"。价格步骤"成功"只说明 raw 落库成功；价格域指标读的是 qfq，

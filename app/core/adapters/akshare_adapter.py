@@ -36,6 +36,7 @@ from app.core.adapters.base import (
     FetchResult,
 )
 from app.core.financial_period import cn_today
+from app.core.share_name import clean_share_name, share_names_match
 
 logger = logging.getLogger(__name__)
 
@@ -217,17 +218,11 @@ _TENCENT_SHARE_HEADERS = {
 _TENCENT_SHARE_BATCH_SIZE = 50
 _TENCENT_SHARE_TIMEOUT_SECONDS = 10.0
 _TENCENT_QUOTE_LINE_RE = re.compile(r'v_([a-z]{2}\d{6})="(.*)"')
-_SHARE_NAME_PREFIX_RE = re.compile(r"^(?:\*?ST|XD|XR|DR|N|C)+", re.IGNORECASE)
 
 
 def _clean_share_name(name: str) -> str:
-    """去掉 ST/XD/XR/DR/N/C 等行情前缀后比较公司简称（与回填脚本同规则）。"""
-    cleaned = (name or "").replace(" ", "").upper()
-    previous = None
-    while previous != cleaned:
-        previous = cleaned
-        cleaned = _SHARE_NAME_PREFIX_RE.sub("", cleaned)
-    return cleaned
+    """薄包装：简称归一化口径只允许在 app/core/share_name.py 实现（AGENTS R1）。"""
+    return clean_share_name(name)
 
 
 def _tencent_quote_symbol(code: str) -> str | None:
@@ -314,7 +309,7 @@ def _validate_tencent_share_quote(
         return "circ_exceeds_total"
     if not exchange_name:
         return "no_exchange_name_to_verify"
-    if _clean_share_name(exchange_name) != _clean_share_name(str(quote.get("name") or "")):
+    if not share_names_match(exchange_name, str(quote.get("name") or "")):
         return "name_mismatch"
     return None
 

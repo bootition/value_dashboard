@@ -35,8 +35,9 @@ import requests
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 
-from app.core.storage.path_policy import resolve_and_validate_paths
+from app.core.share_name import clean_share_name, share_names_match
 from app.core.storage.duckdb_store import DuckDBStore
+from app.core.storage.path_policy import resolve_and_validate_paths
 
 logger = logging.getLogger("rebuild_share_capital")
 
@@ -53,16 +54,11 @@ TOLERANCE_REL = 0.005
 CLAMP_REL = 0.001
 
 _SINA_STRUCTURE_URL = "https://vip.stock.finance.sina.com.cn/corp/go.php/vCI_StockStructure/stockid/{code}.phtml"
-_NAME_PREFIX_RE = re.compile(r"^(?:\*?ST|XD|XR|DR|N|C)+", re.IGNORECASE)
 
 
 def _clean_name(name: str) -> str:
-    cleaned = (name or "").replace(" ", "").upper()
-    previous = None
-    while previous != cleaned:
-        previous = cleaned
-        cleaned = _NAME_PREFIX_RE.sub("", cleaned)
-    return cleaned
+    """薄包装：简称归一化口径只允许在 app/core/share_name.py 实现（AGENTS R1）。"""
+    return clean_share_name(name)
 
 
 def fetch_sina_structure(code: str) -> dict | None:
@@ -201,7 +197,7 @@ def main() -> int:
     logger.info("BSE official: %d rows", len(bse_official))
 
     report = {
-        "captured_at": dt.datetime.now(dt.timezone.utc).isoformat(),
+        "captured_at": dt.datetime.now(dt.UTC).isoformat(),
         "env": paths.env.value,
         "duckdb_path": str(paths.duckdb_path),
         "universe": len(codes),
@@ -260,9 +256,11 @@ def main() -> int:
                     else:
                         skip("source_circ_exceeds_total", code)
                     continue
-            local_name = _clean_name(meta[code]["name"])
-            remote_name = _clean_name(q["name"])
-            if local_name and remote_name and local_name != remote_name and remote_name not in local_name and local_name not in remote_name:
+            local_name = meta[code]["name"]
+            remote_name = q["name"]
+            # 判据统一在 app/core/share_name.py（-U/-W 等监管后缀在那里剥掉）；
+            # 本地简称为空时保持原有行为：不做名称判据，交给后面的口径校验。
+            if local_name and remote_name and not share_names_match(local_name, remote_name):
                 skip("name_mismatch", code)
                 continue
             official = szse_official.get(code) if exchange == "SZSE" else bse_official.get(code) if exchange == "BSE" else None
@@ -340,7 +338,7 @@ def main() -> int:
     combined_raw = "\n".join(tencent_raw_parts) + "\n===SZSE===\n" + szse_raw + "\n===BSE===\n" + bse_raw
     raw_bytes = combined_raw.encode("utf-8", errors="replace")
     raw_hash = hashlib.sha256(raw_bytes).hexdigest()
-    fetch_time = dt.datetime.now(dt.timezone.utc).isoformat()
+    fetch_time = dt.datetime.now(dt.UTC).isoformat()
     batch_id = str(uuid.uuid4())
 
     with duck.transaction() as conn:

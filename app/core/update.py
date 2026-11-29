@@ -72,7 +72,7 @@ from app.core.job_status import merge_step_status
 from app.core.storage.duckdb_store import DuckDBStore
 from app.core.storage.path_policy import DatabasePathSet, PathIsolationError
 from app.core.storage.sqlite_store import SQLiteStore
-from app.core.update_parts import flow, prices_step
+from app.core.update_parts import financial_history, flow, prices_step
 from app.core.update_parts.prices import PriceReplaceBuffer
 from app.core.update_parts.retry import (
     ERROR_KIND_REASON_CODE,
@@ -2662,20 +2662,12 @@ class IncrementalUpdater:
         return expected_financial_period(now)
 
     def _get_latest_financial_report_date(self, stock_code: str, data_type: str) -> str | None:
-        """获取本地最新财务报告期（balance_sheet/income_statement/cash_flow）"""
-        table = data_type if data_type in {"balance_sheet", "income_statement", "cash_flow"} else None
-        if table is None:
-            return None
-        try:
-            rows = self.duck.read_query(
-                f"SELECT MAX(report_date) as latest FROM {table} WHERE stock_code = ?",
-                [stock_code],
-            )
-            if rows and rows[0]["latest"]:
-                return str(rows[0]["latest"])
-        except Exception as e:
-            logger.warning(f"获取 {table} 最新报告期失败: {e}")
-        return None
+        """本地最新财务报告期（实现见 `update_parts.financial_history`）。"""
+        return financial_history.latest_report_date(self, stock_code, data_type)
+
+    def _count_financial_periods(self, stock_code: str, data_type: str) -> int:
+        """本地已有报告期数（实现见 `update_parts.financial_history`）。"""
+        return financial_history.count_financial_periods(self, stock_code, data_type)
 
     def _announcement_cursor(self) -> datetime | None:
         """Last successfully persisted announcement-check cursor (UTC)."""
@@ -3040,13 +3032,15 @@ class IncrementalUpdater:
             ], fetched
         for data_type in data_types:
             try:
-                latest_local = self._get_latest_financial_report_date(
-                    stock_code, data_type,
-                )
+                latest_local = self._get_latest_financial_report_date(stock_code, data_type)
+                # 2026-11 新股 TTM 事故：`num` 必须按本地已有期数动态给（原先写死 "1"
+                # 让 sina 把新股历史截断成 1 期），历史残缺时也不许按最新期过滤。
+                # 判据与原因见 `update_parts/financial_history.py` 的模块 docstring。
+                periods = self._count_financial_periods(stock_code, data_type)
                 result = self.adapter_mgr.fetch(FetchRequest(
                     data_type=data_type,
                     stock_codes=[stock_code],
-                    extra_params={"num": "1"},
+                    extra_params={"num": financial_history.fetch_num(periods)},
                 ))
                 if result.metadata.error or not result.data:
                     outcomes.append({
@@ -3054,10 +3048,7 @@ class IncrementalUpdater:
                         "error": result.metadata.error or "empty result",
                     })
                     continue
-                new_rows = [
-                    row for row in result.data
-                    if not latest_local or str(row.get("report_date") or "") > latest_local
-                ]
+                new_rows = financial_history.rows_to_write(periods, result.data, latest_local)
                 if not new_rows:
                     outcomes.append({
                         "status": "success", "data_type": data_type,
@@ -5050,78 +5041,13 @@ class IncrementalUpdater:
             return {"status": "failed", "error": str(error)}
         return {"status": "success", "stock_code": stock_code, "data_type": data_type}
 
+    def _financial_history_thin_codes(self) -> list[str]:
+        """已上市但财报历史不足的股票（实现见 `update_parts.financial_history`）。"""
+        return financial_history.thin_codes(self)
+
     def replenish_missing_core_data(self, max_stocks: int = 0) -> dict[str, Any]:
-        """Fetch only currently listed stocks that lack required snapshot inputs."""
-        rows = self.duck.read_query(
-            """
-            SELECT
-                m.stock_code,
-                m.exchange,
-                EXISTS (
-                    SELECT 1
-                    FROM balance_sheet bs
-                    JOIN income_statement ic
-                      ON ic.stock_code = bs.stock_code AND ic.report_date = bs.report_date
-                    JOIN cash_flow cf
-                      ON cf.stock_code = bs.stock_code AND cf.report_date = bs.report_date
-                    WHERE bs.stock_code = m.stock_code
-                      AND bs.total_assets IS NOT NULL
-                      AND bs.total_liabilities IS NOT NULL
-                      AND COALESCE(bs.total_equity_parent, bs.total_equity) IS NOT NULL
-                      AND ic.revenue IS NOT NULL
-                      AND ic.parent_net_profit IS NOT NULL
-                      AND cf.cf_from_operating IS NOT NULL
-                ) AS has_core_financials,
-                EXISTS (
-                    SELECT 1 FROM price_daily_raw raw
-                    WHERE raw.stock_code = m.stock_code AND raw.close IS NOT NULL
-                ) AS has_raw_price,
-                EXISTS (
-                    SELECT 1 FROM price_daily_qfq qfq
-                    WHERE qfq.stock_code = m.stock_code AND qfq.close IS NOT NULL
-                ) AS has_qfq_price
-            FROM stock_meta m
-            WHERE m.is_listed IS TRUE
-            ORDER BY m.stock_code
-            """
-        )
-        targets = [
-            row
-            for row in rows
-            if not (
-                row["has_core_financials"]
-                and row["has_raw_price"]
-                and row["has_qfq_price"]
-            )
-        ]
-        if max_stocks > 0:
-            targets = targets[:max_stocks]
-
-        completed = 0
-        completed_codes: list[str] = []
-        failed_codes: list[str] = []
-        for target in targets:
-            code = target["stock_code"]
-            data_types: list[str] = []
-            if not target["has_core_financials"]:
-                data_types.extend(["balance_sheet", "income_statement", "cash_flow"])
-            if not target["has_raw_price"] or not target["has_qfq_price"]:
-                data_types.append("price_daily")
-            results = [self.refetch_one(code, data_type) for data_type in data_types]
-            if all(result["status"] == "success" for result in results):
-                completed += 1
-                completed_codes.append(code)
-            else:
-                failed_codes.append(code)
-
-        return {
-            "status": "success" if not failed_codes else "partial",
-            "targeted": len(targets),
-            "completed": completed,
-            "completed_codes": completed_codes,
-            "failed": len(failed_codes),
-            "failed_codes": failed_codes[:20],
-        }
+        """补齐已上市股票的缺失输入（实现见 `update_parts/financial_history`）。"""
+        return financial_history.replenish_missing_core_data(self, max_stocks)
 
     def _persist_price_retry(
         self,

@@ -27,6 +27,9 @@
 - ``prices_step`` — ``_update_prices_incremental`` 的增量价格管道（502 行按
   "选谁 / 怎么抓 / 怎么结算"切成三段：``_plan_price_scope`` /
   ``_run_price_pipeline`` / ``_finalize_price_step``）；``update.py`` 只留同名薄委托。
+- ``financial_history`` — 财务三表的**历史水位与存量补齐**（2026-11 新股 TTM
+  事故：`num` 按本地已有期数动态给、历史残缺时整段重写、`replenish_missing_core_data`
+  并入"财报期数 < 5 的已上市股票"并回报 `history_backfill`）；``update.py`` 只留同名薄委托。
 - ``flow`` — ``_run_incremental_update_flow`` 的单次更新主流程编排（493 行，**不**
   再切分：步骤顺序就是它的语义）。30 处 ``report_step`` 的首次出现顺序是
   ``update_steps.STEP_ORDER`` 的运行时来源，故逐行平移搬运；``logger`` 与四个
