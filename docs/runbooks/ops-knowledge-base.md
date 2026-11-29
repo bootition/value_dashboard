@@ -3,7 +3,7 @@ title: 运行期硬约束知识库（Ops Knowledge Base）
 status: approved
 category: runbooks
 created: 2026-09-01
-last-reviewed: 2026-11-26
+last-reviewed: 2026-11-28
 supersedes: null
 ---
 
@@ -810,3 +810,17 @@ supersedes: null
 | I-V4NEVER | ⚠️ **13 家 104 格，V4 否决 = 0 人次。** 8 位大师**从未说过"任何价格都不买"**。旧报告里出现的「否决」「生意层面否决」全部是把 V3 误读成 V4：宁沪费雪（原文给了 8.80/7.90/7.00 + 4.5% 上限）、海螺段永平（原文给了 12.00/10.50/9.00 + 1.0/1.5/2.5% 仓位）、国贸段/芒格/李录（买点以土地年限披露为前置）。规则：**V4 必须同时满足"未给任何可执行买点"且"理由在生意模式/能力圈"**；只要写出一个价格，就是 V3 | `reports/195` §5、`docs/runbooks/verdict-taxonomy.md` §五 |
 | I-FIVEFIELDS | **判决章节必须给全五个字段，缺一即不合格。** ①判决分布 `V1 n / V2 n / V3 n / V4 n`（不许用「买/观察/不买」旧标签）②首档中位（具体价格）③核验官买点 `T1 x / T2 y / T3 z` + **`audit.md` 行号**④现价 vs 核验官中枢的折溢价 % ⑤每位 V3/V4 的「什么价、什么条件、多少仓位会让你买」+ 原文引证。13 份报告**没有一份给全过**；海康是唯一主动纠正核验官中位数的（把 7 份的 30.00 改为 8 份的 30.50） | `reports/195` §1 |
 | I-AUDITVALUE | **核验官自己也会算错，它"自打折扣"的那几句往往最值钱，最容易被主控丢掉。** 实例：海康核验官写「实际只有格林布拉特 34.21 T0 是当前价买入……这个『2 买』非常弱」——被我整块删掉，反而拿裸票数当题眼「5→2 腰斩」；晨光核验官写「20.60 不是有坚实推导的价格，是**折中价**」「安全边际是名义上的」「若七家现金口径成立，首档应为 21.0」——被删，我的核心买点正是那个数；国贸核验官写「现价隐含要求回报：20 年 → 1.16%，低于 10Y 的 1.59%」——被换成单点「隐含 48.5 年」，丢掉了不依赖该参数的最强结论。规则：**核验官的"我可能错在哪里"整节必须原样保留** | `reports/195` §4 |
+
+## 54. 2026-11-28 更新日志体检：新股 TTM 被 num=1 截断 / 股本名称后缀误杀 / 日志无轮转 / 归档校验吃内存（`reports/196`）
+
+> 用户要求「查这次的更新日志有没有问题」。1000 份运行日志取证 + 源侧直连复现后，**三个"数据不足"里两个是代码 bug、一个是真·停牌**；另修了日志轮转与内存的有界化。限速按用户指示未动。
+
+| # | 约束 | 依据 |
+|---|---|---|
+| D27 | ⚠️ **财务请求的 `num` 必须由"本地已有几期"决定，不能写死。** sina 按 `num` 截断、`akshare_eastmoney` 忽略 num → 新股首次入库走增量路径时只拿到 1 期，且 `report_date > latest_local` 过滤让历史**永久**补不回。判据 `FINANCIAL_HISTORY_READY_PERIODS=10`：≥10 期才给 `num="1"`，否则 `"1000"` 且**整段写回**（不再按最新期过滤）。存量入口：`vd.bat data replenish_missing_core_data`（并入"已上市且某表 1~4 期"的股票，回报 `history_backfill`） | `reports/196` §1.1/§2.1；`app/core/update_parts/financial_history.py` |
+| D28 | ⚠️ **公司简称比对必须剥监管后缀，且全仓只能有一个口径。** 科创板/创业板行情简称带 `-U`(未盈利)/`-W`(同股不同权)，交易所清单是干净简称；旧实现只剥 `ST/XD/XR/DR/N/C` 前缀且用严格相等，10 只被误判 `name_mismatch` 拒收回填；同时适配器（严格相等）与 `scripts/rebuild_share_capital.py`（子串容忍）已经分叉。唯一实现：`app/core/share_name.py`（`clean_share_name` / `share_names_match`，任一侧清理后为空 → 不匹配） | `reports/196` §1.2/§2.2 |
+| D29 | **"源侧尚未发布到目标日 N 只"这类日志必须打代码，不能只打只数。** 实测 2 只 = `600381 *ST春天`、`603398 *ST沐邦`，腾讯 fqkline 最后一根就是前一交易日（\*ST 停牌），属正常；只有只数时无法自证，每次都要反推 | `reports/196` §1.3；`app/core/update_parts/prices_step.py::qfq_lag_summary` |
+| D30 | **审计日志必须按大小轮转，且成功路径不许逐请求打 INFO。** `auto-update-child.log` 旧实现裸 `open("a")` 跑成 108.9 MB/142 万行；其中 41% 是价格逐请求两行 INFO、14,456 条 akshare 内部 `SettingWithCopyWarning`、每次请求一行 `httpx` INFO。现：`app/core/log_setup.py`（50 MB×3 滚动 + `silence_known_noise()`）、价格类逐请求日志降 DEBUG（失败/合法空/异常**保持 INFO**） | `reports/196` §2.3 |
+| D31 | ⚠️ **任何"逐行把 payload 拉回 Python 算 hash"的校验都是内存地雷。** `_archive_hash_mismatch_rows` 旧实现 `SELECT raw_response_hash, payload FROM raw_response_archive_all ...`，正式库归档 26 GB BLOB，实测把 Web 进程推到**峰值工作集 6,775 MB / 私有 7,686 MB**。现改为 DuckDB 内 `sha256()` 聚合只回 COUNT，无 `sha256` 时退回**键集分页**（500 行/页）。同族教训见 D19（executemany 按 450KB/行堆积） | `reports/196` §2.4；`app/core/data_quality.py` |
+| D32 | **更新后的筛选体检是全库最重的一次聚合：算完要把内存还回去。** `DuckDBStore.release_memory()`（`gc → CHECKPOINT → gc`，零等待试写锁、绝不抛、不推进 `content_epoch`）由 `app/web/main.py` 在结论落库后调用；它只降"峰后残留"（1.38 GB 私有），**不降峰值**——峰值要靠 D31 与未来的增量账本（D1 设计见 `.planning/2026-11-28-memory/audit.md`） | `reports/196` §2.4 |
+| D33 | **`update.py` 行数棘轮 `UPDATE_PY_MAX_LINES=5226` 在 HEAD 上是红的（5261 行）**，本轮把新逻辑搬进 `update_parts/financial_history.py` 后降到 5187 行、棘轮转绿。新增更新逻辑一律先想 `update_parts/`，不要靠上调上限。另：`test_update_structure.py::test_getsource_sites_match_registry` 在 HEAD 也红（`tests/regression/test_floating_blacklist_rules.py:238` 未登记），待单独处理 | `reports/196` §2.1/§4.4 |
