@@ -99,6 +99,13 @@ def silence_known_noise() -> None:
     - ``httpx`` / ``httpcore``：INFO 级别下每个请求打一行
       ``HTTP Request: GET https://... "HTTP/1.1 200 OK"``，降到 WARNING 后只会
       剩下真正的异常。
+
+    **副作用只允许是这两类**：``warnings.filters`` 和 ``httpx`` / ``httpcore``
+    的 logger 级别。绝对不 print / echo / 写 stdout —— 调用方之一是 CLI
+    （``app/cli/main.py``），它的 **stdout 是 JSON 协议通道**（OpenCode 按
+    ``make_response`` 的结构解析），自动更新子进程的 stdout 又被重定向成运维
+    日志；这里多打一个字都是脏数据。（2026-11-30 reports/197 §4 复核：本函数
+    没有任何输出语句。）
     """
     if not _has_copy_warning_filter():
         warnings.filterwarnings("ignore", message=_PANDAS_COPY_WARNING)

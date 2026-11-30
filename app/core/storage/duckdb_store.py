@@ -332,6 +332,29 @@ def _is_external_file_lock(message: str, *, lock_active: bool = False) -> bool:
     return specific_lock or (lock_active and "Cannot open file" in message)
 
 
+def _one_line_lock_reason(error: BaseException | str) -> str:
+    """把 DuckDB 的持锁异常压成**一行**、不含进程路径的可读摘要。
+
+    DuckDB 的原文是**三行**（2026-11-30 reports/197 §4，``data/logs/start.log``
+    里刷了 33 份）::
+
+        IO Error: Cannot open file "D:\\...\\valuedashboard.duckdb": 另一个程序
+        正在使用此文件，进程无法访问。
+                                ← 空行
+        File is already open in
+        C:\\Users\\...\\uv\\python\\cpython-3.12.12\\python.exe (PID 42368)
+
+    第二段是**持锁进程的可执行文件绝对路径 + PID**：运维读日志只需要知道
+    "谁挡住的"这个事实，不需要那个路径。于是切成 ``File is already open in``
+    之前的头段、把空白压成单空格——一条日志一行，"哪个 exe、PID 多少"不再外泄。
+    读锁异常（``DuckDBReadLockedError``）的消息也走这里，因此所有上游调用方
+    （web/update/read_cache 各处 ``logger.xxx("...: %s", error)``）自动变一行。
+    """
+    head = str(error).split("File is already open in", 1)[0]
+    collapsed = " ".join(head.split())
+    return collapsed[:200] or "无法打开数据库文件（原因未知）"
+
+
 # 进程级连接配置覆盖（2026-11-12 P2）。
 #
 # 旧实现用 ContextVar 保存 ``memory_limit()`` 的覆盖值——但 ContextVar 不会
@@ -397,6 +420,10 @@ _DEFAULT_READ_CONN_TTL_TEST = "2.0"
 _READ_CONN_IDLE_TTL_SECONDS = 2.0
 _READ_CONN_MAX_IDLE = 16
 _WRITE_DRAIN_WAIT_SECONDS = 2.0
+# 写连接退避多久才值得留一条**运维可见**的 INFO（其余重试只记 DEBUG）。
+# 2026-11-30 reports/197 §4：原先每条重试都打 WARNING + 原始错误全文，
+# DuckDB 的锁消息是三行（含持锁进程的绝对路径与 PID），一天刷满 start.log。
+_WRITE_STALL_LOG_SECONDS = 10.0
 
 _READ_CACHE_REGISTRY_LOCK = threading.Lock()
 # 每库文件的写纪元：写路径 +1，缓存条目按它对账。
@@ -979,7 +1006,9 @@ class DuckDBStore:
             lock_owned_here = False
         attempts = 12
         allow_same_process_rw = False
+        retrying_lock: Exception | None = None
         for attempt in range(attempts):
+            retrying_lock = None
             try:
                 # 2026-08-14 红队 P2-2：读连接显式 read_only，读进程不参与
                 # 文件锁竞争（DuckDB 允许单写者 + 多只读并发）。
@@ -1003,17 +1032,30 @@ class DuckDBStore:
                         # 争用同一个 DuckDB 文件锁，退避重试即可，不能按
                         # "外部写进程持锁"立刻失败（2026-10-20 修复）。
                         last_error = error
+                        retrying_lock = error
                     else:
                         # 外部写进程（auto-update/CLI）持锁时 Windows 不允许
                         # 新建只读连接；与其空转 ~28s 后 500，不如立即抛专用
                         # 异常，让上层返回缓存旧值或 503 提示。
-                        raise DuckDBReadLockedError(str(error)) from error
+                        # 消息只留**一行摘要**：上游会把它整段写进日志
+                        # （watchlist/screening/read_cache/update 各处），原始
+                        # 多行文本里的进程路径与 PID 是纯噪音（2026-11-30
+                        # reports/197 §4：start.log 一天刷了 33 份）。
+                        raise DuckDBReadLockedError(_one_line_lock_reason(error)) from error
             else:
                 return conn, not allow_same_process_rw
             base_delay = 0.25 * (2 ** min(attempt, 4))
             delay = min(base_delay, 3.0)
             if lock_active and not lock_owned_here and attempt == 0:
                 delay += 2.0
+            if retrying_lock is not None:
+                # 降为 DEBUG：这是"本进程自己的写事务挡住了自己的读连接"的
+                # 正常退避（一次批量写事务就会重试多轮），不是运维事件。
+                # 只记一行摘要，绝不打印持锁进程路径。
+                logger.debug(
+                    "只读连接遇到持锁，退避重试（第 %d/%d 次，下次等待 %.2fs）: %s",
+                    attempt + 1, attempts, delay, _one_line_lock_reason(retrying_lock),
+                )
             time.sleep(delay)
         assert last_error is not None
         raise last_error
@@ -1199,7 +1241,7 @@ class DuckDBStore:
         started = time.monotonic()
         for attempt in range(len(delays) + 1):
             try:
-                return _store_connect(
+                conn = _store_connect(
                     str(self._db_path), config=self._connection_config(),
                 )
             except Exception as error:
@@ -1207,16 +1249,34 @@ class DuckDBStore:
                 if attempt < len(delays):
                     # 2026-11-22（独立性能审查实测）：这段退避原来**一个字都不打**，
                     # 于是"另一个进程持只读句柄"时写路径会**静默卡住**（实测 52.65s
-                    # 才成功），日志里看不出任何原因。现在每次重试都留 WARNING：
-                    # 已等待时长 + 下一次等待 + 原始错误关键字。只加日志，不改退避曲线。
+                    # 才成功），日志里看不出任何原因。现在每次重试都留痕。
+                    #
+                    # 2026-11-30（reports/197 §4）：噪音**不是"每条都打"**——那正是
+                    # `tests/regression/test_writer_connect_retry_visibility.py` 钉住
+                    # 的行为（2026-11-22 实测静默卡 52.65s 的教训，不许回退）。噪音是
+                    # **原文全文**：DuckDB 的锁消息是三行、含持锁进程的绝对路径与 PID。
+                    # 所以级别与节奏**一个字不动**（每条 WARNING），只把消息换成
+                    # `_one_line_lock_reason()` 的一行摘要（无进程路径）；退避曲线也不动。
                     logger.warning(
                         "写连接被占用，等待后重试（第 %d/%d 次，已等 %.1fs，"
                         "下次再等 %.1fs）: %s",
                         attempt + 1, len(delays),
                         time.monotonic() - started, delays[attempt],
-                        str(error)[:160],
+                        _one_line_lock_reason(error),
                     )
                     time.sleep(delays[attempt])
+                continue
+            if attempt and last_error is not None:
+                waited = time.monotonic() - started
+                if waited >= _WRITE_STALL_LOG_SECONDS:
+                    # 收尾闭环：重试过程中的每条 WARNING 已各自留痕（见上），
+                    # 这里只补一条"卡了多久、几次、最后为什么"的汇总，便于运维
+                    # 直接从一行看出这次是"长卡顿"而不是常态抖动。
+                    logger.info(
+                        "写连接在退避 %.1fs 后恢复（重试 %d 次，最后一次原因：%s）",
+                        waited, attempt, _one_line_lock_reason(last_error),
+                    )
+            return conn
         assert last_error is not None
         raise last_error
 

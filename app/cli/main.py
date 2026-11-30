@@ -33,10 +33,21 @@ def _configure_update_logging() -> None:
     INFO，既没有 Python traceback 也没有可定位的调用栈。faulthandler
     会把致命信号发生时的 Python 线程栈写入同一个 stderr 日志，下一次
     原生崩溃可直接定位到适配器/落库调用。
+
+    2026-11-30（reports/197 §4）：上一轮只把 ``silence_known_noise()`` 挂在
+    Web 进程的 ``run_server()`` 上，**子进程漏了**——而子进程的 stderr 就是
+    运维要读的那份 ``data/logs/auto-update-child.log``（实测 5.2 MB / 72,867
+    行里 12.2% 是 httpx 逐请求 INFO、1.6% 是 pandas 副本警告）。降噪是纯
+    warnings 过滤器 + logger 级别操作，**不往 stdout 打任何东西**（stdout 是
+    JSON 协议通道），所以放在这里安全。
     """
     import faulthandler
 
     faulthandler.enable(file=sys.stderr, all_threads=True)
+    # 子进程输出就是运维要读的那份日志，必须与 Web 进程同样降噪。
+    from app.core.log_setup import silence_known_noise
+
+    silence_known_noise()
     root = logging.getLogger()
     if root.handlers:
         return
@@ -56,6 +67,85 @@ def _sanitize_path_json(obj: Any) -> str:
         except ValueError:
             return obj.name
     return str(obj)
+
+
+#: 压缩后的 results 摘要保留多少个 key/code 作为样例。
+_RESULTS_SAMPLE_CODES = 5
+
+#: results 里的条目没有 ``status`` 字段时归到这个桶（不静默丢弃计数）。
+_RESULTS_UNKNOWN_STATUS = "unknown"
+
+
+def _result_status_counts(values: list[Any]) -> dict[str, int]:
+    """逐股关键结果的 status 直方图（``{"success": 4390, "failed": 27}``）。"""
+    counts: dict[str, int] = {}
+    for value in values:
+        status = value.get("status") if isinstance(value, dict) else None
+        bucket = str(status) if status else _RESULTS_UNKNOWN_STATUS
+        counts[bucket] = counts.get(bucket, 0) + 1
+    return counts
+
+
+def _result_codes(results: dict[Any, Any] | list[Any]) -> list[str]:
+    """results 的 key（dict）/ 条目里的股票代码（list），保持原顺序。"""
+    if isinstance(results, dict):
+        return [str(key) for key in results]
+    codes: list[str] = []
+    for item in results:
+        if isinstance(item, dict):
+            code = item.get("stock_code") or item.get("code") or item.get("ts_code")
+            if code:
+                codes.append(str(code))
+            continue
+        codes.append(str(item))
+    return codes
+
+
+def _summarize_step_results(results: dict[Any, Any] | list[Any]) -> dict[str, Any]:
+    """把逐股 results 换成 ``{count, status_counts, sample_codes}`` 摘要。"""
+    values = list(results.values()) if isinstance(results, dict) else list(results)
+    return {
+        "count": len(results),
+        "status_counts": _result_status_counts(values),
+        "sample_codes": _result_codes(results)[:_RESULTS_SAMPLE_CODES],
+    }
+
+
+def _compact_update_report(report: Any) -> Any:
+    """把 ``data update`` 报告里的逐股明细压成摘要（纯函数，不改入参）。
+
+    为什么要压：``data update`` 的输出经 ``typer.echo`` 走 **stdout**，而自动
+    更新子进程的 stdout 正是运维要读的 ``data/logs/auto-update-child.log``
+    （2026-11-30 reports/197 §4 实测）：整份报告 ``json.dumps(indent=2)`` 贡献
+    44,468 行 / 5.2 MB 日志的 **61%**，其中 ``steps.business_overview.results``
+    是 4,417 只股票的逐股结果字典（一万多行）。逐股明细早已逐条进了 INFO 日志
+    与 ``job_logs``，报告里再摆一遍只是把运维日志撑大。
+
+    压缩口径：只动 ``steps.<name>.results``（dict 或 list 时替换成
+    ``{count, status_counts, sample_codes}``），其余字段（含各 step 的
+    ``status`` / ``targeted`` / ``failed_codes`` 与报告级 ``started_at`` /
+    ``finished_at``）**原样保留**。``make_response("data.update", ...)`` 的
+    command 名与 ``error_code`` 语义不变 —— 状态推导只看各 step 的
+    ``status`` / ``error`` / ``healthy``，从不读 ``results``。
+    """
+    if not isinstance(report, dict):
+        return report
+    steps = report.get("steps")
+    if not isinstance(steps, dict):
+        return report
+    compacted_steps: dict[Any, Any] = {}
+    for name, step in steps.items():
+        if not isinstance(step, dict):
+            compacted_steps[name] = step
+            continue
+        compacted_step = dict(step)
+        results = compacted_step.get("results")
+        if isinstance(results, (dict, list)):
+            compacted_step["results"] = _summarize_step_results(results)
+        compacted_steps[name] = compacted_step
+    compacted = dict(report)
+    compacted["steps"] = compacted_steps
+    return compacted
 
 
 def _database_context(*, initialize: bool = True):
@@ -467,7 +557,11 @@ def data_update(
     else:
         report = updater.run_incremental_update(max_stocks=max_stocks)
 
-    typer.echo(json.dumps(make_response("data.update", report), ensure_ascii=False, indent=2, default=str))
+    # 逐股 results 压成摘要再输出：这一行是写进 auto-update-child.log 的最大
+    # 单一噪音源（61%，见 _compact_update_report）。command 名与 error_code
+    # 语义不变，仍是同一份 make_response 契约。
+    compacted = _compact_update_report(report)
+    typer.echo(json.dumps(make_response("data.update", compacted), ensure_ascii=False, indent=2, default=str))
 
 
 @data_app.command("financial-detail-backfill")
@@ -1051,7 +1145,14 @@ def auto_update_run(
 
     controller = _auto_update_controller()
     report = controller.run_once(max_stocks=max_stocks)
-    typer.echo(json.dumps(make_response("data.auto-update.run", report), ensure_ascii=False, indent=2, default=str))
+    # 自动更新子进程跑的就是这条命令，它的 stdout 被父进程重定向成
+    # auto-update-child.log（父进程只读 exit code，不解析这段 JSON）。
+    # 所以这里也必须压掉逐股 results —— reports/197 §4 的 61% 噪音就是
+    # 这份 indent=2 报告；command 名与 error_code 语义不变。
+    typer.echo(json.dumps(
+        make_response("data.auto-update.run", _compact_update_report(report)),
+        ensure_ascii=False, indent=2, default=str,
+    ))
 
 
 @auto_update_app.command("pause")
