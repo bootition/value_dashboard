@@ -4215,8 +4215,19 @@ class IncrementalUpdater:
 
     def _assert_price_full_replace_safe(
         self, connection: Any, table: str, data_type: str, stock_code: str, result: Any,
-    ) -> None:
-        """Refuse a full-history replace that would silently drop local history."""
+    ) -> bool:
+        """守卫全历史替换：``True`` = 可整段替换，``False`` = 必须降级为 upsert 合并。
+
+        两类"写库前不合格"必须分开处理（reports/197 §2 实测）：
+
+        ① **响应可能坏了** —— 远端行数不到本地的一半（疑似源侧截断/坏包），或一条
+           ``trade_date`` 都没有。这两类仍然 ``raise ValueError``：把坏响应当成功写
+           下去会真把好数据洗掉，fail-closed 是唯一安全选择。
+        ② **源侧本来就没有更早的** —— 远端历史起点晚于本地最早日期（如 600801 源侧
+           只覆盖 1994-12-12 之后，本地留着 1994-01-03）。数据没坏，只是区间短；
+           当成失败会让每次除权触发的全历史重拉必然失败 → 进 retry → 整轮重跑
+           （实测 67 分钟）。正确解法是合并写入：保留本地更早历史 + upsert 远端新行。
+        """
         local_rows = connection.execute(
             f"SELECT COUNT(*) AS count FROM {table} WHERE stock_code = ?",
             [stock_code],
@@ -4244,10 +4255,13 @@ class IncrementalUpdater:
         ).fetchone()
         local_min = str(local_min_row[0])[:10] if local_min_row and local_min_row[0] else ""
         if local_min and min(remote_dates) > local_min:
-            raise ValueError(
-                f"{stock_code} {data_type} full replace would drop history "
-                f"before {min(remote_dates)} (local earliest {local_min}); keeping old data"
+            # 源侧只是不覆盖更老的区间，不是坏数据 → 降级为合并写入（见 docstring ②）
+            logger.warning(
+                "%s %s 源侧历史起点 %s 晚于本地 %s → 降级为合并写入（保留本地更早历史）",
+                stock_code, data_type, min(remote_dates), local_min,
             )
+            return False
+        return True
 
     def _insert_price_rows(
         self, connection: Any, table: str, stock_code: str, result: Any, *,
@@ -4329,7 +4343,9 @@ class IncrementalUpdater:
         responses on the 17M-row formal table stall the writer for a minute
         per stock. Large responses use an in-transaction delete+insert
         replace instead, guarded against truncated sources by a row-count
-        ratio check. Incremental responses keep the conflict-safe upsert.
+        ratio check. 源侧历史起点更晚（只是不覆盖更老区间）的那一侧同理：
+        守卫返回 False → 不删旧行，降级为 ON CONFLICT DO UPDATE 合并写入。
+        Incremental responses keep the conflict-safe upsert.
         Raw and qfq are judged independently: one side may be a small
         incremental while the other is a full-history replacement.
         """
@@ -4344,12 +4360,14 @@ class IncrementalUpdater:
             if result is None:
                 continue
             if full_replace:
-                self._assert_price_full_replace_safe(
+                # 返回值 False = 源侧不覆盖本地更早区间 → 保留旧行，改走 upsert 合并
+                full_replace = self._assert_price_full_replace_safe(
                     connection, table, data_type, stock_code, result,
                 )
-                connection.execute(
-                    f"DELETE FROM {table} WHERE stock_code = ?", [stock_code]
-                )
+                if full_replace:
+                    connection.execute(
+                        f"DELETE FROM {table} WHERE stock_code = ?", [stock_code]
+                    )
             self._insert_price_rows(
                 connection, table, stock_code, result, full_replace=full_replace,
             )
@@ -4372,7 +4390,8 @@ class IncrementalUpdater:
         不变量（契约要求）：
         ① 批内 DELETE+INSERT 同事务，任一股票校验/写入失败 → 整批回滚，
            旧行一条不丢；调用方随后回退逐股事务，单股原子性依旧成立。
-        ② 每只股票仍然"先删后插"的整段替换，绝不留下重复/新旧混合行。
+        ② 能替换的股票仍是"先删后插"（绝不留重复/新旧混合行）；源侧历史更短的
+           那一侧由第 1 步的返回值降级为 upsert 合并，此时不删旧行。
         """
         from app.core.init import DataInitializer
 
@@ -4383,15 +4402,24 @@ class IncrementalUpdater:
             ("price_daily_qfq", "price_daily_qfq", 4),
         )
         # 1) 先跑完全部截断防线：任意一只不合格就一行都不写。
+        #    返回值 False = 源侧不覆盖本地更早区间 → 该侧降级为 upsert 合并
+        #    （下面两步的 DELETE / 整段插入都必须按**降级后**的标志走）。
+        resolved: list[tuple[str, Any, Any, bool, bool]] = []
         for item in items:
             stock_code, raw_result, qfq_result, raw_full, qfq_full = item
             for table, data_type, index in sides:
                 full_replace = raw_full if index == 3 else qfq_full
                 result = raw_result if index == 3 else qfq_result
                 if full_replace and result is not None:
-                    self._assert_price_full_replace_safe(
+                    safe = self._assert_price_full_replace_safe(
                         connection, table, data_type, stock_code, result,
                     )
+                    if index == 3:
+                        raw_full = safe
+                    else:
+                        qfq_full = safe
+            resolved.append((stock_code, raw_result, qfq_result, raw_full, qfq_full))
+        items = resolved
         # 2) 每张表一条 DELETE ... IN (...)，把 N 次删除压成 1 次。
         for table, _data_type, index in sides:
             codes = [item[0] for item in items if item[index]]

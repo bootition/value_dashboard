@@ -63,9 +63,12 @@ from typing import Any
 
 from app.core.financial_period import cn_today
 from app.core.job_status import aggregate_job_status
-from app.core.update_steps import STEP_NAMES
+from app.core.update_steps import STEP_NAMES, STEP_ORDER
 
 __all__ = ["run_incremental_update_flow"]
+
+#: retry-only 快路径里"未执行步骤"的 reason（唯一取值，便于日志/报表检索）。
+RETRY_ONLY_SKIPPED_REASON = "retry_only_cycle"
 
 
 def run_incremental_update_flow(
@@ -172,6 +175,24 @@ def run_incremental_update_flow(
         """把指标重算的细粒度进度转成状态页可展示的 live 进度。"""
         if detail_cb is not None:
             detail_cb("indicators", info)
+
+    # 0. retry-only 快路径（reports/197 §2）：本轮唯一动因是"有到期重试"时，
+    #    只跑重试 + 它要求的指标重算，**不碰价格全量/财务/业务概览/ETF**。
+    #    判据不成立（retry_only_evidence is None）时这里是零成本直落，正常路径
+    #    的行为一字不变。
+    retry_only_evidence = _retry_only_evidence(
+        owner, check_report, max_stocks=max_stocks, logger=logger,
+    )
+    if retry_only_evidence is not None:
+        report["retry_only"] = True
+        report["retry_only_evidence"] = retry_only_evidence
+        return _run_retry_only_cycle(
+            owner, report,
+            evidence=retry_only_evidence,
+            report_step=report_step,
+            indicator_progress=indicator_progress,
+            logger=logger,
+        )
 
     # 1. 价格新鲜度是每日启动的首要目标。低频股票池/行业或公告源
     # 变慢时，不应阻塞已上市股票的日线补齐。
@@ -736,8 +757,217 @@ def run_incremental_update_flow(
     #     早算会拿到上一交易日的数。失败保留上一轮名册，不清空。
     report_step("floating_blacklist", owner._refresh_floating_blacklist())
 
+    # ─── 状态记账（reports/197 §2 第二处：补好了却仍记 partial）─────────────
+    # 重试把失败的那几只补完之后，"prices 是 partial"已经是**历史**，不是本轮
+    # 收尾时的事实。不提升就会出现 2026-11-30 实测的那一幕：日志逐个打出
+    # "重试成功并落库: …"、`重试完成: 成功 3, 仍失败 0`，整轮却仍是 partial，
+    # 而 `auto_update_state.last_success_at` 停在 3 天前（数据其实已是最好的状态）。
+    _promote_prices_after_retry(report, logger=logger)
+
     report["status"] = aggregate_job_status(report["steps"])
     report["finished_at"] = datetime.now(UTC).isoformat()
 
     logger.info(f"增量更新完成: {report['status']}")
     return report
+
+
+# ─────────────────────────────────────────────────────────────────────────────
+# retry-only 快路径 + 状态记账（reports/197 §2，2026-11-30 实测）
+#
+# 两个出问题的事实在同一条日志里：第 1 轮 147.7 分钟 → `partial`（价格失败 3 只）
+# → 这 3 只进 `retry_list` → `auto_update_is_due()` 只看"有到期重试"就返回 True
+# → **整轮重跑 66.8 分钟**（价格阶段把 5,429 只全部重抓一遍），而真正需要做的
+# 只有 3 只股票的重试；第 2 轮重试 3/3 成功后，整轮**仍是 partial**，
+# `auto_update_state.last_success_at` 停在 3 天前。
+#
+# 下面三个函数是这条链上唯一的改动点：
+#   * `_retry_only_evidence` —— 什么时候允许只跑重试（判据，不成立就退正常路径）；
+#   * `_run_retry_only_cycle` —— 只跑重试 + 它要求的指标重算；
+#   * `_promote_prices_after_retry` —— 重试补齐后把 prices 的 partial/failed
+#     提升为 success（保留原始状态），让 `report["status"]` 反映"数据实际已完整"。
+#
+# 为什么不写进主函数体内：`tests/regression/test_update_step_inventory.py` 用
+# `report_step("字面量", …)` 的**首次出现顺序**钉住 `STEP_ORDER`，把这些
+# `report_step` 调用放在主流程之前会改掉"首现顺序"（那正是它要守的东西）。
+# 三个函数都不会跑在 `run_incremental_update_flow` 之外，签名与注入项都是显式的。
+# ─────────────────────────────────────────────────────────────────────────────
+
+
+def _retry_only_evidence(
+    owner: Any,
+    check_report: dict[str, Any],
+    *,
+    max_stocks: int,
+    logger: logging.Logger,
+) -> dict[str, Any] | None:
+    """判断"本轮唯一的动因就是有到期重试"，成立时返回判据证据，否则返回 ``None``。
+
+    判据（三条同时成立）：
+
+    1. ``check_report["retry_tasks"]`` 非空 —— 确实有到期重试；
+    2. ``check_report["new_trading_days"]`` 为空 —— 没有新交易日，价格窗口没前进；
+    3. **价格目标日已达成** —— ``check_report["latest_local_price_date"]``
+       （= ``owner._get_latest_local_price_date()`` 的读数）
+       ≥ ``owner._latest_expected_trading_date(cn_today())``。
+
+    第 3 条**不重新实现一套目标日逻辑**（R1：一个事实只能有一个实现）：目标日仍由
+    `IncrementalUpdater._latest_expected_trading_date` 给出（含"当天 15:30 前用上一
+    个已收盘交易日"的口径），本地水位仍由 `check_report` 里已有的
+    ``latest_local_price_date`` 给出，这里只做一次字符串比较。
+
+    ``max_stocks > 0``（``--max-stocks`` 有界更新）**不算** retry-only：有界更新的
+    语义就是"抓 N 只的价格"，把价格步骤跳掉会让这个开关变成空操作。
+
+    判据只是提速开关，**不许反过来决定更新是否发生**：任何异常（如读不到交易日历）
+    都退回正常路径，只记一条 warning。
+    """
+    if max_stocks > 0:
+        return None
+    retry_tasks = check_report.get("retry_tasks") or []
+    if not retry_tasks:
+        return None
+    if check_report.get("new_trading_days"):
+        return None
+    latest_local = check_report.get("latest_local_price_date")
+    if not latest_local:
+        return None
+    try:
+        target_date = owner._latest_expected_trading_date(cn_today().strftime("%Y-%m-%d"))
+    except Exception as error:  # noqa: BLE001 - 判据不可用就退回正常路径
+        logger.warning("retry-only 判据计算失败，按正常路径执行: %s", error)
+        return None
+    latest_local = str(latest_local)[:10]
+    target_date = str(target_date)[:10]
+    if latest_local < target_date:
+        return None
+    return {
+        "retry_tasks": len(retry_tasks),
+        "new_trading_days": 0,
+        "latest_local_price_date": latest_local,
+        "target_date": target_date,
+    }
+
+
+def _run_retry_only_cycle(
+    owner: Any,
+    report: dict[str, Any],
+    *,
+    evidence: dict[str, Any],
+    report_step: Callable[[str, dict[str, Any]], dict[str, Any]],
+    indicator_progress: Callable[[dict[str, Any]], None],
+    logger: logging.Logger,
+) -> dict[str, Any]:
+    """retry-only 快路径：只跑"重试 + 它要求的指标重算"，其余步骤如实记 skipped。
+
+    与全量路径的**同源**关系（没有第二份实现）：
+
+    * 重试前置清理与 ``_retry_failed_tasks`` 是主流程第 6 段逐字同一串调用；
+    * 指标重算仍走 ``IndicatorCalculator.compute_snapshot_for_codes``（全量路径
+      "完整重算组"用的同一个入口），且只为 ``retries`` 步骤给出的
+      ``recompute_codes`` 算 —— 不做 ``plan_indicator_scope`` 的全市场裁决：
+      快路径的**唯一目的**就是不要那 66.8 分钟。
+
+    为什么"没有执行的步骤"也进 ``report["steps"]``：读者必须能一眼看出这轮到底
+    跑了什么。但它们是**直接写入** ``report["steps"]`` 而不是走 ``report_step``：
+    这些步骤没有执行，不该产生 progress 事件（25 条"跳过"会把真正的进度冲掉），
+    而最终 report / ``job_logs.details_json`` 一样能看到它们。
+    """
+    # ① 未执行的登记步骤：一律 skipped + reason=retry_only_cycle（名字取自
+    #    STEP_ORDER —— 步骤清单的唯一可读索引，不在这里手写第二份清单）。
+    for step in STEP_ORDER:
+        if step.name in {"retries", "indicators"}:
+            continue
+        report["steps"][step.name] = {
+            "status": "skipped",
+            "reason": RETRY_ONLY_SKIPPED_REASON,
+        }
+
+    # ② 重试前置清理（与主流程第 6 段同一串调用、同一个顺序）。
+    owner._cleanup_unretryable_tasks()
+    owner._cleanup_completed_announcement_retries()
+    owner._cleanup_redundant_index_valuation_retries()
+    owner._resolve_complete_missing_records()
+    owner._cleanup_redundant_retries(evidence["target_date"])
+
+    refreshed_tasks = owner._check_retry_tasks()
+    retries_step: dict[str, Any] = {}
+    recompute_codes: list[str] = []
+    if refreshed_tasks:
+        retries_step = report_step("retries", owner._retry_failed_tasks(refreshed_tasks))
+        recompute_codes = [
+            str(code) for code in (retries_step.get("recompute_codes") or [])
+        ]
+    else:
+        # 前置清理把队列清空了（已达标 / 不可重试 / 已过退避窗口）→ 无动作可做。
+        # 如实入册为 skipped，绝不因此退回 66 分钟的整轮重跑。
+        report["steps"]["retries"] = {
+            "status": "skipped",
+            "reason": "no_pending_retry_tasks",
+        }
+
+    # ③ 重试成功改了快照输入 → 补一次指标重算（只算这几只）。
+    if recompute_codes:
+        from app.core.indicators.calculator import IndicatorCalculator
+
+        calculator = IndicatorCalculator(duck=owner.duck, sqlite=owner.sqlite)
+        report_step(
+            "indicators",
+            calculator.compute_snapshot_for_codes(
+                recompute_codes, progress_cb=indicator_progress,
+            ),
+        )
+    else:
+        report["steps"]["indicators"] = {
+            "status": "skipped",
+            "reason": RETRY_ONLY_SKIPPED_REASON,
+        }
+
+    report["status"] = aggregate_job_status(report["steps"])
+    report["finished_at"] = datetime.now(UTC).isoformat()
+    logger.info(
+        "增量更新完成: %s（retry-only 快路径：重试 %d 个任务，成功 %d，仍失败 %d）",
+        report["status"],
+        int(retries_step.get("total") or 0),
+        int(retries_step.get("succeeded") or 0),
+        int(retries_step.get("still_failing") or 0),
+    )
+    return report
+
+
+def _promote_prices_after_retry(report: dict[str, Any], *, logger: logging.Logger) -> bool:
+    """重试补齐后把 ``prices`` 的 partial/failed 提升为 success（保留原始证据）。
+
+    判据：``prices`` 是 partial/failed，且本轮 ``retries`` 步骤 ``still_failing == 0``
+    且 ``succeeded > 0`` —— 即"让价格降级的那些失败，本轮已经全部重试成功"。
+    ``still_failing > 0``（还有没补上的）或本轮没重试成功过 → 原样保留 partial，
+    一个字都不改（`tests/regression/test_retry_only_cycle_and_status.py` 反向用例）。
+
+    原始状态不销毁：写进 ``status_before_retry_promotion``，并留
+    ``promoted_after_retry=True``，状态页/复盘可以区分"一次跑成的 success"与
+    "重试补齐后的 success"（R2：状态由事实派生，但证据必须留着）。
+
+    这一步之后才调 ``aggregate_job_status``：``report["status"]`` 必须反映
+    "数据实际已完整"，而 ``auto_update.AutoUpdateController.run_once`` 只在
+    ``status == "success"`` 时写 ``last_success_at``（auto_update.py:428-432）。
+    """
+    steps = report.get("steps") or {}
+    prices = steps.get("prices")
+    retries = steps.get("retries")
+    if not isinstance(prices, dict) or not isinstance(retries, dict):
+        return False
+    status_before = str(prices.get("status") or "")
+    if status_before not in {"partial", "failed"}:
+        return False
+    succeeded = int(retries.get("succeeded") or 0)
+    still_failing = int(retries.get("still_failing") or 0)
+    if still_failing != 0 or succeeded <= 0:
+        return False
+    prices["status"] = "success"
+    prices["status_before_retry_promotion"] = status_before
+    prices["promoted_after_retry"] = True
+    attempted = max(int(retries.get("total") or 0), succeeded)
+    logger.info(
+        "增量更新状态提升: prices %s → success（重试 %d/%d 成功）",
+        status_before, succeeded, attempted,
+    )
+    return True
