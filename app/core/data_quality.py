@@ -2655,6 +2655,137 @@ def _warning_codes_refresh_worker(duck: DuckDBStore, sqlite: SQLiteStore, key: s
             _warning_codes_refreshing.discard(key)
 
 
+# ─── lineage 七项计数（2026-11-30，reports/197 §5）──────────────────────────────
+# 原实现是**一条**大查询：把 source_audit（2,500 万行）的 audit_hash CTE 物化，
+# 再对它做 5 次子查询/相关子查询 —— 单语句进程峰值 7.1 GB。主控实测的"单趟
+# GROUP BY 重写"更差（10.0 GB：一次性物化 6 列 × 2,500 万行），**别再走那条路**。
+# 现在固定为 3 条**流式聚合**，七字段语义与原实现逐字一致：
+#   1) _LINEAGE_HASH_FORM_SQL   → invalid_hash_rows / legacy_hash_rows（审计侧形态）
+#   2) _LINEAGE_ORPHAN_BATCH_SQL→ orphan_batch_rows
+#   3) _LINEAGE_ARCHIVE_SQL     → audit_archive_gap / empty_archive_payload /
+#                                 batch_archive_gap / legacy_archive_gap_batches
+# 关键约束：source_audit（2,500 万）与 fetch_batch（62 万）永远是哈希**探测侧**
+# （流式），只有小表建哈希表（valid_hashes 61 万 / 空 payload 哈希 77k 级）。
+# 回归钉子在 tests/regression/test_lineage_streaming_query.py。
+_LINEAGE_COUNT_KEYS = (
+    "invalid_hash_rows",
+    "legacy_hash_rows",
+    "orphan_batch_rows",
+    "audit_archive_gap_rows",
+    "empty_archive_payload_rows",
+    "batch_archive_gap_rows",
+    "legacy_archive_gap_batches",
+)
+
+# 审计侧摘要形态：一次扫描、一次 regexp；投影被子查询内联进聚合（COUNT(*) FILTER
+# 是纯流式状态），**不**建 2,500 万行的中间 CTE。legacy 只看该行自身的摘要字节串
+# （32 位十六进制），与它属于哪个批次无关。
+_LINEAGE_HASH_FORM_SQL = """
+        SELECT
+            COUNT(*) FILTER (WHERE hash_len != 64 AND NOT is_legacy_digest) AS invalid_hash_rows,
+            COUNT(*) FILTER (WHERE is_legacy_digest) AS legacy_hash_rows
+        FROM (
+            SELECT LENGTH(raw_response_hash) AS hash_len,
+                   COALESCE(
+                       LENGTH(raw_response_hash) = 32
+                       AND regexp_matches(lower(raw_response_hash), '^[0-9a-f]{32}$'),
+                       FALSE
+                   ) AS is_legacy_digest
+            FROM source_audit
+        ) audit_hash
+"""
+
+# 原判据是 `s.fetch_batch_id IS NULL OR NOT EXISTS (SELECT 1 FROM fetch_batch f
+# WHERE f.batch_id = s.fetch_batch_id)`。ANTI JOIN 与该 NOT EXISTS 逐行等价，
+# 包括探测键为 NULL（"未匹配 → 保留"）与构建侧 batch_id 重复（SEMI/ANTI 不放大
+# 行数）；build 侧是 62 万行的 fetch_batch，source_audit 只流式扫一遍。
+_LINEAGE_ORPHAN_BATCH_SQL = """
+        SELECT COUNT(*) AS orphan_batch_rows
+        FROM source_audit s
+        ANTI JOIN fetch_batch f ON f.batch_id = s.fetch_batch_id
+"""
+
+# 归档侧四项：只扫 **一趟** active 热表（payload 列 4.2 GB），同时得出"正数 payload
+# 的哈希"与"空 payload 的哈希"两个集合 —— 原先这两件事各扫一趟 payload 列。
+# 等价性：原实现对 raw_response_archive 逐行判 payload IS NOT NULL/长度>0 与
+# payload IS NULL/长度=0，取的都是"是否存在这样的行"，按哈希 BOOL_OR 聚合后仍是
+# 集合（EXISTS）语义；这两个布尔表达式不会为 NULL，BOOL_OR 也不会回 NULL。
+_LINEAGE_ARCHIVE_SQL = """
+        WITH archive_flags AS (
+            SELECT raw_response_hash,
+                   BOOL_OR(payload IS NOT NULL AND OCTET_LENGTH(payload) > 0) AS has_payload,
+                   BOOL_OR(payload IS NULL OR OCTET_LENGTH(payload) = 0) AS has_empty_payload
+            FROM raw_response_archive
+            -- 2026-10-30：直接查 active 热表。不能用 raw_response_archive_all 的
+            -- storage 列：轮转/重建后的合并视图不保证带 storage，曾导致 summary
+            -- 每 5 分钟 503。
+            GROUP BY raw_response_hash
+        ), valid_hashes AS (
+            -- 定义完全保留：valid_hash 表 UNION ALL 热表中未被前者覆盖的正数
+            -- payload 行；只回退扫描小型 active 热表，绝不回退到 26GB 的 history
+            -- 大表（兼容旧测试/维护脚本直接 INSERT raw_response_archive 的路径）。
+            SELECT raw_response_hash FROM raw_response_archive_valid_hash
+            UNION ALL
+            SELECT f.raw_response_hash FROM archive_flags f
+            WHERE f.has_payload
+              AND NOT EXISTS (
+                  SELECT 1 FROM raw_response_archive_valid_hash v
+                  WHERE v.raw_response_hash = f.raw_response_hash
+              )
+        ), empty_payload_hashes AS (
+            SELECT raw_response_hash FROM archive_flags WHERE has_empty_payload
+        ), batch_gap AS (
+            -- 2026-11-12 契约 §3：归档缺口必须区分「真缺口」与「历史事实」，判据
+            -- 只有一条 —— **摘要形态**决定它是不是 legacy（现代 64 位 SHA256 批次缺
+            -- 原始字节 = 真 lineage 断裂 → batch_archive_gap_rows → LINEAGE_INVALID；
+            -- 32 位 MD5 形态与 2026-09-19~20 那批历史回填从未落原始字节，是已披露的
+            -- 历史事实 → 只进 legacy_archive_gap_batches，不触发 LINEAGE_INVALID）。
+            -- 2026-11-12 二次裁决：`adapter_version LIKE 'csmar-%'` 白名单被正式库证伪
+            -- （同一战役还有 6 个东财批次 32 位 MD5 且无归档），故收敛为纯形态判定。
+            -- 2026-11-17（reports/135）：补采管线 2026-11-14~15 曾把摘要写成
+            -- `f"{endpoint}:{batch_id}"[:32]`，既非内容寻址也从未归档，同性质。
+            -- 注意 {16,32}：`xjllbAjaxNew:abcd1234` 只有 8 位十六进制，**不匹配**，
+            -- 按原口径属真缺口（batch_archive_gap_rows），不是 legacy。
+            -- ANTI JOIN 之后 archive_gap 恒为真：只剩 valid_hashes 里没有的行。
+            SELECT COALESCE(
+                       LENGTH(b.raw_response_hash) = 32
+                       AND regexp_matches(lower(b.raw_response_hash), '^[0-9a-f]{32}$'),
+                       FALSE
+                   )
+                   OR COALESCE(
+                       regexp_matches(b.raw_response_hash, '^[A-Za-z_]+:[0-9a-f]{16,32}$'),
+                       FALSE
+                   ) AS is_legacy_digest
+            FROM fetch_batch b
+            ANTI JOIN valid_hashes archive ON archive.raw_response_hash = b.raw_response_hash
+        )
+        SELECT
+            (SELECT COUNT(*) FROM source_audit s
+             ANTI JOIN valid_hashes archive
+               ON archive.raw_response_hash = s.raw_response_hash
+             WHERE LENGTH(s.raw_response_hash) = 64) AS audit_archive_gap_rows,
+            (SELECT COUNT(*) FROM source_audit s
+             SEMI JOIN empty_payload_hashes empty_payload
+               ON empty_payload.raw_response_hash = s.raw_response_hash
+            ) AS empty_archive_payload_rows,
+            (SELECT COUNT(*) FROM batch_gap WHERE NOT is_legacy_digest) AS batch_archive_gap_rows,
+            (SELECT COUNT(*) FROM batch_gap WHERE is_legacy_digest) AS legacy_archive_gap_batches
+"""
+
+
+def _lineage_counts(duck: DuckDBStore) -> dict:
+    """lineage 七项计数：3 条流式聚合查询拼成一个 dict（字段名/顺序同原实现）。
+
+    目标（reports/197 §5）：`SET memory_limit='3GB'` 下进程峰值 < 1,500 MB、
+    总耗时 < 原实现 × 1.5，且 7 个值与原来逐字相等。
+    """
+    counts: dict[str, Any] = {}
+    counts.update(duck.read_query(_LINEAGE_HASH_FORM_SQL)[0])
+    counts.update(duck.read_query(_LINEAGE_ORPHAN_BATCH_SQL)[0])
+    counts.update(duck.read_query(_LINEAGE_ARCHIVE_SQL)[0])
+    return {key: counts[key] for key in _LINEAGE_COUNT_KEYS}
+
+
 def build_data_quality_status(
     duck: DuckDBStore, sqlite: SQLiteStore, *, force_archive_hash_recheck: bool = False
 ) -> dict:
@@ -2705,99 +2836,7 @@ def build_data_quality_status(
         }
     except Exception:
         source_audit_archive_state = {"archived_rows": 0, "note": "unavailable"}
-    lineage = duck.read_query(
-        """
-        WITH valid_hashes AS (
-            SELECT raw_response_hash FROM raw_response_archive_valid_hash
-            UNION ALL
-            -- 兼容旧测试/维护脚本直接 INSERT raw_response_archive 的路径；
-            -- 只回退扫描小型 active 热表，绝不回退到 26GB 的 history 大表。
-            SELECT a.raw_response_hash FROM raw_response_archive a
-            WHERE a.payload IS NOT NULL
-              AND OCTET_LENGTH(a.payload) > 0
-              AND NOT EXISTS (
-                  SELECT 1 FROM raw_response_archive_valid_hash v
-                  WHERE v.raw_response_hash = a.raw_response_hash
-              )
-        ), batch_hash AS (
-            -- 2026-11-12 契约 §3 扩展：归档缺口必须区分「真缺口」与「历史事实」。
-            -- 判据只有一条：**摘要形态**决定它是不是 legacy。
-            --   现行溯源约定是 64 位内容寻址 SHA256；**32 位十六进制字节串本身
-            --   就是 MD5 时代摘要的形态，与哪个适配器写的无关**。
-            --   现代批次（64 位 SHA256）：摘要即内容寻址，缺原始字节归档 =
-            --   真 lineage 断裂 → 计入 batch_archive_gap_rows → LINEAGE_INVALID 阻断。
-            --   legacy 批次（32 位 MD5 形态，2026-09-19~20 那批历史回填）：导入时
-            --   从未落原始字节，这是已由 STATUS 披露的历史事实，不是今天的数据损坏
-            --   → 只计入 legacy_archive_gap_batches 如实披露，不得触发 LINEAGE_INVALID。
-            -- 2026-11-12 二次裁决：曾用 `adapter_version LIKE 'csmar-%'` 白名单保守兜底，
-            -- 被正式库证伪——同一战役里还有 6 个东财批次（eastmoney-f10-xjllb/1、
-            -- eastmoney-f10-zcfzb/1、em-datacenter-mainfinadata），32 位 MD5 且无归档。
-            -- 白名单会把它们误判成 lineage 断裂，故收敛为纯形态判定（唯一表达式，
-            -- source_audit 侧与 fetch_batch 侧共用同一口径）。
-            SELECT b.batch_id,
-                   b.raw_response_hash,
-                   COALESCE(
-                       LENGTH(b.raw_response_hash) = 32
-                       AND regexp_matches(lower(b.raw_response_hash), '^[0-9a-f]{32}$'),
-                       FALSE
-                   )
-                   -- 2026-11-17（reports/135）：还有一类**同性质的已披露历史缺口**——
-                   -- 补采管线在 2026-11-14~15 曾把摘要写成
-                   -- `f"{endpoint}:{batch_id}"[:32]`（形如 `xjllbAjaxNew:451ef0…`），
-                   -- 既非内容寻址、原始响应也从未归档。生成侧已在 reports/124 改为
-                   -- `sha256(请求描述)` + 先归档后登记；这 13 个历史批次不可回溯，
-                   -- 与 32 位 MD5 时代那批同类：**如实计入 legacy 披露，不算今天的数据损坏**。
-                   -- 判据只看形态（endpoint 名 + 冒号 + 十六进制串），与来源无关。
-                   OR COALESCE(
-                       regexp_matches(b.raw_response_hash, '^[A-Za-z_]+:[0-9a-f]{16,32}$'),
-                       FALSE
-                   ) AS is_legacy_digest,
-                   NOT EXISTS (
-                       SELECT 1 FROM valid_hashes archive
-                       WHERE archive.raw_response_hash = b.raw_response_hash
-                   ) AS archive_gap
-            FROM fetch_batch b
-        ), audit_hash AS (
-            -- legacy 形态只看该行自身的摘要字节串，与它属于哪个批次无关。
-            SELECT s.raw_response_hash,
-                   LENGTH(s.raw_response_hash) AS hash_len,
-                   COALESCE(
-                       LENGTH(s.raw_response_hash) = 32
-                       AND regexp_matches(lower(s.raw_response_hash), '^[0-9a-f]{32}$'),
-                       FALSE
-                   ) AS is_legacy_digest
-            FROM source_audit s
-        )
-        SELECT
-            (SELECT COUNT(*) FROM audit_hash
-             WHERE hash_len != 64 AND NOT is_legacy_digest) AS invalid_hash_rows,
-            (SELECT COUNT(*) FROM audit_hash WHERE is_legacy_digest) AS legacy_hash_rows,
-            (SELECT COUNT(*) FROM source_audit s
-             WHERE s.fetch_batch_id IS NULL
-                OR NOT EXISTS (
-                    SELECT 1 FROM fetch_batch f WHERE f.batch_id = s.fetch_batch_id
-                )) AS orphan_batch_rows,
-            (SELECT COUNT(*) FROM source_audit s
-             WHERE LENGTH(s.raw_response_hash) = 64
-               AND NOT EXISTS (
-                   SELECT 1 FROM valid_hashes archive
-                   WHERE archive.raw_response_hash = s.raw_response_hash
-               )) AS audit_archive_gap_rows,
-            (SELECT COUNT(*) FROM source_audit s
-             WHERE EXISTS (
-                 -- 2026-10-30：active 热表直接检查空 payload。不能用
-                 -- raw_response_archive_all 的 storage 列：轮转/重建后的
-                 -- 合并视图不保证带 storage，曾导致 summary 每 5 分钟 503。
-                 SELECT 1 FROM raw_response_archive archive
-                 WHERE archive.raw_response_hash = s.raw_response_hash
-                   AND (archive.payload IS NULL OR OCTET_LENGTH(archive.payload) = 0)
-             )) AS empty_archive_payload_rows,
-            (SELECT COUNT(*) FROM batch_hash
-             WHERE archive_gap AND NOT is_legacy_digest) AS batch_archive_gap_rows,
-            (SELECT COUNT(*) FROM batch_hash
-             WHERE archive_gap AND is_legacy_digest) AS legacy_archive_gap_batches
-        """
-    )[0]
+    lineage = _lineage_counts(duck)
     lineage["archive_gap_rows"] = (
         lineage["audit_archive_gap_rows"]
         + lineage["batch_archive_gap_rows"]
