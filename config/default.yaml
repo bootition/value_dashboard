@@ -14,11 +14,20 @@ database:
   # 并发写的前提，代码里没有非 WAL 分支），该布尔值改了不会有任何效果。
   # DuckDB 连接统一配置：同一进程内所有连接必须使用同一套配置，
   # 否则并发打开同一数据库文件会报 different configuration 并重试约 28s。
-  # 8GB/2线程同时覆盖普通详情查询与后台 summary 全量核对：
-  # 正式库 build_data_quality_status 单跑峰值接近 4GB，4GB 在启动维护
-  # 与普通请求并发时已实测 OOM。Web 进程内禁止再用 memory_limit()
-  # 创建不同配置；自动更新子进程使用 update.* 同名配置。
-  duckdb_memory_limit: "8GB"
+  # 3GB/2线程同时覆盖普通详情查询与后台 summary 全量核对 —— 2026-11-30
+  # 正式库 memory_limit 梯度实测（reports/197 §5；「峰值」= 进程峰值工作集）：
+  #   · build_data_quality_status 全量：默认(≈25GB) 7,805MB / 8.9s；
+  #     3GB 3,525MB / 9.4s；2GB 2,598MB / 9.2s。
+  #   · 单条 lineage 大查询：默认 7,121MB / 3.74s；4GB 3,768MB / 3.47s；
+  #     2GB 2,378MB / 3.53s；1GB 1,497MB / 4.42s。
+  #   → 3GB 把峰值砍掉一半、耗时只 +6%，2GB 起收益明显变小，故取 3GB。
+  # 旧注释「4GB 在启动维护与普通请求并发时已实测 OOM」**已过时**：那是
+  # `executemany` 带 date 参数按 ~450KB/行堆积事务内存的时代（知识库 D19，
+  # 2026-09-04 已修，现行写入走 pandas register + INSERT SELECT），不能再
+  # 当作保留 8GB 的依据（reports/197 §5 已用同一查询逐档实测证伪）。
+  # Web 进程内禁止再用 memory_limit() 创建不同配置；自动更新子进程使用
+  # update.* 同名配置（本项只约束 Web 进程，update.duckdb_memory_limit 另行裁定）。
+  duckdb_memory_limit: "3GB"
   duckdb_threads: 2
   duckdb_preserve_insertion_order: false
 

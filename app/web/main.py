@@ -222,15 +222,69 @@ def run_auto_update_child(duck: DuckDBStore, sqlite: SQLiteStore) -> bool:
             _auto_update_child_active = False
 
 
+# ── 到期判据的价格门禁（2026-11-30，reports/197 §3）────────────────────
+# 旧判据只看 `MAX(price_daily_raw.trade_date)`，于是 15:38 收盘后启动时：
+# raw 已到（只缺 3 只）而 **qfq 未到 5,434 只** → 全市场 qfq 滞后 → 待重算名单
+# 被 2,000 上限截断、丢弃 3,431 只（这些股票的指标停在旧复权价上，且不会自愈）。
+# 现在要求 raw 与 qfq 在目标交易日的**覆盖率都达标**才算"今天已经更新完"。
+_AUTO_UPDATE_PRICE_COVERAGE_MIN = 0.95
+# 兜底放行时刻（本地时间）：≥21:30 即使 qfq 覆盖率不达标也不再拦截，
+# 回到"raw 到没到目标日"的旧判据。理由：源侧若整天不发布 qfq，覆盖率永远
+# 不达标，门禁会把自动更新**永久卡死**；"晚点算"远好于"一个都不跑"。
+_AUTO_UPDATE_COVERAGE_BYPASS_HHMM = "21:30"
+
+
+def _auto_update_price_coverage(target_date: str, duck: DuckDBStore) -> tuple[int, int, int] | None:
+    """目标交易日 (raw 覆盖股票数, qfq 覆盖股票数, 上市股票数)。
+
+    三张表都在 DuckDB 侧，合成一条 SELECT 只来回一次；`trade_date` 参数按
+    「字符串 → DATE」显式 CAST（与 `app/core/financial_guards.py` 同形）。
+    **不吞异常**：调用方负责把这些计数查询的任何失败回落成旧判据 —— 门禁
+    自身出错绝不能卡住更新。
+    """
+    rows = duck.read_query(
+        """SELECT
+               (SELECT COUNT(DISTINCT stock_code) FROM price_daily_raw
+                 WHERE trade_date = CAST(? AS DATE)) AS raw_codes,
+               (SELECT COUNT(DISTINCT stock_code) FROM price_daily_qfq
+                 WHERE trade_date = CAST(? AS DATE)) AS qfq_codes,
+               (SELECT COUNT(*) FROM stock_meta WHERE is_listed IS TRUE) AS listed_codes""",
+        [target_date, target_date],
+    )
+    if not rows:
+        return None
+    row = rows[0]
+    return (
+        int(row.get("raw_codes") or 0),
+        int(row.get("qfq_codes") or 0),
+        int(row.get("listed_codes") or 0),
+    )
+
+
 def auto_update_is_due(duck: DuckDBStore, sqlite: SQLiteStore) -> bool:
     """Return True when the scheduler should launch another update cycle.
 
-    两个触发条件：
-    1. 最新应收盘的交易日还没有任何价格行（每日收盘后）；
-    2. retry_list 中存在已到下次重试时间的失败任务（失败任务下轮自动重试）。
+    触发条件（顺序即语义，不可互换）：
+    1. `retry_list` 中存在已到下次重试时间的失败任务 → **直接 True**，
+       不受下面的价格门禁影响（有到期重试就必须启动下一轮）；
+    2. 目标交易日的价格没有落地完（每日收盘后）。
 
     收盘前（<15:30 本地）价格期望目标是上一交易日；收盘后自动切到今日，
     服务无需重启即可在首个调度周期抓取当天数据。
+
+    价格判据的最终形态（2026-11-30，reports/197 §3）——**raw + qfq 双表覆盖率**：
+    * 取 `price_daily_raw` 与 `price_daily_qfq` 在 `target_date` 上各自覆盖的
+      股票数，与 `stock_meta` 里 `is_listed IS TRUE` 的总数对比；
+    * 两张表覆盖率**都 ≥ 95%** → return False（今天已经更新完了）；
+    * 任一表覆盖率 < 95% → return True（该跑）。qfq 未发布时 raw 即便 100%
+      也不算更新完 —— 这正是 2026-11-30 丢掉 3,431 只指标重算的那条路径；
+    * 覆盖率分母为 0（空库/测试库）→ 保持旧行为，用
+      `MAX(price_daily_raw.trade_date)` 与 `target_date` 比较；
+    * **兜底**：本地时间 ≥ 21:30 时，即使 qfq 覆盖率不达标也放行 —— 否则源侧
+      整天不发布 qfq 就永远不更新（此时不再因 qfq 覆盖率不足而 return True，
+      而是回落到按日期判断）；
+    * 覆盖率的每个查询都有 try/except：任何异常都回落到
+      `MAX(price_daily_raw)` 判据，绝不因为门禁自身出错而卡住更新。
     """
     try:
         from app.core.storage.update_lock import any_write_lock_active
@@ -263,11 +317,45 @@ def auto_update_is_due(duck: DuckDBStore, sqlite: SQLiteStore) -> bool:
         target_date = rows[0].get("target_date") if rows else None
         if not target_date:
             return False
+        target_day = str(target_date)[:10]
+        # 兜底放行（docstring 第 4 条）：≥21:30 直接跳过覆盖率门禁，
+        # 让下面的旧判据决定；否则源侧整天不发 qfq 时会永久不更新。
+        if now.strftime("%H:%M") < _AUTO_UPDATE_COVERAGE_BYPASS_HHMM:
+            try:
+                coverage = _auto_update_price_coverage(target_day, duck)
+            except Exception as error:
+                # 门禁自身出错不得卡住更新：回落旧判据（docstring 第 4 条）。
+                logger.warning(
+                    "自动更新 raw/qfq 覆盖率探测失败，回落 MAX(price_daily_raw) 判据: %s", error
+                )
+                coverage = None
+            if coverage is not None:
+                raw_codes, qfq_codes, listed_codes = coverage
+                # 分母为 0（空库/测试库）→ 走下面的旧判据。
+                if listed_codes > 0:
+                    raw_ratio = raw_codes / listed_codes
+                    qfq_ratio = qfq_codes / listed_codes
+                    both_covered = (
+                        raw_ratio >= _AUTO_UPDATE_PRICE_COVERAGE_MIN
+                        and qfq_ratio >= _AUTO_UPDATE_PRICE_COVERAGE_MIN
+                    )
+                    if both_covered:
+                        return False  # raw/qfq 都到位 → 今天已经更新完了
+                    logger.info(
+                        "自动更新到期：%s 覆盖率 raw=%.1f%% qfq=%.1f%%（上市 %d 只，门槛 %.0f%%，该跑）",
+                        target_day,
+                        raw_ratio * 100,
+                        qfq_ratio * 100,
+                        listed_codes,
+                        _AUTO_UPDATE_PRICE_COVERAGE_MIN * 100,
+                    )
+                    return True
+        # 旧判据 / 分母为 0 / 覆盖率查询失败 / ≥21:30 兜底：只看 raw 的 MAX(trade_date)。
         price_rows = duck.read_query(
             "SELECT MAX(trade_date) AS latest FROM price_daily_raw"
         )
         latest = str(price_rows[0].get("latest") or "")[:10]
-        return latest < str(target_date)[:10]
+        return latest < target_day
     except Exception as error:
         logger.warning("自动更新到期检查失败: %s", error)
         return False
