@@ -3,7 +3,7 @@ title: 运行期硬约束知识库（Ops Knowledge Base）
 status: approved
 category: runbooks
 created: 2026-09-01
-last-reviewed: 2026-11-28
+last-reviewed: 2026-11-30
 supersedes: null
 ---
 
@@ -824,3 +824,17 @@ supersedes: null
 | D31 | ⚠️ **任何"逐行把 payload 拉回 Python 算 hash"的校验都是内存地雷。** `_archive_hash_mismatch_rows` 旧实现 `SELECT raw_response_hash, payload FROM raw_response_archive_all ...`，正式库归档 26 GB BLOB，实测把 Web 进程推到**峰值工作集 6,775 MB / 私有 7,686 MB**。现改为 DuckDB 内 `sha256()` 聚合只回 COUNT，无 `sha256` 时退回**键集分页**（500 行/页）。同族教训见 D19（executemany 按 450KB/行堆积） | `reports/196` §2.4；`app/core/data_quality.py` |
 | D32 | **更新后的筛选体检是全库最重的一次聚合：算完要把内存还回去。** `DuckDBStore.release_memory()`（`gc → CHECKPOINT → gc`，零等待试写锁、绝不抛、不推进 `content_epoch`）由 `app/web/main.py` 在结论落库后调用；它只降"峰后残留"（1.38 GB 私有），**不降峰值**——峰值要靠 D31 与未来的增量账本（D1 设计见 `.planning/2026-11-28-memory/audit.md`） | `reports/196` §2.4 |
 | D33 | **`update.py` 行数棘轮 `UPDATE_PY_MAX_LINES=5226` 在 HEAD 上是红的（5261 行）**，本轮把新逻辑搬进 `update_parts/financial_history.py` 后降到 5187 行、棘轮转绿。新增更新逻辑一律先想 `update_parts/`，不要靠上调上限。另：`test_update_structure.py::test_getsource_sites_match_registry` 在 HEAD 也红（`tests/regression/test_floating_blacklist_rules.py:238` 未登记），待单独处理 | `reports/196` §2.1/§4.4 |
+
+## 55. 2026-11-30 更新流水线六项修复：价格守卫降级合并 / retry 解耦 / 状态提升 / raw+qfq 门禁 / 内存配额 / lineage 流式（`reports/198`）
+
+> 起因 `reports/197`：一天跑了两轮共 214.5 分钟、两轮都记 partial、`last_success_at` 停在 11-28，日志 99.8% 是噪音，Web 进程峰值 7.4 GB。
+
+| # | 约束 | 依据 |
+|---|---|---|
+| D34 | ⚠️ **"全历史替换会丢掉本地更早的历史"不是失败，是必须降级为合并。** 源侧历史起点晚于本地最早日期时（600801 华新水泥 1994-01-03 vs 源侧 1994-12-12、600826 兰生股份、600838 上海九百），`_assert_price_full_replace_safe` 现在返回 `False` → 走 `ON CONFLICT DO UPDATE` 合并（本地老历史保留、新行照收），只有"远端行数 < 本地×0.5"与"trade_date 全空"两种**疑似坏响应**仍然 fail-closed 抛错。**只有守卫返回 True 才允许 DELETE** | `reports/198` §1.1；`app/core/update.py` |
+| D35 | ⚠️ **"有到期重试"不等于"要整轮重跑"。** 3 只股票失败曾让调度器把 66.8 分钟的完整流程又跑一遍（价格阶段把 5,429 只全部重抓）。现在 `flow.py` 有 retry-only 快路径：`retry_tasks` 非空 ∧ `new_trading_days==0` ∧ 本地价格已达目标交易日 → 只跑 `retries` + 其 `recompute_codes` 的指标重算，其余步骤 `skipped/reason=retry_only_cycle`。判据异常一律回落正常路径（只提速，不决定"要不要更新"）；`max_stocks>0` 的有界更新不吃快路径 | `reports/198` §1.2；`app/core/update_parts/flow.py` |
+| D36 | **重试补完必须提升整轮状态，否则 `last_success_at` 永远停在旧日期。** `prices` partial/failed ∧ `retries.still_failing==0 ∧ succeeded>0` → `prices.status="success"` + `status_before_retry_promotion` + `promoted_after_retry=True`，再算 `aggregate_job_status`。`last_success_at` 的唯一写点是 `app/core/auto_update.py:428`，条件恰为 `status=="success"`，不需要另加写点 | `reports/198` §1.3 |
+| D37 | ⚠️ **收盘后启动必须等 qfq，不能只看 raw。** 2026-11-30 15:38 启动时 raw 基本齐（只缺 3 只）而 **qfq 未到 5,434 只** → 全市场 qfq 滞后 → 待重算队列被 2,000 上限截断丢弃 3,431 只，指标停在旧复权价且不自愈。`auto_update_is_due()` 现在要求 raw 与 qfq 在目标交易日的覆盖率**都 ≥95%**；`retry_list` 有到期任务仍直接放行；分母为 0 / 查询异常 / **本地 ≥21:30** 三者回落 `MAX(price_daily_raw)` 旧判据（防源侧整天不发 qfq 把更新永久卡死） | `reports/198` §1.4；`app/web/main.py` |
+| D38 | **DuckDB 峰值内存是配额决定的，不是算法必需。** `duckdb_memory_limit` 8GB → **3GB**：全量 `build_data_quality_status` 峰值 7,805 → 3,525 MB（-55%），耗时 8.9 → 9.4s（+6%）；单条 lineage 查询 8GB 档 7,131 MB / 3GB 档 3,097 MB。旧注释"4GB 并发实测 OOM"来自 `executemany` 时代（D19 已修，现行写入走 pandas register + INSERT SELECT），**不能再当保留 8GB 的依据**。`update.duckdb_memory_limit` 仍 8GB（写路径未实测，另行裁定） | `reports/197` §5、`reports/198` §1.5 |
+| D39 | ⚠️ **"每次重试都打日志"是契约，不许降级；要去掉的是"原文多行 + 进程路径"。** `test_writer_connect_retry_visibility.py` 钉住 2026-11-22 静默卡 52.65s 的教训。降噪只做三件事：①子进程 `_configure_update_logging()` 也调 `silence_known_noise()`；②CLI 用 `_compact_update_report()` 把 `steps.*.results` 压成 `{count,status_counts,sample_codes}`（子进程 stdout 就是运维日志，逐股明细曾占 61%）；③`_one_line_lock_reason()` 把 DuckDB 三行锁消息切成一行、不记录持锁进程路径与 PID | `reports/197` §4、`reports/198` §1.6 |
+| D40 | **lineage 体检不许物化 2,500 万行。** `build_data_quality_status` 的 lineage 拆成 3 条流式聚合（哈希形态一次 `COUNT(*) FILTER`；orphan 用 `ANTI JOIN fetch_batch`；归档四格一趟同时取正数/空 payload 哈希集），7 个计数与旧实现逐字相等；8GB 档峰值 7,131 → 4,680 MB、3.98 → 2.92s。**3GB 档的地板是 `raw_response_archive.payload`（4.2GB BLOB、单 row group）本身**——再降只能加"payload 长度列"让体检不碰 BLOB（独立任务） | `reports/198` §1.7/§3.2；`app/core/data_quality.py` |
