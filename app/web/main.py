@@ -661,19 +661,14 @@ def _run_startup_maintenance(
     except Exception as error:
         logger.warning("运维清理失败(非致命): %s", error)
 
-    # 2026-11-28（reports/196）：更新后的筛选体检是全天最重的一次全库聚合，
-    # 实测把进程峰值工作集推到 6,775 MB，且算完之后私有内存停在 1.38 GB 不归还。
-    # 这里在结论已经落库之后把不用的内存还给系统（释放缓存只读连接 → CHECKPOINT
-    # → gc）。best-effort：拿不到写锁就静默跳过，绝不会影响上面的就绪结论。
-    try:
-        released = duck.release_memory()
-        logger.info(
-            "更新后内存归还: gc=%s 回收对象, checkpoint=%s",
-            released.get("gc_collected"),
-            "ok" if released.get("checkpoint_ok") else "skipped",
-        )
-    except Exception as error:
-        logger.debug("更新后内存归还失败(非致命): %s", error)
+    # 2026-12-01 reports/199 §1：`release_memory()` 是日志中断时刻唯一的时间嫌疑点
+    # （隔离复现正常、真实环境复现不出）；且它在本项目永远只能 `checkpoint_skipped`
+    # （Web 进程持有只读连接时拿不到写锁），实际只剩一次 `gc.collect()`，收益接近零。
+    # 为**隔离变量**先摘掉调用点，方法本身保留（`DuckDBStore.release_memory`）供
+    # 手动/CLI 使用。下次更新若日志仍中断，嫌疑即排除，可再装回。
+    import gc
+
+    gc.collect()
     return current
 
 
@@ -1128,12 +1123,17 @@ def run_server() -> None:
         format="%(asctime)s [%(levelname)s] %(name)s: %(message)s",
     )
 
-    # 已知噪音抑制（pandas SettingWithCopyWarning / httpx 请求行）。放在
-    # basicConfig 之后：它只调 logger 级别和 warnings 过滤器，不装 handler。
-    # 函数内 import 避免启动期循环导入。
-    from app.core.log_setup import silence_known_noise
+    # 已知噪音抑制（pandas SettingWithCopyWarning / httpx 请求行）+ 日志链路守护。
+    # 都放在 basicConfig 之后：前者只调 logger 级别和 warnings 过滤器、不装 handler；
+    # 后者要有 handler 装好才有"字节数有没有增长"可判。函数内 import 避免启动期循环导入。
+    from app.core.log_setup import silence_known_noise, start_log_watchdog
 
     silence_known_noise()
+
+    # reports/199 §1：stderr→start.log 这条路会静默死亡（写不进去 logging 也不报错），
+    # 每 5 分钟一行心跳 + 字节数比对，判定失效就切 data/logs/app-fallback.log 继续记。
+    # VD_LOG_DIR 与上面自动更新子进程日志（auto-update-child.log）用同一个环境变量。
+    start_log_watchdog(Path(os.environ.get("VD_LOG_DIR", "data/logs")) / "start.log")
 
     from app.core.backup.manager import recover_pending_restore
 
