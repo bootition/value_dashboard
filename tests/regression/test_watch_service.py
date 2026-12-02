@@ -262,6 +262,9 @@ def test_update_running_without_progress_fails(
         ],
     )
     age_file(env.update_log, 40, now)
+    # reports/202 §6：是否在运行以**更新锁**为准（日志缺收尾行不代表还在跑），
+    # 所以这里必须真造一把"属主活着"的锁，才是"进程在、进展没了"的现场。
+    hold_update_lock(env, pid=FAKE_PID)
     patch_probes(monkeypatch)
 
     code, report = run_json(capsys, base_args(env))
@@ -270,7 +273,10 @@ def test_update_running_without_progress_fails(
     assert code == 1
     assert observed["update-progress"] == "FAIL"
     assert observed["update-cycle"] == "OK"  # 45 分钟还没到 240 分钟上限
-    assert report["summary"]["fail"] == 1
+    # 同一现场两条判据都会响（by design）：update-progress 看"日志不动"，
+    # child-stall 看"锁还在 + 日志 mtime 停更"。两条都 FAIL 是预期的冗余。
+    assert observed["child-stall"] == "FAIL"
+    assert report["summary"]["fail"] == 2
     progress = next(item for item in report["checks"] if item["name"] == "update-progress")
     assert progress["evidence"]["threshold_min"] == 20.0
     assert progress["evidence"]["mtime_age_min"] >= 39
@@ -367,6 +373,7 @@ def test_update_cycle_over_limit_fails(
             progress_line(1, now),
         ],
     )
+    hold_update_lock(env, pid=FAKE_PID)  # 同上：锁才是"在运行"的真相
     patch_probes(monkeypatch)
 
     code, report = run_json(capsys, base_args(env))
@@ -598,3 +605,69 @@ def test_restart_uses_no_window_creationflags() -> None:
     new_console = getattr(watch_service.subprocess, "CREATE_NEW_CONSOLE", 0x00000010)
     hidden_flags = watch_service.HIDDEN_CREATIONFLAGS
     assert hidden_flags != new_console
+
+
+# ── "是否在运行"以锁为准，不认日志文案（reports/202 §6）────────────────────
+# 2026-12-02 实测的本脚本自身假红：手动跑的三轮更新把日志写到 manual-update-*.log，
+# 而 auto-update-child.log 里最后一轮在停服务时被杀、永远没有"完成"行 ——
+# update-cycle 报"已跑 33.5 分钟"，同一份报告里 child-stall 却写"更新锁不存在"。
+
+
+def _mk_options(env: FakeEnv) -> watch_service.Options:
+    return watch_service.Options(
+        health_url="http://127.0.0.1:8765/api/health",
+        health_timeout=10.0,
+        heartbeat_log=env.heartbeat_log,
+        fallback_log=env.fallback_log,
+        update_log=env.update_log,
+        watchdog_log=env.watchdog_log,
+        data_dir=env.data_dir,
+        restart_script=env.data_dir / "start.bat",
+        heartbeat_stale_min=12.0,
+        progress_stale_min=20.0,
+        child_stall_min=25.0,
+        max_cycle_min=240.0,
+        log_stall_min=15.0,
+        min_free_gb=10.0,
+        port=8765,
+        pid=None,
+        apply_fix=False,
+        write_log=False,
+        emit_json=False,
+        health_only=False,
+        watchdog_log_max_bytes=5_000_000,
+        watchdog_log_keep_lines=1000,
+    )
+
+
+def test_update_cycle_treats_missing_lock_as_finished(env: FakeEnv) -> None:
+    """日志有"开始"没"完成"，但锁不存在 → WARN（可解释），绝不是 FAIL。"""
+    now = datetime(2026, 12, 2, 20, 14, 0)
+    write_log(env.update_log, [update_start_line(35, now)])
+    options = _mk_options(env)
+    state = watch_service.read_update_state(env.update_log)
+
+    cycle = watch_service.check_update_cycle(options, now, state)
+    progress = watch_service.check_update_progress(options, now, state)
+
+    assert cycle.status == watch_service.STATUS_WARN, cycle.message
+    assert "更新锁不存在" in cycle.message
+    assert progress.status == watch_service.STATUS_OK, progress.message
+
+
+def test_update_progress_fails_only_when_lock_is_held(
+    env: FakeEnv, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """锁真的被活进程持有时，日志 30 分钟不动才算 FAIL。"""
+    now = datetime.now()
+    write_log(env.update_log, [update_start_line(35, now)])
+    age_file(env.update_log, 30, now)
+    hold_update_lock(env, pid=FAKE_PID)
+    patch_probes(monkeypatch, pid_alive=True)
+
+    options = _mk_options(env)
+    state = watch_service.read_update_state(env.update_log)
+
+    progress = watch_service.check_update_progress(options, now, state)
+    assert progress.status == watch_service.STATUS_FAIL, progress.message
+    assert "有进程但没进展" in progress.message

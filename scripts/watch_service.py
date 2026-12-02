@@ -608,6 +608,45 @@ def check_fallback_log(options: Options) -> Check:
     )
 
 
+def _lock_pid(lock_path: Path) -> int | None:
+    """从锁文件里读属主 PID（``key=value`` 格式，与 app.core.storage.update_lock 一致）。"""
+    try:
+        text = lock_path.read_text(encoding="ascii", errors="replace")
+    except OSError:
+        return None
+    for line in text.splitlines():
+        key, _, value = line.partition("=")
+        if key.strip() == "pid":
+            try:
+                return int(value.strip())
+            except ValueError:
+                return None
+    return None
+
+
+def _lock_truth(options: Options) -> tuple[bool, int | None]:
+    """更新锁是否真的被**活进程**持有 —— 这是"是否在跑"的唯一真相。
+
+    2026-12-02 实测（本脚本自身的假红）：我手动跑的三轮更新把日志写到
+    ``manual-update-*.log``，而 ``auto-update-child.log`` 里最后一轮
+    （19:39:42 起）在停服务时被杀掉、**永远不会有"完成"那一行** —— 于是
+    `update-cycle` 认为"已跑 33.5 分钟"，同一份报告里 `child-stall` 却写着
+    "更新锁不存在"。日志文案会残缺（进程被强杀时来不及写收尾），**锁不会**。
+    所以：所有"是否在运行"的判断都以锁为准，日志只用于判断"进展/耗时"。
+
+    注意：这里**只 stat + 读 pid 文本 + 问进程是否存在**，绝不打开 DuckDB
+    （更新期间打开会撞锁、还可能把只读句柄挂住）。
+    """
+    for name in (".value-dashboard.update.lock", ".duckdb.write.lock"):
+        lock_path = options.data_dir / name
+        if not lock_path.exists():
+            continue
+        pid = _lock_pid(lock_path)
+        if pid is not None and process_exists(pid):
+            return True, pid
+    return False, None
+
+
 def check_update_cycle(options: Options, now: datetime, state: UpdateState) -> Check:
     evidence = state.to_evidence()
     evidence["max_cycle_min"] = options.max_cycle_min
@@ -630,11 +669,34 @@ def check_update_cycle(options: Options, now: datetime, state: UpdateState) -> C
                 evidence,
             )
         return Check("update-cycle", STATUS_OK, "未运行（日志里没有完整的更新周期记录）", evidence)
+    locked, lock_pid = _lock_truth(options)
+    evidence["lock_active"] = locked
+    evidence["lock_pid"] = lock_pid
+    if not locked:
+        # 日志里有"开始"却没有"完成"，但**没有更新锁** → 那轮已经死了（被强杀/崩溃），
+        # 不是"还在跑"。最多算一条可解释的 WARN（收尾行缺失）。
+        elapsed_since_start = (
+            minutes_since(state.start_at, now) if state.start_at is not None else None
+        )
+        evidence["unfinished_start_min"] = (
+            None if elapsed_since_start is None else round(elapsed_since_start, 1)
+        )
+        return Check(
+            "update-cycle",
+            STATUS_WARN,
+            "日志里有一轮没有收尾记录，但**更新锁不存在** → 视为已结束（被强杀/崩溃）"
+            + (
+                f"；该轮开始于 {elapsed_since_start:.1f} 分钟前"
+                if elapsed_since_start is not None
+                else ""
+            ),
+            evidence,
+        )
     if state.start_at is None:
         return Check(
             "update-cycle",
             STATUS_FAIL,
-            "更新处于运行中，但开始时间解析不出来（日志行格式变了？）",
+            "更新锁存在，但日志里的开始时间解析不出来（日志行格式变了？）",
             evidence,
         )
     elapsed = minutes_since(state.start_at, now)
@@ -669,8 +731,16 @@ def check_update_progress(options: Options, now: datetime, state: UpdateState) -
     age_min = minutes_since(mtime, now)
     evidence["log_mtime"] = format_dt(mtime)
     evidence["mtime_age_min"] = round(age_min, 1)
-    if not state.running:
-        return Check("update-progress", STATUS_OK, "更新未在运行，跳过", evidence)
+    # 是否在运行以**锁**为准（日志缺收尾行不代表还在跑，见 _lock_truth 的注释）。
+    locked, _lock_pid = _lock_truth(options)
+    evidence["lock_active"] = locked
+    if not locked:
+        return Check(
+            "update-progress",
+            STATUS_OK,
+            "更新未在运行（无更新锁），跳过",
+            evidence,
+        )
     if age_min > options.progress_stale_min:
         return Check(
             "update-progress",
