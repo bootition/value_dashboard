@@ -12,6 +12,8 @@ from __future__ import annotations
 import json
 import logging
 import logging.handlers
+import os
+import re
 import threading
 import time
 import warnings
@@ -24,6 +26,18 @@ import pytest
 from app.core.log_setup import open_child_log, silence_known_noise
 
 _PANDAS_COPY_MESSAGE = r"A value is being set on a copy of a slice"
+
+#: 心跳与外部守护（``scripts/watch_service.py``）的契约：行内必须有 ``[heartbeat]``
+#: 前缀与 ``pid=<数字>``；``seq=`` / ``at=`` 是本项目自己的判活唯一标记。
+_HEARTBEAT_LINE_RE = re.compile(
+    r"\[heartbeat\] pid=(\d+) seq=(\d+) at=(\S+) threads=(\d+) 运行中"
+)
+
+#: 外部守护的行首时间戳正则（与 ``scripts/watch_service.py::LOG_TIMESTAMP_RE`` 同源）。
+_EXTERNAL_TIMESTAMP_RE = re.compile(r"^(\d{4}-\d{2}-\d{2} \d{2}:\d{2}:\d{2})(?:[.,]\d{1,6})?")
+
+#: 外部守护取进程号的正则（与 ``scripts/watch_service.py::HEARTBEAT_PID_RE`` 同源）。
+_EXTERNAL_PID_RE = re.compile(r"pid=(\d+)")
 
 
 def test_open_child_log_appends_without_rotation_under_limit(tmp_path: Path) -> None:
@@ -319,10 +333,11 @@ def test_cli_echoes_compacted_report(
 
 
 class _NoFlushFileHandler(logging.Handler):
-    """故意不 flush 的 handler：模拟"字节还压在缓冲里、文件大小没变"。
+    """故意不 flush 的 handler：模拟"字节还压在缓冲里、文件里还读不到"。
 
-    守护线程的判据是**文件字节数**，所以它必须在心跳之后显式 flush；少了那一步，
-    正常链路也会被误判成已死。这个 handler 让"flush 有没有做"变成可观测的差异。
+    守护线程的判据是**回读主日志末尾找本轮 seq 标记**，所以它必须在心跳之后显式
+    flush；少了那一步，正常链路也会被误判成已死。这个 handler 让"flush 有没有做"
+    变成可观测的差异。
     """
 
     def __init__(self, path: Path) -> None:
@@ -340,6 +355,24 @@ class _NoFlushFileHandler(logging.Handler):
             self.stream.close()
         finally:
             super().close()
+
+
+class _BlackholeHandler(logging.Handler):
+    """写入即丢弃：模拟"handler 还在、日志却一个字节都没进 start.log"。
+
+    刻意不碰任何文件——判活回读因此走 ``内容未落盘``（文件读得到、没有本轮心跳），
+    而不是 ``判活回读失败``（文件读不到）。
+    """
+
+    def __init__(self) -> None:
+        super().__init__()
+        self.seen = 0
+
+    def emit(self, record: logging.LogRecord) -> None:
+        self.seen += 1  # 收下就丢，绝不落盘
+
+    def flush(self) -> None:  # 黑洞没有缓冲可刷
+        return None
 
 
 class _RootLogSink:
@@ -426,30 +459,66 @@ def test_watchdog_heartbeat_lands_in_start_log(
     text = _read(start_log)
     assert text.count("[heartbeat]") >= 2, text
     assert "pid=" in text and "threads=" in text
+    # 新心跳必须带单调序号 + 时间戳：回读判活找的就是这个唯一标记。
+    assert "seq=" in text and "at=" in text, text
+    assert _HEARTBEAT_LINE_RE.search(text), f"心跳格式不合契约：{text}"
+    seqs = [int(found) for found in re.findall(r"seq=(\d+)", text)]
+    assert seqs == sorted(seqs) and len(set(seqs)) == len(seqs), f"seq 必须单调递增：{seqs}"
     # 链路是活的：绝不该装兜底 handler，更不该报警。
     assert not (tmp_path / "app-fallback.log").exists()
     assert "[日志链路失效]" not in text
 
 
-def test_watchdog_switches_to_fallback_when_start_log_stops_growing(
-    tmp_path: Path, log_env: tuple[ModuleType, _RootLogSink], monkeypatch: pytest.MonkeyPatch
+def test_watchdog_does_not_false_alarm_when_size_is_stale(
+    tmp_path: Path,
+    log_env: tuple[ModuleType, _RootLogSink],
+    monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    """判据 2：``after <= before`` → 装兜底 ``RotatingFileHandler`` 并立刻报警。
+    """判据 2（2026-12-02 17:27:28 误报的复现）：**尺寸卡死但内容正常 → 不许报警**。
 
-    用固定字节数模拟"stderr 写进去也不见长"，就是 §1 的现场：句柄还占着、服务还
-    在响应，但 ``start.log`` 75 分钟 0 字节。
+    现场：pid=140600 的心跳明明写进了 ``start.log``，``stat().st_size`` 却在前后两次
+    读里都是 4329755，旧判据（``after <= before``）因此装了一次摘不掉的兜底 handler，
+    之后每条日志双写 ``start.log`` + ``app-fallback.log``。这里把尺寸固定成那个数字、
+    让链路真的健康：判活改看内容之后必须一声不响。
     """
     log_setup, sink = log_env
     start_log = tmp_path / "start.log"
-    sink.file_sink(start_log)
-    monkeypatch.setattr(log_setup, "_current_log_size", lambda _path: 4096)
+    sink.attach(_NoFlushFileHandler(start_log))
+    monkeypatch.setattr(log_setup, "_current_log_size", lambda _path: 4329755)
+
+    log_setup.start_log_watchdog(start_log, interval=0.05, grace=0.0)
+
+    assert _wait_until(lambda: _read(start_log).count("[heartbeat]") >= 3), "心跳必须落盘"
+    time.sleep(0.2)  # 多跑几轮：任何一轮误判都会留下痕迹
+    log_setup._stop_log_watchdog()
+
+    text = _read(start_log)
+    assert text.count("[heartbeat]") >= 3, text
+    assert "[日志链路失效]" not in text, "尺寸不是证据：内容在，就不许报警"
+    assert log_setup._watchdog_fallback_handler is None, "误报一次就会装上一个摘不掉的兜底"
+    assert not (tmp_path / "app-fallback.log").exists(), text
+
+
+def test_watchdog_flags_dead_link_when_heartbeat_never_lands(
+    tmp_path: Path, log_env: tuple[ModuleType, _RootLogSink]
+) -> None:
+    """判据 3：真失效（``内容未落盘``）→ 装兜底 ``RotatingFileHandler`` 并立刻报警。
+
+    root 上只挂一个"写入即丢弃"的黑洞 handler，``start.log`` 里先放几行旧内容：
+    文件读得到、却永远不会有本轮 seq —— 就是 §1 的现场（句柄还占着、服务还在
+    响应，但日志 75 分钟 0 字节）。
+    """
+    log_setup, sink = log_env
+    start_log = tmp_path / "start.log"
+    start_log.write_text("旧内容：链路失效之前的心跳\n", encoding="utf-8")
+    sink.attach(_BlackholeHandler())
     fallback = tmp_path / "app-fallback.log"
 
-    log_setup.start_log_watchdog(start_log, interval=0.05, fallback_path=fallback)
+    log_setup.start_log_watchdog(
+        start_log, interval=0.05, grace=0.0, fallback_path=fallback
+    )
 
-    assert _wait_until(
-        lambda: "[日志链路失效]" in _read(fallback)
-    ), "链路失效必须立刻报 [日志链路失效]"
+    assert _wait_until(lambda: "[日志链路失效]" in _read(fallback)), "必须立刻报失效"
     # 线程继续跑：后续心跳由 fallback handler 落盘（而不是线程退出）。
     assert _wait_until(lambda: _read(fallback).count("[heartbeat]") >= 2)
 
@@ -463,14 +532,136 @@ def test_watchdog_switches_to_fallback_when_start_log_stops_growing(
     assert rotating[0].maxBytes == 20 * 1024 * 1024
     assert rotating[0].backupCount == 2
     assert "%(asctime)s" in getattr(rotating[0].formatter, "_fmt", ""), "要用项目统一格式"
+    assert log_setup._watchdog_fallback_handler is not None, "失效期间兜底必须挂着"
 
     log_setup._stop_log_watchdog()
     text = _read(fallback)
     assert "[日志链路失效]" in text
-    assert "before=4096 after=4096" in text, text
+    # 两种死法的文案必须分得开：这里是"文件读得到但本轮心跳没进去"。
+    assert "内容未落盘" in text, text
+    assert "判活回读失败" not in text, text
+    assert "seq=" in text and "KB 两次回读" in text, text
+    # 尺寸只剩参考价值：出现过但不能当判据（这里 start.log 一个字节都没变）。
+    assert "尺寸仅参考" in text, text
     assert "app-fallback.log" in text
     # 30 分钟内不重复刷屏：首报只允许出现一次。
     assert text.count("[日志链路失效]") == 1, text
+
+
+def test_watchdog_reports_readback_failure_when_log_file_is_unreadable(
+    tmp_path: Path, log_env: tuple[ModuleType, _RootLogSink]
+) -> None:
+    """判据 3b：回读本身失败（文件不存在）→ 也按失效处理，但文案是 ``判活回读失败``。
+
+    与 ``内容未落盘`` 的区别就是现场诊断的全部：一个说明"日志文件根本读不到"
+    （路径被删 / 权限变了 / 盘掉了），另一个说明"文件在、链路没把字节写进去"。
+    """
+    log_setup, _sink = log_env
+    missing = tmp_path / "脱链" / "start.log"  # 目录都不存在 → open() 直接抛 OSError
+    fallback = tmp_path / "app-fallback.log"
+
+    log_setup.start_log_watchdog(
+        missing, interval=0.05, grace=0.0, fallback_path=fallback
+    )
+
+    assert _wait_until(lambda: "[日志链路失效]" in _read(fallback))
+    log_setup._stop_log_watchdog()
+
+    text = _read(fallback)
+    assert "判活回读失败" in text, text
+    assert "内容未落盘" not in text, text
+    assert "FileNotFoundError" in text, "回读异常的类型要留在现场证据里"
+
+
+def test_watchdog_recovers_and_uninstalls_fallback_handler(
+    tmp_path: Path, log_env: tuple[ModuleType, _RootLogSink]
+) -> None:
+    """判据 4：失效装兜底 → 链路恢复 → 摘掉兜底 + 记 ``[日志链路恢复]`` 进主日志。
+
+    这条钉的是 2026-12-02 的第二个后果：兜底 handler 装上就再也摘不掉，此后每条
+    日志双写两份、磁盘翻倍，外部守护 ``scripts/watch_service.py`` 也一直 WARN
+    ``app-fallback.log`` 存在。
+    """
+    log_setup, sink = log_env
+    start_log = tmp_path / "start.log"
+    start_log.write_text("旧内容：链路还没恢复\n", encoding="utf-8")
+    blackhole = sink.attach(_BlackholeHandler())
+    fallback = tmp_path / "app-fallback.log"
+    root = logging.getLogger()
+
+    log_setup.start_log_watchdog(
+        start_log, interval=0.05, grace=0.0, fallback_path=fallback
+    )
+    assert _wait_until(lambda: "[日志链路失效]" in _read(fallback)), "先得真的失效"
+    assert _wait_until(lambda: _read(fallback).count("[heartbeat]") >= 2)
+
+    # 恢复链路：摘掉黑洞，把 root 指回真正的 start.log。
+    root.removeHandler(blackhole)
+    sink.attached.remove(blackhole)
+    blackhole.close()
+    sink.file_sink(start_log)
+
+    assert _wait_until(lambda: "[日志链路恢复]" in _read(start_log)), "恢复必须被报出来"
+    beats_at_recovery = _read(start_log).count("[heartbeat]")
+    assert _wait_until(
+        lambda: _read(start_log).count("[heartbeat]") >= beats_at_recovery + 2
+    ), "恢复后心跳必须继续落主日志"
+
+    # 兜底 handler：模块级标志清空 + 真的从 root 摘掉了。
+    assert log_setup._watchdog_fallback_handler is None, "模块级标志必须清空"
+    still_attached = [
+        handler
+        for handler in root.handlers
+        if isinstance(handler, logging.handlers.RotatingFileHandler)
+        and Path(handler.baseFilename).name == "app-fallback.log"
+    ]
+    assert not still_attached, "兜底 handler 必须 root.removeHandler + close()"
+
+    # 恢复消息只进主日志；恢复之后兜底文件不再增长（不重复写两份）。
+    assert _read(start_log).count("[日志链路恢复]") == 1, _read(start_log)
+    assert "[日志链路恢复]" not in _read(fallback), "恢复消息不许再进兜底文件"
+    snapshot = _read(fallback)
+    time.sleep(0.2)
+    assert _read(fallback) == snapshot, "恢复后不许再往兜底文件写"
+    log_setup._stop_log_watchdog()
+
+
+def test_watchdog_treats_content_landing_within_grace_as_healthy(
+    tmp_path: Path,
+    log_env: tuple[ModuleType, _RootLogSink],
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """判据 5：第一次回读读不到、``grace`` 后第二次读到 → 健康，**不许误报**。
+
+    这就是"单次读空不足以判死"的那半秒：NTFS 上刚 flush 完、另开句柄按路径读，
+    第一次可能看不到刚写的那一页。给 ``_read_log_tail`` 装一层"首读返回空"的壳。
+    """
+    log_setup, sink = log_env
+    start_log = tmp_path / "start.log"
+    sink.file_sink(start_log)
+    real_read_tail = log_setup._read_log_tail
+    reads = {"count": 0, "empty": 0}
+
+    def first_read_goes_empty(path: Path, *, max_bytes: int) -> str:
+        reads["count"] += 1
+        if reads["count"] == 1:  # 只让**第一轮的第一读**读空
+            reads["empty"] += 1
+            return ""
+        return real_read_tail(path, max_bytes=max_bytes)
+
+    monkeypatch.setattr(log_setup, "_read_log_tail", first_read_goes_empty)
+
+    log_setup.start_log_watchdog(start_log, interval=0.05, grace=0.15)
+
+    assert _wait_until(lambda: _read(start_log).count("[heartbeat]") >= 3), _read(start_log)
+    log_setup._stop_log_watchdog()
+
+    text = _read(start_log)
+    assert reads["empty"] == 1, "第一次回读必须真的读到空（否则这条用例没测到 grace）"
+    assert reads["count"] >= 2, "读空之后必须再读一次"
+    assert "[日志链路失效]" not in text, text
+    assert log_setup._watchdog_fallback_handler is None
+    assert not (tmp_path / "app-fallback.log").exists(), "grace 内落盘不许装兜底"
 
 
 def test_watchdog_repeats_unrecovered_notice_only_after_interval(
@@ -479,16 +670,19 @@ def test_watchdog_repeats_unrecovered_notice_only_after_interval(
     """链路一直不恢复：``[日志链路失效]`` 只报一次，之后只再报"仍未恢复"。
 
     生产间隔是 30 分钟（``_UNRECOVERED_NOTICE_INTERVAL``），这里压到 0.05s 证明
-    复报路径存在、且首报不会被心跳每轮刷屏。
+    复报路径存在、且首报不会被心跳每轮刷屏。失效用黑洞 handler 造（内容判据），
+    不再靠尺寸。
     """
     log_setup, sink = log_env
     start_log = tmp_path / "start.log"
-    sink.file_sink(start_log)
-    monkeypatch.setattr(log_setup, "_current_log_size", lambda _path: 1234)
+    start_log.write_text("旧内容：链路还没恢复\n", encoding="utf-8")
+    sink.attach(_BlackholeHandler())
     monkeypatch.setattr(log_setup, "_UNRECOVERED_NOTICE_INTERVAL", 0.05)
     fallback = tmp_path / "app-fallback.log"
 
-    log_setup.start_log_watchdog(start_log, interval=0.05, fallback_path=fallback)
+    log_setup.start_log_watchdog(
+        start_log, interval=0.05, grace=0.0, fallback_path=fallback
+    )
 
     assert _wait_until(lambda: "[日志链路仍未恢复]" in _read(fallback))
     log_setup._stop_log_watchdog()
@@ -498,10 +692,93 @@ def test_watchdog_repeats_unrecovered_notice_only_after_interval(
     assert text.count("[日志链路仍未恢复]") >= 1, text
 
 
+def test_heartbeat_line_still_matches_external_watchdog_contract() -> None:
+    """改版后的心跳仍要过外部守护 ``scripts/watch_service.py`` 的三条正则。
+
+    契约：行含 ``[heartbeat]``、行首是 ``YYYY-MM-DD HH:MM:SS``（``LOG_TIMESTAMP_RE``）、
+    行内有 ``pid=(\\d+)``（``HEARTBEAT_PID_RE``）。改文案时这条用例先红。
+    """
+    from app.core.log_setup import _LOG_FORMAT, _build_heartbeat
+
+    message, marker = _build_heartbeat(42)
+    assert marker in message, "回读要找的标记必须原样出现在心跳行里"
+    assert marker.startswith("seq=42 at="), marker
+
+    record = logging.LogRecord(
+        name="app.core.log_setup",
+        level=logging.INFO,
+        pathname=__file__,
+        lineno=1,
+        msg=message,
+        args=(),
+        exc_info=None,
+    )
+    line = logging.Formatter(_LOG_FORMAT).format(record)  # 生产 basicConfig 的那份格式
+
+    assert "[heartbeat]" in line, line
+    assert _EXTERNAL_TIMESTAMP_RE.match(line) is not None, line
+    pid_match = _EXTERNAL_PID_RE.search(line)
+    assert pid_match is not None, line
+    assert int(pid_match.group(1)) == os.getpid(), line
+    assert _HEARTBEAT_LINE_RE.search(line) is not None, line
+
+
+def test_probe_heartbeat_ignores_stale_seq_from_previous_process(tmp_path: Path) -> None:
+    """历史行里的同号 ``seq`` 不算数：标记必须连 ``at=`` 时间戳一起比。
+
+    主日志跨进程共用，重启后 ``seq`` 从 1 重新数；只找 ``seq=1`` 就会被上一轮
+    进程留下的旧行骗成"链路健康"——那正是这次要消灭的误判类型。
+    """
+    from app.core.log_setup import _probe_heartbeat
+
+    log_path = tmp_path / "start.log"
+    log_path.write_text(
+        "[heartbeat] pid=999 seq=1 at=2026-12-01T22:59:38.000000+08:00 threads=3 运行中\n",
+        encoding="utf-8",
+    )
+    stale_marker = "seq=1 at=2026-12-01T22:59:38.000000+08:00"
+    fresh_marker = "seq=1 at=2026-12-02T17:27:28.123456+08:00"
+
+    assert _probe_heartbeat(log_path, stale_marker, grace=0.0) == (True, "", "")
+    healthy, reason, _detail = _probe_heartbeat(log_path, fresh_marker, grace=0.0)
+    assert healthy is False
+    assert reason == "内容未落盘"
+
+
+def test_fallback_handler_install_and_uninstall_are_idempotent(tmp_path: Path) -> None:
+    """兜底 handler：重复安装不叠加；卸载走 removeHandler + close()，且可重复调用。"""
+    import app.core.log_setup as log_setup
+
+    log_setup._stop_log_watchdog()
+    root = logging.getLogger()
+    fallback = tmp_path / "app-fallback.log"
+    try:
+        assert log_setup._install_fallback_handler(fallback) == "installed"
+        handler = log_setup._watchdog_fallback_handler
+        assert handler is not None
+        assert log_setup._install_fallback_handler(fallback) == "present"
+        assert log_setup._install_fallback_handler(fallback) == "present"
+        installed = [
+            item
+            for item in root.handlers
+            if isinstance(item, logging.handlers.RotatingFileHandler)
+            and Path(item.baseFilename) == fallback.resolve()
+        ]
+        assert installed == [handler], "重复安装不许叠加 handler"
+
+        assert log_setup._uninstall_fallback_handler() is True
+        assert handler not in root.handlers, "必须 root.removeHandler(h)"
+        assert handler._closed is True, "必须 h.close()（否则漏句柄、兜底文件被锁）"
+        assert log_setup._watchdog_fallback_handler is None, "模块级标志必须清空"
+        assert log_setup._uninstall_fallback_handler() is False, "重复卸载必须是幂等空操作"
+    finally:
+        log_setup._stop_log_watchdog()
+
+
 def test_start_log_watchdog_is_idempotent(
     tmp_path: Path, log_env: tuple[ModuleType, _RootLogSink]
 ) -> None:
-    """判据 3：连调三次只起 1 个线程（模块级标志 + 锁，线程名唯一）。"""
+    """判据 6：连调三次只起 1 个线程（模块级标志 + 锁，线程名唯一）。"""
     log_setup, sink = log_env
     start_log = tmp_path / "start.log"
     sink.file_sink(start_log)
@@ -523,13 +800,13 @@ def test_start_log_watchdog_is_idempotent(
 def test_start_log_watchdog_never_raises_on_missing_directory(
     tmp_path: Path, log_env: tuple[ModuleType, _RootLogSink]
 ) -> None:
-    """判据 4：``start_log_path`` 指向不存在的深目录时，函数本身不抛、线程也不死。"""
+    """判据 7：``start_log_path`` 指向不存在的深目录时，函数本身不抛、线程也不死。"""
     log_setup, _sink = log_env
     missing = tmp_path / "no" / "such" / "deep" / "start.log"
 
-    log_setup.start_log_watchdog(missing, interval=0.05)  # 不许抛
+    log_setup.start_log_watchdog(missing, interval=0.05, grace=0.0)  # 不许抛
 
     thread = log_setup._watchdog_thread
     assert thread is not None
-    time.sleep(0.3)  # 够跑好几轮：每轮都要 stat 一个不存在的文件（走 OSError 分支）
+    time.sleep(0.3)  # 够跑好几轮：每轮回读都抛 OSError（走"判活回读失败"分支）
     assert thread.is_alive(), "异常必须被内部吞掉，线程绝不能死"

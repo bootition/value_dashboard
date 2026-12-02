@@ -16,6 +16,7 @@ import os
 import threading
 import time
 import warnings
+from datetime import datetime
 from pathlib import Path
 from typing import TextIO
 
@@ -139,6 +140,24 @@ _UNRECOVERED_NOTICE_INTERVAL = 30 * 60
 #: 守护线程名：事故现场靠 ``threading.enumerate()`` 认人，必须稳定。
 _WATCHDOG_THREAD_NAME = "vd-log-watchdog"
 
+#: 判活回读的窗口：只看主日志**末尾 256 KB**。心跳一行约 120 字节，256 KB 覆盖约
+#: 2000 行，足够覆盖"刚写完立刻读"的距离；主日志动辄几十 MB，绝不整文件读。
+_WATCHDOG_READBACK_BYTES = 256 * 1024
+
+#: 第一次回读没看到本轮标记时，再等多久重读一次（秒）。NTFS 上"刚 flush 完、
+#: 另开句柄按路径读"偶尔看不到刚写的那一页，单次读空不足以判死。
+_WATCHDOG_GRACE_SECONDS = 1.0
+
+#: 判死的两种理由，报警文案必须能分辨是"文件读不到"还是"文件里没有本轮心跳"
+#: （2026-12-02 误报复盘：只有一句"不再增长"分不清是链路死了还是读了别人的缓存）。
+_DEAD_REASON_READ_FAILED = "判活回读失败"
+_DEAD_REASON_NO_CONTENT = "内容未落盘"
+
+#: 心跳前缀：``scripts/watch_service.py`` 按 ``"[heartbeat]"`` 找行、按行首
+#: ``YYYY-MM-DD HH:MM:SS`` 解时间戳、按 ``pid=(\d+)`` 取进程号。前缀与 ``pid=``
+#: 是与外部守护的契约，改了就判"应用内日志守护没在跑"。
+_HEARTBEAT_PREFIX = "[heartbeat]"
+
 # 守护线程的模块级状态，全部由 ``_watchdog_lock`` 保护：
 # - ``_watchdog_thread``：线程对象，非空且 alive 就说明"已经启动过"（幂等判据）；
 # - ``_watchdog_stop``：本轮停止信号（每轮新建，避免上一轮的 set 状态漏到下一轮）；
@@ -152,11 +171,15 @@ _watchdog_last_notice: float | None = None
 
 
 def _current_log_size(path: Path) -> int:
-    """``path`` 当前字节数；文件不存在/读不到一律按 0 处理。
+    """``path`` 当前字节数；文件不存在/读不到一律按 0 处理（**仅作 debug 参考**）。
 
-    守护线程只判断"这一轮心跳有没有让它变大"，所以"不存在"与"空文件"不必区分
-    ——两者都等于"stderr 这条链路没把字节落到磁盘上"。``OSError`` 也吞掉：文件
-    被移走、权限变化本身就是链路故障的表现，不能让它把线程打挂。
+    2026-12-02 17:27:28 生产实测（pid=140600）：``stat().st_size`` 读"另一个进程
+    （cmd.exe 的 ``2>>`` 追加句柄）"写过的文件会滞后一拍 —— 心跳明明落了盘，
+    ``before`` 与 ``after`` 却都是 4329755，于是误判一次 ``[日志链路失效]``、
+    装了摘不掉的兜底 handler。**尺寸不是证据、内容才是**：判活只看
+    ``_probe_heartbeat`` 的回读结果；这个函数现在仅用于在报警里附一行参考尺寸，
+    不参与任何判定。``OSError`` 仍吞掉（文件被移走/权限变化本身就是故障表现，
+    不能让它把线程打挂）。
     """
     try:
         return path.stat().st_size
@@ -167,9 +190,9 @@ def _current_log_size(path: Path) -> int:
 def _flush_root_handlers() -> None:
     """逐个 flush root 上的 handler，**每个都单独 try/except**。
 
-    判据是"文件字节数有没有增长"，而 ``StreamHandler`` 写 stderr 时是带缓冲的：
-    "``logger.info()`` 返回了"不等于"字节已经落盘"。心跳之后不显式 flush，正常的
-    链路也会被误判成已死，所以这一步是判据的组成部分，不是可选优化。
+    判据是"主日志末尾能不能回读到本轮标记"，而 ``StreamHandler`` 写 stderr 时是
+    带缓冲的："``logger.info()`` 返回了"不等于"字节已经落盘"。心跳之后不显式
+    flush，正常链路也会被误判成已死，所以这一步是判据的组成部分，不是可选优化。
     """
     for handler in list(logging.getLogger().handlers):
         try:
@@ -178,16 +201,119 @@ def _flush_root_handlers() -> None:
             logger.debug("flush 日志 handler 失败(已忽略): %s", error)
 
 
+def _read_log_tail(path: Path, *, max_bytes: int) -> str:
+    """回读 ``path`` 末尾 ``max_bytes`` 字节并按 UTF-8 解码。
+
+    ``OSError``（文件不存在 / 被独占 / 权限变了）**故意不吞**：调用方要靠它把
+    "读不到文件"（``判活回读失败``）与"文件读得到但没有本轮心跳"（``内容未落盘``）
+    分成两种文案。截断点可能落在多字节字符中间，``errors="replace"`` 兜住即可
+    —— 判活只找 ASCII 标记，坏掉的那个字符不影响结论。
+    """
+    limit = max(int(max_bytes), 1)
+    with path.open("rb") as handle:
+        handle.seek(0, os.SEEK_END)
+        size = handle.tell()
+        handle.seek(max(0, size - limit))
+        raw = handle.read()
+    return raw.decode("utf-8", errors="replace")
+
+
+def _build_heartbeat(seq: int) -> tuple[str, str]:
+    """生成一轮心跳：``(整行文案, 本轮唯一标记)``。
+
+    格式（``[heartbeat]`` 前缀与 ``pid=`` 是与外部守护
+    ``scripts/watch_service.py`` 的契约，不许改）::
+
+        [heartbeat] pid=140600 seq=42 at=2026-12-02T17:27:28.123456+08:00 threads=12 运行中
+
+    ``seq`` 每轮 +1（单调），``at=`` 是本轮时间戳；两者拼成
+    ``seq=42 at=2026-12-02T17:27:28.123456+08:00`` 作为回读要找的**唯一标记**：
+    只找 ``seq=42`` 会被 ``seq=420`` 或上一个进程的同号 seq 骗过去，必须连 ``at=``
+    一起比。
+    """
+    stamp = datetime.now().astimezone().isoformat()
+    marker = f"seq={int(seq)} at={stamp}"
+    message = (
+        f"{_HEARTBEAT_PREFIX} pid={os.getpid()} {marker} "
+        f"threads={threading.active_count()} 运行中"
+    )
+    return message, marker
+
+
+def _wait_grace(grace: float, stop_event: threading.Event | None = None) -> None:
+    """两次回读之间等一等；等的是 ``stop_event``，停线程时不必干等满 ``grace``。"""
+    try:
+        seconds = float(grace)
+    except (TypeError, ValueError):
+        seconds = 0.0
+    if not seconds > 0:  # NaN / 0 / 负数都等于"不等待"
+        return
+    if stop_event is not None:
+        stop_event.wait(seconds)
+    else:
+        time.sleep(seconds)
+
+
+def _probe_heartbeat(
+    log_path: Path,
+    marker: str,
+    *,
+    readback_bytes: int = _WATCHDOG_READBACK_BYTES,
+    grace: float = _WATCHDOG_GRACE_SECONDS,
+    stop_event: threading.Event | None = None,
+) -> tuple[bool, str, str]:
+    """回读 ``log_path`` 末尾，判定**本轮**心跳是否真的落盘。
+
+    返回 ``(healthy, reason, detail)``：
+
+    - ``(True, "", "")``：两次回读里至少一次看到了本轮标记 → 链路健康；
+    - ``(False, "判活回读失败", "<异常文案>")``：最后一次回读仍读不动；
+    - ``(False, "内容未落盘", "")``：文件读得到，但两次都没有本轮标记。
+
+    第一次没看到时等 ``grace`` 秒再读一次（默认 1.0s），**两次都不含**才判死 ——
+    这正是 2026-12-02 那次误报的解药：单次读空既可能是链路真死了，也可能只是
+    "刚写的那一页还没被另一个句柄看见"，重读一次就能把两者分开。
+    """
+    detail = ""
+    for attempt in range(2):
+        if attempt:
+            _wait_grace(grace, stop_event)
+        try:
+            tail = _read_log_tail(log_path, max_bytes=readback_bytes)
+        except OSError as error:
+            detail = f"{type(error).__name__}: {error}"
+            continue
+        if marker in tail:
+            return True, "", ""
+        detail = ""
+    if detail:
+        return False, _DEAD_REASON_READ_FAILED, detail
+    return False, _DEAD_REASON_NO_CONTENT, ""
+
+
 def _install_fallback_handler(fallback_path: Path) -> str:
-    """把兜底的 ``RotatingFileHandler`` 装到 **root logger**（只装一次）。
+    """把兜底的 ``RotatingFileHandler`` 装到 **root logger**（**幂等：绝不叠加**）。
 
     返回三种结果，调用方据此决定报警措辞：``"installed"``（本次装上了）、
-    ``"present"``（之前已经装过）、``"failed"``（装不上，下一轮心跳再试）。
+    ``"present"``（之前已经装过且仍挂在 root 上）、``"failed"``（装不上，下一轮
+    心跳再试）。
+
+    幂等判据是"模块级引用非空 **且** 那个 handler 还在 root.handlers 里"：只查引用
+    会被"别人把它摘掉了"骗过去，导致 root 上其实没有兜底、日志照样丢。
     """
     global _watchdog_fallback_handler
     with _watchdog_lock:
-        if _watchdog_fallback_handler is not None:
-            return "present"
+        existing = _watchdog_fallback_handler
+        if existing is not None:
+            root = logging.getLogger()
+            if existing in root.handlers:
+                return "present"
+            # 已被别人从 root 摘掉：别当"已装"，关掉旧句柄后重装一份。
+            _watchdog_fallback_handler = None
+            try:
+                existing.close()
+            except Exception as error:  # 关不掉也只是句柄泄漏，不能外抛
+                logger.debug("关闭残留兜底日志 handler 失败(已忽略): %s", error)
         try:
             fallback_path.parent.mkdir(parents=True, exist_ok=True)
             handler = logging.handlers.RotatingFileHandler(
@@ -205,13 +331,70 @@ def _install_fallback_handler(fallback_path: Path) -> str:
         return "installed"
 
 
+def _uninstall_fallback_handler() -> bool:
+    """把兜底 handler 从 root **摘掉并关闭**；没装过返回 False（幂等）。
+
+    ``removeHandler`` 与 ``close()`` 必须成对：只摘不关会漏文件句柄（Windows 上
+    临时目录删不掉、兜底文件被锁）；只关不摘会让 root 继续持有一个已关闭的
+    handler，后续每条日志都会在它身上抛 "I/O operation on closed file"
+    —— 在 logging 内部被吞成 "--- Logging error ---" 噪音。
+
+    这个函数是"恢复后卸载兜底"的唯一出口，``_stop_log_watchdog`` 也复用它。
+    """
+    global _watchdog_fallback_handler
+    with _watchdog_lock:
+        handler = _watchdog_fallback_handler
+        _watchdog_fallback_handler = None
+    if handler is None:
+        return False
+    try:
+        logging.getLogger().removeHandler(handler)
+    except Exception as error:  # 摘不掉也要继续关句柄，绝不影响主服务
+        logger.debug("摘除兜底日志 handler 失败(已忽略): %s", error)
+    try:
+        handler.close()
+    except Exception as error:
+        logger.debug("关闭兜底日志 handler 失败(已忽略): %s", error)
+    return True
+
+
+def _mark_link_recovered(fallback_path: Path) -> None:
+    """链路恢复：**先**摘兜底 handler，**再**把 ``[日志链路恢复]`` 写进主日志。
+
+    顺序是硬要求：反过来的话这条恢复消息会同时落进 ``start.log`` 与
+    ``app-fallback.log``——外部守护看到兜底文件里也有心跳，现场就自相矛盾。
+    顺手把复报计时归零：下一轮再失效时要能立刻重新报警，而不是等满 30 分钟。
+    """
+    global _watchdog_last_notice
+    removed = _uninstall_fallback_handler()
+    with _watchdog_lock:
+        _watchdog_last_notice = None
+    if removed:
+        logger.warning(
+            "[日志链路恢复] 已卸载兜底 handler（%s），日志已回到主链路", fallback_path
+        )
+
+
 def _report_dead_link(
-    start_log_path: Path, fallback_path: Path, before: int, after: int
+    start_log_path: Path,
+    fallback_path: Path,
+    *,
+    reason: str,
+    detail: str,
+    seq: int,
+    readback_bytes: int,
+    grace: float,
+    size_before: int,
+    size_after: int,
 ) -> None:
     """判定"stderr→文件"这条链路已死之后的处置：装兜底 handler + 报警。
 
     报警有上限：首次立即报，之后每 ``_UNRECOVERED_NOTICE_INTERVAL``（30 分钟）
     **最多**再报一次——心跳每 5 分钟一轮，不设上限就是自己造刷屏。
+
+    ``reason`` 原样带进文案，现场靠它区分两种死法（``判活回读失败`` = 文件读不到，
+    ``内容未落盘`` = 读得到但本轮心跳没进去）；``size_before`` / ``size_after``
+    只是附带的参考尺寸，**不是判据**（见 ``_current_log_size`` 的误报复盘）。
     """
     global _watchdog_last_notice
     outcome = _install_fallback_handler(fallback_path)
@@ -221,23 +404,28 @@ def _report_dead_link(
         if last is not None and now - last < _UNRECOVERED_NOTICE_INTERVAL:
             return
         _watchdog_last_notice = now
+    readback_kb = max(int(readback_bytes), 0) // 1024
+    evidence = (
+        f"{reason}：{start_log_path} 末尾 {readback_kb} KB 两次回读"
+        f"（间隔 {float(grace)}s）都没有本轮心跳 seq={int(seq)}"
+        + (f"（{detail}）" if detail else "")
+        + f"；尺寸仅参考 before={size_before} after={size_after}"
+    )
     if outcome == "installed":
         logger.warning(
-            "[日志链路失效] stderr 重定向在 %s 之后不再增长（before=%s after=%s），"
-            "已切换到 %s 继续记录；请检查 fd 2 是否被关闭",
-            start_log_path, before, after, fallback_path,
+            "[日志链路失效] %s，已切换到 %s 继续记录；请检查 fd 2 是否被关闭",
+            evidence, fallback_path,
         )
     elif outcome == "present":
         logger.warning(
-            "[日志链路仍未恢复] %s 仍无增长（before=%s after=%s），日志继续写入 %s；"
-            "请检查 fd 2 是否被关闭",
-            start_log_path, before, after, fallback_path,
+            "[日志链路仍未恢复] %s，日志继续写入 %s；请检查 fd 2 是否被关闭",
+            evidence, fallback_path,
         )
     else:
         logger.warning(
-            "[日志链路失效] stderr 重定向在 %s 之后不再增长（before=%s after=%s），"
-            "且兜底日志 %s 打不开，本轮仍然无处落盘；请检查 fd 2 与日志目录权限",
-            start_log_path, before, after, fallback_path,
+            "[日志链路失效] %s，且兜底日志 %s 打不开，本轮仍然无处落盘；"
+            "请检查 fd 2 与日志目录权限",
+            evidence, fallback_path,
         )
 
 
@@ -246,25 +434,50 @@ def _log_watchdog_loop(
     interval: float,
     fallback_path: Path,
     stop_event: threading.Event,
+    *,
+    readback_bytes: int = _WATCHDOG_READBACK_BYTES,
+    grace: float = _WATCHDOG_GRACE_SECONDS,
 ) -> None:
-    """守护线程主体：心跳 → flush → 比对字节数 → 必要时切兜底。
+    """守护线程主体：心跳 → flush → **回读主日志末尾找本轮标记** → 切/摘兜底。
 
     每一轮整体包在 ``try/except`` 里：磁盘满、路径被删、handler 抛异常都只记
     ``logger.debug``。线程一旦死掉，就正好回到 reports/199 §1 那个"日志静默死亡、
     进程还在服务"的现场——宁可这一轮什么都不做，也不能让线程退出。
+
+    判活**只看内容**（``_probe_heartbeat`` 回读本轮唯一标记），不看文件字节数：
+    2026-12-02 17:27:28 的误报就是 ``st_size`` 读到旧值造成的（pid=140600，
+    before=after=4329755，而 start.log 之后照常写）。
     """
+    seq = 0
     while not stop_event.is_set():
         try:
-            before = _current_log_size(start_log_path)
-            logger.info(
-                "[heartbeat] pid=%s threads=%s 运行中",
-                os.getpid(),
-                threading.active_count(),
-            )
+            seq += 1
+            message, marker = _build_heartbeat(seq)
+            size_before = _current_log_size(start_log_path)  # 仅 debug，不作判据
+            logger.info("%s", message)
             _flush_root_handlers()
-            after = _current_log_size(start_log_path)
-            if after <= before:
-                _report_dead_link(start_log_path, fallback_path, before, after)
+            size_after = _current_log_size(start_log_path)  # 仅 debug，不作判据
+            healthy, reason, detail = _probe_heartbeat(
+                start_log_path,
+                marker,
+                readback_bytes=readback_bytes,
+                grace=grace,
+                stop_event=stop_event,
+            )
+            if healthy:
+                _mark_link_recovered(fallback_path)
+            else:
+                _report_dead_link(
+                    start_log_path,
+                    fallback_path,
+                    reason=reason,
+                    detail=detail,
+                    seq=seq,
+                    readback_bytes=readback_bytes,
+                    grace=grace,
+                    size_before=size_before,
+                    size_after=size_after,
+                )
         except Exception as error:  # 守护线程绝不许死：任何异常都吞掉
             logger.debug("日志链路守护心跳失败(已忽略): %s", error)
         if stop_event.wait(interval):
@@ -276,6 +489,8 @@ def start_log_watchdog(
     *,
     interval: float = 300.0,
     fallback_path: Path | None = None,
+    grace: float = _WATCHDOG_GRACE_SECONDS,
+    readback_bytes: int = _WATCHDOG_READBACK_BYTES,
 ) -> None:
     """启动"日志链路守护"daemon 线程（**幂等**：重复调用只会有 1 个线程）。
 
@@ -284,16 +499,20 @@ def start_log_watchdog(
     是**静默失败**的。2026-12-01 实测 Web 进程从 22:59:38 起 75 分钟、跨 150 次
     HTTP 请求一个字节都没写，``/api/health`` 却一直 200——故障完全无声。
 
-    判据：每 ``interval`` 秒打一行心跳，flush 后比对 ``start_log_path`` 的字节数，
-    **``after <= before`` 即判定"stderr→文件"这条链路已死**（心跳没让它变长）。
-    此时把 ``RotatingFileHandler(fallback_path)`` 装到 root logger（只装一次），
-    报警并继续跑：后续心跳落到兜底文件，"日志死了"这件事本身仍然可观测。
+    判据（**只看内容，不看文件大小**）：每 ``interval`` 秒打一行带单调
+    ``seq`` + 时间戳的心跳，flush 后回读 ``start_log_path`` 末尾
+    ``readback_bytes`` 字节找**本轮**标记，第一次没找到就等 ``grace`` 秒再读一次，
+    **两次都找不到**才判定"stderr→文件"这条链路已死，装兜底 handler 并报警；
+    之后哪一轮重新读到本轮标记，就摘掉兜底 handler、记一条
+    ``[日志链路恢复] 已卸载兜底 handler``。
 
     参数：
     - ``start_log_path``：stderr 重定向目标（``data/logs/start.log``）；
     - ``interval``：心跳间隔秒数，默认 300（5 分钟）；
     - ``fallback_path``：兜底文件，默认与 ``start_log_path`` 同目录的
-      ``app-fallback.log``。
+      ``app-fallback.log``；
+    - ``grace``：两次回读之间的等待秒数，默认 1.0（``0`` = 只读一次）；
+    - ``readback_bytes``：回读窗口字节数，默认 256 KB。
 
     **绝不抛异常**：启动阶段任何问题都只记 ``logger.debug``——调用方是
     ``run_server()``，守护装不上不能拖累服务启动。
@@ -309,6 +528,18 @@ def start_log_watchdog(
         period = float(interval)
         if not period > 0:  # NaN / 0 / 负数都回落到默认 5 分钟，别把 CPU 打满
             period = 300.0
+        try:
+            wait = float(grace)
+        except (TypeError, ValueError):
+            wait = _WATCHDOG_GRACE_SECONDS
+        if not wait >= 0:  # NaN / 负数回落到默认值；0 是合法的"只读一次"
+            wait = _WATCHDOG_GRACE_SECONDS
+        try:
+            window = int(readback_bytes)
+        except (TypeError, ValueError):
+            window = _WATCHDOG_READBACK_BYTES
+        if window <= 0:
+            window = _WATCHDOG_READBACK_BYTES
         with _watchdog_lock:
             if _watchdog_thread is not None and _watchdog_thread.is_alive():
                 return
@@ -316,13 +547,18 @@ def start_log_watchdog(
             thread = threading.Thread(
                 target=_log_watchdog_loop,
                 args=(target, period, fallback, stop_event),
+                kwargs={"readback_bytes": window, "grace": wait},
                 name=_WATCHDOG_THREAD_NAME,
                 daemon=True,
             )
             _watchdog_thread = thread
             _watchdog_stop = stop_event
             thread.start()
-        logger.info("日志链路守护已启动：心跳每 %ss，失效时切换 %s", period, fallback)
+        logger.info(
+            "日志链路守护已启动：心跳每 %ss（回读末尾 %s KB 找本轮 seq 标记、宽限 %ss），"
+            "失效时切换 %s",
+            period, window // 1024, wait, fallback,
+        )
     except Exception as error:  # 启动失败只降级，绝不影响主服务
         logger.debug("日志链路守护启动失败(已忽略): %s", error)
 
@@ -330,11 +566,11 @@ def start_log_watchdog(
 def _stop_log_watchdog(*, timeout: float = 5.0) -> None:
     """停掉守护线程并复位模块级状态（**测试专用**；生产里线程活到进程退出）。
 
-    顺手摘掉守护线程装上的兜底 handler 并关闭句柄：否则后续用例的日志会继续写进
-    上一个 ``tmp_path``，Windows 上还会让临时目录删不掉。
+    顺手摘掉守护线程装上的兜底 handler 并关闭句柄（走 ``_uninstall_fallback_handler``
+    这唯一出口）：否则后续用例的日志会继续写进上一个 ``tmp_path``，Windows 上还会
+    让临时目录删不掉。
     """
-    global _watchdog_fallback_handler, _watchdog_last_notice
-    global _watchdog_stop, _watchdog_thread
+    global _watchdog_last_notice, _watchdog_stop, _watchdog_thread
     with _watchdog_lock:
         thread = _watchdog_thread
         stop_event = _watchdog_stop
@@ -345,12 +581,4 @@ def _stop_log_watchdog(*, timeout: float = 5.0) -> None:
         stop_event.set()
     if thread is not None and thread.is_alive():
         thread.join(timeout=timeout)
-    with _watchdog_lock:
-        handler = _watchdog_fallback_handler
-        _watchdog_fallback_handler = None
-    if handler is not None:
-        try:
-            logging.getLogger().removeHandler(handler)
-            handler.close()
-        except Exception as error:  # 清理失败只记 debug，别污染用例结果
-            logger.debug("摘除兜底日志 handler 失败(已忽略): %s", error)
+    _uninstall_fallback_handler()

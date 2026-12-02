@@ -1,0 +1,466 @@
+"""外部服务守护 `scripts/watch_service.py` 的回归测试。
+
+守住的是 2026-12-01/02 那两起"没人发现":
+`reports/199` §1（Web 进程 75 分钟不写日志无人知）+ 12-02 长更新
+（`/api/health` 503、更新子进程 45 分钟+ 还在跑）。
+
+这些用例全部在 `tmp_path` 里造假日志、用 monkeypatch 换掉 HTTP/进程探针，
+**不连真实服务、不碰 `data/` 正式库**。重点是把"阈值判定"钉死：
+
+1. 全部正常 → 退出码 0、`SUMMARY` fail=0；
+2. 心跳 30 分钟前 → `heartbeat` FAIL、退出码 1；
+3. `app-fallback.log` 存在 → WARN 且退出码仍 0；
+4. 更新中但日志 40 分钟没动 → `update-progress` FAIL（有进程没进展，最难发现）；
+5. 更新已跑 300 分钟 → `update-cycle` FAIL（卡死/长跑）；
+6. health 503 → `health` WARN 且**不是** FAIL、退出码 0（更新期间降级是已知行为）。
+"""
+
+from __future__ import annotations
+
+import json
+import os
+import sys
+from dataclasses import dataclass
+from datetime import datetime, timedelta
+from pathlib import Path
+
+import pytest
+
+REPO = Path(__file__).resolve().parents[2]
+sys.path.insert(0, str(REPO / "scripts"))
+
+import watch_service  # noqa: E402  # scripts/ 不是包，按仓库既有做法直接挂 sys.path
+
+FAKE_PID = 424242
+HEALTH_PAYLOAD = {"status": "ok", "version": "0.1.0", "frontend_build": "d40e68c7"}
+
+
+# --------------------------------------------------------------------------- #
+# 造假环境的工具
+# --------------------------------------------------------------------------- #
+@dataclass
+class FakeEnv:
+    data_dir: Path
+    heartbeat_log: Path
+    fallback_log: Path
+    update_log: Path
+    watchdog_log: Path
+
+
+@pytest.fixture
+def env(tmp_path: Path) -> FakeEnv:
+    logs = tmp_path / "data" / "logs"
+    logs.mkdir(parents=True)
+    return FakeEnv(
+        data_dir=tmp_path / "data",
+        heartbeat_log=logs / "start.log",
+        fallback_log=logs / "app-fallback.log",
+        update_log=logs / "auto-update-child.log",
+        watchdog_log=logs / "watchdog.log",
+    )
+
+
+def stamp(minutes_ago: float, now: datetime) -> str:
+    """应用日志的时间戳格式：`2026-12-02 17:20:42,059`（本地时间、毫秒）。"""
+    return (now - timedelta(minutes=minutes_ago)).strftime("%Y-%m-%d %H:%M:%S") + ",059"
+
+
+def write_log(path: Path, lines: list[str]) -> Path:
+    path.parent.mkdir(parents=True, exist_ok=True)
+    path.write_text("".join(f"{line}\n" for line in lines), encoding="utf-8")
+    return path
+
+
+def heartbeat_line(minutes_ago: float, now: datetime, pid: int = 140600) -> str:
+    return (
+        f"{stamp(minutes_ago, now)} [INFO] app.core.log_setup: "
+        f"[heartbeat] pid={pid} threads=4 运行中"
+    )
+
+
+def update_start_line(minutes_ago: float, now: datetime) -> str:
+    return f"{stamp(minutes_ago, now)} [INFO] app.core.update: 开始增量更新 (PRD §7.3)"
+
+
+def update_done_line(minutes_ago: float, now: datetime, result: str = "success") -> str:
+    return f"{stamp(minutes_ago, now)} [INFO] app.core.update: 增量更新完成: {result}"
+
+
+def progress_line(minutes_ago: float, now: datetime) -> str:
+    return f"{stamp(minutes_ago, now)} [INFO] app.core.update: 进度 prices 120/5000"
+
+
+def age_file(path: Path, minutes_ago: float, now: datetime) -> None:
+    """把文件 mtime 拨回过去（模拟"进程还在、日志不动"）。"""
+    target = (now - timedelta(minutes=minutes_ago)).timestamp()
+    os.utime(path, (target, target))
+
+
+def patch_probes(
+    monkeypatch: pytest.MonkeyPatch,
+    *,
+    health: tuple[int | None, dict, str] = (200, dict(HEALTH_PAYLOAD), ""),
+    pid_alive: bool = True,
+) -> list[int]:
+    """换掉真探针：HTTP 不发请求、进程查表返回假结果。返回被查过的 PID 列表。"""
+    queried: list[int] = []
+
+    def fake_probe_health(url: str, timeout: float) -> tuple[int | None, dict, str]:
+        return health
+
+    def fake_process_exists(pid: int) -> bool:
+        queried.append(pid)
+        return pid_alive and pid == FAKE_PID
+
+    monkeypatch.setattr(watch_service, "probe_health", fake_probe_health)
+    monkeypatch.setattr(watch_service, "process_exists", fake_process_exists)
+    return queried
+
+
+def base_args(env: FakeEnv, *extra: str) -> list[str]:
+    return [
+        "--data-dir",
+        str(env.data_dir),
+        "--pid",
+        str(FAKE_PID),
+        "--min-free-gb",
+        "0",
+        *extra,
+    ]
+
+
+def run(capsys: pytest.CaptureFixture[str], args: list[str]) -> tuple[int, str]:
+    code = watch_service.main(args)
+    return code, capsys.readouterr().out
+
+
+def run_json(capsys: pytest.CaptureFixture[str], args: list[str]) -> tuple[int, dict]:
+    code, out = run(capsys, args + ["--json"])
+    return code, json.loads(out)
+
+
+def statuses(report: dict) -> dict[str, str]:
+    return {item["name"]: item["status"] for item in report["checks"]}
+
+
+def healthy_world(env: FakeEnv, now: datetime) -> None:
+    """一个"什么都没坏"的最小现场：心跳新鲜、上一轮更新已收官、无兜底日志。"""
+    write_log(
+        env.heartbeat_log,
+        [
+            heartbeat_line(5, now),
+            heartbeat_line(1, now),
+        ],
+    )
+    write_log(
+        env.update_log,
+        [
+            update_start_line(30, now),
+            progress_line(28, now),
+            update_done_line(12, now, "partial"),
+        ],
+    )
+
+
+# --------------------------------------------------------------------------- #
+# 用例
+# --------------------------------------------------------------------------- #
+def test_all_healthy_reports_zero_and_exits_zero(
+    env: FakeEnv, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    """1) 全部正常 → 退出码 0、SUMMARY fail=0，且 watchdog.log 追加了一行 JSON。"""
+    now = datetime.now()
+    healthy_world(env, now)
+    patch_probes(monkeypatch)
+
+    code, out = run(capsys, base_args(env))
+
+    assert code == 0, out
+    assert "SUMMARY: ok=8 warn=0 fail=0" in out, out
+    assert "FAIL" not in out, out
+    entry = json.loads(env.watchdog_log.read_text(encoding="utf-8").strip())
+    assert entry["summary"]["fail"] == 0
+    assert entry["checks"]["heartbeat"] == "OK"
+    assert entry["ts"]  # 每行都带时间戳
+
+
+def test_stale_heartbeat_fails_and_exits_one(
+    env: FakeEnv, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    """2) 心跳停在 30 分钟前（应用内守护也死了）→ heartbeat FAIL、退出码 1。"""
+    now = datetime.now()
+    healthy_world(env, now)
+    write_log(env.heartbeat_log, [heartbeat_line(60, now), heartbeat_line(30, now)])
+    patch_probes(monkeypatch)
+
+    code, report = run_json(capsys, base_args(env))
+
+    assert code == 1
+    assert statuses(report)["heartbeat"] == "FAIL"
+    assert report["summary"]["fail"] == 1
+    evidence = report["checks"][1]["evidence"]
+    assert evidence["threshold_min"] == 12.0
+    assert 29 <= evidence["age_min"] <= 31
+
+
+def test_fallback_log_is_warn_only(
+    env: FakeEnv, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    """3) app-fallback.log 存在 → WARN（stderr 链路死过一次），退出码仍是 0。"""
+    now = datetime.now()
+    healthy_world(env, now)
+    write_log(
+        env.fallback_log,
+        [
+            f"{stamp(90, now)} [WARNING] [日志链路失效] stderr 重定向不再增长",
+            f"{stamp(89, now)} [INFO] [heartbeat] pid=140600 threads=4 运行中",
+            f"{stamp(84, now)} [INFO] [heartbeat] pid=140600 threads=4 运行中",
+        ],
+    )
+    patch_probes(monkeypatch)
+
+    code, report = run_json(capsys, base_args(env))
+
+    assert code == 0
+    assert statuses(report)["fallback-log"] == "WARN"
+    assert report["summary"] == {"ok": 7, "warn": 1, "fail": 0, "total": 8}
+    tail = next(item for item in report["checks"] if item["name"] == "fallback-log")
+    assert len(tail["evidence"]["tail"]) == 3
+    # 兜底文件里的心跳都老过主日志 → 判定"主链路看起来已恢复"，WARN 才可行动。
+    assert tail["evidence"]["heartbeat_source"].endswith("start.log")
+    assert "主链路看起来已恢复" in tail["message"]
+
+
+def test_update_running_without_progress_fails(
+    env: FakeEnv, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    """4) 更新"运行中"但子进程日志 40 分钟没动 → update-progress FAIL。
+
+    这是最难发现的那种卡死：进程/端口都在、心跳也正常，只有进展没了。
+    """
+    now = datetime.now()
+    healthy_world(env, now)
+    write_log(
+        env.update_log,
+        [
+            update_start_line(45, now),
+            progress_line(41, now),
+        ],
+    )
+    age_file(env.update_log, 40, now)
+    patch_probes(monkeypatch)
+
+    code, report = run_json(capsys, base_args(env))
+    observed = statuses(report)
+
+    assert code == 1
+    assert observed["update-progress"] == "FAIL"
+    assert observed["update-cycle"] == "OK"  # 45 分钟还没到 240 分钟上限
+    assert report["summary"]["fail"] == 1
+    progress = next(item for item in report["checks"] if item["name"] == "update-progress")
+    assert progress["evidence"]["threshold_min"] == 20.0
+    assert progress["evidence"]["mtime_age_min"] >= 39
+
+
+def test_update_cycle_over_limit_fails(
+    env: FakeEnv, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    """5) 更新已跑 300 分钟（> --max-cycle-min 240）→ update-cycle FAIL。"""
+    now = datetime.now()
+    healthy_world(env, now)
+    write_log(
+        env.update_log,
+        [
+            update_start_line(300, now),
+            progress_line(1, now),
+        ],
+    )
+    patch_probes(monkeypatch)
+
+    code, report = run_json(capsys, base_args(env))
+    observed = statuses(report)
+
+    assert code == 1
+    assert observed["update-cycle"] == "FAIL"
+    assert observed["update-progress"] == "OK"  # 日志刚动过，只是整体跑太久
+    cycle = next(item for item in report["checks"] if item["name"] == "update-cycle")
+    assert cycle["evidence"]["running"] is True
+    assert cycle["evidence"]["running_min"] >= 299
+
+
+def test_health_503_is_warn_not_fail(
+    env: FakeEnv, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    """6) health 503（更新中/降级）→ WARN，绝不是 FAIL，退出码仍 0。"""
+    now = datetime.now()
+    healthy_world(env, now)
+    patch_probes(monkeypatch, health=(503, {"status": "unavailable"}, ""))
+
+    code, report = run_json(capsys, base_args(env))
+    observed = statuses(report)
+
+    assert code == 0
+    assert observed["health"] == "WARN"
+    assert observed["health"] != "FAIL"
+    assert report["summary"]["fail"] == 0
+
+
+def test_health_connection_refused_fails_and_fix_restarts(
+    env: FakeEnv, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    """连不上 → health FAIL；`--fix` 只在这一种情况下动重启（这里只记录调用）。"""
+    now = datetime.now()
+    healthy_world(env, now)
+    patch_probes(monkeypatch, health=(None, {}, "URLError: [WinError 10061] 由于目标计算机积极拒绝"))
+    restarts: list[str] = []
+    monkeypatch.setattr(
+        watch_service,
+        "restart_service",
+        lambda options: (restarts.append(str(options.restart_script)) or (True, "pid=999")),
+    )
+
+    code, report = run_json(capsys, base_args(env, "--fix"))
+    observed = statuses(report)
+
+    assert code == 1
+    assert observed["health"] == "FAIL"
+    assert restarts, "--fix 应当在 health FAIL 时尝试重启"
+    assert report["action"] == "restart"
+
+
+def test_fix_does_not_restart_on_503(
+    env: FakeEnv, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    """503 期间绝不重启：更新子进程正持有库，重启只会打断它。"""
+    now = datetime.now()
+    healthy_world(env, now)
+    patch_probes(monkeypatch, health=(503, {"status": "unavailable"}, ""))
+    restarts: list[str] = []
+    monkeypatch.setattr(
+        watch_service, "restart_service", lambda options: (restarts.append("x") or (True, ""))
+    )
+
+    code, report = run_json(capsys, base_args(env, "--fix"))
+
+    assert code == 0
+    assert not restarts
+    assert report["action"] is None
+
+
+def test_missing_heartbeat_log_fails_and_log_stall_warns(
+    env: FakeEnv, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    """start.log 不见了：heartbeat FAIL（没人能证明应用活着）+ log-stall WARN。"""
+    now = datetime.now()
+    write_log(env.update_log, [update_start_line(40, now), update_done_line(35, now)])
+    patch_probes(monkeypatch)
+
+    code, report = run_json(capsys, base_args(env))
+    observed = statuses(report)
+
+    assert code == 1
+    assert observed["heartbeat"] == "FAIL"
+    assert observed["log-stall"] == "WARN"
+
+
+def test_log_stall_warns_when_start_log_stops_growing(
+    env: FakeEnv, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    """心跳行是新的、但文件 mtime 老了（日志链路停摆的旁证）→ log-stall WARN。"""
+    now = datetime.now()
+    healthy_world(env, now)
+    age_file(env.heartbeat_log, 30, now)
+    patch_probes(monkeypatch)
+
+    code, report = run_json(capsys, base_args(env))
+    observed = statuses(report)
+
+    assert code == 0
+    assert observed["log-stall"] == "WARN"
+    assert observed["heartbeat"] == "OK"
+
+
+def test_heartbeat_falls_back_to_fallback_log(
+    env: FakeEnv, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    """主日志断了、心跳落到 app-fallback.log 时，heartbeat 仍应 OK。
+
+    2026-12-02 17:27 现场实测：stderr→文件链路死掉后，应用内守护把**后续所有记录
+    （含心跳）**切到兜底文件。若仍死盯 start.log，一个活得好好的进程会被永久判 FAIL。
+    """
+    now = datetime.now()
+    healthy_world(env, now)
+    write_log(env.heartbeat_log, [heartbeat_line(30, now)])  # 主日志停在 30 分钟前
+    write_log(
+        env.fallback_log,
+        [
+            f"{stamp(20, now)} [WARNING] [日志链路失效] 已切换到兜底日志",
+            heartbeat_line(2, now),
+        ],
+    )
+    patch_probes(monkeypatch)
+
+    code, report = run_json(capsys, base_args(env))
+    observed = statuses(report)
+    beat = next(item for item in report["checks"] if item["name"] == "heartbeat")
+
+    assert code == 0
+    assert observed["heartbeat"] == "OK"
+    assert beat["evidence"]["source"].endswith("app-fallback.log")
+    assert observed["fallback-log"] == "WARN"  # 链路死过一次，仍然要说出来
+    fallback = next(item for item in report["checks"] if item["name"] == "fallback-log")
+    assert "主日志链路仍不可用" in fallback["message"]
+
+
+def test_log_stall_uses_the_newest_log_sink(
+    env: FakeEnv, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    """主日志 mtime 老、但兜底日志在写 → log-stall 不该跟着起哄。"""
+    now = datetime.now()
+    healthy_world(env, now)
+    age_file(env.heartbeat_log, 40, now)
+    write_log(env.fallback_log, [f"{stamp(1, now)} [WARNING] [日志链路失效] 兜底中"])
+    patch_probes(monkeypatch)
+
+    code, report = run_json(capsys, base_args(env))
+    observed = statuses(report)
+    stall = next(item for item in report["checks"] if item["name"] == "log-stall")
+
+    assert code == 0
+    assert observed["log-stall"] == "OK"
+    assert stall["evidence"]["newest_source"].endswith("app-fallback.log")
+
+
+def test_watchdog_log_self_truncates(
+    env: FakeEnv, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    """watchdog.log 超过阈值 → 自截断，只留最后 N 行（防止守护自己把盘写满）。"""
+    now = datetime.now()
+    healthy_world(env, now)
+    patch_probes(monkeypatch)
+    write_log(env.watchdog_log, [json.dumps({"seq": index}) for index in range(20)])
+
+    code, _ = run(
+        capsys,
+        base_args(env, "--watchdog-log-max-bytes", "200", "--watchdog-log-keep-lines", "3"),
+    )
+
+    assert code == 0
+    kept = env.watchdog_log.read_text(encoding="utf-8").strip().splitlines()
+    assert len(kept) == 3
+    assert json.loads(kept[-1])["summary"]["total"] == 8
+
+
+def test_no_write_log_leaves_no_file(
+    env: FakeEnv, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    """`--no-write-log` 时一个字节都不落盘（临时排查用）。"""
+    now = datetime.now()
+    healthy_world(env, now)
+    patch_probes(monkeypatch)
+
+    code, out = run(capsys, base_args(env, "--no-write-log"))
+
+    assert code == 0
+    assert not env.watchdog_log.exists()
+    assert "SUMMARY" in out

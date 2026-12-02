@@ -12,7 +12,7 @@ import threading
 import time
 import webbrowser
 from contextlib import asynccontextmanager
-from datetime import datetime, timedelta
+from datetime import UTC, datetime, timedelta
 from pathlib import Path
 from typing import Any
 from urllib.parse import urlsplit
@@ -261,11 +261,24 @@ def _auto_update_price_coverage(target_date: str, duck: DuckDBStore) -> tuple[in
     )
 
 
-def auto_update_is_due(duck: DuckDBStore, sqlite: SQLiteStore) -> bool:
-    """Return True when the scheduler should launch another update cycle.
+def auto_update_due_reason(duck: DuckDBStore, sqlite: SQLiteStore) -> str:
+    """返回**为什么该跑**（``""`` = 不该跑），供调度/启动触发分流。
+
+    2026-12-02（reports/200 §7）：旧 `auto_update_is_due()` 把"raw 没抓"和
+    "qfq 没发布"压成同一个 True，调度器只能一律起整轮 —— 实测 run2
+    15:31:59→16:24:31（52.5 分钟, partial）、run4 16:35:09→17:20:42（45.6 分钟,
+    `成功 5430, 失败 1`），两轮都在重抓 5,430 只 raw+qfq，而 qfq 覆盖率只有 51%
+    且**源侧还没发布**。拆成原因串后调用方可以对 ``"qfq"`` 退避等源侧，而不是
+    每 5 分钟再白跑一轮整轮。
+
+    取值（顺序即优先级，与旧判据一一对应，不可互换）：
+    * ``"retry"`` —— `retry_list` 有到期任务（**最高优先**，有到期重试就必须跑）；
+    * ``"raw"`` —— 目标交易日 raw 覆盖不足 / 旧判据显示 raw 没到目标日（跑整轮）；
+    * ``"qfq"`` —— raw 已覆盖但 qfq 覆盖不足（源侧 qfq 未发布，只等源侧）；
+    * ``""`` —— 今天已经更新完了 / 更新已关闭或暂停 / 有写锁 / 判据自身出错。
 
     触发条件（顺序即语义，不可互换）：
-    1. `retry_list` 中存在已到下次重试时间的失败任务 → **直接 True**，
+    1. `retry_list` 中存在已到下次重试时间的失败任务 → **直接 "retry"**，
        不受下面的价格门禁影响（有到期重试就必须启动下一轮）；
     2. 目标交易日的价格没有落地完（每日收盘后）。
 
@@ -275,13 +288,14 @@ def auto_update_is_due(duck: DuckDBStore, sqlite: SQLiteStore) -> bool:
     价格判据的最终形态（2026-11-30，reports/197 §3）——**raw + qfq 双表覆盖率**：
     * 取 `price_daily_raw` 与 `price_daily_qfq` 在 `target_date` 上各自覆盖的
       股票数，与 `stock_meta` 里 `is_listed IS TRUE` 的总数对比；
-    * 两张表覆盖率**都 ≥ 95%** → return False（今天已经更新完了）；
-    * 任一表覆盖率 < 95% → return True（该跑）。qfq 未发布时 raw 即便 100%
+    * 两张表覆盖率**都 ≥ 95%** → return ""（今天已经更新完了）；
+    * raw 覆盖率 < 95% → return "raw"（跑整轮）；raw 达标而 qfq 覆盖率 < 95%
+      → return "qfq"（源侧还没发布，只等源侧）。qfq 未发布时 raw 即便 100%
       也不算更新完 —— 这正是 2026-11-30 丢掉 3,431 只指标重算的那条路径；
     * 覆盖率分母为 0（空库/测试库）→ 保持旧行为，用
       `MAX(price_daily_raw.trade_date)` 与 `target_date` 比较；
     * **兜底**：本地时间 ≥ 21:30 时，即使 qfq 覆盖率不达标也放行 —— 否则源侧
-      整天不发布 qfq 就永远不更新（此时不再因 qfq 覆盖率不足而 return True，
+      整天不发布 qfq 就永远不更新（此时不再因 qfq 覆盖率不足而返回 "qfq"，
       而是回落到按日期判断）；
     * 覆盖率的每个查询都有 try/except：任何异常都回落到
       `MAX(price_daily_raw)` 判据，绝不因为门禁自身出错而卡住更新。
@@ -290,12 +304,12 @@ def auto_update_is_due(duck: DuckDBStore, sqlite: SQLiteStore) -> bool:
         from app.core.storage.update_lock import any_write_lock_active
 
         if any_write_lock_active(duck.db_path):
-            return False
+            return ""
         state_rows = sqlite.query(
             "SELECT state, paused FROM auto_update_state WHERE id = 1"
         )
         if not state_rows or state_rows[0].get("state") != "enabled" or state_rows[0].get("paused"):
-            return False
+            return ""
         try:
             retry_rows = sqlite.query(
                 """SELECT COUNT(*) AS due
@@ -304,7 +318,7 @@ def auto_update_is_due(duck: DuckDBStore, sqlite: SQLiteStore) -> bool:
                      AND (next_retry_at IS NULL OR next_retry_at <= CURRENT_TIMESTAMP)"""
             )
             if retry_rows and int(retry_rows[0].get("due") or 0) > 0:
-                return True
+                return "retry"
         except Exception:
             # 旧库/极早期启动可能还没有 retry_list；价格判定仍可独立工作。
             pass
@@ -316,7 +330,7 @@ def auto_update_is_due(duck: DuckDBStore, sqlite: SQLiteStore) -> bool:
         )
         target_date = rows[0].get("target_date") if rows else None
         if not target_date:
-            return False
+            return ""
         target_day = str(target_date)[:10]
         # 兜底放行（docstring 第 4 条）：≥21:30 直接跳过覆盖率门禁，
         # 让下面的旧判据决定；否则源侧整天不发 qfq 时会永久不更新。
@@ -335,46 +349,153 @@ def auto_update_is_due(duck: DuckDBStore, sqlite: SQLiteStore) -> bool:
                 if listed_codes > 0:
                     raw_ratio = raw_codes / listed_codes
                     qfq_ratio = qfq_codes / listed_codes
-                    both_covered = (
+                    if (
                         raw_ratio >= _AUTO_UPDATE_PRICE_COVERAGE_MIN
                         and qfq_ratio >= _AUTO_UPDATE_PRICE_COVERAGE_MIN
-                    )
-                    if both_covered:
-                        return False  # raw/qfq 都到位 → 今天已经更新完了
+                    ):
+                        return ""  # raw/qfq 都到位 → 今天已经更新完了
+                    if raw_ratio < _AUTO_UPDATE_PRICE_COVERAGE_MIN:
+                        logger.info(
+                            "自动更新到期(raw)：%s 覆盖率 raw=%.1f%% qfq=%.1f%%"
+                            "（上市 %d 只，门槛 %.0f%%，该跑整轮）",
+                            target_day,
+                            raw_ratio * 100,
+                            qfq_ratio * 100,
+                            listed_codes,
+                            _AUTO_UPDATE_PRICE_COVERAGE_MIN * 100,
+                        )
+                        return "raw"
                     logger.info(
-                        "自动更新到期：%s 覆盖率 raw=%.1f%% qfq=%.1f%%（上市 %d 只，门槛 %.0f%%，该跑）",
+                        "自动更新到期(qfq)：%s raw=%.1f%% 已达标，qfq=%.1f%% 未达标"
+                        "（上市 %d 只，门槛 %.0f%%）→ 源侧 qfq 未发布，等待源侧",
                         target_day,
                         raw_ratio * 100,
                         qfq_ratio * 100,
                         listed_codes,
                         _AUTO_UPDATE_PRICE_COVERAGE_MIN * 100,
                     )
-                    return True
+                    return "qfq"
         # 旧判据 / 分母为 0 / 覆盖率查询失败 / ≥21:30 兜底：只看 raw 的 MAX(trade_date)。
         price_rows = duck.read_query(
             "SELECT MAX(trade_date) AS latest FROM price_daily_raw"
         )
         latest = str(price_rows[0].get("latest") or "")[:10]
-        return latest < target_day
+        return "raw" if latest < target_day else ""
     except Exception as error:
         logger.warning("自动更新到期检查失败: %s", error)
-        return False
+        return ""
+
+
+def auto_update_is_due(duck: DuckDBStore, sqlite: SQLiteStore) -> bool:
+    """调度器是否该起下一轮（旧签名与旧语义一字不变）。
+
+    唯一实现是 :func:`auto_update_due_reason`：``bool(reason)`` —— 所以
+    ``"retry"``/``"raw"``/``"qfq"`` 三个原因对外都仍是 True，只有"今天已经更新完
+    了 / 已关闭暂停 / 有写锁"才是 False。分流（``"qfq"`` 时只等源侧）由调用方
+    自己做，判据一个都不许在调用方复制。
+    """
+    return bool(auto_update_due_reason(duck, sqlite))
+
+
+def _should_run_startup_update(
+    duck: DuckDBStore, sqlite: SQLiteStore, controller: Any,
+) -> bool:
+    """启动触发是否该起一轮更新子进程（2026-12-02，reports/200 §6）。
+
+    为什么需要这层：旧行为只要 ``enabled and not paused`` 就**无条件**
+    ``run_auto_update_child()``。实测（12-02 10:00:57 为上线日志守护重启 →
+    10:01:54 立刻起了一轮）那一轮白跑 **13.9 分钟**：`价格更新完成: 成功 2,
+    失败 0`，增量检查只发现 2 只过期，其余时间全花在外围全流程（5,582 只股票
+    全集、上市元数据、CSRC 行业、公告、ETF、指数估值、指标重算）。
+
+    决策（判据一个都不在这里复制，全部来自 :func:`auto_update_due_reason`）：
+
+    * 关闭或暂停 → ``False``（连判据都不问）；
+    * 原因 ``""``（今天已经更新完）→ ``False``；
+    * 原因 ``"qfq"``（raw 已齐、只差源侧 qfq 发布）→ ``False`` —— 此时起整轮
+      只会重抓 5,430 只 raw+qfq，qfq 覆盖率一分不涨；交给调度器按退避重试；
+    * 其余（``"raw"`` 没抓够 / ``"retry"`` 有到期重试）→ ``True``；
+    * **判据自身抛异常 → ``True``**：宁可多跑一轮，也绝不因为判据出错而不再更新。
+    """
+    try:
+        status = controller.status()
+        if not status.get("enabled") or status.get("paused"):
+            return False
+        reason = auto_update_due_reason(duck, sqlite)
+        if reason == "qfq":
+            logger.info(
+                "启动触发：raw 已覆盖目标日、qfq 未发布（源侧滞后）→ 本轮不起整轮，"
+                "交给调度器按退避重试"
+            )
+            return False
+        return bool(reason)
+    except Exception as error:  # noqa: BLE001 - 判据出错不许把启动更新也关掉
+        logger.warning("启动更新到期判据失败，回落到旧行为(跑一轮): %s", error)
+        return True
 
 
 _AUTO_UPDATE_SCHEDULER_INTERVAL_SECONDS = 300
+# ── qfq-only 退避（2026-12-02，reports/200 §7）──────────────────────────────
+# 现场：收盘后 raw 已齐、源侧 qfq 还没发布时，qfq 覆盖率停在 51% 不动，
+# `auto_update_is_due()` 只能一律判 True → 5 分钟后又起一轮**整轮**（重抓 5,430 只
+# raw+qfq，实测 45.6 分钟），整晚白跑 2~4 轮。
+# 已经找到的既有"只补 qfq"入口是 `prices_step._plan_price_scope()` +
+# `defer_qfq_source_lag()`（qfq<raw 的候选按"当日同水位已尝试 N 次"延迟），但它
+# 只存在于子进程的整轮流程里：要从这里只跑那一段，得同时改 `data auto-update run`
+# 的 CLI、AutoUpdateController.run_once 与 update_parts/flow 的步骤编排 —— 不属于
+# "一小段"。故选**退避路线**：reason == "qfq" 时本轮不跑整轮，按
+# 15 → 30 → 60 分钟递增退避再重试源侧（固定 15 分钟没用：一轮整轮就要 45 分钟，
+# 退避永远咬不住）。退避上限 60 分钟，保证 qfq 源侧一旦发布，最多一小时内就有一轮
+# 整轮去把它抓回来；下一交易日的 "raw" 轮还会无条件再补一次。
+_AUTO_UPDATE_QFQ_ONLY_BACKOFF_SECONDS = 900
+_AUTO_UPDATE_QFQ_ONLY_BACKOFF_MAX_SECONDS = 3600
+_auto_update_qfq_backoff_until = 0.0
+_auto_update_qfq_backoff_seconds = _AUTO_UPDATE_QFQ_ONLY_BACKOFF_SECONDS
 _auto_update_spawn_lock = threading.Lock()
 _auto_update_scheduler_started = False
 
 
 def _auto_update_scheduler_loop(duck: DuckDBStore, sqlite: SQLiteStore) -> None:
+    global _auto_update_qfq_backoff_until, _auto_update_qfq_backoff_seconds
     while True:
         time.sleep(_AUTO_UPDATE_SCHEDULER_INTERVAL_SECONDS)
         try:
-            if not auto_update_is_due(duck, sqlite):
+            reason = auto_update_due_reason(duck, sqlite)
+            if not reason:
+                # 数据齐了 / 关闭暂停 / 有写锁 → 退避状态复位（下一个 qfq 缺口重新
+                # 从 15 分钟算起，不能拿昨天升级过的 60 分钟惩罚今天）。
+                _auto_update_qfq_backoff_until = 0.0
+                _auto_update_qfq_backoff_seconds = _AUTO_UPDATE_QFQ_ONLY_BACKOFF_SECONDS
                 continue
+            if reason == "qfq":
+                remaining = _auto_update_qfq_backoff_until - time.monotonic()
+                if remaining > 0:
+                    logger.info(
+                        "qfq 未发布（raw 已覆盖目标日，源侧未发布）：等待源侧，不跑整轮"
+                        "（退避中，%d 秒后再试一轮）",
+                        int(remaining),
+                    )
+                    continue
+                logger.warning(
+                    "qfq 未发布（raw 已覆盖目标日，源侧未发布）：等待源侧；"
+                    "放行一轮整轮去重试源侧（当前退避 %d 分钟）",
+                    _auto_update_qfq_backoff_seconds // 60,
+                )
             with _auto_update_spawn_lock:
                 if auto_update_is_due(duck, sqlite):
                     run_auto_update_child(duck, sqlite)
+            if reason == "qfq":
+                # 只有"因为 qfq 才跑"的这一轮会加长退避；raw/retry 轮永远走原样。
+                _auto_update_qfq_backoff_until = (
+                    time.monotonic() + _auto_update_qfq_backoff_seconds
+                )
+                _auto_update_qfq_backoff_seconds = min(
+                    _auto_update_qfq_backoff_seconds * 2,
+                    _AUTO_UPDATE_QFQ_ONLY_BACKOFF_MAX_SECONDS,
+                )
+            else:
+                _auto_update_qfq_backoff_until = 0.0
+                _auto_update_qfq_backoff_seconds = _AUTO_UPDATE_QFQ_ONLY_BACKOFF_SECONDS
         except Exception as error:
             logger.warning("自动更新调度器执行失败(非致命): %s", error)
 
@@ -622,7 +743,13 @@ def _run_startup_maintenance(
             IncrementalUpdater(
                 duck=duck, sqlite=sqlite
             )._reconcile_crashed_incremental_jobs(only_if_owner_dead=True)
-            run_auto_update_child(duck, sqlite)
+            # 2026-12-02（reports/200 §6）：启动触发**必须先问到不到期**。
+            # 决策与理由全部收在 `_should_run_startup_update()`（含 "qfq" 只等源侧
+            # 的退避）；这里只负责调它并落痕。
+            if _should_run_startup_update(duck, sqlite, controller):
+                run_auto_update_child(duck, sqlite)
+            else:
+                logger.info("启动时不跑更新子进程（未到期 / 只等源侧 qfq / 已关闭或暂停）")
         else:
             logger.info("自动更新已关闭或暂停，跳过")
     except Exception as error:
@@ -953,15 +1080,128 @@ def create_app(
     # ─── 健康检查 ──────────────────────────────────────────────────
     @app.get("/api/health")
     async def health_check(request: Request) -> dict:
-        """Report ready only after both profile databases accept a read probe."""
+        """Liveness probe: 进程能应答就 200，业务降级只写进响应体。
+
+        2026-12-02 实测：更新子进程持 DuckDB 写锁期间，这里的双库探针抛
+        "Cannot open file ... already open in PID"，于是整条探活返回 503。
+        外部守护/负载均衡/人都把 503 读成"服务不可用"，"正在正常更新"与
+        "进程真的挂了"因此不可区分（用户原话："现在进程卡死运行一天你都
+        不知道"）。现在把两件事拆开：
+
+        * **存活**：只要进程还能构造这个响应就 200；``status`` 取
+          ``ok`` / ``degraded``，``status="ok"`` ⇔ ``degraded_reasons`` 为空；
+        * **降级原因**（``degraded_reasons``，全部毫秒级来源，不新建表、
+          不做重查询）：
+          - ``auto_update_running`` ← 已有更新锁文件
+            ``update_lock_active()``（stat + 读锁文件）/ 本进程子进程内存标志
+            ``auto_update_child_is_active()`` / ``job_logs`` 里最新一条
+            ``job_type='incremental_update' AND status='running'`` 的行；
+          - ``db_locked`` ← ``duckdb_write_lock_active()``（``.duckdb.write.lock``）
+            或 DuckDB 探针抛 ``DuckDBReadLockedError``；
+          - ``readiness_checking`` ← ``app.state.startup_readiness["checking"]``
+            （没有已发布的核对结论 = 后台核对还没跑完）；
+        * ``auto_update.elapsed_seconds`` ← 上面那条 running 作业行的
+          ``started_at`` 字段（UTC ISO；解析不了一律 0，不猜负数）；
+        * **真故障**：双库探针读不出来、且没有任何写窗口可以解释（库文件
+          损坏 / 权限 / 磁盘掉线）才沿用旧的 503 + ``detail.status=
+          "unavailable"``，status_code 不变，不新增失败面。
+
+        写窗口内**不做** DuckDB 探针：读连接起不来时它要退避重试约 5s 才
+        抛（``duckdb_store`` 的锁退避），会把健康检查从毫秒拖成秒级；
+        "现在还能不能读"由 ``/api/ready`` 回答，health 只回答"进程还活着吗"。
+        """
+        duck = request.app.state.duck
+        sqlite = request.app.state.sqlite
+        degraded_reasons: list[str] = []
+
+        def _write_window() -> tuple[bool, bool]:
+            """(自动更新锁, DuckDB 写锁) —— 只 stat + 读锁文件，毫秒级。"""
+            try:
+                from app.core.storage.update_lock import (
+                    duckdb_write_lock_active,
+                    update_lock_active,
+                )
+
+                return (
+                    update_lock_active(duck.db_path),
+                    duckdb_write_lock_active(duck.db_path),
+                )
+            except Exception as error:  # noqa: BLE001 - 探测失败不得把 health 变成 500
+                logger.warning("/api/health 写锁探测失败(按无锁处理): %s", error)
+                return False, False
+
+        # ① 写窗口：跨进程更新锁 + 本进程子进程标志（内存读，无 IO）。
+        update_lock, duck_write_lock = _write_window()
+        auto_update_running = update_lock or auto_update_child_is_active()
+
+        # ② running 作业行：单行主键倒序（job_logs.id 是 INTEGER PRIMARY KEY
+        #    AUTOINCREMENT，倒序扫一遍即命中），只取 started_at 算 elapsed。
+        #    作业行"stale 未结算"也如实显示 —— 那正是"更新卡死一天"要暴露的
+        #    信号（同 /api/data-status/auto-update 的 latest_job 口径）。
+        job_started_at: Any = None
         try:
-            request.app.state.duck.read_query("SELECT 1 AS ready")
-            request.app.state.sqlite.query("SELECT 1 AS ready")
+            job_rows = sqlite.query(
+                """SELECT started_at FROM job_logs
+                   WHERE job_type = 'incremental_update' AND status = 'running'
+                   ORDER BY id DESC LIMIT 1"""
+            )
+        except Exception as error:  # noqa: BLE001 - 读不到作业行不影响探活
+            logger.warning("/api/health 读取 running 作业行失败(非致命): %s", error)
+            job_rows = []
+        if job_rows:
+            auto_update_running = True
+            job_started_at = job_rows[0].get("started_at")
+
+        # ③ 库探针：写窗口内跳过 DuckDB（见 docstring），SQLite 走 WAL 照测。
+        db_locked = duck_write_lock
+        if not auto_update_running and not duck_write_lock:
+            try:
+                duck.read_query("SELECT 1 AS ready")
+            except DuckDBReadLockedError:
+                db_locked = True
+            except Exception as error:
+                # 唯一合理例外：写窗口恰好在探测期间打开（2026-12-02 现场）。
+                # 只有"没有任何写窗口解释"的读失败才沿用旧的 503。
+                update_lock, duck_write_lock = _write_window()
+                if update_lock or duck_write_lock:
+                    auto_update_running = auto_update_running or update_lock
+                    db_locked = True
+                else:
+                    raise HTTPException(
+                        status_code=503,
+                        detail={"status": "unavailable", "error": str(error)},
+                    ) from error
+        try:
+            sqlite.query("SELECT 1 AS ready")
         except Exception as error:
             raise HTTPException(
                 status_code=503,
                 detail={"status": "unavailable", "error": str(error)},
             ) from error
+
+        if auto_update_running:
+            degraded_reasons.append("auto_update_running")
+        if db_locked:
+            degraded_reasons.append("db_locked")
+        readiness = getattr(request.app.state, "startup_readiness", None)
+        if not isinstance(readiness, dict) or bool(readiness.get("checking")):
+            degraded_reasons.append("readiness_checking")
+
+        elapsed_seconds: int | None = None
+        if auto_update_running:
+            elapsed_seconds = 0
+            if job_started_at:
+                try:
+                    started = datetime.fromisoformat(str(job_started_at))
+                    if started.tzinfo is None:
+                        # job_logs.started_at 的 schema 默认 CURRENT_TIMESTAMP 是 UTC
+                        started = started.replace(tzinfo=UTC)
+                    elapsed_seconds = int(
+                        max((datetime.now(UTC) - started).total_seconds(), 0.0)
+                    )
+                except (TypeError, ValueError) as error:
+                    logger.warning("/api/health 解析作业 started_at 失败: %s", error)
+
         # 前端构建指纹（与页面右下角 VD build 标记一致），便于远程比对版本。
         frontend_build = None
         try:
@@ -972,11 +1212,18 @@ def create_app(
                 ).hexdigest()[:8]
         except OSError:
             frontend_build = None
+        # 兼容：version/config_loaded/frontend_build 的字段名与取值都不变，
+        # status 从"恒 ok"扩成 ok/degraded，新增两个只增不改的字段。
         return {
-            "status": "ok",
+            "status": "degraded" if degraded_reasons else "ok",
             "version": "0.1.0",
             "config_loaded": True,
             "frontend_build": frontend_build,
+            "degraded_reasons": degraded_reasons,
+            "auto_update": {
+                "running": bool(auto_update_running),
+                "elapsed_seconds": elapsed_seconds,
+            },
         }
 
     # ─── 数据库状态 ──────────────────────────────────────────────
