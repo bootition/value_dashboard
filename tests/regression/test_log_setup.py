@@ -14,18 +14,34 @@ import logging
 import logging.handlers
 import os
 import re
+import sys
 import threading
 import time
 import warnings
 from collections.abc import Callable, Iterator
 from pathlib import Path
-from types import ModuleType
+from types import ModuleType, SimpleNamespace
 
 import pytest
 
+import app.core.log_setup as log_setup
 from app.core.log_setup import open_child_log, silence_known_noise
 
-_PANDAS_COPY_MESSAGE = r"A value is being set on a copy of a slice"
+#: 过滤器里那条 message 前缀（**从这里取**，不手抄第二个副本：文案改了用例要跟着改，
+#: 但"用例里的字面量和实现里的字面量不一致"本身就该红）。
+_PANDAS_COPY_MESSAGE = log_setup._PANDAS_COPY_WARNING
+
+#: pandas 2.x 的**真实** message（实测 2.3.3：``_check_setitem_copy`` 拼的 ``t``
+#: 第一个字符就是换行）。只把 ``being`` 换成 ``trying to be`` 仍然匹配不上这条。
+_REAL_PANDAS_COPY_WARNING = (
+    "\nA value is trying to be set on a copy of a slice from a DataFrame.\n"
+    "Try using .loc[row_indexer,col_indexer] = value instead\n\n"
+    "See the caveats in the documentation: https://pandas.pydata.org/pandas-docs/"
+    "stable/user_guide/indexing.html#returning-a-view-versus-a-copy"
+)
+
+#: 旧版 pandas 的文案（不带句号的 "being set" 形态）。
+_OLD_PANDAS_COPY_WARNING = "\nA value is being set on a copy of a slice from a DataFrame"
 
 #: 心跳与外部守护（``scripts/watch_service.py``）的契约：行内必须有 ``[heartbeat]``
 #: 前缀与 ``pid=<数字>``；``seq=`` / ``at=`` 是本项目自己的判活唯一标记。
@@ -86,22 +102,141 @@ def test_open_child_log_keeps_at_most_backups_history_files(tmp_path: Path) -> N
 
 
 def test_silence_known_noise_is_idempotent() -> None:
-    """连调两次不重复加 warnings 过滤器，httpx/httpcore 级别都是 WARNING。"""
+    """连调三次不重复加 warnings 过滤器，httpx/httpcore 级别都是 WARNING。
+
+    清单是**混合**的（message 前缀 / akshare 模块 / pandas category），所以幂等
+    必须**逐条**判：按"总条数"判会漏装，按"有没有加过"判会重复装。
+    """
     silence_known_noise()
     filters_after_first = len(warnings.filters)
+    silence_known_noise()
     silence_known_noise()
 
     assert logging.getLogger("httpx").level == logging.WARNING
     assert logging.getLogger("httpcore").level == logging.WARNING
-    assert len(warnings.filters) == filters_after_first
+    assert len(warnings.filters) == filters_after_first, "重复调用不许再叠过滤器"
 
+    # 清单里每一条都真的装上了，且**每条只有一份**。
+    for spec in log_setup._noise_filters():
+        assert log_setup._has_noise_filter(*spec), f"漏装过滤器 {spec!r}"
     matched = [
         entry
         for entry in warnings.filters
         if entry[0] == "ignore"
         and getattr(entry[1], "pattern", None) == _PANDAS_COPY_MESSAGE
     ]
-    assert len(matched) == 1
+    assert len(matched) == 1, "pandas 文案前缀那条只许有一份"
+
+
+# ─────────────────────────────────────────────────────────────────────────────
+# 1b) pandas SettingWithCopyWarning：两种文案 + **前导换行**都要吞掉
+#
+# 事故形态（2026-12 实测）：过滤器写的是 ``A value is being set on a copy of a
+# slice``，而 pandas 抛的是 ``A value is trying to be set on ...``，前缀正则
+# 永远匹配不上 → 一轮更新的 stderr 1103 行里有 960 行（87%）是这条噪音。
+# 而且 pandas 的 message **以换行开头**，只换词也仍然匹配不上。
+# ─────────────────────────────────────────────────────────────────────────────
+
+
+def test_silence_known_noise_swallows_both_pandas_copy_warnings() -> None:
+    """现行文案 + 旧版文案（含前导换行、不含前导换行）都必须被吞掉。"""
+    silence_known_noise()
+
+    with warnings.catch_warnings(record=True) as caught:
+        warnings.warn(_REAL_PANDAS_COPY_WARNING, UserWarning, stacklevel=1)
+        warnings.warn(_OLD_PANDAS_COPY_WARNING, UserWarning, stacklevel=1)
+        warnings.warn(
+            "A value is trying to be set on a copy of a slice from a DataFrame.",
+            UserWarning,
+            stacklevel=1,
+        )
+        warnings.warn(
+            "A value is being set on a copy of a slice", UserWarning, stacklevel=1
+        )
+        warnings.warn("不相关的第三方 warning 必须照抛", UserWarning, stacklevel=1)
+
+    messages = [str(item.message) for item in caught]
+    assert messages == ["不相关的第三方 warning 必须照抛"], (
+        "两种文案都该被吞、无关 warning 该照抛；实际留下: " + repr(messages)
+    )
+
+
+def test_copy_warning_filters_do_not_swallow_unrelated_warnings() -> None:
+    """反面对照：别的警告类型 / 别的 akshare 之外模块的 FutureWarning 不许受影响。"""
+    silence_known_noise()
+
+    with warnings.catch_warnings(record=True) as caught:
+        warnings.warn("some unrelated RuntimeWarning", RuntimeWarning, stacklevel=1)
+        warnings.warn_explicit(
+            "我们自己的升级信号",
+            FutureWarning,
+            "app/core/update_parts/prices_step.py",
+            1,
+            module="app.core.update_parts.prices_step",
+        )
+
+    messages = [str(item.message) for item in caught]
+    assert messages == ["some unrelated RuntimeWarning", "我们自己的升级信号"], messages
+
+
+def test_silence_known_noise_swallows_akshare_future_warning_only() -> None:
+    """akshare 内部的 FutureWarning（第三方弃用提示）压掉，**按模块**收窄。"""
+    silence_known_noise()
+
+    akshare_module = "akshare.stock_fundamental.stock_gbjg_em"
+    with warnings.catch_warnings(record=True) as caught:
+        warnings.warn_explicit(
+            "akshare 内部弃用提示", FutureWarning, "stock_gbjg_em.py", 1,
+            module=akshare_module,
+        )
+        warnings.warn_explicit(
+            "我们自己的升级信号", FutureWarning, "prices_step.py", 2,
+            module="app.core.update_parts.prices_step",
+        )
+
+    messages = [str(item.message) for item in caught]
+    assert messages == ["我们自己的升级信号"], messages
+
+
+def test_copy_warning_category_filter_uses_already_loaded_pandas(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """pandas 已在 ``sys.modules`` 时按 **category** 装一条（不猜文案，也不 import）。"""
+
+    class _FakeSettingWithCopyWarning(UserWarning):
+        """冒充 ``pandas.errors.SettingWithCopyWarning``（措辞未知也能认出来）。"""
+
+    fake_pandas = SimpleNamespace(
+        errors=SimpleNamespace(SettingWithCopyWarning=_FakeSettingWithCopyWarning)
+    )
+    monkeypatch.setitem(sys.modules, "pandas", fake_pandas)
+
+    assert (
+        log_setup._loaded_setting_with_copy_warning() is _FakeSettingWithCopyWarning
+    ), "从 sys.modules 里取不到 category，过滤器清单就少一条"
+    silence_known_noise()
+
+    with warnings.catch_warnings(record=True) as caught:
+        # 措辞完全陌生：只有按 category 认人才能吞掉。
+        warnings.warn("pandas 哪天又改了措辞", _FakeSettingWithCopyWarning, stacklevel=1)
+        warnings.warn("不相关的第三方 warning 必须照抛", UserWarning, stacklevel=1)
+
+    messages = [str(item.message) for item in caught]
+    assert messages == ["不相关的第三方 warning 必须照抛"], messages
+
+
+def test_silence_known_noise_never_imports_pandas(monkeypatch: pytest.MonkeyPatch) -> None:
+    """既有硬约束：启动路径上不许为了装过滤器去 import pandas（太重）。"""
+    real_pandas = sys.modules.pop("pandas", None)
+    try:
+        silence_known_noise()
+        assert "pandas" not in sys.modules, "silence_known_noise 不许 import pandas"
+        assert log_setup._loaded_setting_with_copy_warning() is None
+        # 取不到 category 时，message 前缀那条仍然要在（否则等于没降噪）。
+        assert log_setup._has_noise_filter(_PANDAS_COPY_MESSAGE, Warning, "")
+    finally:
+        if real_pandas is not None:
+            monkeypatch.setitem(sys.modules, "pandas", real_pandas)
 
 
 # ─────────────────────────────────────────────────────────────────────────────
@@ -243,11 +378,17 @@ def test_configure_update_logging_silences_third_party_noise() -> None:
     filters_before = len(warnings.filters)
     try:
         cli_main._configure_update_logging()
+        filters_after_first = len(warnings.filters)
+        cli_main._configure_update_logging()  # 幂等：再跑一次不许继续叠
 
         assert logging.getLogger("httpx").level == logging.WARNING
         assert logging.getLogger("httpcore").level == logging.WARNING
-        # 降噪只动 warnings 过滤器与这两个 logger：最多各加一条过滤器。
-        assert len(warnings.filters) - filters_before <= 1
+        # 降噪只动 warnings 过滤器与这两个 logger：增量不超过清单条数，
+        # 且第二次调用一条都不许再加（幂等）。
+        assert len(warnings.filters) - filters_before <= len(log_setup._noise_filters())
+        assert filters_after_first == len(warnings.filters)
+        for spec in log_setup._noise_filters():
+            assert log_setup._has_noise_filter(*spec), f"漏装过滤器 {spec!r}"
     finally:
         root.handlers[:] = original_handlers
         root.setLevel(original_level)

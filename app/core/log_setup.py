@@ -13,6 +13,7 @@ from __future__ import annotations
 import logging
 import logging.handlers
 import os
+import sys
 import threading
 import time
 import warnings
@@ -22,8 +23,34 @@ from typing import TextIO
 
 logger = logging.getLogger(__name__)
 
-#: pandas 的 SettingWithCopyWarning 文案前缀（来自 akshare 内部，非本项目代码）。
-_PANDAS_COPY_WARNING = r"A value is being set on a copy of a slice"
+#: pandas ``SettingWithCopyWarning`` 的文案前缀（来自 akshare 内部，非本项目代码）。
+#: 两种文案都要覆盖，缺一个就等于没过滤：
+#:
+#: * 现行（pandas 2.x）：``A value is **trying to be** set on a copy of a slice from a
+#:   DataFrame.``（``pandas/core/generic.py::_check_setitem_copy``）
+#: * 旧版：``A value is **being** set on a copy of a slice ...``
+#:
+#: 三个细节都是实测踩出来的，缺一个过滤就静默失效：
+#:
+#: 1. ``warnings.filterwarnings(message=...)`` 是**前缀正则**（``re.match``），
+#:    旧写法只认 ``A value is being set ...``，而 pandas 实际抛的是
+#:    ``A value is trying to be set ...`` → **从来没匹配上过**（2026-12 实测：一轮更新
+#:    stderr 1103 行里有 960 行 = 这条 6 行 ×160 次）；
+#: 2. 两种文案都要认 → ``(?:being|trying to be)`` 分支；
+#: 3. pandas 的真 message **以换行开头**（``t = "\nA value is trying to be set ..."``），
+#:    所以前缀前面必须有 ``\s*``——只把词换成 ``trying to be`` 仍然匹配不上。
+_PANDAS_COPY_WARNING = r"\s*A value is (?:being|trying to be) set on a copy of a slice"
+
+#: 第三方库**自己内部**的 FutureWarning 收窄到 akshare：本项目改不了它的调用方式，
+#: 但它会按请求数刷屏（每个 ``pd.read_html`` / 字段写入都可能来一条）。
+#: ``module=`` 在 ``warnings.warn`` 里匹配的是**发出警告那个模块的 ``__name__``**
+#: （实测是 ``akshare.stock_fundamental.stock_gbjg_em``，不是文件路径），所以这里
+#: 用点号正则；**不放宽**成"所有 FutureWarning"（那是我们自己的升级信号）。
+_AKSHARE_MODULE_PATTERN = r"akshare\..*"
+
+#: 一条要装的 warnings 过滤器：``(message 前缀正则, category, module 正则)``。
+#: ``message=""`` = 不限文案，``module=""`` = 不限模块。
+_NoiseFilter = tuple[str, type[Warning], str]
 
 #: 逐请求噪音的 logger 名单：INFO 级别下的每个 HTTP 请求都会留一行。
 _NOISY_THIRD_PARTY_LOGGERS = ("httpx", "httpcore")
@@ -87,13 +114,61 @@ def open_child_log(
     return path.open("a", encoding="utf-8")
 
 
-def _has_copy_warning_filter() -> bool:
-    """``warnings.filters`` 里是否已有我们那条 ignore 过滤器（幂等判据）。"""
+def _loaded_setting_with_copy_warning() -> type[Warning] | None:
+    """从 ``sys.modules`` 里**已经导入**的 pandas 取 ``SettingWithCopyWarning`` 类。
+
+    **刻意不 import pandas**：本模块挂在 CLI / Web 的启动路径上
+    （``app/cli/main.py::_configure_update_logging``、``app/web/main.py::run_server``），
+    import pandas 要几百毫秒还要连带 numpy / pytz，为了装一条过滤器不值当。
+
+    取舍（写清楚，免得下一个人以为是漏了）：**取不到就不装这条**——pandas 尚未导入时
+    这条过滤器不存在，此时靠 :data:`_PANDAS_COPY_WARNING` 那条 message 前缀兜住
+    （两种历史文案 + 前导换行都覆盖）。取到就能**连"pandas 又改了措辞"一起免疫**——
+    这正是"按 category 过滤"比"猜文案"结实的地方：文案是别人的内部实现细节，
+    ``SettingWithCopyWarning`` 这个类名才是稳定契约。
+    """
+    pandas = sys.modules.get("pandas")
+    if pandas is None:
+        return None
+    errors = getattr(pandas, "errors", None) or sys.modules.get("pandas.errors")
+    candidate = getattr(errors, "SettingWithCopyWarning", None)
+    if isinstance(candidate, type) and issubclass(candidate, Warning):
+        return candidate
+    return None
+
+
+def _noise_filters() -> tuple[_NoiseFilter, ...]:
+    """要装的 ``warnings`` 过滤器清单（每次调用现算，因为 category 依赖已加载的模块）。"""
+    filters: list[_NoiseFilter] = [
+        # 1) 主防线：两种文案 + 前导换行，**不依赖 pandas 是否已加载**。
+        (_PANDAS_COPY_WARNING, Warning, ""),
+        # 2) akshare 内部的 FutureWarning（第三方弃用提示，改不了但刷屏）。
+        ("", FutureWarning, _AKSHARE_MODULE_PATTERN),
+    ]
+    copy_warning = _loaded_setting_with_copy_warning()
+    if copy_warning is not None:
+        # 3) 兜底：按 category 认人，pandas 再改文案也不会漏（前提是它已在内存里）。
+        filters.append(("", copy_warning, ""))
+    return tuple(filters)
+
+
+def _has_noise_filter(message: str, category: type[Warning], module: str) -> bool:
+    """``warnings.filters`` 里是否已有**这一条** ignore 过滤器（幂等判据）。
+
+    比对的是 ``filterwarnings`` 编译后的四条：action / message 正则 / category /
+    module 正则。``warnings`` 把**空** message 与**空** module 都存成 ``None``
+    （不是空字符串、也不是 ``re.compile("")``），所以两边都归一成 "pattern 或 None" 再比。
+    """
+    expected_message = message or None
+    expected_module = module or None
     for entry in warnings.filters:
-        if entry[0] != "ignore":
+        if entry[0] != "ignore" or entry[2] is not category:
             continue
-        if getattr(entry[1], "pattern", None) == _PANDAS_COPY_WARNING:
-            return True
+        if getattr(entry[1], "pattern", None) != expected_message:
+            continue
+        if getattr(entry[3], "pattern", None) != expected_module:
+            continue
+        return True
     return False
 
 
@@ -103,7 +178,10 @@ def silence_known_noise() -> None:
     - pandas ``SettingWithCopyWarning``：实测 14456 条，全部来自 akshare 内部
       （``akshare/stock_fundamental/stock_gbjg_em.py``），不是本项目代码。
       **故意不 import pandas**——启动路径上导入 pandas 太重，而按 warning
-      message 过滤根本不需要那个模块。
+      message 过滤根本不需要那个模块。代价是"按 category 过滤"那条只有在
+      pandas 已经在 ``sys.modules`` 里时才装得上（见
+      :func:`_loaded_setting_with_copy_warning` 的取舍说明）；message 前缀那条
+      永远装得上，两种文案 + 前导换行都覆盖。
     - ``httpx`` / ``httpcore``：INFO 级别下每个请求打一行
       ``HTTP Request: GET https://... "HTTP/1.1 200 OK"``，降到 WARNING 后只会
       剩下真正的异常。
@@ -114,9 +192,17 @@ def silence_known_noise() -> None:
     ``make_response`` 的结构解析），自动更新子进程的 stdout 又被重定向成运维
     日志；这里多打一个字都是脏数据。（2026-11-30 reports/197 §4 复核：本函数
     没有任何输出语句。）
+
+    过滤器清单见 :func:`_noise_filters`（message 前缀 / akshare FutureWarning /
+    pandas category），幂等判据是**逐条**比对，不是"总条数"——混合清单下按条数
+    判断会漏装或重复装。
     """
-    if not _has_copy_warning_filter():
-        warnings.filterwarnings("ignore", message=_PANDAS_COPY_WARNING)
+    for message, category, module in _noise_filters():
+        if _has_noise_filter(message, category, module):
+            continue
+        warnings.filterwarnings(
+            "ignore", message=message, category=category, module=module,
+        )
     for name in _NOISY_THIRD_PARTY_LOGGERS:
         logging.getLogger(name).setLevel(logging.WARNING)
 

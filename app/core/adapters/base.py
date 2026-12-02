@@ -188,6 +188,50 @@ class DataAdapter(Protocol):
         ...
 
 
+# ─── 限速等待计量（只读计数器，**不参与任何限速判据**）─────────────────────
+#
+# 为什么需要它（reports/199 §2 的现场）：价格阶段那行"耗时拆解"过去把
+# "排队/限速"算成 `总 - 抓取 - 写库`，可抓取区间**本身就把 0.2s 间隔锁的
+# sleep 包在里面**，于是这一项结构上永远是 0 —— 想知道的那一项恰好测不出来。
+# 现在由 :meth:`BaseAdapter._wait_rate_limit` 在真正 sleep 的地方**如实记账**。
+#
+# 为什么是模块级一份、而不是按 adapter 实例分桶：一轮价格阶段会跨多个适配器
+# 实例 + 两个线程池（``vd-price-request`` / ``vd-price-stock``），按实例分桶后
+# "这一轮总共等了多久"还得遍历实例、还容易漏；调用方只要在阶段开始时
+# :func:`reset_rate_limit_wait`、结束时 :func:`rate_limit_wait_seconds` 读一次。
+# 代价是"同时跑两个不同阶段"时读数会混——价格步骤与其他步骤本来就是串行的
+# （自动更新控制器加锁），所以按全局累计是安全的。
+_RATE_LIMIT_WAIT_LOCK = threading.Lock()
+_RATE_LIMIT_WAIT_TOTAL: float = 0.0
+
+
+def reset_rate_limit_wait() -> None:
+    """把"限速等待累计"归零（阶段开始时调用；幂等、线程安全）。"""
+    global _RATE_LIMIT_WAIT_TOTAL
+    with _RATE_LIMIT_WAIT_LOCK:
+        _RATE_LIMIT_WAIT_TOTAL = 0.0
+
+
+def rate_limit_wait_seconds() -> float:
+    """自上次 :func:`reset_rate_limit_wait` 以来，所有线程在限速锁上**睡掉**的总秒数。
+
+    语义是"各线程累加"：16 个线程各等 0.2s 就是 3.2s，所以它可以**大于**墙钟，
+    与"抓取(墙钟)"是两个不同口径 —— 日志里必须标清楚，别让读数的人相加。
+    """
+    with _RATE_LIMIT_WAIT_LOCK:
+        return _RATE_LIMIT_WAIT_TOTAL
+
+
+def _record_rate_limit_wait(seconds: float) -> None:
+    """把一次限速等待累加进模块级计数器（负数按 0 收口，绝不把总数写成负）。"""
+    global _RATE_LIMIT_WAIT_TOTAL
+    elapsed = max(float(seconds), 0.0)
+    if elapsed <= 0:
+        return
+    with _RATE_LIMIT_WAIT_LOCK:
+        _RATE_LIMIT_WAIT_TOTAL += elapsed
+
+
 # ─── 基础适配器（提供通用功能） ─────────────────────────────────────
 
 class BaseAdapter:
@@ -224,12 +268,25 @@ class BaseAdapter:
         return request.data_type in self._supported
 
     def _wait_rate_limit(self) -> None:
-        """确保请求间隔不低于 rate_limit"""
+        """确保请求间隔不低于 rate_limit
+
+        **限速行为一个字没改**（同一把实例锁、同一个 sleep、同一处
+        ``_last_request_time`` 更新）；只是在真睡完之后把**实际睡掉的时长**记进
+        模块级计数器（:func:`rate_limit_wait_seconds`），供价格阶段的耗时拆解
+        单独报"限速等待"。记账放在锁外：计数器自己的锁与实例锁不会嵌套。
+        """
+        waited = 0.0
         with self._rate_limit_lock:
             elapsed = time.monotonic() - self._last_request_time
             if elapsed < self._adaptive_rate_limit:
+                # 记"真的睡了多久"而不是"计划睡多久"：sleep 普遍会超时一两毫秒，
+                # 一轮上万次请求按计划值记会系统性低估。
+                sleep_started = time.monotonic()
                 time.sleep(self._adaptive_rate_limit - elapsed)
+                waited = time.monotonic() - sleep_started
             self._last_request_time = time.monotonic()
+        if waited > 0:
+            _record_rate_limit_wait(waited)
 
     def record_response_duration(self, seconds: float) -> None:
         """Adapt request spacing to recent source latency without changing config.
