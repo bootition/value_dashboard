@@ -1222,10 +1222,10 @@ class DuckDBStore:
         # "different configuration"（实测），不先关就只能靠 _connect_writer
         # 的 ~90s 退避硬等。返回值给 finally 对账用。
         self._invalidate_read_caches(wait_seconds=_WRITE_DRAIN_WAIT_SECONDS)
+        committed = False
         with self._write_lock(timeout):
             self._revalidate()
             conn = self._connect_writer()
-            committed = False
             try:
                 yield conn
                 committed = True
@@ -1234,18 +1234,30 @@ class DuckDBStore:
                 # 写期间别的线程可能又建了缓存只读连接（它读到的是写前的页），
                 # 收尾再失效一次：generation 也一并 +1，双保险。
                 self._invalidate_read_caches()
-                # 2026-11-19：写事务成功提交后把「内容纪元」+1（O(1)，一次 sqlite 写）。
-                # 目的是让**就地 UPDATE**（行数/最大时间都不变）也能让筛选就绪指纹失效——
-                # 价格表 1750 万行 × 2，做行级 checksum 要 +275ms（基线才 430–510ms），
-                # 而写入自己记账是 O(1)。详见 app/core/storage/content_epoch.py 的模块文档。
-                # 注意：只在**成功**路径记账；读操作完全不经过这里，所以不会误伤缓存。
-                if committed:
-                    with contextlib.suppress(Exception):
-                        from app.core.storage import content_epoch
+        # 2026-12-02（reports/202 H2）：把「内容纪元」推进移到写锁**释放之后**。
+        # content_epoch.bump() 内部用 SQLite `BEGIN IMMEDIATE`（timeout=5s）；
+        # 留在 .duckdb.write.lock 块里，会和反向路径
+        # `exclusive_update → write_connection`（scripts/ 遍布）互相等满超时，
+        # 形成有界环（表现：偶发 5s 卡顿 + 假失败）。
+        # 语义不变：仍然只在**成功**路径推进一次（O(1)，一次 sqlite 写；让就地
+        # UPDATE 也能让筛选就绪指纹失效，详见 content_epoch.py 模块文档）；
+        # 失败 fail-open，只记 WARNING，绝不让原本成功的写变成失败。
+        if committed:
+            try:
+                from app.core.storage import content_epoch
 
-                        content_epoch.bump(
-                            self._path_set.sqlite_path, reason="duckdb_write"
-                        )
+                epoch = content_epoch.bump(
+                    self._path_set.sqlite_path, reason="duckdb_write"
+                )
+                if epoch is None:
+                    logger.warning(
+                        "内容纪元推进失败（DuckDB 写已成功，fail-open）: "
+                        "reason=duckdb_write"
+                    )
+            except Exception as error:
+                logger.warning(
+                    "内容纪元推进异常（DuckDB 写已成功，fail-open）: %s", error
+                )
 
     def _connect_writer(self) -> duckdb.DuckDBPyConnection:
         """Open a read-write connection with bounded retry (caller holds the write lock).
@@ -1304,10 +1316,10 @@ class DuckDBStore:
         """Run all statements on one connection and roll back unless commit succeeds."""
         # 与 write_connection 同理：拿写锁之前先关掉缓存只读连接。
         self._invalidate_read_caches(wait_seconds=_WRITE_DRAIN_WAIT_SECONDS)
+        committed = False
         with self._write_lock(timeout):
             self._revalidate()
             conn = self._connect_writer()
-            committed = False
             try:
                 # 2026-08-14 红队 P3：begin() 移入 try，失败时连接由
                 # finally 的 rollback/close 兜底，不再依赖 GC。
@@ -1322,19 +1334,31 @@ class DuckDBStore:
                 conn.close()
                 # 收尾失效（含写期间新建的读连接），generation +1。
                 self._invalidate_read_caches()
-                # 2026-11-23 修（由测试基建 agent 发现）：这是**第二条写路径** ——
-                # `write_connection()` 提交后会推进内容纪元，这里原先**没有**，
-                # 于是所有走 `transaction()` 的生产写入（analyst_forecast / archive /
-                # backfill / backup / business …）都**不会**让筛选就绪指纹失效，
-                # 等于把"就地改动看不见"的假绿从这个口子放了回来。
-                # 与 `write_connection()` 对齐：只在**提交成功**后推进一次。
-                if committed:
-                    with contextlib.suppress(Exception):
-                        from app.core.storage import content_epoch
+        # 2026-11-23 修（由测试基建 agent 发现）：这是**第二条写路径** ——
+        # `write_connection()` 提交后会推进内容纪元，这里原先**没有**，
+        # 于是所有走 `transaction()` 的生产写入（analyst_forecast / archive /
+        # backfill / backup / business …）都**不会**让筛选就绪指纹失效，
+        # 等于把"就地改动看不见"的假绿从这个口子放了回来。
+        # 与 `write_connection()` 对齐：只在**提交成功**后推进一次。
+        # 2026-12-02（reports/202 H2）：同样移到写锁**释放之后**，避免与
+        # `exclusive_update → write_connection` 形成 5s 有界环；失败只记
+        # WARNING（fail-open），不让成功的提交变成失败。
+        if committed:
+            try:
+                from app.core.storage import content_epoch
 
-                        content_epoch.bump(
-                            self._path_set.sqlite_path, reason="duckdb_transaction"
-                        )
+                epoch = content_epoch.bump(
+                    self._path_set.sqlite_path, reason="duckdb_transaction"
+                )
+                if epoch is None:
+                    logger.warning(
+                        "内容纪元推进失败（DuckDB 提交已成功，fail-open）: "
+                        "reason=duckdb_transaction"
+                    )
+            except Exception as error:
+                logger.warning(
+                    "内容纪元推进异常（DuckDB 提交已成功，fail-open）: %s", error
+                )
 
     def _assert_simple_identifier(self, name: str) -> str:
         """表名/索引名只允许 `[A-Za-z_][A-Za-z0-9_]*`：下面这些 DDL 是拼进 SQL 的。"""

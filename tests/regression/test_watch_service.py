@@ -12,7 +12,9 @@
 3. `app-fallback.log` 存在 → WARN 且退出码仍 0；
 4. 更新中但日志 40 分钟没动 → `update-progress` FAIL（有进程没进展，最难发现）；
 5. 更新已跑 300 分钟 → `update-cycle` FAIL（卡死/长跑）；
-6. health 503 → `health` WARN 且**不是** FAIL、退出码 0（更新期间降级是已知行为）。
+6. health 503 → `health` WARN 且**不是** FAIL、退出码 0（更新期间降级是已知行为）；
+7. 更新锁还在 + 子进程日志 40 分钟没动 → `child-stall` FAIL（只看 mtime，
+   不依赖"开始/完成"文案；锁在 + 日志刚写 → OK）。
 """
 
 from __future__ import annotations
@@ -96,6 +98,18 @@ def age_file(path: Path, minutes_ago: float, now: datetime) -> None:
     os.utime(path, (target, target))
 
 
+def hold_update_lock(env: FakeEnv, *, pid: int = FAKE_PID) -> Path:
+    """假造"更新锁存在且属主活着"。
+
+    路径与 app 侧 `exclusive_update` 的 `.value-dashboard.update.lock` 一致；
+    写 pid 是为了让 `child-stall` 的存活判定走 `process_exists`（由
+    `patch_probes` 换成假结果），不真查本机进程表。
+    """
+    lock = env.data_dir / watch_service.UPDATE_LOCK_FILENAME
+    lock.write_text(f"pid={pid}\ntime=0\n", encoding="utf-8")
+    return lock
+
+
 def patch_probes(
     monkeypatch: pytest.MonkeyPatch,
     *,
@@ -176,7 +190,7 @@ def test_all_healthy_reports_zero_and_exits_zero(
     code, out = run(capsys, base_args(env))
 
     assert code == 0, out
-    assert "SUMMARY: ok=8 warn=0 fail=0" in out, out
+    assert "SUMMARY: ok=9 warn=0 fail=0" in out, out
     assert "FAIL" not in out, out
     entry = json.loads(env.watchdog_log.read_text(encoding="utf-8").strip())
     assert entry["summary"]["fail"] == 0
@@ -223,7 +237,7 @@ def test_fallback_log_is_warn_only(
 
     assert code == 0
     assert statuses(report)["fallback-log"] == "WARN"
-    assert report["summary"] == {"ok": 7, "warn": 1, "fail": 0, "total": 8}
+    assert report["summary"] == {"ok": 8, "warn": 1, "fail": 0, "total": 9}
     tail = next(item for item in report["checks"] if item["name"] == "fallback-log")
     assert len(tail["evidence"]["tail"]) == 3
     # 兜底文件里的心跳都老过主日志 → 判定"主链路看起来已恢复"，WARN 才可行动。
@@ -260,6 +274,84 @@ def test_update_running_without_progress_fails(
     progress = next(item for item in report["checks"] if item["name"] == "update-progress")
     assert progress["evidence"]["threshold_min"] == 20.0
     assert progress["evidence"]["mtime_age_min"] >= 39
+
+
+def test_child_stall_fails_when_lock_is_held_and_log_is_frozen(
+    env: FakeEnv, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    """e-1) 更新锁还在 + 子进程日志 40 分钟没动 → child-stall FAIL。
+
+    这是 H1 的现场：子进程活着（锁在），`wait()` 永不返回，日志一行不加。
+    只看 mtime，不需要日志文本里出现"开始增量更新"。
+    """
+    now = datetime.now()
+    healthy_world(env, now)
+    write_log(
+        env.update_log,
+        [
+            update_start_line(45, now),
+            progress_line(41, now),
+        ],
+    )
+    age_file(env.update_log, 40, now)
+    hold_update_lock(env)
+    patch_probes(monkeypatch)
+
+    code, report = run_json(capsys, base_args(env))
+    observed = statuses(report)
+    stall = next(item for item in report["checks"] if item["name"] == "child-stall")
+
+    assert code == 1
+    assert observed["child-stall"] == "FAIL"
+    assert "更新子进程在跑但" in stall["message"]
+    assert "没有任何输出" in stall["message"]
+    assert stall["evidence"]["threshold_min"] == 25.0
+    assert stall["evidence"]["mtime_age_min"] >= 39
+    assert stall["evidence"]["active_locks"], "锁还在的事实必须进证据"
+
+
+def test_child_stall_ok_when_log_was_written_recently(
+    env: FakeEnv, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    """e-2) 更新锁还在 + 子进程日志 2 分钟前刚写 → child-stall OK（别误报）。"""
+    now = datetime.now()
+    healthy_world(env, now)
+    write_log(
+        env.update_log,
+        [
+            update_start_line(30, now),
+            progress_line(2, now),
+        ],
+    )
+    age_file(env.update_log, 2, now)
+    hold_update_lock(env)
+    patch_probes(monkeypatch)
+
+    code, report = run_json(capsys, base_args(env))
+    observed = statuses(report)
+    stall = next(item for item in report["checks"] if item["name"] == "child-stall")
+
+    assert code == 0
+    assert observed["child-stall"] == "OK"
+    assert "刚有输出" in stall["message"]
+    assert 1 <= stall["evidence"]["mtime_age_min"] <= 3
+
+
+def test_child_stall_ignores_stale_lock_whose_owner_is_dead(
+    env: FakeEnv, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    """e-3) 锁文件是崩溃残留（属主 PID 已死）→ 不算"在跑"，不误报卡死。"""
+    now = datetime.now()
+    healthy_world(env, now)
+    age_file(env.update_log, 40, now)
+    hold_update_lock(env, pid=FAKE_PID + 1)  # patch_probes 只认 FAKE_PID 活着
+    patch_probes(monkeypatch)
+
+    code, report = run_json(capsys, base_args(env))
+    observed = statuses(report)
+
+    assert code == 0
+    assert observed["child-stall"] == "OK"
 
 
 def test_update_cycle_over_limit_fails(
@@ -448,7 +540,7 @@ def test_watchdog_log_self_truncates(
     assert code == 0
     kept = env.watchdog_log.read_text(encoding="utf-8").strip().splitlines()
     assert len(kept) == 3
-    assert json.loads(kept[-1])["summary"]["total"] == 8
+    assert json.loads(kept[-1])["summary"]["total"] == 9
 
 
 def test_no_write_log_leaves_no_file(

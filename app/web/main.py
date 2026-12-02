@@ -153,6 +153,92 @@ def recover_interrupted_auto_update(
     return True
 
 
+# ── 更新子进程 wait() 的硬上限与心跳（2026-12-02 audit H1）──────────────
+# 事故：调度器用 `_auto_update_spawn_lock` 把整个无 timeout 的
+# `process.wait()` 包住。子进程"活着但不动"时 wait() 永不返回 → 锁永不释放 →
+# 调度器不再 tick、`_auto_update_child_active` 永远 True、全程零日志。
+# 现在：wait 有硬上限（2.5h，比实测最长一轮 52 分钟留足余量），期间每 2 分钟
+# 一行 INFO 心跳；超限强杀并走既有的"刚 reap 到的 pid"回收路径。
+_AUTO_UPDATE_CHILD_MAX_SECONDS = 9000.0  # 2.5 小时
+_AUTO_UPDATE_CHILD_HEARTBEAT_SECONDS = 120.0  # 2 分钟
+_AUTO_UPDATE_CHILD_KILL_GRACE_SECONDS = 30.0
+# 强杀后的可辨识 returncode：负值不可能是子进程真实退出码，日志/回收 reason 里
+# 一眼能看出"这一轮是被父进程杀掉的"。
+_AUTO_UPDATE_CHILD_KILLED_RETURNCODE = -9
+
+
+def _kill_auto_update_child(process: Any, *, pid: int) -> int:
+    """强杀子进程并回收，返回可辨识的 returncode。"""
+    try:
+        process.kill()
+    except Exception as error:  # noqa: BLE001 - 已经要强杀了，杀不掉只能记一笔
+        logger.warning("强杀自动更新子进程 pid=%s 失败(非致命): %s", pid, error)
+    try:
+        returncode = process.wait(timeout=_AUTO_UPDATE_CHILD_KILL_GRACE_SECONDS)
+    except subprocess.TimeoutExpired:
+        logger.warning(
+            "强杀后等待自动更新子进程 pid=%s 回收超过 %.0f 秒，放弃等待",
+            pid,
+            _AUTO_UPDATE_CHILD_KILL_GRACE_SECONDS,
+        )
+        return _AUTO_UPDATE_CHILD_KILLED_RETURNCODE
+    if returncode is None:
+        return _AUTO_UPDATE_CHILD_KILLED_RETURNCODE
+    return int(returncode)
+
+
+def _wait_auto_update_child(process: Any, *, pid: int) -> tuple[int, bool]:
+    """等子进程退出：硬上限 + 心跳，返回 `(returncode, 是否被强杀)`。
+
+    心跳跑在独立 daemon 线程里：就算 `process.wait()` 一整个心跳间隔都不返回
+    （正常的长任务就是这样），"更新子进程运行中"也必须按时落日志——这正是
+    2026-12-02 事故里缺失的那条时间线。
+    """
+    started = time.monotonic()
+    stop_beat = threading.Event()
+
+    def _heartbeat() -> None:
+        while not stop_beat.wait(_AUTO_UPDATE_CHILD_HEARTBEAT_SECONDS):
+            logger.info(
+                "更新子进程运行中: pid=%s 已运行 %d 秒（上限 %d 秒）",
+                pid,
+                int(time.monotonic() - started),
+                int(_AUTO_UPDATE_CHILD_MAX_SECONDS),
+            )
+
+    thread = threading.Thread(
+        target=_heartbeat, name="vd-auto-update-child-heartbeat", daemon=True
+    )
+    thread.start()
+    # 启动即落一行：既是心跳起点，也让"起完就没动静"与"压根没起"可区分。
+    logger.info(
+        "更新子进程运行中: pid=%s 已运行 0 秒（上限 %d 秒）",
+        pid,
+        int(_AUTO_UPDATE_CHILD_MAX_SECONDS),
+    )
+    try:
+        while True:
+            remaining = _AUTO_UPDATE_CHILD_MAX_SECONDS - (time.monotonic() - started)
+            if remaining <= 0:
+                logger.warning(
+                    "自动更新子进程 pid=%s 已运行 %.0f 秒，超过上限 %.0f 秒被强杀",
+                    pid,
+                    time.monotonic() - started,
+                    _AUTO_UPDATE_CHILD_MAX_SECONDS,
+                )
+                return _kill_auto_update_child(process, pid=pid), True
+            try:
+                returncode = process.wait(timeout=remaining)
+            except subprocess.TimeoutExpired:
+                # 真进程只会在 remaining 用尽时走到这里；假 Popen/异常实现可能
+                # 立刻抛，睡一小会儿避免忙等。
+                time.sleep(min(0.05, max(remaining, 0.0)))
+                continue
+            return (0 if returncode is None else int(returncode)), False
+    finally:
+        stop_beat.set()
+
+
 def run_auto_update_child(duck: DuckDBStore, sqlite: SQLiteStore) -> bool:
     """Launch the isolated auto-update child when no other update is running.
 
@@ -177,6 +263,7 @@ def run_auto_update_child(duck: DuckDBStore, sqlite: SQLiteStore) -> bool:
     from app.core.log_setup import open_child_log
     from app.core.update import IncrementalUpdater
 
+    process: Any = None
     try:
         IncrementalUpdater(duck=duck, sqlite=sqlite)._reconcile_crashed_incremental_jobs()
         cmd, project_root = _auto_update_command()
@@ -186,48 +273,86 @@ def run_auto_update_child(duck: DuckDBStore, sqlite: SQLiteStore) -> bool:
             # 打开前按大小轮转：该文件是子进程 stdout 的重定向目标，logging
             # handler 的计数看不到子进程的写入，只能用文件大小判断。
             with open_child_log(log_path) as child_log:
-                # Popen（而不是 subprocess.run）+ wait：我们要拿到子进程 pid，
-                # 这样它异常退出时能用"刚被我 wait 到的 pid"作证据回收僵尸锁，
+                # Popen（而不是 subprocess.run）+ 有上限的 wait：我们要拿到子进程
+                # pid，这样它异常退出时能用"刚被我 wait 到的 pid"作证据回收僵尸锁，
                 # 不再靠 _pid_exists 猜死活（reports/152）。
-                process = subprocess.Popen(
-                    cmd,
-                    cwd=project_root,
-                    env=os.environ.copy(),
-                    stdout=child_log,
-                    stderr=subprocess.STDOUT,
-                    # 2026-12-02（reports/201 §5）：显式不建控制台窗口。
-                    # 平时父进程在 cmd 里跑、子进程继承同一个（隐藏的）控制台所以看不见；
-                    # 但只要服务是被"无控制台"的方式拉起的（计划任务 / pythonw / 某些
-                    # IDE），子进程就会拿到一个**新建的可见 conhost**，于是每轮更新都
-                    # 在屏幕上闪一个黑框。加上这个标志后两种启动方式都不会弹窗。
-                    creationflags=(
-                        subprocess.CREATE_NO_WINDOW if os.name == "nt" else 0
-                    ),
-                )
+                # 2026-12-02 audit H1：`_auto_update_spawn_lock` 只包 Popen
+                # 起进程这一小段（"是否已有子进程"的判重由上面的
+                # `_auto_update_child_lock` 负责，且两者都**绝不跨 wait()**）——
+                # 旧实现由调度器持这把锁把整个 wait() 包住，子进程一挂死锁就
+                # 永不释放，调度器再也不 tick。
+                with _auto_update_spawn_lock:
+                    process = subprocess.Popen(
+                        cmd,
+                        cwd=project_root,
+                        env=os.environ.copy(),
+                        stdout=child_log,
+                        stderr=subprocess.STDOUT,
+                        # 2026-12-02（reports/201 §5）：显式不建控制台窗口。
+                        # 平时父进程在 cmd 里跑、子进程继承同一个（隐藏的）控制台所以看不见；
+                        # 但只要服务是被"无控制台"的方式拉起的（计划任务 / pythonw / 某些
+                        # IDE），子进程就会拿到一个**新建的可见 conhost**，于是每轮更新都
+                        # 在屏幕上闪一个黑框。加上这个标志后两种启动方式都不会弹窗。
+                        creationflags=(
+                            subprocess.CREATE_NO_WINDOW if os.name == "nt" else 0
+                        ),
+                    )
                 logger.info("自动更新子进程已启动: pid=%s", process.pid)
-                returncode = process.wait()
-            logger.info("自动更新子进程完成 exit=%s", returncode)
+            returncode, killed = _wait_auto_update_child(process, pid=process.pid)
+            if killed:
+                logger.warning(
+                    "自动更新子进程 pid=%s 超过上限 %.0f 秒被强杀，returncode=%s",
+                    process.pid,
+                    _AUTO_UPDATE_CHILD_MAX_SECONDS,
+                    returncode,
+                )
+            else:
+                logger.info("自动更新子进程完成 exit=%s", returncode)
             if returncode != 0:
                 # 原生崩溃/被强杀不会执行子进程内的 finally，SQLite 会留下
                 # running 标记；父进程是唯一可靠的回收点。
-                recover_interrupted_auto_update(
-                    duck,
-                    sqlite,
-                    reason=f"update_child_exit_{returncode}",
-                    expected_owner_pid=process.pid,
-                )
+                # 但"证据模式"回收（expected_owner_pid）只有在**确认进程已退出**
+                # 时才成立：kill() 失败 + wait(30s) 也超时时子进程可能还活着，
+                # 此时删它写的锁会制造两个写者。poll() 非 None = 已 reap。
+                poll = getattr(process, "poll", None)
+                if poll is not None and poll() is None:
+                    logger.error(
+                        "自动更新子进程 pid=%s 仍在运行，跳过僵尸锁回收（绝不抢活锁）",
+                        process.pid,
+                    )
+                else:
+                    try:
+                        recover_interrupted_auto_update(
+                            duck,
+                            sqlite,
+                            reason=f"update_child_exit_{returncode}",
+                            expected_owner_pid=process.pid,
+                        )
+                    except Exception as recovery_error:  # noqa: BLE001 - 回收失败不许拖垮复位
+                        logger.warning("回收更新子进程残留失败(非致命): %s", recovery_error)
             return True
         except Exception as error:
             logger.warning("自动更新子进程启动失败(非致命): %s", error)
-            recover_interrupted_auto_update(
-                duck,
-                sqlite,
-                reason=f"update_child_launch_failed: {error}",
-            )
+            if process is not None:
+                poll = getattr(process, "poll", None)
+                if poll is None or poll() is None:
+                    _kill_auto_update_child(process, pid=process.pid)
+            try:
+                recover_interrupted_auto_update(
+                    duck,
+                    sqlite,
+                    reason=f"update_child_launch_failed: {error}",
+                )
+            except Exception as recovery_error:  # noqa: BLE001 - 回收失败不许拖垮复位
+                logger.warning("回收更新子进程残留失败(非致命): %s", recovery_error)
             return False
     finally:
         with _auto_update_child_lock:
             _auto_update_child_active = False
+        logger.info(
+            "自动更新子进程标志已复位: active=False pid=%s",
+            None if process is None else process.pid,
+        )
 
 
 # ── 到期判据的价格门禁（2026-11-30，reports/197 §3）────────────────────
@@ -489,9 +614,11 @@ def _auto_update_scheduler_loop(duck: DuckDBStore, sqlite: SQLiteStore) -> None:
                     "放行一轮整轮去重试源侧（当前退避 %d 分钟）",
                     _auto_update_qfq_backoff_seconds // 60,
                 )
-            with _auto_update_spawn_lock:
-                if auto_update_is_due(duck, sqlite):
-                    run_auto_update_child(duck, sqlite)
+            # 2026-12-02 audit H1：这里不再持 `_auto_update_spawn_lock` ——
+            # 那把锁现在只包 `run_auto_update_child()` 里 Popen 那一小段，
+            # 绝不包 wait()；否则子进程一挂死，调度线程就被锁死到永远。
+            if auto_update_is_due(duck, sqlite):
+                run_auto_update_child(duck, sqlite)
             if reason == "qfq":
                 # 只有"因为 qfq 才跑"的这一轮会加长退避；raw/retry 轮永远走原样。
                 _auto_update_qfq_backoff_until = (
@@ -988,7 +1115,7 @@ def create_app(
 
     # ─── 数据可筛性探针 ────────────────────────────────────────────
     @app.get("/api/ready")
-    async def readiness_probe(request: Request) -> JSONResponse:
+    def readiness_probe(request: Request) -> JSONResponse:
         """Report whether the database can actually be served AND trusted (§6).
 
         2026-11-12 初版：只有 readiness 缓存结论，于是复刻了同一个人为缺陷。
@@ -1087,7 +1214,7 @@ def create_app(
 
     # ─── 健康检查 ──────────────────────────────────────────────────
     @app.get("/api/health")
-    async def health_check(request: Request) -> dict:
+    def health_check(request: Request) -> dict:
         """Liveness probe: 进程能应答就 200，业务降级只写进响应体。
 
         2026-12-02 实测：更新子进程持 DuckDB 写锁期间，这里的双库探针抛
@@ -1236,7 +1363,7 @@ def create_app(
 
     # ─── 数据库状态 ──────────────────────────────────────────────
     @app.get("/api/db/status")
-    async def db_status(request: Request) -> dict:
+    def db_status(request: Request) -> dict:
         duck = request.app.state.duck
         sqlite = request.app.state.sqlite
 

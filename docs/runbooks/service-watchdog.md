@@ -59,7 +59,7 @@ Get-ScheduledTaskInfo -TaskName ValueDashboard-Watchdog
 | 工作目录 = 仓库根 | 脚本里的相对默认路径（`data/logs/...`）才对得上 |
 | `.ps1` 保持 ASCII-only | Windows PowerShell 5.1 按 OEM 代码页读取无 BOM 的 `.ps1`，中文会变乱码甚至破坏解析（`start.bat` 出于同样理由只写 ASCII）。中文说明就放本手册 |
 
-## 2. 8 项检查：看什么、为什么、阈值在哪
+## 2. 9 项检查：看什么、为什么、阈值在哪
 
 | # | 检查 | 判据 | 阈值参数（默认） |
 |---|---|---|---|
@@ -68,11 +68,23 @@ Get-ScheduledTaskInfo -TaskName ValueDashboard-Watchdog
 | 3 | `fallback-log` | `data/logs/app-fallback.log` **存在 → WARN**，附末 5 行；并判读心跳落在哪份文件（在 `start.log`＝主链路已恢复，在兜底＝主链路仍不可用） | 无 |
 | 4 | `update-cycle` | 最后一次 `开始增量更新` 晚于最后一次 `增量更新完成` = **运行中**；已跑 **> 240 分钟 → FAIL**（卡死/长跑），否则 OK 并报已跑时长 | `--max-cycle-min 240` |
 | 5 | `update-progress` | 更新运行中时，`data/logs/auto-update-child.log` 的 **mtime 距今 > 20 分钟 → FAIL**（有进程但没进展——最难发现的那种卡死） | `--progress-stale-min 20` |
-| 6 | `disk` | `data/` 所在盘剩余 **< 10 GB → WARN** | `--min-free-gb 10` |
-| 7 | `process` | `--pid` 指定，或 `netstat -ano` 反查 8765 端口的 LISTENING PID；PID 不存在 → FAIL | `--pid`、`--port 8765` |
-| 8 | `log-stall` | 两份日志（`start.log` / `app-fallback.log`）里**最新**的那份 mtime 距今 **> 15 分钟 → WARN**（日志停摆的旁证） | `--log-stall-min 15` |
+| 6 | `child-stall` | **更新锁还在**（`data/.value-dashboard.update.lock` 或 `data/.locks/db-write.lease.json`，且属主 PID 活着）**且** `auto-update-child.log` 的 **mtime 距今 > 25 分钟 → FAIL**。文案直读："更新子进程在跑但 25 分钟没有任何输出" | `--child-stall-min 25` |
+| 7 | `disk` | `data/` 所在盘剩余 **< 10 GB → WARN** | `--min-free-gb 10` |
+| 8 | `process` | `--pid` 指定，或 `netstat -ano` 反查 8765 端口的 LISTENING PID；PID 不存在 → FAIL | `--pid`、`--port 8765` |
+| 9 | `log-stall` | 两份日志（`start.log` / `app-fallback.log`）里**最新**的那份 mtime 距今 **> 15 分钟 → WARN**（日志停摆的旁证） | `--log-stall-min 15` |
 
-**第 8 项为什么单独存在**：`heartbeat` 看的是"心跳行的时间戳"，`log-stall` 看的是
+**`child-stall` 与 `update-progress` 的分工**（2026-12-02 audit H1）：
+
+- `update-progress` 先看**日志文本**——最后一次"开始增量更新"之后有没有
+  "增量更新完成"——再叠 mtime；子进程的文案一改口径，或者卡在还没写"开始"之前，
+  这条判据就失效。
+- `child-stall` 只看两件硬事实：**更新锁还在**（属主 PID 活着，等价于 app 侧的
+  `update_lock_active`）与 **`auto-update-child.log` 的 mtime**，一行日志都不解析。
+  它抓的是"锁在、进程活着、但再也不输出"——父进程 `process.wait()` 永不返回的那种卡死。
+  锁文件是崩溃残留（属主 PID 已死）时**不算**在跑，避免强杀后 TTL 租约残留造成两小时假红。
+- 锁文件只做 `stat` + 读 pid，**不打开 `data/` 下的任何库**（守护的只读边界不变）。
+
+**第 9 项为什么单独存在**：`heartbeat` 看的是"心跳行的时间戳"，`log-stall` 看的是
 **文件本身还写不写**。两者覆盖的故障面不同——旧构建没有心跳行、或者日志链路整条死掉时，
 `log-stall` 还能说话。它刻意只给 WARN：同一个事件不要被算两次 FAIL（FAIL 留给 `heartbeat`）。
 
@@ -94,8 +106,8 @@ Get-ScheduledTaskInfo -TaskName ValueDashboard-Watchdog
 
 - **503 = WARN**：进日志，人知道"在更新"；
 - **连不上 / 超时 = FAIL**：这才是"服务死了"；
-- 想判"更新是不是卡住"，用 `update-cycle`（跑太久）和 `update-progress`（日志不动），
-  **不要**用 health 状态码来判断。
+- 想判"更新是不是卡住"，用 `update-cycle`（跑太久）、`update-progress`（日志文本没进展）
+  和 `child-stall`（锁还在 + 日志 mtime 停更），**不要**用 health 状态码来判断。
 
 ### 3.1 兜底日志与心跳的关系（2026-12-02 17:27 现场）
 
@@ -132,6 +144,7 @@ Action 参数后追加 `--max-cycle-min 600` 之类（`-DryRun` 会打印出实�
 |---|---|
 | `--heartbeat-stale-min 12` | 心跳每 5 分钟一行，12 分钟＝**漏 2 拍**才算死（避免一次 GC/停顿就报警） |
 | `--progress-stale-min 20` | 正常更新的子进程日志是秒级/分钟级在动；20 分钟不动基本只剩"卡住" |
+| `--child-stall-min 25` | 更新锁在 = 有写窗口；子进程日志 25 分钟一个字节不写，已远超正常阶段间隔。父进程侧 `process.wait()` 的硬上限是 **9000s（2.5h）**，到点会强杀——本判据比它早 2 小时报警，给人留出介入时间 |
 | `--max-cycle-min 240` | 历史整轮增量更新最长约 45–60 分钟（`reports` 里 16:35→17:20 那次 45.5 分钟），4 小时＝明显异常 |
 | `--log-stall-min 15` | 心跳 5 分钟一行，3 拍不写才 WARN |
 | `--min-free-gb 10` | 磁盘满会先炸恢复流程（见 `reports/149`），10 GB 是留给人反应的时间 |
@@ -140,7 +153,7 @@ Action 参数后追加 `--max-cycle-min 600` 之类（`-DryRun` 会打印出实�
 
 - 位置：**`data/logs/watchdog.log`**（一行一个 JSON）。
 - 字段：`ts`（结论时间）、`action`（`null` / `restart` / `restart-failed`）、`detail`、
-  `summary`（ok/warn/fail/total）、`checks`（8 项的 OK/WARN/FAIL 一览）、`messages`（每项一句话）。
+  `summary`（ok/warn/fail/total）、`checks`（9 项的 OK/WARN/FAIL 一览）、`messages`（每项一句话）。
 - 自截断：**超过 5 MB 时只保留最后 1000 行**（`--watchdog-log-max-bytes` /
   `--watchdog-log-keep-lines`）——守护自己不能把盘写满。
 - 纯观察不落盘：`--no-write-log`。
@@ -170,15 +183,17 @@ OK    heartbeat       最后心跳 3.6 分钟前（阈值 12 分钟）pid=140600
 OK    fallback-log    不存在（健康状态）：app-fallback.log
 OK    update-cycle    未运行；最近一次更新耗时 45.5 分钟（2026-12-02 16:35:09 → 2026-12-02 17:20:42）
 OK    update-progress  更新未在运行，跳过
+OK    child-stall     更新锁不存在（或属主已死），没有更新子进程在跑
 OK    disk            剩余 113.3 GB（阈值 10 GB）
 OK    process         Web 进程存在 pid=140600（端口反查）
 OK    log-stall       start.log 3.2 分钟前有写入（阈值 15 分钟）
-SUMMARY: ok=8 warn=0 fail=0
+SUMMARY: ok=9 warn=0 fail=0
 ```
 
 那次 45.5 分钟的更新在 17:20:42 已收尾，所以判"未运行"；若在 16:35–17:20 之间检查，
 `update-cycle` 仍是 OK（45 分钟 < 240），`update-progress` 只在子进程日志**连续 20 分钟
-不动**时才 FAIL。
+不动**时才 FAIL；`child-stall` 则要求"更新锁还在"且日志 mtime 连续 25 分钟不动，
+是给"锁在、进程活着、但 wait() 永不返回"那种卡死准备的更快的一条判据。
 
 **17:33 —— 兜底日志出现后（WARN 是信息，不是故障）**
 
@@ -190,10 +205,11 @@ WARN  fallback-log      app-fallback.log 存在：stderr→文件链路死过一
                         主链路看起来已恢复（重启后该文件不再出现）；末 5 行见证据
 OK    update-cycle      未运行；最近一次更新耗时 0.9 分钟（2026-12-02 17:31:47 → 2026-12-02 17:32:43）
 OK    update-progress   更新未在运行，跳过
+OK    child-stall      更新锁不存在（或属主已死），没有更新子进程在跑
 OK    disk              剩余 113.3 GB（阈值 10 GB）
 OK    process           Web 进程存在 pid=140600（端口反查）
 OK    log-stall         app-fallback.log 0.1 分钟前有写入（阈值 15 分钟）
-SUMMARY: ok=7 warn=1 fail=0
+SUMMARY: ok=8 warn=1 fail=0
 ```
 
 读法：`app-fallback.log` 是 17:27:28 那次（假阳性）判定留下的，心跳仍在 `start.log`，
@@ -205,14 +221,15 @@ SUMMARY: ok=7 warn=1 fail=0
 - 计划任务是 Interactive（用户登录才跑）：注销/睡眠期间守护不跑，没有"机器级常驻"。
 - 8765 端口若被别的程序占用，`process` 会误判"Web 存在"；用 `--pid` 指定可排除。
 - `watchdog.log` 只追加 + 自截断，不做历史归档；需要长期趋势请接外部日志。
-- `/api/health` 503 在更新期间是**正常**的（§3）；要知道更新是否活着，看 `update-progress`。
+- `/api/health` 503 在更新期间是**正常**的（§3）；要知道更新是否活着，看 `update-progress`
+  与 `child-stall`（锁还在 + 子进程日志 mtime 是否停更）。
 
 ## 9. 相关文件
 
 | 文件 | 作用 |
 |---|---|
-| `scripts/watch_service.py` | 8 项检查本体（零依赖、只读、默认不动手） |
+| `scripts/watch_service.py` | 9 项检查本体（零依赖、只读、默认不动手） |
 | `scripts/register_watchdog_task.ps1` | 注册/卸载/干跑计划任务（幂等、先自检 python 路径） |
-| `tests/regression/test_watch_service.py` | 14 个用例钉住阈值判定（含 503=WARN、40 分钟无进展、300 分钟长跑、心跳落兜底） |
+| `tests/regression/test_watch_service.py` | 19 个用例钉住阈值判定（含 503=WARN、40 分钟无进展、锁在 + 日志 mtime 停更、300 分钟长跑、心跳落兜底） |
 | `data/logs/watchdog.log` | 追加式结论流水（一行一 JSON） |
 | `app/core/log_setup.py::start_log_watchdog` | 应用内的日志链路守护（写 `[heartbeat]`） |

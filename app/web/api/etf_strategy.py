@@ -350,7 +350,7 @@ def _compute_overview(request: Request) -> dict[str, Any]:
 
 
 @router.get("/overview")
-async def get_overview(request: Request) -> dict[str, Any]:
+def get_overview(request: Request) -> dict[str, Any]:
     """ETF 工作台汇总：市场快照 10s TTL，预算/持仓等 SQLite 数据实时读。"""
     try:
         return _compute_overview(request)
@@ -359,13 +359,13 @@ async def get_overview(request: Request) -> dict[str, Any]:
 
 
 @router.get("/reset-preview")
-async def get_reset_preview(request: Request) -> dict[str, Any]:
+def get_reset_preview(request: Request) -> dict[str, Any]:
     """重新开始预览：将删除哪些 ETF 操作数据、重建默认观察池。"""
     return fresh_start(request.app.state.sqlite, dry_run=True)
 
 
 @router.post("/reset")
-async def post_reset(request: Request, body: ResetIn) -> dict[str, Any]:
+def post_reset(request: Request, body: ResetIn) -> dict[str, Any]:
     """清空 ETF 策略数据并回到新用户状态（行情与指数数据保留）。"""
     try:
         report = (
@@ -380,7 +380,7 @@ async def post_reset(request: Request, body: ResetIn) -> dict[str, Any]:
 
 
 @router.post("/bootstrap")
-async def post_bootstrap(request: Request, body: BootstrapIn) -> dict[str, Any]:
+def post_bootstrap(request: Request, body: BootstrapIn) -> dict[str, Any]:
     """新用户初始化：策略总资产 + 首批持仓/预算一次录入（原子）。"""
     try:
         report = bootstrap_portfolio(
@@ -395,7 +395,7 @@ async def post_bootstrap(request: Request, body: BootstrapIn) -> dict[str, Any]:
 
 
 @router.get("/{etf_code}/fundamentals")
-async def get_fundamentals(request: Request, etf_code: str) -> dict[str, Any]:
+def get_fundamentals(request: Request, etf_code: str) -> dict[str, Any]:
     """成分股业绩合计、市值序列、全A利润增速与行业贡献。"""
     metas = [m for m in load_etf_meta(request.app.state.sqlite) if m["etf_code"] == etf_code]
     if not metas:
@@ -452,7 +452,7 @@ def _compute_detail(request: Request, etf_code: str) -> dict[str, Any]:
 
 
 @router.get("/{etf_code}/detail")
-async def get_detail(request: Request, etf_code: str) -> dict[str, Any]:
+def get_detail(request: Request, etf_code: str) -> dict[str, Any]:
     try:
         return _compute_detail(request, etf_code)
     except DuckDBReadLockedError as error:
@@ -494,7 +494,7 @@ def warm_etf_read_cache(duck: Any, sqlite: Any) -> None:
 
 
 @router.post("/meta")
-async def post_meta(request: Request, body: MetaIn) -> dict[str, Any]:
+def post_meta(request: Request, body: MetaIn) -> dict[str, Any]:
     payload = body.model_dump()
     if "note" not in body.model_fields_set:
         # 预算弹窗不携带 note；缺省保留原备注，避免保存预算时误清空。
@@ -515,7 +515,7 @@ async def post_meta(request: Request, body: MetaIn) -> dict[str, Any]:
 
 
 @router.post("/trades")
-async def post_trade(request: Request, body: TradeIn) -> dict[str, Any]:
+def post_trade(request: Request, body: TradeIn) -> dict[str, Any]:
     try:
         result = add_etf_trade(request.app.state.sqlite, **body.model_dump())
     except ValueError as error:
@@ -525,7 +525,7 @@ async def post_trade(request: Request, body: TradeIn) -> dict[str, Any]:
 
 
 @router.post("/cash-flows")
-async def post_cash_flow(request: Request, body: CashFlowIn) -> dict[str, Any]:
+def post_cash_flow(request: Request, body: CashFlowIn) -> dict[str, Any]:
     try:
         result = add_cash_flow(request.app.state.sqlite, **body.model_dump())
     except ValueError as error:
@@ -534,7 +534,7 @@ async def post_cash_flow(request: Request, body: CashFlowIn) -> dict[str, Any]:
 
 
 @router.post("/settings")
-async def post_setting(request: Request, body: SettingIn) -> dict[str, Any]:
+def post_setting(request: Request, body: SettingIn) -> dict[str, Any]:
     allowed = {"total_assets"}
     if body.key not in allowed:
         raise HTTPException(status_code=400, detail=f"不支持的设置项: {body.key}")

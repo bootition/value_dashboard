@@ -19,7 +19,7 @@
 - 唯一的写入是**追加** `data/logs/watchdog.log`（一行一个 JSON，>5 MB 自截断）。
 - 零依赖：只用标准库。
 
-## 检查项（8 项，每项输出 OK/WARN/FAIL + 证据）
+## 检查项（9 项，每项输出 OK/WARN/FAIL + 证据）
 
 | 名称 | 判据 |
 |---|---|
@@ -28,6 +28,7 @@
 | `fallback-log` | `data/logs/app-fallback.log` 存在 → WARN（stderr→文件链路死过一次）+ 末 5 行 + 心跳落点判读 |
 | `update-cycle` | 最后一次"开始增量更新"晚于最后一次"增量更新完成"=运行中；已跑 > `--max-cycle-min`=240 → FAIL |
 | `update-progress` | 运行中且子进程日志 `mtime` 距今 > `--progress-stale-min`=20 → FAIL（有进程没进展） |
+| `child-stall` | 更新锁还在（`data/.value-dashboard.update.lock` 或 `data/.locks/db-write.lease.json`，且属主 PID 活着）**且** `auto-update-child.log` 的 `mtime` 距今 > `--child-stall-min`=25 → FAIL（子进程在跑但没有任何输出） |
 | `disk` | `data/` 所在盘剩余 < `--min-free-gb`=10 → WARN |
 | `process` | `--pid` 或 `netstat -ano` 反查 8765 的 LISTENING 进程；不存在 → FAIL |
 | `log-stall` | 两份日志（`start.log` / `app-fallback.log`）里**最新**的 `mtime` 距今 > `--log-stall-min`=15 → WARN |
@@ -94,6 +95,12 @@ DEFAULT_WATCHDOG_LOG_KEEP_LINES = 1000
 TAIL_SNIPPET_LINES = 5
 SNIPPET_CHARS = 200
 
+#: 更新写窗口的**文件级**证据（只读；绝不打开 `data/` 下的库文件）。
+#: `.value-dashboard.update.lock` 是 `exclusive_update` 的单写者锁；
+#: `.locks/db-write.lease.json` 是更新子进程/写会话登记的跨会话租约。
+UPDATE_LOCK_FILENAME = ".value-dashboard.update.lock"
+WRITE_LEASE_RELATIVE = Path(".locks") / "db-write.lease.json"
+
 
 # --------------------------------------------------------------------------- #
 # 结果模型
@@ -153,6 +160,7 @@ class Options:
     restart_script: Path
     heartbeat_stale_min: float
     progress_stale_min: float
+    child_stall_min: float
     max_cycle_min: float
     log_stall_min: float
     min_free_gb: float
@@ -415,8 +423,49 @@ def process_exists(pid: int) -> bool:
 
 
 # --------------------------------------------------------------------------- #
-# 8 项检查
+# 9 项检查
 # --------------------------------------------------------------------------- #
+def _lock_owner_pid(path: Path) -> int | None:
+    """从锁文件里读属主 `pid`（`key=value` 与 JSON 两种格式都认）；读不出 → None。"""
+    try:
+        text = path.read_text(encoding="utf-8", errors="replace")
+    except OSError:
+        return None
+    for line in text.splitlines():
+        key, _, value = line.partition("=")
+        if key.strip() == "pid" and value.strip().isdigit():
+            return int(value.strip())
+    with contextlib.suppress(json.JSONDecodeError, TypeError, ValueError):
+        payload = json.loads(text)
+        if isinstance(payload, dict):
+            pid = int(payload.get("pid") or 0)
+            if pid > 0:
+                return pid
+    return None
+
+
+def _lock_is_live(path: Path) -> bool:
+    """锁文件还在且属主还活着（等价于 app 侧的 `update_lock_active`）。
+
+    `data/.locks/db-write.lease.json` 是更新子进程/写会话登记的租约，正常收尾会
+    删掉；崩溃/被强杀时会残留到 TTL。只看"文件在不在"会把强杀后的两小时都判成
+    卡死，所以这里按 PID 存活过滤；读不懂/空文件时宁报勿漏。
+    """
+    pid = _lock_owner_pid(path)
+    if pid is None:
+        return True
+    return process_exists(pid)
+
+
+def active_update_locks(options: Options) -> list[Path]:
+    """当前**活着**的更新写窗口文件（只读；不打开任何库）。"""
+    candidates = [
+        options.data_dir / UPDATE_LOCK_FILENAME,
+        options.data_dir / WRITE_LEASE_RELATIVE,
+    ]
+    return [path for path in candidates if path.is_file() and _lock_is_live(path)]
+
+
 def check_health(options: Options) -> Check:
     status, payload, error = probe_health(options.health_url, options.health_timeout)
     evidence: dict[str, Any] = {
@@ -639,6 +688,72 @@ def check_update_progress(options: Options, now: datetime, state: UpdateState) -
     )
 
 
+def check_child_stall(options: Options, now: datetime, state: UpdateState) -> Check:
+    """第 6 项：更新锁还在 + 子进程日志 `mtime` 停更 → 子进程卡死。
+
+    与 `update-progress` 的分工（2026-12-02 audit H1）：
+
+    * `update-progress` 先按**日志文本**推断"开始之后有没有完成"，再叠 mtime；
+      子进程的文案一改口径（或卡在还没写"开始"之前），判据就失效。
+    * `child-stall` 只看两件硬事实——**更新锁还在**（`data/.value-dashboard.update.lock`
+      或 `data/.locks/db-write.lease.json`，且属主 PID 活着）与 **`auto-update-child.log`
+      的 mtime**；一行日志都不解析。这抓的正是"进程活着、锁在、但再也不输出"：
+      45 分钟零进展、`process.wait()` 永不返回的现场。
+    """
+    path = options.update_log
+    locks = active_update_locks(options)
+    evidence: dict[str, Any] = {
+        **state.to_evidence(),
+        "path": str(path),
+        "threshold_min": options.child_stall_min,
+        "lock_candidates": [
+            str(options.data_dir / UPDATE_LOCK_FILENAME),
+            str(options.data_dir / WRITE_LEASE_RELATIVE),
+        ],
+        "active_locks": [str(lock) for lock in locks],
+    }
+    if not locks:
+        return Check(
+            "child-stall",
+            STATUS_OK,
+            "更新锁不存在（或属主已死），没有更新子进程在跑",
+            evidence,
+        )
+    if not state.log_exists:
+        return Check(
+            "child-stall",
+            STATUS_WARN,
+            f"更新锁还在，但找不到子进程日志 {path.name}（无法判断是否卡死）",
+            evidence,
+        )
+    try:
+        mtime = datetime.fromtimestamp(path.stat().st_mtime)
+    except OSError as error:
+        evidence["error"] = str(error)
+        return Check(
+            "child-stall", STATUS_WARN, f"更新锁还在，但读不到子进程日志 mtime：{error}", evidence
+        )
+    age_min = minutes_since(mtime, now)
+    evidence["log_mtime"] = format_dt(mtime)
+    evidence["mtime_age_min"] = round(age_min, 1)
+    if age_min > options.child_stall_min:
+        return Check(
+            "child-stall",
+            STATUS_FAIL,
+            f"更新子进程在跑但 {age_min:.1f} 分钟没有任何输出"
+            f"（阈值 {options.child_stall_min:g} 分钟）：更新锁还在 + 日志 mtime 停更，"
+            "疑似卡死（process.wait() 有 2.5h 上限，到点会被强杀）",
+            evidence,
+        )
+    return Check(
+        "child-stall",
+        STATUS_OK,
+        f"更新子进程在跑，日志 {age_min:.1f} 分钟前刚有输出"
+        f"（阈值 {options.child_stall_min:g} 分钟）",
+        evidence,
+    )
+
+
 def check_disk(options: Options) -> Check:
     anchor = existing_anchor(options.data_dir)
     try:
@@ -688,7 +803,7 @@ def check_process(options: Options) -> Check:
 
 
 def check_log_stall(options: Options, now: datetime) -> Check:
-    """第 8 项：日志本身停摆的旁证。
+    """第 9 项：日志本身停摆的旁证。
 
     心跳检查看的是"心跳行的时间戳"，它一旦过期就已经 FAIL；本项看的是
     **日志文件还写不写**（取主日志与兜底日志里最新的那份），用来覆盖
@@ -730,7 +845,7 @@ def check_log_stall(options: Options, now: datetime) -> Check:
 
 
 def run_checks(options: Options, now: datetime | None = None) -> list[Check]:
-    """跑全部 8 项检查（顺序与文档表格一致）。"""
+    """跑全部 9 项检查（顺序与文档表格一致）。"""
     moment = now or datetime.now()
     if options.health_only:
         return [check_health(options)]
@@ -741,6 +856,7 @@ def run_checks(options: Options, now: datetime | None = None) -> list[Check]:
         check_fallback_log(options),
         check_update_cycle(options, moment, state),
         check_update_progress(options, moment, state),
+        check_child_stall(options, moment, state),
         check_disk(options),
         check_process(options),
         check_log_stall(options, moment),
@@ -909,7 +1025,8 @@ def build_parser() -> argparse.ArgumentParser:
             "  python scripts/watch_service.py --no-write-log\n"
             "  python scripts/watch_service.py --fix        # 仅在 health FAIL 时重启用\n"
             "\n"
-            "阈值都可覆盖，例如排查长更新：--max-cycle-min 600 --progress-stale-min 30"
+            "阈值都可覆盖，例如排查长更新：--max-cycle-min 600 --progress-stale-min 30 "
+            "--child-stall-min 40"
         ),
         formatter_class=argparse.RawDescriptionHelpFormatter,
     )
@@ -951,6 +1068,12 @@ def build_parser() -> argparse.ArgumentParser:
         type=float,
         default=20.0,
         help="更新中日志停更阈值，分钟（默认: %(default)s）",
+    )
+    parser.add_argument(
+        "--child-stall-min",
+        type=float,
+        default=25.0,
+        help="更新锁还在但子进程日志 mtime 停更的 FAIL 阈值，分钟（默认: %(default)s）",
     )
     parser.add_argument(
         "--max-cycle-min",
@@ -1020,6 +1143,7 @@ def build_options(namespace: argparse.Namespace) -> Options:
         restart_script=pick(namespace.restart_script, REPO_ROOT / "start.bat"),
         heartbeat_stale_min=namespace.heartbeat_stale_min,
         progress_stale_min=namespace.progress_stale_min,
+        child_stall_min=namespace.child_stall_min,
         max_cycle_min=namespace.max_cycle_min,
         log_stall_min=namespace.log_stall_min,
         min_free_gb=namespace.min_free_gb,

@@ -103,25 +103,25 @@ def _ensure_code(code: str) -> str:
 
 
 @router.get("/catalog")
-async def get_catalog() -> dict:
+def get_catalog() -> dict:
     """指数目录（宽基 12 + 申万一级行业 31）。"""
     return {"items": index_catalog()}
 
 
 @router.get("/overview")
-async def get_overview(request: Request) -> dict:
+def get_overview(request: Request) -> dict:
     """卡片墙：每个指数的当前 PE/PB/ERP 与 10 年分位。"""
     return _cached_compare(request, ("overview", _db_key(request)))
 
 
 @router.get("/erp-compare")
-async def get_erp_compare(request: Request) -> dict:
+def get_erp_compare(request: Request) -> dict:
     """全指数 ERP 对比表（与 /overview 同源，独立端点便于语义区分）。"""
     return _cached_compare(request, ("overview", _db_key(request)))
 
 
 @router.get("/{code}/detail")
-async def get_detail(request: Request, code: str) -> dict:
+def get_detail(request: Request, code: str) -> dict:
     """指数详情页一次请求同时返回 ERP 与 PE/PB 详情（共享取数与计算）。"""
     resolved = _ensure_code(code)
     return _cached_detail(
@@ -131,7 +131,7 @@ async def get_detail(request: Request, code: str) -> dict:
 
 
 @router.get("/{code}/erp")
-async def get_erp(request: Request, code: str) -> dict:
+def get_erp(request: Request, code: str) -> dict:
     """单指数 ERP 详情：序列 + 分位带 + 当前值/分位。"""
     resolved = _ensure_code(code)
     return _cached_detail(
@@ -141,7 +141,7 @@ async def get_erp(request: Request, code: str) -> dict:
 
 
 @router.get("/{code}/valuation")
-async def get_valuation(request: Request, code: str) -> dict:
+def get_valuation(request: Request, code: str) -> dict:
     """单指数 PE/PB 详情：序列 + 分位带（ETF 分位信号图复用）。"""
     resolved = _ensure_code(code)
     return _cached_detail(
@@ -151,7 +151,7 @@ async def get_valuation(request: Request, code: str) -> dict:
 
 
 @router.get("/{code}/fundamentals")
-async def get_fundamentals(request: Request, code: str) -> dict:
+def get_fundamentals(request: Request, code: str) -> dict:
     """单指数成分股基本面：业绩/市值/利润增速（2026-09-10 用户要求——
     每个指数详情页都像全A一样建立"市值与利润的关系"）。
 
