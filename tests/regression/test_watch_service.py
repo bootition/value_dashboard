@@ -464,3 +464,45 @@ def test_no_write_log_leaves_no_file(
     assert code == 0
     assert not env.watchdog_log.exists()
     assert "SUMMARY" in out
+
+
+# ── 不许弹控制台窗口（2026-12-02 reports/201 §5）───────────────────────────
+# 事故：脚本由计划任务每 5 分钟以 pythonw.exe 拉起，内部 netstat/tasklist 子进程
+# 没抑制控制台 → Windows 给它们新建 conhost → 用户屏幕上每 5 分钟闪一个黑框
+# （实测 19:11:12 出现 `conhost.exe parent=pythonw.exe`）。
+
+
+def test_all_subprocess_calls_suppress_console_window(monkeypatch) -> None:
+    """`find_port_owner_pid` / `process_alive` 的子进程必须带 CREATE_NO_WINDOW。"""
+    if os.name != "nt":
+        pytest.skip("只在 Windows 上有 conhost 弹窗问题")
+
+    captured: list[list[str]] = []
+
+    class _Done:
+        stdout = ""
+        returncode = 0
+
+    def fake_run(cmd, **kwargs):
+        captured.append(cmd)
+        assert kwargs.get("creationflags") == watch_service.HIDDEN_CREATIONFLAGS, kwargs
+        info = kwargs.get("startupinfo")
+        assert info is not None and info.dwFlags & 1, "缺 STARTF_USESHOWWINDOW"
+        return _Done()
+
+    monkeypatch.setattr(watch_service.subprocess, "run", fake_run)
+
+    watch_service.find_port_owner_pid(8765)
+    watch_service.process_exists(999999)
+
+    assert len(captured) == 2, captured
+    assert watch_service.HIDDEN_CREATIONFLAGS & 0x08000000, "必须是 CREATE_NO_WINDOW"
+
+
+def test_restart_uses_no_window_creationflags() -> None:
+    """`--fix` 的重启也不能用 CREATE_NEW_CONSOLE（那会故意弹一个窗口）。"""
+    if os.name != "nt":
+        pytest.skip("仅 Windows")
+    new_console = getattr(watch_service.subprocess, "CREATE_NEW_CONSOLE", 0x00000010)
+    hidden_flags = watch_service.HIDDEN_CREATIONFLAGS
+    assert hidden_flags != new_console

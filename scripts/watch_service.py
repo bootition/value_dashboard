@@ -327,6 +327,31 @@ def probe_health(url: str, timeout: float) -> tuple[int | None, dict[str, Any], 
     return status, payload, ""
 
 
+#: Windows 上"别弹窗"的创建标志（2026-12-02，reports/201 §5）。
+#:
+#: 事故：本脚本由计划任务 `ValueDashboard-Watchdog` 每 5 分钟以 ``pythonw.exe``
+#: 拉起，而内部 ``netstat`` / ``tasklist`` 的子进程**没有**抑制控制台——pythonw
+#: 自身没有控制台，于是 Windows 给这两个子进程**新建一个 conhost**，用户屏幕上
+#: 每 5 分钟闪一个黑框（实测 19:11:12 出现 ``conhost.exe parent=pythonw.exe``）。
+#: 所有子进程一律走 :func:`run_hidden` / :data:`HIDDEN_CREATIONFLAGS`。
+_NO_WINDOW = getattr(subprocess, "CREATE_NO_WINDOW", 0x08000000)
+HIDDEN_CREATIONFLAGS = _NO_WINDOW if os.name == "nt" else 0
+
+
+def run_hidden(cmd: list[str], **kwargs: Any) -> subprocess.CompletedProcess:
+    """``subprocess.run`` 的隐藏窗口版本（Windows 下不弹 conhost）。
+
+    除 ``creationflags``/``startupinfo`` 外，参数原样透传。
+    """
+    kwargs.setdefault("creationflags", HIDDEN_CREATIONFLAGS)
+    if os.name == "nt" and "startupinfo" not in kwargs:
+        info = subprocess.STARTUPINFO()
+        info.dwFlags |= subprocess.STARTF_USESHOWWINDOW
+        info.wShowWindow = subprocess.SW_HIDE
+        kwargs["startupinfo"] = info
+    return subprocess.run(cmd, **kwargs)  # noqa: S603 - 命令由本模块常量给出
+
+
 def find_port_owner_pid(port: int) -> int | None:
     """`netstat -ano` 反查监听该端口的 PID。
 
@@ -334,7 +359,7 @@ def find_port_owner_pid(port: int) -> int | None:
     netstat 的中文列头/状态词不参与判断，避免 OEM 代码页（GBK）解码问题。
     """
     try:
-        completed = subprocess.run(
+        completed = run_hidden(
             ["netstat", "-ano"],
             capture_output=True,
             text=True,
@@ -375,7 +400,7 @@ def process_exists(pid: int) -> bool:
             return False
         return True
     try:
-        completed = subprocess.run(
+        completed = run_hidden(
             ["tasklist", "/FI", f"PID eq {pid}", "/NH", "/FO", "CSV"],
             capture_output=True,
             text=True,
@@ -734,9 +759,10 @@ def restart_service(options: Options) -> tuple[bool, str]:
     script = options.restart_script
     if not script.is_file():
         return False, f"重启脚本不存在: {script}"
-    creationflags = 0
-    if os.name == "nt":
-        creationflags = subprocess.CREATE_NEW_CONSOLE
+    # 2026-12-02（reports/201 §5）：原来是 CREATE_NEW_CONSOLE —— 那是**故意**
+    # 弹一个控制台窗口，配上每 5 分钟一次的计划任务，等于定时骚扰用户。
+    # 现在用 CREATE_NO_WINDOW：照样 detached 拉起 start.bat，但不产生可见窗口。
+    creationflags = HIDDEN_CREATIONFLAGS
     try:
         process = subprocess.Popen(  # noqa: S603 - 路径来自本仓库，参数固定
             [str(script)],
