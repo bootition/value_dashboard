@@ -43,7 +43,9 @@ interface DataSummary {
   stock_count: number
   price_raw_count: number
   price_qfq_count: number
-  price_freshness?: { target_date: string | null; active_count: number; raw_current_count: number; qfq_current_count: number; complete_count: number } | null
+  // `price_latest_date` 由后端 `_freshness_ages()` 合并进来（= dates.price 同源），
+  // 部分摘要缺 `dates` 时横幅用它兜底（reports/199 §3）。
+  price_freshness?: { target_date: string | null; active_count: number; raw_current_count: number; qfq_current_count: number; complete_count: number; price_latest_date?: string | null } | null
   price_backfill?: { earliest_date: string | null; latest_date: string | null; stock_count: number; total_rows: number; gap: { no_price: number; incomplete: number; unknown_listing_date: number; complete: number } }
   balance_sheet_count: number
   balance_sheet_range?: { earliest: string | null; latest: string | null }
@@ -211,6 +213,50 @@ const priceRawPct = computed(() => summary.value ? pct(summary.value.price_raw_c
 const priceQfqPct = computed(() => summary.value ? pct(summary.value.price_qfq_count, summary.value.stock_count) : '0%')
 const csrcIndustryPct = computed(() => summary.value ? pct(summary.value.csrc_industry_count, summary.value.stock_count) : '0%')
 const indicatorSnapshotPct = computed(() => summary.value ? pct(summary.value.indicator_snapshot_count, summary.value.stock_count) : '0%')
+
+// ── 横幅「数据可研究」的日期：三档兜底，不再把「—」当事实（reports/199 §3） ──
+// 缺陷：摘要缓存冷启动 / 自动更新持锁期间，后端返回**占位摘要**，`data_quality.dates`
+// 曾是空对象，横幅于是渲染「价格截至 —，财报报告期截至 —。」请求是 200，页面上没有
+// 任何错误提示 —— 用户看到的是一个"看起来像事实"的破折号。
+// 后端已改为在占位摘要里真查日期并置 `checking=true`；前端这里再兜一层：
+//   1) 完整摘要：`data_quality.dates.price`
+//   2) 部分摘要：`price_freshness.price_latest_date`（与 dates.price 同源，部分摘要才有）
+//   3) 都没有：不显示「—」，改说"统计中"（与 checking 语义一致）
+type PartialDates = {
+  price?: string | null
+  balance_sheet?: { latest_record?: string | null; latest_complete?: string | null } | null
+}
+
+const summaryDates = computed<PartialDates>(() => {
+  // 类型上 `DataDates` 是全字段必填，但运行时的占位摘要可能缺字段/给空对象；
+  // 按"可能缺"来读，别让类型断言把缺省藏起来。
+  const dates = summary.value?.data_quality?.dates as PartialDates | undefined
+  return dates ?? {}
+})
+
+// 价格日期：dates.price → price_freshness.price_latest_date → 未知
+const priceAsOf = computed<string | null>(() =>
+  summaryDates.value.price
+  || summary.value?.price_freshness?.price_latest_date
+  || null,
+)
+
+// 财报报告期：只有完整口径 `dates.balance_sheet.latest_complete`
+const reportPeriodAsOf = computed<string | null>(() =>
+  summaryDates.value.balance_sheet?.latest_complete || null,
+)
+
+// 横幅「数据可研究」分支的描述文本（抽成 computed 便于复用/单测）。
+// 两级都缺 → 整句说"正在核对"；只缺一半 → 该半句说"统计中"，另一半照实给日期。
+const researchableDescription = computed<string>(() => {
+  const price = priceAsOf.value
+  const period = reportPeriodAsOf.value
+  if (!price && !period) return '正在核对数据：价格与财报报告期统计中…'
+  const pricePart = price ? `价格截至 ${price}` : '价格统计中'
+  const periodPart = period ? `财报报告期截至 ${period}` : '财报报告期统计中'
+  const prefix = price && period ? '数据可研究：' : '正在核对数据：'
+  return `${prefix}${pricePart}，${periodPart}。`
+})
 
 // 后端时间均为 UTC ISO 字符串，展示为本地时间
 
@@ -467,7 +513,7 @@ function autoUpdateTagType(state: string): 'success' | 'warning' | 'error' | 'in
             summary.data_quality.minimum_data_readiness.checking
               ? '正在后台核对数据完整性，完成后会显示最终状态。'
               : summary.data_quality.minimum_data_readiness.ready
-                  ? `数据可研究：价格截至 ${summary.data_quality.dates?.price || '—'}，财报报告期截至 ${summary.data_quality.dates?.balance_sheet?.latest_complete || '—'}。`
+                  ? researchableDescription
                   : `数据尚未完全就绪，有 ${summary.data_quality.warning_codes.length} 个警告；当前更新完成后会自动恢复。`
           }}
         </n-alert>

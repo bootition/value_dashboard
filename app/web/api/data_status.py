@@ -383,6 +383,56 @@ def _expensive_health_placeholder(request: Request) -> dict:
     }
 
 
+def _iso_date_or_none(value: object) -> str | None:
+    """DuckDB 的 DATE/DATETIME → ISO 字符串；空值 → None。"""
+    if value is None:
+        return None
+    isoformat = getattr(value, "isoformat", None)
+    if callable(isoformat):
+        return str(isoformat())
+    return str(value) or None
+
+
+def _lightweight_dates(request: Request) -> dict:
+    """占位摘要里的 `dates` 片段：**一条** SQL 拿四个单列 MAX（毫秒级）。
+
+    reports/199 §3：这里原本是 `dates: {}`，前端取不到值就把「价格截至 —，
+    财报报告期截至 —」当成事实渲染 —— 请求是 200，页面上没有任何错误提示。
+
+    口径只求**方向正确**：占位摘要只在"缓存冷启动 / 自动更新持锁"这几秒出现，
+    `latest_complete` 直接取 `MAX(report_date)`，不跑完整摘要里那套"关键字段
+    非空"的 FILTER；完整口径仍由后台刷新 `_build_summary_from_state()` 给出。
+    因此这里 `latest_record` 与 `latest_complete` 同值，只为保持载荷形状与完整
+    摘要一致（前端按同一形状解析，不该按摘要来源分叉）。
+
+    任何异常（表缺失、写锁未释放、duck 句柄失效……）都必须吞掉退回 `{}`：
+    占位摘要存在的全部意义是"宁可少信息，绝不把状态页打成 500"。
+    """
+    sql = """SELECT (SELECT MAX(trade_date) FROM price_daily_raw) AS price_latest,
+                  (SELECT MAX(report_date) FROM balance_sheet) AS balance_latest,
+                  (SELECT MAX(report_date) FROM income_statement) AS income_latest,
+                  (SELECT MAX(report_date) FROM cash_flow) AS cash_flow_latest"""
+    try:
+        row = request.app.state.duck.read_query(sql)[0]
+        return {
+            "price": _iso_date_or_none(row.get("price_latest")),
+            "balance_sheet": {
+                "latest_record": _iso_date_or_none(row.get("balance_latest")),
+                "latest_complete": _iso_date_or_none(row.get("balance_latest")),
+            },
+            "income_statement": {
+                "latest_record": _iso_date_or_none(row.get("income_latest")),
+                "latest_complete": _iso_date_or_none(row.get("income_latest")),
+            },
+            "cash_flow": {
+                "latest_record": _iso_date_or_none(row.get("cash_flow_latest")),
+                "latest_complete": _iso_date_or_none(row.get("cash_flow_latest")),
+            },
+        }
+    except Exception:  # noqa: BLE001 - 查日期失败也不许把占位摘要打成 500
+        return {}
+
+
 def _lightweight_summary(request: Request) -> dict:
     """Return a minimal summary when the writer lock is active and no cache exists.
 
@@ -395,7 +445,14 @@ def _lightweight_summary(request: Request) -> dict:
         from app.core.data_quality import checking_data_readiness
 
         startup_readiness = checking_data_readiness()
+    # reports/199 §3：这里原本原样复制 `startup_readiness`，而启动预热跑完后它是
+    # `checking=False, ready=True` —— 与顶层 `checking=True` 自相矛盾，前端因此走
+    # "数据可研究"分支，把取不到的日期渲染成「—」当成事实。占位摘要期间必须说
+    # "正在核对"：显式置 `checking=True`，`ready` 保留原值（它是"上一次已知的判断"，
+    # 不代表这次的摘要已经算完）。代价是预热结束到首次摘要算完之间，页面显示
+    # "核对中"而不是"可研究" —— 这比显示一个破折号更接近真相。
     readiness = dict(startup_readiness)
+    readiness["checking"] = True
     last_update: str | None = None
     try:
         rows = request.app.state.sqlite.query(
@@ -406,10 +463,12 @@ def _lightweight_summary(request: Request) -> dict:
             last_update = str(rows[0]["finished_at"])
     except Exception:
         last_update = None
+    # reports/199 §3：占位摘要不再交白卷（`dates: {}` 会被前端渲染成「—」）。
+    dates = _lightweight_dates(request)
     return {
         "data_quality": {
             "minimum_data_readiness": readiness,
-            "dates": {},
+            "dates": dates,
             "dividends": {},
             "lineage": {},
             "code_identity": {},
