@@ -873,3 +873,28 @@ supersedes: null
 | D52 | ⚠️ **`async def` 路由里不许有同步 DB 调用。** 全仓无 DuckDB statement timeout；`_ttl_cache` 在 per-key 锁内跑 factory，`index_dashboard` 7 条 + `etf_strategy` 9 条 + `main.py` 4 条曾是 `async def` → 冷缓存/撞写锁时事件循环被占死，`/api/health` 一起超时（"全站假死"）。已全部改 `def`（FastAPI 丢线程池），并用 **AST 扫描式规则**（无 await + 命中 DB 调用即失败，白名单空）钉死 | `reports/202` §3；`tests/regression/test_no_blocking_endpoints.py` |
 | D53 | **`content_epoch.bump()` 不许在 `.duckdb.write.lock` 块内。** 它内部是 SQLite `BEGIN IMMEDIATE`(5s)，与 `exclusive_update → write_connection` 反向路径构成有界环（偶发 5s 卡顿 + 假失败）。移到锁释放后、成功提交后推进一次；失败只 WARNING（fail-open） | `reports/202` §4；`app/core/storage/duckdb_store.py` |
 | D54 | ⚠️ **噪音过滤器要按"真实文案"验证，别按记忆写正则。** pandas 2.3.3 抛的是 `"\nA value is trying to be set on a copy of a slice from a DataFrame."` —— 开头有换行、措辞是 "trying to be"，旧的 `"A value is being set…"` 前缀匹配**从未命中**（实测 87% 的 stderr 都是它）。现在 `r"\s*A value is (?:being|trying to be) set on a copy of a slice"` + 三条过滤器叠加，仍不 import pandas。**同理：耗时拆解不许把"各线程累加"当墙钟**，百分比必须以总时长为分母并显式标注重叠（D47 的姊妹条） | `reports/202` §5；`app/core/log_setup.py`、`app/core/adapters/base.py`、`prices_step._format_phase_breakdown` |
+
+## 59. 2026-12-02 本机"每 ~10 分钟闪一个黑框"的定位与处置（与看板无关）
+
+> 用户反馈"一直有个类似终端的窗口时不时弹出来"。排查结论：**不是价值看板**，是 AI 工具自带的
+> `bsk`（Tencent BrowserSkill）守护进程在自我重启。
+
+| 项 | 事实 |
+|---|---|
+| 是什么 | `bsk.exe` = `browser-skill — drive your browser from AI agents` v0.5.0（24.6 MB Rust 二进制，无签名/无版本信息），给 AI agent 提供浏览器自动化（open/sync/step/plan/recipe/MCP），本地 WS `127.0.0.1:52800` + 命名管道 |
+| 谁装的 | DeepSeek Harness（`~/.bsk/dsh-starts/`、`daemon.json.host_managed = true`、`bsk install-skill`） |
+| 自启方式 | 计划任务 **`BrowserSkill bsk daemon`**（登录触发）→ `wscript.exe ~/.bsk/bsk-daemon-hidden.vbs` → 死循环 `WshShell.Run("bsk.exe daemon start --foreground", 0, True)` |
+| 为什么闪 | bsk **空闲 600 秒自退**（daemon.log: `daemon exceeded idle threshold; exiting`），VBS 5 秒后重启 → **每 ~10 分钟一个新进程**；而 `Run(cmd, 0)` 是 `CREATE_NEW_CONSOLE + SW_HIDE` —— 控制台窗口**先创建再隐藏**，于是闪一下 |
+| 实测证据 | 静默 12 分钟（主控不发任何命令）只出现 1 个新 conhost：`20:28:06 conhost pid=182332 parent=bsk.exe`，与 daemon.log 的 `Windows daemon process started` 一一对应 |
+
+**已做的处置（保留功能、去掉窗口）**：把该任务的**动作**从 `wscript.exe + VBS` 换成
+`~/.bsk/bsk-daemon-nowindow.exe`（自编译的 6 KB winexe：`/target:winexe` + `ProcessStartInfo.CreateNoWindow = true`，
+自身无控制台、子进程 `CREATE_NO_WINDOW`，仍保留 5s/30s 重启退避与输出落 `~/.bsk/launcher.log`）。
+源码在 `~/.bsk/bsk-daemon-nowindow.cs`，原 VBS **保留未删**。
+
+回滚（恢复官方行为）：`Set-ScheduledTask -TaskName "BrowserSkill bsk daemon" -Action (New-ScheduledTaskAction -Execute wscript.exe -ArgumentList '"%USERPROFILE%\.bsk\bsk-daemon-hidden.vbs"')`
+彻底关掉（不用浏览器自动化时）：`Disable-ScheduledTask -TaskName "BrowserSkill bsk daemon"; Stop-ScheduledTask -TaskName "BrowserSkill bsk daemon"; & "$env:USERPROFILE\.local\bin\bsk.exe" daemon stop`
+
+⚠️ 注意：该任务由 DeepSeek Harness 托管（`host_managed`），**Harness 升级或重装可能把动作改回 VBS**；再出现闪框时按本条重做即可。
+⚠️ 另一类闪框来自 **Harness 自己**：它每执行一条命令就 `spawn pwsh.exe`（不带 `CREATE_NO_WINDOW`），
+在它干活期间必然会闪——那是 Agent 工具侧行为，与本仓库无关，也不在本文处置范围内。
