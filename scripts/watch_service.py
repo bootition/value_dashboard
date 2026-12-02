@@ -30,7 +30,7 @@
 | `update-progress` | 运行中且子进程日志 `mtime` 距今 > `--progress-stale-min`=20 → FAIL（有进程没进展） |
 | `child-stall` | 更新锁还在（`data/.value-dashboard.update.lock` 或 `data/.locks/db-write.lease.json`，且属主 PID 活着）**且** `auto-update-child.log` 的 `mtime` 距今 > `--child-stall-min`=25 → FAIL（子进程在跑但没有任何输出） |
 | `disk` | `data/` 所在盘剩余 < `--min-free-gb`=10 → WARN |
-| `process` | `--pid` 或 `netstat -ano` 反查 8765 的 LISTENING 进程；不存在 → FAIL |
+| `process` | `--pid` 或 **GetExtendedTcpTable(ctypes)** 反查 8765 的 LISTENING 进程；不存在 → FAIL |
 | `log-stall` | 两份日志（`start.log` / `app-fallback.log`）里**最新**的 `mtime` 距今 > `--log-stall-min`=15 → WARN |
 
 退出码：无 FAIL → 0；有 FAIL → 1（计划任务/CI 直接看退出码，非 0 即需要人看一眼）。
@@ -341,65 +341,72 @@ def probe_health(url: str, timeout: float) -> tuple[int | None, dict[str, Any], 
 #: 拉起，而内部 ``netstat`` / ``tasklist`` 的子进程**没有**抑制控制台——pythonw
 #: 自身没有控制台，于是 Windows 给这两个子进程**新建一个 conhost**，用户屏幕上
 #: 每 5 分钟闪一个黑框（实测 19:11:12 出现 ``conhost.exe parent=pythonw.exe``）。
-#: 所有子进程一律走 :func:`run_hidden` / :data:`HIDDEN_CREATIONFLAGS`。
+#: 2026-12-02（reports/203）进一步把 netstat/tasklist 换成 ctypes 直查：
+#: 在"默认终端 = Windows Terminal"的机器上，**任何**新控制台都会被 WT 开成
+#: 一个可见窗口（CREATE_NO_WINDOW 也拦不住），只有零子进程才彻底干净。
 _NO_WINDOW = getattr(subprocess, "CREATE_NO_WINDOW", 0x08000000)
 HIDDEN_CREATIONFLAGS = _NO_WINDOW if os.name == "nt" else 0
 
 
-def run_hidden(cmd: list[str], **kwargs: Any) -> subprocess.CompletedProcess:
-    """``subprocess.run`` 的隐藏窗口版本（Windows 下不弹 conhost）。
-
-    除 ``creationflags``/``startupinfo`` 外，参数原样透传。
-    """
-    kwargs.setdefault("creationflags", HIDDEN_CREATIONFLAGS)
-    if os.name == "nt" and "startupinfo" not in kwargs:
-        info = subprocess.STARTUPINFO()
-        info.dwFlags |= subprocess.STARTF_USESHOWWINDOW
-        info.wShowWindow = subprocess.SW_HIDE
-        kwargs["startupinfo"] = info
-    return subprocess.run(cmd, **kwargs)  # noqa: S603 - 命令由本模块常量给出
-
-
 def find_port_owner_pid(port: int) -> int | None:
-    """`netstat -ano` 反查监听该端口的 PID。
+    """反查监听该端口的 PID —— **纯 ctypes，绝不起子进程**。
 
-    只看 TCP 行的**本地地址**列（第 2 列），这样客户端一侧的 `:8765` 连接不会误报。
-    netstat 的中文列头/状态词不参与判断，避免 OEM 代码页（GBK）解码问题。
+    2026-12-02 事故（reports/203）：这里原来跑 `netstat -ano`。计划任务每 5 分钟
+    以 `pythonw.exe` 拉起本脚本，而**本机默认终端应用是 Windows Terminal** ——
+    子进程一旦需要新控制台，系统就把 Windows Terminal 拉起来开一个**可见的
+    "Terminal" 窗口**。25ms 采样实录：`21:06:11 / 21:11:11 / 21:16:11`
+    每 5 分钟一个新 `CASCADIA_HOSTING_WINDOW_CLASS title='Terminal'`，
+    `PseudoConsoleWindow` 的属主正是 `pythonw.exe` —— 用户看到的就是它。
+    改用 `GetExtendedTcpTable(TCP_TABLE_OWNER_PID_LISTENER)`：零进程、零控制台。
     """
+    import ctypes
+    from ctypes import wintypes
+
     try:
-        completed = run_hidden(
-            ["netstat", "-ano"],
-            capture_output=True,
-            text=True,
-            encoding="utf-8",
-            errors="replace",
-            timeout=20,
-            check=False,
-        )
-    except (OSError, subprocess.SubprocessError):
+        iphlpapi = ctypes.WinDLL("iphlpapi")
+    except OSError:
         return None
-    candidates: list[tuple[bool, int]] = []
-    for line in completed.stdout.splitlines():
-        tokens = line.split()
-        if len(tokens) < 4 or not tokens[0].upper().startswith("TCP"):
-            continue
-        if not tokens[1].endswith(f":{port}") or not tokens[-1].isdigit():
-            continue
-        listening = "LISTEN" in line.upper() or "侦听" in line
-        candidates.append((listening, int(tokens[-1])))
-    for listening, pid in candidates:
-        if listening:
-            return pid
-    return candidates[0][1] if candidates else None
+    af_inet, table_owner_pid_listener = 2, 3
+    size = wintypes.DWORD(0)
+    iphlpapi.GetExtendedTcpTable(None, ctypes.byref(size), False, af_inet, table_owner_pid_listener, 0)
+    if not size.value:
+        return None
+    buf = ctypes.create_string_buffer(size.value)
+    rc = iphlpapi.GetExtendedTcpTable(
+        buf, ctypes.byref(size), False, af_inet, table_owner_pid_listener, 0
+    )
+    if rc != 0:
+        return None
+
+    class _Row(ctypes.Structure):
+        _fields_ = [
+            ("dwState", wintypes.DWORD),
+            ("dwLocalAddr", wintypes.DWORD),
+            ("dwLocalPort", wintypes.DWORD),
+            ("dwRemoteAddr", wintypes.DWORD),
+            ("dwRemotePort", wintypes.DWORD),
+            ("dwOwningPid", wintypes.DWORD),
+        ]
+
+    count = ctypes.cast(buf, ctypes.POINTER(wintypes.DWORD))[0]
+    if not count:
+        return None
+    rows = ctypes.cast(ctypes.byref(buf, 4), ctypes.POINTER(_Row * count)).contents
+    for row in rows:
+        # dwLocalPort 是网络字节序的低 16 位
+        local_port = ((row.dwLocalPort & 0xFF) << 8) | ((row.dwLocalPort >> 8) & 0xFF)
+        if local_port == port:
+            return int(row.dwOwningPid)
+    return None
 
 
 def process_exists(pid: int) -> bool:
-    """PID 是否仍存在。
+    """进程是否存活 —— **纯 ctypes，绝不起子进程**（原因同 find_port_owner_pid）。
 
-    **Windows 上绝不能 `os.kill(pid, 0)`**：那会真的 TerminateProcess 掉目标进程，
-    而守护脚本的语义是"看一眼"，所以 Windows 走 `tasklist`，其它平台才用信号 0。
+    `tasklist` 会在"默认终端 = Windows Terminal"的机器上拉出一个可见的
+    "Terminal" 窗口（reports/203 实测），所以改成 OpenProcess + GetExitCodeProcess。
     """
-    if pid <= 0:
+    if not pid:
         return False
     if os.name != "nt":
         try:
@@ -407,24 +414,24 @@ def process_exists(pid: int) -> bool:
         except OSError:
             return False
         return True
-    try:
-        completed = run_hidden(
-            ["tasklist", "/FI", f"PID eq {pid}", "/NH", "/FO", "CSV"],
-            capture_output=True,
-            text=True,
-            encoding="utf-8",
-            errors="replace",
-            timeout=20,
-            check=False,
-        )
-    except (OSError, subprocess.SubprocessError):
+    import ctypes
+    from ctypes import wintypes
+
+    process_query_limited_information = 0x1000
+    still_active = 259
+    kernel32 = ctypes.WinDLL("kernel32", use_last_error=True)
+    handle = kernel32.OpenProcess(process_query_limited_information, False, int(pid))
+    if not handle:
         return False
-    return f'"{pid}"' in completed.stdout
+    try:
+        code = wintypes.DWORD(0)
+        if not kernel32.GetExitCodeProcess(handle, ctypes.byref(code)):
+            return False
+        return code.value == still_active
+    finally:
+        kernel32.CloseHandle(handle)
 
 
-# --------------------------------------------------------------------------- #
-# 9 项检查
-# --------------------------------------------------------------------------- #
 def _lock_owner_pid(path: Path) -> int | None:
     """从锁文件里读属主 `pid`（`key=value` 与 JSON 两种格式都认）；读不出 → None。"""
     try:

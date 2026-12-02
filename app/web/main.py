@@ -288,13 +288,18 @@ def run_auto_update_child(duck: DuckDBStore, sqlite: SQLiteStore) -> bool:
                         env=os.environ.copy(),
                         stdout=child_log,
                         stderr=subprocess.STDOUT,
-                        # 2026-12-02（reports/201 §5）：显式不建控制台窗口。
-                        # 平时父进程在 cmd 里跑、子进程继承同一个（隐藏的）控制台所以看不见；
-                        # 但只要服务是被"无控制台"的方式拉起的（计划任务 / pythonw / 某些
-                        # IDE），子进程就会拿到一个**新建的可见 conhost**，于是每轮更新都
-                        # 在屏幕上闪一个黑框。加上这个标志后两种启动方式都不会弹窗。
+                        # 2026-12-02（reports/203）：这里要的是"**一点控制台都不要**"。
+                        # `CREATE_NO_WINDOW` 只是"分配控制台但不显示窗口"；在**默认终端
+                        # 应用 = Windows Terminal** 的机器上，系统仍会为这次控制台分配
+                        # 拉起一个**可见的 Terminal 窗口**（同一天实测：计划任务里的
+                        # pythonw 每 5 分钟就弹一个 CASCADIA_HOSTING_WINDOW_CLASS
+                        # title='Terminal'，属主正是该进程）。子进程 stdout/stderr 已经
+                        # 重定向到 child_log、根本不需要控制台，所以改用
+                        # `DETACHED_PROCESS`：完全不分配控制台。
                         creationflags=(
-                            subprocess.CREATE_NO_WINDOW if os.name == "nt" else 0
+                            subprocess.DETACHED_PROCESS | subprocess.CREATE_NEW_PROCESS_GROUP
+                            if os.name == "nt"
+                            else 0
                         ),
                     )
                 logger.info("自动更新子进程已启动: pid=%s", process.pid)

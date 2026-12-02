@@ -898,3 +898,14 @@ supersedes: null
 ⚠️ 注意：该任务由 DeepSeek Harness 托管（`host_managed`），**Harness 升级或重装可能把动作改回 VBS**；再出现闪框时按本条重做即可。
 ⚠️ 另一类闪框来自 **Harness 自己**：它每执行一条命令就 `spawn pwsh.exe`（不带 `CREATE_NO_WINDOW`），
 在它干活期间必然会闪——那是 Agent 工具侧行为，与本仓库无关，也不在本文处置范围内。
+
+## 60. 2026-12-02 "时不时弹一个终端窗口"的最终根因与处置（`reports/203`）
+
+> 用户："现在还有不时的弹窗……**之前是没有的**"。25ms 窗口枚举采样抓到真凭实据：是我们自己的守护计划任务。
+
+| # | 约束 | 依据 |
+|---|---|---|
+| D55 | ⚠️ **`pythonw.exe` 这个名字不代表"无窗口"。** uv 生成的 venv 里 `pythonw.exe` 与 `python.exe` 是**同一个 47,104 字节的控制台子系统 trampoline**（sha256 相同）。而本机**默认终端应用是 Windows Terminal** → 计划任务每 5 分钟跑一次就弹一个**可见的 "Terminal" 窗口**。实测：`21:06:11 / 21:11:11 / 21:16:11 / 21:21:11 / 21:26:11` 各一个 `CASCADIA_HOSTING_WINDOW_CLASS title='Terminal'` + `PseudoConsoleWindow`（属主 pythonw）。**要真正无窗口，启动器必须是 GUI 子系统（`csc /target:winexe`），子进程再 `CreateNoWindow` 或 `DETACHED_PROCESS`** | `reports/203` §0/§2.1；`scripts/watchdog_launcher.cs` |
+| D56 | **守护脚本不许起子进程。** `netstat -ano` / `tasklist` 在"默认终端 = Windows Terminal"的机器上同样可能被接成可见窗口。现在端口→PID 用 `GetExtendedTcpTable(TCP_TABLE_OWNER_PID_LISTENER)`、PID 存活用 `OpenProcess + GetExitCodeProcess`，纯 ctypes、零子进程（只剩 `--fix` 的可选重启路径） | `reports/203` §2.2；`scripts/watch_service.py` |
+| D57 | **`CREATE_NO_WINDOW` ≠ "没有控制台"。** 它只是"分配控制台但不显示窗口"；在被 WT 接管的机器上，系统仍可能为它拉一个可见 Terminal。子进程 stdio 已重定向时，应直接用 **`DETACHED_PROCESS`**（完全不分配控制台）。更新子进程（`run_auto_update_child`）已改 | `reports/203` §2.3；`app/web/main.py` |
+| D58 | **排查"闪窗"只能用窗口枚举，不能用进程表。** `conhost.exe` 存在 ≠ 窗口可见（`CREATE_NO_WINDOW` 也建 conhost）；`Get-Process conhost` 的 `MainWindowHandle` 恒为 0。正确做法：`EnumWindows` + `IsWindowVisible` + `GetAncestor(GA_ROOT)`，**先用已知可见窗口自检**，再以 ≤50ms 采样记录"新出现的可见顶层窗口"（含 class/title/pid/exe） | `reports/203` §1 |
