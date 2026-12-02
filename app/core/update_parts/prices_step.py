@@ -73,6 +73,8 @@ from __future__ import annotations
 
 import json
 import logging
+import threading
+import time
 from collections.abc import Callable, Iterable
 from concurrent.futures import FIRST_COMPLETED, Future, ThreadPoolExecutor, wait
 from dataclasses import dataclass, field
@@ -115,6 +117,94 @@ class PriceScope:
     defer_reasons: dict[str, int] = field(default_factory=dict)
 
 
+# ─── 价格阶段三段耗时（reports/199 §2）──────────────────────────────────────
+#
+# 现场：价格阶段吞吐 11-28 4.80 → 11-30 3.33 → 12-01 2.60 req/s，上限 5.00。
+# 源侧（现场直连腾讯 150ms/请求、并发 8/16 能跑 50/109 req/s）与限速
+# （0.2s 间隔锁，日志无"自适应间隔上调"）都已排除，但**瓶颈是抓取 / 写库 /
+# 排队限速，旧日志分不出来**——逐请求日志已降 DEBUG（reports/197 §4）。
+# 所以这里只加"计量"，**不动任何业务逻辑、并发度与限速**。
+
+#: 价格主适配器限速间隔的兜底值（秒）：``config/default.yaml`` 的
+#: ``rate_limit_interval.tencent: 0.2``，即 ``TencentAdapter.__init__(rate_limit=0.2)``。
+#: ``BaseAdapter._wait_rate_limit`` 用一把实例级锁按这个间隔串行发请求，
+#: 故理论上限 = 1 / 0.2 = **5.00 req/s**（与 reports/199 §2 的口径一致）。
+#: 运行时优先读管理器里已加载的真实配置，读不到才用这个常量。
+_PRICE_RATE_LIMIT_SECONDS_FALLBACK = 0.2
+
+
+@dataclass(frozen=True, slots=True)
+class PricePhaseTiming:
+    """价格阶段三段计时的**快照**（纯数据，格式化见 :func:`_format_phase_breakdown`）。
+
+    * ``fetch_seconds``：各线程实际调用 ``adapter_mgr.fetch(...)`` 的耗时**之和**
+      （``time.perf_counter()`` 紧包调用）。它包含适配器内部 0.2s 间隔锁的等待，
+      所以"排队/限速"只会被**少算**（是这个数的下界）；并发 >1 时它也会大于墙钟。
+    * ``write_seconds``：``_persist_price_batch`` 的累计墙钟（批次事务 + 收尾排空）。
+    * ``total_seconds``：整个价格阶段的墙钟（选股入口 → 打印这一行的时刻）。
+    * ``total - fetch - write`` = 排队/限速/调度开销（负数按 0 收口，见格式化函数）。
+    """
+
+    total_seconds: float
+    fetch_seconds: float
+    write_seconds: float
+    #: 实际发起的适配器抓取次数（raw + qfq 各算一次）；拿不到时允许为 ``None``。
+    fetch_requests: int | None
+    completed_stocks: int
+    #: 适配器请求间隔（秒），用于折算"理论上限 req/s"；``<=0`` 表示读不到。
+    rate_limit_seconds: float
+
+
+class PricePhaseTimer:
+    """价格阶段分段计时的**线程安全**累加器。
+
+    价格流水线是多线程的（抓取跑在 ``vd-price-request`` / ``vd-price-stock`` 两个
+    线程池里），而 ``float += x`` 不是原子操作 —— 不加锁就会**静默丢更新**，
+    被吞掉的那部分时间会跑进"排队/限速"，正好把要找的结论污染掉。
+    """
+
+    __slots__ = ("_fetch_requests", "_fetch_seconds", "_lock", "_write_seconds")
+
+    def __init__(self) -> None:
+        self._lock = threading.Lock()
+        self._fetch_seconds = 0.0
+        self._write_seconds = 0.0
+        self._fetch_requests = 0
+
+    def add_fetch(self, seconds: float) -> None:
+        """记一次抓取（同时 +1 请求数）。"""
+        elapsed = max(float(seconds), 0.0)
+        with self._lock:
+            self._fetch_seconds += elapsed
+            self._fetch_requests += 1
+
+    def add_write(self, seconds: float) -> None:
+        """记一次落库（一个批次事务 / 一次收尾排空）。"""
+        elapsed = max(float(seconds), 0.0)
+        with self._lock:
+            self._write_seconds += elapsed
+
+    def totals(self) -> tuple[float, float, int]:
+        """(抓取秒, 写库秒, 抓取次数) —— 三个数必须**同一次加锁**读出才算一致。"""
+        with self._lock:
+            return self._fetch_seconds, self._write_seconds, self._fetch_requests
+
+
+def _price_rate_limit_seconds(owner: Any) -> float:
+    """价格主适配器当前的请求间隔（秒）；读不到就返回兜底常量。
+
+    只读管理器上**已经加载好**的 ``_rate_limits`` 字典，刻意不调 ``get_adapter()``：
+    那个入口会 ``_ensure_initialized()``（临时 import / 实例化一票适配器），
+    为了日志括号里的一个数字去付这个代价不值当，也可能在测试里引入副作用。
+    """
+    try:
+        limits = getattr(getattr(owner, "adapter_mgr", None), "_rate_limits", None)
+        interval = float(limits["tencent"]) if isinstance(limits, dict) else 0.0
+    except Exception:  # noqa: BLE001 - 上限只影响日志里的一个数字，读失败不许影响步骤
+        interval = 0.0
+    return interval if interval > 0 else _PRICE_RATE_LIMIT_SECONDS_FALLBACK
+
+
 @dataclass(slots=True)
 class PricePipelineOutcome:
     """抓取 + 攒批 + 落盘跑完之后的可观测结果（供结算段拼报告）。"""
@@ -130,6 +220,9 @@ class PricePipelineOutcome:
     #: 本轮的追平尝试记账器（随批次落盘）。结算段只用它做兜底 flush 与计数；
     #: ``None`` 表示调用方没走流水线（测试/意外路径）→ 退回单次记账。
     catchup_tracker: QfqCatchupAttemptTracker | None = None
+    #: 价格阶段三段计时的累加器（结算段据此打印「耗时拆解」，reports/199 §2）。
+    #: ``None`` 表示没走流水线（测试/意外路径）→ 结算段按 0 记账，日志照打一行。
+    phase_timer: PricePhaseTimer | None = None
 
 
 # ─── 源侧 qfq 发布滞后：候选 + 裁决（reports/151 §1）──────────────────────
@@ -1113,6 +1206,9 @@ def _run_price_pipeline(
     )
     # 每次落盘的真实批大小（验收证据：复盘要求能证明 N>1 而不是"N=1 也算批量"）。
     write_batch_sizes: list[int] = []
+    # 三段计时的累加器（reports/199 §2）：抓取跑在 worker 线程、落库在主线程 +
+    # 收尾，累加必须加锁。它只**计量**，不参与任何并发/限速/重试判据。
+    phase_timer = PricePhaseTimer()
     update_started = clock()
 
     request_executor = ThreadPoolExecutor(
@@ -1143,6 +1239,10 @@ def _run_price_pipeline(
         qfq_from = None if qfq_full_requested else (str(qfq_latest) if qfq_latest else None)
         def fetch_adjust(adjust: str, start: str | None) -> tuple[Any, float]:
             started = clock()
+            # 抓取计时段（reports/199 §2）：perf_counter 只紧包**适配器调用本身**
+            # （含适配器内部 0.2s 间隔锁的等待），不包 future 入队/线程调度 ——
+            # 后者正是要留在"排队/限速"里的那部分。一层计时，不套 try。
+            fetch_started = time.perf_counter()
             result = owner.adapter_mgr.fetch(FetchRequest(
                 data_type="price_daily", stock_codes=[code],
                 start_date=start, end_date=scope.end_date, adjust=adjust,
@@ -1150,6 +1250,7 @@ def _run_price_pipeline(
                     "deadline_monotonic": started + fetch_timeout,
                 },
             ))
+            phase_timer.add_fetch(time.perf_counter() - fetch_started)
             return result, clock() - started
 
         futures = {
@@ -1235,12 +1336,18 @@ def _run_price_pipeline(
         """
         nonlocal success_count, updated_codes, fail_count
         before = len(updated_codes)
+        # 写库计时段（reports/199 §2）：perf_counter 只包 ``_persist_price_batch``
+        # 本身（批次事务 + DELETE/INSERT + 收尾排空都在里面）。qfq 追平记账那次
+        # ``data_refresh_state`` 小写在计时范围外——它自己的耗时已经在
+        # 「qfq 追平记账」那行日志里报了 flush_seconds，不重复计。
+        write_started = time.perf_counter()
         success_count, updated_codes, fail_count = owner._persist_price_batch(
             pending, success_count, updated_codes, fail_count,
             buffer=write_buffer, flush_buffer=flush_buffer,
             failed_codes=failed_codes, before_write=fill_pipeline,
             batch_sizes=write_batch_sizes,
         )
+        phase_timer.add_write(time.perf_counter() - write_started)
         landed = updated_codes[before:]
         if landed:
             catchup_tracker.mark_and_flush(
@@ -1393,7 +1500,91 @@ def _run_price_pipeline(
         observed_concurrency=observed_concurrency,
         started_at=update_started,
         catchup_tracker=catchup_tracker,
+        phase_timer=phase_timer,
     )
+
+
+# ─── 耗时拆解那一行（reports/199 §2）──────────────────────────────────────
+
+
+def _format_phase_breakdown(timing: PricePhaseTiming) -> str:
+    """把三段计时排成**一行**日志文本（纯函数，无日志、无副作用 → 可直接断言）。
+
+    骨架固定（字段名/grep 片段是证据口径，不许改）::
+
+        [增量] 价格阶段耗时拆解: 总 5338.8s = 抓取 812.0s (15%) + 写库 203.5s (4%) +
+        排队/限速 4323.3s (81%)；折算 62.65 只/分（2.09 req/s，上限 5.00）
+
+    除零边界（价格步骤可能在 0 秒内结束，例如全被延迟/秒级早退）：
+    ``total_seconds <= 0`` 时百分比与"只/分"一律输出 0，req/s 输出 ``-``，
+    **绝不抛 ZeroDivisionError**。
+
+    百分比的分母是"三段已记账之和"而不是 ``total``：抓取是各线程耗时之和，
+    并发 >1 时它可能大于墙钟，此时差额按 0 收口（否则三个百分比会加起来 >100）。
+    非并发重叠时 ``accounted == total``，与"占比 = 段/总"完全等价。
+    """
+    total = max(float(timing.total_seconds), 0.0)
+    fetch = max(float(timing.fetch_seconds), 0.0)
+    write = max(float(timing.write_seconds), 0.0)
+    waiting = max(total - fetch - write, 0.0)
+    accounted = fetch + write + waiting
+    if accounted > 0:
+        fetch_pct = fetch / accounted * 100
+        write_pct = write / accounted * 100
+        waiting_pct = max(100.0 - fetch_pct - write_pct, 0.0)
+    else:
+        fetch_pct = write_pct = waiting_pct = 0.0
+    stocks_per_minute = timing.completed_stocks * 60 / total if total > 0 else 0.0
+    requests = timing.fetch_requests
+    rate_text = (
+        f"{int(requests) / total:.2f} req/s"
+        if requests is not None and total > 0
+        else "-"
+    )
+    ceiling_text = (
+        f"{1 / timing.rate_limit_seconds:.2f}" if timing.rate_limit_seconds > 0 else "-"
+    )
+    return (
+        f"[增量] 价格阶段耗时拆解: 总 {total:.1f}s = "
+        f"抓取 {fetch:.1f}s ({fetch_pct:.0f}%) + "
+        f"写库 {write:.1f}s ({write_pct:.0f}%) + "
+        f"排队/限速 {waiting:.1f}s ({waiting_pct:.0f}%)；"
+        f"折算 {stocks_per_minute:.2f} 只/分（{rate_text}，上限 {ceiling_text}）"
+    )
+
+
+def _log_phase_breakdown(
+    owner: Any,
+    outcome: PricePipelineOutcome,
+    *,
+    logger: logging.Logger,
+    clock: Callable[[], float],
+    step_started_at: float | None,
+) -> None:
+    """在「价格更新完成」之后打**一行**三段耗时拆解（reports/199 §2）。
+
+    ``total`` 的起点是 :func:`update_prices_incremental` 入口（选股 SQL 也算价格
+    阶段），终点是本行日志 —— 结算段后半（qfq 滞后汇总、两份待重算名单）**不**
+    计入，那段的墙钟另由报告里的 ``elapsed_seconds`` 反映。
+    """
+    if step_started_at is None:
+        # 直接调用结算段（测试 / 由调用方自己拼 outcome）→ 没有整步起点，
+        # 退回流水线起点 ``outcome.started_at``，至少保证这一行日志照打。
+        total_seconds = clock() - outcome.started_at
+    else:
+        total_seconds = time.perf_counter() - step_started_at
+    if outcome.phase_timer is None:
+        fetch_seconds, write_seconds, fetch_requests = 0.0, 0.0, 0
+    else:
+        fetch_seconds, write_seconds, fetch_requests = outcome.phase_timer.totals()
+    logger.info("%s", _format_phase_breakdown(PricePhaseTiming(
+        total_seconds=max(total_seconds, 0.0),
+        fetch_seconds=fetch_seconds,
+        write_seconds=write_seconds,
+        fetch_requests=fetch_requests,
+        completed_stocks=outcome.completed,
+        rate_limit_seconds=_price_rate_limit_seconds(owner),
+    )))
 
 
 def _finalize_price_step(
@@ -1403,6 +1594,7 @@ def _finalize_price_step(
     *,
     logger: logging.Logger,
     clock: Callable[[], float],
+    step_started_at: float | None = None,
 ) -> dict:
     """结算价格步骤：清待重拉、qfq 滞后降级、写两份待重算名单、拼报告。"""
     success_count = outcome.success_count
@@ -1447,6 +1639,11 @@ def _finalize_price_step(
         attempts_flushes = tracker.flushes
         attempts_flush_seconds = tracker.flush_seconds
     logger.info(f"[增量] 价格更新完成: 成功 {success_count}, 失败 {fail_count}")
+    # reports/199 §2：紧接"完成"行打一行三段耗时拆解。瓶颈到底在抓取 / 写库 /
+    # 排队限速，靠这一行区分（逐请求日志已降 DEBUG，reports/197 §4 之后看不出来）。
+    _log_phase_breakdown(
+        owner, outcome, logger=logger, clock=clock, step_started_at=step_started_at,
+    )
     # 可观测性（reports/151 §1.1）：延迟裁决与记账必须能在**日志**里看见 ——
     # 上一轮的死循环正是因为这两个数字从来没出现过。
     logger.info(
@@ -1589,6 +1786,10 @@ def update_prices_incremental(
     实现按"选谁 / 怎么抓 / 怎么结算"切成三段（见模块文档）：本函数只做编排，
     不含任何 SQL、并发或落盘判据。
     """
+    # 整步墙钟起点（reports/199 §2）：选股 SQL 也要算进价格阶段的 total。
+    # 用 perf_counter（墙钟耗时）而不是注入的 clock：clock 服务于业务判据
+    # （超时/攒批/自适应），测试会 monkeypatch 它跳表；计时不能被跳表影响。
+    step_started_at = time.perf_counter()
     scope = _plan_price_scope(owner, max_stocks, logger=logger)
     if isinstance(scope, dict):
         return scope
@@ -1600,4 +1801,7 @@ def update_prices_incremental(
         clock=clock,
         detail_cb=detail_cb,
     )
-    return _finalize_price_step(owner, scope, outcome, logger=logger, clock=clock)
+    return _finalize_price_step(
+        owner, scope, outcome, logger=logger, clock=clock,
+        step_started_at=step_started_at,
+    )
