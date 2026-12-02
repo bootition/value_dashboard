@@ -861,3 +861,15 @@ supersedes: null
 | D47 | ⚠️ **收盘后"raw 齐了但 qfq 没发布"不是该跑整轮的理由。** `auto_update_due_reason()` 拆成 `retry|raw|qfq|""`；`qfq` 一律**不起整轮**（整轮重抓 5,430 只 raw+qfq，qfq 覆盖率一分不涨 —— 12-02 实测两轮共 98 分钟、51%→51%），按 **15→30→60 分钟**递增退避等源侧；`""` 时退避复位 | `reports/201` §1.3；`app/web/main.py::_auto_update_scheduler_loop` |
 | D48 | **启动触发也要问到不到期。** 旧行为"只要 enabled 且未暂停就无条件跑一轮"，12-02 重启实测白跑 **13.9 分钟**（`价格更新完成: 成功 2`，其余是 5,582 只股票全集/元数据/CSRC/公告/ETF/指数估值/指标重算）。现由 `_should_run_startup_update()` 决策，且**判据抛异常时回落到"跑"**（宁可多跑，绝不因判据出错就不更新） | `reports/201` §1.4；`app/web/main.py` |
 | D49 | **日志守护不许按"文件字节数"判活。** 12-02 17:27 按 `st_size` 判定误报一次"链路失效"。现在心跳带 `seq=<n> at=<ts>` 唯一标记，写完 flush 后**回读末尾 256 KB 找本轮 seq**（两次、间隔 1s 宽限）；兜底 handler **必须可卸载**，恢复后自动摘除并记 `[日志链路恢复]`，避免长期双写两份日志 | `reports/201` §1.5；`app/core/log_setup.py` |
+
+## 58. 2026-12-02 二轮复查：qfq 配额自锁 / 三处结构性卡死 / 两处"监控在骗人"（`reports/202`）
+
+> 用户要求"检查两遍"。第一遍静态锁审计（`.planning/audit-stall-20261202.md`），第二遍实跑三项更新并核对数据。
+
+| # | 约束 | 依据 |
+|---|---|---|
+| D50 | ⚠️ **"配额用尽"必须有时间维度，否则就是自锁。** `qfq` 追平判据原来只认"同一 (raw,qfq) 水位 + 同日 + 次数≥上限"，而水位只有成功落库才前进、落库又被配额挡住 → **当天封死**。2026-12-02 实测：头两轮在源侧发布前用光配额，2,701 只（48% 市场）qfq 停在 12-01 达 5 小时，而更新报 `success`、外部守护 8/8 OK。现在尝试记录带 `at` 时间戳，配额用尽后再看 `price_qfq_catchup_cooldown_minutes`(60)：过期就放行，无 `at` 的历史记录按过期处理 | `reports/202` §1；`app/core/update_parts/prices_step.py` |
+| D51 | ⚠️ **等子进程必须有上限，锁绝不能包住 wait()。** 原 `process.wait()` 无 timeout 且被 `_auto_update_spawn_lock` 整个包住：子进程挂死 → 调度器永久失效、`_auto_update_child_active` 永久 True、**全程零日志**。现在心跳 120s 一行（已运行/上限），超 9000s 强杀（returncode=-9），`_active` 在 finally 复位，锁只包 Popen；外部守护加 `child-stall`（更新锁属主活着 + 子进程日志 mtime >25min 不动 = FAIL） | `reports/202` §2；`app/web/main.py`、`scripts/watch_service.py` |
+| D52 | ⚠️ **`async def` 路由里不许有同步 DB 调用。** 全仓无 DuckDB statement timeout；`_ttl_cache` 在 per-key 锁内跑 factory，`index_dashboard` 7 条 + `etf_strategy` 9 条 + `main.py` 4 条曾是 `async def` → 冷缓存/撞写锁时事件循环被占死，`/api/health` 一起超时（"全站假死"）。已全部改 `def`（FastAPI 丢线程池），并用 **AST 扫描式规则**（无 await + 命中 DB 调用即失败，白名单空）钉死 | `reports/202` §3；`tests/regression/test_no_blocking_endpoints.py` |
+| D53 | **`content_epoch.bump()` 不许在 `.duckdb.write.lock` 块内。** 它内部是 SQLite `BEGIN IMMEDIATE`(5s)，与 `exclusive_update → write_connection` 反向路径构成有界环（偶发 5s 卡顿 + 假失败）。移到锁释放后、成功提交后推进一次；失败只 WARNING（fail-open） | `reports/202` §4；`app/core/storage/duckdb_store.py` |
+| D54 | ⚠️ **噪音过滤器要按"真实文案"验证，别按记忆写正则。** pandas 2.3.3 抛的是 `"\nA value is trying to be set on a copy of a slice from a DataFrame."` —— 开头有换行、措辞是 "trying to be"，旧的 `"A value is being set…"` 前缀匹配**从未命中**（实测 87% 的 stderr 都是它）。现在 `r"\s*A value is (?:being|trying to be) set on a copy of a slice"` + 三条过滤器叠加，仍不 import pandas。**同理：耗时拆解不许把"各线程累加"当墙钟**，百分比必须以总时长为分母并显式标注重叠（D47 的姊妹条） | `reports/202` §5；`app/core/log_setup.py`、`app/core/adapters/base.py`、`prices_step._format_phase_breakdown` |
