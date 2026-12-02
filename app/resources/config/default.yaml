@@ -132,6 +132,9 @@ update:
   # 硬缺口（raw/qfq 为 NULL、raw<target、血缘缺失、待重拉 qfq）永不延迟。
   price_qfq_lag_bars: 2
   price_qfq_catchup_max_attempts: 2
+  # 冷却期（分钟）：配额用完后过了这么久就再试一次。0 或负值回退默认 60。
+  # 2026-12-02 实测：头两轮在源侧发布前用光配额 → 2,701 只整天不重试，而腾讯 19:31 早已发布（reports/202 §2）。
+  price_qfq_catchup_cooldown_minutes: 60
   market_actions_batch_size: 50  # 分红/除权批量：同批共用一次 TDX 会话与一次事务落库
   research_statistics_parallel_workers: 12  # 历史统计域全量重建的进程池并行数（只读分析）
   financial_refresh_concurrency: 8  # 财务三表刷新并发股票数（网络并行）

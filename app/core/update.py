@@ -411,6 +411,12 @@ class IncrementalUpdater:
         self.price_qfq_catchup_max_attempts: int = self._load_update_config(
             "price_qfq_catchup_max_attempts", default=2
         )
+        # "已尝试满"的冷却期（分钟）：过了就再试一次，不做"当天封死"。
+        # 2026-12-02 实测：收盘后头两轮在源侧发布前用光配额 → 2,701 只整天不重试，
+        # 而腾讯 19:31 已发布（reports/202 §2）。
+        self.price_qfq_catchup_cooldown_minutes: float = self._load_update_config(
+            "price_qfq_catchup_cooldown_minutes", default=60
+        )
         # universe 步骤（股票池/上市状态）按日节流：全市场 stock_list 约
         # 51s + listing_info 约 53s，后台线程可接受但无需每轮重拉（默认 1 天）
         self.universe_refresh_interval_days: int = self._load_update_config(

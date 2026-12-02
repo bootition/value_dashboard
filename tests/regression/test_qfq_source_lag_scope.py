@@ -143,10 +143,13 @@ def test_deferred_codes_are_reported_and_not_marked_partial(
     assert report["status"] == "skipped"
     # 早退报告不带 step 细节，但延迟集合必须能从 sqlite 侧复算出来
     attempts = updater._load_qfq_catchup_attempts()
-    assert attempts["600602"] == {
-        "raw": "2026-11-10", "qfq": "2026-11-09",
-        "date": cn_today().strftime("%Y-%m-%d"), "n": 1,
-    }
+    record = attempts["600602"]
+    assert record["raw"] == "2026-11-10"
+    assert record["qfq"] == "2026-11-09"
+    assert record["date"] == cn_today().strftime("%Y-%m-%d")
+    assert record["n"] == 1
+    # reports/202 §2：记账必须带尝试时间戳，否则冷却期无法判定
+    assert record["at"], "尝试记录必须带 at 时间戳（冷却期判据）"
 
 
 # ─── 2. qfq 真落后自己 raw ≥ N 根 → 必须重选（不许被延迟逻辑吞掉）────
@@ -225,3 +228,62 @@ def test_changed_qfq_watermark_invalidates_attempt_cap(
 
     assert report["total"] == 1
     assert ("qfq", "600605") in adapter.calls
+
+
+# ─── 4. 冷却期：配额用完后不许"当天封死"（reports/202 §2）──────────────
+
+
+def _rewrite_attempts(updater, mutate) -> None:
+    """改一遍已落盘的尝试记录（模拟"早先尝试过、现在时间过去了"）。"""
+    from app.core.update_parts import prices_step
+
+    attempts = updater._load_qfq_catchup_attempts()
+    mutate(attempts)
+    assert prices_step._write_catchup_attempts(updater, attempts, logger=None) is True
+
+
+def test_cooldown_expired_allows_retry_even_when_attempt_cap_reached(
+    duckdb_store, sqlite_store,
+) -> None:
+    """2026-12-02 的真实形态：配额在源侧发布前用光，过了一小时必须再试。
+
+    旧行为：判据只看 ``(raw, qfq)`` 水位 + 交易日 + 次数 → 水位不动就**永不重试**，
+    而水位又只能在成功落库后才前进 —— 自锁。当天 2,701 只因此整天停在旧 qfq。
+    """
+    _seed_stock(duckdb_store, "600604")
+    _seed_prices(duckdb_store, "600604", raw=["2026-11-10"], qfq=["2026-11-09"])
+    adapter = _SourceLagAdapter(raw_last="2026-11-10", qfq_last="2026-11-09")
+    updater = _updater(duckdb_store, sqlite_store, adapter, target="2026-11-10")
+    updater.price_qfq_catchup_max_attempts = 1
+    updater._update_prices_incremental(max_stocks=0)
+    calls_after_first = len(adapter.calls)
+
+    # 把最后一次尝试时间推早 3 小时（> 默认 60 分钟冷却）
+    _rewrite_attempts(
+        updater,
+        lambda attempts: attempts["600604"].update({"at": "2026-01-01T00:00:00+08:00"}),
+    )
+
+    report = updater._update_prices_incremental(max_stocks=0)
+
+    assert len(adapter.calls) > calls_after_first, "冷却期已过，必须再发起一次抓取"
+    assert report["status"] in {"success", "partial"}
+
+
+def test_attempt_record_without_timestamp_is_treated_as_expired(
+    duckdb_store, sqlite_store,
+) -> None:
+    """历史遗留记录（没有 ``at``）→ 当作已过期，允许重试（宁可多试一次）。"""
+    _seed_stock(duckdb_store, "600605")
+    _seed_prices(duckdb_store, "600605", raw=["2026-11-10"], qfq=["2026-11-09"])
+    adapter = _SourceLagAdapter(raw_last="2026-11-10", qfq_last="2026-11-09")
+    updater = _updater(duckdb_store, sqlite_store, adapter, target="2026-11-10")
+    updater.price_qfq_catchup_max_attempts = 1
+    updater._update_prices_incremental(max_stocks=0)
+    calls_after_first = len(adapter.calls)
+
+    _rewrite_attempts(updater, lambda attempts: attempts["600605"].pop("at", None))
+
+    updater._update_prices_incremental(max_stocks=0)
+
+    assert len(adapter.calls) > calls_after_first, "无时间戳的旧记录不得永久封死重试"

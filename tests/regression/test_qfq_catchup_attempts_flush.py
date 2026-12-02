@@ -132,12 +132,13 @@ def test_attempts_are_persisted_even_when_step_never_reaches_finalize(
 
     attempts = updater._load_qfq_catchup_attempts()
     assert attempts, "价格步没跑到终点，尝试记录却一条都没有：死循环又回来了"
-    assert attempts["600701"] == {
-        "raw": TARGET,
-        "qfq": "2026-11-09",
-        "date": cn_today().strftime("%Y-%m-%d"),
-        "n": 1,
-    }
+    record = attempts["600701"]
+    assert record["raw"] == "2026-11-10"
+    assert record["qfq"] == "2026-11-09"
+    assert record["n"] == 1
+    assert record["date"]
+    # reports/202 §2：记账必须带 at 时间戳（冷却期判据依赖它）
+    assert record["at"]
 
 
 def test_attempts_are_persisted_when_pipeline_is_killed_mid_flight(

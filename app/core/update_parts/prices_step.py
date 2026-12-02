@@ -79,9 +79,13 @@ from collections.abc import Callable, Iterable
 from concurrent.futures import FIRST_COMPLETED, Future, ThreadPoolExecutor, wait
 from dataclasses import dataclass, field
 from datetime import datetime, timedelta
-from typing import Any
+from typing import Any, NamedTuple
 
-from app.core.adapters.base import FetchRequest
+from app.core.adapters.base import (
+    FetchRequest,
+    rate_limit_wait_seconds,
+    reset_rate_limit_wait,
+)
 from app.core.financial_period import cn_today
 from app.core.update_parts.prices import PriceReplaceBuffer
 
@@ -117,13 +121,30 @@ class PriceScope:
     defer_reasons: dict[str, int] = field(default_factory=dict)
 
 
-# ─── 价格阶段三段耗时（reports/199 §2）──────────────────────────────────────
+# ─── 价格阶段耗时拆解（reports/199 §2）──────────────────────────────────────
 #
 # 现场：价格阶段吞吐 11-28 4.80 → 11-30 3.33 → 12-01 2.60 req/s，上限 5.00。
 # 源侧（现场直连腾讯 150ms/请求、并发 8/16 能跑 50/109 req/s）与限速
 # （0.2s 间隔锁，日志无"自适应间隔上调"）都已排除，但**瓶颈是抓取 / 写库 /
 # 排队限速，旧日志分不出来**——逐请求日志已降 DEBUG（reports/197 §4）。
 # 所以这里只加"计量"，**不动任何业务逻辑、并发度与限速**。
+#
+# ## 2026-12 修复：旧口径是**假的**（两轮实测）
+#
+# 旧日志：``总 2388.4s = 抓取 64202.0s (99%) + 写库 585.1s (1%) + 排队/限速 0.0s (0%)``。
+# 三处都说不通：
+#
+# * ``抓取`` 是 **27 个线程累加**的"线程·秒"，比总时长还大 26 倍，``99%`` 没有意义；
+# * ``排队/限速`` 结构上**永远是 0**：它就是 ``总 - 抓取 - 写库`` 收口出来的残差，
+#   而限速等待本来就发生在抓取区间**内部** —— 我们最想知道的那一项恰好测不出来；
+# * 三档之和与 ``总`` 不可比，读者会得出"抓取占了 99% 的时间"这个错结论。
+#
+# 新口径（三类互斥、都与墙钟可比）：
+#   抓取(墙钟) = 所有 fetch 区间的**并集**；写库(墙钟) = 写库区间的并集；
+#   两者交集单列成"重叠"；其余归"其它(调度/GC)"。
+#   于是 ``抓取 + 写库 - 重叠 + 其它 == 总`` 严格成立，百分比都以总为分母。
+#   限速等待由 ``app/core/adapters/base.py`` 在真正 sleep 的地方累计，单独报一行，
+#   并**显式标注重叠**（它落在抓取区间内，百分比不可相加）。
 
 #: 价格主适配器限速间隔的兜底值（秒）：``config/default.yaml`` 的
 #: ``rate_limit_interval.tencent: 0.2``，即 ``TencentAdapter.__init__(rate_limit=0.2)``。
@@ -133,26 +154,104 @@ class PriceScope:
 _PRICE_RATE_LIMIT_SECONDS_FALLBACK = 0.2
 
 
+class PhaseWallClock(NamedTuple):
+    """一次 :meth:`PricePhaseTimer.snapshot` 的结果（口径见 :class:`PricePhaseTiming`）。"""
+
+    fetch_wall: float
+    fetch_thread: float
+    write_wall: float
+    overlap: float
+    fetch_requests: int
+
+
 @dataclass(frozen=True, slots=True)
 class PricePhaseTiming:
-    """价格阶段三段计时的**快照**（纯数据，格式化见 :func:`_format_phase_breakdown`）。
+    """价格阶段耗时拆解的**快照**（纯数据，格式化见 :func:`_format_phase_breakdown`）。
 
-    * ``fetch_seconds``：各线程实际调用 ``adapter_mgr.fetch(...)`` 的耗时**之和**
-      （``time.perf_counter()`` 紧包调用）。它包含适配器内部 0.2s 间隔锁的等待，
-      所以"排队/限速"只会被**少算**（是这个数的下界）；并发 >1 时它也会大于墙钟。
-    * ``write_seconds``：``_persist_price_batch`` 的累计墙钟（批次事务 + 收尾排空）。
+    * ``fetch_wall_seconds``：**墙钟**。所有 ``fetch`` 调用区间 ``[进入, 离开]``
+      的并集（:func:`merge_intervals`）—— 并发 27 个线程也不会超过总时长。
+    * ``fetch_thread_seconds``：各线程耗时**累加**（旧版那个 64202.0s）。只作为
+      括号里的参考量：它是"一共花了多少线程·秒"，不是占比分母。
+    * ``rate_limit_wait_seconds``：所有线程在 ``BaseAdapter._wait_rate_limit``
+      里**真的睡掉**的秒数（``app/core/adapters/base.py`` 的模块级计数器）。
+      **它已经含在 ``fetch_wall_seconds`` 里面**（等待就发生在 fetch 区间内）。
+    * ``write_wall_seconds``：写库（批次事务 + 收尾排空）区间的墙钟并集。
+    * ``overlap_seconds``：抓取墙钟与写库墙钟的**交集**（``before_write`` 会先补满
+      流水线，所以写库期间抓取确实在跑，不扣掉就会重复计）。
     * ``total_seconds``：整个价格阶段的墙钟（选股入口 → 打印这一行的时刻）。
-    * ``total - fetch - write`` = 排队/限速/调度开销（负数按 0 收口，见格式化函数）。
+
+    因此 ``抓取 + 写库 - 重叠 + 其它 == 总`` 严格成立（见格式化函数）。
     """
 
     total_seconds: float
-    fetch_seconds: float
-    write_seconds: float
+    fetch_wall_seconds: float
+    fetch_thread_seconds: float
+    rate_limit_wait_seconds: float
+    write_wall_seconds: float
     #: 实际发起的适配器抓取次数（raw + qfq 各算一次）；拿不到时允许为 ``None``。
     fetch_requests: int | None
     completed_stocks: int
     #: 适配器请求间隔（秒），用于折算"理论上限 req/s"；``<=0`` 表示读不到。
     rate_limit_seconds: float
+    #: 抓取墙钟与写库墙钟的交集秒数（不重叠时是 0）。
+    overlap_seconds: float = 0.0
+
+
+def merge_intervals(
+    intervals: Iterable[tuple[float, float]],
+) -> list[tuple[float, float]]:
+    """把 ``(start, end)`` 区间合并成互不重叠、按起点升序的并集。
+
+    为什么不能直接相加：抓取跑在多个线程池里，``sum(每次 fetch 耗时)`` 得到的是
+    "线程·秒"（实测 64202s），而墙钟只有 2388s —— 并发下的真实占用时长只能靠
+    区间并集算，重叠部分只算一次。空列表 / 单点区间（``start == end``）不求值，
+    所以空输入返回 ``[]``、负长度区间不会把总长拖成负数。
+    """
+    ordered = sorted(
+        (min(float(a), float(b)), max(float(a), float(b)))
+        for a, b in intervals
+        if float(b) > float(a)
+    )
+    merged: list[tuple[float, float]] = []
+    for start, end in ordered:
+        if merged and start <= merged[-1][1]:
+            if end > merged[-1][1]:
+                merged[-1] = (merged[-1][0], end)
+        else:
+            merged.append((start, end))
+    return merged
+
+
+def interval_union_seconds(intervals: Iterable[tuple[float, float]]) -> float:
+    """各区间的**并集**总长度（秒）；区间列表为空时是 0（不抛异常）。"""
+    return sum(end - start for start, end in merge_intervals(intervals))
+
+
+def interval_overlap_seconds(
+    left: Iterable[tuple[float, float]],
+    right: Iterable[tuple[float, float]],
+) -> float:
+    """两组区间的**交集**总长度（秒）：各自先合并成并集，再双指针扫一遍。"""
+    merged_left = merge_intervals(left)
+    merged_right = merge_intervals(right)
+    total = 0.0
+    left_index = right_index = 0
+    while left_index < len(merged_left) and right_index < len(merged_right):
+        start = max(merged_left[left_index][0], merged_right[right_index][0])
+        end = min(merged_left[left_index][1], merged_right[right_index][1])
+        if end > start:
+            total += end - start
+        if merged_left[left_index][1] <= merged_right[right_index][1]:
+            left_index += 1
+        else:
+            right_index += 1
+    return total
+
+
+def _normalized_interval(started: float, finished: float) -> tuple[float, float]:
+    """把一次计时的两个读数规整成"小在前、大在后"（时钟回拨也不产生负区间）。"""
+    first, second = float(started), float(finished)
+    return (first, second) if second >= first else (second, first)
 
 
 class PricePhaseTimer:
@@ -160,34 +259,61 @@ class PricePhaseTimer:
 
     价格流水线是多线程的（抓取跑在 ``vd-price-request`` / ``vd-price-stock`` 两个
     线程池里），而 ``float += x`` 不是原子操作 —— 不加锁就会**静默丢更新**，
-    被吞掉的那部分时间会跑进"排队/限速"，正好把要找的结论污染掉。
+    被吞掉的那部分时间会污染结论。所以计数与区间列表都在同一把锁里改。
+
+    为什么存**区间**而不只存秒数：并发下"各线程耗时之和"没有物理意义（27 线程
+    累加出 64202s 的那次事故），只有区间并集才是"这些线程实际占用了多久墙钟"。
+    一轮价格约 1.1 万个区间，合并排序是一次 ``sort`` + 线性扫，开销可忽略。
     """
 
-    __slots__ = ("_fetch_requests", "_fetch_seconds", "_lock", "_write_seconds")
+    __slots__ = (
+        "_fetch_intervals",
+        "_fetch_requests",
+        "_fetch_thread_seconds",
+        "_lock",
+        "_write_intervals",
+    )
 
     def __init__(self) -> None:
         self._lock = threading.Lock()
-        self._fetch_seconds = 0.0
-        self._write_seconds = 0.0
+        self._fetch_thread_seconds = 0.0
         self._fetch_requests = 0
+        self._fetch_intervals: list[tuple[float, float]] = []
+        self._write_intervals: list[tuple[float, float]] = []
 
-    def add_fetch(self, seconds: float) -> None:
-        """记一次抓取（同时 +1 请求数）。"""
-        elapsed = max(float(seconds), 0.0)
+    def add_fetch(self, started: float, finished: float) -> None:
+        """记一次抓取区间 ``[started, finished]``（同一时钟的两个读数），请求数 +1。"""
+        interval = _normalized_interval(started, finished)
+        elapsed = interval[1] - interval[0]
         with self._lock:
-            self._fetch_seconds += elapsed
+            self._fetch_thread_seconds += elapsed
+            self._fetch_intervals.append(interval)
             self._fetch_requests += 1
 
-    def add_write(self, seconds: float) -> None:
-        """记一次落库（一个批次事务 / 一次收尾排空）。"""
-        elapsed = max(float(seconds), 0.0)
+    def add_write(self, started: float, finished: float) -> None:
+        """记一次写库区间（一个批次事务 / 一次收尾排空）。"""
+        interval = _normalized_interval(started, finished)
         with self._lock:
-            self._write_seconds += elapsed
+            self._write_intervals.append(interval)
 
-    def totals(self) -> tuple[float, float, int]:
-        """(抓取秒, 写库秒, 抓取次数) —— 三个数必须**同一次加锁**读出才算一致。"""
+    def snapshot(self) -> PhaseWallClock:
+        """``(抓取墙钟, 抓取线程累加, 写库墙钟, 重叠, 抓取次数)``。
+
+        五个数**同一次加锁**读出（先把区间拷出来再算并集，避免边算边追加），
+        否则"墙钟并集"与"请求数"会对不上。
+        """
         with self._lock:
-            return self._fetch_seconds, self._write_seconds, self._fetch_requests
+            fetch = list(self._fetch_intervals)
+            write = list(self._write_intervals)
+            thread_seconds = self._fetch_thread_seconds
+            requests = self._fetch_requests
+        return PhaseWallClock(
+            fetch_wall=interval_union_seconds(fetch),
+            fetch_thread=thread_seconds,
+            write_wall=interval_union_seconds(write),
+            overlap=interval_overlap_seconds(fetch, write),
+            fetch_requests=requests,
+        )
 
 
 def _price_rate_limit_seconds(owner: Any) -> float:
@@ -220,8 +346,9 @@ class PricePipelineOutcome:
     #: 本轮的追平尝试记账器（随批次落盘）。结算段只用它做兜底 flush 与计数；
     #: ``None`` 表示调用方没走流水线（测试/意外路径）→ 退回单次记账。
     catchup_tracker: QfqCatchupAttemptTracker | None = None
-    #: 价格阶段三段计时的累加器（结算段据此打印「耗时拆解」，reports/199 §2）。
-    #: ``None`` 表示没走流水线（测试/意外路径）→ 结算段按 0 记账，日志照打一行。
+    #: 价格阶段分段计时的累加器（区间列表 + 请求数；结算段据此打印「耗时拆解」，
+    #: reports/199 §2）。``None`` 表示没走流水线（测试/意外路径）→ 结算段按 0 记
+    #: 墙钟、请求数记 None，日志照打一行。
     phase_timer: PricePhaseTimer | None = None
 
 
@@ -272,6 +399,14 @@ _QFQ_CATCHUP_FLUSH_STOCKS = 100
 #: 而不是像旧实现那样一次都写不下去。
 _QFQ_CATCHUP_FLUSH_SECONDS = 15.0
 _QFQ_LAG_BARS_DEFAULT = 2
+#: "已尝试满"的**冷却期**（分钟）。2026-12-02 事故（reports/202 §2）：
+#: 记账只在"成功落库"时写、判据只认"同一 (raw, qfq) 水位 + 同一交易日"，
+#: 于是收盘后头两轮（15:31 / 16:35，源侧还没发 qfq）就把 2,701 只的配额用光，
+#: 之后**整天**不再重试 —— 而腾讯到 19:31 早已发布（实测 000001/000002/…
+#: 的 qfq 末根就是当天）。判据因此变成自锁：只有抓到新水位才可能解锁，
+#: 可抓取又被"已尝试满"挡住。现在加时间维度：过了冷却期就再试一次，
+#: 不做"当天封死"。默认 60 分钟（与调度器 qfq 退避上限同量级）。
+_QFQ_CATCHUP_COOLDOWN_MINUTES_DEFAULT = 60
 _QFQ_CATCHUP_MAX_ATTEMPTS_DEFAULT = 2
 
 
@@ -290,6 +425,15 @@ def _positive_int(value: Any, default: int) -> int:
     except (TypeError, ValueError):
         return default
     return parsed if parsed >= 1 else default
+
+
+def _positive_float(value: Any, default: float) -> float:
+    """读旋钮：非正数（含缺省/手写坏值）一律回退到给定默认值。"""
+    try:
+        parsed = float(value)
+    except (TypeError, ValueError):
+        return default
+    return parsed if parsed > 0 else default
 
 
 def _flag(row: dict, key: str) -> bool:
@@ -330,12 +474,19 @@ def load_qfq_catchup_attempts(owner: Any) -> dict[str, dict[str, Any]]:
             continue
         if not code or raw_day is None or qfq_day is None or count < 1:
             continue
-        attempts[str(code)] = {
+        loaded: dict[str, Any] = {
             "raw": raw_day,
             "qfq": qfq_day,
             "date": _day_text(record.get("date")),
             "n": count,
         }
+        # 2026-12-02（reports/202 §2）：尝试时间戳必须原样带回来，否则冷却期判据
+        # 永远拿不到 `at` → 一律当作"已过期" → 旧的反退化保护（源侧滞后时不重扫）
+        # 直接失效。历史记录没有这个字段：保留为 None（判据侧按"过期"处理）。
+        stamp = record.get("at")
+        if isinstance(stamp, str) and stamp:
+            loaded["at"] = stamp
+        attempts[str(code)] = loaded
     return attempts
 
 
@@ -346,6 +497,25 @@ def _prune_attempts(attempts: dict[str, dict[str, Any]]) -> None:
     overflow = len(attempts) - _QFQ_CATCHUP_ATTEMPTS_LIMIT
     for code in sorted(attempts)[:overflow]:
         attempts.pop(code, None)
+
+
+def _attempt_stamp() -> str:
+    """尝试记录的本地时间戳（``YYYY-MM-DDTHH:MM:SS+08:00``）。
+
+    只用于冷却期判定，不参与水位比较；解析失败一律当作"过期"（宁可多试一次）。
+    """
+    return datetime.now().astimezone().isoformat(timespec="seconds")
+
+
+def _attempt_age_minutes(record: dict[str, Any]) -> float | None:
+    """尝试记录距今多少分钟；无时间戳/解析不了 → ``None``（当作已过期）。"""
+    raw = record.get("at")
+    if not isinstance(raw, str) or not raw:
+        return None
+    try:
+        return (datetime.now().astimezone() - datetime.fromisoformat(raw)).total_seconds() / 60.0
+    except (TypeError, ValueError):
+        return None
 
 
 def _apply_catchup_attempts(
@@ -371,6 +541,7 @@ def _apply_catchup_attempts(
         if raw_day is None or qfq_day is None or qfq_day >= raw_day:
             continue
         code = str(code)
+        stamp = _attempt_stamp()
         record = attempts.get(code)
         if (
             isinstance(record, dict)
@@ -378,8 +549,12 @@ def _apply_catchup_attempts(
             and record.get("qfq") == qfq_day
         ):
             record["n"] = int(record.get("n") or 0) + 1
+            # 每次尝试都刷新时间戳：冷却期从**最后一次**尝试算起。
+            record["at"] = stamp
         else:
-            attempts[code] = {"raw": raw_day, "qfq": qfq_day, "date": day, "n": 1}
+            attempts[code] = {
+                "raw": raw_day, "qfq": qfq_day, "date": day, "n": 1, "at": stamp,
+            }
         marked.append(code)
     _prune_attempts(attempts)
     return marked
@@ -859,6 +1034,10 @@ def defer_qfq_source_lag(
     lag_bars = _positive_int(
         getattr(owner, "price_qfq_lag_bars", None), _QFQ_LAG_BARS_DEFAULT,
     )
+    cooldown_minutes = _positive_float(
+        getattr(owner, "price_qfq_catchup_cooldown_minutes", None),
+        _QFQ_CATCHUP_COOLDOWN_MINUTES_DEFAULT,
+    )
     max_attempts = _positive_int(
         getattr(owner, "price_qfq_catchup_max_attempts", None),
         _QFQ_CATCHUP_MAX_ATTEMPTS_DEFAULT,
@@ -894,8 +1073,14 @@ def defer_qfq_source_lag(
         if count < max_attempts:
             bump("attempts_below_cap")
             continue
-        deferred.add(code)
-        bump("deferred")
+        # 冷却期：配额用完但还没过冷却 → 继续延迟；过了 → 再试一次
+        # （源侧一旦发布，最多一个冷却期内就能抓到，见 reports/202 §2）。
+        age = _attempt_age_minutes(record)
+        if age is not None and age < cooldown_minutes:
+            deferred.add(code)
+            bump("deferred")
+            continue
+        bump("cooldown_expired")
     return deferred
 
 
@@ -1206,9 +1391,13 @@ def _run_price_pipeline(
     )
     # 每次落盘的真实批大小（验收证据：复盘要求能证明 N>1 而不是"N=1 也算批量"）。
     write_batch_sizes: list[int] = []
-    # 三段计时的累加器（reports/199 §2）：抓取跑在 worker 线程、落库在主线程 +
+    # 分段计时的累加器（reports/199 §2）：抓取跑在 worker 线程、落库在主线程 +
     # 收尾，累加必须加锁。它只**计量**，不参与任何并发/限速/重试判据。
     phase_timer = PricePhaseTimer()
+    # 限速等待单独归零后由 ``BaseAdapter._wait_rate_limit`` 自己累计（2026-12 修复：
+    # 旧口径的"排队/限速"是 ``总-抓取-写库`` 的残差，而等待就在抓取区间内部，
+    # 于是那一项结构上恒为 0 —— 最想知道的那一项恰好测不出来）。
+    reset_rate_limit_wait()
     update_started = clock()
 
     request_executor = ThreadPoolExecutor(
@@ -1239,9 +1428,11 @@ def _run_price_pipeline(
         qfq_from = None if qfq_full_requested else (str(qfq_latest) if qfq_latest else None)
         def fetch_adjust(adjust: str, start: str | None) -> tuple[Any, float]:
             started = clock()
-            # 抓取计时段（reports/199 §2）：perf_counter 只紧包**适配器调用本身**
-            # （含适配器内部 0.2s 间隔锁的等待），不包 future 入队/线程调度 ——
-            # 后者正是要留在"排队/限速"里的那部分。一层计时，不套 try。
+            # 抓取计时段（reports/199 §2）：perf_counter 只紧包**适配器调用本身**，
+            # 不包 future 入队 / 线程调度（那部分留给"其它(调度/GC)"）。记的是
+            # **区间**而不是秒数：多线程并发下要算"墙钟并集"，不能把各线程相加。
+            # 区间内部那 0.2s 间隔锁的等待由 base.py 另行累计（限速等待单独报）。
+            # 一层计时，不套 try。
             fetch_started = time.perf_counter()
             result = owner.adapter_mgr.fetch(FetchRequest(
                 data_type="price_daily", stock_codes=[code],
@@ -1250,7 +1441,7 @@ def _run_price_pipeline(
                     "deadline_monotonic": started + fetch_timeout,
                 },
             ))
-            phase_timer.add_fetch(time.perf_counter() - fetch_started)
+            phase_timer.add_fetch(fetch_started, time.perf_counter())
             return result, clock() - started
 
         futures = {
@@ -1347,7 +1538,7 @@ def _run_price_pipeline(
             failed_codes=failed_codes, before_write=fill_pipeline,
             batch_sizes=write_batch_sizes,
         )
-        phase_timer.add_write(time.perf_counter() - write_started)
+        phase_timer.add_write(write_started, time.perf_counter())
         landed = updated_codes[before:]
         if landed:
             catchup_tracker.mark_and_flush(
@@ -1507,33 +1698,46 @@ def _run_price_pipeline(
 # ─── 耗时拆解那一行（reports/199 §2）──────────────────────────────────────
 
 
+def _phase_percent(value: float, total: float) -> str:
+    """占**总时长**的百分比（分母永远是墙钟 ``total``，不是"已记账之和"）。"""
+    return f"{value / total * 100:.0f}%" if total > 0 else "0%"
+
+
 def _format_phase_breakdown(timing: PricePhaseTiming) -> str:
-    """把三段计时排成**一行**日志文本（纯函数，无日志、无副作用 → 可直接断言）。
+    """把耗时拆解排成**一行**日志文本（纯函数，无日志、无副作用 → 可直接断言）。
 
-    骨架固定（字段名/grep 片段是证据口径，不许改）::
+    骨架固定（字段名是证据口径，改了就断了下游 grep）::
 
-        [增量] 价格阶段耗时拆解: 总 5338.8s = 抓取 812.0s (15%) + 写库 203.5s (4%) +
-        排队/限速 4323.3s (81%)；折算 62.65 只/分（2.09 req/s，上限 5.00）
+        [增量] 价格阶段耗时拆解: 总 2388.4s = 抓取(墙钟) 2100.5s/88% + 写库(墙钟)
+        120.3s/5% - 抓取×写库重叠 41.2s/2% + 其它(调度/GC) 209.0s/9%；其中限速等待
+        1450.0s/61%（已含在抓取区间内：抓取与限速重叠，百分比不可相加）；抓取各线程
+        累加 64202.0s；折算 139.98 只/分（4.67 req/s，上限 5.00）
 
-    除零边界（价格步骤可能在 0 秒内结束，例如全被延迟/秒级早退）：
-    ``total_seconds <= 0`` 时百分比与"只/分"一律输出 0，req/s 输出 ``-``，
-    **绝不抛 ZeroDivisionError**。
+    为什么写得这么啰嗦（reports/199 §2 复盘）：旧版打的是
+    ``抓取 64202.0s (99%)`` —— 那是 27 个线程的累加，比总时长还大 26 倍；
+    ``排队/限速`` 又恒等于 ``总-抓取-写库``、被收口成 0。读者只能读出
+    "抓取占了 99% 的时间"这个**错**结论。现在钉死四条：
 
-    百分比的分母是"三段已记账之和"而不是 ``total``：抓取是各线程耗时之和，
-    并发 >1 时它可能大于墙钟，此时差额按 0 收口（否则三个百分比会加起来 >100）。
-    非并发重叠时 ``accounted == total``，与"占比 = 段/总"完全等价。
+    1. 可加项只有 ``抓取(墙钟) + 写库(墙钟) - 重叠 + 其它 = 总``，百分比都以
+       ``总`` 为分母，四项正好 100%；
+    2. ``限速等待`` 单独报，但**显式标注重叠**：它落在抓取区间内部，所以
+       "抓取 + 限速"没有物理意义，**百分比不可相加**；
+    3. ``抓取各线程累加`` 只作参考放进括号，不进占比；
+    4. ``只/分`` / ``req/s`` / ``上限`` 三个既有字段原样保留（下游有 grep）。
+
+    除零边界（全被延迟 / 秒级早退）：``total <= 0`` 时百分比一律 ``0%``，
+    ``只/分`` 输出 0，``req/s`` 输出 ``-``，**绝不抛 ZeroDivisionError**；
+    墙钟也不可能大于总时长，超出部分按 0 收口（不会打出负的"其它"）。
     """
     total = max(float(timing.total_seconds), 0.0)
-    fetch = max(float(timing.fetch_seconds), 0.0)
-    write = max(float(timing.write_seconds), 0.0)
-    waiting = max(total - fetch - write, 0.0)
-    accounted = fetch + write + waiting
-    if accounted > 0:
-        fetch_pct = fetch / accounted * 100
-        write_pct = write / accounted * 100
-        waiting_pct = max(100.0 - fetch_pct - write_pct, 0.0)
-    else:
-        fetch_pct = write_pct = waiting_pct = 0.0
+    fetch_wall = max(float(timing.fetch_wall_seconds), 0.0)
+    write_wall = max(float(timing.write_wall_seconds), 0.0)
+    rate_wait = max(float(timing.rate_limit_wait_seconds), 0.0)
+    fetch_thread = max(float(timing.fetch_thread_seconds), 0.0)
+    overlap = min(max(float(timing.overlap_seconds), 0.0), min(fetch_wall, write_wall))
+    # 抓取∪写库 的实际占用墙钟；超过总时长只可能是计时起点对不齐，按 0 收口。
+    occupied = min(fetch_wall + write_wall - overlap, total)
+    other = max(total - occupied, 0.0)
     stocks_per_minute = timing.completed_stocks * 60 / total if total > 0 else 0.0
     requests = timing.fetch_requests
     rate_text = (
@@ -1546,9 +1750,13 @@ def _format_phase_breakdown(timing: PricePhaseTiming) -> str:
     )
     return (
         f"[增量] 价格阶段耗时拆解: 总 {total:.1f}s = "
-        f"抓取 {fetch:.1f}s ({fetch_pct:.0f}%) + "
-        f"写库 {write:.1f}s ({write_pct:.0f}%) + "
-        f"排队/限速 {waiting:.1f}s ({waiting_pct:.0f}%)；"
+        f"抓取(墙钟) {fetch_wall:.1f}s/{_phase_percent(fetch_wall, total)} + "
+        f"写库(墙钟) {write_wall:.1f}s/{_phase_percent(write_wall, total)} - "
+        f"抓取×写库重叠 {overlap:.1f}s/{_phase_percent(overlap, total)} + "
+        f"其它(调度/GC) {other:.1f}s/{_phase_percent(other, total)}；"
+        f"其中限速等待 {rate_wait:.1f}s/{_phase_percent(rate_wait, total)}"
+        f"（已含在抓取区间内：抓取与限速重叠，百分比不可相加）；"
+        f"抓取各线程累加 {fetch_thread:.1f}s；"
         f"折算 {stocks_per_minute:.2f} 只/分（{rate_text}，上限 {ceiling_text}）"
     )
 
@@ -1561,11 +1769,15 @@ def _log_phase_breakdown(
     clock: Callable[[], float],
     step_started_at: float | None,
 ) -> None:
-    """在「价格更新完成」之后打**一行**三段耗时拆解（reports/199 §2）。
+    """在「价格更新完成」之后打**一行**耗时拆解（reports/199 §2）。
 
     ``total`` 的起点是 :func:`update_prices_incremental` 入口（选股 SQL 也算价格
     阶段），终点是本行日志 —— 结算段后半（qfq 滞后汇总、两份待重算名单）**不**
     计入，那段的墙钟另由报告里的 ``elapsed_seconds`` 反映。
+
+    三个量各来自一处，互不派生（这一点就是 2026-12 的修复本身）：
+    抓取/写库墙钟来自 :meth:`PricePhaseTimer.snapshot` 的**区间并集**；限速等待
+    来自 ``app.core.adapters.base.rate_limit_wait_seconds()``（适配器真睡掉的时间）。
     """
     if step_started_at is None:
         # 直接调用结算段（测试 / 由调用方自己拼 outcome）→ 没有整步起点，
@@ -1574,16 +1786,27 @@ def _log_phase_breakdown(
     else:
         total_seconds = time.perf_counter() - step_started_at
     if outcome.phase_timer is None:
-        fetch_seconds, write_seconds, fetch_requests = 0.0, 0.0, 0
+        # 没走流水线（测试 / 意外早退）：区间为空 → 墙钟 0；请求数**未知**记 None
+        # （记 0 会被读成"一次都没抓"，那是另一回事）。
+        fetch_wall = fetch_thread = write_wall = overlap = 0.0
+        fetch_requests: int | None = None
     else:
-        fetch_seconds, write_seconds, fetch_requests = outcome.phase_timer.totals()
+        sample = outcome.phase_timer.snapshot()
+        fetch_wall = sample.fetch_wall
+        fetch_thread = sample.fetch_thread
+        write_wall = sample.write_wall
+        overlap = sample.overlap
+        fetch_requests = sample.fetch_requests
     logger.info("%s", _format_phase_breakdown(PricePhaseTiming(
         total_seconds=max(total_seconds, 0.0),
-        fetch_seconds=fetch_seconds,
-        write_seconds=write_seconds,
+        fetch_wall_seconds=fetch_wall,
+        fetch_thread_seconds=fetch_thread,
+        rate_limit_wait_seconds=rate_limit_wait_seconds(),
+        write_wall_seconds=write_wall,
         fetch_requests=fetch_requests,
         completed_stocks=outcome.completed,
         rate_limit_seconds=_price_rate_limit_seconds(owner),
+        overlap_seconds=overlap,
     )))
 
 
@@ -1639,8 +1862,9 @@ def _finalize_price_step(
         attempts_flushes = tracker.flushes
         attempts_flush_seconds = tracker.flush_seconds
     logger.info(f"[增量] 价格更新完成: 成功 {success_count}, 失败 {fail_count}")
-    # reports/199 §2：紧接"完成"行打一行三段耗时拆解。瓶颈到底在抓取 / 写库 /
-    # 排队限速，靠这一行区分（逐请求日志已降 DEBUG，reports/197 §4 之后看不出来）。
+    # reports/199 §2：紧接"完成"行打一行耗时拆解。瓶颈到底在抓取 / 写库 /
+    # 限速等待，靠这一行区分（逐请求日志已降 DEBUG，reports/197 §4 之后看不出来）。
+    # 三个量互不派生：抓取/写库是**区间并集**（墙钟），限速等待由适配器自己报。
     _log_phase_breakdown(
         owner, outcome, logger=logger, clock=clock, step_started_at=step_started_at,
     )
