@@ -3,7 +3,7 @@ title: 运行期硬约束知识库（Ops Knowledge Base）
 status: approved
 category: runbooks
 created: 2026-09-01
-last-reviewed: 2026-11-30
+last-reviewed: 2026-12-02
 supersedes: null
 ---
 
@@ -838,3 +838,14 @@ supersedes: null
 | D38 | **DuckDB 峰值内存是配额决定的，不是算法必需。** `duckdb_memory_limit` 8GB → **3GB**：全量 `build_data_quality_status` 峰值 7,805 → 3,525 MB（-55%），耗时 8.9 → 9.4s（+6%）；单条 lineage 查询 8GB 档 7,131 MB / 3GB 档 3,097 MB。旧注释"4GB 并发实测 OOM"来自 `executemany` 时代（D19 已修，现行写入走 pandas register + INSERT SELECT），**不能再当保留 8GB 的依据**。`update.duckdb_memory_limit` 仍 8GB（写路径未实测，另行裁定） | `reports/197` §5、`reports/198` §1.5 |
 | D39 | ⚠️ **"每次重试都打日志"是契约，不许降级；要去掉的是"原文多行 + 进程路径"。** `test_writer_connect_retry_visibility.py` 钉住 2026-11-22 静默卡 52.65s 的教训。降噪只做三件事：①子进程 `_configure_update_logging()` 也调 `silence_known_noise()`；②CLI 用 `_compact_update_report()` 把 `steps.*.results` 压成 `{count,status_counts,sample_codes}`（子进程 stdout 就是运维日志，逐股明细曾占 61%）；③`_one_line_lock_reason()` 把 DuckDB 三行锁消息切成一行、不记录持锁进程路径与 PID | `reports/197` §4、`reports/198` §1.6 |
 | D40 | **lineage 体检不许物化 2,500 万行。** `build_data_quality_status` 的 lineage 拆成 3 条流式聚合（哈希形态一次 `COUNT(*) FILTER`；orphan 用 `ANTI JOIN fetch_batch`；归档四格一趟同时取正数/空 payload 哈希集），7 个计数与旧实现逐字相等；8GB 档峰值 7,131 → 4,680 MB、3.98 → 2.92s。**3GB 档的地板是 `raw_response_archive.payload`（4.2GB BLOB、单 row group）本身**——再降只能加"payload 长度列"让体检不碰 BLOB（独立任务） | `reports/198` §1.7/§3.2；`app/core/data_quality.py` |
+
+## 56. 2026-12-02 日志链路守护 / 价格阶段分段计时 / 状态页日期兜底（`reports/200`）
+
+> 起因 `reports/199`：12-01 更新成功但暴露三件事 —— 日志链路会静默死亡、价格吞吐三日下滑且无法归因、状态页横幅把 `—` 当事实展示。
+
+| # | 约束 | 依据 |
+|---|---|---|
+| D41 | ⚠️ **"进程还在跑"≠"日志还在写"。** 2026-12-01 22:59:38 之后 Web 进程 75 分钟、150 次请求、`start.log` 增长 **0 字节**，而服务完全正常（`/api/health` 200、句柄仍被占用、磁盘 114GB 空闲、stderr 行缓冲已验证）。根因未定位（`release_memory()` 隔离不复现），但机制已复现：**fd 2 被关闭 → logging 静默丢弃**。因此 `start_log_watchdog()` 常驻：每 5 分钟写 `[heartbeat] pid=… threads=…`、写后**显式 flush** 再比对文件字节数，`after <= before` 即挂 `RotatingFileHandler(data/logs/app-fallback.log)` 并留 `[日志链路失效]`。**`app-fallback.log` 不存在才是健康状态** | `reports/200` §1；`app/core/log_setup.py::start_log_watchdog` |
+| D42 | **价格阶段的耗时必须拆成"抓取/写库/排队·限速"三段并每轮打一行**，否则吞吐下滑无法归因（逐请求日志已按 D39 降 DEBUG）。`PricePhaseTimer` 只包 IO、不改并发与限速；口径边界：抓取段含适配器内部限速等待 → "排队/限速"是**下界**，并发>1 时抓取为各线程之和、可能大于墙钟 | `reports/199` §2、`reports/200` §2；`app/core/update_parts/prices_step.py` |
+| D43 | **归档热表轮转阈值下调到 2 GB / 40k 行**（原 5 GB / 100k）。11-28→12-01 吞吐 4.80→3.33→2.60 req/s 与热表涨到 4.83 GB 同向，但合成实验（PK+20KB BLOB，5k/20k/50k 行单行提交 5.4/9.1/6.2 ms）**未复现**该机制 —— 因此这是**假设驱动、可回滚**的改动，不是已证实的因果。判据：下次更新吞吐若回到 4.5+ req/s 即验证；否则看 D42 的拆解行 | `reports/200` §2；`app/core/storage/duckdb_store.py` `_RAW_ARCHIVE_ROTATE_*` |
+| D44 | **占位摘要不许把 `—` 当业务事实。** `_lightweight_summary()`（缓存冷启动/更新持锁期间返回）原先给 `"dates": {}`，而 `minimum_data_readiness` 从 startup_readiness 复制且 `ready=True` → 前端走"数据可研究"分支 → 横幅「价格截至 —」。现在：①占位摘要用一条 SQL 取四个单列 MAX 填真日期（异常回落 `{}`，绝不 500）；②`readiness["checking"]=True` 消除"ready 且 checking"矛盾；③前端三级兜底（`dates` → `price_freshness.price_latest_date` → 「正在核对数据…」） | `reports/199` §3、`reports/200` §3；`app/web/api/data_status.py`、`frontend/src/views/DataStatusPage.vue` |
