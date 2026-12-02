@@ -1158,6 +1158,15 @@ class DuckDBStore:
         deadline = time.monotonic() + timeout
 
         while True:
+            # 2026-12-02（reports/202 §8.3）：超时检查必须放在**循环顶部**。
+            # 旧实现只在 `except FileExistsError` 分支末尾检查一次，而两条
+            # `continue`（清僵尸锁 / 清损坏锁）会在**检查之前**跳回顶部 ——
+            # 若两个进程反复抢同一把锁文件，这里可以无限自旋、永不超时。
+            if time.monotonic() > deadline:
+                raise DuckDBWriteLockError(
+                    f"无法获取 DuckDB 写锁，可能正在执行其他写操作。"
+                    f"请稍后重试或检查 {self._lock_path}"
+                )
             try:
                 # 原子性创建：文件已存在则抛 FileExistsError
                 fd = os.open(
@@ -1193,11 +1202,6 @@ class DuckDBStore:
                         self._lock_path.unlink(missing_ok=True)
                         continue
 
-                if time.monotonic() > deadline:
-                    raise DuckDBWriteLockError(
-                        f"无法获取 DuckDB 写锁，可能正在执行其他写操作。"
-                        f"请稍后重试或检查 {self._lock_path}"
-                    ) from None
                 time.sleep(0.5)
 
         try:

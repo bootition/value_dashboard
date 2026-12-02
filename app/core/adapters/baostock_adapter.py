@@ -73,6 +73,10 @@ except ImportError:  # baostock 是可选依赖（pyproject [data-sources]）
 
 logger = logging.getLogger(__name__)
 
+#: 等 baostock 会话锁的默认预算（秒）。锁内是网络 IO，不能让其它线程无限等：
+#: 超预算就按 deadline 语义返回空结果（2026-12-02 reports/202 §8.3）。
+_BAOSTOCK_LOCK_WAIT_SECONDS = 120.0
+
 # 用于溯源元数据的 API 版本标识
 _API_VERSION = "baostock-0.9.3"
 
@@ -209,8 +213,19 @@ class BaoStockAdapter(BaseAdapter):
             "trading_dates": self._fetch_trading_dates,
         }[request.data_type]
 
+        # 2026-12-02（reports/202 §8.3）：`_fetch_lock` 保护的是 baostock 的
+        # **有状态全局会话**，所以必须序列化；但锁内跑的是网络 IO，一旦对端卡住，
+        # 其它线程会**无限等**（静态审计 `.planning/audit-stall-20261202.md`：
+        # `manager.py:969` 反向等这把锁）。改成带预算的获取：拿不到就按 deadline
+        # 语义返回空结果，让调用方走重试/降级，而不是把线程挂死在锁上。
         try:
-            with self._fetch_lock:
+            wait_budget = max(0.1, request.remaining_seconds(_BAOSTOCK_LOCK_WAIT_SECONDS))
+            if not self._fetch_lock.acquire(timeout=wait_budget):
+                return self._make_legal_empty_result(
+                    f"baostock 会话被其它请求占用超过 {wait_budget:.0f}s（未发出请求）",
+                    error_kind="deadline",
+                )
+            try:
                 if request.deadline_exceeded():
                     return self._make_legal_empty_result(
                         "baostock 请求预算在进入前已耗尽（未发出请求）",
@@ -220,6 +235,8 @@ class BaoStockAdapter(BaseAdapter):
                     self._reconnect()
                     self._relogin_requested = False
                 return handler(request)
+            finally:
+                self._fetch_lock.release()
         except Exception as exc:
             logger.exception("baostock fetch 失败: %s", request.data_type)
             return self._make_empty_result(
@@ -649,8 +666,16 @@ class BaoStockAdapter(BaseAdapter):
         self._relogin_requested = True
 
     def close(self) -> None:
-        """Logout explicitly when session-reuse mode is active."""
-        with self._fetch_lock:
+        """Logout explicitly when session-reuse mode is active.
+
+        2026-12-02（reports/202 §8.3）：这里同样不许无上限等锁 —— 关闭路径如果
+        卡在"另一个请求正在锁内跑网络 IO"，进程就退不出去。拿不到就跳过登出
+        （服务端会话会自己过期，代价远小于挂死一个关闭流程）。
+        """
+        if not self._fetch_lock.acquire(timeout=5.0):
+            logger.warning("baostock 关闭时拿不到会话锁(5s)，跳过登出")
+            return
+        try:
             if not self.reuse_session or not self._logged_in:
                 return
             try:
@@ -660,3 +685,5 @@ class BaoStockAdapter(BaseAdapter):
                 logger.warning("baostock logout 异常", exc_info=True)
             finally:
                 self._logged_in = False
+        finally:
+            self._fetch_lock.release()

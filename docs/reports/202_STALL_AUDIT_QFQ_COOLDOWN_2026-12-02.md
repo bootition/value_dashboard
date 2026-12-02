@@ -122,14 +122,17 @@ audit-method: 静态锁审计（.planning/audit-stall-20261202.md）+ 两轮实�
 | 生产数据 | raw 5,572 / qfq **5,572**（12-02），qfq 滞后 **0**，指标快照 5,571 |
 | 日志噪音 | 1,103 → **144** 行/轮；pandas 0；httpx 0 |
 
-## 8. 遗留（如实）
+## 8. 遗留项收口（2026-12-02 晚补做）
 
-1. **`update.duckdb_memory_limit` 仍 8GB**（子进程预算始终没实测，不敢盲降）。
-2. **仓库没有任何 pytest 超时**（审计建议装 `pytest-timeout`：`timeout=300` + `faulthandler_timeout=240`），
-   本轮未做（要动依赖锁文件），已列为下一步。
-3. 审计提到的 `baostock_adapter` 持锁跑网络 IO、`duckdb_store` 两条 `continue` 绕过 30s deadline **未修**（影响面小，留待后续）。
-4. 今天更新轮次总计 **18 轮**（含我的 3 次手动验证轮）；其中 2 轮各 45–52 分钟是 qfq 未发布时的整轮重抓，
-   本轮修复后同一形态只需一次 ≤60 分钟冷却期的重试即可收敛。
+原来列了三条"留待后续"，用户要求"查出来的问题修复完成没有，没搞赶紧搞"，已全部收口：
+
+| 原遗留 | 结论 | 证据 |
+|---|---|---|
+| `update.duckdb_memory_limit` 仍 8GB | **实测后决定保持 8GB** | 用 `scripts/measure_memory.py --name python --interval 1` 全程采样一次真实更新（81.9s）：更新子进程 **WS 峰值 4,152 MB / 私有峰值 5,011 MB**。8GB 给 2× 余量；子进程跑完即退，压低预算只会换来 spill 与变慢，收益为负。采样 CSV 在 `.planning/child-mem-*.csv` |
+| 仓库没有任何 pytest 超时 | ✅ **已加（零依赖）** | 新增 `tests/support/hang_guard.py`（`threading.Timer` + `faulthandler.dump_traceback(all_threads=True)` + `os._exit(97)`），`tests/conftest.py` 的 `pytest_runtest_protocol` 给每条用例套上；默认 **300s**，`VD_TEST_TIMEOUT=0` 关闭。5 条单元测试（到点开火 / cancel 不开火 / 0 表示关闭 / 默认退出码 97 / 环境变量解析） |
+| `baostock_adapter` 持锁跑网络 IO、`duckdb_store` 两条 `continue` 绕过 30s deadline | ✅ **已修** | ①`DuckDBStore._write_lock` 的超时检查移到**循环顶部**（`continue` 再也绕不过），并删掉 except 分支里那份，避免两处漂移；②`BaoStockAdapter` 改用 `_fetch_lock.acquire(timeout=剩余预算)`（默认 120s，`close()` 5s），拿不到就按 deadline 语义返回空结果，`finally` 保证 release。3 条结构断言测试（`tests/regression/test_no_unbounded_waits.py`） |
+
+今天更新轮次总计 **18 轮**（含 4 次手动验证轮）；qfq 修复后同一形态只需一次 ≤60 分钟冷却期的重试即可收敛。
 
 ## 9. 巡检发现的第 6 个问题：守护脚本自己的假红（`8c43215`）
 

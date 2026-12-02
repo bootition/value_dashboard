@@ -234,3 +234,18 @@ def sqlite_store(database_paths: DatabasePathSet) -> SQLiteStore:
 def sample_stock_code() -> str:
     """样本股票代码: 贵州茅台"""
     return "600519"
+
+
+# ─── 卡死守卫（2026-12-02，reports/202 §8.2）─────────────────────────────────
+# 事故：2026-12-02 三个 `scoped_pytest.py` 进程卡了 40+ 分钟（无输出、无文件改动），
+# 只能人工强杀。审计结论：仓库没有任何 pytest 超时。守卫实现见
+# `tests/support/hang_guard.py`（标准库，零依赖），默认 300s，`VD_TEST_TIMEOUT=0` 关闭。
+
+
+@pytest.hookimpl(hookwrapper=True)
+def pytest_runtest_protocol(item, nextitem):  # noqa: ANN001, ARG001
+    """给每条用例套一个硬超时（见 `tests/support/hang_guard.py`）。"""
+    from tests.support.hang_guard import HangGuard
+
+    with HangGuard(item.nodeid):
+        yield
