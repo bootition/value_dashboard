@@ -849,3 +849,15 @@ supersedes: null
 | D42 | **价格阶段的耗时必须拆成"抓取/写库/排队·限速"三段并每轮打一行**，否则吞吐下滑无法归因（逐请求日志已按 D39 降 DEBUG）。`PricePhaseTimer` 只包 IO、不改并发与限速；口径边界：抓取段含适配器内部限速等待 → "排队/限速"是**下界**，并发>1 时抓取为各线程之和、可能大于墙钟 | `reports/199` §2、`reports/200` §2；`app/core/update_parts/prices_step.py` |
 | D43 | **归档热表轮转阈值下调到 2 GB / 40k 行**（原 5 GB / 100k）。11-28→12-01 吞吐 4.80→3.33→2.60 req/s 与热表涨到 4.83 GB 同向，但合成实验（PK+20KB BLOB，5k/20k/50k 行单行提交 5.4/9.1/6.2 ms）**未复现**该机制 —— 因此这是**假设驱动、可回滚**的改动，不是已证实的因果。判据：下次更新吞吐若回到 4.5+ req/s 即验证；否则看 D42 的拆解行 | `reports/200` §2；`app/core/storage/duckdb_store.py` `_RAW_ARCHIVE_ROTATE_*` |
 | D44 | **占位摘要不许把 `—` 当业务事实。** `_lightweight_summary()`（缓存冷启动/更新持锁期间返回）原先给 `"dates": {}`，而 `minimum_data_readiness` 从 startup_readiness 复制且 `ready=True` → 前端走"数据可研究"分支 → 横幅「价格截至 —」。现在：①占位摘要用一条 SQL 取四个单列 MAX 填真日期（异常回落 `{}`，绝不 500）；②`readiness["checking"]=True` 消除"ready 且 checking"矛盾；③前端三级兜底（`dates` → `price_freshness.price_latest_date` → 「正在核对数据…」） | `reports/199` §3、`reports/200` §3；`app/web/api/data_status.py`、`frontend/src/views/DataStatusPage.vue` |
+
+## 57. 2026-12-02 值守机制：外部计划任务守护 / health 语义 / qfq 退避 / 启动门禁 / 日志守护自愈（`reports/201`）
+
+> 起因：用户指出"进程卡死运行一天你都不知道"。当天实况：14 轮更新、qfq 停在 51%、health 更新期间 503、日志守护误报一次。
+
+| # | 约束 | 依据 |
+|---|---|---|
+| D45 | ⚠️ **"服务在跑"必须能被机器判定。** 装 Windows 计划任务 `ValueDashboard-Watchdog`（每 5 分钟）跑 `scripts/watch_service.py`：8 项体检写 `data/logs/watchdog.log`（一行一 JSON）。FAIL 判据：health 连不上 / 心跳 >12min / 更新中 >240min / **更新中子进程日志 >20min 不动**（最难发现的卡死）/ 进程不在。**`--fix` 默认关闭**，只在 health 连不上时重启 | `reports/201` §1.1/§3；`scripts/watch_service.py`、`docs/runbooks/service-watchdog.md` |
+| D46 | **`/api/health` 不许用 503 表达"业务降级"。** 进程能应答就 200，降级写进 `status="degraded"` + `degraded_reasons`（`auto_update_running`/`db_locked`/`readiness_checking`）+ `auto_update.elapsed_seconds`。否则"正在正常更新"与"进程挂了"不可区分（12-02 更新期间实测 503）。写窗口内**不做** DuckDB 探针（读连接退避 5s 会把毫秒级探活拖成秒级） | `reports/201` §1.2；`app/web/main.py::health_check` |
+| D47 | ⚠️ **收盘后"raw 齐了但 qfq 没发布"不是该跑整轮的理由。** `auto_update_due_reason()` 拆成 `retry|raw|qfq|""`；`qfq` 一律**不起整轮**（整轮重抓 5,430 只 raw+qfq，qfq 覆盖率一分不涨 —— 12-02 实测两轮共 98 分钟、51%→51%），按 **15→30→60 分钟**递增退避等源侧；`""` 时退避复位 | `reports/201` §1.3；`app/web/main.py::_auto_update_scheduler_loop` |
+| D48 | **启动触发也要问到不到期。** 旧行为"只要 enabled 且未暂停就无条件跑一轮"，12-02 重启实测白跑 **13.9 分钟**（`价格更新完成: 成功 2`，其余是 5,582 只股票全集/元数据/CSRC/公告/ETF/指数估值/指标重算）。现由 `_should_run_startup_update()` 决策，且**判据抛异常时回落到"跑"**（宁可多跑，绝不因判据出错就不更新） | `reports/201` §1.4；`app/web/main.py` |
+| D49 | **日志守护不许按"文件字节数"判活。** 12-02 17:27 按 `st_size` 判定误报一次"链路失效"。现在心跳带 `seq=<n> at=<ts>` 唯一标记，写完 flush 后**回读末尾 256 KB 找本轮 seq**（两次、间隔 1s 宽限）；兜底 handler **必须可卸载**，恢复后自动摘除并记 `[日志链路恢复]`，避免长期双写两份日志 | `reports/201` §1.5；`app/core/log_setup.py` |
