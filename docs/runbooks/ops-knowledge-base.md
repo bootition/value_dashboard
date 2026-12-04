@@ -909,3 +909,11 @@ supersedes: null
 | D56 | **守护脚本不许起子进程。** `netstat -ano` / `tasklist` 在"默认终端 = Windows Terminal"的机器上同样可能被接成可见窗口。现在端口→PID 用 `GetExtendedTcpTable(TCP_TABLE_OWNER_PID_LISTENER)`、PID 存活用 `OpenProcess + GetExitCodeProcess`，纯 ctypes、零子进程（只剩 `--fix` 的可选重启路径） | `reports/203` §2.2；`scripts/watch_service.py` |
 | D57 | **`CREATE_NO_WINDOW` ≠ "没有控制台"。** 它只是"分配控制台但不显示窗口"；在被 WT 接管的机器上，系统仍可能为它拉一个可见 Terminal。子进程 stdio 已重定向时，应直接用 **`DETACHED_PROCESS`**（完全不分配控制台）。更新子进程（`run_auto_update_child`）已改 | `reports/203` §2.3；`app/web/main.py` |
 | D58 | **排查"闪窗"只能用窗口枚举，不能用进程表。** `conhost.exe` 存在 ≠ 窗口可见（`CREATE_NO_WINDOW` 也建 conhost）；`Get-Process conhost` 的 `MainWindowHandle` 恒为 0。正确做法：`EnumWindows` + `IsWindowVisible` + `GetAncestor(GA_ROOT)`，**先用已知可见窗口自检**，再以 ≤50ms 采样记录"新出现的可见顶层窗口"（含 class/title/pid/exe） | `reports/203` §1 |
+
+## 61. 2026-12-04 子进程"多开一个终端窗口"：venv trampoline 与控制台分配（`reports/203` §6）
+
+| # | 约束 | 依据 |
+|---|---|---|
+| D59 | ⚠️ **`.venv\Scripts\python.exe` 是 trampoline，用它起子进程会多开控制台。** uv 生成的存根只有 47 KB，它会再用 `CREATE_NEW_CONSOLE` 拉起真正的解释器 —— 所以给存根加 `DETACHED_PROCESS` **没用**（存根自己没控制台，re-exec 出来的真解释器有，conhost 数 = 1）。要真正无控制台，必须用 **`sys._base_executable`** 并显式补 `VIRTUAL_ENV` + `PYTHONPATH=<venv>\Lib\site-packages`（实测可正常 import duckdb/pydantic/app，DETACHED 下 conhost = 0） | `reports/203` §6；`app/web/main.py::_update_child_interpreter` |
+| D60 | **父进程没有控制台时，控制台子进程会拿到"新分配"的控制台。** `path_policy.shared_data_roots()` 的 `git rev-parse` 就是受害者：更新子进程（DETACHED，无控制台）一 spawn git，Windows 就给 git 分配控制台 → 默认终端是 Windows Terminal → 可见窗口。**`app/` 下每一处 `subprocess.run/Popen` 都必须显式带 `creationflags`**（AST 规则 `test_all_subprocess_spawns_suppress_console` 已钉死） | `reports/203` §6；`app/core/storage/path_policy.py` |
+| D61 | 排查这类问题的**唯一可靠观测**是 `EnumWindows + IsWindowVisible + GetAncestor(GA_ROOT)` 的 25ms 采样（先拿已知可见窗口自检）；`conhost.exe` 数量、`MainWindowHandle` 都会骗人。看到 `CASCADIA_HOSTING_WINDOW_CLASS title='Terminal'` + `PseudoConsoleWindow` 时，**后者记录的进程就是控制台的所有者**（实测抓到过 `pythonw` 与 `git` 两种） | `reports/203` §1/§6；`.planning/window-events-*.log` |
