@@ -26,11 +26,14 @@
 
 from __future__ import annotations
 
+import contextlib
 import hashlib
 import logging
+import os
 import statistics
 import uuid
 from bisect import bisect_right
+from collections.abc import Iterator
 from datetime import UTC, date, datetime, timedelta
 from typing import Any
 
@@ -465,7 +468,8 @@ class StatisticsBuilder:
                 stock_codes[index:index + chunk_size]
                 for index in range(0, len(stock_codes), chunk_size)
             ]
-            with concurrent.futures.ProcessPoolExecutor(
+            # reports/205：worker 的控制台窗口必须被抑制（否则一次弹十几个 Terminal）。
+            with spawn_workers_without_console(), concurrent.futures.ProcessPoolExecutor(
                 max_workers=parallel,
                 initializer=_statistics_worker_init,
                 initargs=(str(self.duck.db_path), str(self.sqlite.db_path)),
@@ -1075,6 +1079,44 @@ class StatisticsBuilder:
 
 
 # ─── 进程池 worker（依据 S2 修复阶段：全量重建并行化）──────────────────
+
+
+@contextlib.contextmanager
+def spawn_workers_without_console() -> Iterator[None]:
+    r"""让 `multiprocessing` 的 **spawn** 带上 `CREATE_NO_WINDOW`（2026-12-04，reports/205）。
+
+    事故：本模块用 `ProcessPoolExecutor(max_workers=parallel)`（默认 12）全量重建
+    历史统计。Windows 上 spawn 走
+    `multiprocessing.popen_spawn_win32._winapi.CreateProcess(..., creationflags=0, ...)`；
+    更新子进程本身是 **DETACHED（无控制台）**，于是每个 worker 都被 Windows
+    **新分配一个控制台** —— 而本机默认终端应用是 Windows Terminal，屏幕上就
+    **一下子弹出 12 个 "Terminal" 窗口**，worker 结束再一起消失。
+    （25ms 窗口采样实录：`14:16:23` 6 个 `CASCADIA_HOSTING_WINDOW_CLASS` +
+    6 个属主为 `python` 的 `PseudoConsoleWindow`。）
+
+    修法：给 spawn 的 `CreateProcess` 补 `CREATE_NO_WINDOW`（控制台对象照建，
+    但**永远不显示窗口**）。实测：补丁前 6 worker → 6 个可见终端窗口；
+    补丁后同规模 → **0 个**（只剩调用方自己的那个窗口）。
+
+    只用标准库、只在 Windows 生效；退出时恢复原函数（幂等、可嵌套调用）。
+    """
+    if os.name != "nt":
+        yield
+        return
+    import multiprocessing.popen_spawn_win32 as spawn_win32
+
+    create_process = spawn_win32._winapi.CreateProcess
+
+    def _patched(app, cmd, pa, ta, inherit, flags, env, cwd, si):  # noqa: ANN001
+        return create_process(
+            app, cmd, pa, ta, inherit, (flags or 0) | 0x08000000, env, cwd, si
+        )
+
+    spawn_win32._winapi.CreateProcess = _patched
+    try:
+        yield
+    finally:
+        spawn_win32._winapi.CreateProcess = create_process
 
 
 def _statistics_worker_init(duck_path: str, sqlite_path: str) -> None:

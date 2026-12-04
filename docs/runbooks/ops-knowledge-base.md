@@ -917,3 +917,10 @@ supersedes: null
 | D59 | ⚠️ **`.venv\Scripts\python.exe` 是 trampoline，用它起子进程会多开控制台。** uv 生成的存根只有 47 KB，它会再用 `CREATE_NEW_CONSOLE` 拉起真正的解释器 —— 所以给存根加 `DETACHED_PROCESS` **没用**（存根自己没控制台，re-exec 出来的真解释器有，conhost 数 = 1）。要真正无控制台，必须用 **`sys._base_executable`** 并显式补 `VIRTUAL_ENV` + `PYTHONPATH=<venv>\Lib\site-packages`（实测可正常 import duckdb/pydantic/app，DETACHED 下 conhost = 0） | `reports/203` §6；`app/web/main.py::_update_child_interpreter` |
 | D60 | **父进程没有控制台时，控制台子进程会拿到"新分配"的控制台。** `path_policy.shared_data_roots()` 的 `git rev-parse` 就是受害者：更新子进程（DETACHED，无控制台）一 spawn git，Windows 就给 git 分配控制台 → 默认终端是 Windows Terminal → 可见窗口。**`app/` 下每一处 `subprocess.run/Popen` 都必须显式带 `creationflags`**（AST 规则 `test_all_subprocess_spawns_suppress_console` 已钉死） | `reports/203` §6；`app/core/storage/path_policy.py` |
 | D61 | 排查这类问题的**唯一可靠观测**是 `EnumWindows + IsWindowVisible + GetAncestor(GA_ROOT)` 的 25ms 采样（先拿已知可见窗口自检）；`conhost.exe` 数量、`MainWindowHandle` 都会骗人。看到 `CASCADIA_HOSTING_WINDOW_CLASS title='Terminal'` + `PseudoConsoleWindow` 时，**后者记录的进程就是控制台的所有者**（实测抓到过 `pythonw` 与 `git` 两种） | `reports/203` §1/§6；`.planning/window-events-*.log` |
+
+## 62. 2026-12-04 进程池 worker 弹窗：无控制台父进程 + 默认 flags = 一批终端窗口（`reports/205`）
+
+| # | 约束 | 依据 |
+|---|---|---|
+| D62 | ⚠️ **`ProcessPoolExecutor` 的 worker 会各自拿到一个新控制台。** Windows 的 spawn 走 `_winapi.CreateProcess(..., creationflags=0, ...)`，而更新子进程是 DETACHED（无控制台）→ 每个 worker 被**新分配**一个控制台 → 默认终端是 Windows Terminal → **一个 worker 一个可见 Terminal 窗口**（实测 12 worker 的统计域重建 = 一次弹十几个）。修法：`app/core/statistics.py::spawn_workers_without_console()` 临时给 spawn 的 `CreateProcess` 按位或 `CREATE_NO_WINDOW`，用完还原（实测 6 worker：补丁前 6 个窗口 → 补丁后 0） | `reports/205` §0/§3 |
+| D63 | **"无控制台父进程"会放大一切默认 spawn。** 该父进程下任何以默认 flags 起的控制台子进程（`git`、进程池 worker、`netstat`…）都会拿到新控制台 → 可见窗口。故：`app/` 里所有 `subprocess.run/Popen` 必须显式带 `creationflags`（AST 规则已钉）；`multiprocessing` 这条没有该参数，只能用受控补丁 | `reports/205` §5；`tests/regression/test_no_unbounded_waits.py` |
