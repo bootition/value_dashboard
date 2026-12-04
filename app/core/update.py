@@ -546,6 +546,15 @@ class IncrementalUpdater:
         self.hk_dividends_deadline_seconds: int = self._load_update_config(
             "hk_dividends_deadline_seconds", default=300
         )
+        self.hk_prices_auto_enabled: bool = self._load_update_flag(
+            "hk_prices_auto_enabled", default=True
+        )
+        self.hk_prices_max_stocks_per_run: int = self._load_update_config(
+            "hk_prices_max_stocks_per_run", default=60
+        )
+        self.hk_prices_deadline_seconds: int = self._load_update_config(
+            "hk_prices_deadline_seconds", default=240
+        )
 
     @staticmethod
     def _update_duckdb_budget() -> tuple[str, int]:
@@ -1176,6 +1185,7 @@ class IncrementalUpdater:
     _REGULATORY_METRICS_STATE_KEY = "regulatory_metrics_last_refresh"
     _INDICATOR_EXT_STATE_KEY = "indicator_ext_last_refresh"
     _ETF_PRICES_STATE_KEY = "etf_prices_last_refresh"
+    _HK_PRICES_STATE_KEY = "hk_prices_last_refresh"
     _HK_DIVIDENDS_STATE_KEY = "hk_dividends_last_refresh"
 
     #: 同一水位的第二个键名：`*_last_refresh` 是本文件历史命名
@@ -1190,6 +1200,7 @@ class IncrementalUpdater:
         _REGULATORY_METRICS_STATE_KEY: "regulatory_metrics_last_success_at",
         _INDICATOR_EXT_STATE_KEY: "indicator_ext_last_success_at",
         _ETF_PRICES_STATE_KEY: "etf_prices_last_success_at",
+        _HK_PRICES_STATE_KEY: "hk_prices_last_success_at",
         _HK_DIVIDENDS_STATE_KEY: "hk_dividends_last_success_at",
     }
 
@@ -1651,6 +1662,68 @@ class IncrementalUpdater:
             "elapsed_seconds=%s",
             step["status"], step.get("targeted", 0), step["updated"],
             step["failed"], step.get("deferred", 0), step["elapsed_seconds"],
+        )
+        return step
+
+    def _refresh_hk_prices(self) -> dict[str, Any]:
+        """H 股日线增量更新（hk_price_daily）。
+
+        **为什么必须有这一步**：`scripts/fetch_hk_prices.py` 此前只在手动维护，
+        停跑 3 周后 `hk_price_daily` 停在 2026-11-13、而 A 股已到 12-04，直接导致
+        A/H 溢价率算错，并让 183 东鹏 / 184 福耀 的「H 股优先」结论无法验证。
+        H 价每个交易日都在变，所以本步**不做 interval 节流**：由
+        `run_hk_prices_update()` 内部按「最新 H 价 < 对应 A 股最新价格日」判待补，
+        没有待补就直接 up_to_date。
+
+        源默认腾讯（akshare 东财系在本机全部 ProxyError，见脚本 --prefer 帮助）；
+        `_fetch_one` 内建 3 次退避重试，实测腾讯偶发 SSL EOF 可被第二次请求救回。
+        """
+        started = time.time()
+        step = self._new_domain_step(
+            1, max_stocks=self.hk_prices_max_stocks_per_run,
+        )
+        if not self.hk_prices_auto_enabled:
+            step["reason"] = "disabled_by_config"
+            return step
+        try:
+            import importlib.util
+            import sys as _sys
+
+            from app.core.storage.path_policy import PROJECT_ROOT
+
+            script = PROJECT_ROOT / "scripts" / "fetch_hk_prices.py"
+            spec = importlib.util.spec_from_file_location("_vd_fetch_hk_prices", script)
+            if spec is None or spec.loader is None:
+                raise RuntimeError(f"无法加载 {script}")
+            module = importlib.util.module_from_spec(spec)
+            _sys.modules[spec.name] = module
+            spec.loader.exec_module(module)
+
+            result = module.run_hk_prices_update(
+                self.duck,
+                max_stocks=self.hk_prices_max_stocks_per_run,
+                deadline_seconds=self.hk_prices_deadline_seconds,
+            )
+            step.update({
+                "status": result.get("status", "failed"),
+                "updated": int(result.get("updated", 0) or 0),
+                "failed": int(result.get("failed", 0) or 0),
+                "skipped": int(result.get("deferred", 0) or 0),
+                "reason": result.get("reason"),
+                "rows_written": result.get("rows_written", 0),
+            })
+            if step["status"] == "success":
+                self._mark_domain_refreshed(self._HK_PRICES_STATE_KEY)
+        except Exception as error:  # noqa: BLE001
+            logger.warning("港股行情刷新失败(非致命): %s", error)
+            step["status"] = "failed"
+            step["reason"] = f"exception: {type(error).__name__}: {error}"
+        finally:
+            step["elapsed_seconds"] = round(time.time() - started, 2)
+        logger.info(
+            "港股行情步骤: status=%s updated=%s failed=%s rows=%s elapsed=%s",
+            step["status"], step.get("updated", 0), step.get("failed", 0),
+            step.get("rows_written", 0), step["elapsed_seconds"],
         )
         return step
 

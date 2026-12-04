@@ -739,6 +739,7 @@ def run_incremental_update_flow(
     #     只用各自的水位 + 每轮上限推进。放在统计域之后，避免它们的
     #     网络等待挤在价格/财务的临界路径上。
     report_step("etf_prices", owner._refresh_etf_prices())
+    report_step("hk_prices", owner._refresh_hk_prices())
     report_step("hk_dividends", owner._refresh_hk_dividends())
 
     # 5.1 融资事件/失败重试已提前到指标快照重算之前执行；这里只保留

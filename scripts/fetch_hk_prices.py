@@ -204,13 +204,122 @@ def _write_evidence(payload: dict[str, Any], prefix: str) -> Path | None:
         return None
 
 
-def _fetch_one(target: dict[str, Any], *, prefer: str) -> Any:
-    return fetch_hk_daily(
-        target["hk_code"],
-        start_date=target["fetch_start"],
-        end_date=target["target_end"],
-        prefer=prefer,
+def _fetch_one(target: dict[str, Any], *, prefer: str, attempts: int = 3) -> Any:
+    """抓一只 H 股日线，带退避重试。
+
+    2026-12-04：腾讯 K 线端点会偶发 ``ConnectError: [WinError 10054] 远程主机强迫
+    关闭了一个现有的连接``（实测 2 只里 1 只撞上）。单次失败不该让一只股票整天缺数，
+    故重试 3 次、间隔 1s/2s。**重试耗尽仍失败才算失败**，绝不伪造空行。
+    """
+    last: Any = None
+    for attempt in range(1, attempts + 1):
+        result = fetch_hk_daily(
+            target["hk_code"],
+            start_date=target["fetch_start"],
+            end_date=target["target_end"],
+            prefer=prefer,
+        )
+        if not result.error and result.rows:
+            return result
+        last = result
+        if attempt < attempts:
+            logger.info(
+                "  %s(%s) 第 %d/%d 次失败（%s），%.0fs 后重试",
+                target["stock_code"], target["hk_code"], attempt, attempts,
+                result.error or "empty_response", attempt,
+            )
+            time.sleep(float(attempt))
+    return last
+
+
+def run_hk_prices_update(
+    duck: Any,
+    *,
+    codes: list[str] | None = None,
+    max_stocks: int = 60,
+    batch_size: int = 20,
+    prefer: str = "tencent",
+    sleep: float = 0.3,
+    deadline_seconds: float | None = None,
+) -> dict[str, Any]:
+    """供日常更新流程调用的程序化入口（不打印证据、不备份）。
+
+    与 ``main() --yes`` 共用同一批 helper（``_existing_hk_stats`` /
+    ``_latest_a_dates`` / ``_build_targets`` / ``_fetch_one`` / ``UPSERT_SQL``），
+    因此两条路径不会漂移。返回结构化 step 结果供 ``update.py`` 汇报。
+
+    2026-12-04：此前 ``hk_price_daily`` 只靠手动跑脚本维护，停了 3 周
+    （数据停在 2026-11-13 而 A 股已到 12-04）。本函数是把它接进 26 步日常更新
+    的落点。
+    """
+    started = time.monotonic()
+    mapping_report = build_ah_hk_mapping(duck)
+    mapping: dict[str, dict[str, Any]] = mapping_report["mapping"]
+    if codes:
+        mapping, _ = _filter_mapping(mapping, ",".join(codes))
+    if not mapping:
+        return {"status": "skipped", "reason": "no_ah_hk_mapping", "updated": 0, "failed": 0}
+
+    existing, _ = _existing_hk_stats(duck)
+    end_date = cn_today()
+    latest_a = _latest_a_dates(duck, list(mapping), end_date)
+    pending = _build_targets(
+        mapping, existing, latest_a,
+        start_date=date(2000, 1, 1), end_date=end_date, full=False,
     )
+    if not pending:
+        return {
+            "status": "up_to_date", "targeted": 0, "updated": 0, "failed": 0,
+            "elapsed_seconds": round(time.monotonic() - started, 2),
+        }
+
+    requested = pending if max_stocks == 0 else pending[:max_stocks]
+    fetched_at = datetime.now(UTC).replace(tzinfo=None)
+    written = failed = deferred = 0
+    failures: list[dict[str, str]] = []
+    for batch_start in range(0, len(requested), batch_size):
+        if deadline_seconds is not None and (time.monotonic() - started) >= deadline_seconds:
+            deferred = len(requested) - batch_start
+            break
+        params: list[tuple[Any, ...]] = []
+        for target in requested[batch_start: batch_start + batch_size]:
+            result = _fetch_one(target, prefer=prefer)
+            if result.error or not result.rows:
+                failures.append({
+                    "stock_code": target["stock_code"],
+                    "hk_code": target["hk_code"],
+                    "reason": result.error or "empty_response",
+                })
+                failed += 1
+            else:
+                params.extend(
+                    (target["hk_code"], row["trade_date"], row["close"],
+                     HK_PRICE_SOURCE, fetched_at)
+                    for row in result.rows
+                )
+            time.sleep(sleep)
+        if params:
+            with duck.transaction() as conn:
+                conn.executemany(UPSERT_SQL, params)
+            written += len(params)
+
+    status = "success" if failed == 0 and deferred == 0 else "partial"
+    logger.info(
+        "港股行情步骤: status=%s targeted=%s rows_written=%s failed=%s deferred=%s",
+        status, len(requested), written, failed, deferred,
+    )
+    return {
+        "status": status,
+        "targeted": len(requested),
+        "pending": len(pending),
+        "updated": len(requested) - failed - deferred,
+        "rows_written": written,
+        "failed": failed,
+        "deferred": deferred,
+        "failures": failures,
+        "reason": None if status == "success" else "partial_source_failures",
+        "elapsed_seconds": round(time.monotonic() - started, 2),
+    }
 
 
 def main() -> None:
@@ -233,8 +342,12 @@ def main() -> None:
     ap.add_argument("--batch-size", type=int, default=20, help="每批提交事务的股票数")
     ap.add_argument("--sample", type=int, default=2, help="dry-run 抽样抓取只数")
     ap.add_argument(
-        "--prefer", choices=("auto", "tencent", "eastmoney", "sina"), default="auto",
-        help="港股日线源：auto=东财失败降级新浪；本机东财不可达时可用 sina",
+        "--prefer", choices=("auto", "tencent", "eastmoney", "sina"), default="tencent",
+        help=(
+            "港股日线源，默认 tencent。2026-12-04 实测：akshare 东财系在本机全部"
+            " ProxyError（同分钟 urllib 打同一 URL 却成功），故 auto 的「东财优先」"
+            "链路已不可用，默认改为腾讯 web.ifzq.gtimg.cn"
+        ),
     )
     ap.add_argument("--sleep", type=float, default=0.5, help="单股请求间隔秒数")
     ap.add_argument(

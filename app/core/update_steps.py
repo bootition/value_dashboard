@@ -306,6 +306,19 @@ STEP_ORDER: tuple[UpdateStep, ...] = (
         ),
     ),
     UpdateStep(
+        name="hk_prices",
+        label="港股行情",
+        domain="low_freq",
+        note=(
+            "A+H 公司的 H 股日线（hk_price_daily），是 A/H 溢价率与 H 股优先结论的硬前提。"
+            "2026-12-04 之前的系统性缺口：hk_price_daily 只靠手动跑 scripts/fetch_hk_prices.py 维护，"
+            "停了 3 周（数据停在 2026-11-13 而 A 股已到 12-04），导致 183 东鹏 / 184 福耀 的 V1 判据无法验证。"
+            "接入后与 etf_prices / hk_dividends 同款低频纪律：开关 update.hk_prices_auto_enabled=false 时 skipped；"
+            "每轮上限 update.hk_prices_max_stocks_per_run；按库内最新 H 价 < 对应 A 股最新价格日 判待补。"
+            "源默认腾讯（akshare 东财系本机全废，见 scripts/fetch_hk_prices.py --prefer 帮助）。"
+        ),
+    ),
+    UpdateStep(
         name="hk_dividends",
         label="港股分红",
         domain="low_freq",
