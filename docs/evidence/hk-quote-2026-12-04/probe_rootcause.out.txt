@@ -1,0 +1,56 @@
+==========================================================================================
+A. requests 失败根因排查：UA 是不是判别条件？
+==========================================================================================
+    [requests 默认 UA] EXC ProxyError: HTTPSConnectionPool(host='push2.eastmoney.com', port=443): Max retries exceeded with url: /api/qt/stock/get?secid=116.03606&fields=f43,f57,f elapsed=1.10s
+    [requests + Chrome UA] EXC ProxyError: HTTPSConnectionPool(host='push2.eastmoney.com', port=443): Max retries exceeded with url: /api/qt/stock/get?secid=116.03606&fields=f43,f57,f elapsed=1.12s
+    [requests + Chrome UA + Referer] EXC ProxyError: HTTPSConnectionPool(host='push2.eastmoney.com', port=443): Max retries exceeded with url: /api/qt/stock/get?secid=116.03606&fields=f43,f57,f elapsed=1.10s
+
+    --- 同一 URL 用 urllib，但故意换成 python-urllib 默认 UA ---
+    [urllib default UA] EXC RemoteDisconnected: Remote end closed connection without response
+
+    --- requests 打腾讯（确认 requests 本身没坏）---
+    [requests -> tencent] status=200 elapsed=0.19s body=b'v_hk03606="100~\xb8\xa3\xd2\xab\xb2\xa3\xc1\xa7~03606~49.840~50.000~49.860~3355540.0~0~0~49.840~0~0~0~0~0~0~0~0~0~'
+
+==========================================================================================
+B. 港交所日行情文件：找 03606 / FUYAO（可能是无前导零写法）
+==========================================================================================
+    status=200 bytes=23064405 elapsed=5.34s
+    needle='FUYAO' hits=3 first=[349725, 15283604, 22670284]
+    needle='3606' hits=3 first=[349720, 594876, 1536273]
+    needle='3606.HK' hits=0 first=[]
+    needle='03606' hits=0 first=[]
+    FUYAO context: ' - - - 3600 MODERN DENTAL HKD 7.17 7.17 7.14 181,000 7.10 7.05 6.895 1,277,935 3601 LUDASHI HKD 0.45 0.46 - - 0.45 0.43 - - 3603 XINJI SHAXI HKD 0.073 0.076 - - 0.073 0.063 - - 3606 FUYAO GLASS HKD 51.20 50.00 51.70 4,557,659 50.00 49.98 49.94 229,677,749 3613 TONGRENTANGCM HKD 5.375 5.37 5.425 698,000 5.34 5.34 5.335 3,746,320 3616 EVER REACH GP HKD 0.171 0.171 0.169 980,000 0.162 0.162 0.155 158,292 3618 CQRC BANK HKD 6.405 6.37 6.40 12,010,476 6.37 6.35 6.31 76,362,717 3623 C SUCCESS FIN HKD 0.495 0.495 - - 0.495 0.48 - - 3625 FOURSEMI HKD 35.22 34.34 36.42 1,646,100 34.34 34.20 32.54 54,807,'
+    wrote hkex_dayquot_sample.txt
+
+==========================================================================================
+C. 官方人民币中间价 / 中行牌价
+==========================================================================================
+
+--- [chinamoney ccpr (官方中间价)] proxy=True url=https://www.chinamoney.com.cn/r/cms/www/chinamoney/data/fx/ccpr.json
+    status=200 bytes=11011 elapsed=0.57s content-type=application/json content-encoding=None
+    body[600/10343]: '{"head":{"version":"2.0","provider":"CWAP","req_code":"","rep_code":"200","rep_message":"","ts":1796347540621,"producer":""},"data":{"lastDateEn":"04/12/2026 9:15","pairChange":"美元/人民币欧元/人民币100日元/人民币港元/人民币英镑/人民币澳元/人民币新西兰元/人民币新加坡元/人民币瑞士法郎/人民币加元/人民币人民币/澳门元人民币/马来西亚林吉特人民币/俄罗斯卢布人民币/南非兰特人民币/韩元人民币/阿联酋迪拉姆人民币/沙特里亚尔人民币/匈牙利福林人民币/波兰兹罗提人民币/丹麦克朗人民币/瑞典克朗人民币/挪威克朗人民币/土耳其里拉人民币/墨西哥比索人民币/泰铢","lastDate":"2026-12-04 9:15"},"records":[{"vrtCode":"1","price":"6.7050","bp":"2.00","vrtName":"美元/人民币","vrtEName":"USD/CNY","foreignCName":"USD","bpDouble":-2.0,"approvedTime":"","approvedTimeEn":"","showDate":"","showDateFo'
+
+--- [boc 牌价页] proxy=True url=https://www.boc.cn/sourcedb/whpj/
+    status=200 bytes=29837 elapsed=0.22s content-type=text/html content-encoding=None
+    body[300/27547]: '<!DOCTYPE html PUBLIC "-//W3C//DTD XHTML 1.0 Transitional//EN" "http://www.w3.org/TR/xhtml1/DTD/xhtml1-transitional.dtd">\n<html xmlns="http://www.w3.org/1999/xhtml">\n<head>\n<meta http-equiv="Content-Type" content="text/html; charset=utf-8" />\n<title>中国银行网站_金融市场_外汇牌价</title>\n<meta content="" name="ke'
+
+--- [chinamoney HKD 即期 (fx spot json)] proxy=True url=https://www.chinamoney.com.cn/r/cms/www/chinamoney/data/fx/spot.json
+    status=200 bytes=3701 elapsed=0.13s content-type=application/json content-encoding=None
+    body[300/3693]: '{\r\n    "head":{\r\n        "version":"1.0",\r\n        "provider":"CWAP",\r\n        "req_code":"",\r\n        "rep_code":"200",\r\n        "rep_message":"请求成功",\r\n        "ts":1437373560420,\r\n        "producer":"",\r\n        "tstext":"2015-07-20 14:26:00"\r\n    },\r\n    "data":{\r\n        "date":"2015-05-15 16:00'
+
+==========================================================================================
+D. 东财汇率替代路径（datacenter / push2 带 Referer / 备用域名）
+==========================================================================================
+
+--- [em datacenter 汇率报表] proxy=True url=https://datacenter-web.eastmoney.com/api/data/v1/get?reportName=RPTA_WEB_FOREXRATE&columns=ALL&pageSize=10&sortColumns=UPDATE_DATE&sortTypes=-1
+    status=200 bytes=111 elapsed=0.39s content-type=text/plain;charset=UTF-8 content-encoding=None
+    body[97/97]: '{"version":null,"result":null,"success":false,"message":"报表配置不存在,RPTA_WEB_FOREXRATE","code":9501}'
+
+--- [em push2 133.HKDCNY with referer+UA] proxy=True url=https://push2.eastmoney.com/api/qt/stock/get?secid=133.HKDCNY&fields=f43,f57,f58,f59,f60,f86,f170&invt=2&fltt=1
+    EXCEPTION RemoteDisconnected: Remote end closed connection without response elapsed=1.09s
+
+--- [em push2delay.eastmoney.com 116.03606] proxy=True url=https://push2delay.eastmoney.com/api/qt/stock/get?secid=116.03606&fields=f43,f58,f86&invt=2&fltt=1
+    EXCEPTION RemoteDisconnected: Remote end closed connection without response elapsed=1.20s
+
+--- [em 82.push2.eastmoney.com 116.03606] proxy=True url=https://82.push2.eastmoney.com/api/qt/stock/get?secid=116.03606&fields=f43,f58,f86&invt=2&fltt=1
+    EXCEPTION RemoteDisconnected: Remote end closed connection without response elapsed=1.16s

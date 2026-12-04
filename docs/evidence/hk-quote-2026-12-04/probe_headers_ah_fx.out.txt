@@ -1,0 +1,71 @@
+====================================================================================================
+A. 请求头矩阵 × 3 个东财 URL
+====================================================================================================
+    URL                     headers                                       result
+    stock/get 116.03606     极简头 UA+Accept+Accept-Language                 EXC RemoteDisconnected 1.12s  'Remote end closed connection without response'
+    stock/get 116.03606     +Accept-Encoding: gzip                        EXC RemoteDisconnected 1.12s  'Remote end closed connection without response'
+    stock/get 116.03606     +Accept-Encoding: gzip, deflate, br, zstd     EXC RemoteDisconnected 1.14s  'Remote end closed connection without response'
+    stock/get 116.03606     +Connection: keep-alive                       EXC RemoteDisconnected 1.10s  'Remote end closed connection without response'
+    stock/get 116.03606     只发 UA（无 Accept/Accept-Language）               EXC RemoteDisconnected 1.12s  'Remote end closed connection without response'
+
+    clist AH b:DLMK0101     极简头 UA+Accept+Accept-Language                 OK 200 0.11s  '{"rc":0,"rt":6,"svr":177617710,"lt":1,"full":1,"dlmkts":"","'
+    clist AH b:DLMK0101     +Accept-Encoding: gzip                        OK 200 0.11s  '\x1f�\x08\x00\x00\x00\x00\x00\x02\x03L�;n�0\x0c\x06���\x06����U�\x0cF\x0b\x03E]\x14��,��\x1e�Edo�ȏ�\x1d�\x07*9�\rU\x1d���'
+    clist AH b:DLMK0101     +Accept-Encoding: gzip, deflate, br, zstd     OK 200 0.08s  "\x1f�\x08\x00\x00\x00\x00\x00\x02\x03L�;\x0e�0\x0c\x06��s\x06;��\nb�@�\x10EHm`�zw\x1c\x10i7'��Ǌ��B\x06sE\t\x06�{F�\x18\x03"
+    clist AH b:DLMK0101     +Connection: keep-alive                       OK 200 0.11s  '{"rc":0,"rt":6,"svr":177617622,"lt":1,"full":1,"dlmkts":"","'
+    clist AH b:DLMK0101     只发 UA（无 Accept/Accept-Language）               OK 200 0.12s  '{"rc":0,"rt":6,"svr":177617573,"lt":1,"full":1,"dlmkts":"","'
+
+    stock/get 133.HKDCNY    极简头 UA+Accept+Accept-Language                 EXC RemoteDisconnected 1.11s  'Remote end closed connection without response'
+    stock/get 133.HKDCNY    +Accept-Encoding: gzip                        EXC RemoteDisconnected 1.12s  'Remote end closed connection without response'
+    stock/get 133.HKDCNY    +Accept-Encoding: gzip, deflate, br, zstd     EXC RemoteDisconnected 1.13s  'Remote end closed connection without response'
+    stock/get 133.HKDCNY    +Connection: keep-alive                       EXC RemoteDisconnected 1.13s  'Remote end closed connection without response'
+    stock/get 133.HKDCNY    只发 UA（无 Accept/Accept-Language）               EXC RemoteDisconnected 1.11s  'Remote end closed connection without response'
+
+====================================================================================================
+B. 东财 A/H 比价全表 211 行 → 取 7 只 + 反推隐含汇率
+====================================================================================================
+    OK 200 0.15s bytes=10120
+    total=211 rows=100
+    H      A       name             H_px     A_px      比价      溢价%     隐含fx
+    09980  605499  东鹏饮料          952.000   110.98    1.37    36.92   0.0851
+    03606  600660  福耀玻璃          498.400    54.70    1.29    28.91   0.0851
+    02899  601899  紫金矿业          245.600    24.05    1.15    15.01   0.0852
+    missing: ['00177', '00300', '00914', '01088']
+
+====================================================================================================
+C. 官方中间价 chinamoney ccpr.json → 港元/人民币
+====================================================================================================
+    OK 200 0.06s bytes=10343
+    lastDate='2026-12-04 9:15' n=25
+    HKD record: {'vrtCode': '4', 'price': '0.85596', 'bp': '1.30', 'vrtName': '港元/人民币', 'vrtEName': 'HKD/CNY', 'foreignCName': 'HKD', 'bpDouble': 1.3, 'approvedTime': '', 'approvedTimeEn': '', 'showDate': '', 'showDateForCn': '', 'lastMonthAvgPrice': '---', 'monthPrice': '---', 'quarterPrice': '---', 'yearPrice': '---', 'isShowBp': True, 'show': True, 'url': '', 'bannerPic': '/r/cms/www/chinamoney/assets/images/flag/HKD.jpg', 'bannerCss': ''}
+
+====================================================================================================
+D. 腾讯 whHKDCNY 汇率字段解析
+====================================================================================================
+    OK 200 0.21s body='v_whHKDCNY="310~��Ԫ�����~HKDCNY~0.8510~0~20261204190001~0.8499~0.8499~0.8513~0.8495~0.8510~0.8516~0.0011~0.13~0.16~0.02~0.00~-0.64~-5.17~0.9089~0.8465~2026-12-04";\n'
+      [ 0] 310
+      [ 1] ��Ԫ�����
+      [ 2] HKDCNY
+      [ 3] 0.8510
+      [ 4] 0
+      [ 5] 20261204190001
+      [ 6] 0.8499
+      [ 7] 0.8499
+      [ 8] 0.8513
+      [ 9] 0.8495
+      [10] 0.8510
+      [11] 0.8516
+      [12] 0.0011
+      [13] 0.13
+      [14] 0.16
+      [15] 0.02
+      [16] 0.00
+      [17] -0.64
+      [18] -5.17
+      [19] 0.9089
+      [20] 0.8465
+      [21] 2026-12-04
+
+====================================================================================================
+E. 新浪 fx_shkdcny 字段解析（对照）
+====================================================================================================
+    OK 200 0.07s body='var hq_str_fx_shkdcny="18:59:56,0.8516364194,0.8516364194,0.8502606049,17.5214520000,0.8502389171,0.8517742458,0.8500221006,0.8516364194,��Ԫ�������,0.1618,0.0014,0.0018,�����������˲ƾ�����ó�,0.0000,0.0000,,2026-12-04";\n'

@@ -1,0 +1,73 @@
+<html>
+<head>
+<meta name='MS.LOCALE' content='EN-US'>
+<title>Hong Kong Exchanges and Clearing Limited</title>
+<meta http-equiv='Content-Type' content='text/html; charset=iso-8859-1'>
+<meta http-equiv='X-UA-Compatible' content='IE=edge,chrome=1'>
+<meta http-equiv='Content-Language' content='en'>
+<link rel='stylesheet' href='/nonCMS/css/smstat_dayquot_noncms.css'>
+<style type='text/css'media='screen'>
+  <!--
+    pre {
+      padding: none;
+      margin:  0;
+    }
+  -->
+</style>
+</head>
+<body class='hkex-popup' bgcolor='#FFFFFF' leftmargin='10' topmargin='10' marginwidth='0' marginheight='0' link='#333333' vlink='#336699' text='#333333'>
+<span id='Title3' class='hkex-maincontent-header-with-bottom-line'>Daily Quotations</span>
+<pre><font size='1'>
+                                                                     228/261203
+
+
+                       THE STOCK EXCHANGE OF HONG KONG LIMITED
+       (A WHOLLY-OWNED SUBSIDIARY OF HONG KONG EXCHANGES AND CLEARING LIMITED)
+EXCHANGE SQUARE, HONG KONG      TEL: 25221122       DATE: 03 DEC 2026 (THURSDAY)
+
+                        MAIN BOARD AND TRADING ONLY STOCKS
+                                DAILY QUOTATIONS
+
+"Hong Kong Exchanges and Clearing Limited and/or its subsidiaries endeavour to
+ensure the accuracy and reliability of the information provided, but do not guarantee
+its accuracy and reliability and accept no liability (whether in tort or contract or
+otherwise) for any loss or damage arising from any inaccuracies or omissions."
+
+                                TABLE OF CONTENT
+<a href="#market_highlights">MARKET HIGHLIGHTS</a>
+<a href="#quotations">QUOTATIONS</a>
+<a href="#sales_all">SALES RECORDS FOR ALL STOCKS</a>
+<a href="#sales_over">SALES RECORDS OVER $500,000</a>
+<a href="#amendments">AMENDMENT RECORDS FOR TRADE</a>
+<a href="#dealings_suspstocks">DEALINGS IN SECURITIES SUSPENDED DUE TO INSUFFICIENT PUBLIC FLOAT</a>
+<a href="#adj_turnover">ADJUSTED TURNOVER</a>
+<a href="#sh
+
+===== FUYAO CONTEXT =====
+  -        -                      -
+  3600 MODERN DENTAL    HKD    7.17     7.17     7.14              181,000
+                               7.10     7.05     6.895           1,277,935
+  3601 LUDASHI          HKD    0.45     0.46      -                      -
+                               0.45     0.43      -                      -
+  3603 XINJI SHAXI      HKD    0.073    0.076     -                      -
+                               0.073    0.063     -                      -
+  3606 FUYAO GLASS      HKD   51.20    50.00    51.70            4,557,659
+                              50.00    49.98    49.94          229,677,749
+  3613 TONGRENTANGCM    HKD    5.375    5.37     5.425             698,000
+                               5.34     5.34     5.335           3,746,320
+  3616 EVER REACH GP    HKD    0.171    0.171    0.169             980,000
+                               0.162    0.162    0.155             158,292
+  3618 CQRC BANK        HKD    6.405    6.37     6.40           12,010,476
+                               6.37     6.35     6.31           76,362,717
+  3623 C SUCCESS FIN    HKD    0.495    0.495     -                      -
+                               0.495    0.48      -                      -
+  3625 FOURSEMI         HKD   35.22    34.34    36.42            1,646,100
+                              34.34    34.20    32.54           54,807,046
+  3626 EAST NOVA HLDGS  HKD    2.90     2.945    3.20               12,000
+                               2.86     2.86     2.86               35,860
+  3628 RENHENG ENT      HKD    0.182    0.194    0.188              80,000
+                               0.188    0.18     0.188              15,160
+  3633 ZHONGYU ENERGY   HKD    2.535    2.53     2.56              227,000
+                               2.53     2.525    2.52              574,645
+  3636 JINXUN RESOURCE  HKD    4.52     4.705    4.73              463,500
+                               4.66     4.66     4.53          

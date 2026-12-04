@@ -1,0 +1,114 @@
+==========================================================================================
+A. 腾讯批量多只：一次请求验证全部 7 个 H 代码
+==========================================================================================
+
+--- [tencent batch 7 hk codes] proxy=True url=https://qt.gtimg.cn/q=hk03606,hk09980,hk00177,hk00914,hk00300,hk01088,hk02899
+    status=200 bytes=2958 elapsed=0.24s content-type=text/html; charset=GBK content-encoding=None
+    body[2926/2926]: 'v_hk03606="100~福耀玻璃~03606~49.840~50.000~49.860~3355540.0~0~0~49.840~0~0~0~0~0~0~0~0~0~49.840~0~0~0~0~0~0~0~0~0~3355540.0~2026/12/04 16:08:17~-0.160~-0.32~50.850~49.620~49.840~3355540.0~167812361.500~0~12.62~~0~0~2.46~302.4078~1300.6962~FUYAO GLASS~5.07~66.425~46.544~0.85~39.96~0~0~0~0~0~13.53~2.98~0.55~400~-22.94~-3.78~GP~21.92~10.97~-5.78~-8.80~-8.46~2609743532.00~606757200.00~13.94~2.525~50.011~-16.13~HKD~1~50";\nv_hk09980="100~东鹏饮料~09980~95.200~95.000~95.150~268040.0~0~0~95.200~0~0~0~0~0~0~0~0~0~95.200~0~0~0~0~0~0~0~0~0~268040.0~2026/12/04 16:08:19~0.200~0.21~96.500~93.700~95.200~268040.0~25548859.500~0~14.30~~0~0~2.95~55.3897~698.9577~EASTROC~5.95~222.030~87.600~0.99~53.54~0~0~0~0~0~12.50~3.23~0.46~100~-48.57~-0.99~GP~25.90~13.66~-1.75~-8.37~-6.85~734199310.00~58182410.00~10.86~5.662~95.317~-42.61~HKD~1~50";\nv_hk00177="100~江苏宁沪高速公路~00177~10.590~10.570~10.420~3094364.0~0~0~10.590~0~0~0~0~0~0~0~0~0~10.590~0~0~0~0~0~0~0~0~0~3094364.0~2026/12/04 16:08:18~0.020~0.19~10.650~10.400~10.590~3094364.0~32737518.188~0~10.49~~0~0~2.37~129.4098~533.4975~JIANGSU EXPRESS~8.03~11.360~8.190~0.75~-15.05~0~0~0~0~0~9.93~1.04~0.25~2000~15.86~2.42~GP~10.43~4.59~-0.09~-3.99~7.95~5037747500.00~1222000000.00~8.91~0.850~10.580~17.28~HKD~1~50";\nv_hk00914="100~海螺水泥~00914~17.070~17.390~17.350~4335000.0~0~0~17.070~0~0~0~0~0~0~0~0~0~17.070~0~0~0~0~0~0~0~0~0~4335000.0~2026/12/04 16:08:15~-0.320~-1.84~17.350~16.920~17.070~4335000.0~73813748.000~0~9.57~~0~0~2.47~217.8804~896.8328~CONCH CEMENT~5.02~26.290~15.450~0.56~-32.07~0~0~0~0~0~15.89~0.41~0.34~500~-19.59~-1.27~GP~2.56~1.79~-1.27~-4.53~0.59~5253853544.00~1276393500.00~21.05~0.856~17.027~-22.16~HKD~1~50";\nv_hk00300="100~美的集团~00300~101.100~98.750~98.950~14594540.0~0~0~101.100~0~0~0~0~0~0~0~0~0~101.100~0~0~0~0~0~0~0~0~0~14594540.0~2026/12/04 16:08:18~2.350~2.38~101.100~98.300~101.100~14594540.0~1464516359.150~0~15.85~~0~0~2.84~657.3562~7713.6636~MIDEA GROUP~4.89~104.500~72.700~2.09~18.29~0~0~0~0~0~13.95~3.01~2.24~100~26.38~0.90~GP~21.27~7.55~-1.84~1.59~3.09~7629736488.00~650204000.00~12.00~4.940~100.347~25.75~HKD~1~50";\nv_hk01088="100~中国神华~01088~38.340~39.360~39.380~31758120.0~0~0~38.340~0~0~0~0~0~0~0~0~0~38.340~0~0~0~0~0~0~0~0~0~31758120.0~2026/12/04 16:08:18~-1.020~-2.59~39.380~38.220~38.340~31758120.0~1224446764.680~0~13.97~~0~0~2.95~1362.7884~8383.5909~CHINA SHENHUA~6.01~47.296~35.876~0.73~1.89~0~0~0~0~0~13.04~1.57~0.89~500~5.11~-1.94~GP~13.23~7.81~-8.71~-10.13~-16.14~21866434304.00~3554482000.00~11.41~2.305~38.555~-15.95~HKD~1~50";\nv_hk02899="100~紫金矿业~02899~24.560~25.320~25.620~51169372.0~0~0~24.560~0~0~0~0~0~0~0~0~0~24.560~0~0~0~0~0~0~0~0~0~51169372.0~2026/12/04 16:08:17~-0.760~-3.00~25.900~24.340~24.560~51169372.0~1271167138.060~0~11.39~~0~0~6.16~1470.8997~6530.7000~ZIJIN MINING~3.75~46.059~22.300~0.88~-8.48~0~0~0~0~0~7.85~2.70~0.85~500~-29.30~-0.81~GP~33.48~16.30~6.50~-15.02~-34.68~26590798241.00~5989005101.00~7.31~0.921~24.842~-31.89~HKD~1~50";\n'
+
+    --- 逐条解析（名称/最新价/时间/币种）---
+    v_hk03606: name='福耀玻璃' code=03606 price=49.840 prev_close=50.000 open=49.860 time='2026/12/04 16:08:17' chg=-0.160 chg_pct=-0.32 high=50.850 low=49.620 currency=?
+    v_hk09980: name='东鹏饮料' code=09980 price=95.200 prev_close=95.000 open=95.150 time='2026/12/04 16:08:19' chg=0.200 chg_pct=0.21 high=96.500 low=93.700 currency=?
+    v_hk00177: name='江苏宁沪高速公路' code=00177 price=10.590 prev_close=10.570 open=10.420 time='2026/12/04 16:08:18' chg=0.020 chg_pct=0.19 high=10.650 low=10.400 currency=?
+    v_hk00914: name='海螺水泥' code=00914 price=17.070 prev_close=17.390 open=17.350 time='2026/12/04 16:08:15' chg=-0.320 chg_pct=-1.84 high=17.350 low=16.920 currency=?
+    v_hk00300: name='美的集团' code=00300 price=101.100 prev_close=98.750 open=98.950 time='2026/12/04 16:08:18' chg=2.350 chg_pct=2.38 high=101.100 low=98.300 currency=?
+    v_hk01088: name='中国神华' code=01088 price=38.340 prev_close=39.360 open=39.380 time='2026/12/04 16:08:18' chg=-1.020 chg_pct=-2.59 high=39.380 low=38.220 currency=?
+    v_hk02899: name='紫金矿业' code=02899 price=24.560 prev_close=25.320 open=25.620 time='2026/12/04 16:08:17' chg=-0.760 chg_pct=-3.00 high=25.900 low=24.340 currency=?
+
+==========================================================================================
+B. 新浪批量 7 只（带 Referer）
+==========================================================================================
+
+--- [sina batch 7 hk codes] proxy=True url=https://hq.sinajs.cn/list=hk03606,hk09980,hk00177,hk00914,hk00300,hk01088,hk02899
+    status=200 bytes=1207 elapsed=0.05s content-type=application/javascript; charset=GB18030 content-encoding=None
+    body[1175/1175]: 'var hq_str_hk03606="FUYAO GLASS,福耀玻璃,49.860,50.000,50.850,49.620,49.840,-0.160,-0.320,49.84000,49.84000,150986377,3017940,0.000,0.000,66.057,46.710,2026/12/04,16:07";\nvar hq_str_hk09980="EASTROC,东鹏饮料,95.150,95.000,96.500,93.700,95.200,0.200,0.211,95.20000,95.90000,25548859,268040,0.000,0.000,217.168,87.600,2026/12/04,16:08";\nvar hq_str_hk00177="JIANGSU EXPRESS,江苏宁沪高速公路,10.420,10.570,10.650,10.400,10.640,0.070,0.662,10.66000,10.66000,28374438,2682364,0.000,0.000,11.352,8.350,2026/12/04,16:06";\nvar hq_str_hk00914="CONCH CEMENT,海螺水泥,17.350,17.390,17.350,16.920,17.060,-0.330,-1.898,17.30000,17.30000,66217598,3890000,0.000,0.000,25.920,15.450,2026/12/04,16:05";\nvar hq_str_hk00300="MIDEA GROUP,美的集团,98.950,98.750,101.000,98.300,100.200,1.450,1.468,104.20000,104.20000,972139139,9724340,0.000,0.000,104.500,73.417,2026/12/04,16:06";\nvar hq_str_hk01088="CHINA SHENHUA,中国神华,39.380,39.360,39.380,38.220,38.380,-0.980,-2.490,37.80000,37.80000,849960814,21990620,0.000,0.000,46.886,36.095,2026/12/04,16:07";\nvar hq_str_hk02899="ZIJIN MINING,紫金矿业,25.620,25.320,25.900,24.340,24.480,-0.840,-3.318,24.56000,24.56000,1128755978,45370872,0.000,0.000,45.659,22.300,2026/12/04,16:06";\n'
+    var hq_str_hk03606: en='FUYAO GLASS' cn='福耀玻璃' open=49.860 prev=50.000 high=50.850 low=49.620 last=49.840 date=2026/12/04 time=16:07
+    var hq_str_hk09980: en='EASTROC' cn='东鹏饮料' open=95.150 prev=95.000 high=96.500 low=93.700 last=95.200 date=2026/12/04 time=16:08
+    var hq_str_hk00177: en='JIANGSU EXPRESS' cn='江苏宁沪高速公路' open=10.420 prev=10.570 high=10.650 low=10.400 last=10.640 date=2026/12/04 time=16:06
+    var hq_str_hk00914: en='CONCH CEMENT' cn='海螺水泥' open=17.350 prev=17.390 high=17.350 low=16.920 last=17.060 date=2026/12/04 time=16:05
+    var hq_str_hk00300: en='MIDEA GROUP' cn='美的集团' open=98.950 prev=98.750 high=101.000 low=98.300 last=100.200 date=2026/12/04 time=16:06
+    var hq_str_hk01088: en='CHINA SHENHUA' cn='中国神华' open=39.380 prev=39.360 high=39.380 low=38.220 last=38.380 date=2026/12/04 time=16:07
+    var hq_str_hk02899: en='ZIJIN MINING' cn='紫金矿业' open=25.620 prev=25.320 high=25.900 low=24.340 last=24.480 date=2026/12/04 time=16:06
+
+==========================================================================================
+C. 东财 push2 批量（每只单独请求，验证 secid=116.* 能识别 09980 等）
+==========================================================================================
+
+--- [em 03606 (福耀玻璃)] proxy=True url=https://push2.eastmoney.com/api/qt/stock/get?secid=116.03606&fields=f43,f57,f58,f59,f60,f86,f170&invt=2&fltt=1
+    status=200 bytes=173 elapsed=0.11s content-type=application/json; charset=UTF-8 content-encoding=None
+    body[165/165]: '{"rc":0,"rt":4,"svr":177617586,"lt":1,"full":1,"dlmkts":"","dsc":"0","data":{"f43":49840,"f57":"03606","f58":"福耀玻璃","f59":3,"f60":50000,"f86":1796371692,"f170":-32}}'
+      -> f58='福耀玻璃' f43=49840 dec=3 f86=1796371692 (2026-12-04 16:08:12)
+
+--- [em 09980 (东鹏饮料)] proxy=True url=https://push2.eastmoney.com/api/qt/stock/get?secid=116.09980&fields=f43,f57,f58,f59,f60,f86,f170&invt=2&fltt=1
+    status=200 bytes=172 elapsed=0.12s content-type=application/json; charset=UTF-8 content-encoding=None
+    body[164/164]: '{"rc":0,"rt":4,"svr":177617612,"lt":1,"full":1,"dlmkts":"","dsc":"0","data":{"f43":95200,"f57":"09980","f58":"东鹏饮料","f59":3,"f60":95000,"f86":1796371692,"f170":21}}'
+      -> f58='东鹏饮料' f43=95200 dec=3 f86=1796371692 (2026-12-04 16:08:12)
+
+--- [em 00177 (宁沪高速)] proxy=True url=https://push2.eastmoney.com/api/qt/stock/get?secid=116.00177&fields=f43,f57,f58,f59,f60,f86,f170&invt=2&fltt=1
+    status=200 bytes=184 elapsed=0.13s content-type=application/json; charset=UTF-8 content-encoding=None
+    body[168/168]: '{"rc":0,"rt":4,"svr":177617589,"lt":1,"full":1,"dlmkts":"","dsc":"0","data":{"f43":10590,"f57":"00177","f58":"江苏宁沪高速公路","f59":3,"f60":10570,"f86":1796371692,"f170":19}}'
+      -> f58='江苏宁沪高速公路' f43=10590 dec=3 f86=1796371692 (2026-12-04 16:08:12)
+
+--- [em 00914 (海螺水泥)] proxy=True url=https://push2.eastmoney.com/api/qt/stock/get?secid=116.00914&fields=f43,f57,f58,f59,f60,f86,f170&invt=2&fltt=1
+    status=200 bytes=174 elapsed=0.12s content-type=application/json; charset=UTF-8 content-encoding=None
+    body[166/166]: '{"rc":0,"rt":4,"svr":177617618,"lt":1,"full":1,"dlmkts":"","dsc":"0","data":{"f43":17070,"f57":"00914","f58":"海螺水泥","f59":3,"f60":17390,"f86":1796371692,"f170":-184}}'
+      -> f58='海螺水泥' f43=17070 dec=3 f86=1796371692 (2026-12-04 16:08:12)
+
+--- [em 00300 (美的集团)] proxy=True url=https://push2.eastmoney.com/api/qt/stock/get?secid=116.00300&fields=f43,f57,f58,f59,f60,f86,f170&invt=2&fltt=1
+    status=200 bytes=174 elapsed=0.11s content-type=application/json; charset=UTF-8 content-encoding=None
+    body[166/166]: '{"rc":0,"rt":4,"svr":177617565,"lt":1,"full":1,"dlmkts":"","dsc":"0","data":{"f43":101100,"f57":"00300","f58":"美的集团","f59":3,"f60":98750,"f86":1796371692,"f170":238}}'
+      -> f58='美的集团' f43=101100 dec=3 f86=1796371692 (2026-12-04 16:08:12)
+
+--- [em 01088 (中国神华)] proxy=True url=https://push2.eastmoney.com/api/qt/stock/get?secid=116.01088&fields=f43,f57,f58,f59,f60,f86,f170&invt=2&fltt=1
+    status=200 bytes=174 elapsed=0.12s content-type=application/json; charset=UTF-8 content-encoding=None
+    body[166/166]: '{"rc":0,"rt":4,"svr":177617580,"lt":1,"full":1,"dlmkts":"","dsc":"0","data":{"f43":38340,"f57":"01088","f58":"中国神华","f59":3,"f60":39360,"f86":1796371692,"f170":-259}}'
+      -> f58='中国神华' f43=38340 dec=3 f86=1796371692 (2026-12-04 16:08:12)
+
+--- [em 02899 (紫金矿业)] proxy=True url=https://push2.eastmoney.com/api/qt/stock/get?secid=116.02899&fields=f43,f57,f58,f59,f60,f86,f170&invt=2&fltt=1
+    status=200 bytes=174 elapsed=0.12s content-type=application/json; charset=UTF-8 content-encoding=None
+    body[166/166]: '{"rc":0,"rt":4,"svr":177617617,"lt":1,"full":1,"dlmkts":"","dsc":"0","data":{"f43":24560,"f57":"02899","f58":"紫金矿业","f59":3,"f60":25320,"f86":1796371692,"f170":-300}}'
+      -> f58='紫金矿业' f43=24560 dec=3 f86=1796371692 (2026-12-04 16:08:12)
+
+==========================================================================================
+D. 港交所补测（换几个已知路径）
+==========================================================================================
+
+--- [hkex try] proxy=True url=https://www.hkex.com.hk/eng/stat/smstat/dayquot/d261203e.htm
+    status=200 bytes=23064405 elapsed=11.36s content-type=text/html content-encoding=None
+    body[160/23064405]: "<html>\r\n<head>\r\n<meta name='MS.LOCALE' content='EN-US'>\r\n<title>Hong Kong Exchanges and Clearing Limited</title>\r\n<meta http-equiv='Content-Type' content='text/"
+
+--- [hkex try] proxy=True url=https://www.hkex.com.hk/eng/stat/smstat/dayquot/d261202e.htm
+    status=200 bytes=23839271 elapsed=4.72s content-type=text/html content-encoding=None
+    body[160/23839271]: "<html>\r\n<head>\r\n<meta name='MS.LOCALE' content='EN-US'>\r\n<title>Hong Kong Exchanges and Clearing Limited</title>\r\n<meta http-equiv='Content-Type' content='text/"
+
+--- [hkex try] proxy=True url=https://www1.hkex.com.hk/hkexwidget/1.0/api/quote?lang=eng&token=x&sid=03606
+    HTTPError status=404 reason=Not Found elapsed=0.94s
+    body: '<!DOCTYPE html PUBLIC "-//W3C//DTD XHTML 1.0 Strict//EN" "http://www.w3.org/TR/xhtml1/DTD/xhtml1-strict.dtd"><html xmlns="http://www.w3.org/1999/xhtml"><head><t'
+
+--- [hkex try] proxy=True url=https://www.hkex.com.hk/-/media/HKEX-Market/Market-Data/Statistics/Consolidated-Reports/
+    HTTPError status=404 reason=Not Found elapsed=0.74s
+    body: '\r\n\r\n<!DOCTYPE html PUBLIC "-//W3C//DTD HTML 4.01 Transitional//EN" "http://www.w3.org/TR/html4/loose.dtd">\r\n\r\n<html>\r\n<head>\r\n    <meta http-equiv="Content-Type'
+
+==========================================================================================
+E. akshare 实测
+==========================================================================================
+
+--- [ak.stock_zh_ah_spot_em()] FAILED ProxyError: HTTPSConnectionPool(host='push2.eastmoney.com', port=443): Max retries exceeded with url: /api/qt/clist/get?np=1&fltt=1&invt=2&fs=b%3ADLMK0101&fields=f193%2Cf191%2Cf192%2Cf12%2Cf13%2Cf14%2Cf1%2Cf2%2Cf4%2Cf3%2Cf152%2Cf186%2Cf190%2Cf187%2Cf189%2Cf188&fid=f3&pn=1&pz=100&po=1&dect=1&wbp2u=%7C0%7C0%7C0%7Cweb (Caused by ProxyError('Unable to connect to proxy', RemoteDisconnected('Remote end closed connection without response'))) elapsed=8.61s
+
+--- [ak.stock_hk_spot_em()] FAILED ProxyError: HTTPSConnectionPool(host='72.push2.eastmoney.com', port=443): Max retries exceeded with url: /api/qt/clist/get?pn=1&pz=100&po=1&np=1&ut=bd1d9ddb04089700cf9c27f6f7426281&fltt=2&invt=2&fid=f12&fs=m%3A128+t%3A3%2Cm%3A128+t%3A4%2Cm%3A128+t%3A1%2Cm%3A128+t%3A2&fields=f1%2Cf2%2Cf3%2Cf4%2Cf5%2Cf6%2Cf7%2Cf8%2Cf9%2Cf10%2Cf12%2Cf13%2Cf14%2Cf15%2Cf16%2Cf17%2Cf18%2Cf20%2Cf21%2Cf23%2Cf24%2Cf25%2Cf22%2Cf11%2Cf62%2Cf128%2Cf136%2Cf115%2Cf152 (Caused by ProxyError('Unable to connect to proxy', RemoteDisconnected('Remote end closed connection without response'))) elapsed=7.86s
+  0%|          | 0/11 [00:00<?, ?it/s]  9%|▉         | 1/11 [00:00<00:01,  7.25it/s] 18%|█▊        | 2/11 [00:00<00:01,  5.61it/s] 27%|██▋       | 3/11 [00:00<00:01,  6.18it/s] 36%|███▋      | 4/11 [00:00<00:01,  5.44it/s] 45%|████▌     | 5/11 [00:00<00:01,  5.30it/s] 55%|█████▍    | 6/11 [00:01<00:00,  5.89it/s] 64%|██████▎   | 7/11 [00:01<00:00,  5.45it/s] 73%|███████▎  | 8/11 [00:01<00:00,  6.02it/s] 82%|████████▏ | 9/11 [00:01<00:00,  5.38it/s] 91%|█████████ | 10/11 [00:01<00:00,  5.69it/s]100%|██████████| 11/11 [00:01<00:00,  6.01it/s]                                               
+--- [ak.stock_zh_ah_spot() 腾讯AH] OK shape=(220, 13) elapsed=2.23s
+    columns=['代码', '名称', '最新价', '涨跌幅', '涨跌额', '买入', '卖出', '成交量', '成交额', '今开', '昨收', '最高', '最低']
+      代码    名称   最新价   涨跌幅   涨跌额    买入    卖出        成交量         成交额    今开    昨收    最高    最低
+0  03678  弘业期货  1.67 -5.38 -0.10  1.67  1.67  3015000.0  5174025.00  1.77  1.76  1.78  1.67
+1  01635  大众公用  1.58 -2.47 -0.04  1.58  1.58  3505714.0  5560935.26  1.62  1.62  1.64  1.55
+2  01108  凯盛新能  1.49 -2.93 -0.04  1.49  1.49  1612000.0  2421280.00  1.55  1.53  1.55  1.48
+
+--- [ak.stock_hk_daily('03606') 新浪日线] OK shape=(2874, 7) elapsed=0.23s
+    columns=['date', 'open', 'high', 'low', 'close', 'volume', 'amount']
+         date  open   high    low  close       volume        amount
+0  2015-03-31  18.7  19.48  18.70  19.00  171129248.0  3.242295e+09
+1  2015-04-01  18.9  19.00  18.66  18.82   35162670.0  6.606569e+08
+2  2015-04-02  18.9  18.92  18.22  18.62   14605940.0  2.703808e+08
+
+--- [ak.stock_hk_hist('03606') 东财日线] FAILED ProxyError: HTTPSConnectionPool(host='33.push2his.eastmoney.com', port=443): Max retries exceeded with url: /api/qt/stock/kline/get?secid=116.03606&fields1=f1%2Cf2%2Cf3%2Cf4%2Cf5%2Cf6&fields2=f51%2Cf52%2Cf53%2Cf54%2Cf55%2Cf56%2Cf57%2Cf58%2Cf59%2Cf60%2Cf61&klt=101&fqt=0&end=20500000&lmt=1000000 (Caused by ProxyError('Unable to connect to proxy', RemoteDisconnected('Remote end closed connection without response'))) elapsed=1.19s

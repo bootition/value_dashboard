@@ -1,0 +1,189 @@
+============================================================================================
+1) 主源 腾讯：批量 7 对（A+H 一次请求）
+============================================================================================
+
+=== tencent ===
+  600660: name='福耀玻璃' price=54.7 prev=53.68 date=2026-12-04 ts='20261204161500' source=tencent route=direct
+  03606: name='福耀玻璃' price=49.84 prev=50.0 date=2026-12-04 ts='2026/12/04 16:08:17' source=tencent route=direct
+  605499: name='东鹏饮料' price=110.98 prev=108.78 date=2026-12-04 ts='20261204161459' source=tencent route=direct
+  09980: name='东鹏饮料' price=95.2 prev=95.0 date=2026-12-04 ts='2026/12/04 16:08:19' source=tencent route=direct
+  600377: name='宁沪高速' price=14.56 prev=14.34 date=2026-12-04 ts='20261204161440' source=tencent route=direct
+  00177: name='江苏宁沪高速公路' price=10.59 prev=10.57 date=2026-12-04 ts='2026/12/04 16:08:18' source=tencent route=direct
+  600585: name='海螺水泥' price=17.3 prev=17.53 date=2026-12-04 ts='20261204161435' source=tencent route=direct
+  00914: name='海螺水泥' price=17.07 prev=17.39 date=2026-12-04 ts='2026/12/04 16:08:15' source=tencent route=direct
+  000333: name='美的集团' price=93.56 prev=90.33 date=2026-12-04 ts='20261204161454' source=tencent route=direct
+  00300: name='美的集团' price=101.1 prev=98.75 date=2026-12-04 ts='2026/12/04 16:08:18' source=tencent route=direct
+  601088: name='中国神华' price=49.66 prev=49.53 date=2026-12-04 ts='20261204161458' source=tencent route=direct
+  01088: name='中国神华' price=38.34 prev=39.36 date=2026-12-04 ts='2026/12/04 16:08:18' source=tencent route=direct
+  601899: name='紫金矿业' price=24.05 prev=24.7 date=2026-12-04 ts='20261204161444' source=tencent route=direct
+  02899: name='紫金矿业' price=24.56 prev=25.32 date=2026-12-04 ts='2026/12/04 16:08:17' source=tencent route=direct
+  -> 14/14 命中
+
+============================================================================================
+2a) 东财 A/H 比价批量（fs=b:DLMK0101，3 页）
+============================================================================================
+
+=== eastmoney_ah_compare ===
+  600660: name='福耀玻璃' price=54.7 prev=None date=2026-12-04 ts='2026-12-04 16:08:12' source=eastmoney_ah_compare route=direct
+  03606: name='福耀玻璃' price=49.84 prev=None date=2026-12-04 ts='2026-12-04 16:08:12' source=eastmoney_ah_compare route=direct
+  605499: name='东鹏饮料' price=110.98 prev=None date=2026-12-04 ts='2026-12-04 16:08:12' source=eastmoney_ah_compare route=direct
+  09980: name='东鹏饮料' price=95.2 prev=None date=2026-12-04 ts='2026-12-04 16:08:12' source=eastmoney_ah_compare route=direct
+  600377: name='宁沪高速' price=14.56 prev=None date=2026-12-04 ts='2026-12-04 16:08:12' source=eastmoney_ah_compare route=direct
+  00177: name='江苏宁沪高速公路' price=10.59 prev=None date=2026-12-04 ts='2026-12-04 16:08:12' source=eastmoney_ah_compare route=direct
+  600585: name='海螺水泥' price=17.3 prev=None date=2026-12-04 ts='2026-12-04 16:08:12' source=eastmoney_ah_compare route=direct
+  00914: name='海螺水泥' price=17.07 prev=None date=2026-12-04 ts='2026-12-04 16:08:12' source=eastmoney_ah_compare route=direct
+  000333: name='美的集团' price=93.56 prev=None date=2026-12-04 ts='2026-12-04 16:08:12' source=eastmoney_ah_compare route=direct
+  00300: name='美的集团' price=101.1 prev=None date=2026-12-04 ts='2026-12-04 16:08:12' source=eastmoney_ah_compare route=direct
+  601088: name='中国神华' price=49.66 prev=None date=2026-12-04 ts='2026-12-04 16:08:12' source=eastmoney_ah_compare route=direct
+  01088: name='中国神华' price=38.34 prev=None date=2026-12-04 ts='2026-12-04 16:08:12' source=eastmoney_ah_compare route=direct
+  601899: name='紫金矿业' price=24.05 prev=None date=2026-12-04 ts='2026-12-04 16:08:12' source=eastmoney_ah_compare route=direct
+  02899: name='紫金矿业' price=24.56 prev=None date=2026-12-04 ts='2026-12-04 16:08:12' source=eastmoney_ah_compare route=direct
+  -> 14/14 命中
+
+  --- tencent vs em_ah_compare ---
+  600660: tencent=54.7 em_ah_compare=54.7 diff=+0.0000 (+0.000%)
+  03606: tencent=49.84 em_ah_compare=49.84 diff=+0.0000 (+0.000%)
+  605499: tencent=110.98 em_ah_compare=110.98 diff=+0.0000 (+0.000%)
+  09980: tencent=95.2 em_ah_compare=95.2 diff=+0.0000 (+0.000%)
+  600377: tencent=14.56 em_ah_compare=14.56 diff=+0.0000 (+0.000%)
+  00177: tencent=10.59 em_ah_compare=10.59 diff=+0.0000 (+0.000%)
+  600585: tencent=17.3 em_ah_compare=17.3 diff=+0.0000 (+0.000%)
+  00914: tencent=17.07 em_ah_compare=17.07 diff=+0.0000 (+0.000%)
+  000333: tencent=93.56 em_ah_compare=93.56 diff=+0.0000 (+0.000%)
+  00300: tencent=101.1 em_ah_compare=101.1 diff=+0.0000 (+0.000%)
+  601088: tencent=49.66 em_ah_compare=49.66 diff=+0.0000 (+0.000%)
+  01088: tencent=38.34 em_ah_compare=38.34 diff=+0.0000 (+0.000%)
+  601899: tencent=24.05 em_ah_compare=24.05 diff=+0.0000 (+0.000%)
+  02899: tencent=24.56 em_ah_compare=24.56 diff=+0.0000 (+0.000%)
+  -> 最大偏差 0.000%
+
+============================================================================================
+2b) 东财单只 push2 stock/get（0.5s 间隔；今天被限流，如实记录）
+============================================================================================
+
+=== eastmoney_single ===
+  600660: name='福耀玻璃' price=54.7 prev=53.68 date=2026-12-04 ts='2026-12-04 16:12:00' source=eastmoney route=direct
+  03606: name='福耀玻璃' price=49.84 prev=50.0 date=2026-12-04 ts='2026-12-04 16:08:12' source=eastmoney route=direct
+  605499: name='东鹏饮料' price=110.98 prev=108.78 date=2026-12-04 ts='2026-12-04 16:11:55' source=eastmoney route=direct
+  09980: name='东鹏饮料' price=95.2 prev=95.0 date=2026-12-04 ts='2026-12-04 16:08:12' source=eastmoney route=direct
+  600377: name='宁沪高速' price=14.56 prev=14.34 date=2026-12-04 ts='2026-12-04 16:11:40' source=eastmoney route=direct
+  00177: name='江苏宁沪高速公路' price=10.59 prev=10.57 date=2026-12-04 ts='2026-12-04 16:08:12' source=eastmoney route=direct
+  600585: name='海螺水泥' price=17.3 prev=17.53 date=2026-12-04 ts='2026-12-04 16:11:32' source=eastmoney route=direct
+  00914: name='海螺水泥' price=17.07 prev=17.39 date=2026-12-04 ts='2026-12-04 16:08:12' source=eastmoney route=direct
+  000333: name='美的集团' price=93.56 prev=90.33 date=2026-12-04 ts='2026-12-04 15:34:54' source=eastmoney route=direct
+  00300: name='美的集团' price=101.1 prev=98.75 date=2026-12-04 ts='2026-12-04 16:08:12' source=eastmoney route=direct
+  601088: name='中国神华' price=49.66 prev=49.53 date=2026-12-04 ts='2026-12-04 16:11:46' source=eastmoney route=direct
+  01088: name='中国神华' price=38.34 prev=39.36 date=2026-12-04 ts='2026-12-04 16:08:12' source=eastmoney route=direct
+  601899: name='紫金矿业' price=24.05 prev=24.7 date=2026-12-04 ts='2026-12-04 16:11:44' source=eastmoney route=direct
+  02899: name='紫金矿业' price=24.56 prev=25.32 date=2026-12-04 ts='2026-12-04 16:08:12' source=eastmoney route=direct
+  -> 14/14 命中
+
+  --- tencent vs em_single ---
+  600660: tencent=54.7 em_single=54.7 diff=+0.0000 (+0.000%)
+  03606: tencent=49.84 em_single=49.84 diff=+0.0000 (+0.000%)
+  605499: tencent=110.98 em_single=110.98 diff=+0.0000 (+0.000%)
+  09980: tencent=95.2 em_single=95.2 diff=+0.0000 (+0.000%)
+  600377: tencent=14.56 em_single=14.56 diff=+0.0000 (+0.000%)
+  00177: tencent=10.59 em_single=10.59 diff=+0.0000 (+0.000%)
+  600585: tencent=17.3 em_single=17.3 diff=+0.0000 (+0.000%)
+  00914: tencent=17.07 em_single=17.07 diff=+0.0000 (+0.000%)
+  000333: tencent=93.56 em_single=93.56 diff=+0.0000 (+0.000%)
+  00300: tencent=101.1 em_single=101.1 diff=+0.0000 (+0.000%)
+  601088: tencent=49.66 em_single=49.66 diff=+0.0000 (+0.000%)
+  01088: tencent=38.34 em_single=38.34 diff=+0.0000 (+0.000%)
+  601899: tencent=24.05 em_single=24.05 diff=+0.0000 (+0.000%)
+  02899: tencent=24.56 em_single=24.56 diff=+0.0000 (+0.000%)
+  -> 最大偏差 0.000%
+
+============================================================================================[warn] tencent batch failed: simulated tencent outage
+[sources] quote ladder used: eastmoney
+[sources] quote ladder used: tencent
+[sources] quote ladder used: tencent
+
+3) 兜底 新浪：批量 7 对
+============================================================================================
+
+=== sina ===
+  600660: name='福耀玻璃' price=54.7 prev=53.68 date=2026-12-04 ts='2026-12-04 15:34:58' source=sina route=direct
+  03606: name='福耀玻璃' price=49.84 prev=50.0 date=2026-12-04 ts='2026/12/04 16:07' source=sina route=direct
+  605499: name='东鹏饮料' price=110.98 prev=108.78 date=2026-12-04 ts='2026-12-04 15:34:58' source=sina route=direct
+  09980: name='东鹏饮料' price=95.2 prev=95.0 date=2026-12-04 ts='2026/12/04 16:08' source=sina route=direct
+  600377: name='宁沪高速' price=14.56 prev=14.34 date=2026-12-04 ts='2026-12-04 15:34:58' source=sina route=direct
+  00177: name='江苏宁沪高速公路' price=10.64 prev=10.57 date=2026-12-04 ts='2026/12/04 16:06' source=sina route=direct
+  600585: name='海螺水泥' price=17.3 prev=17.53 date=2026-12-04 ts='2026-12-04 15:34:58' source=sina route=direct
+  00914: name='海螺水泥' price=17.06 prev=17.39 date=2026-12-04 ts='2026/12/04 16:05' source=sina route=direct
+  000333: name='美的集团' price=93.56 prev=90.33 date=2026-12-04 ts='2026-12-04 15:35:15' source=sina route=direct
+  00300: name='美的集团' price=100.2 prev=98.75 date=2026-12-04 ts='2026/12/04 16:06' source=sina route=direct
+  601088: name='中国神华' price=49.66 prev=49.53 date=2026-12-04 ts='2026-12-04 15:34:58' source=sina route=direct
+  01088: name='中国神华' price=38.38 prev=39.36 date=2026-12-04 ts='2026/12/04 16:07' source=sina route=direct
+  601899: name='紫金矿业' price=24.05 prev=24.7 date=2026-12-04 ts='2026-12-04 15:34:58' source=sina route=direct
+  02899: name='紫金矿业' price=24.48 prev=25.32 date=2026-12-04 ts='2026/12/04 16:06' source=sina route=direct
+  -> 14/14 命中
+
+  --- tencent vs sina ---
+  600660: tencent=54.7 sina=54.7 diff=+0.0000 (+0.000%)
+  03606: tencent=49.84 sina=49.84 diff=+0.0000 (+0.000%)
+  605499: tencent=110.98 sina=110.98 diff=+0.0000 (+0.000%)
+  09980: tencent=95.2 sina=95.2 diff=+0.0000 (+0.000%)
+  600377: tencent=14.56 sina=14.56 diff=+0.0000 (+0.000%)
+  00177: tencent=10.59 sina=10.64 diff=+0.0500 (+0.472%)  <<< DIFF
+  600585: tencent=17.3 sina=17.3 diff=+0.0000 (+0.000%)
+  00914: tencent=17.07 sina=17.06 diff=-0.0100 (-0.059%)  <<< DIFF
+  000333: tencent=93.56 sina=93.56 diff=+0.0000 (+0.000%)
+  00300: tencent=101.1 sina=100.2 diff=-0.9000 (-0.890%)  <<< DIFF
+  601088: tencent=49.66 sina=49.66 diff=+0.0000 (+0.000%)
+  01088: tencent=38.34 sina=38.38 diff=+0.0400 (+0.104%)  <<< DIFF
+  601899: tencent=24.05 sina=24.05 diff=+0.0000 (+0.000%)
+  02899: tencent=24.56 sina=24.48 diff=-0.0800 (-0.326%)  <<< DIFF
+  -> 最大偏差 0.890%
+
+============================================================================================
+4) 汇率四条
+============================================================================================
+  [tencent whHKDCNY 即期] {"fx_hkd_cny": 0.851, "fx_date": "2026-12-04", "fx_source": "tencent_whHKDCNY", "fx_ts": "20261204191333", "fx_route": "direct"}
+  [sina fx_shkdcny 即期] {"fx_hkd_cny": 0.8516581785, "fx_date": "2026-12-04", "fx_source": "sina_fx_shkdcny", "fx_ts": "19:12:56", "fx_route": "direct"}
+  [boc 中行折算价] {"fx_hkd_cny": 0.856, "fx_date": "2026-12-04", "fx_source": "boc_cn_zhuanSuanJia", "fx_ts": "2026/12/04 19:09:39", "fx_route": "direct"}
+  [frankfurter ECB] {"fx_hkd_cny": 0.85009, "fx_date": "2026-12-03", "fx_source": "frankfurter_ecb", "fx_ts": "2026-12-03", "fx_route": "direct"}
+
+============================================================================================
+5) 端到端降级演练：假装腾讯挂了（报价+汇率）→ 必须自动降级
+============================================================================================
+A 代码     H 代码    名称           A 价(CNY)        A 日期   H 价(HKD)        H 日期       汇率      溢价率%  源
+-----------------------------------------------------------------------------------------------
+600660   03606   福耀玻璃            54.70  2026-12-04     49.840  2026-12-04   0.8510    +28.97  eastmoney
+605499   09980   东鹏饮料           110.98  2026-12-04     95.200  2026-12-04   0.8510    +36.99  eastmoney
+600377   00177   宁沪高速            14.56  2026-12-04     10.590  2026-12-04   0.8510    +61.56  eastmoney
+600585   00914   海螺水泥            17.30  2026-12-04     17.070  2026-12-04   0.8510    +19.09  eastmoney
+000333   00300   美的集团            93.56  2026-12-04    101.100  2026-12-04   0.8510     +8.75  eastmoney
+601088   01088   中国神华            49.66  2026-12-04     38.340  2026-12-04   0.8510    +52.20  eastmoney
+601899   02899   紫金矿业            24.05  2026-12-04     24.560  2026-12-04   0.8510    +15.07  eastmoney
+-----------------------------------------------------------------------------------------------
+汇率来源: tencent_whHKDCNY / 汇率日期: 2026-12-04
+    600660: source=eastmoney fx=tencent_whHKDCNY warnings=[]
+    605499: source=eastmoney fx=tencent_whHKDCNY warnings=[]
+    600377: source=eastmoney fx=tencent_whHKDCNY warnings=[]
+    600585: source=eastmoney fx=tencent_whHKDCNY warnings=[]
+    000333: source=eastmoney fx=tencent_whHKDCNY warnings=[]
+    601088: source=eastmoney fx=tencent_whHKDCNY warnings=[]
+    601899: source=eastmoney fx=tencent_whHKDCNY warnings=[]
+
+============================================================================================
+6) 纯 A 代码（600007/601169）应优雅返回 None 而不是报错
+============================================================================================
+A 代码     H 代码    名称           A 价(CNY)        A 日期   H 价(HKD)        H 日期       汇率      溢价率%  源
+-----------------------------------------------------------------------------------------------
+600007           中国国贸            21.18  2026-12-04          -           -   0.8510         -  tencent
+           ! warnings: not in AH_HK_MAP; pure-A or unmapped (中国国贸) -> no H leg, premium not computable
+601169           北京银行             6.24  2026-12-04          -           -   0.8510         -  tencent
+           ! warnings: not in AH_HK_MAP; pure-A or unmapped (北京银行) -> no H leg, premium not computable
+-----------------------------------------------------------------------------------------------
+汇率来源: tencent_whHKDCNY / 汇率日期: 2026-12-04
+    600007: ['not in AH_HK_MAP; pure-A or unmapped (中国国贸) -> no H leg, premium not computable']
+    601169: ['not in AH_HK_MAP; pure-A or unmapped (北京银行) -> no H leg, premium not computable']
+
+============================================================================================
+7) --fx-source boc 口径（中行折算价）对比 spot
+============================================================================================
+  spot: fx=0.851 (tencent_whHKDCNY) premium=28.9673
+  boc : fx=0.856 (boc_cn_zhuanSuanJia) premium=28.214
+  口径差 -0.75 pp

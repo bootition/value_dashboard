@@ -1,0 +1,116 @@
+==========================================================================================
+0. 环境代理变量
+==========================================================================================
+    HTTP_PROXY=None
+    HTTPS_PROXY=None
+    http_proxy=None
+    https_proxy=None
+    NO_PROXY=None
+    no_proxy=None
+
+==========================================================================================
+A. 新浪 hq.sinajs.cn 汇率（需 Referer）
+==========================================================================================
+
+--- [sina fx_shkdcny] proxy=True url=https://hq.sinajs.cn/list=fx_shkdcny
+    status=200 bytes=224 elapsed=0.04s content-type=application/javascript; charset=GB18030 content-encoding=None
+    body[206/206]: 'var hq_str_fx_shkdcny="18:57:57,0.8516436723,0.8516436723,0.8502606049,17.5214520000,0.8502389171,0.8517742458,0.8500221006,0.8516436723,港元兑人民币,0.1627,0.0014,0.0018,此行情由新浪财经计算得出,0.0000,0.0000,,2026-12-04";\n'
+
+--- [sina fx_susdcny] proxy=True url=https://hq.sinajs.cn/list=fx_susdcny
+    status=200 bytes=223 elapsed=0.04s content-type=application/javascript; charset=GB18030 content-encoding=None
+    body[206/206]: 'var hq_str_fx_susdcny="18:58:00,6.6688000000,6.6693000000,6.6618000000,127.0000000000,6.6628000000,6.6727000000,6.6600000000,6.6688000000,在岸人民币,0.1051,0.0070,0.0127,此行情由新浪财经计算得出,0.0000,0.0000,,2026-12-04";\n'
+
+--- [sina HKDCNY] proxy=True url=https://hq.sinajs.cn/list=HKDCNY
+    status=200 bytes=104 elapsed=0.05s content-type=application/javascript; charset=GB18030 content-encoding=None
+    body[99/99]: 'var hq_str_HKDCNY="18:54:31,0.8510,0.8516,0.8504,20,0.8503,0.8517,0.8497,0.8510,港元人民币,2026-12-04";\n'
+
+--- [sina fx_shkdcnh] proxy=True url=https://hq.sinajs.cn/list=fx_shkdcnh
+    status=200 bytes=228 elapsed=0.04s content-type=application/javascript; charset=GB18030 content-encoding=None
+    body[208/208]: 'var hq_str_fx_shkdcnh="18:57:57,0.8517162082,0.8517162082,0.8503401361,19.5547210000,0.8503401361,0.8520064752,0.8500510031,0.8517162082,港元兑离岸人民币,0.1618,0.0014,0.0020,此行情由新浪财经计算得出,0.0000,0.0000,,2026-12-04";\n'
+
+==========================================================================================
+B. 东财 push2 汇率（试 133/119/120 市场号）
+==========================================================================================
+
+--- [em push2 133.HKDCNY] proxy=True url=https://push2.eastmoney.com/api/qt/stock/get?secid=133.HKDCNY&fields=f43,f57,f58,f59,f60,f86,f170&invt=2&fltt=1
+    EXCEPTION RemoteDisconnected: Remote end closed connection without response elapsed=1.13s
+
+--- [em push2 119.HKDCNY] proxy=True url=https://push2.eastmoney.com/api/qt/stock/get?secid=119.HKDCNY&fields=f43,f57,f58,f59,f60,f86,f170&invt=2&fltt=1
+    EXCEPTION RemoteDisconnected: Remote end closed connection without response elapsed=1.11s
+
+--- [em push2 120.HKDCNY] proxy=True url=https://push2.eastmoney.com/api/qt/stock/get?secid=120.HKDCNY&fields=f43,f57,f58,f59,f60,f86,f170&invt=2&fltt=1
+    EXCEPTION RemoteDisconnected: Remote end closed connection without response elapsed=1.08s
+
+--- [em push2 133.USDCNH] proxy=True url=https://push2.eastmoney.com/api/qt/stock/get?secid=133.USDCNH&fields=f43,f57,f58,f59,f60,f86,f170&invt=2&fltt=1
+    EXCEPTION RemoteDisconnected: Remote end closed connection without response elapsed=1.10s
+
+--- [em push2 133.HKDCNH] proxy=True url=https://push2.eastmoney.com/api/qt/stock/get?secid=133.HKDCNH&fields=f43,f57,f58,f59,f60,f86,f170&invt=2&fltt=1
+    EXCEPTION RemoteDisconnected: Remote end closed connection without response elapsed=1.11s
+
+==========================================================================================
+C. 腾讯 qt.gtimg.cn 汇率候选
+==========================================================================================
+
+--- [tencent hkHKDCNY] proxy=True url=https://qt.gtimg.cn/q=hkHKDCNY
+    status=200 bytes=21 elapsed=0.18s content-type=text/html; charset=GBK content-encoding=None
+    body[21/21]: 'v_pv_none_match="1";\n'
+
+--- [tencent HKDCNY] proxy=True url=https://qt.gtimg.cn/q=HKDCNY
+    status=200 bytes=21 elapsed=0.24s content-type=text/html; charset=GBK content-encoding=None
+    body[21/21]: 'v_pv_none_match="1";\n'
+
+--- [tencent s_hkHKDCNY] proxy=True url=https://qt.gtimg.cn/q=s_hkHKDCNY
+    status=200 bytes=21 elapsed=0.20s content-type=text/html; charset=GBK content-encoding=None
+    body[21/21]: 'v_pv_none_match="1";\n'
+
+--- [tencent whHKDCNY] proxy=True url=https://qt.gtimg.cn/q=whHKDCNY
+    status=200 bytes=166 elapsed=0.23s content-type=text/html; charset=GBK content-encoding=None
+    body[161/161]: 'v_whHKDCNY="310~港元人民币~HKDCNY~0.8510~0~20261204185834~0.8499~0.8499~0.8513~0.8495~0.8510~0.8516~0.0011~0.13~0.16~0.02~0.00~-0.64~-5.17~0.9089~0.8465~2026-12-04";\n'
+
+==========================================================================================
+D. 公开汇率 API（无 key）
+==========================================================================================
+
+--- [open.er-api.com HKD] proxy=True url=https://open.er-api.com/v6/latest/HKD
+    status=200 bytes=2972 elapsed=1.08s content-type=application/json content-encoding=None
+    body[500/2972]: '{"result":"success","provider":"https://www.exchangerate-api.com","documentation":"https://www.exchangerate-api.com/docs/free","terms_of_use":"https://www.exchangerate-api.com/terms","time_last_update_unix":1796342552,"time_last_update_utc":"Fri, 04 Dec 2026 00:02:32 +0000","time_next_update_unix":1796429982,"time_next_update_utc":"Sat, 05 Dec 2026 00:19:42 +0000","time_eol_unix":0,"base_code":"HKD","rates":{"HKD":1,"AED":0.468796,"AFN":8.436664,"ALL":10.575747,"AMD":45.959508,"ANG":0.228494,"AO'
+
+--- [frankfurter.dev HKD->CNY] proxy=True url=https://api.frankfurter.dev/v1/latest?base=HKD&symbols=CNY
+    status=200 bytes=71 elapsed=0.99s content-type=application/json; charset=utf-8 content-encoding=None
+    body[71/71]: '{"amount":1.0,"base":"HKD","date":"2026-12-03","rates":{"CNY":0.85009}}'
+
+--- [frankfurter.app HKD->CNY] proxy=True url=https://api.frankfurter.app/latest?from=HKD&to=CNY
+    status=200 bytes=71 elapsed=1.13s content-type=application/json; charset=utf-8 content-encoding=None
+    body[71/71]: '{"amount":1.0,"base":"HKD","date":"2026-12-03","rates":{"CNY":0.85009}}'
+
+--- [exchangerate-api v4 HKD] proxy=True url=https://api.exchangerate-api.com/v4/latest/HKD
+    status=200 bytes=2225 elapsed=1.15s content-type=application/json content-encoding=None
+    body[300/2225]: '{"provider":"https://www.exchangerate-api.com","WARNING_UPGRADE_TO_V6":"https://www.exchangerate-api.com/docs/free","terms":"https://www.exchangerate-api.com/terms","base":"HKD","date":"2026-12-04","time_last_updated":1796342402,"rates":{"HKD":1,"AED":0.469,"AFN":8.44,"ALL":10.58,"AMD":45.96,"ANG":0'
+
+==========================================================================================
+E. requests 直连/代理对比（定位 akshare 失败原因）
+==========================================================================================
+    [requests trust_env=True (默认)] EXC ProxyError: HTTPSConnectionPool(host='push2.eastmoney.com', port=443): Max retries exceeded with url: /api/qt/stock/get?secid=116.03606&fields=f43,f57,f58,f86&invt=2&fltt=1 (Caused by ProxyError('Unable to connec elapsed=1.13s
+    [requests 显式 proxies=127.0.0.1:10808] EXC ProxyError: HTTPSConnectionPool(host='push2.eastmoney.com', port=443): Max retries exceeded with url: /api/qt/stock/get?secid=116.03606&fields=f43,f57,f58,f86&invt=2&fltt=1 (Caused by ProxyError('Unable to connec elapsed=1.11s
+    [requests trust_env=False 直连] EXC TypeError: Session.request() got an unexpected keyword argument 'trust_env' elapsed=0.00s
+
+==========================================================================================
+F. akshare HKD/CNY（currency_boc_sina + 其他候选）
+==========================================================================================
+  0%|          | 0/1 [00:00<?, ?it/s]                                     
+--- [ak.currency_boc_sina(港币)] OK shape=(9, 6) elapsed=0.18s
+    columns=['日期', '中行汇买价', '中行钞买价', '中行钞卖价/汇卖价', '央行中间价', '中行折算价']
+           日期  中行汇买价  中行钞买价  中行钞卖价/汇卖价   央行中间价  中行折算价
+3  2026-11-28  84.85  84.85      85.19     NaN  85.58
+4  2026-11-30  84.79  84.79      85.13  85.656  85.66
+5  2026-12-01  84.86  84.86      85.20  85.603  85.60
+6  2026-12-02  84.84  84.84      85.18  85.575  85.58
+7  2026-12-03  84.87  84.87      85.21  85.583  85.58
+8  2026-12-04  84.98  84.98      85.32  85.596  85.60
+
+==========================================================================================
+G. 港交所官方日行情文件是否含 03606（流式搜索，避免整页 dump）
+==========================================================================================
+    status=200 bytes=23064405 elapsed=6.45s
+    hits for '03606': []
+    head: '| | | |Hong Kong Exchanges and Clearing Limited| | | | | | | | | | |Daily Quotations| || 228/261203 THE STOCK EXCHANGE OF HONG KONG LIMITED (A WHOLLY-OWNED SUBSIDIARY OF HONG KONG EXCHANGES AND CLEARING LIMITED) EXCHANGE SQUARE, HONG KONG TEL: 25221122 DATE: 03 DEC 2026 (THURSDAY) MAIN BOARD AND TRADING ONLY STOCKS DAILY QUOTATIONS "Hong Kong Exchanges and Clearing Limited and/or its subsidiaries '
