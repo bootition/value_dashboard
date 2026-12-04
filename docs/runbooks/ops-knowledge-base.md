@@ -918,9 +918,22 @@ supersedes: null
 | D60 | **父进程没有控制台时，控制台子进程会拿到"新分配"的控制台。** `path_policy.shared_data_roots()` 的 `git rev-parse` 就是受害者：更新子进程（DETACHED，无控制台）一 spawn git，Windows 就给 git 分配控制台 → 默认终端是 Windows Terminal → 可见窗口。**`app/` 下每一处 `subprocess.run/Popen` 都必须显式带 `creationflags`**（AST 规则 `test_all_subprocess_spawns_suppress_console` 已钉死） | `reports/203` §6；`app/core/storage/path_policy.py` |
 | D61 | 排查这类问题的**唯一可靠观测**是 `EnumWindows + IsWindowVisible + GetAncestor(GA_ROOT)` 的 25ms 采样（先拿已知可见窗口自检）；`conhost.exe` 数量、`MainWindowHandle` 都会骗人。看到 `CASCADIA_HOSTING_WINDOW_CLASS title='Terminal'` + `PseudoConsoleWindow` 时，**后者记录的进程就是控制台的所有者**（实测抓到过 `pythonw` 与 `git` 两种） | `reports/203` §1/§6；`.planning/window-events-*.log` |
 
-## 62. 2026-12-04 进程池 worker 弹窗：无控制台父进程 + 默认 flags = 一批终端窗口（`reports/205`）
+## 62. 2026-12-04 进程池 worker 弹窗：无控制台父进程 + 默认 flags = 一批终端窗口（`reports/206`）
 
 | # | 约束 | 依据 |
 |---|---|---|
-| D62 | ⚠️ **`ProcessPoolExecutor` 的 worker 会各自拿到一个新控制台。** Windows 的 spawn 走 `_winapi.CreateProcess(..., creationflags=0, ...)`，而更新子进程是 DETACHED（无控制台）→ 每个 worker 被**新分配**一个控制台 → 默认终端是 Windows Terminal → **一个 worker 一个可见 Terminal 窗口**（实测 12 worker 的统计域重建 = 一次弹十几个）。修法：`app/core/statistics.py::spawn_workers_without_console()` 临时给 spawn 的 `CreateProcess` 按位或 `CREATE_NO_WINDOW`，用完还原（实测 6 worker：补丁前 6 个窗口 → 补丁后 0） | `reports/205` §0/§3 |
-| D63 | **"无控制台父进程"会放大一切默认 spawn。** 该父进程下任何以默认 flags 起的控制台子进程（`git`、进程池 worker、`netstat`…）都会拿到新控制台 → 可见窗口。故：`app/` 里所有 `subprocess.run/Popen` 必须显式带 `creationflags`（AST 规则已钉）；`multiprocessing` 这条没有该参数，只能用受控补丁 | `reports/205` §5；`tests/regression/test_no_unbounded_waits.py` |
+| D62 | ⚠️ **`ProcessPoolExecutor` 的 worker 会各自拿到一个新控制台。** Windows 的 spawn 走 `_winapi.CreateProcess(..., creationflags=0, ...)`，而更新子进程是 DETACHED（无控制台）→ 每个 worker 被**新分配**一个控制台 → 默认终端是 Windows Terminal → **一个 worker 一个可见 Terminal 窗口**（实测 12 worker 的统计域重建 = 一次弹十几个）。修法：`app/core/statistics.py::spawn_workers_without_console()` 临时给 spawn 的 `CreateProcess` 按位或 `CREATE_NO_WINDOW`，用完还原（实测 6 worker：补丁前 6 个窗口 → 补丁后 0） | `reports/206` §0/§3 |
+| D63 | **"无控制台父进程"会放大一切默认 spawn。** 该父进程下任何以默认 flags 起的控制台子进程（`git`、进程池 worker、`netstat`…）都会拿到新控制台 → 可见窗口。故：`app/` 里所有 `subprocess.run/Popen` 必须显式带 `creationflags`（AST 规则已钉）；`multiprocessing` 这条没有该参数，只能用受控补丁 | `reports/206` §5；`tests/regression/test_no_unbounded_waits.py` |
+
+## 54. 2026-11-26 二次意见：80 个独立重跑验证「读 .md 归类」有没有偏差 —— 顺带抓出术语表 V1 判据的规格 bug
+
+> 背景：`reports/195` 的 13 家定类是把每份大师 `.md` 重读一遍得出的，属「重新归类已有的思考」而非「重新思考」。用户要求做真正的二次意见。做法：11 家 × 8 位 = 88 个独立重跑，**只读原始 `PACK.txt`，任务书明令「⛔ 绝对禁止读 `masters/` 下任何文件」**。结果 **88/88 全部成功**（零失败）。
+
+| # | 约束 | 依据 |
+|---|---|---|
+| I-NOANCHOR | ⚠️ **「二次意见」必须是禁读版。** 让 Agent「回填」自己写过的文件，得到的是**归属校验**，不是**独立复算**——两者不能混为一谈。规则：做二次意见时任务书必须写明「禁止读 `masters/` 目录，读了即作废」，并提供原始数据包而非摘要。本轮 80 个重跑的验证力来自这一点：**大秦 T1 中位 3.475 与审计完全一致（零差异）**、**宇通 T1 中位 24.75 独立收敛到核验官的 24.00（而非报告的 26.75）**、**公牛 V2×2/V3×6 完全一致** | `reports/206` §2 |
+| I-V1RULE | ⚠️ **术语表 v1 的 V1 可复核判据方向写反了，已升 v1.1。** v1 写「首档 **≤** 现价 × 1.03」——这个条件太松：东鹏现价 108.78、首档 85（低 22%），按原判据 `85 ≤ 112` 成立会被判 V1，但该大师明明说「现价不买，等跌到 85」。**v1.1 正确判据：首档 ≥ 现价 × 0.97**（首档在现价 −3% 以内或以上）。发现方式：80 个重跑里 8 位大师全按「现价这一笔做不做」自报类别，与按原判据的机械判定系统性打架，核验后确认**是判据的错不是大师的错**。影响范围：104 格定类是逐份读原文判的，**不受此 bug 影响**；但任何后续公式化自动归类必须用 v1.1 | `docs/runbooks/verdict-taxonomy.md` §六；`reports/206` §4 |
+| I-AHPACK | ⚠️ **A/H 两地上市的公司，PACK 必须含双币种行情与汇率，否则 V1 判据完全失效。** 本轮最明显的两格：**福耀**审计 V1×5（巴菲特/芒格/李录/格林布拉特/斯利普，全部基于「H 股现价 54.25 已在首档之下」），而二次意见的 PACK 只有 A 股 53.68 → 只能判出 V1×2；**东鹏**审计 V1×7 全部基于 H 股 99.45，二次意见只有 A 股 108.78 → V1×0。**这两家的差异是数据缺口，不是结论反转。** 规则：凡是 `ah_market_snapshot` 有记录的公司，`grab.py` 必须同时输出 A 价、H 价、汇率、溢价率 | `reports/206` §3.3、§3.4、§5 |
+| I-TERMINAL | **有硬性到期日的资产（土地使用权、特许经营权），缺剩余年限就等于没有内在价值。** 国贸：二次意见 **8/8 全部**在内在价值一栏写「PACK 缺土地使用权剩余年限明细，不编造」；宁沪：**5/8** 写「缺特许经营权剩余年限，无法给单一数值」。这**独立复现**了 `reports/195` 认定的核心问题——192 原报告把「李录的七情景年金」当成核验官成果，而核验官自己说的是「SOTP 无法做」。规则：此类公司**必须先取到到期日/剩余年限，才能出买点**；取不到就一律 V3，不许用永续模型 | `reports/206` §3.1、§3.2 |
+| I-CONSERV | **二次意见整体比审计更保守（8/11 家 T1 中位低 3%–8%），方向是「审计略偏乐观」而非「审计偏保守」。** 这意味着：**用审计结论做买入决策时，实际安全边际比报告写的还要小一点。** 唯一大幅反向的是宁沪（+30.9%），但那是区间宽度之争（剩余年限未知 → 条件区间拉宽），不是估值方法之争。规则：**引审计买点时，向下取整而不是向上** | `reports/206` §1 |
+| I-GRABCHECK | **`grab.py` 不是每家公司都输出财务数据。** 东鹏的 `grab.py` 是纯网页搜索脚本（抓市占率），跑出来只有 4KB、不含任何财务。补救办法：另写通用脚本 `.planning/r2-second-opinion/pack_db.py <code>` 输出标准财务包再拼接。规则：**跑二次意见前先看 `PACK.txt` 大小，低于 15KB 就要怀疑缺财务数据**（正常 23–49KB） | `reports/206` §5 |
