@@ -83,11 +83,49 @@ def _server_host(server_config: dict) -> str:
     return host
 
 
-def _auto_update_command() -> tuple[list[str], Path]:
+def _update_child_interpreter() -> tuple[str, dict[str, str]]:
+    r"""更新子进程该用哪个解释器 + 需要补的环境变量（2026-12-04，reports/203 §6）。
+
+    **不能在 venv 里直接用 `sys.executable` 起子进程**：uv 生成的
+    `.venv\Scripts\python.exe` 只是个 47 KB 的 **trampoline 存根**，它会用
+    `CREATE_NEW_CONSOLE` 再拉起真正的解释器 —— 于是子进程拿到一个**新控制台**，
+    而本机默认终端是 Windows Terminal，屏幕上就多出一个可见的 Terminal 窗口
+    （实测：服务 13:22:26 起一轮更新，同一秒出现
+    `WindowsTerminal.exe` + `OpenConsole.exe`，标题就是 `.venv\Scripts\python.exe`）。
+
+    `DETACHED_PROCESS` 也挡不住这一点：实测同一个 stub 加 DETACHED 启动，
+    stub 本身没有控制台，但它 re-exec 出来的真正解释器**有** conhost。
+
+    所以这里改用 `sys._base_executable`（真正的解释器）并显式补上 venv 的
+    site-packages —— 实测该组合能正常 `import duckdb, pydantic, app`，且
+    `DETACHED_PROCESS` 下 conhost 数为 **0**。
+    """
+    base = getattr(sys, "_base_executable", None)
+    frozen = is_frozen_runtime()
+    if frozen or not base or sys.prefix == sys.base_prefix:
+        return sys.executable, {}
+    if not Path(base).is_file():
+        return sys.executable, {}
+    site_packages = Path(sys.prefix) / "Lib" / "site-packages"
+    env: dict[str, str] = {"VIRTUAL_ENV": sys.prefix}
+    if site_packages.is_dir():
+        existing = os.environ.get("PYTHONPATH")
+        env["PYTHONPATH"] = (
+            f"{site_packages}{os.pathsep}{existing}" if existing else str(site_packages)
+        )
+    return base, env
+
+
+def _auto_update_command() -> tuple[list[str], Path, dict[str, str]]:
     project_root = Path(__file__).resolve().parent.parent.parent
     if is_frozen_runtime():
-        return [sys.executable, "data", "auto-update", "run"], Path(sys.executable).resolve().parent
-    return [sys.executable, "-m", "app.cli.main", "data", "auto-update", "run"], project_root
+        return (
+            [sys.executable, "data", "auto-update", "run"],
+            Path(sys.executable).resolve().parent,
+            {},
+        )
+    interpreter, extra_env = _update_child_interpreter()
+    return [interpreter, "-m", "app.cli.main", "data", "auto-update", "run"], project_root, extra_env
 
 
 _auto_update_child_lock = threading.Lock()
@@ -266,7 +304,7 @@ def run_auto_update_child(duck: DuckDBStore, sqlite: SQLiteStore) -> bool:
     process: Any = None
     try:
         IncrementalUpdater(duck=duck, sqlite=sqlite)._reconcile_crashed_incremental_jobs()
-        cmd, project_root = _auto_update_command()
+        cmd, project_root, extra_env = _auto_update_command()
         log_path = Path(os.environ.get("VD_LOG_DIR", "data/logs")) / "auto-update-child.log"
         logger.info("启动自动更新子进程（PRD §7.3）...")
         try:
@@ -285,7 +323,7 @@ def run_auto_update_child(duck: DuckDBStore, sqlite: SQLiteStore) -> bool:
                     process = subprocess.Popen(
                         cmd,
                         cwd=project_root,
-                        env=os.environ.copy(),
+                        env={**os.environ, **extra_env},
                         stdout=child_log,
                         stderr=subprocess.STDOUT,
                         # 2026-12-02（reports/203）：这里要的是"**一点控制台都不要**"。

@@ -87,3 +87,55 @@ audit-method: 25ms 窗口枚举采样（EnumWindows + IsWindowVisible）+ PE 子
 | `start.bat` 僵尸窗口（标题 "Value Dashboard"） | 我杀进程后 `start.bat` 走到 `pause` | 已清理（KB §57） |
 | `bsk`（Tencent BrowserSkill，CodeBuddy 的浏览器守护） | 空闲 600s 自退 → VBS 每 ~10 分钟重启 | 换无窗口启动器（KB §59） |
 | **`ValueDashboard-Watchdog` 计划任务** | **每 5 分钟** | **本轮修复（GUI 启动器 + 零子进程 + DETACHED_PROCESS）** |
+
+## 6. 追加（2026-12-04）：启动后还多一个常驻 Terminal 窗口 —— venv trampoline + git
+
+> 用户："现在不闪了，但是启动之后又自动开启了一个终端窗口。"
+
+### 现场
+13:21:06 用户双击 `start.bat` 起服务 → 13:22:26 服务启动一轮更新 → **同一秒**：
+
+```
+13:27:46.827  CASCADIA_HOSTING_WINDOW_CLASS title='Terminal' pid=55236 exe=WindowsTerminal
+13:27:46.902  PseudoConsoleWindow      title=''          pid=59212 exe=git      ← 属主是 git！
+```
+
+进程链：`cmd(用户窗口) → python(服务) → python(更新子进程) → conhost` + 一个标题为
+`...\.venv\Scripts\python.exe` 的 Windows Terminal 窗口，**它跟着更新子进程一直不关**。
+
+### 两个根因（叠加）
+
+1. **uv 的 venv 存根会在子进程里再开控制台。**
+   `.venv\Scripts\python.exe` 只是个 47 KB 的 **trampoline**，它会再用
+   `CREATE_NEW_CONSOLE` 拉起真正的解释器 —— 实测：用 `DETACHED_PROCESS` 启动这个存根，
+   **存根自己没有控制台，但它 re-exec 出来的真正解释器有**（conhost 数 = 1）。
+   所以 `DETACHED_PROCESS` 挡不住。
+2. **`git` 子进程也会拿到一个新控制台。**
+   `app/core/storage/path_policy.py::shared_data_roots()` 每个进程跑一次
+   `git rev-parse`；父进程（更新子进程）没有控制台时，Windows 会给这个控制台程序
+   **新分配**一个控制台 → 默认终端是 Windows Terminal → 可见窗口。
+
+### 修法
+1. `app/web/main.py` 新增 `_update_child_interpreter()`：更新子进程改用
+   **`sys._base_executable`**（真正的解释器）+ 显式补 `VIRTUAL_ENV` 与
+   `PYTHONPATH=<venv>\Lib\site-packages`。实测该组合能正常 `import duckdb, pydantic, app`，
+   且 `DETACHED_PROCESS` 下 **conhost 数 = 0**。`_auto_update_command()` 因此多返回一份
+   `extra_env`，由 `Popen(env={**os.environ, **extra_env})` 带上。
+2. `path_policy.py` 的 `git rev-parse` 加 `creationflags=DETACHED_PROCESS`
+   （它只要 stdout，根本不需要控制台）。
+3. 新增两条**结构性**回归：
+   - `test_all_subprocess_spawns_suppress_console`：AST 扫 `app/` 下每一处
+     `subprocess.run/Popen`，**必须带 `creationflags`**（否则父进程无控制台时会弹窗）；
+   - `test_git_spawn_uses_detached_process`：钉住 git 那处必须是 `DETACHED_PROCESS`。
+
+### 验证
+- 单元：`test_auto_update_child_watchdog.py`（9 passed，含"必须用真实解释器"+“非 venv 时保持原样"）
+  与 `test_no_unbounded_waits.py`（5 passed，含 AST 扫描）。
+- 生产：重启服务 → 13:39:03 启动触发的更新子进程（进程表确认解释器已是
+  `...\uv\python\cpython-3.12...\python.exe`）→ **7 分钟 25ms 采样只看到用户自己那个
+  `cmd 'Value Dashboard'` 窗口，没有任何 Terminal 窗口、没有 git 控制台**。
+
+### 教训（写进 KB §61）
+> 在"默认终端 = Windows Terminal"的机器上，**任何**控制台子进程都可能变成可见窗口，
+> 而 `DETACHED_PROCESS` 只能管住**直接子进程**：如果它是 uv 的 venv 存根，
+> 存根 re-exec 出来的真解释器照样会开控制台 —— 必须直接用 `sys._base_executable`。

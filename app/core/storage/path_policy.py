@@ -223,6 +223,15 @@ def shared_data_roots() -> set[Path]:
             cwd=str(_PROJECT_ROOT),
             capture_output=True,
             text=True,
+            # 2026-12-04（reports/203 §6）：**必须不带控制台**。
+            # `git` 是控制台子系统程序；当父进程没有控制台时（更新子进程就是
+            # 用 DETACHED_PROCESS 起的），Windows 会给它**新分配一个控制台** ——
+            # 而本机默认终端应用是 Windows Terminal，于是屏幕上多出一个可见的
+            # "Terminal" 窗口（实测 13:27:46 更新启动的同一秒出现
+            # `CASCADIA_HOSTING_WINDOW_CLASS title='Terminal'` + 属主为 `git`
+            # 的 PseudoConsoleWindow）。这里只要 stdout，用 DETACHED_PROCESS
+            # 就完全不分配控制台。
+            creationflags=(subprocess.DETACHED_PROCESS if os.name == "nt" else 0),
             # 必须显式 UTF-8：Windows 默认按 cp936 解码，中文路径会变成
             # 「鎺屾帶缁忔祹」这类 mojibake，导致路径比对永远不相等。
             encoding="utf-8",

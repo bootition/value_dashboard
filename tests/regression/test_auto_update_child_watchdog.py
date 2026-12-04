@@ -295,3 +295,59 @@ def test_scheduler_does_not_hold_spawn_lock_while_child_runs(
         web_main._auto_update_scheduler_loop(object(), object())  # type: ignore[arg-type]
 
     assert observed == [False], "调度器不许持 spawn 锁调用子进程（会把 wait() 一起包住）"
+
+
+# ── 更新子进程不许经 venv trampoline 启动（2026-12-04，reports/203 §6）──────
+# uv 生成的 `.venv\Scripts\python.exe` 是 47 KB 的 trampoline 存根，它会
+# CREATE_NEW_CONSOLE 再拉起真正的解释器 → 子进程拿到新控制台 → 本机默认终端是
+# Windows Terminal → 屏幕上多出一个可见的 Terminal 窗口（实测 13:22:26）。
+
+
+def test_update_child_uses_base_interpreter_not_venv_stub(monkeypatch) -> None:
+    """在 venv 里必须用 `sys._base_executable` + 补 PYTHONPATH，而不是 sys.executable。"""
+    import sys as _sys
+    from pathlib import Path as _Path
+
+    from app.web import main as web_main
+
+    fake_base = _Path(_sys.executable)  # 一定存在的可执行文件
+    monkeypatch.setattr(_sys, "_base_executable", str(fake_base), raising=False)
+    monkeypatch.setattr(_sys, "prefix", str(_Path(_sys.executable).parent), raising=False)
+    monkeypatch.setattr(_sys, "base_prefix", "C:/definitely/not/the/same", raising=False)
+    monkeypatch.setattr(web_main, "is_frozen_runtime", lambda: False)
+
+    interpreter, env = web_main._update_child_interpreter()
+
+    assert interpreter == str(fake_base), "必须用真实解释器，不能是 venv 存根"
+    assert env.get("VIRTUAL_ENV"), "必须把 venv 前缀传给子进程"
+    # PYTHONPATH 只在 venv 真有 site-packages 时才补（本仓库的 venv 有）
+    site = _Path(_sys.prefix) / "Lib" / "site-packages"
+    if site.is_dir():
+        assert "site-packages" in env.get("PYTHONPATH", "")
+
+
+def test_update_child_keeps_sys_executable_when_not_in_venv(monkeypatch) -> None:
+    """不在 venv 里（或 frozen）时保持原样，别把解释器换成别的东西。"""
+    import sys as _sys
+
+    from app.web import main as web_main
+
+    monkeypatch.setattr(_sys, "prefix", "X:/same", raising=False)
+    monkeypatch.setattr(_sys, "base_prefix", "X:/same", raising=False)
+    monkeypatch.setattr(web_main, "is_frozen_runtime", lambda: False)
+
+    interpreter, env = web_main._update_child_interpreter()
+
+    assert interpreter == _sys.executable
+    assert env == {}
+
+
+def test_auto_update_command_returns_extra_env() -> None:
+    """`_auto_update_command()` 必须把额外环境变量带出来给 Popen 用。"""
+    from app.web import main as web_main
+
+    cmd, project_root, extra_env = web_main._auto_update_command()
+
+    assert cmd[1:4] == ["-m", "app.cli.main", "data"]
+    assert isinstance(extra_env, dict)
+    assert project_root.is_dir()
