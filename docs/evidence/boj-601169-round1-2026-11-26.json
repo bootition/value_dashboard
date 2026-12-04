@@ -1,0 +1,328 @@
+{
+  "stock": {
+    "code": "601169",
+    "hk_code": null,
+    "name": "北京银行"
+  },
+  "round": 1,
+  "generated_at": "2026-11-26",
+  "quote_date": "2026-11-25",
+  "financial_date": "2026-09-30",
+  "facts": {
+    "price": {
+      "last_close": 6.16,
+      "market_cap_cny_yi": 1294.0,
+      "total_shares_yi": 211.43,
+      "no_h_share": true
+    },
+    "published": {
+      "pe_ttm": 6.05,
+      "pb": 0.3,
+      "roe_pct": 5.23,
+      "div_yield_pct": 4.54
+    },
+    "calibrated": {
+      "bps_published": 17.843,
+      "perp_bond_est_cny_yi": 780.0,
+      "bps_common": 14.154,
+      "pb_common": 0.435,
+      "pb_understatement_pct": 45.0,
+      "note": "PB 0.300 的分母含 780 亿永续债；剔除后普通股 BPS 14.16、真实 PB 0.432，比公开口径高 44%"
+    },
+    "ttm": {
+      "revenue_yi": 712.6,
+      "parent_np_yi": 213.7,
+      "deducted_yi": 215.6,
+      "eps": 1.0108,
+      "revenue_yoy_pct": 2.01,
+      "parent_np_yoy_pct": -19.01
+    },
+    "equity": {
+      "y2025_end_yi": 3772.6,
+      "y2026q3_yi": 4311.5,
+      "total_assets_2025_yi": 49382.7
+    }
+  },
+  "checks": {
+    "three_premises_overturned": {
+      "1_pb_is_fake": {
+        "bps_four_calibers": {
+          "implied_by_pb_0_300": 20.4,
+          "published_y2025": 17.843,
+          "common_ex_perp": 14.154,
+          "sellside_pb_0_46": 13.24
+        },
+        "impossible_one": "BPS 20.40 需归母权益 4,313 亿；2025 末仅 3,773 亿（上限 17.845），2026Q3 推算仅 18.62 —— 任何时点都到不了 20.40",
+        "correct_one": "13.24 才是唯一算对的：卖方「按归母普通股净利算分红率 30%」→ 普通股净利 225.5 亿 → 永续利息 37.8 亿 → 2024 末普通股 BPS (3547-780)/211.43 = 13.09 ≈ 13.24",
+        "verdict": "真实普通股 PB = 6.16/14.15 = 0.435，比公开口径 0.300 高 45%",
+        "false_validation": "PE 6.05 x ROE 5.23% ≈ 0.316 ≈ 0.300 看起来完美，但三数同源于约 4,090-4,310 亿的错误权益分母 —— 同错，不是互证"
+      },
+      "2_cet1_is_fake": {
+        "gap_math": {
+          "needed_core_tier1_cny_yi": 705,
+          "internal_generation_cny_yi": 114,
+          "gap_cny_yi": 591,
+          "gap_as_pct_of_common_equity": 20,
+          "gap_as_multiple_of_2026e_np": 2.4
+        },
+        "shares_unchanged": "股本 211.430 亿分毫未变 → 定增/配股/可转债转股全部物理排除",
+        "only_consistent_solution": "永续债 780 亿 ÷ RWA 36,100 亿 = 1.99pp；10.58% - 1.99% = 8.59% = 与 1H25 核心一级完全相等",
+        "three_independent_proofs": [
+          "EPS 差 0.950-0.780 = 0.17 元 x 211.43 = 35.9 亿利息",
+          "卖方分红率 30% 反推 37.8 亿",
+          "AT1 缺口 719 亿"
+        ],
+        "verdict": "10.58% 是「一级资本充足率（含永续债）」被当成「核心一级」；真实核心一级 8.95%(2024末) -> 8.59%(1H25) -> 8.59%(2026H1) -> 约 8.5%(9M26)，两年原地踏步",
+        "consequences": [
+          "8.6% 对 4.9 万亿资产是约束性紧约束",
+          "+17% 扩表不可持续，g 被钉在 3-4%",
+          "35.6% 分红率依赖「停止扩表」",
+          "AT1 已用到 RWA 的 2.0% → 再融资只能靠普通股，摊薄风险被推迟而非消失"
+        ],
+        "q3_56bp_drop_explained": "RWA 从 36,100 增至约 38,800（+7.3%，Q3 季末信贷冲量）→ 是分母增长，不是资本损失"
+      },
+      "3_h2_2025_not_onetime": {
+        "h2_25_parent_np_cny_yi": -9.78,
+        "h2_24_parent_np_cny_yi": 53.23,
+        "delta_cny_yi": -63.01,
+        "delta_pct": -118.4,
+        "h2_25_revenue_change": "约 +2%（基本持平）",
+        "pretax_gap_cny_yi": -84,
+        "impairment_over_provision_explains_pct": ">93%",
+        "provision_actually_added_cny_yi": 13.7,
+        "written_off_permanently_cny_yi": 70,
+        "written_off_pct_of_impairment": 84,
+        "per_share_pct_of_price": 5.4,
+        "verdict": "把核销当「一次性」= 把 84% 的永久损失记成临时费用。即使 100% 一次性，也只是「止血」不是「修复」——70 亿净资产永久消失，且 2024 年 263 亿的「峰」本身就是靠 209% 拨备覆盖率撑着的"
+      }
+    },
+    "bank_quality_only_two_periods": [
+      {
+        "period": "2026-06-30",
+        "npl_pct": 1.3,
+        "provision_coverage_pct": 199.59,
+        "core_tier1_ratio": 10.583664059123
+      },
+      {
+        "period": "2026-09-30",
+        "npl_pct": 1.29,
+        "provision_coverage_pct": 200.59,
+        "core_tier1_ratio": 10.016894141145
+      }
+    ],
+    "auditor_corrected_me": {
+      "1": {
+        "mine": "T3 中位 3.80",
+        "auditor": 3.65,
+        "why": "8 样本取第 4、5 位均值：3.50/3.50/3.60/3.60/3.70/3.90/4.05/4.20 -> 3.65；我高估 0.15 元（+4.1%）"
+      },
+      "2": {
+        "mine": "「2026 单季逐季下滑」是恶化信号",
+        "auditor": "是季节性，此盲点必须撤回",
+        "why": "2025 单季 76.72->73.81->60.11（-3.8%/-18.6%）与 2026 的 80.98->78.02->64.49（-3.7%/-17.3%）路径几乎重合；同比 +5.6%/+5.7%/+7.3% 逐季加速"
+      },
+      "3": {
+        "mine": "未提",
+        "auditor": "8 人把 T1 定在公允价附近（4.975 vs 中枢 5.05，折让仅 1.5%）却判 V3 —— 判决与定价自相矛盾",
+        "why": "V3 的正确 T1 应是公允价的 0.80-0.85 倍（4.0-4.3）"
+      }
+    },
+    "eight_blindspots": {
+      "1_writedown_as_onetime": {
+        "verdict": "真盲点，7/8 中招（格林布拉特部分豁免）",
+        "data": "84 亿计提里仅 13.7 亿回补，70 亿（84%）永久损失"
+      },
+      "2_value_of_retained_earnings": {
+        "verdict": "真盲点，8/8 全中",
+        "data": "边际 PB 0.36；当前 PB_c 0.43；ROE/r 0.55 → 每留存 1 元毁灭 45-64% 价值；2025 留存 105.6 亿 → 市值损失 47-68 亿"
+      },
+      "3_sequential_decline": {
+        "verdict": "伪盲点，必须撤回",
+        "data": "季节性；同比 +5.6/+5.7/+7.3% 加速"
+      },
+      "4_perpetual_bond": {
+        "verdict": "真盲点，8/8 全中，最大金额错误",
+        "data": "利息 36-38 亿/年；本金约 780 亿；BPS 17.845 vs 14.16（虚高 26%）；PB 0.300 -> 0.432"
+      },
+      "5_scale_diseconomy": {
+        "verdict": "真盲点，8/8 全中",
+        "data": "营收/总资产 1.656%->1.443%（-12.9%）；ROA 0.624%->0.433%（-30.6%）；信用成本/归母 71%->88.5%；2025 新增 7,191 亿资产的边际 ROA = -0.87%"
+      },
+      "6_sellside_bps": {
+        "verdict": "真盲点，但方向被我搞反",
+        "data": "13.24 才是唯一算对的；20.40 物理不可能；8 人选择相信 0.30、把唯一正确答案当噪音扔掉"
+      },
+      "7a_false_validation": {
+        "verdict": "追加",
+        "data": "三数同源于约 4,090-4,310 亿错误分母，同错不是互证"
+      },
+      "7b_199bp_is_the_answer": {
+        "verdict": "追加",
+        "data": "780/36,100 = 1.99pp；7 人在找外部资本，资本就写在缺口这个数里"
+      },
+      "7c_nobody_reverse_engineered_credit_cost": {
+        "verdict": "追加",
+        "data": "141.9 亿年化 189.2 亿 ÷ 贷款 2.70 万亿 = 0.70%，吃掉归母 88.5%"
+      }
+    },
+    "stress_test": {
+      "loan_book_est_cny_yi": 27000,
+      "stress_npl_pct": 3.0,
+      "stress_npl_cny_yi": 810,
+      "stress_coverage_target_pct": 130,
+      "provision_needed_cny_yi": 1053,
+      "provision_now_cny_yi": 698,
+      "provision_gap_cny_yi": 355,
+      "provision_gap_after_tax_cny_yi": 266,
+      "post_stress_common_equity_cny_yi": 2891,
+      "post_stress_bps_common": 13.67,
+      "post_stress_cet1_pct": 7.69,
+      "cet1_breach": "跌破 8.5% → 强制再融资（摊薄）",
+      "three_models": {
+        "gordon": {
+          "pb": 0.071,
+          "px": 0.98,
+          "note": "ROE 3.5% ≈ g 3%，分子趋零，公式失效"
+        },
+        "ddm_consistent": {
+          "pb": 0.155,
+          "px": 2.12
+        },
+        "no_growth_100payout": {
+          "pb": 0.35,
+          "px": 4.79,
+          "note": "上限，须管理层真停下来"
+        }
+      },
+      "auditor_pick": {
+        "pb": 0.2,
+        "px": 2.73,
+        "range_px": "2.1 - 3.4"
+      },
+      "current_vs_stress": "现价 6.12 = 压力中枢的 2.24 倍；若压力兑现下行约 -55%",
+      "auditor_quote": "现价隐含三个条件同时成立：真实不良永不超 1.5%、4Q25 永不重演、永续债永远能续发 —— 这不是安全边际，是三点同时成立的连乘概率"
+    },
+    "data_gaps": {
+      "库内缺什么": [
+        "不良率/拨备/资本充足率年度历史 —— 只有 2026H1 与 2026Q3 两期（决定性）",
+        "NIM —— 只有 2024 年日均 1.47% 一期（极高）",
+        "资本补充公告 —— 完全没有（极高）",
+        "永续债余额与票息 —— 只能三路反推（极高）",
+        "贷款余额/核销规模/减值准备变动表（高）",
+        "卖方一致预期 —— analyst_forecast_snapshot 对 601169 为 0 行（中）"
+      ],
+      "web 补到什么": [
+        "1H25：NPL 1.30%、关注 1.5%、逾期 1.53%、拨备 195.7%、核心一级 8.59%",
+        "2024：NPL 1.31%、关注 1.79%、逾期 1.62%、拨备 209%、核心一级 8.95%、日均 NIM 1.47%",
+        "1H25 规模：总资产 +20.3%、贷款 +10.5%、金融投资 +30.8%、存款 +13.3%",
+        "中收 +20.4%；零售 AUM 1.30 万亿",
+        "2024 分红率 30%、股息率 5.3%",
+        "卖方 2025 预测 +2.14% 被实际 -23.7% 证伪，误差 26pp；2026 年 0 份"
+      ],
+      "仍缺什么": [
+        "2026Q4 单季（最高，决定 90% 的方差）",
+        "真实不良率（决定性，且不可修复 —— 它是「认定」出来的不是「观测」出来的）",
+        "2026 关注率/逾期率（高，70 亿核销是否终止的唯一先行指标）",
+        "永续债精确余额（高，正负 15% 会让 PB_c 在 0.40-0.47 间浮动）",
+        "84 亿计提中「核销 vs 转出 vs 模型调整」的拆分（中高）"
+      ]
+    },
+    "process_note": {
+      "count_gate": "第一轮 workflow 返回 4/8（缺芒格、李录、马克斯、格林布拉特）。没有继续往下走，先核对磁盘确认 8 份 .md 全部落盘（12-16KB），再用更小扁平 schema 重跑那 4 位 —— try 1 全部成功",
+      "confirms": "佐证 I-SCHEMAENUM：失败与内容无关，与 schema 复杂度有关",
+      "taxonomy_builtin": "术语表 v1 直接内置在任务书里，8 位大师被要求明确自报 V1/V2/V3/V4",
+      "auditor_verified_my_math": "核验官被要求复核我算的中位数 —— 查出 T3 错误（3.80 -> 3.65）",
+      "data_scarcity_frontload": "任务书开头即写明「研报 2 份且 15 个月未更新、2026 年 0 份、无一致预期、资产质量只有 2 期」"
+    }
+  },
+  "normalization": {
+    "verdicts": {
+      "V1": 0,
+      "V2": 0,
+      "V3": 8,
+      "V4": 0,
+      "detail": {
+        "buffett": "V3 4.90/4.20/3.50",
+        "fisher": "V3 5.00/4.60/4.20",
+        "duanyongping": "V3 4.85/4.15/3.50",
+        "sleep": "V3 5.00/4.30/3.60",
+        "munger": "V3 5.35/4.65/4.05",
+        "lilu": "V3 4.90/4.20/3.60",
+        "marks": "V3 5.00/4.40/3.90",
+        "greenblatt": "V3 4.95/4.35/3.70"
+      }
+    },
+    "medians": {
+      "t1": 4.975,
+      "t2": 4.325,
+      "t3": 3.65,
+      "iv": 5.55,
+      "note": "T3 我初算 3.80 是错的，核验官更正为 3.65"
+    },
+    "pseudo_consensus": "用同一套 PB-ROE 反解，T1 4.975/T2 4.325/T3 3.65 精确对应 r = 11.0%/12.2%/13.9% 的等距折现率阶梯 —— 八人不是八套模型，是一套 PB-ROE 公式加八个 r 旋钮。结论对，过程全错",
+    "three_anchors": {
+      "pb_roe_caliber_B": {
+        "r9": 5.88,
+        "r10": 5.04,
+        "r11": 4.41,
+        "implied_r_at_612_pct": 8.76
+      },
+      "pb_roe_caliber_A_8masters": {
+        "r9": 6.63,
+        "r10": 5.68,
+        "r11": 4.97,
+        "implied_r_at_612_pct": 9.5
+      },
+      "normalized_earnings": {
+        "weighted_eps_common": 0.966,
+        "pe": 5.35,
+        "px": 5.17
+      },
+      "dividend": {
+        "sustainable_dps": 0.3,
+        "at_6pct": 5.0,
+        "at_6_5pct": 4.62,
+        "at_7pct": 4.29
+      }
+    },
+    "composite": "35% x 5.04 + 40% x 5.17 + 25% x 4.62 = 5.05 元",
+    "central_value": 5.05,
+    "fair_range": "4.40 - 6.05",
+    "current_premium_pct": 21,
+    "buy_zones": {
+      "A1": {
+        "px": 4.4,
+        "pb_common": 0.311,
+        "div_yield_pct": 6.82,
+        "pe_common": 4.5,
+        "position_pct": 2,
+        "trigger": "4Q26 归母 >= +20 亿 + FY26 归母 >= 240 亿 + 拨备覆盖率 >= 190% + 不良率 <= 1.35% + 真实核心一级 >= 8.5%（用 10.58% 自减 AT1 缺口复算）"
+      },
+      "A2": {
+        "px": 3.9,
+        "pb_common": 0.276,
+        "div_yield_pct": 7.69,
+        "pe_common": 4.0,
+        "position_pct": 2,
+        "trigger": "A1 已成交 + 单季信用减值同比首次转负 + 年化信用成本降到 <= 0.60% + 关注率 <= 1.70%"
+      },
+      "A3": {
+        "px": 3.4,
+        "pb_common": 0.24,
+        "div_yield_pct": 8.82,
+        "pe_common": 3.5,
+        "position_pct": 2,
+        "trigger": "连续两季普通股 ROE >= 6.0% + 分红率 >= 33% 且 DPS >= 0.28 + 现价对压力中枢 2.7 溢价 <= 26%"
+      },
+      "cap_pct": 6.0,
+      "sector_cap_pct": 15.0
+    },
+    "veto_items": [
+      "股本 > 211.43 亿（定增/配股/转股）→ 摊薄重算",
+      "永续债余额继续膨胀（AT1 > 2.2% RWA）→ 核心一级仍在失血",
+      "分红下调至 < 0.22 元 → 股息锚失效",
+      "关注率 > 2.0% 或逾期率 > 1.8% → 70 亿核销不是终点"
+    ],
+    "vs_masters": "核验官 A1 4.40 比 8 人 T1 中位 4.975 低 11.6%；分歧本质不是估值而是定义 —— 8 人把 T1 当「公允价」，核验官把 T1 当「买点」"
+  }
+}
