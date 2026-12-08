@@ -942,6 +942,83 @@ def _target_date_price_coverage(
     }
 
 
+def _target_date_raw_gap_codes(
+    owner: Any, target_date: str,
+) -> list[str] | None:
+    """目标日仍**没有 raw** 的上市股票代码（与覆盖率同一条分母：``is_listed``）。
+
+    ``None`` = 测不了（离线假 owner）；异常向上抛，由调用方按"判据不可靠 → 跑整轮"
+    处理。这是 :func:`_retry_only_evidence` 第 3 条的**兜底档**用的：覆盖率不到
+    95% 时，只有这些缺口股票**全部**已经在 `retry_list` 里，本轮"只做重试"才等价于
+    把差值交给重试队列；否则仍然跑整轮。
+    """
+    duck = getattr(owner, "duck", None)
+    read_query = getattr(duck, "read_query", None)
+    if not callable(read_query):
+        return None
+    rows = read_query(
+        """SELECT stock.stock_code
+           FROM stock_meta stock
+           WHERE stock.is_listed IS TRUE
+             AND NOT EXISTS (
+                 SELECT 1 FROM price_daily_raw raw
+                 WHERE raw.stock_code = stock.stock_code
+                   AND raw.trade_date = CAST(? AS DATE)
+             )
+           ORDER BY stock.stock_code""",
+        [target_date],
+    )
+    return [
+        str(row["stock_code"])
+        for row in (rows or [])
+        if row.get("stock_code")
+    ]
+
+
+def _retry_queued_price_gap(
+    owner: Any,
+    target_date: str,
+    coverage: dict[str, Any],
+    latest_local: str | None,
+    *,
+    logger: logging.Logger,
+) -> list[str] | None:
+    """覆盖率 <95% 的那一档：目标日缺口是否**全部**已由 `retry_list` 兜底。
+
+    成立条件（全部满足才返回缺口代码，否则 ``None``）：
+
+    1. 本地价格水位 ``MAX(raw.trade_date)`` 已达目标日（旧判据的口径）；
+    2. 缺口代码数 == 覆盖率里的 ``listed_codes - raw_codes``（两次查询对得上，
+       防止测到一半/口径漂移时把"看不到缺口"当成"没有缺口"）；
+    3. 这些代码**全部**已进 `retry_list` 且错误种类可重试 —— 判据复用
+       :func:`retryable_failure_codes`（白名单 ``source_unavailable``/``deadline``
+       的唯一实现），不在本模块重写。
+
+    这正是 2026-12-08 复审 P1-4 要补回的那批轮次：旧判据 ``MAX(raw)>=target``
+    会放行、而纯 95% 覆盖率判据会误杀；此时整轮重跑 5,575 只并不能比"重试队列
+    里那几只"多做什么。任何查询异常/口径不符一律返回 ``None``（跑整轮）。
+    """
+    if latest_local is None or latest_local < target_date:
+        return None
+    expected_gap = int(coverage.get("listed_codes") or 0) - int(
+        coverage.get("raw_codes") or 0
+    )
+    if expected_gap <= 0:
+        return None
+    try:
+        gap_codes = _target_date_raw_gap_codes(owner, target_date)
+    except Exception as error:  # noqa: BLE001 - 判据不可靠就退回完整流程
+        logger.warning("retry-only 判据读取目标日 raw 缺口失败，按正常路径执行: %s", error)
+        return None
+    if gap_codes is None or len(gap_codes) != expected_gap:
+        return None
+    queued = retryable_failure_codes(
+        getattr(owner, "sqlite", None), gap_codes,
+        data_type="price_daily", logger=logger,
+    )
+    return gap_codes if set(gap_codes) <= queued else None
+
+
 def _low_freq_domains_due(owner: Any, *, logger: logging.Logger) -> list[str]:
     """返回**本轮确有工作要做**的低频域步骤名（空列表 = 都没到期）。
 
@@ -986,26 +1063,38 @@ def _retry_only_evidence(
 
     1. ``check_report["retry_tasks"]`` 非空 —— 确实有到期重试；
     2. ``check_report["new_trading_days"]`` 为空 —— 没有新交易日，价格窗口没前进；
-    3. **目标日价格覆盖率已达门槛**（:data:`RETRY_ONLY_PRICE_COVERAGE_MIN`，与
-       ``auto_update_due_reason`` 同一个 95% 口径）—— raw 覆盖率没到位，说明
-       `auto_update_due_reason()` 会返回 `"raw"`，也就是"还有真抓取工作"要做；
-       raw 到位时那个判据只会返回 `""`（今天齐了）或 `"qfq"`（只等源侧发布 qfq，
-       本轮再跑一遍整轮也一分钟都提前不了），两种都不是"真实工作"。
-       ⚠️ 所以这里卡的是 **raw** 覆盖率；``qfq_ratio`` 只记进证据供复盘，不参与
-       放行——把它也卡到 95% 会让"源侧当天不发 qfq"的那几个小时里每一轮重试都
-       重新变成 44–57 分钟整轮（reports/197 §3 与 reports/200 §7 的现场）。
+    3. **本轮没有"除重试之外的真抓取工作"**（见下），且
+       :data:`RETRY_ONLY_PRICE_COVERAGE_MIN`（95%，与 ``auto_update_due_reason``
+       同一个口径）的 raw 覆盖率**达标**，或者覆盖率虽 <95%、但目标日缺口
+       **全部已在 `retry_list`**（见 :func:`_retry_queued_price_gap`）——
+       ``qfq_ratio`` 只记进证据供复盘，不参与放行（把它也卡到 95% 会让"源侧当天
+       不发 qfq"的那几个小时里每一轮重试都变回 44–57 分钟整轮）；
     4. **各低频域都没到期** —— 见 :func:`_low_freq_domains_due`。
 
-    2026-12-08 改造（生产实测）：旧第 3 条要求 ``latest_local_price_date``
-    （= raw 的 ``MAX(trade_date)``）已达到目标交易日，于是"5,575 只里就缺 1 只"
-    同样判为不成立 → 又跑一整轮 44–57 分钟。判据的本质是"**有没有除重试之外的
-    真实工作**"，不是"覆盖率是否 100%"：95% 门槛之外剩下的零头，正是重试队列
-    要补的那几只。所以第 3 条改成覆盖率，门槛直接复用门禁的 95%。
+    2026-12-08 复审 P1-4 的**判据边界**（选 (b)：保住 95% 覆盖率门槛，不恢复
+    旧判据 ``MAX(raw) >= target``）：
+
+    * 旧判据只看 ``MAX(price_daily_raw.trade_date)``——"有一只股票到了目标日"就
+      成立，几乎恒真；95% 覆盖率是它的**真子集**，单靠覆盖率会让一部分旧轮次
+      从快路径退回整轮。这一点原注释（"5,575 只里缺 1 只同样判为不成立"）与
+      代码事实相反，已改正；
+    * 所以第 3 条补一个兜底档：覆盖率 <95% 时，若本地水位已达目标日**且缺口
+      股票全部已在 `retry_list`**（错误种类可重试），本轮真实要做的仍然只有
+      重试 → 走快路径，把差值交给重试队列。缺口没有全部入队的轮次**仍然跑
+      整轮**（`test_low_price_coverage_keeps_the_full_round` 钉着这一档）。
+    * **快路径命中率（判据边界，不是估算）**：覆盖率 ≥95% 命中（12-08 现场
+      `raw=99.9%` 与 `raw=96%` 两档都在这一档，属"差几只"而非"缺一大片"）；
+      覆盖率 <95% 时只有"缺口全部在 retry_list"命中。因此命中集合仍是旧
+      ``MAX(raw)>=target`` 判据的**子集**，只补回"差值确实由重试队列兜底"的
+      轮次 —— 不存在"判据放宽导致漏跑该跑的整轮"：新交易日、低频域到期、
+      缺口无人负责这三种情况都仍然跑整轮。
 
     判据**不重新实现**任何既有口径（R1）：
     * 目标日 —— ``IncrementalUpdater._latest_expected_trading_date``（含"当天
       15:30 前用上一个已收盘交易日"的口径）；
     * 覆盖率 —— 目标日覆盖股票数 ÷ ``is_listed`` 只数；
+    * 缺口是否入队 —— ``update_parts/retry_tasks.retryable_failure_codes``
+      （可重试错误种类的唯一白名单实现）；
     * 低频域到期 —— ``IncrementalUpdater._refresh_due``。
 
     ``max_stocks > 0``（``--max-stocks`` 有界更新）**不算** retry-only：有界更新的
@@ -1032,22 +1121,42 @@ def _retry_only_evidence(
     target_date = str(target_date)[:10]
 
     coverage = _target_date_price_coverage(owner, target_date, logger=logger)
+    # 快路径命中率: 覆盖率 ≥95% 命中（2026-12-08 现场 raw=99.9% / 96% 两档都算
+    # "差几只"，都在这一档）；覆盖率 <95% 时只有"缺口全部已在 retry_list"命中。
+    # 命中集合仍是旧判据 MAX(raw)>=target 的安全子集 —— 不恢复"几乎恒真"那版。
+    queued_gap: list[str] | None = None
     if coverage is None:
         # 覆盖率测不了 → 保持改造前的判据（本地水位已达目标日）。证据 dict 也保持
         # 改造前的四个键（既有回归用例逐字断言过这个形状）。
         if latest_local is None or latest_local < target_date:
             return None
     elif coverage["raw_ratio"] < RETRY_ONLY_PRICE_COVERAGE_MIN:
+        # P1-4 兜底档：覆盖率 <95% 时，"缺口全部已在 retry_list" 的轮次仍可只做
+        # 重试（旧 MAX(raw)>=target 判据会放行、纯覆盖率判据会误杀的那批）。
+        queued_gap = _retry_queued_price_gap(
+            owner, target_date, coverage, latest_local, logger=logger,
+        )
+        if queued_gap is None:
+            logger.info(
+                "retry-only 判据不成立：目标日 %s 的价格覆盖率 raw=%.1f%% qfq=%.1f%%"
+                " < %.0f%%（上市 %d 只，缺口 %d 只未全部进入 retry_list）"
+                " → 还有真实抓取工作，跑整轮",
+                target_date,
+                coverage["raw_ratio"] * 100,
+                coverage["qfq_ratio"] * 100,
+                RETRY_ONLY_PRICE_COVERAGE_MIN * 100,
+                coverage["listed_codes"],
+                coverage["listed_codes"] - coverage["raw_codes"],
+            )
+            return None
         logger.info(
-            "retry-only 判据不成立：目标日 %s 的价格覆盖率 raw=%.1f%% qfq=%.1f%%"
-            " < %.0f%%（上市 %d 只）→ 还有真实抓取工作，跑整轮",
+            "retry-only 判据：目标日 %s 的覆盖率 raw=%.1f%% < %.0f%%，但缺口 %d 只"
+            "**全部已在 retry_list**（错误种类可重试）→ 本轮只做重试，差值交给重试队列",
             target_date,
             coverage["raw_ratio"] * 100,
-            coverage["qfq_ratio"] * 100,
             RETRY_ONLY_PRICE_COVERAGE_MIN * 100,
-            coverage["listed_codes"],
+            len(queued_gap),
         )
-        return None
 
     due_domains = _low_freq_domains_due(owner, logger=logger)
     if due_domains:
@@ -1065,6 +1174,13 @@ def _retry_only_evidence(
     }
     if coverage is not None:
         evidence["price_coverage"] = coverage
+    if queued_gap:
+        # 这一档的证据：覆盖率没到 95%，但缺口全部在重试队列（可复盘"为什么这轮
+        # 没跑整轮"）。
+        evidence["price_gap_in_retry_list"] = {
+            "gap_count": len(queued_gap),
+            "gap_codes": queued_gap[:20],
+        }
     logger.info(
         "retry-only 快路径生效：目标日 %s，到期重试 %d 个，覆盖率 %s，低频域均未到期",
         target_date,
