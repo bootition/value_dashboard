@@ -116,16 +116,26 @@ def _update_child_interpreter() -> tuple[str, dict[str, str]]:
     return base, env
 
 
-def _auto_update_command() -> tuple[list[str], Path, dict[str, str]]:
+def _auto_update_command(*, qfq_only: bool = False) -> tuple[list[str], Path, dict[str, str]]:
+    """更新子进程命令行（``qfq_only=True`` 时追加 ``--qfq-only``）。
+
+    2026-12-08：raw 已覆盖目标日、只差源侧 qfq 发布时，整轮会把 5,575 只的
+    raw **再重抓一遍**（≈18 分钟白烧）。``--qfq-only`` 让同一份 CLI/子进程骨架
+    只补 qfq：命令名 ``data auto-update run`` 与既有参数一个都不变，只多一个
+    默认关闭的开关（解析/透传失败时 CLI 自己回落整轮）。
+    """
     project_root = Path(__file__).resolve().parent.parent.parent
     if is_frozen_runtime():
-        return (
-            [sys.executable, "data", "auto-update", "run"],
-            Path(sys.executable).resolve().parent,
-            {},
-        )
-    interpreter, extra_env = _update_child_interpreter()
-    return [interpreter, "-m", "app.cli.main", "data", "auto-update", "run"], project_root, extra_env
+        cmd = [sys.executable, "data", "auto-update", "run"]
+        return_cwd: Path = Path(sys.executable).resolve().parent
+        return_env: dict[str, str] = {}
+    else:
+        interpreter, return_env = _update_child_interpreter()
+        cmd = [interpreter, "-m", "app.cli.main", "data", "auto-update", "run"]
+        return_cwd = project_root
+    if qfq_only:
+        cmd.append("--qfq-only")
+    return cmd, return_cwd, return_env
 
 
 _auto_update_child_lock = threading.Lock()
@@ -277,13 +287,19 @@ def _wait_auto_update_child(process: Any, *, pid: int) -> tuple[int, bool]:
         stop_beat.set()
 
 
-def run_auto_update_child(duck: DuckDBStore, sqlite: SQLiteStore) -> bool:
+def run_auto_update_child(
+    duck: DuckDBStore, sqlite: SQLiteStore, *, qfq_only: bool = False,
+) -> bool:
     """Launch the isolated auto-update child when no other update is running.
 
     Used by startup maintenance, the post-close scheduler and the trigger API.
     Returns False when another update already owns the lock or when this web
     process already has a child in flight. The in-process guard closes the gap
     between spawning the child and it acquiring the cross-process lock file.
+
+    ``qfq_only=True``（2026-12-08）：子进程带 ``--qfq-only``，本轮只补 qfq
+    （不重抓已 99.9% 达标的 raw、不跑股票全集/公告/ETF/指数估值等外围步骤）。
+    默认 False = 旧行为一字不变。
     """
     global _auto_update_child_active
 
@@ -304,9 +320,12 @@ def run_auto_update_child(duck: DuckDBStore, sqlite: SQLiteStore) -> bool:
     process: Any = None
     try:
         IncrementalUpdater(duck=duck, sqlite=sqlite)._reconcile_crashed_incremental_jobs()
-        cmd, project_root, extra_env = _auto_update_command()
+        cmd, project_root, extra_env = _auto_update_command(qfq_only=qfq_only)
         log_path = Path(os.environ.get("VD_LOG_DIR", "data/logs")) / "auto-update-child.log"
-        logger.info("启动自动更新子进程（PRD §7.3）...")
+        logger.info(
+            "启动自动更新子进程（PRD §7.3, mode=%s）...",
+            "qfq-only" if qfq_only else "full",
+        )
         try:
             # 打开前按大小轮转：该文件是子进程 stdout 的重定向目标，logging
             # handler 的计数看不到子进程的写入，只能用文件大小判断。
@@ -573,41 +592,60 @@ def auto_update_is_due(duck: DuckDBStore, sqlite: SQLiteStore) -> bool:
     return bool(auto_update_due_reason(duck, sqlite))
 
 
-def _should_run_startup_update(
+def _startup_update_mode(
     duck: DuckDBStore, sqlite: SQLiteStore, controller: Any,
-) -> bool:
-    """启动触发是否该起一轮更新子进程（2026-12-02，reports/200 §6）。
+) -> str:
+    """启动触发该起**哪一种**一轮：``"full"``（整轮）/ ``"qfq"``（只补 qfq）/ ``""``（不起）。
 
-    为什么需要这层：旧行为只要 ``enabled and not paused`` 就**无条件**
+    2026-12-02（reports/200 §6）：旧行为只要 ``enabled and not paused`` 就**无条件**
     ``run_auto_update_child()``。实测（12-02 10:00:57 为上线日志守护重启 →
     10:01:54 立刻起了一轮）那一轮白跑 **13.9 分钟**：`价格更新完成: 成功 2,
     失败 0`，增量检查只发现 2 只过期，其余时间全花在外围全流程（5,582 只股票
     全集、上市元数据、CSRC 行业、公告、ETF、指数估值、指标重算）。
 
+    2026-12-08：原因 ``"qfq"``（raw 已覆盖目标日、只差源侧 qfq 发布）**不再等**，
+    而是起一轮 ``--qfq-only`` 子进程 —— 不重抓**已达标**的 raw、只重算受影响
+    股票的指标（raw 真有缺口或血缘缺失的股票它照样补 raw，见
+    ``prices_step.fetch_one``）。旧做法"整轮"会把已 99.9% 达标的 raw 再重抓一遍
+    （≈18 分钟白烧）。
+
     决策（判据一个都不在这里复制，全部来自 :func:`auto_update_due_reason`）：
 
-    * 关闭或暂停 → ``False``（连判据都不问）；
-    * 原因 ``""``（今天已经更新完）→ ``False``；
-    * 原因 ``"qfq"``（raw 已齐、只差源侧 qfq 发布）→ ``False`` —— 此时起整轮
-      只会重抓 5,430 只 raw+qfq，qfq 覆盖率一分不涨；交给调度器按退避重试；
-    * 其余（``"raw"`` 没抓够 / ``"retry"`` 有到期重试）→ ``True``；
-    * **判据自身抛异常 → ``True``**：宁可多跑一轮，也绝不因为判据出错而不再更新。
+    * 关闭或暂停 → ``""``（连判据都不问）；
+    * 原因 ``""``（今天已经更新完）→ ``""``；
+    * 原因 ``"qfq"``（raw 已齐、只差源侧 qfq）→ ``"qfq"``（起 qfq-only 子进程）；
+    * 其余（``"raw"`` 没抓够 / ``"retry"`` 有到期重试）→ ``"full"``；
+    * **判据自身抛异常 → ``"full"``**：宁可多跑一轮，也绝不因为判据出错而不再更新。
     """
     try:
         status = controller.status()
         if not status.get("enabled") or status.get("paused"):
-            return False
+            return ""
         reason = auto_update_due_reason(duck, sqlite)
         if reason == "qfq":
             logger.info(
-                "启动触发：raw 已覆盖目标日、qfq 未发布（源侧滞后）→ 本轮不起整轮，"
-                "交给调度器按退避重试"
+                "启动触发：raw 已覆盖目标日、qfq 未发布（源侧滞后）→ 只起一轮 qfq-only"
+                "补采（不重抓 raw、不跑外围步骤）"
             )
-            return False
-        return bool(reason)
+            return "qfq"
+        return "full" if reason else ""
     except Exception as error:  # noqa: BLE001 - 判据出错不许把启动更新也关掉
         logger.warning("启动更新到期判据失败，回落到旧行为(跑一轮): %s", error)
-        return True
+        return "full"
+
+
+def _should_run_startup_update(
+    duck: DuckDBStore, sqlite: SQLiteStore, controller: Any,
+) -> bool:
+    """兼容壳：启动触发是否该起**整轮**（= ``_startup_update_mode() == "full"``）。
+
+    2026-12-08 起，启动触发的**唯一决策**是 :func:`_startup_update_mode`
+    （``"full"`` / ``"qfq"`` / ``""``）。本函数只为既有调用点与回归保留旧语义：
+    原因 ``"qfq"`` 返回 ``False`` —— 它现在**不等于**"不起子进程"，而是"不起
+    整轮"，那一档改由 ``run_auto_update_child(..., qfq_only=True)`` 起 qfq-only
+    补采。**新代码请直接调 `_startup_update_mode()`**，否则会漏掉 qfq-only 那一档。
+    """
+    return _startup_update_mode(duck, sqlite, controller) == "full"
 
 
 _AUTO_UPDATE_SCHEDULER_INTERVAL_SECONDS = 300
@@ -621,8 +659,15 @@ _AUTO_UPDATE_SCHEDULER_INTERVAL_SECONDS = 300
 # 的 CLI、AutoUpdateController.run_once 与 update_parts/flow 的步骤编排 —— 不属于
 # "一小段"。故选**退避路线**：reason == "qfq" 时本轮不跑整轮，按
 # 15 → 30 → 60 分钟递增退避再重试源侧（固定 15 分钟没用：一轮整轮就要 45 分钟，
-# 退避永远咬不住）。退避上限 60 分钟，保证 qfq 源侧一旦发布，最多一小时内就有一轮
-# 整轮去把它抓回来；下一交易日的 "raw" 轮还会无条件再补一次。
+# 退避永远咬不住）。退避上限 60 分钟，保证 qfq 源侧一旦发布，最多一小时内就有
+# 一轮去把它抓回来；下一交易日的 "raw" 轮还会无条件再补一次。
+#
+# 2026-12-08：退避保持不变，但**放行的那一轮改成 `--qfq-only`**（CLI 已支持：
+# 不重抓**已达标**的 raw + 只重算受影响股票的指标，外围步骤一个都不跑）。于是
+# "补 qfq"不再需要一整轮 45 分钟去重抓 5,430 只 raw+qfq —— 少一半请求、raw 零
+# 重复写入（raw 真有缺口/血缘缺失的股票它照样补 raw，见 prices_step.fetch_one）。
+# 补采自身失败（CLI 解析/透传失败）时 CLI 会回落整轮并打 WARNING，绝不让
+# qfq 补不上。
 _AUTO_UPDATE_QFQ_ONLY_BACKOFF_SECONDS = 900
 _AUTO_UPDATE_QFQ_ONLY_BACKOFF_MAX_SECONDS = 3600
 _auto_update_qfq_backoff_until = 0.0
@@ -654,14 +699,17 @@ def _auto_update_scheduler_loop(duck: DuckDBStore, sqlite: SQLiteStore) -> None:
                     continue
                 logger.warning(
                     "qfq 未发布（raw 已覆盖目标日，源侧未发布）：等待源侧；"
-                    "放行一轮整轮去重试源侧（当前退避 %d 分钟）",
+                    "放行一轮 **qfq-only** 补采（只补 qfq，不重抓 raw；当前退避 %d 分钟）",
                     _auto_update_qfq_backoff_seconds // 60,
                 )
             # 2026-12-02 audit H1：这里不再持 `_auto_update_spawn_lock` ——
             # 那把锁现在只包 `run_auto_update_child()` 里 Popen 那一小段，
             # 绝不包 wait()；否则子进程一挂死，调度线程就被锁死到永远。
             if auto_update_is_due(duck, sqlite):
-                run_auto_update_child(duck, sqlite)
+                # 2026-12-08：reason == "qfq" 时给子进程传 `--qfq-only` ——
+                # 整轮会把已 99.9% 达标的 raw 再重抓一遍（≈18 分钟白烧），
+                # 而 qfq 覆盖率一分不涨。raw/retry 轮一个字节都不变。
+                run_auto_update_child(duck, sqlite, qfq_only=(reason == "qfq"))
             if reason == "qfq":
                 # 只有"因为 qfq 才跑"的这一轮会加长退避；raw/retry 轮永远走原样。
                 _auto_update_qfq_backoff_until = (
@@ -922,12 +970,16 @@ def _run_startup_maintenance(
                 duck=duck, sqlite=sqlite
             )._reconcile_crashed_incremental_jobs(only_if_owner_dead=True)
             # 2026-12-02（reports/200 §6）：启动触发**必须先问到不到期**。
-            # 决策与理由全部收在 `_should_run_startup_update()`（含 "qfq" 只等源侧
-            # 的退避）；这里只负责调它并落痕。
-            if _should_run_startup_update(duck, sqlite, controller):
-                run_auto_update_child(duck, sqlite)
+            # 2026-12-08：到期原因 `"qfq"` 不再"整轮重抓 raw"，而是起一轮
+            # `--qfq-only` 补采。决策与理由全部收在 `_startup_update_mode()`
+            # （`"full"` / `"qfq"` / `""`）；这里只负责按模式起子进程并落痕。
+            startup_mode = _startup_update_mode(duck, sqlite, controller)
+            if startup_mode:
+                run_auto_update_child(
+                    duck, sqlite, qfq_only=(startup_mode == "qfq"),
+                )
             else:
-                logger.info("启动时不跑更新子进程（未到期 / 只等源侧 qfq / 已关闭或暂停）")
+                logger.info("启动时不跑更新子进程（未到期 / 已关闭或暂停）")
         else:
             logger.info("自动更新已关闭或暂停，跳过")
     except Exception as error:

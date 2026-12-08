@@ -51,13 +51,36 @@ ERROR_KIND_REASON_CODE: dict[str, str] = {
     "source_unsupported": "source_unsupported",
 }
 
+# 2026-12-08 复审 P0-2：**可重试 = 白名单**，不再用"排除两个非故障种类"的黑名单。
+#
+# 事故：`error_kind` 一共 7 个取值，黑名单只挡 `legal_empty` / `source_unsupported`
+# —— 而这两类在录入阶段（`update.py::_record_failure_or_missing`）就已经转成
+# `missing_list`，**根本进不了 retry_list**。于是黑名单在实践中不过滤任何东西，
+# 真正被放行的是：
+#   * `unknown`（`_record_failure` 不传 kind 时的默认值，典型来源=**写库失败**）—— 确定性问题；
+#   * `per_symbol_data_error`（单票列缺失/解析失败）—— 口径/格式坏了，重试还是坏。
+# 两者被记成 success_with_retries ⇒ 整轮假绿、`last_success_at` 说谎，而且会
+# **自我续期**：耗尽 `max_retries` 时行被删（转 missing_list），下一轮同股再失败
+# 重新 INSERT（`retry_count` 回到 0）→ 又满足"可重试"→ 又升 success。
+# 现在只有"源侧真的可能自己好起来"的两类可升：源不可用（超时/源挂）与
+# 适配器预算耗尽（deadline）。
+RETRYABLE_ERROR_KINDS: frozenset[str] = frozenset({"source_unavailable", "deadline"})
+# 2026-12-08 复审 P0-2：**写库失败要有独立 error_kind**，不许再落到 `unknown`
+# 默认值（那是"原因不明"，而写库异常的原因是明确的：约束/哈希/源材料缺失等
+# 确定性错误，重试同一份数据还是失败）。由 :func:`mark_write_failed_kind` 回填。
+WRITE_FAILED_ERROR_KIND = "write_failed"
+
 __all__ = [
     "ERROR_KIND_REASON_CODE",
     "NON_RETRYABLE_ERROR_KINDS",
+    "RETRYABLE_ERROR_KINDS",
+    "WRITE_FAILED_ERROR_KIND",
     "check_retry_tasks",
     "cleanup_unretryable_tasks",
     "mark_retry_failed",
+    "mark_write_failed_kind",
     "persist_price_retry",
+    "schedule_retry_backoff",
     "settle_non_retryable_error",
     "settle_non_retryable_retries",
 ]
@@ -69,12 +92,17 @@ def mark_retry_failed(
     error: str,
     *,
     logger: logging.Logger,
+    error_kind: str | None = None,
 ) -> None:
     """Retain a failed retry and update its diagnostic state.
 
     达到 max_retries 后：除 announcements（是公告 pending 的持久化标记，
     由财务刷新路径持续消费）外，把条目转记到 missing_list 并移出活跃
     重试队列，避免永久滞留且页面不可见（2026-09-08 红队修复）。
+
+    ``error_kind``：可选，给了就一并改写（2026-12-08 复审 P0-2 —— 写库异常
+    必须落成 :data:`WRITE_FAILED_ERROR_KIND`，不许悄悄留在 `unknown` 上）。
+    不传 = 保持该行原有的 kind，与搬移前逐字等价。
     """
     now = datetime.now(UTC).isoformat()
     with sqlite.transaction() as conn:
@@ -85,6 +113,11 @@ def mark_retry_failed(
                WHERE id = ?""",
             [error[:500], now, retry_id],
         )
+        if error_kind:
+            conn.execute(
+                "UPDATE retry_list SET error_kind = ? WHERE id = ?",
+                [str(error_kind), retry_id],
+            )
         if cursor.rowcount != 1:
             return
         rows = conn.execute(
@@ -115,6 +148,103 @@ def mark_retry_failed(
             [stock_code, field_name],
         )
         conn.execute("DELETE FROM retry_list WHERE id = ?", [retry_id])
+
+
+def mark_write_failed_kind(
+    sqlite: Any,
+    codes: Iterable[str],
+    *,
+    data_type: str = "price_daily",
+    logger: logging.Logger,
+) -> int:
+    """把"落库失败"的 retry 行显式标成 :data:`WRITE_FAILED_ERROR_KIND`。
+
+    为什么需要**回填**而不是在写的地方直接传 kind：价格落库的异常是在
+    ``update._persist_price_batch``/``_flush_price_replace_buffer`` 内部被
+    ``except`` 捕获并调 ``_record_failure(...)`` 的（那一层没有 kind 概念，
+    也不在本模块可改的范围内），落库行因此拿到默认值 ``'unknown'``。调用方
+    （``prices_step.persist_batch``）在 ``_persist_price_batch`` 返回后能**精确
+    知道**这一批里有哪几只是写库异常（它们被追加进了 ``failed_codes``），于是
+    在这里按 (data_type, stock_code) 回填成独立取值。
+
+    只改 ``error_kind`` 仍是"未知/空"的行：已经写明 ``source_unavailable`` /
+    ``legal_empty`` 等更具体原因的行一个字都不动（写库失败从来不会覆盖一个
+    更具体的失败原因）。
+
+    Returns: 实际改写的行数（0 = 没有可回填的行）。
+    """
+    wanted = sorted({str(code) for code in codes if code})
+    if not wanted:
+        return 0
+    placeholders = ", ".join("?" for _ in wanted)
+    try:
+        with sqlite.transaction() as conn:
+            cursor = conn.execute(
+                f"""UPDATE retry_list SET error_kind = ?
+                    WHERE data_type = ?
+                      AND stock_code IN ({placeholders})
+                      AND COALESCE(error_kind, '') IN ('', 'unknown', 'none')""",
+                [WRITE_FAILED_ERROR_KIND, data_type, *wanted],
+            )
+            updated = int(cursor.rowcount or 0)
+    except Exception as error:  # noqa: BLE001 - 回填失败不得影响本轮更新
+        logger.warning("回填落库失败类别(write_failed)失败: %s", error)
+        return 0
+    if updated:
+        logger.warning(
+            "[增量] %d 只价格落库失败已标注 error_kind=%s（不占源侧重试白名单）: %s",
+            updated, WRITE_FAILED_ERROR_KIND, ", ".join(wanted[:20]),
+        )
+    return updated
+
+
+def schedule_retry_backoff(
+    sqlite: Any,
+    codes: Iterable[str],
+    *,
+    data_type: str = "price_daily",
+    logger: logging.Logger,
+) -> int:
+    """给失败行补一个**未来的** ``next_retry_at``（绝不留 NULL）。
+
+    ``_record_failure`` 是裸 INSERT，``next_retry_at`` 没有默认值 = NULL，而
+    `web.main.auto_update_due_reason()` 把 NULL 当作"已到期"（下一次 5 分钟
+    tick 就会转成 `reason="retry"` → **一整轮 44–57 分钟**）。整轮这么记没问题
+    （它自己就跑重试步），但 **qfq-only 轮不跑重试步**，于是"补 qfq 失败几只"
+    会让调度器立刻改写成一整轮 —— 2026-12-08 复审 P1-4 的耦合。
+
+    这里复用 :func:`mark_retry_failed` 那条**同一份**退避公式
+    ``MIN(24, 1 << MIN(retry_count + 1, 5))`` 小时（retry_count=0 → 2 小时），
+    只填 NULL/已到期的行；已有更晚排期的行保持不动。
+
+    Returns: 实际排期的行数。
+    """
+    wanted = sorted({str(code) for code in codes if code})
+    if not wanted:
+        return 0
+    placeholders = ", ".join("?" for _ in wanted)
+    try:
+        with sqlite.transaction() as conn:
+            cursor = conn.execute(
+                f"""UPDATE retry_list
+                    SET next_retry_at = datetime(
+                            'now', '+' || MIN(24, 1 << MIN(retry_count + 1, 5)) || ' hours'
+                        )
+                    WHERE data_type = ?
+                      AND stock_code IN ({placeholders})
+                      AND (next_retry_at IS NULL OR next_retry_at <= CURRENT_TIMESTAMP)""",
+                [data_type, *wanted],
+            )
+            scheduled = int(cursor.rowcount or 0)
+    except Exception as error:  # noqa: BLE001 - 排期失败不得影响本轮更新
+        logger.warning("qfq-only 轮补 retry 排期失败: %s", error)
+        return 0
+    if scheduled:
+        logger.info(
+            "[增量] qfq-only 轮不给调度器留'立刻到期'的坑：%d 条失败已按退避公式排期: %s",
+            scheduled, ", ".join(wanted[:20]),
+        )
+    return scheduled
 
 
 def persist_price_retry(

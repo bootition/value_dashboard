@@ -78,7 +78,7 @@ import time
 from collections.abc import Callable, Iterable
 from concurrent.futures import FIRST_COMPLETED, Future, ThreadPoolExecutor, wait
 from dataclasses import dataclass, field
-from datetime import datetime, timedelta
+from datetime import UTC, datetime, timedelta
 from typing import Any, NamedTuple
 
 from app.core.adapters.base import (
@@ -88,10 +88,15 @@ from app.core.adapters.base import (
 )
 from app.core.financial_period import cn_today
 from app.core.update_parts.prices import PriceReplaceBuffer
+from app.core.update_parts.retry import (
+    mark_write_failed_kind,
+    schedule_retry_backoff,
+)
 
 __all__ = [
     "PricePipelineOutcome",
     "PriceScope",
+    "run_qfq_only_cycle",
     "update_prices_incremental",
 ]
 
@@ -119,6 +124,13 @@ class PriceScope:
     deferred_codes: list[str] = field(default_factory=list)
     # 候选裁决的逐条计数（为什么延迟 / 为什么没延迟），供报告与日志自证。
     defer_reasons: dict[str, int] = field(default_factory=dict)
+    # `--qfq-only` 轮（唯一目的就是补 qfq）：**不重抓**已达标（`latest_raw_date
+    # >= end_date` 且血缘齐备）的 raw —— 2026-12-08 现场：raw 已达标时整轮仍
+    # raw+qfq 双发 → 5,575 只 × 2 请求 ≈ 37 分钟，而有 2 轮纯粹是为补 qfq 起的。
+    # ⚠️ 它**不是**"raw 一个字节都不碰"：raw 有缺口/血缘缺失的股票仍要抓 raw
+    # （否则 raw 缺口永远补不上，见 `fetch_one` 的 P1-3 注释）。它只关掉 raw 的
+    # 整段重拉（`raw_full_refetch` → 删一行都不删）。
+    qfq_only: bool = False
 
 
 # ─── 价格阶段耗时拆解（reports/199 §2）──────────────────────────────────────
@@ -350,6 +362,10 @@ class PricePipelineOutcome:
     #: reports/199 §2）。``None`` 表示没走流水线（测试/意外路径）→ 结算段按 0 记
     #: 墙钟、请求数记 None，日志照打一行。
     phase_timer: PricePhaseTimer | None = None
+    #: 因"raw 已到目标日 / qfq-only 轮"而**没有发起** raw 请求的股票数
+    #: （每只 = 省下 1 次 raw 请求）。2026-12-08 现场：这类股票占全市场 99.9%，
+    #: 却是每轮 37 分钟里的一半请求量。
+    raw_skipped_count: int = 0
 
 
 # ─── 源侧 qfq 发布滞后：候选 + 裁决（reports/151 §1）──────────────────────
@@ -1146,6 +1162,7 @@ def _plan_price_scope(
     max_stocks: int,
     *,
     logger: logging.Logger,
+    qfq_only: bool = False,
 ) -> PriceScope | dict:
     """选出本轮要更新的股票，并算出窗口 / 除权重拉集合 / 整段重拉开关。
 
@@ -1336,6 +1353,11 @@ def _plan_price_scope(
         logger.info(f"[增量] 本地价格陈旧超过 {owner.incremental_window_days} 天，raw 整段重拉")
     elif latest_local:
         logger.info(f"[增量] 本地价格截至 {latest_local}，从该日期增量补缺口（不整段重拉）")
+    if qfq_only and raw_full_refetch:
+        # qfq-only 轮**不写 raw**（只写 qfq），raw 的整段重拉开关因此必须关掉：
+        # 它唯一的用途就是 `raw_full_requested` → raw 的 DELETE+INSERT 替换守卫。
+        raw_full_refetch = False
+        logger.info("[增量] qfq-only 轮：raw 整段重拉开关强制关闭（本轮不写 raw）")
 
     return PriceScope(
         target_stocks=target_stocks,
@@ -1350,6 +1372,7 @@ def _plan_price_scope(
         raw_full_refetch=raw_full_refetch,
         deferred_codes=deferred_codes,
         defer_reasons=defer_reasons,
+        qfq_only=qfq_only,
     )
 
 
@@ -1371,6 +1394,9 @@ def _run_price_pipeline(
     success_count = 0
     fail_count = 0
     updated_codes: list[str] = []
+    # 2026-12-08：因 raw 已到目标日（或 qfq-only 轮）而**没发** raw 请求的股票数。
+    # 只做统计与报告（本轮省掉多少次 raw 请求），不参与任何业务判据。
+    raw_skipped_count = 0
     # 2026-11-12 P1：失败代码必须可追溯（旧实现只有汇总行，DB/日志都查不到）。
     failed_codes: list[str] = []
     completed: list[int] = [0]
@@ -1407,8 +1433,8 @@ def _run_price_pipeline(
 
     def fetch_one(
         stock: dict,
-    ) -> tuple[str, Any, Any, str | None, bool, bool, bool, str]:
-        """在 worker 线程网络抓取 raw+qfq；不碰共享写连接。
+    ) -> tuple[str, Any, Any, str | None, bool, bool, bool, str, bool]:
+        """在 worker 线程网络抓取 raw+qfq（raw 已达标时只抓 qfq）；不碰共享写连接。
 
         增量原则：raw 与 qfq 各自以本地最新日期为起点，仅缺失的一侧
         才全量拉取。绝不用全局最老日期拖低另一侧的起点——历史已完整的
@@ -1417,14 +1443,46 @@ def _run_price_pipeline(
         返回最后三个值表示 raw/qfq 本次是否为"全历史请求"以及失败时的
         ``error_kind``（契约 §1：只有 source_unavailable 计入重试消耗）。
         只有全历史请求才允许走 DELETE+INSERT 全量替换（2026-09-08 红队）。
+
+        最后一个返回值 ``raw_skipped`` 是**显式标记**，绝不与"raw 失败"混用
+        （失败仍是 ``err`` 非 None）：为 True 表示本轮**根本没有发起 raw 请求**，
+        落库只写 qfq。判据**只有一个来源、只由数据决定**：该股本地
+        ``latest_raw_date >= end_date`` 且 raw 血缘齐备且不是全历史请求 ——
+        2026-12-08 现场：全市场一轮 2,200–2,370 秒里有 **一半请求**
+        （5,575 次 raw）纯粹是重复抓已达标的数据。
+
+        ⚠️ 2026-12-08 复审 P1-3：**不许**再按 ``scope.qfq_only`` 一刀切
+        （旧实现 ``raw_skipped = bool(scope.qfq_only)``）。qfq-only 轮的目标集
+        与整轮同一条 SQL 选出，里面本来就有 raw 缺口（新股上市 / 长期停牌复牌 /
+        上一轮整轮失败未补）与 raw 血缘缺失的股票；一刀切会让它们每个 qfq-only
+        轮都"只补 qfq、raw 一个字节不动" → raw 缺口永远补不上，还把
+        "血缘缺失就不许跳 raw"这条守卫整个架空。现在这些股票在 qfq-only 轮里
+        照样抓 raw（raw 的全历史重拉仍在 ``_plan_price_scope`` 里对 qfq-only 轮
+        强制关闭，所以绝不会触发 raw 的 DELETE+INSERT）。
         """
         code = stock["stock_code"]
         need_qfq_full = code in scope.xdxr_codes
-        raw_full_requested = bool(scope.raw_full_refetch)
-        qfq_full_requested = bool(need_qfq_full or scope.raw_full_refetch)
         raw_latest = stock.get("latest_raw_date")
         qfq_latest = stock.get("latest_qfq_date")
-        raw_from = None if raw_full_requested else (str(raw_latest) if raw_latest else None)
+        # raw 的全历史替换守卫只看开关本身（qfq-only 轮已在 `_plan_price_scope`
+        # 里把它强制置 False → 那条路永远不会 DELETE raw）。
+        raw_full_requested = bool(scope.raw_full_refetch)
+        qfq_full_requested = bool(need_qfq_full or scope.raw_full_refetch)
+        # raw 已到本轮的 end_date → 再抓一次只会拿回同一批行：只补 qfq。
+        # **但 raw 血缘缺失（`raw_lineaged` 为假）时不许跳过**：血缘是
+        # `_split_qfq_scope_rows` 的硬缺口判据，只有真的抓一次 raw 才能补上；
+        # 跳过它会让这只股票永远判成硬缺口 → 每轮都被重选（永远等不到延迟裁决）。
+        raw_skipped = bool(
+            raw_latest
+            and str(raw_latest)[:10] >= str(scope.end_date)[:10]
+            and not raw_full_requested
+            and _flag(stock, "raw_lineaged")
+        )
+        raw_from = (
+            None
+            if (raw_full_requested or raw_skipped)
+            else (str(raw_latest) if raw_latest else None)
+        )
         qfq_from = None if qfq_full_requested else (str(qfq_latest) if qfq_latest else None)
         def fetch_adjust(adjust: str, start: str | None) -> tuple[Any, float]:
             started = clock()
@@ -1444,10 +1502,13 @@ def _run_price_pipeline(
             phase_timer.add_fetch(fetch_started, time.perf_counter())
             return result, clock() - started
 
-        futures = {
-            request_executor.submit(fetch_adjust, "raw", raw_from): "raw",
-            request_executor.submit(fetch_adjust, "qfq", qfq_from): "qfq",
-        }
+        # 只提交真正需要的那一侧：``raw_skipped`` 时 raw future 根本不入队，
+        # 于是请求数、限速锁排队、超时窗口全部省下（本轮省一半请求）。
+        # 需要 raw 时仍按 raw → qfq 的原顺序提交（顺序是既有回归断言的一部分）。
+        futures: dict[Future, str] = {}
+        if not raw_skipped:
+            futures[request_executor.submit(fetch_adjust, "raw", raw_from)] = "raw"
+        futures[request_executor.submit(fetch_adjust, "qfq", qfq_from)] = "qfq"
         done, pending = wait(futures, timeout=fetch_timeout)
         if pending:
             recover = getattr(owner.adapter_mgr, "recover_after_timeout", None)
@@ -1456,6 +1517,7 @@ def _run_price_pipeline(
             return (
                 code, None, None, f"fetch timeout after {fetch_timeout}s",
                 True, raw_full_requested, qfq_full_requested, "source_unavailable",
+                raw_skipped,
             )
         results: dict[str, Any] = {}
         slow = False
@@ -1468,28 +1530,32 @@ def _run_price_pipeline(
             return (
                 code, None, None, f"fetch exception: {exc}",
                 False, raw_full_requested, qfq_full_requested, "source_unavailable",
+                raw_skipped,
             )
-        raw_result = results["raw"]
-        qfq_result = results["qfq"]
-        if raw_result.metadata.error or not raw_result.data:
+        raw_result = results.get("raw")
+        qfq_result = results.get("qfq")
+        if raw_result is not None and (raw_result.metadata.error or not raw_result.data):
             return (
                 code, None, None, raw_result.metadata.error or "empty raw",
                 slow, raw_full_requested, qfq_full_requested,
-                source_error_kind(raw_result),
+                source_error_kind(raw_result), raw_skipped,
             )
-        if qfq_result.metadata.error or not qfq_result.data:
+        if qfq_result is None or qfq_result.metadata.error or not qfq_result.data:
+            error = "empty qfq" if qfq_result is None else (
+                qfq_result.metadata.error or "empty qfq"
+            )
             return (
-                code, None, None,
-                qfq_result.metadata.error or "empty qfq",
+                code, None, None, error,
                 slow, raw_full_requested, qfq_full_requested,
-                source_error_kind(qfq_result),
+                "source_unavailable" if qfq_result is None else source_error_kind(qfq_result),
+                raw_skipped,
             )
         return (
             code, raw_result, qfq_result, None,
-            slow, raw_full_requested, qfq_full_requested, "none",
+            slow, raw_full_requested, qfq_full_requested, "none", raw_skipped,
         )
 
-    batch: list[tuple[str, Any, Any, bool, bool]] = []
+    batch: list[tuple[str, Any, Any, bool, bool, bool]] = []
     stable_since = clock()
     observed_concurrency = concurrency
     # 连续流水线：在途任务 = 股票执行器队列深度。慢股票只占用一个槽位，
@@ -1515,7 +1581,7 @@ def _run_price_pipeline(
     catchup_tracker = QfqCatchupAttemptTracker(clock=clock)
 
     def persist_batch(
-        pending: list[tuple[str, Any, Any, bool, bool]],
+        pending: list[tuple[str, Any, Any, bool, bool, bool]],
         *,
         flush_buffer: bool = False,
     ) -> None:
@@ -1524,20 +1590,63 @@ def _run_price_pipeline(
         记账点必须紧贴 ``_persist_price_batch`` 的返回值：``updated_codes`` 的
         增量 = 本批**真的落库成功**的股票（失败的不进 → 下轮照旧重试）。
         水位走 ``qfq_raw_watermarks``（落库后的库内真值，不是抓取结果的猜测）。
+
+        批项第 6 个字段是 ``raw_skipped``：这类股票本轮**没抓 raw**，落库只写
+        qfq —— 但它和成对项走的是**同一条批量通道**（``_persist_price_batch``），
+        只是 raw 侧传 ``None``：
+
+        * ``_persist_price_pair_in_connection`` 对 ``result is None`` 的一侧直接
+          ``continue`` → raw 一行都不写；``_persist_price_replace_group_in_connection``
+          的 ``codes = [item[0] for item in items if item[index]]`` 里 raw 的
+          ``full`` 标志恒 False → 一条 raw 行都不会被删；
+        * qfq 侧照旧带"本次是不是全历史请求"（``qfq_full_requested``）→
+          DELETE+INSERT 的**截断守卫一字不改**（截断照样 ``raise`` → 整批回滚，
+          绝不静默跳过）；
+        * 溯源走配对入口 ``_record_price_lineage_in_connection`` → **每股 1 条
+          ``latest_close``** 审计行（不是逐值审计的 7 行/价格行）。
+
+        2026-12-08 复审 P0-1（这是本条的唯一目的）：旧实现让 raw_skipped 的增量
+        响应逐股走 ``owner._persist_price_with_lineage``，于是
+        ① **每股一个事务**（全市场 5,575 次 WAL 提交 + 5,575 次 SQLite
+        ``content_epoch`` 写 + 5,575 次写锁文件 create/unlink），
+        ② 每条价格行 **7 行** ``source_audit``（配对入口只写 1 条 latest_close），
+        ③ 完全绕过 ``price_fetch_batch_size``，
+        ④ 纯 raw_skipped 的批次 ``batch`` 恒空 → ``_persist_price_batch`` 的
+        ``before_write``（= ``fill_pipeline``）一次都不调用 → 写库期间抓取流水线
+        被排空饿死（生产日志里 32/64/128 的整齐倍数就是它）。现在这四条同时消失：
+        一批一个事务、每股 1 条审计、批大小仍由 ``price_fetch_batch_size`` 决定、
+        落库前先补满流水线。
         """
         nonlocal success_count, updated_codes, fail_count
         before = len(updated_codes)
+        failed_before = len(failed_codes)
+        # raw_skipped 项 → raw 侧传 None（只写 qfq）；其余项原样成对落库。
+        # ``flush_buffer`` 的空批次语义照旧（全历史缓冲的收尾排空走这里）。
+        items = [
+            (
+                (code, None, qfq_result, False, bool(qfq_full))
+                if skipped
+                else (code, raw_result, qfq_result, raw_full, qfq_full)
+            )
+            for code, raw_result, qfq_result, raw_full, qfq_full, skipped in pending
+        ]
         # 写库计时段（reports/199 §2）：perf_counter 只包 ``_persist_price_batch``
         # 本身（批次事务 + DELETE/INSERT + 收尾排空都在里面）。qfq 追平记账那次
         # ``data_refresh_state`` 小写在计时范围外——它自己的耗时已经在
         # 「qfq 追平记账」那行日志里报了 flush_seconds，不重复计。
         write_started = time.perf_counter()
         success_count, updated_codes, fail_count = owner._persist_price_batch(
-            pending, success_count, updated_codes, fail_count,
+            items, success_count, updated_codes, fail_count,
             buffer=write_buffer, flush_buffer=flush_buffer,
             failed_codes=failed_codes, before_write=fill_pipeline,
             batch_sizes=write_batch_sizes,
         )
+        # 落库异常必须有自己的 ``error_kind``（2026-12-08 复审 P0-2）：``_record_failure``
+        # 的默认值是 ``'unknown'``，而 ``unknown`` 既不是"源侧可重试"也没有任何
+        # 可追溯语义。白名单之外 ⇒ 不会被错报成 success_with_retries。
+        write_failed_codes = failed_codes[failed_before:]
+        if write_failed_codes:
+            mark_write_failed_kind(owner.sqlite, write_failed_codes, logger=logger)
         phase_timer.add_write(write_started, time.perf_counter())
         landed = updated_codes[before:]
         if landed:
@@ -1563,9 +1672,12 @@ def _run_price_pipeline(
         raw_full_requested: bool,
         qfq_full_requested: bool,
         error_kind: str = "source_unavailable",
+        raw_skipped: bool = False,
     ) -> None:
-        nonlocal success_count, updated_codes, fail_count
-        if err is not None or raw_result is None:
+        nonlocal success_count, updated_codes, fail_count, raw_skipped_count
+        # ``raw_skipped`` 必须排在失败判据之前：raw 根本没抓（raw_result=None）
+        # 是"不需要 raw"，不是"raw 失败"。失败证据仍只有 ``err`` 一个来源。
+        if err is not None or (raw_result is None and not raw_skipped):
             fail_count += 1
             failed_codes.append(code)
             # 2026-11-12 P1：逐只 WARNING，DB 与日志都能回答"今天哪几只失败"。
@@ -1579,7 +1691,12 @@ def _run_price_pipeline(
                 error_kind=error_kind,
             )
         else:
-            batch.append((code, raw_result, qfq_result, raw_full_requested, qfq_full_requested))
+            if raw_skipped:
+                raw_skipped_count += 1
+            batch.append((
+                code, raw_result, qfq_result,
+                raw_full_requested, qfq_full_requested, raw_skipped,
+            ))
         if len(batch) >= batch_size:
             persist_batch(batch)
             batch.clear()
@@ -1614,11 +1731,13 @@ def _run_price_pipeline(
                     (
                         code, raw_result, qfq_result, err, slow,
                         raw_full_requested, qfq_full_requested, error_kind,
+                        raw_skipped,
                     ) = future.result()
                     window_penalty = window_penalty or slow or err is not None
                     handle_price_result(
                         code, raw_result, qfq_result, err,
                         raw_full_requested, qfq_full_requested, error_kind,
+                        raw_skipped,
                     )
                 except Exception as exc:
                     window_penalty = True
@@ -1681,6 +1800,14 @@ def _run_price_pipeline(
         request_executor.shutdown(wait=False, cancel_futures=True)
         stock_executor.shutdown(wait=False, cancel_futures=True)
 
+    # 2026-12-08 验收行：这轮到底省了多少 raw 请求（每只 skipped = 1 次请求）。
+    # 放在这里而不是结算段，是为了让"抓取省了多少"与"落盘成功多少"分开读。
+    logger.info(
+        "[增量] 因 raw 已达标（或 qfq-only 轮）跳过 raw 请求 %d 次"
+        "（本轮 %d 只只补 qfq）",
+        raw_skipped_count,
+        raw_skipped_count,
+    )
     return PricePipelineOutcome(
         success_count=success_count,
         fail_count=fail_count,
@@ -1692,6 +1819,7 @@ def _run_price_pipeline(
         started_at=update_started,
         catchup_tracker=catchup_tracker,
         phase_timer=phase_timer,
+        raw_skipped_count=raw_skipped_count,
     )
 
 
@@ -1950,6 +2078,10 @@ def _finalize_price_step(
         **({"qfq_lag_error": qfq_lag["qfq_lag_error"]} if "qfq_lag_error" in qfq_lag else {}),
         "xdxr_full_refetch": len(scope.xdxr_codes),
         "raw_full_refetch": scope.raw_full_refetch,
+        # 2026-12-08（补 qfq 不重抓 raw）：本轮是不是 qfq-only 轮，以及因此
+        # **没发出去**的 raw 请求数（每只 skipped = 1 次请求 = 0.2s 限速名额）。
+        "qfq_only": scope.qfq_only,
+        "raw_skipped_count": outcome.raw_skipped_count,
         "elapsed_seconds": round(elapsed_seconds, 3),
         "rate_per_minute": round(completed * 60 / elapsed_seconds, 2),
         "max_concurrency_used": observed_concurrency,
@@ -1996,25 +2128,35 @@ def update_prices_incremental(
     logger: logging.Logger,
     source_error_kind: Callable[[Any], str],
     clock: Callable[[], float],
+    qfq_only: bool | None = None,
 ) -> dict:
     """增量更新价格——只更新有新数据的股票。
 
     - 普通股票：按 latest_local → today 增量补齐 raw + qfq
+      （**raw 已到 end_date 的股票只补 qfq**，raw 请求直接不发）
     - 发生除权除息（xdxr）的股票：qfq 全历史重拉，保证复权口径一致
     - 本地价格陈旧：默认仍从本地最新日期增量补缺口；
       仅 price_full_refetch_on_stale=true 时才整段重拉（数据修复用）
+    - ``qfq_only=True``（``--qfq-only``）：**不重抓已达标**的 raw（`latest_raw_date
+      >= end_date` 且血缘齐备 → 只补 qfq，这是省下一半请求的来源）；raw 真有缺口
+      或 raw 血缘缺失的股票照样抓 raw，raw 的整段重拉（DELETE+INSERT）仍被关掉
 
     detail_cb: 每只股票处理完后的细粒度回调 (step_name, {done, total,
         current, label})，供前端实时进度条使用。
 
+    ``qfq_only`` 传 ``None`` 时读 owner 上的同名标记（``IncrementalUpdater.qfq_only``）
+    —— 这是 `data auto-update run --qfq-only` 的透传落点，读不到就是普通整轮。
+
     实现按"选谁 / 怎么抓 / 怎么结算"切成三段（见模块文档）：本函数只做编排，
     不含任何 SQL、并发或落盘判据。
     """
+    if qfq_only is None:
+        qfq_only = bool(getattr(owner, "qfq_only", False))
     # 整步墙钟起点（reports/199 §2）：选股 SQL 也要算进价格阶段的 total。
     # 用 perf_counter（墙钟耗时）而不是注入的 clock：clock 服务于业务判据
     # （超时/攒批/自适应），测试会 monkeypatch 它跳表；计时不能被跳表影响。
     step_started_at = time.perf_counter()
-    scope = _plan_price_scope(owner, max_stocks, logger=logger)
+    scope = _plan_price_scope(owner, max_stocks, logger=logger, qfq_only=qfq_only)
     if isinstance(scope, dict):
         return scope
     outcome = _run_price_pipeline(
@@ -2025,7 +2167,371 @@ def update_prices_incremental(
         clock=clock,
         detail_cb=detail_cb,
     )
+    if qfq_only and outcome.failed_codes:
+        # 2026-12-08 复审 P1-4：qfq-only 轮**不跑重试步**，所以它留下的失败行
+        # 绝不能带 `next_retry_at = NULL`（NULL = 立刻到期，下一次 5 分钟 tick
+        # 就会把 `reason` 变成 `retry` → 一整轮 44–57 分钟）。按与
+        # `mark_retry_failed` 同一条退避公式排到未来。
+        schedule_retry_backoff(owner.sqlite, outcome.failed_codes, logger=logger)
     return _finalize_price_step(
         owner, scope, outcome, logger=logger, clock=clock,
         step_started_at=step_started_at,
     )
+
+
+# ─── `--qfq-only`：只补 qfq 的一轮（2026-12-08）──────────────────────────────
+#
+# 现场（2026-12-08 生产日志）：全市场一轮价格阶段 = 2,200–2,370 秒（37–40 分钟），
+# 5,575 只 × **2 个请求**（raw + qfq），按 0.2s 全局限速 ≈ 37 分钟。当天 4 轮里
+# 有 **2 轮纯粹为了补 qfq**（`到期(qfq)：raw=99.9% 已达标，qfq=2.5%/64.7% 未达标`），
+# 却每只股票照样发 raw+qfq 两个请求 → 每轮白烧 ~18 分钟（一半请求）。
+#
+# 两条修法（互补，都在本模块内闭环，不改 flow/update 的步骤编排）：
+# 1. :func:`_run_price_pipeline` 里 `fetch_one` 逐股判 raw 是否已到 `end_date`
+#    → 已达标就**不提交 raw future**，落库只写 qfq（走批量通道，raw 侧传 None）；
+# 2. :func:`run_qfq_only_cycle` —— `--qfq-only` 的一整轮：只跑"价格（仅 qfq）+
+#    受影响股票的价格域指标重算"，其它步骤一个都不跑。步骤顺序与 `--max-stocks`
+#    有界路径（`update_parts/flow.py` 第 2 段）完全同源，没有第二套口径：
+#    价格步 → `_load_tech_recompute_pending` / `_load_technical_pending` →
+#    `compute_price_sensitive_for_codes(force_codes=…)` → 两份待重算名单收尾。
+#    这条路径是"补 qfq"的最小闭环：qfq 写进去了、读 qfq 的指标也跟着重算了，
+#    而股票全集/上市元数据/公告/财务/ETF/指数估值/低频补采一个都不跑
+#    （reports/200 §6 实测：那些外围步骤才是"13.9 分钟只补 2 只"的大头）。
+#
+# 2026-12-08 复审 P1-1：qfq-only 轮**也要留作业记账**。旧实现绕过了
+# `_run_incremental_update_locked` 的全部收尾 → `job_logs` 里没有这一轮、
+# `auto_update_state.last_success_at` / `progress.status` 停在上一轮整轮、
+# `data_refresh_state['price_update_last_rate']` 不更新、筛选快照不重建 →
+# 状态页永远显示旧日期，调度器只能靠内存退避判"要不要再跑"。
+
+#: qfq-only 轮的 `job_logs.job_type`。**故意**与整轮的 `incremental_update`
+#: 不同：整轮统计/`latest_job` 展示口径不许被"只补 qfq"的轮次污染，而运维
+#: 仍然查得到它（`job_logs` 的其余消费者按 status/时间读，不筛 job_type）。
+_QFQ_ONLY_JOB_TYPE = "incremental_update_qfq_only"
+
+
+def _start_qfq_only_job(
+    owner: Any, *, max_stocks: int, started_at: str, logger: logging.Logger,
+) -> int | None:
+    """登记 qfq-only 轮的 `job_logs` 行（running）。失败只记 WARNING。"""
+    sqlite = getattr(owner, "sqlite", None)
+    if sqlite is None:  # pragma: no cover - 生产 owner 一定带 sqlite
+        return None
+    try:
+        with sqlite.transaction() as conn:
+            cursor = conn.execute(
+                """INSERT INTO job_logs (job_type, status, started_at, details_json)
+                   VALUES (?, 'running', ?, ?)""",
+                [
+                    _QFQ_ONLY_JOB_TYPE,
+                    started_at,
+                    json.dumps(
+                        {"qfq_only": True, "max_stocks": max_stocks},
+                        ensure_ascii=False,
+                    ),
+                ],
+            )
+            return int(cursor.lastrowid or 0) or None
+    except Exception as error:  # noqa: BLE001 - 记账失败不得阻断补 qfq
+        logger.warning("[增量] qfq-only 轮登记 job_logs 失败（不影响本轮）: %s", error)
+        return None
+
+
+def _finish_qfq_only_job(
+    owner: Any,
+    job_row_id: int | None,
+    report: dict[str, Any],
+    *,
+    logger: logging.Logger,
+) -> None:
+    """结算 qfq-only 轮的 `job_logs` + `price_update_last_rate`。
+
+    复用整轮那**唯一一份**实现 ``IncrementalUpdater._finish_job``（它同时写
+    `data_refresh_state['price_update_last_rate']`，状态页的"最近更新速率"读的
+    就是这一行）；owner 没有这个入口时只把 running 行关掉，绝不把作业永久
+    挂在 running（那会让状态页显示"后台仍在推进"）。
+    """
+    if job_row_id is None:
+        return
+    status = str(report.get("status") or "")
+    finish = getattr(owner, "_finish_job", None)
+    try:
+        if callable(finish):
+            finish(job_row_id, status, report)
+            return
+        logger.warning(
+            "[增量] owner 没有 _finish_job：价格更新速率(price_update_last_rate)不会更新",
+        )
+        owner.sqlite.execute(
+            """UPDATE job_logs SET status = ?, finished_at = ?, details_json = ?
+               WHERE id = ?""",
+            [
+                status if status in {"success", "partial", "skipped"} else "failed",
+                report.get("finished_at") or datetime.now(UTC).isoformat(),
+                json.dumps(report, ensure_ascii=False, default=str),
+                job_row_id,
+            ],
+        )
+    except Exception as error:  # noqa: BLE001 - 记账失败不得阻断补 qfq
+        logger.warning("[增量] qfq-only 轮结算 job_logs 失败（不影响本轮）: %s", error)
+
+
+def _record_qfq_only_auto_update_state(
+    owner: Any, report: dict[str, Any], *, logger: logging.Logger,
+) -> None:
+    """把 qfq-only 轮的结局写进 `auto_update_state`（状态页的真相源）。
+
+    为什么必须写：`AutoUpdateController.run_once` 是原先**唯一**写这张表的入口，
+    而 qfq-only 快路径根本不经过它 → `last_success_at` / `progress.status` 永远
+    停在上一轮整轮。状态页（`web/api/data_status.py`）读的正是这两列。
+
+    与 `_persist` 同一张表、同一批字段，但**只**写结局相关列：
+    ``state`` / ``paused`` 是 enable/disable/pause 的领地，一列都不碰；
+    ``last_success_at`` 只在 success 时推进（partial/failed 保持原值，用
+    ``COALESCE`` 表达"不改"）。任何异常只记 WARNING —— 记账绝不许让补 qfq 白跑。
+    """
+    sqlite = getattr(owner, "sqlite", None)
+    if sqlite is None:  # pragma: no cover - 生产 owner 一定带 sqlite
+        return
+    status = str(report.get("status") or "")
+    now = datetime.now(UTC).isoformat()
+    try:
+        rows = sqlite.query("SELECT progress_json FROM auto_update_state WHERE id = 1")
+    except Exception as error:  # noqa: BLE001 - 表还没建（未构造过控制器）等
+        logger.warning(
+            "[增量] qfq-only 轮读 auto_update_state 失败，本轮状态页记账跳过: %s", error,
+        )
+        return
+    progress: dict[str, Any] = {}
+    if rows:
+        try:
+            progress = json.loads(rows[0].get("progress_json") or "{}")
+        except (json.JSONDecodeError, TypeError):
+            progress = {}
+    if not isinstance(progress, dict):  # pragma: no cover - 防御历史脏数据
+        progress = {}
+    progress.update({
+        "phase": "done",
+        "status": status,
+        "reason": report.get("reason"),
+        "job_type": _QFQ_ONLY_JOB_TYPE,
+        "max_stocks": report.get("max_stocks", 0),
+        "started_at": report.get("started_at"),
+        "finished_at": report.get("finished_at") or now,
+        "steps": {
+            name: (step or {}).get("status") if isinstance(step, dict) else step
+            for name, step in (report.get("steps") or {}).items()
+        },
+    })
+    # 不往 `progress["log"]` 追加"HH:MM:SS 完成"条目：那是给前端显示的**本地**
+    # naive 时刻（`auto_update.py` 的展示口径），本模块只用 UTC（RG1）；
+    # 结局已经由 phase/status/finished_at 三个字段如实表达。
+    current_stage = "finished" if status in {"success", "partial", "skipped"} else "failed"
+    # partial/failed 不清 `last_success_at`：那一列是"最近一次成功"，不是"最近一次尝试"。
+    last_success_at = now if status == "success" else None
+    payload = json.dumps(progress, ensure_ascii=False, default=str)
+    try:
+        with sqlite.transaction() as conn:
+            updated = conn.execute(
+                """UPDATE auto_update_state
+                   SET current_stage = ?, progress_json = ?,
+                       last_success_at = COALESCE(?, last_success_at), updated_at = ?
+                   WHERE id = 1""",
+                [current_stage, payload, last_success_at, now],
+            ).rowcount
+            if not updated:
+                conn.execute(
+                    """INSERT INTO auto_update_state
+                       (id, state, paused, current_stage, progress_json, last_error,
+                        last_success_at, updated_at)
+                       VALUES (1, 'enabled', 0, ?, ?, NULL, ?, ?)""",
+                    [current_stage, payload, last_success_at, now],
+                )
+    except Exception as error:  # noqa: BLE001 - 记账失败不得阻断补 qfq
+        logger.warning(
+            "[增量] qfq-only 轮写 auto_update_state 失败（不影响本轮）: %s", error,
+        )
+        return
+    if last_success_at:
+        logger.info("[增量] qfq-only 轮已推进 auto_update_state.last_success_at=%s", now)
+
+
+def _rebuild_screening_snapshot_for_qfq_only(
+    owner: Any, report: dict[str, Any], *, logger: logging.Logger,
+) -> None:
+    """qfq 落库后重作物化筛选快照（整轮收尾的同一件事）。
+
+    整轮在 `_run_incremental_update_locked` 尾部无条件重建；qfq-only 轮改的是
+    **同一张 `price_daily_qfq`**，不重建就等于让写锁窗口里的筛选继续吃旧数值
+    （`web/api/screening.py` 只会标 `readiness_stale`，数值仍是上一轮的）。
+    `build_screening_snapshot` 自己保证"失败不抛"，这里再兜一层 try 是因为
+    快照重建**绝不**该让补 qfq 的一轮记失败。
+    """
+    if str(report.get("status") or "") not in {"success", "partial"}:
+        return
+    duck = getattr(owner, "duck", None)
+    if duck is None:  # pragma: no cover - 生产 owner 一定带 duck
+        return
+    try:
+        from app.core.storage import screening_snapshot
+
+        info = screening_snapshot.build_screening_snapshot(
+            duck, reason="qfq_only_finished",
+        )
+        if info is None:
+            logger.warning("[增量] qfq-only 轮重建筛选快照失败（不影响本轮，已记日志）")
+    except Exception as error:  # noqa: BLE001 - 快照重建绝不阻断补 qfq
+        logger.warning("[增量] qfq-only 轮重建筛选快照异常（不影响本轮）: %s", error)
+
+
+def run_qfq_only_cycle(
+    owner: Any,
+    *,
+    max_stocks: int = 0,
+    detail_cb: Callable[[str, dict[str, Any]], None] | None = None,
+    progress_cb: Callable[[str, dict[str, Any]], None] | None = None,
+) -> dict[str, Any]:
+    """只补 qfq 的一轮：价格步（仅 qfq）+ 受影响股票的价格域指标重算。
+
+    与整轮（`flow.run_incremental_update_flow`）的关系：**不是**第二份步骤清单，
+    而是"只跑第 1、2 段"的子集 —— 两段用的都是同一批 owner 方法
+    （``_update_prices_incremental`` 的 qfq_only 形态、``_load_*_pending``、
+    ``_finalize_*``、``IndicatorCalculator.compute_price_sensitive_for_codes``）。
+
+    2026-12-08 复审 P1-1/P1-2：
+    * ``max_stocks`` **真的生效**（旧实现把 0 写死在参数里 → `--max-stocks 5`
+      会静默变成全市场）；
+    * 整轮的收尾记账这里一样不少：`job_logs`（job_type=``incremental_update_qfq_only``）
+      + `data_refresh_state['price_update_last_rate']`（复用 `_finish_job`）
+      + `auto_update_state` 的 `last_success_at`/`progress_json` + 筛选快照重建。
+
+    Returns:
+        与整轮同形的报告：``{"status", "qfq_only", "started_at", "finished_at",
+        "steps": {"prices": …, "indicators": …}}``。``status`` 由
+        `_aggregate_report_status`（整轮那**唯一**一个归并入口）派生，所以
+        "没有任何股票需要补"是 ``success``（价格步 ``skipped`` 不参与聚合），
+        个别股票失败才是 ``partial``。
+    """
+    # 延迟导入（本模块被 update.py 顶层 import，模块级反向依赖会成环）：
+    # logger / `_source_error_kind` 仍取 update.py 那一份**唯一实现**。
+    from app.core import update as update_module
+    from app.core.indicators.calculator import IndicatorCalculator
+    from app.core.update_parts.flow import _aggregate_report_status
+
+    logger = update_module.logger
+    started_at = datetime.now(UTC).isoformat()
+    report: dict[str, Any] = {
+        "status": "partial",
+        "qfq_only": True,
+        "max_stocks": max(0, int(max_stocks or 0)),
+        "started_at": started_at,
+        "steps": {},
+    }
+    logger.info(
+        "[增量] qfq-only 轮：只补 qfq（不重抓已达标 raw、不跑其它步骤），max_stocks=%s",
+        report["max_stocks"] or "全部",
+    )
+
+    def report_step(name: str, step: dict[str, Any]) -> dict[str, Any]:
+        report["steps"][name] = step
+        if progress_cb is not None:
+            progress_cb(name, step)
+        return step
+
+    def indicator_progress(info: dict[str, Any]) -> None:
+        if detail_cb is not None:
+            detail_cb("indicators", info)
+
+    job_row_id = _start_qfq_only_job(
+        owner, max_stocks=report["max_stocks"], started_at=started_at, logger=logger,
+    )
+    if job_row_id is not None:
+        report["job_log_id"] = job_row_id
+    try:
+        price_step = report_step("prices", update_prices_incremental(
+            owner,
+            report["max_stocks"],
+            detail_cb,
+            logger=logger,
+            source_error_kind=update_module._source_error_kind,
+            # 时钟仍做运行期查找，`monkeypatch(app.core.update.time)` 的语义不变。
+            clock=lambda: update_module.time.monotonic(),
+            qfq_only=True,
+        ))
+        updated_price_codes = price_step.pop("_updated_codes", [])
+        price_xdxr_codes = price_step.pop("_xdxr_codes", [])
+        price_raw_full_refetch = price_step.pop("_raw_full_refetch", False)
+        # 与整轮同源：上一轮因 qfq 滞后/qfq 写入而进名单的股票，无条件并入重算集合
+        # （qfq 补齐后与 raw 齐平 → 滞后判据为假，不靠名单就永远重算不到）。
+        tech_pending_codes = owner._load_tech_recompute_pending()
+        technical_pending_codes = owner._load_technical_pending()
+        if price_step.get("status") == "success" and (
+            price_step.get("success", 0) > 0
+            or tech_pending_codes
+            or technical_pending_codes
+        ):
+            calculator = IndicatorCalculator(duck=owner.duck, sqlite=owner.sqlite)
+            price_force_codes = (
+                set(price_xdxr_codes)
+                | set(tech_pending_codes)
+                | set(technical_pending_codes)
+            )
+            if price_raw_full_refetch:
+                price_force_codes.update(updated_price_codes)
+            bounded_codes = list(
+                dict.fromkeys([
+                    *updated_price_codes,
+                    *tech_pending_codes,
+                    *technical_pending_codes,
+                ])
+            )
+            price_method = getattr(
+                calculator, "compute_price_sensitive_for_codes", None,
+            )
+            snapshot_step = (
+                price_method(
+                    bounded_codes,
+                    force_codes=price_force_codes,
+                    progress_cb=indicator_progress,
+                )
+                if price_method is not None
+                else calculator.compute_snapshot_for_codes(
+                    bounded_codes, progress_cb=indicator_progress,
+                )
+            )
+            if tech_pending_codes:
+                snapshot_step["tech_recompute_pending_cleared"] = (
+                    owner._finalize_tech_recompute(snapshot_step, tech_pending_codes)
+                )
+            if technical_pending_codes:
+                snapshot_step["technical_pending_cleared"] = (
+                    owner._finalize_technical_pending(
+                        snapshot_step, technical_pending_codes,
+                    )
+                )
+            report_step("indicators", snapshot_step)
+        else:
+            report["steps"]["indicators"] = {
+                "status": "skipped",
+                "reason": "no_price_change_for_qfq_only",
+            }
+        report["status"] = _aggregate_report_status(report["steps"])
+        report["finished_at"] = datetime.now(UTC).isoformat()
+        logger.info(
+            "[增量] qfq-only 轮完成: %s（价格 成功 %d / 失败 %d，省掉 raw 请求 %d 次）",
+            report["status"],
+            int(price_step.get("success") or 0),
+            int(price_step.get("failed") or 0),
+            int(price_step.get("raw_skipped_count") or 0),
+        )
+        return report
+    except BaseException as error:
+        report["status"] = "failed"
+        report.setdefault("error", f"{type(error).__name__}: {error}")
+        report["finished_at"] = datetime.now(UTC).isoformat()
+        raise
+    finally:
+        # 收尾三件事与整轮同源（`_finish_job` 顺带写 price_update_last_rate）。
+        _finish_qfq_only_job(owner, job_row_id, report, logger=logger)
+        _record_qfq_only_auto_update_state(owner, report, logger=logger)
+        _rebuild_screening_snapshot_for_qfq_only(owner, report, logger=logger)
