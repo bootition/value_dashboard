@@ -1135,16 +1135,88 @@ def auto_update_disable() -> None:
     typer.echo(json.dumps(make_response("data.auto-update.disable", controller.disable()), ensure_ascii=False, indent=2, default=str))
 
 
+def _auto_update_qfq_only_once(
+    controller: Any, *, max_stocks: int = 0,
+) -> dict[str, Any] | None:
+    """`data auto-update run --qfq-only` 的一轮：只补 qfq + 受影响指标重算。
+
+    透传链路（2026-12-08）：CLI ``--qfq-only`` → 构造 ``IncrementalUpdater`` 并把
+    ``updater.qfq_only = True`` → ``prices_step.run_qfq_only_cycle()`` →
+    ``update_prices_incremental(qfq_only=True)``（**不再重抓已达标**的 raw：
+    ``latest_raw_date >= end_date`` 且血缘齐备的股票只补 qfq；raw 真有缺口或
+    raw 血缘缺失的股票照样抓 raw，见 `prices_step.fetch_one` 的 P1-3 注释）。
+
+    返回值语义（调用方据此决定是否回落）：
+
+    * ``dict`` —— 快路径跑完了（``status`` 照常 success/partial/skipped）；
+    * ``None`` —— **这条快路径没走通，必须回落整轮**（导入失败 / 属性透传失败 /
+      加锁或执行异常）。绝不能因为快路径出错而让 qfq 补不上；
+    * ``{"status": "skipped", "reason": "another_update_running"}`` —— 另一更新
+      正在写。这是**唯一**不回落的情况：回落只会被同一把锁再拒一次，还会多
+      打一遍 WARNING。
+
+    2026-12-08 复审 P1-2：``max_stocks`` **原样透传**到 ``run_qfq_only_cycle``
+    （旧实现把它写死成 0，于是 ``--max-stocks 5 --qfq-only`` 会静默变成对全市场
+    写 qfq）。qfq-only 轮的选股集仍是"谁缺 qfq"，``max_stocks`` 只在稳定排序
+    （``ORDER BY stock_code``）之后截断前 N 只 —— 语义与整轮的 `--max-stocks`
+    一致，绝不静默忽略。
+    """
+    log = logging.getLogger(__name__)
+    try:
+        from app.core.storage.update_lock import UpdateLockError, exclusive_update
+        from app.core.update import IncrementalUpdater
+        from app.core.update_parts import prices_step
+    except Exception as error:  # noqa: BLE001 - 依赖导入失败也必须回落整轮
+        log.warning("--qfq-only 依赖导入失败，回落到整轮更新: %s", error)
+        return None
+    try:
+        duck, sqlite = controller.duck, controller.sqlite
+        updater = IncrementalUpdater(duck=duck, sqlite=sqlite)
+        # 透传落点：prices_step 只认 owner 上的这个标记（读不到就是普通整轮）。
+        updater.qfq_only = True
+        with exclusive_update(
+            duck.db_path,
+            on_stale_lock=updater._reconcile_crashed_incremental_jobs,
+        ):
+            report = prices_step.run_qfq_only_cycle(updater, max_stocks=max_stocks)
+        if not isinstance(report, dict) or not report.get("steps"):
+            raise RuntimeError(f"qfq-only 轮没有返回步骤报告: {report!r}")
+        return report
+    except UpdateLockError as error:
+        log.warning("--qfq-only 轮让路：另一更新正在运行（%s）", error)
+        return {
+            "status": "skipped",
+            "reason": "another_update_running",
+            "error": str(error),
+        }
+    except Exception as error:  # noqa: BLE001 - 快路径的任何失败都必须回落整轮
+        log.warning("--qfq-only 透传/执行失败，回落到整轮更新: %s", error)
+        return None
+
+
 @auto_update_app.command("run")
 def auto_update_run(
     max_stocks: int = typer.Option(0, "--max-stocks", help="最多更新N只股票(0=全部)"),
+    qfq_only: bool = typer.Option(
+        False,
+        "--qfq-only",
+        help="只补 qfq（不重抓 raw、不跑其它步骤）；默认关闭 = 原样整轮",
+    ),
 ) -> None:
     """立即执行一次自动更新（等价手动触发）"""
     _configure_update_logging()
     from app.cli.protocol import make_response
 
     controller = _auto_update_controller()
-    report = controller.run_once(max_stocks=max_stocks)
+    # `--qfq-only`（默认关闭）：先走"只补 qfq"的窄路径；它返回 None（= 透传/
+    # 执行没走通）时**回落旧行为**（整轮 run_once），命令名与语义不变。
+    report = (
+        _auto_update_qfq_only_once(controller, max_stocks=max_stocks)
+        if qfq_only
+        else None
+    )
+    if report is None:
+        report = controller.run_once(max_stocks=max_stocks)
     # 自动更新子进程跑的就是这条命令，它的 stdout 被父进程重定向成
     # auto-update-child.log（父进程只读 exit code，不解析这段 JSON）。
     # 所以这里也必须压掉逐股 results —— reports/197 §4 的 61% 噪音就是

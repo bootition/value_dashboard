@@ -63,12 +63,81 @@ from typing import Any
 
 from app.core.financial_period import cn_today
 from app.core.job_status import aggregate_job_status
+from app.core.update_parts.retry_tasks import (
+    SUCCESS_WITH_RETRIES,
+    retryable_failure_codes,
+)
 from app.core.update_steps import STEP_NAMES, STEP_ORDER
 
-__all__ = ["run_incremental_update_flow"]
+__all__ = ["RETRY_ONLY_PRICE_COVERAGE_MIN", "run_incremental_update_flow"]
 
 #: retry-only 快路径里"未执行步骤"的 reason（唯一取值，便于日志/报表检索）。
 RETRY_ONLY_SKIPPED_REASON = "retry_only_cycle"
+
+#: retry-only 快路径的价格覆盖率门槛：**与 `app/web/main.py::auto_update_due_reason`
+#: 的 `_AUTO_UPDATE_PRICE_COVERAGE_MIN` 同一个数、同一个口径**——目标交易日
+#: `(覆盖的上市股票数 ÷ stock_meta 里 is_listed 的只数)`，≥95% 就算"这一天的价格
+#: 已经到位，剩下的零头正是重试队列要补的那几只"。
+#:
+#: 为什么这个数在这里又出现一次：口径的实现方在 web 层，而 `app/core/` **不许**
+#: 反向 import `app/web/`（`tests/regression/test_core_web_layering.py` 用 AST 钉死）。
+#: 为了不让两处漂移，`tests/regression/test_partial_vs_retryable.py::
+#: test_coverage_threshold_matches_auto_update_due_gate` 逐值断言两边相等（web 侧
+#: 改名/改值会红）。这里的门槛**只**用于"这一轮能不能只做重试"，不参与
+#: "要不要更新"的裁决（那个判据仍然只有 `auto_update_due_reason` 一份）。
+RETRY_ONLY_PRICE_COVERAGE_MIN = 0.95
+
+#: retry-only 快路径要证明"本轮除了重试没有别的真实工作"，其中一条是"各低频域都
+#: 没到期"。每项 = (步骤名, 水位键常量名, 间隔天数属性, 开关属性)。
+#: 键与间隔**全部取 `IncrementalUpdater` 自己的常量/配置属性**（不复制字面量），
+#: 判据也只有一份实现：`IncrementalUpdater._refresh_due()`。
+#: 只登记"水位 + 间隔"直接挂在 owner 上的域；业务概览/指数估值/统计域各自的
+#: `refresh_if_due()` 判据不在这里复制一份（R1：一个事实一个实现）——它们到期时
+#: 最多延后到下一轮整轮，而快路径本来就只跑几十秒。
+_RETRY_ONLY_LOW_FREQ_DOMAINS: tuple[tuple[str, str, str, str | None], ...] = (
+    (
+        "cashflow_supplement", "_CASHFLOW_SUPPLEMENT_STATE_KEY",
+        "cashflow_supplement_refresh_interval_days", "cashflow_supplement_auto_enabled",
+    ),
+    (
+        "balance_sheet_ext", "_BALANCE_SHEET_EXT_STATE_KEY",
+        "balance_sheet_ext_refresh_interval_days", "balance_sheet_ext_auto_enabled",
+    ),
+    (
+        "deducted_profit", "_DEDUCTED_PROFIT_STATE_KEY",
+        "deducted_profit_refresh_interval_days", "deducted_profit_auto_enabled",
+    ),
+    (
+        "fixed_assets", "_FIXED_ASSETS_STATE_KEY",
+        "fixed_assets_refresh_interval_days", "fixed_assets_auto_enabled",
+    ),
+    (
+        "regulatory_metrics", "_REGULATORY_METRICS_STATE_KEY",
+        "regulatory_metrics_refresh_interval_days", "regulatory_metrics_auto_enabled",
+    ),
+    ("indicator_ext", "_INDICATOR_EXT_STATE_KEY", "indicator_ext_max_age_days", None),
+    (
+        "etf_prices", "_ETF_PRICES_STATE_KEY",
+        "etf_prices_refresh_interval_days", "etf_prices_auto_enabled",
+    ),
+    (
+        "hk_dividends", "_HK_DIVIDENDS_STATE_KEY",
+        "hk_dividends_refresh_interval_days", "hk_dividends_auto_enabled",
+    ),
+    # 回购：水位键是 `_refresh_buyback()` 里的字面量（owner 上没有常量），
+    # 间隔仍取 owner 属性。
+    ("buyback", "buyback_last_refresh", "buyback_refresh_interval_days", None),
+)
+
+#: 步骤 → 该步骤逐股失败在 `retry_list` 里登记的 `data_type`。
+#: **只登记能证明 1:1 的步骤**：`prices` 的失败走
+#: `_record_failure_or_missing(code, "price_daily", …)`（prices_step.py），一条失败
+#: 对应一条 `data_type='price_daily'` 的队列项。其它步骤暂不登记：它们的失败与
+#: 队列项的对应关系没被逐条核对过，宁可保持现状（partial），也不冒"把真失败报成
+#: success"的险。要接新步骤，先把它的 `_record_failure*` 调用点的 data_type 钉住。
+_RETRYABLE_STEP_DATA_TYPES: dict[str, tuple[str, ...]] = {
+    "prices": ("price_daily",),
+}
 
 
 def run_incremental_update_flow(
@@ -176,13 +245,19 @@ def run_incremental_update_flow(
         if detail_cb is not None:
             detail_cb("indicators", info)
 
-    # 0. retry-only 快路径（reports/197 §2）：本轮唯一动因是"有到期重试"时，
+    # 0. retry-only 快路径（reports/197 §2）：本轮除了重试没有别的真实工作时，
     #    只跑重试 + 它要求的指标重算，**不碰价格全量/财务/业务概览/ETF**。
     #    判据不成立（retry_only_evidence is None）时这里是零成本直落，正常路径
     #    的行为一字不变。
-    retry_only_evidence = _retry_only_evidence(
-        owner, check_report, max_stocks=max_stocks, logger=logger,
-    )
+    #    判据自身炸了（读不到交易日历/价格库查询报错）→ 回落完整流程，只记
+    #    warning：它只是提速开关，绝不许因为"算不出来"就跳过一轮真实更新。
+    try:
+        retry_only_evidence = _retry_only_evidence(
+            owner, check_report, max_stocks=max_stocks, logger=logger,
+        )
+    except Exception as error:  # noqa: BLE001 - 判据出错只损失速度，不许影响更新
+        logger.warning("retry-only 判据异常，回落完整流程: %s", error)
+        retry_only_evidence = None
     if retry_only_evidence is not None:
         report["retry_only"] = True
         report["retry_only_evidence"] = retry_only_evidence
@@ -264,7 +339,7 @@ def run_incremental_update_flow(
         # 而主流程随后会用 `_announcement_step_result()` 覆盖它（写两次、
         # 后者覆盖前者）。已删除死写；有界更新（--max-stocks）按既有契约
         # 只跑价格 + 指标两段，不在此处塞入公告步骤。
-        report["status"] = aggregate_job_status(report["steps"])
+        report["status"] = _aggregate_report_status(report["steps"])
         report["finished_at"] = datetime.now(UTC).isoformat()
         logger.info("有界价格更新完成: %s", report["status"])
         return report
@@ -758,17 +833,29 @@ def run_incremental_update_flow(
     #     早算会拿到上一交易日的数。失败保留上一轮名册，不清空。
     report_step("floating_blacklist", owner._refresh_floating_blacklist())
 
+    # ─── 状态记账（2026-12-08：单只失败不该把整轮拖成 partial）─────────────
+    # 生产实测：价格 `成功 5574, 失败 1`（error_kind=source_unavailable，已进
+    # retry_list）→ 整轮 partial → 下次调度按 `auto_update_due_reason()=="retry"`
+    # 又起一整轮 44–57 分钟。现在把"失败全都能重试"的步骤记成
+    # `success_with_retries`（失败清单/计数一个都不删），整轮按 success 归并。
+    retryable_summary = _promote_retryable_failures(report, owner=owner, logger=logger)
+
     # ─── 状态记账（reports/197 §2 第二处：补好了却仍记 partial）─────────────
     # 重试把失败的那几只补完之后，"prices 是 partial"已经是**历史**，不是本轮
     # 收尾时的事实。不提升就会出现 2026-11-30 实测的那一幕：日志逐个打出
     # "重试成功并落库: …"、`重试完成: 成功 3, 仍失败 0`，整轮却仍是 partial，
     # 而 `auto_update_state.last_success_at` 停在 3 天前（数据其实已是最好的状态）。
+    # 顺序有意为之：先认"可重试"（partial → success_with_retries），再让这一轮
+    # 真的补齐了重试的那条链把它收成干净的 success —— 两条判据都不许互相吞。
     _promote_prices_after_retry(report, logger=logger)
 
-    report["status"] = aggregate_job_status(report["steps"])
+    if retryable_summary["count"]:
+        report["retryable_failures"] = retryable_summary
+
+    report["status"] = _aggregate_report_status(report["steps"])
     report["finished_at"] = datetime.now(UTC).isoformat()
 
-    logger.info(f"增量更新完成: {report['status']}")
+    logger.info(f"增量更新完成: {report['status']}{_retryable_summary_suffix(retryable_summary)}")
     return report
 
 
@@ -787,11 +874,103 @@ def run_incremental_update_flow(
 #   * `_promote_prices_after_retry` —— 重试补齐后把 prices 的 partial/failed
 #     提升为 success（保留原始状态），让 `report["status"]` 反映"数据实际已完整"。
 #
+# 2026-12-08 追加（同一片故障的另一半：**单只失败把整轮拖成 partial**）：
+#   * `_target_date_price_coverage` —— 目标日覆盖率（与 `auto_update_due_reason`
+#     同一个 95% 口径），供 `_retry_only_evidence` 判"还有没有真实抓取工作"；
+#   * `_low_freq_domains_due` —— 各低频域是否到期（唯一实现
+#     `IncrementalUpdater._refresh_due`）；
+#   * `_promote_retryable_failures` —— 失败代码**全部**已进 retry_list 的步骤记
+#     `success_with_retries`（失败清单/计数不删）；
+#   * `_aggregate_report_status` —— 整轮归并的唯一入口（把 success_with_retries
+#     归一成 success 后交给 `aggregate_job_status`，rejected 语义一字不动）。
+#
 # 为什么不写进主函数体内：`tests/regression/test_update_step_inventory.py` 用
 # `report_step("字面量", …)` 的**首次出现顺序**钉住 `STEP_ORDER`，把这些
 # `report_step` 调用放在主流程之前会改掉"首现顺序"（那正是它要守的东西）。
 # 三个函数都不会跑在 `run_incremental_update_flow` 之外，签名与注入项都是显式的。
 # ─────────────────────────────────────────────────────────────────────────────
+
+
+def _target_date_price_coverage(
+    owner: Any,
+    target_date: str,
+    *,
+    logger: logging.Logger,
+) -> dict[str, Any] | None:
+    """目标交易日的价格覆盖率（口径与 `auto_update_due_reason` 的价格门禁同款）。
+
+    分子分母都照抄那条门禁：``price_daily_raw`` / ``price_daily_qfq`` 在
+    ``target_date`` 当天覆盖的 **股票数** ÷ ``stock_meta`` 里 ``is_listed`` 的只数。
+
+    返回值三态（调用方必须区分，不许把"测不到"当成"没达标"或"达标"）：
+
+    * ``dict`` —— 量到了（含 ``raw_ratio`` / ``qfq_ratio`` 与三个计数）；
+    * ``None`` —— **测不了**：owner 上根本没有价格库入口（离线假 owner / 单元测试）。
+      调用方退回本函数改造前的旧判据（"本地水位已达目标日"），行为与今天一致；
+    * 抛异常 —— 价格库**在**但查询报错。调用方一律回落完整流程：判据不可靠时
+      宁可多跑一轮，也不能让一轮"看起来没事"的快路径盖住真实缺口。
+    """
+    duck = getattr(owner, "duck", None)
+    read_query = getattr(duck, "read_query", None)
+    if not callable(read_query):
+        return None
+    rows = read_query(
+        """SELECT
+               (SELECT COUNT(DISTINCT stock_code) FROM price_daily_raw
+                 WHERE trade_date = CAST(? AS DATE)) AS raw_codes,
+               (SELECT COUNT(DISTINCT stock_code) FROM price_daily_qfq
+                 WHERE trade_date = CAST(? AS DATE)) AS qfq_codes,
+               (SELECT COUNT(*) FROM stock_meta WHERE is_listed IS TRUE) AS listed_codes""",
+        [target_date, target_date],
+    )
+    if not rows:
+        return None
+    row = rows[0]
+    listed_codes = int(row.get("listed_codes") or 0)
+    if listed_codes <= 0:
+        # 空库/测试库：没有分母就没有覆盖率（门禁侧同样回落到旧判据）。
+        return None
+    raw_codes = int(row.get("raw_codes") or 0)
+    qfq_codes = int(row.get("qfq_codes") or 0)
+    return {
+        "target_date": target_date,
+        "listed_codes": listed_codes,
+        "raw_codes": raw_codes,
+        "qfq_codes": qfq_codes,
+        "raw_ratio": round(raw_codes / listed_codes, 4),
+        "qfq_ratio": round(qfq_codes / listed_codes, 4),
+    }
+
+
+def _low_freq_domains_due(owner: Any, *, logger: logging.Logger) -> list[str]:
+    """返回**本轮确有工作要做**的低频域步骤名（空列表 = 都没到期）。
+
+    判据只有一份实现：``IncrementalUpdater._refresh_due(水位键, 间隔天数)``
+    —— 这里只是替它把"哪些域有水位"列出来（键与间隔都取 owner 自己的常量/配置
+    属性，见 :data:`_RETRY_ONLY_LOW_FREQ_DOMAINS`）。
+
+    测不了时返回空列表并记 warning：owner 上没有 ``_refresh_due``（离线假 owner）
+    或某个域读不到配置时，这条**收紧**判据不生效 —— 退回本函数改造前的行为。
+    它只决定"这一轮能不能只做重试"，绝不决定"要不要更新"。
+    """
+    check = getattr(owner, "_refresh_due", None)
+    if not callable(check):
+        return []
+    due: list[str] = []
+    for name, key_spec, interval_attr, enabled_attr in _RETRY_ONLY_LOW_FREQ_DOMAINS:
+        try:
+            if enabled_attr is not None and not bool(getattr(owner, enabled_attr, True)):
+                continue  # 关掉的域没有工作要做
+            # 约定：以 "_" 开头的是 owner 上的常量名，否则是字面量水位键。
+            state_key = getattr(owner, key_spec) if key_spec.startswith("_") else key_spec
+            interval_days = int(getattr(owner, interval_attr))
+            if check(state_key, interval_days):
+                due.append(name)
+        except Exception as error:  # noqa: BLE001 - 判不出来就不让这条判据生效
+            logger.warning(
+                "retry-only 低频域到期核对失败(%s)，该判据本轮不生效: %s", name, error,
+            )
+    return due
 
 
 def _retry_only_evidence(
@@ -801,26 +980,40 @@ def _retry_only_evidence(
     max_stocks: int,
     logger: logging.Logger,
 ) -> dict[str, Any] | None:
-    """判断"本轮唯一的动因就是有到期重试"，成立时返回判据证据，否则返回 ``None``。
+    """判断"本轮除了重试没有别的真实工作"，成立时返回判据证据，否则返回 ``None``。
 
-    判据（三条同时成立）：
+    判据（同时成立）：
 
     1. ``check_report["retry_tasks"]`` 非空 —— 确实有到期重试；
     2. ``check_report["new_trading_days"]`` 为空 —— 没有新交易日，价格窗口没前进；
-    3. **价格目标日已达成** —— ``check_report["latest_local_price_date"]``
-       （= ``owner._get_latest_local_price_date()`` 的读数）
-       ≥ ``owner._latest_expected_trading_date(cn_today())``。
+    3. **目标日价格覆盖率已达门槛**（:data:`RETRY_ONLY_PRICE_COVERAGE_MIN`，与
+       ``auto_update_due_reason`` 同一个 95% 口径）—— raw 覆盖率没到位，说明
+       `auto_update_due_reason()` 会返回 `"raw"`，也就是"还有真抓取工作"要做；
+       raw 到位时那个判据只会返回 `""`（今天齐了）或 `"qfq"`（只等源侧发布 qfq，
+       本轮再跑一遍整轮也一分钟都提前不了），两种都不是"真实工作"。
+       ⚠️ 所以这里卡的是 **raw** 覆盖率；``qfq_ratio`` 只记进证据供复盘，不参与
+       放行——把它也卡到 95% 会让"源侧当天不发 qfq"的那几个小时里每一轮重试都
+       重新变成 44–57 分钟整轮（reports/197 §3 与 reports/200 §7 的现场）。
+    4. **各低频域都没到期** —— 见 :func:`_low_freq_domains_due`。
 
-    第 3 条**不重新实现一套目标日逻辑**（R1：一个事实只能有一个实现）：目标日仍由
-    `IncrementalUpdater._latest_expected_trading_date` 给出（含"当天 15:30 前用上一
-    个已收盘交易日"的口径），本地水位仍由 `check_report` 里已有的
-    ``latest_local_price_date`` 给出，这里只做一次字符串比较。
+    2026-12-08 改造（生产实测）：旧第 3 条要求 ``latest_local_price_date``
+    （= raw 的 ``MAX(trade_date)``）已达到目标交易日，于是"5,575 只里就缺 1 只"
+    同样判为不成立 → 又跑一整轮 44–57 分钟。判据的本质是"**有没有除重试之外的
+    真实工作**"，不是"覆盖率是否 100%"：95% 门槛之外剩下的零头，正是重试队列
+    要补的那几只。所以第 3 条改成覆盖率，门槛直接复用门禁的 95%。
+
+    判据**不重新实现**任何既有口径（R1）：
+    * 目标日 —— ``IncrementalUpdater._latest_expected_trading_date``（含"当天
+      15:30 前用上一个已收盘交易日"的口径）；
+    * 覆盖率 —— 目标日覆盖股票数 ÷ ``is_listed`` 只数；
+    * 低频域到期 —— ``IncrementalUpdater._refresh_due``。
 
     ``max_stocks > 0``（``--max-stocks`` 有界更新）**不算** retry-only：有界更新的
     语义就是"抓 N 只的价格"，把价格步骤跳掉会让这个开关变成空操作。
 
-    判据只是提速开关，**不许反过来决定更新是否发生**：任何异常（如读不到交易日历）
-    都退回正常路径，只记一条 warning。
+    判据只是提速开关，**不许反过来决定更新是否发生**：目标日算不出来 → 退回正常
+    路径；覆盖率/低频域**量不到**（离线 owner）→ 退回本函数改造前的旧判据"本地
+    水位已达目标日"，一个字节都不放宽也不收紧。
     """
     if max_stocks > 0:
         return None
@@ -829,24 +1022,60 @@ def _retry_only_evidence(
         return None
     if check_report.get("new_trading_days"):
         return None
-    latest_local = check_report.get("latest_local_price_date")
-    if not latest_local:
-        return None
     try:
         target_date = owner._latest_expected_trading_date(cn_today().strftime("%Y-%m-%d"))
     except Exception as error:  # noqa: BLE001 - 判据不可用就退回正常路径
         logger.warning("retry-only 判据计算失败，按正常路径执行: %s", error)
         return None
-    latest_local = str(latest_local)[:10]
+    latest_local = check_report.get("latest_local_price_date")
+    latest_local = str(latest_local)[:10] if latest_local else None
     target_date = str(target_date)[:10]
-    if latest_local < target_date:
+
+    coverage = _target_date_price_coverage(owner, target_date, logger=logger)
+    if coverage is None:
+        # 覆盖率测不了 → 保持改造前的判据（本地水位已达目标日）。证据 dict 也保持
+        # 改造前的四个键（既有回归用例逐字断言过这个形状）。
+        if latest_local is None or latest_local < target_date:
+            return None
+    elif coverage["raw_ratio"] < RETRY_ONLY_PRICE_COVERAGE_MIN:
+        logger.info(
+            "retry-only 判据不成立：目标日 %s 的价格覆盖率 raw=%.1f%% qfq=%.1f%%"
+            " < %.0f%%（上市 %d 只）→ 还有真实抓取工作，跑整轮",
+            target_date,
+            coverage["raw_ratio"] * 100,
+            coverage["qfq_ratio"] * 100,
+            RETRY_ONLY_PRICE_COVERAGE_MIN * 100,
+            coverage["listed_codes"],
+        )
         return None
-    return {
+
+    due_domains = _low_freq_domains_due(owner, logger=logger)
+    if due_domains:
+        logger.info(
+            "retry-only 判据不成立：低频域到期 %s → 跑整轮（不许把它们的更新吞掉）",
+            ", ".join(due_domains),
+        )
+        return None
+
+    evidence: dict[str, Any] = {
         "retry_tasks": len(retry_tasks),
         "new_trading_days": 0,
         "latest_local_price_date": latest_local,
         "target_date": target_date,
     }
+    if coverage is not None:
+        evidence["price_coverage"] = coverage
+    logger.info(
+        "retry-only 快路径生效：目标日 %s，到期重试 %d 个，覆盖率 %s，低频域均未到期",
+        target_date,
+        len(retry_tasks),
+        (
+            f"raw={coverage['raw_ratio'] * 100:.1f}% qfq={coverage['qfq_ratio'] * 100:.1f}%"
+            if coverage is not None
+            else "未知（退回本地水位判据）"
+        ),
+    )
+    return evidence
 
 
 def _run_retry_only_cycle(
@@ -923,7 +1152,7 @@ def _run_retry_only_cycle(
             "reason": RETRY_ONLY_SKIPPED_REASON,
         }
 
-    report["status"] = aggregate_job_status(report["steps"])
+    report["status"] = _aggregate_report_status(report["steps"])
     report["finished_at"] = datetime.now(UTC).isoformat()
     logger.info(
         "增量更新完成: %s（retry-only 快路径：重试 %d 个任务，成功 %d，仍失败 %d）",
@@ -947,6 +1176,11 @@ def _promote_prices_after_retry(report: dict[str, Any], *, logger: logging.Logge
     ``promoted_after_retry=True``，状态页/复盘可以区分"一次跑成的 success"与
     "重试补齐后的 success"（R2：状态由事实派生，但证据必须留着）。
 
+    2026-12-08：``status_before`` 也接受新状态 ``success_with_retries`` ——
+    价格步"1 只失败但已进重试队列"被记成 success_with_retries 之后，本轮
+    重试真的把它补齐了（``still_failing == 0`` 且 ``succeeded > 0``），
+    这一步就该把它收成干净的 ``success``（原始状态照样留在证据里）。
+
     这一步之后才调 ``aggregate_job_status``：``report["status"]`` 必须反映
     "数据实际已完整"，而 ``auto_update.AutoUpdateController.run_once`` 只在
     ``status == "success"`` 时写 ``last_success_at``（auto_update.py:428-432）。
@@ -957,7 +1191,7 @@ def _promote_prices_after_retry(report: dict[str, Any], *, logger: logging.Logge
     if not isinstance(prices, dict) or not isinstance(retries, dict):
         return False
     status_before = str(prices.get("status") or "")
-    if status_before not in {"partial", "failed"}:
+    if status_before not in {"partial", "failed", SUCCESS_WITH_RETRIES}:
         return False
     succeeded = int(retries.get("succeeded") or 0)
     still_failing = int(retries.get("still_failing") or 0)
@@ -972,3 +1206,108 @@ def _promote_prices_after_retry(report: dict[str, Any], *, logger: logging.Logge
         status_before, succeeded, attempted,
     )
     return True
+
+
+def _aggregate_report_status(steps: dict[str, Any]) -> str:
+    """整轮状态的**唯一**归并入口：先把新状态归一，再交给 `aggregate_job_status`。
+
+    唯一的归一只有一条：``success_with_retries`` → ``success``（"失败全都排队等着
+    下一轮自动补"，不是本轮的数据缺口）。归并阶梯本身仍然只有
+    `app.core.job_status.aggregate_job_status` 一份实现——``rejected`` 的顶端优先级
+    在那边，这里一个字的语义都没动：本函数只把状态**文本**换个名字，绝不因为
+    "可重试"就把 partial/failed/rejected 抬成 success。
+
+    步骤字典里保留的仍是原状态（``success_with_retries``）+ 失败清单/计数，
+    状态页与 job_logs 因此看得见"这轮有失败、只是都可重试"。
+    """
+    normalized: dict[str, Any] = {}
+    for name, step in steps.items():
+        raw = step.get("status", "partial") if isinstance(step, dict) else step
+        text = str(raw).strip().lower()
+        normalized[name] = "success" if text == SUCCESS_WITH_RETRIES else raw
+    return aggregate_job_status(normalized)
+
+
+def _promote_retryable_failures(
+    report: dict[str, Any], *, owner: Any, logger: logging.Logger,
+) -> dict[str, Any]:
+    """把"失败代码全部已进重试队列"的步骤记成 ``success_with_retries``。
+
+    只认 :data:`_RETRYABLE_STEP_DATA_TYPES` 里登记过的步骤（目前只有 ``prices``），
+    且**四个条件全部成立**才会升：
+
+    1. 步骤当前是 ``partial``/``failed``（``success``/``rejected`` 一律不碰）；
+    2. 步骤带 ``failed_codes`` 清单，且 ``failed`` 计数与清单长度一致
+       —— 价格步的清单是 ``failed_codes[:20]``（真实现如此），数目对不上就
+       证明不了"**全部**可重试"，按真 partial 处理；
+    3. 清单里**每一只**都能在 ``retry_list`` 里查到（``data_type`` 对得上、
+       ``retry_count < max_retries``、``error_kind`` 不是 legal_empty /
+       source_unsupported）—— 见 `retry_tasks.retryable_failure_codes`；
+    4. 第 3 条查不到/查询报错 → 空集 → 不升级（宁可少报 success，绝不假绿）。
+
+    返回披露摘要 ``{"count": 只数, "by_data_type": {…}, "steps": {…}}``：失败
+    清单与计数**不删不改**，另加 ``retryable_failed`` / ``retryable_failed_codes``
+    / ``retry_data_types`` 与本轮进队列的来源分布，供状态页与末尾那行日志使用。
+    """
+    steps = report.get("steps") or {}
+    sqlite = getattr(owner, "sqlite", None)
+    by_data_type: dict[str, int] = {}
+    upgraded: dict[str, dict[str, Any]] = {}
+    total = 0
+    for name, data_types in _RETRYABLE_STEP_DATA_TYPES.items():
+        step = steps.get(name)
+        if not isinstance(step, dict):
+            continue
+        status_before = str(step.get("status") or "").strip().lower()
+        if status_before not in {"partial", "failed"}:
+            continue
+        codes = [str(code) for code in (step.get("failed_codes") or []) if code]
+        failed = int(step.get("failed") or 0)
+        if not codes or failed != len(codes):
+            continue
+        matched: dict[str, list[str]] = {}
+        for data_type in data_types:
+            hit = retryable_failure_codes(
+                sqlite, codes, data_type=data_type, logger=logger,
+            )
+            if hit:
+                matched[data_type] = sorted(hit)
+        covered = set().union(*matched.values()) if matched else set()
+        if len(covered) != len(codes):
+            continue
+        step["status"] = SUCCESS_WITH_RETRIES
+        step["status_before_retryable_upgrade"] = status_before
+        step["retryable_failed"] = len(covered)
+        step["retryable_failed_codes"] = sorted(covered)
+        step["retry_data_types"] = sorted(matched)
+        for data_type, hit in matched.items():
+            by_data_type[data_type] = by_data_type.get(data_type, 0) + len(hit)
+        total += len(covered)
+        upgraded[name] = {
+            "status_before_retryable_upgrade": status_before,
+            "retryable_failed": len(covered),
+            "retry_data_types": sorted(matched),
+        }
+    if upgraded:
+        logger.info(
+            "增量更新回执: %s 全部失败都可重试（%d 只已进重试队列，来源 %s）→ "
+            "该步骤记 success_with_retries，整轮不因它们降级",
+            ", ".join(sorted(upgraded)),
+            total,
+            ", ".join(f"{name}×{count}" for name, count in sorted(by_data_type.items())),
+        )
+    return {"count": total, "by_data_type": dict(sorted(by_data_type.items())), "steps": upgraded}
+
+
+def _retryable_summary_suffix(summary: dict[str, Any]) -> str:
+    """整轮结束那行的尾巴：``（其中 N 只进入重试队列，来源：price_daily×N）``。
+
+    没有任何可重试失败时返回空串——那行日志就与改造前逐字相同。
+    """
+    count = int(summary.get("count") or 0)
+    if count <= 0:
+        return ""
+    sources = ", ".join(
+        f"{name}×{value}" for name, value in (summary.get("by_data_type") or {}).items()
+    )
+    return f"（其中 {count} 只进入重试队列，来源：{sources}）"

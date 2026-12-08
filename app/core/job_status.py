@@ -15,12 +15,26 @@ _STATUS_SEVERITY: dict[str, int] = {
     "partial": 3,
     "success": 2,
     "ok": 2,
+    # 2026-12-08 复审 P1-6：`success_with_retries` = "本步有失败，但每一条失败都已进
+    # `retry_list` 且还有剩余重试次数"（定义在
+    # `app/core/update_parts/retry_tasks.py::SUCCESS_WITH_RETRIES`）。
+    # 它**与 success 同级**（rank 2，不是 3）：语义上"数据会在下一轮自动补上"，
+    # 失败清单/计数仍原样留在步骤字典里可查。此前未登记 → 落到
+    # `_UNKNOWN_STATUS_RANK` = partial，任何按 rank 归并/展示的消费者（不只是整轮那
+    # 一个归并点）都会把它当降级——正是 `up_to_date` 踩过的同一个坑。
+    "success_with_retries": 2,
     # 2026-12-04：`up_to_date` 是"没有待补数据"的**良性**终止态（hk_prices 等
     # 按数据侧判待补的低频域会产生它）。此前未登记 → 落到 _UNKNOWN_STATUS_RANK
     # = partial → 前端显示"未知状态"且 last_success_at 不写。与 skipped 同级。
     "up_to_date": 1,
     "skipped": 1,
 }
+# 与 success 同义的状态（`success_with_retries` 归并后仍是 success）。
+# `aggregate_job_status` 的"全部成功"判据必须按这个集合走，否则登记了 rank 也
+# 白搭：它原来只认 {"success", "ok"} → 整轮仍会被判成 partial。
+_SUCCESS_EQUIVALENT: frozenset[str] = frozenset(
+    {"success", "ok", "success_with_retries"}
+)
 # 未登记的状态码按 partial 处理（保守：不认识的情况不允许显示为成功）。
 _UNKNOWN_STATUS_RANK = _STATUS_SEVERITY["partial"]
 
@@ -50,7 +64,7 @@ def aggregate_job_status(steps: dict[str, Any]) -> str:
     executed = [
         status for status in statuses if status not in {"skipped", "deferred"}
     ]
-    if not executed or all(status in {"success", "ok"} for status in executed):
+    if not executed or all(status in _SUCCESS_EQUIVALENT for status in executed):
         return "success"
     if all(status in {"failed", "error"} for status in executed):
         return "failed"
@@ -78,8 +92,10 @@ def merge_step_status(
     Returns:
         ``{"status": 最坏状态, "reason": 最坏步骤的 reason, "sub_steps": [...], **extra}``
 
-    严重度：``rejected > failed/error > partial > success/ok > skipped``；
-    ``skipped``（未执行）不参与最坏值计算，全部 skipped 时结果为 ``skipped``。
+    严重度：``rejected > failed/error > partial > success/ok/success_with_retries
+    > skipped``；``skipped``（未执行）不参与最坏值计算，全部 skipped 时结果为
+    ``skipped``。``success_with_retries`` 与 ``success`` 同级（"失败都排在下一轮"），
+    见 :data:`_STATUS_SEVERITY` 的 2026-12-08 说明。
     """
     executed: list[dict[str, Any]] = []
     for step in steps:

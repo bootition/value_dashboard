@@ -18,19 +18,113 @@ updater（业务概览 / 股本链 / 国债曲线 / 融资事件 / 指数估值 
 - **行为零变更**：分支顺序、SQL 字面量、日志文案、异常类型、`_mark_retry_failed`
   的退避参数全部原样；本模块只是把 `self.` 换成 `owner.`、把两个模块级
   依赖改成入参。
+
+## 2026-12-08 追加：`success_with_retries` 与"失败到底进没进 retry_list"
+
+现场（生产日志）：一轮价格阶段 `成功 5574, 失败 1`（`error_kind=source_unavailable`，
+如 `fetch timeout after 45s`），那只**已经进了 retry_list 且有剩余重试次数**，
+整轮却被记成 `partial` → 下一次调度看到"有到期重试"又起一整轮（实测 44–57 分钟）。
+
+这里只是把**已经存在的入队判据**（`check_retry_tasks()` 那条 SQL，契约 §1/§5 的
+分类唯一实现在那里）抄成一次核对查询：某步的失败代码是否**全部**在 `retry_list`
+里、还有剩余重试次数、且**错误种类本身可重试**。是 → 该步记
+`SUCCESS_WITH_RETRIES`（数据会在下一轮自动补上，不是数据口径错误）；
+不是 → 保持 `partial`/`failed`，一个字都不改。
+
+⚠️ 这里**不新造**失败分类：`error_kind` 的语义全部复用
+`app/core/update_parts/retry.py` 已有的那份定义。
+
+## 2026-12-08 复审 P0-2 更正：判据从黑名单改成**白名单**
+
+初版判据是"`error_kind NOT IN {legal_empty, source_unsupported}`"，而这两类在
+录入阶段（`update.py::_record_failure_or_missing`）就转成 `missing_list`、
+**根本进不了 retry_list** —— 黑名单对着已进队的行等价于"什么都不挡"。真正被
+放行的是 `unknown`（`_record_failure` 的默认值，典型来源=**写库失败**）与
+`per_symbol_data_error`（单票列缺失/解析失败）：两类都是**确定性**失败，重试
+同一份数据还是失败，却被报成 `success_with_retries` → 整轮假绿、`last_success_at`
+说谎；而且会**自我续期**（耗尽 `max_retries` 时行被删转 missing_list，下一轮同股
+再失败重新 INSERT → `retry_count` 回到 0 → 又"可重试"）。
+
+现在只放行 `RETRYABLE_ERROR_KINDS = {source_unavailable, deadline}`（源侧真的
+可能自己好起来的那两类）。写库失败另有独立取值 `WRITE_FAILED_ERROR_KIND`
+（`write_failed`，由 `prices_step.persist_batch` / 本模块的价格重试落库分支显式
+标注），它天然在白名单外。
 """
 
 from __future__ import annotations
 
 import json
 import logging
-from collections.abc import Callable
+from collections.abc import Callable, Iterable
 from typing import Any
 
 from app.core.adapters.base import FetchRequest
 from app.core.financial_period import cn_today
+from app.core.update_parts.retry import (
+    RETRYABLE_ERROR_KINDS,
+    WRITE_FAILED_ERROR_KIND,
+    mark_retry_failed,
+)
 
-__all__ = ["retry_failed_tasks"]
+__all__ = ["SUCCESS_WITH_RETRIES", "retry_failed_tasks", "retryable_failure_codes"]
+
+#: 步骤级新状态：本步**有失败**，但每一条失败都已进 `retry_list` 且还有剩余重试次数
+#: —— 即"下一轮会自动补上，不是本轮的数据口径错误/校验失败"。
+#: 归并口径的唯一消费点是 `app/core/update_parts/flow.py::_aggregate_report_status`
+#: （按 `success` 参与 `aggregate_job_status`；`rejected` 的顶端优先级一字不动）。
+#: 失败清单/计数仍然留在步骤里，不许因为"可重试"就隐藏。
+SUCCESS_WITH_RETRIES = "success_with_retries"
+
+
+def retryable_failure_codes(
+    sqlite: Any,
+    codes: Iterable[str],
+    *,
+    data_type: str,
+    logger: logging.Logger,
+) -> set[str]:
+    """``codes`` 里"确实已进 retry_list、且**错误种类本身就可重试**"的那些代码。
+
+    判据是**白名单**（2026-12-08 复审 P0-2 的修法）：``retry_count <
+    max_retries`` **且** ``error_kind ∈ RETRYABLE_ERROR_KINDS``
+    （``source_unavailable`` / ``deadline``，唯一定义在
+    `app/core/update_parts/retry.py`）。
+
+    为什么不再用"排除 legal_empty / source_unsupported"的黑名单：那两类在录入
+    阶段就已转成 `missing_list`、**根本不会出现在 retry_list 里**，黑名单对着
+    已进队的行等价于"什么都不挡"。真正被放行的是 ``unknown``（`_record_failure`
+    的默认值，典型来源=写库失败）与 ``per_symbol_data_error``（单票列缺失/
+    解析失败）—— 两类都是**确定性**失败，重试同一份数据还是失败，却被报成
+    success_with_retries（整轮假绿、`last_success_at` 说谎）。
+
+    **不**要求 ``next_retry_at`` 已到期 —— 排在退避窗口里也是"下一轮会补上"。
+
+    任何查询异常都返回空集：调用方据此按"真 partial"处理。宁可少报一次
+    success，也绝不把查不到的失败说成可重试（那是假绿）。
+    """
+    wanted = sorted({str(code) for code in codes if code})
+    if not wanted:
+        return set()
+    kinds = sorted(RETRYABLE_ERROR_KINDS)
+    placeholders = ", ".join("?" for _ in wanted)
+    kind_placeholders = ", ".join("?" for _ in kinds)
+    try:
+        rows = sqlite.query(
+            f"""SELECT DISTINCT stock_code FROM retry_list
+                WHERE data_type = ?
+                  AND retry_count < max_retries
+                  AND COALESCE(error_kind, 'unknown') IN ({kind_placeholders})
+                  AND stock_code IN ({placeholders})""",
+            [data_type, *kinds, *wanted],
+        )
+    except Exception as error:  # noqa: BLE001 - 核对不出来就按真 partial 处理
+        logger.warning("核对失败代码是否已进重试队列失败(%s): %s", data_type, error)
+        return set()
+    return {
+        str(row["stock_code"])
+        for row in (rows or [])
+        if row.get("stock_code")
+    }
 
 
 def retry_failed_tasks(
@@ -339,7 +433,14 @@ def retry_failed_tasks(
                 )
         except (RuntimeError, ValueError, TypeError) as error:
             still_failing += 1
-            owner._mark_retry_failed(retry_id, str(error))
+            # 2026-12-08 复审 P0-2：抓取已经成功、失败发生在**落库**这一侧 →
+            # 必须落成独立的 `write_failed`（不许留在上一轮的 kind / 默认 unknown）。
+            # 确定性错误（约束/哈希/源材料缺失）重试同一份数据还是失败，因此
+            # 它不在 `RETRYABLE_ERROR_KINDS` 白名单里，不会被报成 success_with_retries。
+            mark_retry_failed(
+                owner.sqlite, retry_id, str(error),
+                logger=logger, error_kind=WRITE_FAILED_ERROR_KIND,
+            )
             continue
         owner.sqlite.execute("DELETE FROM retry_list WHERE id = ?", [retry_id])
         success_count += 1

@@ -410,7 +410,9 @@ _MEMORY_LIMIT_OVERRIDE_LOCK = threading.Lock()
 #      `ConnectionException: Can't open a connection to same database file with a
 #       different configuration than existing connections`
 #    ⇒ 写路径开始前**必须**先把缓存只读连接关掉（否则 `_connect_writer` 只能靠
-#      ~90s 退避硬等）。因此写路径入口先 `invalidate`，拿到写锁前就关闭。
+#      退避硬等）。因此写路径入口先 `invalidate`，拿到写锁前就关闭；2026-12-08
+#      起 `_connect_writer` 还会判定"挡路的是不是本进程"，是自家读连接就
+#      **进程内排队**等它归还，不再按"外部持锁"睡退避曲线（见「写连接等待曲线」）。
 # 2. **跨进程不共享**：本进程只要持有 read_only 句柄，**另一个进程**（自动更新
 #    子进程 / CLI）就以读写方式**打不开**这个文件，实测重试 6 次（~3s）全部
 #    `IO Error: Cannot open file ... 另一个程序正在使用此文件`，父进程一关就好
@@ -443,6 +445,172 @@ _WRITE_DRAIN_WAIT_SECONDS = 2.0
 # 2026-11-30 reports/197 §4：原先每条重试都打 WARNING + 原始错误全文，
 # DuckDB 的锁消息是三行（含持锁进程的绝对路径与 PID），一天刷满 start.log。
 _WRITE_STALL_LOG_SECONDS = 10.0
+
+# =============================================================================
+# 写连接等待曲线（2026-12-08 现场：写锁竞争导致的长时间停顿）
+# =============================================================================
+#
+# ## 现场
+# 更新子进程 `data/logs/auto-update-child.log` 当天 **24 次**
+# `写连接被占用，等待后重试`；其中两段各连败 10 次：
+#   14:15:29→14:16:30（61.5s）、14:20:29→14:21:28（60.1s），
+# 旧曲线 `(0.5,1,2,3,4,5,6,8,10,12,15,20)` 共 12 次 ≈ 86s，
+# **≈49.5s 是纯 sleep**（0.5+1+2+3+4+5+6+8+10+12），且尾巴 12+15+20=47s
+# 全在"最后一次失败之后"。
+#
+# ## 谁在抢（取证结论，见 reports 里本轮回信）
+# * 同一进程内**不可能**产生这条消息：实测同进程"持只读连接 + 开读写连接"
+#   抛 `ConnectionException: Can't open a connection to same database file
+#   with a different configuration`；只有**另一个进程**持只读句柄时才会抛
+#   `IO Error: Cannot open file ... 另一个程序正在使用此文件`（Windows 共享
+#   违规，消息第二段还带持锁进程 exe 与 PID）。
+# * 更新子进程里价格写入是**单线程**的（抓取跑在 `vd-price-request` /
+#   `vd-price-stock` 线程池、从不碰写连接；`flow.py` 的步骤串行），
+#   所以当天那 24 次不是"自己人抢自己人"，而是 Web 进程的**只读连接**
+#   （open-per-query：查询期间持有文件句柄，查询结束才释放）。
+#
+# ## 曲线
+# 持锁者往往在几秒内就释放（Web 单条查询结束），旧曲线却让重试间隔一路涨到
+# 20s —— 于是"锁早放开了，我们还在睡"。改成 **0.1s 起指数退避、3s 封顶、
+# 总预算 60s**：预算内可重试 ~23 次（旧 12 次），且任意时刻离上次尝试不超过
+# 3s。每条重试**仍然各打一条 WARNING**（`test_writer_connect_retry_visibility.py`
+# 钉住的可见性不许回退）。
+_WRITE_RETRY_INITIAL_SECONDS = 0.1
+_WRITE_RETRY_CAP_SECONDS = 3.0
+_WRITE_RETRY_BUDGET_SECONDS = 60.0
+# 持锁者是**本进程**时的排队上限（秒）：这种情况不该按"外部持锁"退避，
+# 而应等自家读连接归还（见 `_wait_local_readers`）。
+_WRITE_LOCAL_QUEUE_SECONDS = 30.0
+
+
+def _write_retry_plan(
+    *,
+    initial: float = _WRITE_RETRY_INITIAL_SECONDS,
+    cap: float = _WRITE_RETRY_CAP_SECONDS,
+    budget: float = _WRITE_RETRY_BUDGET_SECONDS,
+) -> tuple[float, ...]:
+    """预算内的等待序列（纯函数，可直接断言，不 sleep）。
+
+    0.1 → 0.2 → 0.4 → 0.8 → 1.6 → 3.0 → 3.0 …（封顶 3s），
+    累加不超过 ``budget``；首项即"第一次重试前等多久"。
+    """
+    if initial <= 0 or cap <= 0 or budget <= 0:
+        return ()
+    delays: list[float] = []
+    total = 0.0
+    attempt = 0
+    while True:
+        delay = min(initial * (2 ** min(attempt, 30)), cap)
+        if total + delay > budget:
+            return tuple(delays)
+        delays.append(delay)
+        total += delay
+        attempt += 1
+
+
+def _is_in_process_open_conflict(error: BaseException) -> bool:
+    """持锁者是不是**本进程自己**（判据：DuckDB 的配置冲突异常）。
+
+    实测（2026-12-08，Temp 库）：本进程已有一条 read_only 连接时再开读写连接，
+    DuckDB 抛 `ConnectionException: Can't open a connection to same database
+    file with a different configuration than existing connections` —— 这是
+    "自家句柄挡路"的**唯一**可靠指纹。外部进程持锁走的是 Windows 共享违规
+    （`IOException` + "另一个程序正在使用此文件"），两者不得混用：
+    把外部锁当自家锁会一直排队到超时，把自家锁当外部锁就是本轮要修的 60s 空等。
+    """
+    if not isinstance(error, duckdb.ConnectionException):
+        return False
+    return "different configuration" in str(error)
+
+
+# 进程内"谁正在读"的账：写连接要开的瞬间若本进程还有读连接在用，
+# 就排队等它们归还（毫秒级），而不是按外部持锁退避。
+#
+# 同时按**线程**记账：若挡路的就是当前线程自己（`with read_connection():` 里
+# 再开写事务这种嵌套写法），等下去永远等不到自己 —— 那种情况必须立刻如实
+# 抛错，而不是把 30s 进程内预算 × 23 轮重试全烧在自等上。
+_LOCAL_READ_GATE = threading.Condition(threading.Lock())
+_LOCAL_READ_COUNTS: dict[str, int] = {}
+_LOCAL_READ_THREADS: dict[tuple[str, int], int] = {}
+
+
+def _local_read_enter(key: str) -> None:
+    thread_key = (key, threading.get_ident())
+    with _LOCAL_READ_GATE:
+        _LOCAL_READ_COUNTS[key] = _LOCAL_READ_COUNTS.get(key, 0) + 1
+        _LOCAL_READ_THREADS[thread_key] = _LOCAL_READ_THREADS.get(thread_key, 0) + 1
+
+
+def _local_read_leave(key: str) -> None:
+    thread_key = (key, threading.get_ident())
+    with _LOCAL_READ_GATE:
+        remaining = _LOCAL_READ_COUNTS.get(key, 1) - 1
+        if remaining > 0:
+            _LOCAL_READ_COUNTS[key] = remaining
+        else:
+            _LOCAL_READ_COUNTS.pop(key, None)
+        thread_remaining = _LOCAL_READ_THREADS.get(thread_key, 1) - 1
+        if thread_remaining > 0:
+            _LOCAL_READ_THREADS[thread_key] = thread_remaining
+        else:
+            _LOCAL_READ_THREADS.pop(thread_key, None)
+        _LOCAL_READ_GATE.notify_all()
+
+
+def _local_read_count(key: str) -> int:
+    with _LOCAL_READ_GATE:
+        return _LOCAL_READ_COUNTS.get(key, 0)
+
+
+def _local_read_held_by_current_thread(key: str) -> bool:
+    with _LOCAL_READ_GATE:
+        return _LOCAL_READ_THREADS.get((key, threading.get_ident()), 0) > 0
+
+
+def _wait_local_readers(key: str, timeout: float) -> bool:
+    """进程内排队：等本进程的读连接全部归还；True=已清空，False=超时。"""
+    if timeout <= 0:
+        return _local_read_count(key) == 0
+    with _LOCAL_READ_GATE:
+        return _LOCAL_READ_GATE.wait_for(
+            lambda: _LOCAL_READ_COUNTS.get(key, 0) == 0, timeout,
+        )
+
+
+class WriteWaitStats:
+    """一次写锁等待回合的可观测计数（回信要的"重试 N 次 / 累计 / 最长"）。
+
+    口径：``total_wait`` / ``max_wait`` 记的是**计划等待时长**（sleep 的秒数 /
+    进程内排队实测秒数），不含 SQL 执行时间 —— 它回答的是"为了拿到写连接，
+    我们空等了多久"，与 ``_connect_writer`` 恢复行里的墙钟 elapsed 互补。
+    """
+
+    __slots__ = ("local_queue_waits", "max_wait", "retries", "total_wait")
+
+    def __init__(self) -> None:
+        self.reset()
+
+    def reset(self) -> None:
+        self.retries = 0
+        self.total_wait = 0.0
+        self.max_wait = 0.0
+        self.local_queue_waits = 0
+
+    def record(self, seconds: float, *, in_process: bool = False) -> None:
+        waited = max(0.0, float(seconds))
+        self.retries += 1
+        self.total_wait += waited
+        self.max_wait = max(self.max_wait, waited)
+        if in_process:
+            self.local_queue_waits += 1
+
+    def summary_line(self) -> str:
+        """运维汇总行（格式被 `test_write_lock_contention` 钉住）。"""
+        return (
+            f"写锁等待: 重试 {self.retries} 次 / "
+            f"累计 {self.total_wait:.1f}s / 最长 {self.max_wait:.1f}s"
+        )
+
 
 _READ_CACHE_REGISTRY_LOCK = threading.Lock()
 # 每库文件的写纪元：写路径 +1，缓存条目按它对账。
@@ -831,6 +999,23 @@ class DuckDBStore:
         self._preserve_insertion_order = self._load_database_setting(
             "duckdb_preserve_insertion_order", "false"
         )
+        # 写锁等待策略（见模块顶部「写连接等待曲线」）：默认值即本次治理后的
+        # 曲线，config 可覆盖（运维调参不必改代码）。
+        self._write_retry_initial = self._load_seconds_setting(
+            "duckdb_write_retry_initial_seconds", _WRITE_RETRY_INITIAL_SECONDS,
+        )
+        self._write_retry_cap = self._load_seconds_setting(
+            "duckdb_write_retry_cap_seconds", _WRITE_RETRY_CAP_SECONDS,
+        )
+        self._write_retry_budget = self._load_seconds_setting(
+            "duckdb_write_retry_budget_seconds", _WRITE_RETRY_BUDGET_SECONDS,
+        )
+        self._write_local_queue = self._load_seconds_setting(
+            "duckdb_write_local_queue_seconds", _WRITE_LOCAL_QUEUE_SECONDS,
+        )
+        # 本轮写锁等待的可观测计数（每次重试 +1，恢复后由
+        # `flush_write_wait_summary()` 打成一行）。
+        self._write_wait_stats = WriteWaitStats()
 
         # 「裸 connect」守卫（2026-11-25 起**无条件**安装）：
         # * 关缓存只读连接 —— 没有缓存时是空操作；
@@ -914,6 +1099,20 @@ class DuckDBStore:
             pass
         return default
 
+    @staticmethod
+    def _load_seconds_setting(name: str, default: float) -> float:
+        """读一个"秒"配置：缺失/非法/非正数一律回落默认值。
+
+        非正数一律回默认：0 会让重试曲线退化成"同一瞬间打满 60s 预算"、
+        负预算会让 ``_write_retry_plan`` 直接返回空序列 → 写路径变成零重试，
+        那是**悄悄放宽**写锁语义，绝不允许由配置笔误造成。
+        """
+        try:
+            value = float(DuckDBStore._load_database_setting(name, str(default)))
+        except (TypeError, ValueError):
+            return float(default)
+        return value if value > 0 else float(default)
+
     def _connection_config(self) -> dict[str, str]:
         with _MEMORY_LIMIT_OVERRIDE_LOCK:
             override = dict(_MEMORY_LIMIT_OVERRIDE)
@@ -990,11 +1189,19 @@ class DuckDBStore:
         平台特性）。固定 5×0.5s 重试在批量写事务（数秒级）前必然耗尽。
         此处改为指数退避（0.25s 起，3s 封顶，共 12 次，约 28s 窗口），
         写锁活跃时另加 2s 基础等待，骑跨批量写事务而非让调用方 500。
+
+        2026-12-08：真正的 read_only 句柄在存活期间登记进进程内读账
+        （``_local_read_enter``），于是同进程写路径能判定"是自己人挡路"并
+        **排队等本次读查询结束**，而不是按"外部持锁"睡 0.5→20s。
         """
-        conn, _ = self._open_read_connection()
+        conn, read_only = self._open_read_connection()
+        if read_only:
+            _local_read_enter(self._path_key)
         try:
             yield conn
         finally:
+            if read_only:
+                _local_read_leave(self._path_key)
             conn.close()
 
     def _open_read_connection(self) -> tuple[duckdb.DuckDBPyConnection, bool]:
@@ -1090,6 +1297,7 @@ class DuckDBStore:
         cache = self._read_cache
         entry = None if cache is None else cache.take(generation=_write_generation(self._path_key))
         if entry is not None:
+            _local_read_enter(self._path_key)
             try:
                 yield entry.conn
             except BaseException:
@@ -1097,6 +1305,8 @@ class DuckDBStore:
                 # 但绝不复用一条报过错的连接）。
                 cache.discard(entry)
                 raise
+            finally:
+                _local_read_leave(self._path_key)
             cache.release(entry, generation=_write_generation(self._path_key))
             return
         conn, read_only = self._open_read_connection()
@@ -1106,16 +1316,23 @@ class DuckDBStore:
             else None
         )
         if adopted is None:
+            if read_only:
+                _local_read_enter(self._path_key)
             try:
                 yield conn
             finally:
+                if read_only:
+                    _local_read_leave(self._path_key)
                 conn.close()
             return
+        _local_read_enter(self._path_key)
         try:
             yield conn
         except BaseException:
             cache.discard(adopted)
             raise
+        finally:
+            _local_read_leave(self._path_key)
         cache.release(adopted, generation=_write_generation(self._path_key))
 
     def read_query(self, sql: str, params: list[Any] | None = None) -> list[dict]:
@@ -1224,20 +1441,26 @@ class DuckDBStore:
         # 2026-11-24：拿写锁**之前**先让缓存只读连接失效并关闭。同进程
         # read_only + 读写连接共享一个库文件时 DuckDB 直接抛
         # "different configuration"（实测），不先关就只能靠 _connect_writer
-        # 的 ~90s 退避硬等。返回值给 finally 对账用。
+        # 的退避硬等。
         self._invalidate_read_caches(wait_seconds=_WRITE_DRAIN_WAIT_SECONDS)
         committed = False
-        with self._write_lock(timeout):
-            self._revalidate()
-            conn = self._connect_writer()
-            try:
-                yield conn
-                committed = True
-            finally:
-                conn.close()
-                # 写期间别的线程可能又建了缓存只读连接（它读到的是写前的页），
-                # 收尾再失效一次：generation 也一并 +1，双保险。
-                self._invalidate_read_caches()
+        try:
+            with self._write_lock(timeout):
+                self._revalidate()
+                conn = self._connect_writer()
+                try:
+                    yield conn
+                    committed = True
+                finally:
+                    conn.close()
+                    # 写期间别的线程可能又建了缓存只读连接（它读到的是写前的页），
+                    # 收尾再失效一次：generation 也一并 +1，双保险。
+                    self._invalidate_read_caches()
+        finally:
+            # 写锁等待汇总（2026-12-08）：本轮若为拿写连接重试过，这里正好在
+            # 锁**已释放**之后打一行「重试 N 次 / 累计 X.Xs / 最长 Y.Ys」，
+            # 绝不占用写锁窗口本身（失败路径同样要留下这一行）。
+            self.flush_write_wait_summary()
         # 2026-12-02（reports/202 H2）：把「内容纪元」推进移到写锁**释放之后**。
         # content_epoch.bump() 内部用 SQLite `BEGIN IMMEDIATE`（timeout=5s）；
         # 留在 .duckdb.write.lock 块里，会和反向路径
@@ -1266,40 +1489,108 @@ class DuckDBStore:
     def _connect_writer(self) -> duckdb.DuckDBPyConnection:
         """Open a read-write connection with bounded retry (caller holds the write lock).
 
-        同进程 Web 读线程在写锁建立前可能已持有 read_only 连接；Windows
-        DuckDB 此时报 "different configuration"，写连接需要等读连接关闭。
-        旧窗口约 10s，全市场价格更新时曾让 000534 写入失败；延长到约
-        90s，覆盖长查询/慢请求，失败后再交给上层 retry。
+        两类冲突走两条完全不同的等待策略（2026-12-08 修，判据见模块顶部
+        「写连接等待曲线」一节）：
+
+        * **持锁者就是本进程**（DuckDB 抛 ``different configuration`` /
+          本进程还有读连接在用）→ **进程内排队**：先关掉自家缓存只读连接，
+          再用条件变量等自家读连接归还（毫秒级，不睡退避、不吃外部预算）；
+        * **持锁者是外部进程**（Web 进程的只读句柄，Windows 共享违规）→
+          指数退避 0.1s 起、3s 封顶、总预算 60s（约 23 次尝试；旧曲线
+          12 次 ≈ 86s 且尾巴 47s 全在空睡）。
+
+        两条路径**每条重试都各打一条 WARNING**：2026-11-22 实测"另一个进程持
+        只读句柄"时写路径静默卡 52.65s，`test_writer_connect_retry_visibility.py`
+        钉死了这个可见性，不许回退。恢复后另打一条 INFO 汇总（含本轮
+        「重试 N 次 / 累计 X.Xs / 最长 Y.Ys」）。
         """
         last_error: Exception | None = None
-        delays = (0.5, 1.0, 2.0, 3.0, 4.0, 5.0, 6.0, 8.0, 10.0, 12.0, 15.0, 20.0)
+        delays = _write_retry_plan(
+            initial=self._write_retry_initial,
+            cap=self._write_retry_cap,
+            budget=self._write_retry_budget,
+        )
+        total_attempts = len(delays) + 1
         started = time.monotonic()
-        for attempt in range(len(delays) + 1):
+        # 进程内排队的**总**预算（不是每轮 30s）：否则同一把自家读句柄会让
+        # 每一轮都再排队 30s，把 23 轮重试放大成十分钟。
+        local_queue_budget = self._write_local_queue
+        for attempt in range(total_attempts):
             try:
                 conn = _store_connect(
                     str(self._db_path), config=self._connection_config(),
                 )
             except Exception as error:
                 last_error = error
-                if attempt < len(delays):
-                    # 2026-11-22（独立性能审查实测）：这段退避原来**一个字都不打**，
-                    # 于是"另一个进程持只读句柄"时写路径会**静默卡住**（实测 52.65s
-                    # 才成功），日志里看不出任何原因。现在每次重试都留痕。
-                    #
-                    # 2026-11-30（reports/197 §4）：噪音**不是"每条都打"**——那正是
-                    # `tests/regression/test_writer_connect_retry_visibility.py` 钉住
-                    # 的行为（2026-11-22 实测静默卡 52.65s 的教训，不许回退）。噪音是
-                    # **原文全文**：DuckDB 的锁消息是三行、含持锁进程的绝对路径与 PID。
-                    # 所以级别与节奏**一个字不动**（每条 WARNING），只把消息换成
-                    # `_one_line_lock_reason()` 的一行摘要（无进程路径）；退避曲线也不动。
+                if attempt >= len(delays):
+                    break
+                self_held = _local_read_held_by_current_thread(self._path_key)
+                if self_held:
+                    # 同一线程既握着读连接又要开写连接（`with read_connection():
+                    # ... transaction()` 这种嵌套）：等自己永远等不到。旧实现会
+                    # 在这里空转 86s 再失败，现在立刻如实抛出并说明原因。
+                    logger.warning(
+                        "写连接被**本线程**自己的读连接占用（嵌套 读→写），"
+                        "立即失败而不是自等: %s",
+                        _one_line_lock_reason(error),
+                    )
+                    raise error
+                if (
+                    _is_in_process_open_conflict(error)
+                    or _local_read_count(self._path_key)
+                ) and local_queue_budget > 0:
+                    # 自家句柄挡路：先关掉本进程缓存里的只读连接（关自己的东西
+                    # 不改变任何写语义），再排队等别的线程把在读连接还回来。
+                    self._invalidate_read_caches()
+                    queue_started = time.monotonic()
+                    drained = _wait_local_readers(
+                        self._path_key, local_queue_budget,
+                    )
+                    queued = time.monotonic() - queue_started
+                    local_queue_budget -= queued
+                    self._write_wait_stats.record(queued, in_process=True)
+                    logger.warning(
+                        "写连接被本进程的读连接占用，进程内排队（第 %d/%d 次，"
+                        "已等 %.1fs，排队 %.2fs，%s）: %s",
+                        attempt + 1, total_attempts,
+                        time.monotonic() - started, queued,
+                        "读连接已归还" if drained else "排队超时，转外部退避",
+                        _one_line_lock_reason(error),
+                    )
+                    if drained:
+                        # 自家读连接已清空：立刻重试，不做外部退避。
+                        continue
+                    # 排队超时仍失败 → 落回外部退避序列，别把"自家人"当借口空转。
+                    delay = delays[attempt]
+                    self._write_wait_stats.record(delay)
                     logger.warning(
                         "写连接被占用，等待后重试（第 %d/%d 次，已等 %.1fs，"
                         "下次再等 %.1fs）: %s",
-                        attempt + 1, len(delays),
-                        time.monotonic() - started, delays[attempt],
+                        attempt + 1, total_attempts,
+                        time.monotonic() - started, delay,
                         _one_line_lock_reason(error),
                     )
-                    time.sleep(delays[attempt])
+                    time.sleep(delay)
+                    continue
+                # 2026-11-22（独立性能审查实测）：这段退避原来**一个字都不打**，
+                # 于是"另一个进程持只读句柄"时写路径会**静默卡住**（实测 52.65s
+                # 才成功），日志里看不出任何原因。现在每次重试都留痕。
+                #
+                # 2026-11-30（reports/197 §4）：噪音**不是"每条都打"**——那正是
+                # `tests/regression/test_writer_connect_retry_visibility.py` 钉住
+                # 的行为。噪音是**原文全文**：DuckDB 的锁消息是三行、含持锁进程的
+                # 绝对路径与 PID。所以级别**不动**（每条 WARNING），只把消息换成
+                # `_one_line_lock_reason()` 的一行摘要（无进程路径）。
+                delay = delays[attempt]
+                self._write_wait_stats.record(delay)
+                logger.warning(
+                    "写连接被占用，等待后重试（第 %d/%d 次，已等 %.1fs，"
+                    "下次再等 %.1fs）: %s",
+                    attempt + 1, total_attempts,
+                    time.monotonic() - started, delay,
+                    _one_line_lock_reason(error),
+                )
+                time.sleep(delay)
                 continue
             if attempt and last_error is not None:
                 waited = time.monotonic() - started
@@ -1315,29 +1606,57 @@ class DuckDBStore:
         assert last_error is not None
         raise last_error
 
+    def flush_write_wait_summary(self) -> WriteWaitStats | None:
+        """打印并清空本轮写锁等待汇总（无重试时什么都不打）。
+
+        输出行**格式固定**（运维/验收按这一行 grep）::
+
+            写锁等待: 重试 10 次 / 累计 49.4s / 最长 12.0s
+
+        调用点：每条写路径（``transaction`` / ``write_connection``）收尾各调一次，
+        所以**一轮更新里每次受阻、恢复后就有这一行**，且一定在写锁释放之后打。
+        主控若想把口径收成"每轮更新结束一行"，在轮末再调一次即可（无重试时
+        该调用零输出）。
+        """
+        stats = self._write_wait_stats
+        if stats.retries <= 0:
+            return None
+        logger.info("%s", stats.summary_line())
+        snapshot = WriteWaitStats()
+        snapshot.retries = stats.retries
+        snapshot.total_wait = stats.total_wait
+        snapshot.max_wait = stats.max_wait
+        snapshot.local_queue_waits = stats.local_queue_waits
+        stats.reset()
+        return snapshot
+
     @contextlib.contextmanager
     def transaction(self, timeout: float = 30.0) -> Iterator[duckdb.DuckDBPyConnection]:
         """Run all statements on one connection and roll back unless commit succeeds."""
         # 与 write_connection 同理：拿写锁之前先关掉缓存只读连接。
         self._invalidate_read_caches(wait_seconds=_WRITE_DRAIN_WAIT_SECONDS)
         committed = False
-        with self._write_lock(timeout):
-            self._revalidate()
-            conn = self._connect_writer()
-            try:
-                # 2026-08-14 红队 P3：begin() 移入 try，失败时连接由
-                # finally 的 rollback/close 兜底，不再依赖 GC。
-                conn.begin()
-                yield conn
-                conn.commit()
-                committed = True
-            finally:
-                if not committed:
-                    with contextlib.suppress(Exception):
-                        conn.rollback()
-                conn.close()
-                # 收尾失效（含写期间新建的读连接），generation +1。
-                self._invalidate_read_caches()
+        try:
+            with self._write_lock(timeout):
+                self._revalidate()
+                conn = self._connect_writer()
+                try:
+                    # 2026-08-14 红队 P3：begin() 移入 try，失败时连接由
+                    # finally 的 rollback/close 兜底，不再依赖 GC。
+                    conn.begin()
+                    yield conn
+                    conn.commit()
+                    committed = True
+                finally:
+                    if not committed:
+                        with contextlib.suppress(Exception):
+                            conn.rollback()
+                    conn.close()
+                    # 收尾失效（含写期间新建的读连接），generation +1。
+                    self._invalidate_read_caches()
+        finally:
+            # 写锁等待汇总（2026-12-08）：锁已释放，与 write_connection 同口径。
+            self.flush_write_wait_summary()
         # 2026-11-23 修（由测试基建 agent 发现）：这是**第二条写路径** ——
         # `write_connection()` 提交后会推进内容纪元，这里原先**没有**，
         # 于是所有走 `transaction()` 的生产写入（analyst_forecast / archive /
