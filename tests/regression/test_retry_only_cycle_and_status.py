@@ -256,6 +256,9 @@ class FakeOwner:
     def _refresh_etf_prices(self) -> dict[str, Any]:
         return self._hit("_refresh_etf_prices")
 
+    def _refresh_hk_prices(self) -> dict[str, Any]:
+        return self._hit("_refresh_hk_prices")
+
     def _refresh_hk_dividends(self) -> dict[str, Any]:
         return self._hit("_refresh_hk_dividends")
 
@@ -437,6 +440,7 @@ def test_retry_only_cycle_runs_retries_and_nothing_else(
         "_refresh_capital_history",
         "_refresh_research_statistics",
         "_refresh_etf_prices",
+        "_refresh_hk_prices",
         "_refresh_hk_dividends",
         "_refresh_index_valuation",
         "_refresh_analyst_forecast",

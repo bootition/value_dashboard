@@ -23,6 +23,7 @@
 /** 后端步骤名 → 中文人话阶段名。与 `app/core/update_steps.py::STEP_ORDER` 名单一致。 */
 export const AUTO_UPDATE_STAGE_LABELS: Readonly<Record<string, string>> = {
   trading_dates: '正在更新交易日历',
+  hk_prices: '正在更新港股行情',
   prices: '正在更新股票价格',
   indicators: '正在重算指标快照',
   universe: '正在更新股票池与股本',

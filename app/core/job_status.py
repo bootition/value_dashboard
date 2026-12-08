@@ -15,6 +15,10 @@ _STATUS_SEVERITY: dict[str, int] = {
     "partial": 3,
     "success": 2,
     "ok": 2,
+    # 2026-12-04：`up_to_date` 是"没有待补数据"的**良性**终止态（hk_prices 等
+    # 按数据侧判待补的低频域会产生它）。此前未登记 → 落到 _UNKNOWN_STATUS_RANK
+    # = partial → 前端显示"未知状态"且 last_success_at 不写。与 skipped 同级。
+    "up_to_date": 1,
     "skipped": 1,
 }
 # 未登记的状态码按 partial 处理（保守：不认识的情况不允许显示为成功）。

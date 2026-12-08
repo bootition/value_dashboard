@@ -1689,9 +1689,9 @@ class IncrementalUpdater:
             import importlib.util
             import sys as _sys
 
-            from app.core.storage.path_policy import PROJECT_ROOT
+            from app.core.storage.path_policy import project_root
 
-            script = PROJECT_ROOT / "scripts" / "fetch_hk_prices.py"
+            script = project_root() / "scripts" / "fetch_hk_prices.py"
             spec = importlib.util.spec_from_file_location("_vd_fetch_hk_prices", script)
             if spec is None or spec.loader is None:
                 raise RuntimeError(f"无法加载 {script}")

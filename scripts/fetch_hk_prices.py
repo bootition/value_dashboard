@@ -253,6 +253,12 @@ def run_hk_prices_update(
     的落点。
     """
     started = time.monotonic()
+    # 空库兜底：`main()` 在写库路径显式 init 了 schema，本函数此前没做，
+    # 在测试库/新库上会先抓完约 200 只、再在 executemany 时炸
+    # `CatalogException: Table with name hk_price_daily does not exist`。
+    from app.core.storage.schema import init_duckdb_schema
+
+    init_duckdb_schema(duck)
     mapping_report = build_ah_hk_mapping(duck)
     mapping: dict[str, dict[str, Any]] = mapping_report["mapping"]
     if codes:
@@ -273,6 +279,11 @@ def run_hk_prices_update(
             "elapsed_seconds": round(time.monotonic() - started, 2),
         }
 
+    # ⚠️ 必须先按陈旧度排序再截断。`_build_targets` 按 A 股代码序遍历，
+    # 直接 `pending[:max_stocks]` 会让队列头（代码小的）每天重新变待补、
+    # 尾部永远轮不到：实测 max_stocks=2 连跑 3 轮只写了同一只 01398。
+    # 映射约 200 只而默认上限 60，不排序等于 2/3 的股票永远不更新。
+    pending.sort(key=lambda t: (t.get("existing_max") or date.min, t["stock_code"]))
     requested = pending if max_stocks == 0 else pending[:max_stocks]
     fetched_at = datetime.now(UTC).replace(tzinfo=None)
     written = failed = deferred = 0

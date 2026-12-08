@@ -2078,12 +2078,21 @@ def _parse_iso(value: Any) -> datetime | None:
 # 上面那个 bug；接入调度时只需补上到期判断 + 每轮上限。
 
 REGULATORY_REPORT_NAME = "RPT_F10_FINANCE_MAINFINADATA"
-# ⚠️ 同名不同义：`CQBL` 对**银行**是核心一级资本充足率，对**券商**是另一个
-# 概念（东北证券 5.197）。因此按行业分别映射，跨行业一律不写。
+# ⚠️ 同名不同义：`CQBL` 对**券商**是另一个概念（东北证券 5.197）。
+#
+# **2026-12-04 修复（重要）**：此前把 `CQBL` 映射进
+# `core_tier1_capital_adequacy_ratio` 并注释成「对银行是核心一级资本充足率」，
+# 这个判断是**错的**。实证：全库 76 行非空值**严格等于 `total_liabilities /
+# total_equity`（产权比率）**，76/76 位精确到 1e-9；且 44/76 行出现
+# 「核心一级 > 一级」这种资本充足率逻辑上不可能的关系（北京银行 2026Q3：
+# CQBL 10.02 < FIRST_ADEQUACY_RATIO 13.87 < NEWCAPITALADER 15.05）。
+# 东财 `RPT_F10_FINANCE_MAINFINADATA` **不提供核心一级资本充足率**（165 个
+# 字段里只有资本充足率与一级资本充足率两个），故本列不再由 F10 填充，
+# 与 `storage/schema.py`「已知不可得 … 保持 NULL 并如实披露，不用估算填充」
+# 的设计一致。历史错值由 `scripts/fix_core_tier1_misfill.py` 置 NULL。
 REGULATORY_FIELD_MAP_BANK: dict[str, str] = {
     "NEWCAPITALADER": "capital_adequacy_ratio",
     "FIRST_ADEQUACY_RATIO": "tier1_capital_adequacy_ratio",
-    "CQBL": "core_tier1_capital_adequacy_ratio",
     "NONPERLOAN": "non_performing_loan_ratio",
     "BLDKBBL": "provision_coverage_ratio",
 }

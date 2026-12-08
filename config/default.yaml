@@ -232,6 +232,15 @@ update:
   hk_dividends_refresh_interval_days: 30
   hk_dividends_max_stocks_per_run: 60
   hk_dividends_deadline_seconds: 300
+  # 港股行情（hk_price_daily）。2026-12-04 从"只靠手动脚本"接进自动更新：
+  # 此前 STEP_ORDER 26 步里只有 hk_dividends、没有 hk_prices，导致 H 行情
+  # 停在 2026-11-13 而 A 股已到 12-04，A/H 溢价率全部算错。
+  # 不做 interval 节流：由 run_hk_prices_update() 按「最新 H 价 < 对应 A 股
+  # 最新价格日」判待补，没有待补即 up_to_date。默认 60 只/轮，映射约 200 只，
+  # 故必须按陈旧度排序（否则队列头永远排前面、尾部饿死）。
+  hk_prices_auto_enabled: true
+  hk_prices_max_stocks_per_run: 60
+  hk_prices_deadline_seconds: 240
 
   # ─── 手工派生链的"多久没跑就算停摆"阈值（reports/119 D29）──────────────
   # 被 `app/core/quality/asset_health.py::MANUAL_CHAIN_STALE` 读取：
