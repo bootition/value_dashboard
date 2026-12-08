@@ -71,11 +71,12 @@
 
 from __future__ import annotations
 
+import contextlib
 import json
 import logging
 import threading
 import time
-from collections.abc import Callable, Iterable
+from collections.abc import Callable, Iterable, Iterator
 from concurrent.futures import FIRST_COMPLETED, Future, ThreadPoolExecutor, wait
 from dataclasses import dataclass, field
 from datetime import UTC, datetime, timedelta
@@ -119,6 +120,11 @@ class PriceScope:
     end_date: str
     xdxr_codes: set[str]
     raw_full_refetch: bool
+    # qfq 侧的"整段重拉（DELETE+INSERT）"语义。普通轮里它 == ``raw_full_refetch``；
+    # qfq-only 轮把 ``raw_full_refetch`` 强制关掉（本轮不整段替换 raw），但
+    # **必须**保留 qfq 这一半（2026-12-08 复审 P1-7）：`price_full_refetch_on_stale`
+    # 是数据修复开关，qfq 全历史替换被连带降级成 upsert 会把复权序列写坏。
+    qfq_full_refetch: bool = False
     # 本轮因"源侧 qfq 还没发"（gap < price_qfq_lag_bars 且本交易日已尝试满）
     # 被**延迟**的股票：既不抓取、也不算失败、不降级 partial、不写待重算名单。
     deferred_codes: list[str] = field(default_factory=list)
@@ -1353,11 +1359,19 @@ def _plan_price_scope(
         logger.info(f"[增量] 本地价格陈旧超过 {owner.incremental_window_days} 天，raw 整段重拉")
     elif latest_local:
         logger.info(f"[增量] 本地价格截至 {latest_local}，从该日期增量补缺口（不整段重拉）")
+    # 2026-12-08 复审 P1-7：`price_full_refetch_on_stale` 是**数据修复**开关，
+    # 它对"整段替换"的语义必须两侧同开。qfq-only 轮只允许关掉 **raw** 那一半
+    # （本轮不写 raw 的 DELETE+INSERT），qfq 侧照旧全历史重拉 —— 否则除权股的
+    # 复权序列会被降级成 upsert 合并（旧因子行留在表里 → MA/RSI 全错）。
+    qfq_full_refetch = raw_full_refetch
     if qfq_only and raw_full_refetch:
-        # qfq-only 轮**不写 raw**（只写 qfq），raw 的整段重拉开关因此必须关掉：
-        # 它唯一的用途就是 `raw_full_requested` → raw 的 DELETE+INSERT 替换守卫。
+        # qfq-only 轮**不整段替换 raw**（raw 仍按缺口增量补，见 `fetch_one`），
+        # 所以 raw 侧的 DELETE+INSERT 守卫必须关掉；qfq 侧保持不变。
         raw_full_refetch = False
-        logger.info("[增量] qfq-only 轮：raw 整段重拉开关强制关闭（本轮不写 raw）")
+        logger.info(
+            "[增量] qfq-only 轮：raw 整段重拉关闭（本轮不整段替换 raw），"
+            "qfq 全历史替换**保留**（除权/数据修复照走 DELETE+INSERT）"
+        )
 
     return PriceScope(
         target_stocks=target_stocks,
@@ -1370,6 +1384,7 @@ def _plan_price_scope(
         end_date=end_date,
         xdxr_codes=xdxr_codes,
         raw_full_refetch=raw_full_refetch,
+        qfq_full_refetch=qfq_full_refetch,
         deferred_codes=deferred_codes,
         defer_reasons=defer_reasons,
         qfq_only=qfq_only,
@@ -1465,9 +1480,12 @@ def _run_price_pipeline(
         raw_latest = stock.get("latest_raw_date")
         qfq_latest = stock.get("latest_qfq_date")
         # raw 的全历史替换守卫只看开关本身（qfq-only 轮已在 `_plan_price_scope`
-        # 里把它强制置 False → 那条路永远不会 DELETE raw）。
+        # 里把 `raw_full_refetch` 强制置 False → 那条路永远不会 DELETE raw）。
         raw_full_requested = bool(scope.raw_full_refetch)
-        qfq_full_requested = bool(need_qfq_full or scope.raw_full_refetch)
+        # 2026-12-08 复审 P1-7：qfq 的全历史替换**不再**搭 raw 开关的车。qfq-only
+        # 轮关掉的只是 raw 侧（`raw_full_refetch=False`），数据修复开关仍然让 qfq
+        # 走全历史重拉 —— 见 `PriceScope.qfq_full_refetch`。
+        qfq_full_requested = bool(need_qfq_full or scope.qfq_full_refetch)
         # raw 已到本轮的 end_date → 再抓一次只会拿回同一批行：只补 qfq。
         # **但 raw 血缘缺失（`raw_lineaged` 为假）时不许跳过**：血缘是
         # `_split_qfq_scope_rows` 的硬缺口判据，只有真的抓一次 raw 才能补上；
@@ -2078,6 +2096,8 @@ def _finalize_price_step(
         **({"qfq_lag_error": qfq_lag["qfq_lag_error"]} if "qfq_lag_error" in qfq_lag else {}),
         "xdxr_full_refetch": len(scope.xdxr_codes),
         "raw_full_refetch": scope.raw_full_refetch,
+        # P1-7：qfq 侧是否整段重拉（qfq-only 数据修复轮里它与 raw 侧不再同值）。
+        "qfq_full_refetch": scope.qfq_full_refetch,
         # 2026-12-08（补 qfq 不重抓 raw）：本轮是不是 qfq-only 轮，以及因此
         # **没发出去**的 raw 请求数（每只 skipped = 1 次请求 = 0.2s 限速名额）。
         "qfq_only": scope.qfq_only,
@@ -2139,7 +2159,9 @@ def update_prices_incremental(
       仅 price_full_refetch_on_stale=true 时才整段重拉（数据修复用）
     - ``qfq_only=True``（``--qfq-only``）：**不重抓已达标**的 raw（`latest_raw_date
       >= end_date` 且血缘齐备 → 只补 qfq，这是省下一半请求的来源）；raw 真有缺口
-      或 raw 血缘缺失的股票照样抓 raw，raw 的整段重拉（DELETE+INSERT）仍被关掉
+      或 raw 血缘缺失的股票照样抓 raw，raw 的整段重拉（DELETE+INSERT）仍被关掉。
+      **但 qfq 侧的整段重拉不受影响**（P1-7）：`price_full_refetch_on_stale` 与
+      除权重拉照旧让 qfq 走 DELETE+INSERT 全历史替换，绝不降级成 upsert。
 
     detail_cb: 每只股票处理完后的细粒度回调 (step_name, {done, total,
         current, label})，供前端实时进度条使用。
@@ -2384,6 +2406,48 @@ def _rebuild_screening_snapshot_for_qfq_only(
         logger.warning("[增量] qfq-only 轮重建筛选快照异常（不影响本轮）: %s", error)
 
 
+@contextlib.contextmanager
+def _qfq_only_duckdb_budget(owner: Any, *, logger: logging.Logger) -> Iterator[None]:
+    """qfq-only 轮沿用**整轮那套** `update.*` DuckDB 预算（2026-12-08 复审 P1-8）。
+
+    整轮在 ``IncrementalUpdater.run_incremental_update`` 里用
+    ``duck.memory_limit(*_update_duckdb_budget(), preserve_insertion_order=False)``
+    包住持锁执行体；qfq-only 快路径原先没有这一步 → 连接回落到 ``database.*``
+    （``3GB``/2 线程）去写全市场，比整轮的 ``update.duckdb_memory_limit``
+    （``8GB``/2 线程）更慢。预算的唯一来源仍是 `owner._update_duckdb_budget()`
+    （读 ``update.*``，本模块不复制第二份口径）；读不到/没有 ``memory_limit``
+    入口（离线假 owner、单元测试）时**原样执行**，绝不让预算问题阻断补 qfq。
+
+    价格抓取的并发同样取 `owner.price_fetch_concurrency` /
+    ``price_fetch_max_concurrency`` —— 它们在构造 `IncrementalUpdater` 时就来自
+    ``update.*``（``_load_update_config``），所以整轮与 qfq-only 轮逐值一致。
+    """
+    duck = getattr(owner, "duck", None)
+    budget_fn = getattr(owner, "_update_duckdb_budget", None)
+    memory_limit = getattr(duck, "memory_limit", None)
+    if not callable(budget_fn) or not callable(memory_limit):
+        yield
+        return
+    try:
+        budget, threads = budget_fn()
+    except Exception as error:  # noqa: BLE001 - 预算读不到不得阻断补 qfq
+        logger.warning(
+            "[增量] qfq-only 轮读取 update.* DuckDB 预算失败，沿用进程默认配置: %s", error,
+        )
+        yield
+        return
+    logger.info(
+        "[增量] qfq-only 轮沿用整轮预算（update.*）：memory_limit=%s threads=%s "
+        "preserve_insertion_order=false；价格并发 concurrency=%s max=%s",
+        budget,
+        threads,
+        getattr(owner, "price_fetch_concurrency", "?"),
+        getattr(owner, "price_fetch_max_concurrency", "?"),
+    )
+    with memory_limit(budget, threads=threads, preserve_insertion_order=False):
+        yield
+
+
 def run_qfq_only_cycle(
     owner: Any,
     *,
@@ -2403,7 +2467,10 @@ def run_qfq_only_cycle(
       会静默变成全市场）；
     * 整轮的收尾记账这里一样不少：`job_logs`（job_type=``incremental_update_qfq_only``）
       + `data_refresh_state['price_update_last_rate']`（复用 `_finish_job`）
-      + `auto_update_state` 的 `last_success_at`/`progress_json` + 筛选快照重建。
+      + `auto_update_state` 的 `last_success_at`/`progress_json` + 筛选快照重建；
+    * **P1-8**：整条快路径套整轮那套 ``update.*`` DuckDB 预算
+      （``_update_duckdb_budget()`` → memory_limit/threads/preserve_insertion_order），
+      不再回落到 Web 进程的 ``database.*``；价格并发也逐值取 ``update.*``。
 
     Returns:
         与整轮同形的报告：``{"status", "qfq_only", "started_at", "finished_at",
@@ -2442,96 +2509,103 @@ def run_qfq_only_cycle(
         if detail_cb is not None:
             detail_cb("indicators", info)
 
-    job_row_id = _start_qfq_only_job(
-        owner, max_stocks=report["max_stocks"], started_at=started_at, logger=logger,
-    )
-    if job_row_id is not None:
-        report["job_log_id"] = job_row_id
-    try:
-        price_step = report_step("prices", update_prices_incremental(
-            owner,
-            report["max_stocks"],
-            detail_cb,
-            logger=logger,
-            source_error_kind=update_module._source_error_kind,
-            # 时钟仍做运行期查找，`monkeypatch(app.core.update.time)` 的语义不变。
-            clock=lambda: update_module.time.monotonic(),
-            qfq_only=True,
-        ))
-        updated_price_codes = price_step.pop("_updated_codes", [])
-        price_xdxr_codes = price_step.pop("_xdxr_codes", [])
-        price_raw_full_refetch = price_step.pop("_raw_full_refetch", False)
-        # 与整轮同源：上一轮因 qfq 滞后/qfq 写入而进名单的股票，无条件并入重算集合
-        # （qfq 补齐后与 raw 齐平 → 滞后判据为假，不靠名单就永远重算不到）。
-        tech_pending_codes = owner._load_tech_recompute_pending()
-        technical_pending_codes = owner._load_technical_pending()
-        if price_step.get("status") == "success" and (
-            price_step.get("success", 0) > 0
-            or tech_pending_codes
-            or technical_pending_codes
-        ):
-            calculator = IndicatorCalculator(duck=owner.duck, sqlite=owner.sqlite)
-            price_force_codes = (
-                set(price_xdxr_codes)
-                | set(tech_pending_codes)
-                | set(technical_pending_codes)
-            )
-            if price_raw_full_refetch:
-                price_force_codes.update(updated_price_codes)
-            bounded_codes = list(
-                dict.fromkeys([
-                    *updated_price_codes,
-                    *tech_pending_codes,
-                    *technical_pending_codes,
-                ])
-            )
-            price_method = getattr(
-                calculator, "compute_price_sensitive_for_codes", None,
-            )
-            snapshot_step = (
-                price_method(
-                    bounded_codes,
-                    force_codes=price_force_codes,
-                    progress_cb=indicator_progress,
+    # P1-8：整轮从 ``IncrementalUpdater.run_incremental_update`` 起就套着
+    # ``update.*`` 的 DuckDB 预算；qfq-only 轮把同一段预算套在**整个**快路径上
+    # （价格抓取/落库 + 指标重算 + 末尾筛选快照重建），否则它回落到 ``database.*``。
+    with _qfq_only_duckdb_budget(owner, logger=logger):
+        job_row_id = _start_qfq_only_job(
+            owner, max_stocks=report["max_stocks"], started_at=started_at, logger=logger,
+        )
+        if job_row_id is not None:
+            report["job_log_id"] = job_row_id
+        try:
+            price_step = report_step("prices", update_prices_incremental(
+                owner,
+                report["max_stocks"],
+                detail_cb,
+                logger=logger,
+                source_error_kind=update_module._source_error_kind,
+                # 时钟仍做运行期查找，`monkeypatch(app.core.update.time)` 的语义不变。
+                clock=lambda: update_module.time.monotonic(),
+                qfq_only=True,
+            ))
+            updated_price_codes = price_step.pop("_updated_codes", [])
+            price_xdxr_codes = price_step.pop("_xdxr_codes", [])
+            price_raw_full_refetch = price_step.pop("_raw_full_refetch", False)
+            # P1-7：qfq 整段替换（除权 / 数据修复）同样要强制重算这批股票的价格域指标
+            # —— 复权序列整条变了，不能因为 raw 侧没整段重拉就少算。
+            price_qfq_full_refetch = bool(price_step.get("qfq_full_refetch"))
+            # 与整轮同源：上一轮因 qfq 滞后/qfq 写入而进名单的股票，无条件并入重算集合
+            # （qfq 补齐后与 raw 齐平 → 滞后判据为假，不靠名单就永远重算不到）。
+            tech_pending_codes = owner._load_tech_recompute_pending()
+            technical_pending_codes = owner._load_technical_pending()
+            if price_step.get("status") == "success" and (
+                price_step.get("success", 0) > 0
+                or tech_pending_codes
+                or technical_pending_codes
+            ):
+                calculator = IndicatorCalculator(duck=owner.duck, sqlite=owner.sqlite)
+                price_force_codes = (
+                    set(price_xdxr_codes)
+                    | set(tech_pending_codes)
+                    | set(technical_pending_codes)
                 )
-                if price_method is not None
-                else calculator.compute_snapshot_for_codes(
-                    bounded_codes, progress_cb=indicator_progress,
+                if price_raw_full_refetch or price_qfq_full_refetch:
+                    price_force_codes.update(updated_price_codes)
+                bounded_codes = list(
+                    dict.fromkeys([
+                        *updated_price_codes,
+                        *tech_pending_codes,
+                        *technical_pending_codes,
+                    ])
                 )
-            )
-            if tech_pending_codes:
-                snapshot_step["tech_recompute_pending_cleared"] = (
-                    owner._finalize_tech_recompute(snapshot_step, tech_pending_codes)
+                price_method = getattr(
+                    calculator, "compute_price_sensitive_for_codes", None,
                 )
-            if technical_pending_codes:
-                snapshot_step["technical_pending_cleared"] = (
-                    owner._finalize_technical_pending(
-                        snapshot_step, technical_pending_codes,
+                snapshot_step = (
+                    price_method(
+                        bounded_codes,
+                        force_codes=price_force_codes,
+                        progress_cb=indicator_progress,
+                    )
+                    if price_method is not None
+                    else calculator.compute_snapshot_for_codes(
+                        bounded_codes, progress_cb=indicator_progress,
                     )
                 )
-            report_step("indicators", snapshot_step)
-        else:
-            report["steps"]["indicators"] = {
-                "status": "skipped",
-                "reason": "no_price_change_for_qfq_only",
-            }
-        report["status"] = _aggregate_report_status(report["steps"])
-        report["finished_at"] = datetime.now(UTC).isoformat()
-        logger.info(
-            "[增量] qfq-only 轮完成: %s（价格 成功 %d / 失败 %d，省掉 raw 请求 %d 次）",
-            report["status"],
-            int(price_step.get("success") or 0),
-            int(price_step.get("failed") or 0),
-            int(price_step.get("raw_skipped_count") or 0),
-        )
-        return report
-    except BaseException as error:
-        report["status"] = "failed"
-        report.setdefault("error", f"{type(error).__name__}: {error}")
-        report["finished_at"] = datetime.now(UTC).isoformat()
-        raise
-    finally:
-        # 收尾三件事与整轮同源（`_finish_job` 顺带写 price_update_last_rate）。
-        _finish_qfq_only_job(owner, job_row_id, report, logger=logger)
-        _record_qfq_only_auto_update_state(owner, report, logger=logger)
-        _rebuild_screening_snapshot_for_qfq_only(owner, report, logger=logger)
+                if tech_pending_codes:
+                    snapshot_step["tech_recompute_pending_cleared"] = (
+                        owner._finalize_tech_recompute(snapshot_step, tech_pending_codes)
+                    )
+                if technical_pending_codes:
+                    snapshot_step["technical_pending_cleared"] = (
+                        owner._finalize_technical_pending(
+                            snapshot_step, technical_pending_codes,
+                        )
+                    )
+                report_step("indicators", snapshot_step)
+            else:
+                report["steps"]["indicators"] = {
+                    "status": "skipped",
+                    "reason": "no_price_change_for_qfq_only",
+                }
+            report["status"] = _aggregate_report_status(report["steps"])
+            report["finished_at"] = datetime.now(UTC).isoformat()
+            logger.info(
+                "[增量] qfq-only 轮完成: %s（价格 成功 %d / 失败 %d，省掉 raw 请求 %d 次）",
+                report["status"],
+                int(price_step.get("success") or 0),
+                int(price_step.get("failed") or 0),
+                int(price_step.get("raw_skipped_count") or 0),
+            )
+            return report
+        except BaseException as error:
+            report["status"] = "failed"
+            report.setdefault("error", f"{type(error).__name__}: {error}")
+            report["finished_at"] = datetime.now(UTC).isoformat()
+            raise
+        finally:
+            # 收尾三件事与整轮同源（`_finish_job` 顺带写 price_update_last_rate）。
+            _finish_qfq_only_job(owner, job_row_id, report, logger=logger)
+            _record_qfq_only_auto_update_state(owner, report, logger=logger)
+            _rebuild_screening_snapshot_for_qfq_only(owner, report, logger=logger)

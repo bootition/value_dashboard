@@ -471,15 +471,29 @@ _WRITE_STALL_LOG_SECONDS = 10.0
 #
 # ## 曲线
 # 持锁者往往在几秒内就释放（Web 单条查询结束），旧曲线却让重试间隔一路涨到
-# 20s —— 于是"锁早放开了，我们还在睡"。改成 **0.1s 起指数退避、3s 封顶、
-# 总预算 60s**：预算内可重试 ~23 次（旧 12 次），且任意时刻离上次尝试不超过
-# 3s。每条重试**仍然各打一条 WARNING**（`test_writer_connect_retry_visibility.py`
-# 钉住的可见性不许回退）。
+# 20s —— 于是"锁早放开了，我们还在睡"。改成 **0.1s 起指数退避、3s 封顶**：
+# 任意时刻离上次尝试不超过 3s。每条重试**仍然各打一条 WARNING**
+# （`test_writer_connect_retry_visibility.py` 钉住的可见性不许回退）。
+#
+# ## 总预算为什么是 90s 而不是跟着变短（2026-12-08 审查 P1-5）
+# 上一版把总预算一并收到 60s（23 次 / 57.1s），比旧曲线 12 次 / 86.5s 短 34%。
+# **单次封顶 3s 是对的，但总窗口不能缩**：持锁方可能是"慢查询/长事务"——
+# `app/core/archive.py` 的 COPY+sha256、`app/core/indicators/extended.py`
+# 的全量重建都在写锁里跑，57–86s 之间才释放是常态。窗口一缩就把
+# "等到就成功"换成"等不到就抛错"（上层 `_record_failure` → retry_list 重来）。
+# 旧版 `_connect_writer` 的注释本来就是为覆盖"长查询/慢请求"才把窗口做到
+# 约 90s（`git show 7f3be94:app/core/storage/duckdb_store.py:1268-1272`）。
+# 现在：**单次封顶 3s 不动、总预算 90s**（33 次尝试，实睡 87.1s ≥ 旧 86.5s），
+# 配置键 `database.duckdb_write_lock_total_budget_seconds`。
 _WRITE_RETRY_INITIAL_SECONDS = 0.1
 _WRITE_RETRY_CAP_SECONDS = 3.0
-_WRITE_RETRY_BUDGET_SECONDS = 60.0
+#: 一次写连接的**总**等待预算（秒）。90s = 与旧曲线（12 次/86.5s）同量级的
+#: 兜底窗口；3s 封顶后变成 33 次 / 实睡 87.1s，既"锁一放开就重试"又不提前抛错。
+_WRITE_RETRY_BUDGET_SECONDS = 90.0
 # 持锁者是**本进程**时的排队上限（秒）：这种情况不该按"外部持锁"退避，
 # 而应等自家读连接归还（见 `_wait_local_readers`）。
+# **与本项各自独立**：进程内排队烧掉的时间不扣外部预算，反之亦然
+# （混用等于悄悄缩短 P1-5 的兜底窗口）。
 _WRITE_LOCAL_QUEUE_SECONDS = 30.0
 
 
@@ -493,6 +507,8 @@ def _write_retry_plan(
 
     0.1 → 0.2 → 0.4 → 0.8 → 1.6 → 3.0 → 3.0 …（封顶 3s），
     累加不超过 ``budget``；首项即"第一次重试前等多久"。
+    默认 ``budget=90s`` → 33 项、累计 87.1s（再加一项 3s 就超预算），
+    也就是"33 次重试机会 / 87.1s 兜底窗口"，不短于旧曲线的 12 次 86.5s。
     """
     if initial <= 0 or cap <= 0 or budget <= 0:
         return ()
@@ -516,7 +532,7 @@ def _is_in_process_open_conflict(error: BaseException) -> bool:
     file with a different configuration than existing connections` —— 这是
     "自家句柄挡路"的**唯一**可靠指纹。外部进程持锁走的是 Windows 共享违规
     （`IOException` + "另一个程序正在使用此文件"），两者不得混用：
-    把外部锁当自家锁会一直排队到超时，把自家锁当外部锁就是本轮要修的 60s 空等。
+    把外部锁当自家锁会一直排队到超时，把自家锁当外部锁就是 2026-12-08 那类超长空等。
     """
     if not isinstance(error, duckdb.ConnectionException):
         return False
@@ -1007,15 +1023,27 @@ class DuckDBStore:
         self._write_retry_cap = self._load_seconds_setting(
             "duckdb_write_retry_cap_seconds", _WRITE_RETRY_CAP_SECONDS,
         )
+        # 总预算键名 2026-12-08 由 `duckdb_write_retry_budget_seconds` 改为
+        # `duckdb_write_lock_total_budget_seconds`（审查 P1-5：语义是"一次写
+        # 连接的**总**等待预算"，旧名读起来像"重试退避预算"）。旧键仍作为
+        # 兜底兼容读取 —— 运维本地配置里已有的旧键不会因为改名而静默失效。
         self._write_retry_budget = self._load_seconds_setting(
-            "duckdb_write_retry_budget_seconds", _WRITE_RETRY_BUDGET_SECONDS,
+            "duckdb_write_lock_total_budget_seconds",
+            _WRITE_RETRY_BUDGET_SECONDS,
+            legacy="duckdb_write_retry_budget_seconds",
         )
         self._write_local_queue = self._load_seconds_setting(
             "duckdb_write_local_queue_seconds", _WRITE_LOCAL_QUEUE_SECONDS,
         )
         # 本轮写锁等待的可观测计数（每次重试 +1，恢复后由
         # `flush_write_wait_summary()` 打成一行）。
-        self._write_wait_stats = WriteWaitStats()
+        #
+        # 2026-12-08 审查 P2-2：**按线程独立**。原先是实例级共享的一个
+        # `WriteWaitStats`，而 `flush_write_wait_summary()` 会清零 —— 多线程
+        # 各跑一轮时"谁先结束谁清空"，会把别人的重试次数记到自己名下或直接
+        # 吞掉（`重试 N 次` 串账，`local_queue_waits` 同理）。现在每个线程领
+        # 自己的计数器（见 `_write_wait_stats` 属性），谁结束谁清自己的。
+        self._write_wait_state = threading.local()
 
         # 「裸 connect」守卫（2026-11-25 起**无条件**安装）：
         # * 关缓存只读连接 —— 没有缓存时是空操作；
@@ -1100,15 +1128,26 @@ class DuckDBStore:
         return default
 
     @staticmethod
-    def _load_seconds_setting(name: str, default: float) -> float:
+    def _load_seconds_setting(
+        name: str, default: float, *, legacy: str | None = None,
+    ) -> float:
         """读一个"秒"配置：缺失/非法/非正数一律回落默认值。
 
-        非正数一律回默认：0 会让重试曲线退化成"同一瞬间打满 60s 预算"、
+        非正数一律回默认：0 会让重试曲线退化成"同一瞬间打满总预算"、
         负预算会让 ``_write_retry_plan`` 直接返回空序列 → 写路径变成零重试，
         那是**悄悄放宽**写锁语义，绝不允许由配置笔误造成。
+
+        ``legacy``：新键缺席时回落到旧键名（改名兼容，见 `__init__` 里
+        ``duckdb_write_lock_total_budget_seconds`` 的说明）。旧键同样是
+        "缺失/非法/非正数 → 回默认"，不会因为改名把预算变成 0。
         """
+        raw = DuckDBStore._load_database_setting(name, "")
+        if not str(raw).strip() and legacy:
+            raw = DuckDBStore._load_database_setting(legacy, "")
+        if not str(raw).strip():
+            return float(default)
         try:
-            value = float(DuckDBStore._load_database_setting(name, str(default)))
+            value = float(raw)
         except (TypeError, ValueError):
             return float(default)
         return value if value > 0 else float(default)
@@ -1496,8 +1535,11 @@ class DuckDBStore:
           本进程还有读连接在用）→ **进程内排队**：先关掉自家缓存只读连接，
           再用条件变量等自家读连接归还（毫秒级，不睡退避、不吃外部预算）；
         * **持锁者是外部进程**（Web 进程的只读句柄，Windows 共享违规）→
-          指数退避 0.1s 起、3s 封顶、总预算 60s（约 23 次尝试；旧曲线
-          12 次 ≈ 86s 且尾巴 47s 全在空睡）。
+          指数退避 0.1s 起、3s 封顶、**总预算 90s**（33 次尝试 / 实睡
+          87.1s）。单次封顶 3s 保证"锁一放开就重试"，总预算 90s 保证
+          "慢查询/长事务（archive 的 COPY+sha256、indicators/extended 全量
+          重建）在 57–86s 之间释放时仍等到成功，而不是提前抛错"（P1-5）。
+          两条预算**各自独立**：进程内排队的时间不扣外部预算，反之亦然。
 
         两条路径**每条重试都各打一条 WARNING**：2026-11-22 实测"另一个进程持
         只读句柄"时写路径静默卡 52.65s，`test_writer_connect_retry_visibility.py`
@@ -1513,7 +1555,10 @@ class DuckDBStore:
         total_attempts = len(delays) + 1
         started = time.monotonic()
         # 进程内排队的**总**预算（不是每轮 30s）：否则同一把自家读句柄会让
-        # 每一轮都再排队 30s，把 23 轮重试放大成十分钟。
+        # 每一轮都再排队 30s，把 33 轮重试放大成十分钟。
+        # 与上面的外部预算**各自独立**（P1-5 的另一半）：这里的消耗只减
+        # `local_queue_budget`，绝不去减 `delays`/外部总预算；反之外部退避
+        # 的秒数也不从本预算里扣 —— 两者混用会悄悄缩短兜底窗口。
         local_queue_budget = self._write_local_queue
         for attempt in range(total_attempts):
             try:
@@ -1606,8 +1651,29 @@ class DuckDBStore:
         assert last_error is not None
         raise last_error
 
+    @property
+    def _write_wait_stats(self) -> WriteWaitStats:
+        """本线程当前这一轮的写锁等待计数（线程独立，见 `__init__`）。
+
+        2026-12-08 审查 P2-2：计数必须是**每轮更新作用域内独立**的。挂在
+        实例上共享时，``transaction()`` / ``write_connection()`` 的 ``finally``
+        里无条件 `reset` 会把别的线程正在累计的重试次数清掉 —— 多线程/多连接
+        同时写时"重试 N 次 / 累计 / 最长"就会串账（重试算到别人头上或整段
+        丢失）。改成 `threading.local` 后每个线程拿到自己的对象，
+        `flush_write_wait_summary()` 只清自己的那一份。
+        """
+        state = getattr(self, "_write_wait_state", None)
+        if state is None:  # 未经 __init__ 的桩对象：按需补一个，别让写路径炸
+            state = threading.local()
+            self._write_wait_state = state
+        stats = getattr(state, "stats", None)
+        if stats is None:
+            stats = WriteWaitStats()
+            state.stats = stats
+        return stats
+
     def flush_write_wait_summary(self) -> WriteWaitStats | None:
-        """打印并清空本轮写锁等待汇总（无重试时什么都不打）。
+        """打印并清空**本线程**本轮写锁等待汇总（无重试时什么都不打）。
 
         输出行**格式固定**（运维/验收按这一行 grep）::
 
@@ -1617,9 +1683,14 @@ class DuckDBStore:
         所以**一轮更新里每次受阻、恢复后就有这一行**，且一定在写锁释放之后打。
         主控若想把口径收成"每轮更新结束一行"，在轮末再调一次即可（无重试时
         该调用零输出）。
+
+        作用域：只打**当前线程**的计数，打完只清当前线程（见
+        `_write_wait_stats`）。别的线程正在累计的回合不受影响 —— 这是
+        P2-2 修掉"跨线程串账"的关键：谁结束谁清自己的，绝不 reset 公共账。
         """
         stats = self._write_wait_stats
         if stats.retries <= 0:
+            stats.reset()
             return None
         logger.info("%s", stats.summary_line())
         snapshot = WriteWaitStats()

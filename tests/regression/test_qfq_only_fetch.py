@@ -44,12 +44,25 @@
   `job_type=incremental_update_qfq_only`）+ `data_refresh_state['price_update_last_rate']`
   + `auto_update_state.last_success_at`；失败股票写 retry 行时**不许**留
   `next_retry_at=NULL`（NULL = 立刻到期 → 下一个 5 分钟 tick 就转成一整轮）。
+
+## 2026-12-08 复审第二轮追加的三条契约（本文件钉住）
+
+* **P1-7 qfq-only 轮只许关 raw 的整段重拉**：`price_full_refetch_on_stale` 与
+  除权重拉仍必须让 **qfq** 走 `_assert_price_full_replace_safe` 守卫 +
+  DELETE+INSERT 全历史替换；raw 侧只走增量 upsert，旧行一行都不许被删。
+* **P1-8 qfq-only 轮用整轮那套 `update.*` 预算**：`memory_limit` /
+  `duckdb_threads` / `preserve_insertion_order` 与价格并发都取自 `update.*`，
+  **不是** Web 进程的 `database.*`。
+* **P1-4 retry-only 快路径判据（选 (b)）**：保 95% 覆盖率门槛（96% / 差几只
+  命中），并补回"覆盖率 <95% 但缺口全部已在 `retry_list`"的旧判据场景；
+  新交易日、低频域到期、缺口无人兜底 → 仍然跑整轮。
 """
 
 from __future__ import annotations
 
 import contextlib
 import hashlib
+import logging
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
 from typing import Any
@@ -1092,4 +1105,359 @@ def test_write_failure_gets_its_own_error_kind(
     assert rows[0]["error_kind"] == "write_failed", (
         f"落库异常必须有自己的 error_kind，实际 {rows[0]['error_kind']!r}"
         "（'unknown' 是旧默认值，语义上是'原因不明'）"
+    )
+
+
+
+
+# ─── 8. 2026-12-08 复审 P1-7 / P1-8 / P1-4 ──────────────────────────────
+
+
+def test_qfq_only_round_keeps_full_history_replace_guard_for_qfq(
+    duckdb_store, sqlite_store,
+) -> None:
+    """P1-7：qfq-only 轮里 `price_full_refetch_on_stale` 只许关 raw 侧。
+
+    旧实现 ``qfq_full_requested = bool(need_qfq_full or scope.raw_full_refetch)``，
+    而 qfq-only 轮把 ``raw_full_refetch`` 强制置 False → 数据修复开关**连 qfq 的
+    全历史替换也一起关掉**，除权股的 qfq 被降级成 upsert（旧因子行留在表里 →
+    复权序列写坏）。修法：`PriceScope.qfq_full_refetch` 与 raw 侧分开，qfq-only
+    轮只关 raw 的 DELETE+INSERT，qfq 侧照旧全历史重拉。
+
+    断言三件事：
+    1. 全历史替换守卫 `_assert_price_full_replace_safe` **只为 qfq 触发**；
+    2. qfq 的落库走 ``full_replace=True``（DELETE+INSERT），raw 走增量 upsert；
+    3. raw 旧行一行都没被删（raw 侧不受影响）。
+    """
+    code = "600750"
+    _seed_stock(duckdb_store, code)
+    # raw 起点 2026-01-01：距今天 341 天 > incremental_window_days → 触发陈旧整段重拉；
+    # qfq 起点 2026-01-05 >= 适配器全历史起点 2026-01-01 → 替换守卫判定"可整段替换"。
+    _seed_prices(duckdb_store, code, raw=["2026-01-01"], qfq=["2026-01-05"])
+    _seed_lineage(duckdb_store, code, adjust="raw", trade_date="2026-01-01")
+    _seed_lineage(duckdb_store, code, adjust="qfq", trade_date="2026-01-05")
+    adapter = _FullHistoryAdapter(raw_last=_TARGET, qfq_last=_TARGET)
+    updater = _updater(duckdb_store, sqlite_store, adapter)
+    updater.qfq_only = True
+    # 本地水位停在 2026-01-01（陈旧）→ price_full_refetch_on_stale 判据成立
+    updater._get_latest_local_price_date = lambda: "2026-01-01"
+    updater.price_full_refetch_on_stale = True
+    updater.incremental_window_days = 30
+
+    guarded: list[str] = []
+    original_guard = updater._assert_price_full_replace_safe
+
+    def spy_guard(connection, table, data_type, stock_code, result):
+        guarded.append(table)
+        return original_guard(connection, table, data_type, stock_code, result)
+
+    updater._assert_price_full_replace_safe = spy_guard
+    inserted: list[tuple[str, bool]] = []
+    original_insert = updater._insert_price_rows
+
+    def spy_insert(connection, table, stock_code, result, *, full_replace):
+        inserted.append((table, bool(full_replace)))
+        return original_insert(
+            connection, table, stock_code, result, full_replace=full_replace,
+        )
+
+    updater._insert_price_rows = spy_insert
+
+    report = updater._update_prices_incremental(max_stocks=0)
+
+    assert guarded == ["price_daily_qfq"], (
+        f"只有 qfq 允许过全历史替换守卫（raw 侧必须不受影响），实际: {guarded}"
+    )
+    assert ("price_daily_qfq", True) in inserted, (
+        f"qfq 必须走 DELETE+INSERT 全历史替换（full_replace=True），实际: {inserted}"
+    )
+    assert ("price_daily_raw", False) in inserted, (
+        f"raw 只许增量 upsert（full_replace=False），实际: {inserted}"
+    )
+    assert report["raw_full_refetch"] is False, "qfq-only 轮 raw 侧整段重拉必须关闭"
+    assert report["qfq_full_refetch"] is True, (
+        "P1-7：qfq 侧的全历史重拉语义必须保留（否则除权序列被 upsert 写坏）"
+    )
+    raw_rows = duckdb_store.read_query(
+        "SELECT trade_date, close FROM price_daily_raw WHERE stock_code = ?"
+        " ORDER BY trade_date",
+        [code],
+    )
+    assert [str(row["trade_date"])[:10] for row in raw_rows] == [
+        "2026-01-01", _TARGET,
+    ], "raw 旧行必须保留（增量 upsert），没有被 DELETE"
+    assert [row["close"] for row in raw_rows] == [9.0, 1.0], "raw 新行正常写入"
+    qfq_rows = duckdb_store.read_query(
+        "SELECT COUNT(*) AS n FROM price_daily_qfq WHERE stock_code = ?", [code],
+    )
+    assert int(qfq_rows[0]["n"]) == 250, "qfq 被整段替换成适配器返回的 250 行"
+
+
+def test_qfq_only_round_uses_update_budget_not_database_config(
+    duckdb_store, sqlite_store, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """P1-8：qfq-only 轮的内存上限/线程数/价格并发必须取 `update.*`。
+
+    整轮在 `IncrementalUpdater.run_incremental_update` 里套
+    ``update.duckdb_memory_limit`` / ``update.duckdb_threads``；qfq-only 快路径
+    原先没有这一步 → 回落到 Web 进程的 ``database.*``（3GB/2 线程）。这里把两份
+    配置故意设成不同值，断言快路径用的**只有** ``update.*``。
+    """
+    from app.core.config import Config
+    from app.core.indicators.calculator import IndicatorCalculator
+    from app.core.update_parts import prices_step
+
+    monkeypatch.setattr(
+        Config,
+        "_instance",
+        Config({
+            "database": {"duckdb_memory_limit": "1GB", "duckdb_threads": 1},
+            "update": {
+                "duckdb_memory_limit": "6GB",
+                "duckdb_threads": 5,
+                "price_fetch_concurrency": 3,
+                "price_fetch_max_concurrency": 7,
+            },
+        }),
+        raising=False,
+    )
+    _seed_raw_ready_stock(duckdb_store, "601501")
+    adapter = _RecordingAdapter(raw_last=_TARGET, qfq_last=_TARGET)
+    updater = _updater(duckdb_store, sqlite_store, adapter)
+    updater.qfq_only = True
+    assert (updater.price_fetch_concurrency, updater.price_fetch_max_concurrency) == (3, 7), (
+        "价格并发必须取自 update.*（database.* 没有这两个键，回落到默认 8/16 就是 bug）"
+    )
+
+    calls: list[tuple[str, int, bool]] = []
+
+    def spy_memory_limit(value, *, threads=None, preserve_insertion_order=None):
+        calls.append((value, threads, bool(preserve_insertion_order)))
+        return contextlib.nullcontext()
+
+    monkeypatch.setattr(duckdb_store, "memory_limit", spy_memory_limit)
+    monkeypatch.setattr(
+        IndicatorCalculator, "compute_price_sensitive_for_codes",
+        lambda self, codes, **kwargs: {
+            "status": "success", "success": len(codes), "failed": 0,
+        },
+    )
+
+    prices_step.run_qfq_only_cycle(updater)
+
+    expected = updater._update_duckdb_budget()
+    assert expected == ("6GB", 5), expected
+    assert calls == [("6GB", 5, False)], (
+        "qfq-only 轮必须套整轮那套 update.* 预算（memory_limit=6GB / threads=5 / "
+        f"preserve_insertion_order=false），实际: {calls}"
+    )
+    database_settings = Config.current().get_value("database", {})
+    assert calls[0][0] != database_settings["duckdb_memory_limit"], (
+        "内存上限不许取自 Web 进程的 database.duckdb_memory_limit"
+    )
+    assert calls[0][1] != int(database_settings["duckdb_threads"]), (
+        "线程数不许取自 Web 进程的 database.duckdb_threads"
+    )
+
+
+# ─── P1-4：retry-only 快路径判据（选 (b)：保 95% + "缺口全部在重试队列"兜底）──
+
+
+class _FakeCoverageDuck:
+    """只回答"目标日覆盖率"与"目标日 raw 缺口"两条 SQL 的价格库替身。"""
+
+    def __init__(
+        self, *, raw_codes: int, qfq_codes: int, listed_codes: int,
+        gap_codes: tuple[str, ...] = (),
+    ) -> None:
+        self.raw_codes = raw_codes
+        self.qfq_codes = qfq_codes
+        self.listed_codes = listed_codes
+        self.gap_codes = list(gap_codes)
+
+    def read_query(self, sql: str, params: Any = None) -> list[dict[str, Any]]:
+        text = " ".join(str(sql).split())
+        if "AS listed_codes" in text:
+            return [{
+                "raw_codes": self.raw_codes,
+                "qfq_codes": self.qfq_codes,
+                "listed_codes": self.listed_codes,
+            }]
+        if "NOT EXISTS" in text and "price_daily_raw" in text:
+            return [{"stock_code": code} for code in self.gap_codes]
+        return []
+
+
+class _FakeRetrySqlite:
+    """只回答 `retryable_failure_codes` 那条 `retry_list` 查询。"""
+
+    def __init__(self, queued_codes: tuple[str, ...] = ()) -> None:
+        self.queued_codes = {str(code) for code in queued_codes}
+
+    def query(self, sql: str, params: Any = None) -> list[dict[str, Any]]:
+        from app.core.update_parts.retry import RETRYABLE_ERROR_KINDS
+
+        text = " ".join(str(sql).split())
+        if "FROM retry_list" not in text:
+            return []
+        args = list(params or [])
+        wanted = {str(value) for value in args[1 + len(RETRYABLE_ERROR_KINDS):]}
+        return [
+            {"stock_code": code}
+            for code in sorted(wanted & self.queued_codes)
+        ]
+
+
+class _FakeFlowOwner:
+    """`flow._retry_only_evidence()` 需要的最小 owner（离线，不碰真库）。"""
+
+    _CASHFLOW_SUPPLEMENT_STATE_KEY = "cashflow_supplement_last_refresh"
+    _BALANCE_SHEET_EXT_STATE_KEY = "balance_sheet_ext_last_refresh"
+    _DEDUCTED_PROFIT_STATE_KEY = "deducted_profit_last_refresh"
+    _FIXED_ASSETS_STATE_KEY = "fixed_assets_supplement_last_refresh"
+    _REGULATORY_METRICS_STATE_KEY = "regulatory_metrics_last_refresh"
+    _INDICATOR_EXT_STATE_KEY = "indicator_ext_last_refresh"
+    _ETF_PRICES_STATE_KEY = "etf_prices_last_refresh"
+    _HK_DIVIDENDS_STATE_KEY = "hk_dividends_last_refresh"
+
+    def __init__(
+        self,
+        *,
+        new_trading_days: tuple[str, ...] = (),
+        retry_tasks: tuple[dict[str, Any], ...] = ({"id": 1},),
+        latest_local_price_date: str = _TARGET,
+        raw_codes: int = 25,
+        qfq_codes: int = 25,
+        listed_codes: int = 25,
+        gap_codes: tuple[str, ...] = (),
+        queued_codes: tuple[str, ...] = (),
+        due_state_keys: tuple[str, ...] = (),
+    ) -> None:
+        self.duck = _FakeCoverageDuck(
+            raw_codes=raw_codes, qfq_codes=qfq_codes,
+            listed_codes=listed_codes, gap_codes=gap_codes,
+        )
+        self.sqlite = _FakeRetrySqlite(queued_codes)
+        self.check_report = {
+            "new_trading_days": list(new_trading_days),
+            "retry_tasks": list(retry_tasks),
+            "latest_local_price_date": latest_local_price_date,
+            "announcement_check": {"status": "available", "checked_remote": False},
+            "needs_update": True,
+            "blocked": False,
+            "missing_count": 0,
+        }
+        # 低频域：全部未到期（`_refresh_due` 是唯一判据实现，这里只回放水位）。
+        self.cashflow_supplement_auto_enabled = True
+        self.cashflow_supplement_refresh_interval_days = 7
+        self.balance_sheet_ext_auto_enabled = True
+        self.balance_sheet_ext_refresh_interval_days = 7
+        self.deducted_profit_auto_enabled = True
+        self.deducted_profit_refresh_interval_days = 7
+        self.fixed_assets_auto_enabled = True
+        self.fixed_assets_refresh_interval_days = 7
+        self.regulatory_metrics_auto_enabled = True
+        self.regulatory_metrics_refresh_interval_days = 7
+        self.indicator_ext_max_age_days = 7
+        self.etf_prices_auto_enabled = True
+        self.etf_prices_refresh_interval_days = 1
+        self.hk_dividends_auto_enabled = True
+        self.hk_dividends_refresh_interval_days = 30
+        self.buyback_refresh_interval_days = 7
+        self._due_state_keys = set(due_state_keys)
+
+    def _latest_expected_trading_date(self, today: str, *, now: Any = None) -> str:
+        return _TARGET
+
+    def _refresh_due(self, key: str, interval_days: int) -> bool:
+        return key in self._due_state_keys
+
+
+def _retry_only_evidence(owner: _FakeFlowOwner) -> dict[str, Any] | None:
+    from app.core.update_parts.flow import _retry_only_evidence as evaluate
+
+    return evaluate(
+        owner, owner.check_report, max_stocks=0,
+        logger=logging.getLogger("app.core.update"),
+    )
+
+
+def test_retry_only_fast_path_hits_when_raw_reaches_target_without_new_trading_day() -> None:
+    """P1-4 判据①：`MAX(raw) >= target` 且无新交易日 → 命中快路径。
+
+    覆盖率 100%（25/25 只 raw 都在目标日）= ``MAX(raw)==target``；没有新交易日、
+    低频域未到期 → 本轮只做重试。``evidence is None`` 是**跑整轮**的唯一信号
+    （`run_incremental_update_flow` 只在非 None 时走 `_run_retry_only_cycle`）。
+    """
+    owner = _FakeFlowOwner(new_trading_days=(), raw_codes=25, qfq_codes=25)
+
+    evidence = _retry_only_evidence(owner)
+
+    assert evidence is not None, "MAX(raw)>=target + 无新交易日 + 低频域未到期 → 必须走快路径"
+    assert evidence["target_date"] == _TARGET
+    assert evidence["price_coverage"]["raw_ratio"] == 1.0
+
+
+def test_retry_only_fast_path_misses_when_there_is_a_new_trading_day() -> None:
+    """P1-4 判据②：有新交易日 → 不命中（必须跑整轮，价格窗口前进了）。"""
+    owner = _FakeFlowOwner(
+        new_trading_days=("2026-11-11",), raw_codes=25, qfq_codes=25,
+    )
+
+    assert _retry_only_evidence(owner) is None, (
+        "新交易日 = 真的价格工作；绝不许因为覆盖率/水位达标就吞掉这一轮"
+    )
+
+
+def test_retry_only_fast_path_hits_at_96_percent_coverage(
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    """P1-4 判据③：覆盖率 96%（25 只里只差 1 只）→ 命中快路径。"""
+    owner = _FakeFlowOwner(
+        raw_codes=24, qfq_codes=24, listed_codes=25,
+        gap_codes=("600999",), queued_codes=(),  # 96% ≥ 95%：缺口由重试/下一轮兜底
+    )
+
+    with caplog.at_level(logging.INFO, logger="app.core.update"):
+        evidence = _retry_only_evidence(owner)
+
+    assert evidence is not None, "96% 必须落在 95% 门槛内（否则就是 P1-4 说的'收紧'）"
+    assert evidence["price_coverage"]["raw_ratio"] == 0.96
+    assert any("retry-only 快路径生效" in message for message in caplog.messages)
+
+
+def test_retry_only_falls_back_to_retry_queue_below_coverage_threshold() -> None:
+    """P1-4 兜底档：覆盖率 92% 但缺口 2 只**全部已在 retry_list** → 仍走快路径。
+
+    这正是旧 ``MAX(raw)>=target`` 判据会放行、而纯 95% 判据会误杀的那批轮次：
+    本地水位已达目标日，缺的每一只都有可重试任务 → 整轮重跑 5,575 只并不比
+    "重试队列里那 2 只"多做什么。
+    """
+    owner = _FakeFlowOwner(
+        raw_codes=23, qfq_codes=23, listed_codes=25,
+        gap_codes=("600997", "600998"),
+        queued_codes=("600997", "600998"),
+    )
+
+    evidence = _retry_only_evidence(owner)
+
+    assert evidence is not None, "缺口全部在 retry_list → 差值交给重试队列，可走快路径"
+    assert evidence["price_gap_in_retry_list"]["gap_count"] == 2
+    assert evidence["price_gap_in_retry_list"]["gap_codes"] == ["600997", "600998"]
+
+
+def test_retry_only_unqueued_gap_still_runs_the_full_round() -> None:
+    """P1-4 安全边：覆盖率 92% 且缺口**没有**全部入队 → 仍跑整轮。
+
+    放宽判据绝不许漏掉"该跑的整轮"：缺口股票没有任何重试任务兜底时，走快路径
+    等于把它们无限期挂在旧数据上。
+    """
+    owner = _FakeFlowOwner(
+        raw_codes=23, qfq_codes=23, listed_codes=25,
+        gap_codes=("600997", "600998"),
+        queued_codes=("600997",),  # 只有一只在队列里
+    )
+
+    assert _retry_only_evidence(owner) is None, (
+        "缺口没有全部被 retry_list 兜底 → 必须跑整轮"
     )

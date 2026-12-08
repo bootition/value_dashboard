@@ -37,14 +37,22 @@ database:
   # 共 86.5s，其中 ≈49.5s 是纯 sleep，尾巴 12+15+20=47s 全在最后一次失败之后 ——
   # 而持锁者（Web 进程的只读连接）往往几秒内就释放了。
   #
-  # 新曲线：0.1s 起指数退避、3s 封顶、总预算 60s（预算内约 23 次尝试，
-  # 任意时刻离上次尝试不超过 3s）。每条重试仍各打一条 WARNING
-  # （test_writer_connect_retry_visibility.py 钉住的可见性不许回退）。
+  # 曲线：0.1s 起指数退避、3s 封顶，任意时刻离上次尝试不超过 3s。每条重试
+  # 仍各打一条 WARNING（test_writer_connect_retry_visibility.py 钉住的可见性
+  # 不许回退）。
+  #
+  # 总预算为什么是 90s 而不是跟着单次上限一起缩（2026-12-08 审查 P1-5）：
+  # 单次封顶 3s 是为了"锁一放开就立刻重试"，但**总窗口不能短**——持锁方可能
+  # 是慢查询/长事务（archive.py 的 COPY+sha256、indicators/extended.py 的
+  # 全量重建都在写锁里跑），57–86s 之间才释放是常态。90s 预算 = 33 次尝试 /
+  # 实睡 87.1s，不短于旧曲线 12 次 86.5s；收到 57.1s 会让这类持锁方从
+  # "等到就成功"变成"等不到就抛错"（上层记失败 → retry_list 整轮重来）。
   duckdb_write_retry_initial_seconds: 0.1   # 第一次重试前等多久（指数退避起点）
   duckdb_write_retry_cap_seconds: 3.0       # 单次等待上限：绝不睡 15/20s 那种长尾
-  duckdb_write_retry_budget_seconds: 60.0   # 一次写连接的总等待预算（超了如实抛错）
+  duckdb_write_lock_total_budget_seconds: 90.0  # 一次写连接的**总**等待预算（超了如实抛错）
   # 持锁者是**本进程**时的排队上限（秒）：这种情况不按"外部持锁"退避，
   # 而是关掉自家缓存只读连接、用条件变量等在读查询归还（通常毫秒级）。
+  # 与上面的总预算**各自独立**：排队烧掉的秒数不扣外部窗口，反之亦然。
   duckdb_write_local_queue_seconds: 30.0
 
 adapters:

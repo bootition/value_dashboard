@@ -66,13 +66,20 @@ from app.core.financial_period import CN_TZ as _CN_TZ
 
 # 契约 §2：多子步骤状态归并按严重度取最坏值，rejected 不得被 success 覆盖。
 # 步骤状态汇总（`aggregate_job_status`）与步骤名登记表（`STEP_NAMES`）随主流程搬到
-# `update_parts/flow.py`（S14），本文件不再直接引用，避免两处各持一份"步骤清单入口"。
+# `update_parts/flow.py`（S14）；子步骤归并 `merge_step_status` 的封装搬到
+# `update_parts/step_status.py`（S15）。两处都已不在本文件，避免处处各持一份"步骤清单入口"。
 from app.core.financial_period import cn_now, cn_today, expected_financial_period
-from app.core.job_status import merge_step_status
 from app.core.storage.duckdb_store import DuckDBStore
 from app.core.storage.path_policy import DatabasePathSet, PathIsolationError
 from app.core.storage.sqlite_store import SQLiteStore
-from app.core.update_parts import financial_history, flow, prices_step
+from app.core.update_parts import (
+    announcement,
+    financial_history,
+    flow,
+    prices_step,
+    source_result,
+    step_status,
+)
 from app.core.update_parts.prices import PriceReplaceBuffer
 from app.core.update_parts.retry import (
     ERROR_KIND_REASON_CODE,
@@ -89,71 +96,30 @@ from app.core.update_parts.retry_tasks import retry_failed_tasks
 logger = logging.getLogger(__name__)
 
 
-def _is_duckdb_fatal(error: Exception) -> bool:
-    """DuckDB 致命错误（连接失效类）检测，用于 retry 隔离时的原因标注。
-
-    2026-08-14 红队 F1：ART 索引损坏时 DELETE 抛 FatalException 且连接
-    随后 invalidated；此类错误重试无意义，应在原因里引导重建索引。
-    """
-    text = f"{type(error).__name__} {error}".lower()
-    return "fatalexception" in text or "invalidated" in text or "must be restarted" in text
-
-
-# ─── 公告分类（PRD §7.7）───────────────────────────────────────────
-# 只有定期报告/业绩预告/业绩快报类公告触发财务刷新；
-# 其他公告只登记入册，不进入财务刷新队列。
-
-_ANNOUNCEMENT_FINANCIAL_KEYWORDS: tuple[str, ...] = (
-    "年度报告", "半年度报告", "半年报", "一季报", "第一季度报告",
-    "三季报", "第三季度报告", "业绩预告", "业绩快报",
-)
-# 财务公告按 CNINFO 类别精确查询，避免全市场全文列表翻页被噪声淹没。
-# 顺序即查询顺序：当前处于中报季，半年报优先。
-_ANNOUNCEMENT_FINANCIAL_CATEGORIES: tuple[str, ...] = (
-    "semi_annual", "q1", "q3", "annual",
-)
-_ANNOUNCEMENT_DIVIDEND_CATEGORY = "dividend"
-_ANNOUNCEMENT_CHECK_CURSOR_KEY = "announcement_check_cursor"
-_ANNOUNCEMENT_DIVIDEND_KEYWORDS: tuple[str, ...] = (
-    "权益分派", "分红", "除权除息", "利润分配",
-)
-
-
-def classify_announcement(title: str | None) -> str:
-    """按公告标题分类：financial（触发财务刷新）| dividend（分红除权）| other（只登记）"""
-    if not title:
-        return "other"
-    if any(kw in title for kw in _ANNOUNCEMENT_FINANCIAL_KEYWORDS):
-        return "financial"
-    if any(kw in title for kw in _ANNOUNCEMENT_DIVIDEND_KEYWORDS):
-        return "dividend"
-    return "other"
-
-
-def _as_counter(value: Any) -> int:
-    """Coerce a step counter to int without letting bad data break a merge."""
-    try:
-        return int(value or 0)
-    except (TypeError, ValueError):
-        return 0
-
-
-def _merge_indicator_steps(*steps: dict[str, Any] | None) -> dict[str, Any]:
-    """Merge indicator sub-steps by severity (contract §2) keeping counters.
-
-    2026-11-12 P0：历史写法 ``{**后一个子步骤, "full_recompute": 前一个}``
-    会让后一个子步骤的 status 覆盖前一个——于是 ``refresh_treasury_spreads``
-    的 success 抹掉了价格域/财务域重算的 ``rejected``，状态页假绿。
-    状态一律交给 :func:`app.core.job_status.merge_step_status`（rejected 最高
-    优先级），本函数只额外把 success/failed 计数汇总到外层便于观测。
-    """
-    merged = merge_step_status(*steps)
-    for counter in ("success", "failed"):
-        merged[counter] = sum(
-            _as_counter(step.get(counter)) for step in steps if isinstance(step, dict)
-        )
-    return merged
-
+# ─── 纯判定小工具：实现已搬到 update_parts（S15）────────────────────
+# 依据 S15（reports/140 §2.5 拆分第 6 块）：下面这些**无状态纯函数**不再定义在本文件，
+# 实现整体搬到 `update_parts/`，这里只留**同名别名**（与紧随其后的
+# `_NON_RETRYABLE_ERROR_KINDS` 同一模式，函数对象是同一个）。于是本文件其余调用点、
+# `from app.core.update import ...` 的外部调用点（`app/web/api/research.py`、
+# `update_parts/prices_step.py` 里的 `update_module._source_error_kind`、既有回归测试）
+# 一行都不用改；改判据只能去新模块改，不许再抄一份。
+#
+#   source_result ← `_is_duckdb_fatal` / `_source_error_kind` / `_source_skipped_codes`
+#                   / `_source_truncated`
+#   announcement  ← `classify_announcement` / `_announcement_step_result` /
+#                   `_ANNOUNCEMENT_FINANCIAL_CATEGORIES` 等常量
+#   step_status   ← `_as_counter` / `_merge_indicator_steps`
+_is_duckdb_fatal = source_result.is_duckdb_fatal
+_source_error_kind = source_result.source_error_kind
+_source_skipped_codes = source_result.source_skipped_codes
+_source_truncated = source_result.source_truncated
+classify_announcement = announcement.classify_announcement
+_announcement_step_result = announcement.announcement_step_result
+_ANNOUNCEMENT_CHECK_CURSOR_KEY = announcement.ANNOUNCEMENT_CHECK_CURSOR_KEY
+_ANNOUNCEMENT_DIVIDEND_CATEGORY = announcement.ANNOUNCEMENT_DIVIDEND_CATEGORY
+_ANNOUNCEMENT_FINANCIAL_CATEGORIES = announcement.ANNOUNCEMENT_FINANCIAL_CATEGORIES
+_as_counter = step_status.as_counter
+_merge_indicator_steps = step_status.merge_indicator_steps
 
 # 契约 §1/§5 的单一真相现在在 `app/core/update_parts/retry.py`；这里只转出旧私有名，
 # 供本文件其余方法（以及既有 `from app.core.update import _NON_RETRYABLE_ERROR_KINDS`
@@ -161,80 +127,6 @@ def _merge_indicator_steps(*steps: dict[str, Any] | None) -> dict[str, Any]:
 _NON_RETRYABLE_ERROR_KINDS = NON_RETRYABLE_ERROR_KINDS
 _ERROR_KIND_REASON_CODE = ERROR_KIND_REASON_CODE
 
-
-def _source_error_kind(result: Any) -> str:
-    """Read a fetch result's ``metadata.error_kind`` (contract §1).
-
-    只有明确的分类才被采用：``none``（"没错误"）出现在失败路径上说明适配器
-    漏标，按 ``source_unavailable`` 处理——真故障宁可贵一点也不能被当成合法空。
-    用 ``getattr`` 容错，``error_kind`` 字段缺失时同样回落到旧行为。
-    """
-    metadata = getattr(result, "metadata", None)
-    kind = str(getattr(metadata, "error_kind", "") or "").strip()
-    if kind and kind != "none":
-        return kind
-    return "source_unavailable"
-
-
-def _source_skipped_codes(result: Any) -> dict[str, str]:
-    """Read a fetch result's ``metadata.skipped_codes`` (code → reason), if any."""
-    metadata = getattr(result, "metadata", None)
-    skipped = getattr(metadata, "skipped_codes", None)
-    if not isinstance(skipped, dict):
-        return {}
-    return {str(code): str(reason or "") for code, reason in skipped.items() if code}
-
-
-def _source_truncated(result: Any) -> bool:
-    """Whether a fetch result is a legitimate-but-truncated response (contract §1)."""
-    metadata = getattr(result, "metadata", None)
-    return bool(getattr(metadata, "truncated", False)) or (
-        _source_error_kind(result) == "truncated_ok"
-    )
-
-
-def _announcement_step_result(check: dict[str, Any] | None) -> dict[str, Any]:
-    """Turn an announcement check report into a truthful ``steps.announcements``.
-
-    2026-11-12 P1：``report_step("announcements", ...)`` 原先只在
-    ``check_report["blocked"]`` 分支调用，于是当天两轮的公告截断/失败在
-    job_logs 里完全不可见。现在无论 available/partial/unavailable/truncated
-    都入册；截断是 ``partial`` + reason，不升级成 ERROR。
-    """
-    if not isinstance(check, dict):
-        return {"status": "skipped", "reason": "announcements_not_checked"}
-    raw_status = str(check.get("status") or "partial")
-    truncated = bool(check.get("truncated"))
-    errors = [str(error) for error in check.get("errors") or []]
-    warnings = [str(warning) for warning in check.get("warnings") or []]
-    if raw_status in {"deferred", "skipped"}:
-        status = "skipped"
-    elif raw_status in {"unavailable", "failed", "error"}:
-        status = "failed"
-    elif truncated or errors or raw_status == "partial":
-        status = "partial"
-    elif raw_status in {"available", "success", "ok"}:
-        status = "success"
-    else:
-        status = "partial"
-    reason = check.get("reason")
-    if not reason and status == "partial":
-        reason = "announcements_truncated" if truncated else "announcements_partial"
-    if not reason and status == "failed":
-        reason = "announcement_source_unavailable"
-    return {
-        "status": status,
-        "reason": reason,
-        "checked_remote": bool(check.get("checked_remote")),
-        "truncated": truncated,
-        "truncated_categories": list(check.get("truncated_categories") or []),
-        "affected_count": len(check.get("affected_stock_codes") or []),
-        "new_announcement_count": sum(
-            len(items) for items in (check.get("all_new_announcements") or {}).values()
-        ),
-        "errors": errors[:5],
-        "warnings": warnings[:5],
-    }
 
 
 class _PriceReplaceBuffer(PriceReplaceBuffer):

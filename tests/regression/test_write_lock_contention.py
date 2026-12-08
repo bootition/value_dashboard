@@ -21,9 +21,10 @@
 因此治理分两条互不干扰的路径：
 
 1. **持锁者=本进程** → 进程内排队（关自家缓存只读连接 + 条件变量等在读
-   查询归还），不按"外部持锁"睡 0.5→20s，也不吃 60s 外部预算；
-2. **持锁者=外部进程** → 指数退避 0.1s 起、**3s 封顶**、**总预算 60s**
-   （约 23 次尝试），且**每条重试仍各打一条 WARNING**
+   查询归还），不按"外部持锁"睡 0.5→20s，也不吃 90s 外部预算；
+2. **持锁者=外部进程** → 指数退避 0.1s 起、**3s 封顶**、**总预算 90s**
+   （33 次尝试 / 实睡 87.1s，覆盖旧曲线 12 次 86.5s 的窗口；单次仍是 3s
+   封顶 —— 见审查 P1-5），且**每条重试仍各打一条 WARNING**
    （`test_writer_connect_retry_visibility.py` 钉住的可见性不许回退）。
 
 另外每轮等待结束打一行 `写锁等待: 重试 N 次 / 累计 X.Xs / 最长 Y.Ys`。
@@ -111,14 +112,14 @@ def test_in_process_reader_queues_locally_instead_of_external_backoff(
 
 
 def test_backoff_plan_is_dense_capped_and_within_budget() -> None:
-    """新曲线的硬指标：0.1 起、3s 封顶、总和不超 60s，且比旧 12 次更密。"""
+    """新曲线的硬指标：0.1 起、3s 封顶、总和不超 90s（33 次 / 87.1s），且比旧 12 次更密。"""
     plan = _write_retry_plan()
 
     assert plan[:5] == (0.1, 0.2, 0.4, 0.8, 1.6)
     assert max(plan) == pytest.approx(3.0)
-    assert sum(plan) <= 60.0 + 1e-9
+    assert sum(plan) <= 90.0 + 1e-9
     # 旧曲线 12 次≈86s；新曲线预算内必须能试更多次（密集重试），但不能无限。
-    assert 12 < len(plan) <= 30
+    assert 12 < len(plan) <= 40
     assert list(plan) == sorted(plan), "退避必须单调不减"
     # 尾巴不许再出现 15/20s 那种"锁早放了我们还在睡"的长等待。
     assert all(delay <= 3.0 for delay in plan)
@@ -150,7 +151,7 @@ def test_connect_writer_uses_new_curve_and_keeps_every_warning(
 
     plan = _write_retry_plan()
     assert list(sleeps) == list(plan)
-    assert sum(sleeps) <= 60.0 + 1e-9
+    assert sum(sleeps) <= 90.0 + 1e-9
     assert attempts["n"] == len(plan) + 1
     warnings = [r for r in caplog.records if r.levelno == logging.WARNING]
     # 可见性契约（test_writer_connect_retry_visibility.py）：每条重试一条 WARNING。
@@ -256,7 +257,7 @@ def test_retry_policy_settings_are_read_from_config(duckdb_store: DuckDBStore) -
     """曲线是**可配置**的（运维调参不必改代码），但非法值必须回落默认。"""
     assert duckdb_store._write_retry_initial > 0
     assert duckdb_store._write_retry_cap >= duckdb_store._write_retry_initial
-    assert 0 < duckdb_store._write_retry_budget <= 60.0
+    assert 0 < duckdb_store._write_retry_budget <= 90.0
     assert 0 < duckdb_store._write_local_queue <= 30.0
     # 0 / 负数 / 非数字一律回落默认：绝不允许配置笔误把写重试变成零重试。
     assert DuckDBStore._load_seconds_setting("no_such_key", 2.5) == pytest.approx(2.5)
