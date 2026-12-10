@@ -63,13 +63,18 @@ from typing import Any
 
 from app.core.financial_period import cn_today
 from app.core.job_status import aggregate_job_status
+from app.core.update_parts import calendar
 from app.core.update_parts.retry_tasks import (
     SUCCESS_WITH_RETRIES,
     retryable_failure_codes,
 )
 from app.core.update_steps import STEP_NAMES, STEP_ORDER
 
-__all__ = ["RETRY_ONLY_PRICE_COVERAGE_MIN", "run_incremental_update_flow"]
+__all__ = [
+    "RETRY_ONLY_PRICE_COVERAGE_MIN",
+    "run_incremental_update_flow",
+    "target_date_price_gap",
+]
 
 #: retry-only 快路径里"未执行步骤"的 reason（唯一取值，便于日志/报表检索）。
 RETRY_ONLY_SKIPPED_REASON = "retry_only_cycle"
@@ -169,6 +174,9 @@ def run_incremental_update_flow(
     # 公告会在价格步骤之后以 persist=True 抓取。前置阶段只判断本地
     # 价格/重试状态，避免一次更新重复抓公告并阻塞每日价格新鲜度。
     check_report = owner.run_incremental_check(include_announcements=False)
+    # 价格阶段的第一行日志要能回答"为什么跑"（2026-12-10 P0：38 分钟静默 +
+    # 检查说不用更、实际全量抓）。检查报告是唯一来源，挂到 owner 上只读透传。
+    owner._incremental_check_report = check_report
 
     report: dict[str, Any] = {
         "check": check_report,
@@ -271,7 +279,17 @@ def run_incremental_update_flow(
 
     # 1. 价格新鲜度是每日启动的首要目标。低频股票池/行业或公告源
     # 变慢时，不应阻塞已上市股票的日线补齐。
-    if check_report["new_trading_days"]:
+    # 交易日历刷新：`new_trading_days` 现在是"本地价格水位之后的交易日"，不再
+    # 覆盖"远端新增未来交易日"（2026-12-10 P0 改口径）。后者单独判：本地日历
+    # MAX <= 目标交易日（没有未来日期）就刷一次（`update_parts.calendar`）。
+    refresh_calendar = bool(check_report["new_trading_days"])
+    if "target_trade_date" in check_report:
+        refresh_calendar = refresh_calendar or calendar.calendar_needs_refresh(
+            getattr(owner, "sqlite", None),
+            check_report.get("target_trade_date"),
+            logger=logger,
+        )
+    if refresh_calendar:
         report_step("trading_dates", owner._update_trading_dates())
     price_step = report_step("prices", owner._update_prices_incremental(max_stocks, detail_cb))
     updated_price_codes = price_step.pop("_updated_codes", [])
@@ -942,6 +960,51 @@ def _target_date_price_coverage(
     }
 
 
+def target_date_price_gap(
+    owner: Any,
+    target_date: str | None,
+    latest_local: str | None,
+    *,
+    logger: logging.Logger,
+) -> tuple[bool, dict[str, Any] | None]:
+    """目标日价格覆盖率是否不足（**与 `auto_update_due_reason` 同口径**）。
+
+    2026-12-10 P0 的"两边口径打架"就是这里收口的：`run_incremental_check()`
+    的 `needs_update` 不许再用"远端日历 − 本地日历表"，必须问同一个问题 ——
+    "目标交易日的 raw/qfq 覆盖率到 95% 了吗"（同一个
+    :data:`RETRY_ONLY_PRICE_COVERAGE_MIN`、同一份覆盖率实现
+    :func:`_target_date_price_coverage`）。
+
+    返回值 ``(needs_update, coverage)``：
+
+    * 日历算不出目标日（``target_date is None``）→ ``(False, None)``：
+      日历空/旧不许误报（与 Web 侧返回 ``""`` 一致）；
+    * 本地水位**已越过**目标日（``latest_local > target_date``）→
+      ``(False, None)``：那是日历陈旧，不是缺数据（测试 #4 钉着这一档）；
+    * 覆盖率测不了（离线 owner / 空库 / 查询报错）→ 回落 Web 的同款旧判据
+      ``latest_local < target_date``，**宁可跑、不许漏**；
+    * 否则 raw 或 qfq 任一覆盖率 < 95% → ``(True, coverage)``。
+    """
+    if target_date is None:
+        return False, None
+    target = str(target_date)[:10]
+    latest = str(latest_local)[:10] if latest_local else None
+    if latest is not None and latest > target:
+        return False, None
+    try:
+        coverage = _target_date_price_coverage(owner, target, logger=logger)
+    except Exception as error:  # noqa: BLE001 - 判据不可靠 → 回到"看到缺口就跑"
+        logger.warning("目标日覆盖率探测失败，回落 MAX(price_daily_raw) 判据: %s", error)
+        return (latest is None or latest < target), None
+    if coverage is None:
+        return (latest is None or latest < target), None
+    gap = (
+        coverage["raw_ratio"] < RETRY_ONLY_PRICE_COVERAGE_MIN
+        or coverage["qfq_ratio"] < RETRY_ONLY_PRICE_COVERAGE_MIN
+    )
+    return gap, coverage
+
+
 def _target_date_raw_gap_codes(
     owner: Any, target_date: str,
 ) -> list[str] | None:
@@ -1110,6 +1173,14 @@ def _retry_only_evidence(
     if not retry_tasks:
         return None
     if check_report.get("new_trading_days"):
+        return None
+    # 日历连目标日都没有（含目标日的日期都没进本地表）→ 先走完整流程里的
+    # `_update_trading_dates()`。否则会拿"陈旧目标日"的覆盖率证明"没有工作"，
+    # 把真实缺口永久挡在快路径外面（2026-12-10 改 `new_trading_days` 口径后的盲区）。
+    if "target_trade_date" in check_report and calendar.calendar_needs_refresh(
+        getattr(owner, "sqlite", None), check_report.get("target_trade_date"),
+        include_target=False, logger=logger,
+    ):
         return None
     try:
         target_date = owner._latest_expected_trading_date(cn_today().strftime("%Y-%m-%d"))

@@ -1163,6 +1163,83 @@ def _split_qfq_scope_rows(
     return kept, sorted(deferred)
 
 
+def _price_phase_entry_line(
+    owner: Any, *, target_date: str, latest_local: str | None,
+) -> str:
+    """价格阶段**第一行**：把"为什么跑"按增量检查的原话打出来。
+
+    2026-12-10 P0：`增量检查完成: needs_update=False, new_trading_days=0` 之后
+    只打一行 `[增量] 检查需要价格更新的股票...`，然后 **38 分钟没有任何输出**，
+    事后无法从日志判断这一轮为什么在抓。检查报告由
+    `flow.run_incremental_update_flow` 挂在 `owner._incremental_check_report`
+    （唯一来源，不在价格阶段重算判据）。
+    """
+    report = getattr(owner, "_incremental_check_report", None)
+    if not isinstance(report, dict):
+        return (
+            f"[增量] 检查需要价格更新的股票...（无增量检查报告；"
+            f"目标交易日 {target_date}，本地最新 {latest_local}）"
+        )
+    coverage = report.get("price_coverage") or {}
+    coverage_text = "覆盖率=不可用"
+    if coverage:
+        coverage_text = (
+            f"覆盖率 raw={float(coverage.get('raw_ratio') or 0) * 100:.1f}%"
+            f"/qfq={float(coverage.get('qfq_ratio') or 0) * 100:.1f}%"
+        )
+    return (
+        f"[增量] 检查需要价格更新的股票...（增量检查: "
+        f"needs_update={report.get('needs_update')}, "
+        f"new_trading_days={len(report.get('new_trading_days') or [])}, "
+        f"retry_tasks={len(report.get('retry_tasks') or [])}, "
+        f"目标交易日 {target_date} {coverage_text}，本地最新 {latest_local}）"
+    )
+
+
+def _warn_check_scope_mismatch(
+    owner: Any,
+    *,
+    logger: logging.Logger,
+    target_date: str,
+    latest_local: str | None,
+    selected: int,
+) -> None:
+    """检查结论与实际抓取范围不一致 → WARNING（2026-12-10 P0 的第 4 条要求）。
+
+    两种形态都必须留痕，否则又会回到"日志说不用更、实际抓了 5,577 只"：
+
+    * 检查报 ``needs_update=False``，但价格阶段目标日 > 本地水位且选出了股票；
+    * 检查报有新交易日，但价格阶段一只都没选出来（矛盾）。
+    """
+    report = getattr(owner, "_incremental_check_report", None)
+    if not isinstance(report, dict):
+        return
+    local = str(latest_local)[:10] if latest_local else ""
+    target = str(target_date or "")[:10]
+    reported_target = str(report.get("target_trade_date") or "")[:10]
+    needs = bool(report.get("needs_update"))
+    days = len(report.get("new_trading_days") or [])
+    if reported_target and target and reported_target != target:
+        logger.warning(
+            "[增量] 判定口径不一致: 增量检查目标交易日 %s != 价格阶段目标交易日 %s"
+            "（以缺数据为准，本轮照抓）",
+            reported_target, target,
+        )
+    if selected and local and target and local < target and not (needs or days):
+        logger.warning(
+            "[增量] 判定与实际抓取范围不一致: 增量检查 needs_update=%s,"
+            "new_trading_days=%d，但本地最新 %s < 目标交易日 %s，本轮仍抓取 %d 只"
+            " → 以缺数据为准",
+            needs, days, local, target, selected,
+        )
+    elif days and not selected:
+        logger.warning(
+            "[增量] 判定与实际抓取范围不一致: 增量检查 new_trading_days=%d，"
+            "但价格阶段一只都没选出来（目标交易日 %s，本地最新 %s）",
+            days, target, local or "无",
+        )
+
+
 def _plan_price_scope(
     owner: Any,
     max_stocks: int,
@@ -1176,11 +1253,12 @@ def _plan_price_scope(
     `skipped` 早退报告（`no_stock_meta` / `prices_up_to_date`）——早退语义
     一字未改，由调用方原样返回。
     """
-    logger.info("[增量] 检查需要价格更新的股票...")
-
     latest_local = owner._get_latest_local_price_date()
     today = cn_today().strftime("%Y-%m-%d")
     target_date = owner._latest_expected_trading_date(today)
+    logger.info(_price_phase_entry_line(
+        owner, target_date=target_date, latest_local=latest_local,
+    ))
 
     # 2026-11-13 P0（B）：待重拉 qfq 的股票必须强制进入本轮目标集，
     # 否则它们"价格已最新"就不会被选中，xdxr_codes 也就无从生效。
@@ -1316,6 +1394,10 @@ def _plan_price_scope(
 
     fallback_start = latest_local or (cn_today() - timedelta(days=30)).strftime("%Y-%m-%d")
     end_date = target_date
+    _warn_check_scope_mismatch(
+        owner, logger=logger, target_date=target_date,
+        latest_local=latest_local, selected=len(target_stocks),
+    )
 
     # 增量窗口内发生除权除息的股票：qfq 需要全历史重拉。
     # 2026-11-12 P0：窗口按**每只股票自己**的本地最新 raw/qfq 计算。
@@ -1391,6 +1473,36 @@ def _plan_price_scope(
     )
 
 
+def _format_price_progress(
+    *,
+    done: int,
+    total: int,
+    failed: int,
+    concurrency: int,
+    elapsed: float,
+) -> str:
+    """价格抓取进度行（纯函数，无副作用 → 可直接断言）。
+
+    骨架（下游按这串 grep，改字段就断了值守排查）::
+
+        [增量] 价格进度: 完成 1200/5577 (21.5%)，失败 0，并发 12，已用 95s，预计剩余 340s
+
+    2026-12-10 P0：价格阶段 38 分钟**零输出**（17:42:59 → 18:20:43），
+    事后只能看"价格更新完成"一行。触发条件见 `_run_price_pipeline`：
+    每完成 ``price_progress_log_every`` 只、或距上次一行超过
+    ``price_progress_log_seconds``（默认 60s）、或最后一只完成时必定打一行。
+    """
+    done = max(0, int(done))
+    total = max(0, int(total))
+    percent = (done / total * 100) if total else 100.0
+    remaining = total - done
+    eta = int(elapsed / done * remaining) if done and remaining > 0 else 0
+    return (
+        f"[增量] 价格进度: 完成 {done}/{total} ({percent:.1f}%)，失败 {int(failed)}，"
+        f"并发 {int(concurrency)}，已用 {int(elapsed)}s，预计剩余 {eta}s"
+    )
+
+
 def _run_price_pipeline(
     owner: Any,
     scope: PriceScope,
@@ -1440,6 +1552,13 @@ def _run_price_pipeline(
     # 于是那一项结构上恒为 0 —— 最想知道的那一项恰好测不出来）。
     reset_rate_limit_wait()
     update_started = clock()
+    # 进度行（2026-12-10 P0）：每 N 只 / 每 ~60s 一行，末只必打。
+    total_stocks = len(scope.target_stocks)
+    progress_every = max(0, int(getattr(owner, "price_progress_log_every", 0) or 0))
+    progress_seconds = max(
+        0.0, float(getattr(owner, "price_progress_log_seconds", 60.0) or 0.0)
+    )
+    last_progress_at = update_started
 
     request_executor = ThreadPoolExecutor(
         max_workers=max_concurrency * 2,
@@ -1764,6 +1883,23 @@ def _run_price_pipeline(
                         False, False, "source_unavailable",
                     )
                 completed[0] += 1
+                progress_now = clock()
+                if (
+                    completed[0] >= total_stocks
+                    or (progress_every and completed[0] % progress_every == 0)
+                    or (
+                        progress_seconds
+                        and progress_now - last_progress_at >= progress_seconds
+                    )
+                ):
+                    logger.info(_format_price_progress(
+                        done=completed[0],
+                        total=total_stocks,
+                        failed=fail_count,
+                        concurrency=concurrency,
+                        elapsed=progress_now - update_started,
+                    ))
+                    last_progress_at = progress_now
                 if detail_cb is not None:
                     detail_cb("price", {
                         "done": completed[0],

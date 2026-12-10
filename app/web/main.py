@@ -12,7 +12,7 @@ import threading
 import time
 import webbrowser
 from contextlib import asynccontextmanager
-from datetime import UTC, datetime, timedelta
+from datetime import UTC, datetime
 from pathlib import Path
 from typing import Any
 from urllib.parse import urlsplit
@@ -34,6 +34,7 @@ from app.core.storage.path_policy import (
 )
 from app.core.storage.schema import init_all_schema
 from app.core.storage.sqlite_store import SQLiteStore
+from app.core.update_parts import calendar as trading_calendar
 
 logger = logging.getLogger(__name__)
 
@@ -429,10 +430,14 @@ _AUTO_UPDATE_PRICE_COVERAGE_MIN = 0.95
 _AUTO_UPDATE_COVERAGE_BYPASS_HHMM = "21:30"
 
 
-def _auto_update_price_coverage(target_date: str, duck: DuckDBStore) -> tuple[int, int, int] | None:
-    """目标交易日 (raw 覆盖股票数, qfq 覆盖股票数, 上市股票数)。
+def _auto_update_price_coverage(
+    target_date: str, duck: DuckDBStore,
+) -> tuple[int, int, int, str | None] | None:
+    """目标交易日 (raw 覆盖数, qfq 覆盖数, 上市数, 本地最新 raw 日)。
 
-    三张表都在 DuckDB 侧，合成一条 SELECT 只来回一次；`trade_date` 参数按
+    三张表都在 DuckDB 侧，合成一条 SELECT 只来回一次（第 4 列 `latest_raw` 也是
+    同一个查询里的标量子查询 —— 它只用于"日历陈旧 vs 真缺数据"的区分，**不产生
+    第二次往返**，`fallback_calls == 0` 的既有契约不变）；`trade_date` 参数按
     「字符串 → DATE」显式 CAST（与 `app/core/financial_guards.py` 同形）。
     **不吞异常**：调用方负责把这些计数查询的任何失败回落成旧判据 —— 门禁
     自身出错绝不能卡住更新。
@@ -443,16 +448,19 @@ def _auto_update_price_coverage(target_date: str, duck: DuckDBStore) -> tuple[in
                  WHERE trade_date = CAST(? AS DATE)) AS raw_codes,
                (SELECT COUNT(DISTINCT stock_code) FROM price_daily_qfq
                  WHERE trade_date = CAST(? AS DATE)) AS qfq_codes,
-               (SELECT COUNT(*) FROM stock_meta WHERE is_listed IS TRUE) AS listed_codes""",
+               (SELECT COUNT(*) FROM stock_meta WHERE is_listed IS TRUE) AS listed_codes,
+               (SELECT MAX(trade_date) FROM price_daily_raw) AS latest_raw""",
         [target_date, target_date],
     )
     if not rows:
         return None
     row = rows[0]
+    latest_raw = row.get("latest_raw")
     return (
         int(row.get("raw_codes") or 0),
         int(row.get("qfq_codes") or 0),
         int(row.get("listed_codes") or 0),
+        str(latest_raw)[:10] if latest_raw else None,
     )
 
 
@@ -518,12 +526,12 @@ def auto_update_due_reason(duck: DuckDBStore, sqlite: SQLiteStore) -> str:
             # 旧库/极早期启动可能还没有 retry_list；价格判定仍可独立工作。
             pass
         now = cn_now()
-        cutoff = now.date() - timedelta(days=1) if now.strftime("%H:%M") < "15:30" else now.date()
-        rows = sqlite.query(
-            "SELECT MAX(trade_date) AS target_date FROM trading_dates WHERE trade_date <= ?",
-            [cutoff.isoformat()],
+        # 目标交易日**只有一份算法**：`update_parts.calendar`（同一个函数
+        # `IncrementalUpdater._latest_expected_trading_date` 也调它）。2026-12-10 P0
+        # 就是这里与核心各算一份、字面量漂移导致的"两边口径打架"。
+        target_date = trading_calendar.latest_expected_trading_date(
+            sqlite, today=now.strftime("%Y-%m-%d"), now=now, logger=logger,
         )
-        target_date = rows[0].get("target_date") if rows else None
         if not target_date:
             return ""
         target_day = str(target_date)[:10]
@@ -539,7 +547,7 @@ def auto_update_due_reason(duck: DuckDBStore, sqlite: SQLiteStore) -> str:
                 )
                 coverage = None
             if coverage is not None:
-                raw_codes, qfq_codes, listed_codes = coverage
+                raw_codes, qfq_codes, listed_codes, latest_raw = coverage
                 # 分母为 0（空库/测试库）→ 走下面的旧判据。
                 if listed_codes > 0:
                     raw_ratio = raw_codes / listed_codes
@@ -550,6 +558,16 @@ def auto_update_due_reason(duck: DuckDBStore, sqlite: SQLiteStore) -> str:
                     ):
                         return ""  # raw/qfq 都到位 → 今天已经更新完了
                     if raw_ratio < _AUTO_UPDATE_PRICE_COVERAGE_MIN:
+                        # 2026-12-10：目标日**早于**本地最新 raw = 日历陈旧，不是缺
+                        # 数据（核心侧 `flow.target_date_price_gap` 同一条边界）。
+                        # 少了这道闸，日历落后一天就会每 5 分钟起一轮整轮。
+                        if latest_raw is not None and latest_raw > target_day:
+                            logger.info(
+                                "自动更新到期(raw)：目标交易日 %s 早于本地最新 raw %s"
+                                "（日历陈旧）→ 不判到期",
+                                target_day, latest_raw,
+                            )
+                            return ""
                         logger.info(
                             "自动更新到期(raw)：%s 覆盖率 raw=%.1f%% qfq=%.1f%%"
                             "（上市 %d 只，门槛 %.0f%%，该跑整轮）",
@@ -571,11 +589,9 @@ def auto_update_due_reason(duck: DuckDBStore, sqlite: SQLiteStore) -> str:
                     )
                     return "qfq"
         # 旧判据 / 分母为 0 / 覆盖率查询失败 / ≥21:30 兜底：只看 raw 的 MAX(trade_date)。
-        price_rows = duck.read_query(
-            "SELECT MAX(trade_date) AS latest FROM price_daily_raw"
-        )
-        latest = str(price_rows[0].get("latest") or "")[:10]
-        return "raw" if latest < target_day else ""
+        # 唯一 SQL 在 `update_parts.calendar.latest_raw_trade_date`（与核心共用）。
+        latest = trading_calendar.latest_raw_trade_date(duck, strict=True)
+        return "raw" if latest is None or latest < target_day else ""
     except Exception as error:
         logger.warning("自动更新到期检查失败: %s", error)
         return ""

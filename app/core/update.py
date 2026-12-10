@@ -74,8 +74,10 @@ from app.core.storage.path_policy import DatabasePathSet, PathIsolationError
 from app.core.storage.sqlite_store import SQLiteStore
 from app.core.update_parts import (
     announcement,
+    calendar,
     financial_history,
     flow,
+    incremental_check,
     prices_step,
     source_result,
     step_status,
@@ -294,6 +296,13 @@ class IncrementalUpdater:
         self.price_fetch_scale_up_seconds: int = self._load_update_config(
             "price_fetch_scale_up_seconds", default=300
         )
+        # 价格抓取进度行（2026-12-10 P0）：每 N 只 / 每 N 秒打一行，末只必打。
+        self.price_progress_log_every: int = self._load_update_config(
+            "price_progress_log_every", default=0
+        )
+        self.price_progress_log_seconds: int = self._load_update_config(
+            "price_progress_log_seconds", default=60
+        )
         # 源侧 qfq 发布滞后（reports/151 §1，语义与判据见 prices_step）：qfq 落后
         # 自己 raw ≥ lag_bars 根 = 真滞后（无条件重选）；只差 1 根且同一 (raw,qfq)
         # 水位本交易日已成功尝试 ≥ max_attempts 次 → 本轮跳过。硬缺口不受影响。
@@ -497,13 +506,15 @@ class IncrementalUpdater:
             "checked_at": datetime.now(UTC).isoformat(),
             "new_trading_days": [],
             "latest_local_price_date": None,
+            "target_trade_date": None,
+            "price_coverage": None,
             "announcement_check": None,
             "retry_tasks": [],
             "missing_count": 0,
             "needs_update": False,
         }
 
-        # 1. 检查新交易日
+        # 1. 检查新交易日（**以本地价格水位为准**，不是"远端日历 − 本地日历表"）
         report["new_trading_days"] = self._check_new_trading_days()
         report["latest_local_price_date"] = self._get_latest_local_price_date()
 
@@ -525,19 +536,11 @@ class IncrementalUpdater:
             logger.warning("统计可行动缺失数量失败: %s", error)
             report["missing_count"] = None
 
-        # 判断是否需要更新
-        report["needs_update"] = bool(
-            report["new_trading_days"]
-            or report["retry_tasks"]
-            or report["latest_local_price_date"] is None
-            or report["announcement_check"]["status"] in {"unavailable", "partial"}
+        # 判断是否需要更新（唯一口径见 `update_parts.incremental_check`：
+        # 与 Web 侧 `auto_update_due_reason()` 同目标日 + 同覆盖率门槛）
+        incremental_check.apply_verdict(
+            report, self, now=cn_now(), logger=logger,
         )
-        report["blocked"] = report["announcement_check"]["status"] in {"unavailable", "partial"}
-
-        logger.info(f"增量检查完成: needs_update={report['needs_update']}, "
-                     f"new_trading_days={len(report['new_trading_days'])}, "
-                     f"retry_tasks={len(report['retry_tasks'])}")
-
         return report
 
     def run_incremental_update(
@@ -2570,39 +2573,28 @@ class IncrementalUpdater:
         }
 
     def _check_new_trading_days(self) -> list[str]:
-        """检查是否有本地没有的新交易日"""
-        # 从适配器获取最新交易日历
-        result = self.adapter_mgr.fetch(FetchRequest(data_type="trading_dates"))
-        if result.metadata.error or not result.data:
-            logger.warning(f"获取交易日历失败: {result.metadata.error}")
-            return []
+        """本地价格水位之后、且 ≤ 目标交易日的交易日（2026-12-10 P0）。
 
-        remote_dates = {r["trade_date"] for r in result.data}
-
-        # 获取本地已有的交易日
-        try:
-            local_rows = self.sqlite.query("SELECT trade_date FROM trading_dates")
-            local_dates = {r["trade_date"] for r in local_rows}
-        except Exception:
-            local_dates = set()
-
-        new_dates = sorted(remote_dates - local_dates)
+        **旧实现（错因）**：`remote_dates - local trading_dates` —— 远端日历减
+        **本地日历表**。12-09/12-10 早已被 `_update_trading_dates()` 写进本地
+        日历，差集恒空 → `new_trading_days=0` → `needs_update=False`，而真实
+        缺口在价格上（`MAX(price_daily_raw)=2026-12-08`）。实现见
+        `update_parts.calendar.trading_days_after_local_price`（唯一一份）。
+        """
+        latest_local = self._get_latest_local_price_date()
+        new_dates = calendar.trading_days_after_local_price(
+            self.sqlite, latest_local, now=cn_now(), logger=logger,
+        )
         if new_dates:
-            logger.info(f"发现 {len(new_dates)} 个新交易日: {new_dates[-5:]}")
-
+            logger.info(
+                "本地价格截至 %s，距目标交易日还缺 %d 个交易日: %s",
+                latest_local, len(new_dates), new_dates[-5:],
+            )
         return new_dates
 
     def _get_latest_local_price_date(self) -> str | None:
-        """获取本地最新价格日期"""
-        try:
-            rows = self.duck.read_query(
-                "SELECT MAX(trade_date) as latest FROM price_daily_raw"
-            )
-            if rows and rows[0]["latest"]:
-                return str(rows[0]["latest"])
-        except Exception as e:
-            logger.warning(f"获取最新价格日期失败: {e}")
-        return None
+        """获取本地最新价格日期（唯一 SQL 见 `update_parts.calendar`）。"""
+        return calendar.latest_raw_trade_date(getattr(self, "duck", None), logger=logger)
 
     def _is_b_share_stock(self, stock_code: str) -> bool:
         """B 股没有免费财务主源，按代码段或名称后缀识别。
@@ -4144,22 +4136,15 @@ class IncrementalUpdater:
         return prices_step.raw_bars_beyond_qfq(self, codes, logger=logger)
 
     def _latest_expected_trading_date(self, today: str, *, now: datetime | None = None) -> str:
-        """Use the latest closed session, not today's still-open trading date."""
-        local_now = now or cn_now()
-        cutoff = today
-        if local_now.strftime("%Y-%m-%d") == today and local_now.strftime("%H:%M") < "15:30":
-            cutoff = (datetime.strptime(today, "%Y-%m-%d") - timedelta(days=1)).strftime("%Y-%m-%d")
-        try:
-            rows = self.sqlite.query(
-                """SELECT MAX(trade_date) AS trade_date FROM trading_dates
-                   WHERE trade_date <= ?""",
-                [cutoff],
-            )
-            if rows and rows[0].get("trade_date"):
-                return str(rows[0]["trade_date"])
-        except Exception as error:
-            logger.warning("读取交易日历目标日期失败: %s", error)
-        return today
+        """Use the latest closed session, not today's still-open trading date.
+
+        目标日算法**只有一份**：`update_parts.calendar.latest_expected_trading_date`
+        （Web 侧 `auto_update_due_reason()` 调同一个函数）。日历读不出来时保留
+        改造前的行为（回落 `today`），因为价格窗口需要一个下界。
+        """
+        return calendar.latest_expected_trading_date(
+            self.sqlite, today=today, now=now, logger=logger,
+        ) or today
 
     _PRICE_FULL_REPLACE_THRESHOLD = 200
     _PRICE_FULL_REPLACE_MIN_RATIO = 0.5
