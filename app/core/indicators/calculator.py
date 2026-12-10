@@ -144,6 +144,41 @@ def _has_any_financials(duck: Any, stock_code: str) -> bool:
     return bool(rows)
 
 
+def _treasury_spread_columns() -> list[str]:
+    """`refresh_treasury_spreads` 会写的 10 列：TTM 股息率 + 9 个关键期限利差。
+
+    顺序必须与 UPDATE 的参数顺序一致（`ttm_dividend_yield` 在前，其余按
+    `KEY_TENORS` 的声明顺序），因为"值不变就不写"的逐格比较用的就是同一序列。
+    """
+    return [
+        "ttm_dividend_yield",
+        *(CZB_CURVE_YIELD_TENOR_LABELS[tenor] for tenor in KEY_TENORS),
+    ]
+
+
+def _treasury_price_date_range_sql(
+    ranges: Sequence[tuple[str, str | None]],
+) -> tuple[str, list[Any]]:
+    """受影响价格日半开区间 `[start, end)` → SQL 谓词（`end=None` = 到无穷远）。
+
+    基准只用 `snap.latest_price_date`：它就是 `_calc_treasury_spread` 里对齐曲线
+    用的那个价格日（`_get_latest_price` 的 `trade_date`），同源才不会错位。
+    """
+    clauses: list[str] = []
+    params: list[Any] = []
+    for start, end in ranges:
+        if end is None:
+            clauses.append("CAST(snap.latest_price_date AS DATE) >= CAST(? AS DATE)")
+            params.append(start)
+        else:
+            clauses.append(
+                "(CAST(snap.latest_price_date AS DATE) >= CAST(? AS DATE) "
+                "AND CAST(snap.latest_price_date AS DATE) < CAST(? AS DATE))"
+            )
+            params.extend([start, end])
+    return " OR ".join(clauses), params
+
+
 class IndicatorCalculator:
     """内建指标计算器
 
@@ -934,34 +969,109 @@ class IndicatorCalculator:
             **quarantine,
         }
 
+    def _count_treasury_spread_rows(self, where: str, params: list[Any]) -> int:
+        """收敛前的候选行数（只用于报告"这次被日期区间挡掉了多少行"）。"""
+        try:
+            rows = self.duck.read_query(
+                "SELECT count(*) AS c FROM indicator_snapshot snap "
+                f"WHERE snap.latest_close IS NOT NULL{where}",
+                params,
+            )
+        except Exception as error:  # noqa: BLE001 - 计数失败不影响刷新本身
+            logger.debug("统计利差候选行数失败: %s", error)
+            return 0
+        return int(rows[0]["c"]) if rows else 0
+
     def refresh_treasury_spreads(
         self,
         stock_codes: list[str] | None = None,
+        *,
+        scope: Any = None,
     ) -> dict[str, Any]:
-        """仅刷新快照中的 TTM 股息率与国债利差列。
+        """仅刷新快照中的 TTM 股息率与国债利差列（**按价格日收敛 + 值不变不写**）。
 
         国债曲线每日变化会让全市场快照的 div_yield_spread_* 过期；此前
         通过 compute_snapshot_for_codes 对 5,500+ 只股票完整重算全部指标，
         耗时约 12 分钟。这里把价格日/分红/曲线对齐放到 Python 内完成，
         DuckDB 只执行一次批量 UPDATE 与衍生 lineage，正式库可缩短到秒级。
+
+        2026-12-10 线上「一条收益率 → 全市场 5,580 只重算」的两级收敛：
+
+        1. **按日期**（`scope`，来自 `update_parts/treasury_curve_scope.py`）：
+           利差的对齐规则是"取不晚于该股价格日的最近曲线点"，所以一次曲线变化
+           只有**价格日落在受影响区间**的行才可能变。传 `stock_codes=None`
+           （全市场口径）时自动读上一轮按日水位算区间；只新增一个曲线日 →
+           区间是 `[该日, +∞)` → 只有"最新交易日有行情"的那些行进 SQL。
+        2. **按值**：逐行算出 10 个新值后与库里现值逐格比较，**相同就不写**
+           （不 UPDATE、不写 lineage、不刷 `calculated_at`）。没有 TTM 分红的
+           股票 9 个利差列恒为 NULL，曲线怎么变都不会动它们。
+
+        正确性纪律（宁可多算也不许算错）：
+        * 区间算不出来（无水位/结构变化/异常）→ `scope.applied=False` →
+          **全市场扫描**（只保留"值不变不写"这一层），并 WARNING 说明原因；
+        * 空区间只在"曲线相对上轮水位根本没变"时出现 → 0 行（上一轮已刷过），
+          返回 `success/curve_unchanged`（成功但没事干）——返回 success 才能让
+          flow 推进水位，否则下一轮又判"曲线变了"，报告里常年挂一次假变化。
         """
+        from app.core.update_parts.treasury_curve_scope import (
+            CurveScope,
+            pending_curve_scope,
+        )
+
         where = ""
         params: list[Any] = []
         if stock_codes:
             placeholders = ", ".join("?" for _ in stock_codes)
             where = f" AND snap.stock_code IN ({placeholders})"
             params = list(stock_codes)
+        elif scope is None:
+            # 全市场口径 = "曲线变了"那条路 → 按价格日收敛（显式代码表不收敛：
+            # 调用方已经决定了范围，再收一次等于替它做主）。
+            scope = pending_curve_scope(self.duck, self.sqlite)
+        scope = scope if isinstance(scope, CurveScope) else None
+        total_before_scope = 0
+        if scope is not None and scope.applied:
+            if not scope.ranges:
+                logger.info(
+                    "国债曲线利差刷新跳过：%s（上一轮水位已覆盖这次内容）",
+                    scope.reason or "no_affected_rows",
+                )
+                return {
+                    "status": "success",
+                    "reason": scope.reason or "curve_unchanged",
+                    "total": 0, "success": 0, "failed": 0,
+                    "updated": 0, "unchanged": 0,
+                    "scope": scope.as_report(),
+                }
+            total_before_scope = self._count_treasury_spread_rows(where, params)
+            range_sql, range_params = _treasury_price_date_range_sql(scope.ranges)
+            where = f"{where} AND ({range_sql})"
+            params = [*params, *range_params]
+        spread_columns = _treasury_spread_columns()
+        existing_sql = ", ".join(f"snap.{column}" for column in spread_columns)
         rows = self.duck.read_query(
             f"""SELECT snap.stock_code, snap.report_date,
                        snap.latest_price_date, snap.latest_close,
-                       snap.calculated_at, snap.data_version
+                       snap.calculated_at, snap.data_version,
+                       {existing_sql}
                 FROM indicator_snapshot snap
                 WHERE snap.latest_close IS NOT NULL{where}
                 ORDER BY snap.stock_code""",
             params,
         )
         if not rows:
-            return {"status": "skipped", "reason": "no_snapshot_rows", "total": 0, "success": 0}
+            # 收敛后"一行都不用动"是**成功**，不是跳过：区间已经算过、库里已经是
+            # 新曲线算出来的值。返回 success 才能让 flow 的
+            # `settle_treasury_curve_fingerprint` 推进水位（否则下一轮又判
+            # "曲线变了"，报告里常年挂着一次假变化）。
+            scoped = scope is not None and scope.applied
+            return {
+                "status": "success" if scoped else "skipped",
+                "reason": "no_affected_rows" if scoped else "no_snapshot_rows",
+                "total": 0, "success": 0,
+                "updated": 0, "unchanged": 0,
+                "scope": scope.as_report() if scope is not None else None,
+            }
 
         codes = [row["stock_code"] for row in rows]
         price_by_code = {
@@ -1006,6 +1116,7 @@ class IndicatorCalculator:
         published_at = datetime.now(UTC)
         update_rows: list[list[Any]] = []
         lineage_rows: list[dict[str, Any]] = []
+        unchanged = 0
         for row in rows:
             code = row["stock_code"]
             price_date = date.fromisoformat(price_by_code[code])
@@ -1031,6 +1142,12 @@ class IndicatorCalculator:
                         spread = ttm_yield - yields[index]
                 item[CZB_CURVE_YIELD_TENOR_LABELS[tenor]] = spread
                 values.append(spread)
+            # 值不变就不写（第二级收敛）：没有 TTM 分红的股票 9 个利差列恒为
+            # NULL，曲线怎么变都不可能动它们；停牌股对齐点没挪也一样。
+            # 用**逐格相等**（不做 epsilon）：任何真实差异都必须落库，宁可多写。
+            if [row.get(column) for column in spread_columns] == values:
+                unchanged += 1
+                continue
             update_rows.append((values, code))
             lineage_rows.append(item)
 
@@ -1040,18 +1157,29 @@ class IndicatorCalculator:
                 f"{CZB_CURVE_YIELD_TENOR_LABELS[tenor]} = ?"
                 for tenor in KEY_TENORS
             )
-            connection.executemany(
-                f"UPDATE indicator_snapshot SET {', '.join(set_fields)}, "
-                f"calculated_at = ? WHERE stock_code = ?",
-                [[*values, published_at, code] for values, code in update_rows],
-            )
+            # 值全都没变时一行都不写（DuckDB 的 executemany 不接受空参数表）。
+            if update_rows:
+                connection.executemany(
+                    f"UPDATE indicator_snapshot SET {', '.join(set_fields)}, "
+                    f"calculated_at = ? WHERE stock_code = ?",
+                    [[*values, published_at, code] for values, code in update_rows],
+                )
             self._record_derived_lineage_in_connection(connection, lineage_rows)
 
+        scope_report = scope.as_report() if scope is not None else None
+        if scope_report is not None:
+            scope_report["scanned_rows"] = len(rows)
+            scope_report["excluded_by_date"] = max(0, total_before_scope - len(rows))
         return {
             "status": "success",
+            # `total`/`success` 保持"处理了多少行"的老口径（既有断言依赖它）；
+            # 真正的收敛数字在 `updated`/`unchanged`/`excluded_by_date`。
             "total": len(rows),
             "success": len(rows),
             "failed": 0,
+            "updated": len(update_rows),
+            "unchanged": unchanged,
+            "scope": scope_report,
         }
 
     _PRICE_SENSITIVE_FIELDS: tuple[str, ...] = (

@@ -14,9 +14,12 @@
 * **全量**只由可解释的原因触发：`computation_version`（口径版本 bump）、
   `first_run`（快照为空）、`input_fingerprint_bootstrap`（首次部署本机制，
   没有上一轮指纹可比）、`incremental_over_threshold`（增量集合超过全市场
-  60%，一次全扫更省）、`trading_calendar_changed` / `treasury_curve_changed`
-  （两个**全市场共用的标量输入面**变了，受影响集合说不出"只这几只"）、
+  60%，一次全扫更省）、`trading_calendar_changed`（日历是**全市场共用的标量
+  输入面**，一个日期就能让每只股票的连续窗口断开，受影响集合说不出"只这几只"）、
   `periodic_full_refresh`（周期兜底）、`forced_full`（显式强制）。
+  国债曲线**不在**这张名单里（2026-11-23 起）：它只影响
+  `ttm_dividend_yield` / `div_yield_spread_*` 两族列，走秒级快路径；
+  2026-12-10 起连这条快路径也**按价格日收敛**（见下一张表最后一行）。
 
 ## "不会漏算"靠什么证明
 
@@ -44,7 +47,7 @@
 | 回购/融资事件 | cumulative_*_amount、dividend_financing_ratio_pct | `corporate_event` |
 | **交易日历** `trading_dates`（SQLite，被源端订正/外部脚本改写） | MA5/10/20/60/120/250、avg_volume、turnover_rate、period_return、annualized_volatility、max_drawdown（`_calc_technical` 用它判定"连续窗口"） | `trading_calendar_fingerprint`（每轮）+ `trading_calendar_gap_days`（日历变了**或行情行变了**才算，覆盖度判据）→ 命中走 `trading_calendar_changed`（仅全量） |
 | 计算口径（公式改） | 全部 149 列 | `computation_version`（仅全量） |
-| **国债曲线** `treasury_yield_curve`（被源端订正/外部脚本改写） | ttm_dividend_yield、div_yield_spread_0p25y…30y（全市场共用一条曲线） | `treasury_curve_fingerprint`（全表内容哈希）→ 命中走 `treasury_curve_changed`（仅全量） |
+| **国债曲线** `treasury_yield_curve`（被源端订正/外部脚本改写） | ttm_dividend_yield、div_yield_spread_0p25y…30y（全市场共用一条曲线，但对齐粒度是**价格日**） | `treasury_curve_state`（**按 curve_date 的增量摘要**，只认 9 个关键期限）→ `treasury_curve_changed` → `treasury_curve_scope`（受影响价格日半开区间）→ 只刷这些日期的行；结构变化/无基线 → 全市场扫描 |
 
 ## 故意**不**哈希的列 / 只靠周期兜底的盲区（2026-11-21 复核，别再重复怀疑）
 
@@ -103,6 +106,7 @@ __all__ = [
     "snapshot_version_mismatch_codes",
     "trading_calendar_fingerprint",
     "trading_calendar_gap_fingerprint",
+    "treasury_curve_affected_scope",
     "treasury_curve_fingerprint",
     "universe_fingerprints",
 ]
@@ -152,12 +156,21 @@ TRADING_CALENDAR_FP_KEY = "indicator_trading_calendar_fingerprint:v1"
 # v3（2026-11-21，#13-b）：v2 只存一个不透明摘要、且只在日历内容变化时才重算，
 # 覆盖度在两次日历变化之间掉了就失真；v3 换格式并让**行情变化**也能触发重算。
 TRADING_CALENDAR_GAP_FP_KEY = "indicator_trading_calendar_gap_fingerprint:v3"
-# 国债曲线（`treasury_yield_curve`）**全表内容**指纹（2026-11-21 独立审查 #14）：
+# 国债曲线（`treasury_yield_curve`）的跨轮水位（2026-11-21 独立审查 #14 起）：
 # `div_yield_spread_*` 与 `ttm_dividend_yield` 是"全市场共用一条曲线"的派生列，
 # 而修前曲线变化**只在** `_refresh_treasury_curve` 的 before/after 里被发现：
 # 外部脚本直接 UPDATE 曲线（或那一步"写完后抛异常"）时本轮 0 重算，
-# 利差永久停在旧曲线上。表很小（个位数十万行内），全表哈希 <5 ms，每轮都算得起。
-TREASURY_CURVE_FP_KEY = "indicator_treasury_curve_fingerprint:v1"
+# 利差永久停在旧曲线上。
+#
+# v2（2026-12-10，线上"一条收益率 → 全市场 5,580 只"）：v1 存的是**整表**
+# `(count, Σhash, XOR hash)`，只能回答"变了没有"，回答不了"哪一天变了"——
+# 于是任何一次曲线变化都只能对着全市场刷一遍。v2 换成
+# `{curve_date: 该日关键期限内容摘要}`（形状与算法在
+# `update_parts/treasury_curve_scope.py`），按日差异 → 按价格日区间收敛。
+# 迁移（`_plan_treasury_curve`）：v1 水位与当前内容逐位相同 → 零重算采纳 v2
+# 基线；对不上 → 域级全市场扫描；两个水位都没有（真首次部署）→
+# `input_fingerprint_bootstrap` 全量建基线。
+TREASURY_CURVE_FP_KEY = "indicator_treasury_curve_state:v2"
 # 日历缺口的**覆盖度阈值**：某日历日有 bar 的股票数 < 阈值 × 上市股票数 就算缺口。
 # 为什么不是 1.0（"缺一只就算缺口"）：真实市场每天都有几十只停牌股票，
 # 1.0 会把日历每天例行的 INSERT OR REPLACE 变成一轮 35 分钟全量。
@@ -270,9 +283,16 @@ class IndicatorScopePlan:
     trading_calendar_fingerprint_changed: bool = False
     trading_calendar_semantics_changed: bool = False
     # 国债曲线同样是**标量**输入面（全市场共用一条曲线，不是逐股映射）：
-    # 内容指纹每轮都算（<5 ms），变了 → `treasury_curve_changed` 全量。
+    #   * `treasury_curve_fingerprint`：当前内容的整份摘要（报告/日志用）；
+    #   * `treasury_curve_state`：要落盘的**按日水位**（成功后才推进）；
+    #   * `treasury_curve_scope`：这次变化该重算哪些**价格日**
+    #     （`applied=False` = 判不准，降级成"全市场扫描"）；
+    #   * `treasury_curve_diff`：按日差异（新增/修正/删除各几天）。
     treasury_curve_fingerprint: str | None = None
+    treasury_curve_state: str | None = None
     treasury_curve_changed: bool = False
+    treasury_curve_scope: Any = None
+    treasury_curve_diff: Any = None
     fingerprint_error: str | None = None
     # 范围裁决整体失败（异常/读不出/算不出）时的原始异常与栈：必须进报告，
     # 不许静默吞掉（`scope_planning_failed` 只是给用户看的那一句）。
@@ -837,8 +857,15 @@ def trading_calendar_gap_fingerprint(
     return calendar_gap_digest(gaps, calendar)
 
 
+def treasury_curve_state(owner: Any) -> Any:
+    """当前曲线的**按日状态**（`treasury_curve_scope.CurveState`，跨轮水位的形状）。"""
+    from app.core.update_parts.treasury_curve_scope import curve_state
+
+    return curve_state(owner.duck)
+
+
 def treasury_curve_fingerprint(owner: Any) -> str:
-    """国债曲线的**全表内容**指纹（2026-11-21 独立审查缺陷 #14）。
+    """国债曲线的**内容**指纹（2026-11-21 缺陷 #14；2026-12-10 换成按日增量）。
 
     修前曲线变化**只在** `update.py::_refresh_treasury_curve` 的
     before/after 里被发现，而且那一步"写完之后抛异常"的分支连 `curve_changed`
@@ -846,33 +873,46 @@ def treasury_curve_fingerprint(owner: Any) -> str:
     `incremental / no_changed_stocks / 0 重算`，全市场的 `div_yield_spread_*`
     永久停在旧曲线（实测停在 3.5/2.0，全量应为 1.5/0.0）。
 
-    为什么是**全表**而不是"最新曲线日 + 行数"：利差对齐的是"不晚于该股价格日的
-    最近曲线点"，停牌/价格滞后股票可以引用任意历史日期；订正某个历史日期的收益率
-    同样必须被看见。表很小（真库 51,849 行 = 曲线日 × 9 个关键期限），每轮都算得起。
+    为什么必须看见**任意历史日期**：利差对齐的是"不晚于该股价格日的最近曲线点"，
+    停牌/价格滞后股票可以引用任意历史日期；订正某个历史日期的收益率同样必须被看见。
 
-    摘要形状与逐股指纹**同构**：`(行数, Σhash, XOR hash)` 三元聚合（不是
-    `string_agg + md5`）—— 后者要把 5 万行拼成一个大字符串，真库只读实测
-    **24.6 ms**；`hash()` 是向量化整数哈希，同一张表 **1.79 ms**（14 倍）。
-    碰撞概率同本模块其它输入面（三元同时撞才漏），另有 `periodic_full` 兜底。
+    指纹算式（2026-12-10 起，唯一实现在 `update_parts/treasury_curve_scope.py`）：
+
+        每日摘要 d(D) = md5(f"{n}:{Σ}:{XOR}")[:16]
+            其中 n/Σ/XOR = 该 curve_date 上**9 个关键期限**的
+                          hash(tenor_years, yield_pct) 的三元聚合
+        总指纹 F      = md5(json{v, structure, tenors, dates:{D: d(D)}})[:16]
+
+    与 v1（整表 `hash(curve_date, tenor_years, yield_pct)` 三元聚合）的差别：
+    只认喂 `div_yield_spread_*` 的 9 个关键期限（真库 111 个期限里其余 102 个
+    不动任何快照列），且**按日可比** —— 总指纹之外还能算出"哪几天变了"，
+    那是按价格日收敛的钥匙。行序变化不改变任何 d(D) → 指纹不变（不会抖动）。
+    成本：真库 53,403 行逐日聚合 **18 ms**（v1 整表 3.4 ms），每轮算 2–3 次。
 
     与 `update.py::_treasury_curve_fingerprint` 的关系：那一个是**单个步骤内**的
     before/after 对比（回答"这一轮这一步改了没有"），本函数是**跨轮水位**
     （回答"自上轮指标计算以来曲线变了没有"）。两者的判定入口不同、不能互相替代
-    （缺陷 #14 正是"只有前者"造成的），但语义相同：都只认
-    `curve_date/tenor_years/yield_pct` 三列，来源/批次等簿记列不进指纹。
+    （缺陷 #14 正是"只有前者"造成的）。
     """
-    rows = owner.duck.read_query(
-        """SELECT count(*) AS n,
-                  sum(hash(curve_date, tenor_years, yield_pct)) AS s,
-                  bit_xor(hash(curve_date, tenor_years, yield_pct)) AS x
-           FROM treasury_yield_curve"""
-    )
-    row = rows[0] if rows else {}
-    payload = "{}:{}:{}".format(
-        int(row.get("n") or 0), int(row.get("s") or 0), int(row.get("x") or 0),
-    )
-    # 空表也是稳定值（"空 → 有 / 有 → 空"都必须算变化）。
-    return hashlib.md5(payload.encode("utf-8")).hexdigest()[:16]
+    return treasury_curve_state(owner).fingerprint()
+
+
+def _treasury_state_json(owner: Any) -> str:
+    """当前曲线的按日状态 → 落盘字符串（bootstrap 建基线用）。"""
+    from app.core.update_parts.treasury_curve_scope import encode_curve_state
+
+    return encode_curve_state(treasury_curve_state(owner))
+
+
+def treasury_curve_affected_scope(owner: Any) -> Any:
+    """上一轮水位 → 当前曲线：这次变化**该重算哪些价格日**（`CurveScope`）。
+
+    计算器用同一条实现（`refresh_treasury_spreads` 里读同一个水位），
+    保证"裁决"与"执行"看到的是同一次变化。
+    """
+    from app.core.update_parts.treasury_curve_scope import pending_curve_scope
+
+    return pending_curve_scope(owner.duck, owner.sqlite)
 
 
 def manual_override_fingerprints(owner: Any) -> dict[str, str]:
@@ -1290,27 +1330,162 @@ def _plan_trading_calendar(
     )
 
 
-def _plan_treasury_curve(owner: Any) -> tuple[str, bool, bool]:
-    """国债曲线的**一级**判定：全表内容指纹 vs 上轮水位（缺陷 #14）。
+@dataclass(frozen=True)
+class TreasuryCurvePlan:
+    """国债曲线这一轮的判定结果（`_plan_treasury_curve` 的返回，替掉 3 元组）。
 
-    返回 `(当前指纹, 是否变化, 基线是否缺失)`。
-
-    只有一级（不像日历有"内容/语义"两级）：曲线表很小，全表哈希 1–3 ms，
-    而且"内容变了"在这里**就等于**"利差列会变"——没有"改了但不影响任何列"的
-    情形（任何一天的任何一个期限都会改变某只股票的对齐结果）。
+    * `fingerprint`：当前内容的整份摘要（进报告/日志，看一眼水位对不对）；
+    * `state_json`：要落盘的**按日水位**（只在 step 成功后才写）；
+    * `changed`：内容与上轮水位不同；
+    * `baseline_missing`：没有上轮水位（首次部署/升级 v2）→ 本轮全量建基线；
+    * `scope`：这次变化**该重算哪些价格日**（`applied=False` = 全市场扫描）。
     """
-    current = treasury_curve_fingerprint(owner)
-    stored = _read_scalar(owner, TREASURY_CURVE_FP_KEY)
-    if stored is None:
-        # 首次部署本输入面 → 交给 `input_fingerprint_bootstrap` 建基线。
-        return current, False, True
-    if stored == current:
-        return current, False, False
-    logger.info(
-        "国债曲线内容变化 → 全市场 div_yield_spread_* 必须重算（%s → %s）",
-        stored, current,
+
+    fingerprint: str
+    state_json: str | None = None
+    changed: bool = False
+    baseline_missing: bool = False
+    diff: Any = None
+    scope: Any = None
+
+    def scope_report(self) -> dict[str, Any]:
+        diff = self.diff
+        scope = self.scope
+        return {
+            "changed": bool(self.changed),
+            "baseline_missing": bool(self.baseline_missing),
+            "diff": diff.as_report() if diff is not None else None,
+            "scope": scope.as_report() if scope is not None else None,
+        }
+
+
+def _plan_treasury_curve(owner: Any) -> TreasuryCurvePlan:
+    """国债曲线的判定：**按日**增量指纹 vs 上轮水位 → 受影响价格日区间（缺陷 #14）。
+
+    两级结论：
+    1. **内容变没变**（整份状态摘要，行序无关）；
+    2. **变了哪几天**（按 `curve_date` 的逐日摘要差异）→ 换算成"哪些价格日会被
+       挪动"（半开区间，见 `update_parts/treasury_curve_scope.py` 的安全性证明）。
+
+    为什么不再用整表 sha：它只能回答第 1 问，于是"曲线变了"只能等价于
+    "全市场刷一遍"。而 `div_yield_spread_*` 的对齐规则是"取不晚于价格日的最近
+    曲线点"——真正的受影响集合是"价格日落在改动日之后、下一个未改动日之前"的行，
+    2026-12-10 线上实测：新增一个曲线日只该动 5,574 行（其中 3,727 行有利差值），
+    而修前是 5,580 行全刷 + 5,580 条 lineage。
+
+    不确定一律降级：结构变化 / 关键期限集合变化 / 水位读不出 → `scope.applied=False`
+    （全市场扫描，宁可多算）；连状态都算不出 → 抛给 `plan_indicator_scope` 的
+    try/except 走 `scope_planning_failed` 全量。
+    """
+    from app.core.update_parts.treasury_curve_scope import (
+        CurveDiff,
+        CurveScope,
+        decode_curve_state,
+        diff_curve_states,
+        encode_curve_state,
     )
-    return current, True, False
+
+    current = treasury_curve_state(owner)
+    state_json = encode_curve_state(current)
+    fingerprint = current.fingerprint()
+    previous = decode_curve_state(_read_scalar(owner, TREASURY_CURVE_FP_KEY))
+    if previous is None:
+        # 没有 v2 按日水位。两种可能，**必须分开**处理：
+        from app.core.update_parts.treasury_curve_scope import (
+            legacy_curve_fingerprint,
+            read_legacy_fingerprint,
+        )
+
+        legacy = read_legacy_fingerprint(owner.sqlite)
+        if legacy is not None:
+            current_legacy = legacy_curve_fingerprint(owner.duck)
+            if legacy == current_legacy:
+                # v1 水位与**当前整表内容**逐位相同 → 曲线自上轮成功消费以来没变
+                # 过 → 直接采纳 v2 基线，**零重算**（否则一次 key 升级就要白烧
+                # 一轮 5,580 只 × 149 列 ≈ 2.4 小时）。
+                # 这里直接写水位是安全的：采纳的是"已经被消费过"的内容，
+                # 不是"提前宣布本轮算完"。
+                _write_scalar(owner, TREASURY_CURVE_FP_KEY, state_json)
+                logger.info(
+                    "国债曲线从 v1 整表摘要平滑升级到 v2 按日水位（内容未变，0 重算）",
+                )
+                return TreasuryCurvePlan(
+                    fingerprint=fingerprint,
+                    state_json=state_json,
+                    changed=False,
+                    diff=CurveDiff(),
+                    scope=CurveScope(applied=True, reason="adopted_v1_baseline"),
+                )
+            # v1 水位存在但对不上 → 变了，可是整表摘要说不出是哪一天 →
+            # 降级成**域级全量**（全市场利差重算 + 值不变不写），秒级完成。
+            logger.warning(
+                "国债曲线与 v1 整表水位不一致（%s → %s），无法按日收敛，"
+                "本次利差刷新按**全市场**扫描（宁可多算）",
+                legacy, current_legacy,
+            )
+            return TreasuryCurvePlan(
+                fingerprint=fingerprint,
+                state_json=state_json,
+                changed=True,
+                diff=CurveDiff(requires_full=True, reason="legacy_fingerprint_mismatch"),
+                scope=CurveScope(applied=False, reason="legacy_fingerprint_mismatch"),
+            )
+        # 真正的首次部署本输入面 → 交给 `input_fingerprint_bootstrap` 一次全量建基线。
+        logger.info(
+            "国债曲线没有按日水位（首次部署），本轮走 input_fingerprint_bootstrap",
+        )
+        return TreasuryCurvePlan(
+            fingerprint=fingerprint,
+            state_json=state_json,
+            baseline_missing=True,
+            diff=CurveDiff(requires_full=True, reason="no_baseline"),
+            scope=CurveScope(applied=False, reason="no_baseline"),
+        )
+    diff = diff_curve_states(previous, current)
+    if diff.requires_full:
+        # 结构/期限集合变了：按日摘要不再可比 → 全市场扫描（不做日期收敛）。
+        logger.warning(
+            "国债曲线无法按日收敛（%s），本轮利差刷新按**全市场**扫描（宁可多算）",
+            diff.reason,
+        )
+        return TreasuryCurvePlan(
+            fingerprint=fingerprint,
+            state_json=state_json,
+            changed=True,
+            diff=diff,
+            scope=CurveScope(applied=False, reason=diff.reason),
+        )
+    if not diff.changed:
+        return TreasuryCurvePlan(
+            fingerprint=fingerprint,
+            state_json=state_json,
+            changed=False,
+            diff=diff,
+            scope=CurveScope(applied=True, reason="curve_unchanged"),
+        )
+    from app.core.update_parts.treasury_curve_scope import (
+        affected_price_ranges,
+        tenor_curve_dates,
+    )
+
+    ranges = affected_price_ranges(diff.changed_dates, tenor_curve_dates(owner.duck))
+    scope = CurveScope(
+        applied=True, reason=None, ranges=ranges, changed_dates=diff.changed_dates,
+    )
+    logger.info(
+        "国债曲线内容变化 → 按日收敛：改动 %d 天（新增 %d / 修正 %d / 删除 %d），"
+        "受影响价格日区间 %d 段，只重算这些日期的快照行（%s → %s）",
+        len(diff.changed_dates), len(diff.added), len(diff.modified), len(diff.removed),
+        len(ranges), previous.fingerprint(), fingerprint,
+    )
+    return TreasuryCurvePlan(
+        fingerprint=fingerprint,
+        state_json=state_json,
+        changed=True,
+        diff=diff,
+        scope=scope,
+    )
+
 
 
 def _plan_indicator_scope(
@@ -1333,7 +1508,8 @@ def _plan_indicator_scope(
         price_rows_changed=price_rows_changed,
         listed_count=listed_count,
     )
-    treasury_fp, treasury_changed, treasury_baseline_missing = _plan_treasury_curve(owner)
+    treasury = _plan_treasury_curve(owner)
+    treasury_changed = treasury.changed
     reason, meta = _full_reason(
         owner, force_full=force_full,
         trading_calendar_changed=calendar.semantics_changed,
@@ -1358,9 +1534,10 @@ def _plan_indicator_scope(
             # 交易日历是**标量**面，不在 `_FINGERPRINT_SURFACES` 里；没有上轮
             # 水位同样"无法证明它没变"→ 一次全量建基线（与 ⑦⑧ 两次补面同一条规矩）。
             missing.append("trading_calendar")
-        if treasury_baseline_missing:
+        if treasury.baseline_missing:
             # 国债曲线同理（缺陷 #14 新增的标量面）：没有上轮水位就证明不了
             # "曲线没变"，而利差是全市场共用输出 → 一次全量建基线。
+            # 2026-12-10 的 v2 按日水位同样走这条：升级后第一轮全量、之后按日收敛。
             missing.append("treasury_curve")
         if missing:
             logger.info("指标指纹基线缺失(%s)，本轮全量建立基线", ",".join(missing))
@@ -1407,8 +1584,13 @@ def _plan_indicator_scope(
         trading_calendar_gap_refreshed=calendar.gap_refreshed,
         trading_calendar_fingerprint_changed=calendar.content_changed,
         trading_calendar_semantics_changed=calendar.semantics_changed,
-        treasury_curve_fingerprint=treasury_fp,
+        # 国债曲线（2026-12-10 按日收敛）：`treasury_curve_scope` 说明这次变化
+        # 该重算哪些**价格日**；`applied=False` = 降级成全市场扫描。
+        treasury_curve_fingerprint=treasury.fingerprint,
+        treasury_curve_state=treasury.state_json,
         treasury_curve_changed=treasury_changed,
+        treasury_curve_scope=treasury.scope,
+        treasury_curve_diff=treasury.diff,
     )
     if calendar.semantics_changed:
         # 日历变了必须留痕：`changed_sources` 是运维唯一能读到的"谁把谁带进集合"。
@@ -1418,6 +1600,10 @@ def _plan_indicator_scope(
     if treasury_changed:
         # 同上：曲线是全市场共用的标量输入，计数用上市只数。
         plan.changed_sources["treasury_curve_changed"] = listed_count
+        logger.info(
+            "国债曲线范围裁决: %s",
+            json.dumps(treasury.scope_report(), ensure_ascii=False, sort_keys=True),
+        )
 
     # 阈值只看**完整重算组**（整股 149 列），不看价格域组：
     # "今天全市场都成交了"是日常形态，价格域增量本身就会跳过没变的收盘价，
@@ -1518,7 +1704,9 @@ def bootstrap_indicator_scope(owner: Any) -> dict[str, Any]:
         gap_days,
     )
     # 国债曲线：同样是标量面，同样必须建（否则下一轮判 input_fingerprint_bootstrap）。
-    _write_scalar(owner, TREASURY_CURVE_FP_KEY, treasury_curve_fingerprint(owner))
+    # 2026-12-10 起落盘的是**按日状态**（`treasury_curve_scope.CurveState`），
+    # 只有它能回答"哪一天变了"，那是按价格日收敛的前提。
+    _write_scalar(owner, TREASURY_CURVE_FP_KEY, _treasury_state_json(owner))
     owner._write_refresh_state(COMPUTATION_VERSION_KEY, current_computation_version())
     return {
         "universe_codes": len(current["universe"]),
@@ -1636,12 +1824,16 @@ def commit_indicator_scope(owner: Any, plan: IndicatorScopePlan, step: Any) -> d
                 plan.listed_count,
                 plan.trading_calendar_gap_days,
             )
-        # 国债曲线（缺陷 #14）：曲线变了必然走全量，本轮的利差列已经按新曲线重算
-        # → step 成功就推进水位。失败轮不写，下一轮重新判 `treasury_curve_changed`。
-        if plan.treasury_curve_fingerprint:
-            _write_scalar(
-                owner, TREASURY_CURVE_FP_KEY, plan.treasury_curve_fingerprint,
-            )
+        # 国债曲线（缺陷 #14 + 2026-12-10 按日收敛）：**只有全量轮**才能在这里
+        # 推进水位——全量把全市场的利差都按新曲线重算过。增量轮只重算了自己那个
+        # 组（价格域组只碰被改动的股票），推进了就等于宣布"全市场都吃过了"
+        # → 剩下那些股票的 `div_yield_spread_*` 会永久停在旧曲线。
+        # 增量轮的推进权在 `settle_treasury_curve_fingerprint()`（利差快路径成功后
+        # 由 flow 调用）。失败轮谁都不写，下一轮重新判 `treasury_curve_changed`。
+        # 落盘的是 plan 时刻的**按日状态**（与其它输入面同一条并发纪律：
+        # plan 之后、commit 之前的改写下一次必然进差异集）。
+        if plan.treasury_curve_state and plan.is_full:
+            _write_scalar(owner, TREASURY_CURVE_FP_KEY, plan.treasury_curve_state)
     owner._write_refresh_state(
         LAST_SCOPE_KEY,
         json.dumps({
@@ -1654,6 +1846,12 @@ def commit_indicator_scope(owner: Any, plan: IndicatorScopePlan, step: Any) -> d
             "snapshot_refreshed": snapshot_refreshed,
             "fingerprint_error": plan.fingerprint_error,
             "planning_error": plan.planning_error,
+            # 国债曲线这次变化"该重算哪些价格日"的裁决事实（2026-12-10 收敛）：
+            # applied=False 时 reason 说明为什么退回全市场扫描。
+            "treasury_curve_scope": (
+                plan.treasury_curve_scope.as_report()
+                if plan.treasury_curve_scope is not None else None
+            ),
             "succeeded": succeeded,
         }, ensure_ascii=False),
     )
@@ -1676,9 +1874,9 @@ def settle_treasury_curve_fingerprint(
 
     返回是否推进（调用方只在**快路径成功后**才调它；失败轮不写，下一轮重新判）。
     """
-    if not plan.treasury_curve_changed or not plan.treasury_curve_fingerprint:
+    if not plan.treasury_curve_changed or not plan.treasury_curve_state:
         return False
-    _write_scalar(owner, TREASURY_CURVE_FP_KEY, plan.treasury_curve_fingerprint)
+    _write_scalar(owner, TREASURY_CURVE_FP_KEY, plan.treasury_curve_state)
     # 快路径**改了快照里的利差列**（全市场），所以快照内容指纹必须跟着重摘；
     # 否则下一轮会把"我们自己刚写的利差"当成 `snapshot_state_mismatch`
     # → 又把这批股票整股重算一遍（实测：不重摘时第三轮 recomputed_count=5≠0，

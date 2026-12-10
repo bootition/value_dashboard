@@ -62,7 +62,7 @@ import uuid
 from collections.abc import Callable, Collection, Mapping, Sequence
 from concurrent.futures import FIRST_COMPLETED, ThreadPoolExecutor, wait
 from dataclasses import dataclass, field, replace
-from datetime import UTC, date, datetime, timedelta
+from datetime import UTC, date, datetime
 from typing import Any
 
 import pandas as pd
@@ -72,6 +72,18 @@ from app.core.financial_period import cn_today
 from app.core.sector import is_financial_sql
 from app.core.storage.duckdb_store import DuckDBStore, archive_raw_response_if_absent
 from app.core.storage.sqlite_store import SQLiteStore
+from app.core.update_parts.supplement_cooldown import (
+    DEFAULT_DEGRADE_AFTER,
+    AttemptRecord,
+    CooldownPlan,
+    CooldownPolicy,
+    describe_plan,
+    dump_records,
+    parse_iso,
+    parse_records,
+    plan_cooldown,
+    prune_records,
+)
 
 logger = logging.getLogger(__name__)
 
@@ -120,6 +132,39 @@ MAX_RETRY = 3
 # 失败冷却：抓过但仍无该期数据的股票在 N 天内不再进队（防止饿死队尾）。
 ATTEMPT_STATE_PREFIX = "supplement_attempted:"
 ATTEMPT_STATE_KEEP_DAYS = 30
+
+
+def _utcnow() -> datetime:
+    """冷却用的"现在"（UTC，aware）。
+
+    单独抽成函数是为了让回归用例能把时钟推着走
+    （`monkeypatch.setattr(supplement, "_utcnow", ...)`）—— 冷却是否**真的到期**
+    只能靠时间推进来证明，不能靠等 7 天。
+    """
+    return datetime.now(UTC)
+
+
+def _degrade_after_from_config(default: int = DEFAULT_DEGRADE_AFTER) -> int:
+    """连续失败降级阈值（配置键 `update.supplement_degrade_after_failures`）。
+
+    读法与 `update.py::_load_update_config` 同源（`Config.current()` 的 `update`
+    段），但**不**依赖 `IncrementalUpdater`：补采域自己的策略参数自己读。
+    配置未初始化 / 缺键 / 非正整数时一律退回默认 5 —— 阈值必须是"总有值"的
+    安全阀，读不到就关闭降级等于把这次的 P0 原样留下。
+    """
+    try:
+        from app.core.config import Config
+
+        update_cfg = Config.current().get_value("update", {})
+        raw = (
+            update_cfg.get("supplement_degrade_after_failures")
+            if isinstance(update_cfg, dict) else None
+        )
+        value = int(raw) if raw is not None else 0
+    except Exception:  # noqa: BLE001 - 配置不可用不得阻断补采
+        return default
+    return value if value > 0 else default
+
 
 #: 落库行里的**非数值列**（元数据）。`_persist_rows` 判"这一行是不是全空"时
 #: 只看其余列 —— `fetch_time`/`batch_id` 这些永远非空，算进来会让空行变成"有值"。
@@ -892,6 +937,8 @@ class SupplementFetcher:
     ) -> None:
         self.duck = duck
         self.sqlite = sqlite
+        # 连续失败降级阈值（默认 5，见 `update_parts/supplement_cooldown.py`）。
+        self._degrade_after_failures = _degrade_after_from_config()
         # 2026-11-16（reports/146）：非标准报告期被写库守卫丢弃的计数与样例。
         # 与 `last_skipped_empty_rows` 同类，供上层日志 / 资产体检使用。
         self._dropped_nonstandard_periods = 0
@@ -963,11 +1010,13 @@ class SupplementFetcher:
         # 旧行为：把冷却中的股票直接滤掉 → `pending` 变空 → 上层 update.py 把
         # `no_pending_codes` 当成"已追平" → 水位前进，但待补数一动不动
         # （实测 `balance_sheet_ext` 105 只连续多轮不变，`CHAIN_PROGRESS_STALLED`
-        # 因此永久红）。这里把"被冷却挡住的数量"单独记下来，供上层区分
-        # 「真的没得补」与「有得补但都在冷却」。
-        before_cooldown = len(pending)
-        pending = self._filter_cooldown(key, pending, retry_days)
-        self._last_cooldown_blocked = before_cooldown - len(pending)
+        # 因此永久红）。这里把分账（冷却中/已降级/可试）整份记下来，供上层区分
+        # 「真的没得补」「有得补但都在冷却」与「已降级为永久不可得」。
+        # 2026-12-05：分账由 `_filter_cooldown` 一次算完（含失败次数与下次可试
+        # 时刻），`refresh()` 直接复用 `last_cooldown_plan`，不再二次解析冷却态。
+        pending = self._filter_cooldown(
+            key, pending, retry_days, period=str(periods[0])[:10],
+        )
         if max_stocks > 0:
             pending = pending[:max_stocks]
         return pending
@@ -1030,12 +1079,36 @@ class SupplementFetcher:
             return [str(periods[-1])[:10], str(periods[0])[:10]]
         return [SOURCE]
 
-    # ─── 失败冷却（SQLite 持久化，跨轮次生效）────────────────────────
+    # ─── 失败冷却 / 逐次退避 / 连续失败降级（SQLite 持久化，跨轮次生效）──
+    #
+    # 2026-12-05 P0（线上 `remaining=102 & targeted=0` 永远空转）：
+    # 判定与排期全部下沉到 `update_parts/supplement_cooldown.py`（纯策略、可测），
+    # 本类只负责"读状态 → 交给策略 → 写状态"。三处旧实现缺陷见该模块 docstring：
+    # 自我续期（只有时间戳没有次数，每次失败都用 now 覆盖）、边界差一
+    # （`moment >= now - retry_days` 让到期那一刻仍被挡）、以及**没有降级出口**。
 
     def _attempt_state_key(self, key: str) -> str:
         return f"{ATTEMPT_STATE_PREFIX}{key}"
 
-    def _load_attempts(self, key: str) -> dict[str, str]:
+    @staticmethod
+    def _latest_period(key: str) -> str:
+        """当前目标最新报告期（`2026-09-30`）—— 冷却账本的期次作用域。
+
+        失败次数与降级标记**只对同一个目标期有效**：季报推进后自动复活，
+        否则降级会变成第二个"永久补不上"。
+        """
+        periods = SupplementFetcher.resolve_periods(key)
+        return str(periods[0])[:10] if periods else ""
+
+    def _cooldown_policy(self, retry_days: int, degrade_after: int = 0) -> CooldownPolicy:
+        threshold = int(degrade_after or 0) or int(self.degrade_after_failures or 0)
+        return CooldownPolicy(
+            retry_days=max(0, int(retry_days)),
+            degrade_after=max(0, threshold or DEFAULT_DEGRADE_AFTER),
+        )
+
+    def _load_attempts(self, key: str) -> dict[str, AttemptRecord]:
+        """读取该数据集的冷却账本 `{code: AttemptRecord}`（兼容旧的时间戳格式）。"""
         if self.sqlite is None:
             return {}
         try:
@@ -1044,25 +1117,24 @@ class SupplementFetcher:
                 [self._attempt_state_key(key)],
             )
             payload = json.loads(rows[0]["value"]) if rows else {}
-            return payload if isinstance(payload, dict) else {}
         except Exception as error:  # noqa: BLE001 - 冷却态损坏不得阻断补采
             logger.warning("读取补采失败冷却态失败(%s): %s", key, error)
             return {}
+        return parse_records(payload)
 
-    def _record_attempts(self, key: str, codes: Sequence[str]) -> None:
-        if self.sqlite is None or not codes:
+    def _save_attempts(
+        self,
+        key: str,
+        records: Mapping[str, AttemptRecord],
+        *,
+        now: datetime,
+        period: str | None = None,
+    ) -> None:
+        if self.sqlite is None:
             return
-        now = datetime.now(UTC)
-        attempts = self._load_attempts(key)
-        stamp = now.isoformat()
-        for code in codes:
-            attempts[str(code)] = stamp
-        cutoff = now - timedelta(days=ATTEMPT_STATE_KEEP_DAYS)
-        pruned = {
-            code: value
-            for code, value in attempts.items()
-            if (moment := _parse_iso(value)) is not None and moment >= cutoff.replace(tzinfo=None)
-        }
+        kept = prune_records(
+            records, now=now, keep_days=ATTEMPT_STATE_KEEP_DAYS, period=period,
+        )
         try:
             with self.sqlite.transaction() as conn:
                 conn.execute(
@@ -1070,15 +1142,93 @@ class SupplementFetcher:
                        VALUES (?, ?, ?)
                        ON CONFLICT(key) DO UPDATE SET
                          value = excluded.value, updated_at = excluded.updated_at""",
-                    [self._attempt_state_key(key), json.dumps(pruned), stamp],
+                    [self._attempt_state_key(key), json.dumps(dump_records(kept)),
+                     now.isoformat()],
                 )
         except Exception as error:  # noqa: BLE001
             logger.warning("写入补采失败冷却态失败(%s): %s", key, error)
+
+    def _record_outcomes(
+        self,
+        key: str,
+        *,
+        succeeded: Sequence[str] = (),
+        failed: Sequence[str] = (),
+        period: str | None = None,
+        now: datetime | None = None,
+        policy: CooldownPolicy | None = None,
+    ) -> list[str]:
+        """结算本轮结果并返回**本轮新降级**的代码（只在降级那一次非空）。
+
+        * `succeeded`（真的落到了有效数值）→ 失败次数清零，并顺手解掉降级标记；
+        * `failed`（取数失败 **和** 取到全空都算）→ 次数 +1、`last_attempt = now`
+          （写入的永远是**真实尝试时刻**，绝不写 `now + 冷却`）；
+        * 连续失败达阈值 → 写 `degraded_at`，此后不再进队、不再算 remaining。
+        """
+        if self.sqlite is None:
+            return []
+        moment = now or _utcnow()
+        scope = period if period is not None else self._latest_period(key)
+        active = policy or self._cooldown_policy(0)
+        records = self._load_attempts(key)
+        degraded_now: list[str] = []
+        for code in succeeded:
+            code = str(code)
+            record = records.get(code) or AttemptRecord()
+            records[code] = active.outcome(record, ok=True, now=moment, period=scope)
+        for code in failed:
+            code = str(code)
+            record = records.get(code) or AttemptRecord()
+            settled = active.outcome(record, ok=False, now=moment, period=scope)
+            if settled.degraded_at is not None and record.degraded_at is None:
+                degraded_now.append(code)
+            records[code] = settled
+        self._save_attempts(key, records, now=moment, period=scope)
+        return degraded_now
+
+    def _record_attempts(self, key: str, codes: Sequence[str]) -> None:
+        """把一批股票记成"尝试过一次"（旧接口，语义 = 记一次失败）。
+
+        保留它是因为 CLI/回归用例直接用它造冷却态；期次按当前目标期自动取，
+        所以它与 `refresh()` 写进去的账本作用域一致。
+        """
+        self._record_outcomes(key, failed=list(codes), period=None)
+
+    def _cooldown_plan(
+        self,
+        key: str,
+        pending: list[tuple[str, str]],
+        retry_days: int,
+        *,
+        period: str | None = None,
+        now: datetime | None = None,
+        policy: CooldownPolicy | None = None,
+    ) -> CooldownPlan:
+        """`pending` → `ready/blocked/degraded` 分账（本轮唯一判定入口）。"""
+        scope = period if period is not None else self._latest_period(key)
+        return plan_cooldown(
+            pending,
+            self._load_attempts(key),
+            now=now or _utcnow(),
+            policy=policy or self._cooldown_policy(retry_days),
+            period=scope,
+        )
 
     @property
     def last_cooldown_blocked(self) -> int:
         """上一轮 `pending_codes()` 里被失败冷却挡住的股票数（>0 表示"有得补但没跑"）。"""
         return int(getattr(self, "_last_cooldown_blocked", 0) or 0)
+
+    @property
+    def last_cooldown_plan(self) -> CooldownPlan:
+        """上一轮 `pending_codes()` 算出的冷却分账（供 `refresh()` 复用同一份）。"""
+        plan = getattr(self, "_last_cooldown_plan", None)
+        return plan if isinstance(plan, CooldownPlan) else CooldownPlan()
+
+    @property
+    def degrade_after_failures(self) -> int:
+        """连续失败降级阈值（配置 `update.supplement_degrade_after_failures`）。"""
+        return int(getattr(self, "_degrade_after_failures", 0) or DEFAULT_DEGRADE_AFTER)
 
     @property
     def last_skipped_empty_rows(self) -> int:
@@ -1095,19 +1245,33 @@ class SupplementFetcher:
         """上一轮被跳过的空行样本（最多 10 条，供 CLI/报告核对）。"""
         return list(getattr(self, "_skipped_empty_sample", []) or [])
 
-    def _filter_cooldown(self, key: str, pending: list[tuple[str, str]], retry_days: int) -> list[tuple[str, str]]:
-        if retry_days <= 0:
-            return pending
-        attempts = self._load_attempts(key)
-        if not attempts:
-            return pending
-        cutoff = datetime.now(UTC) - timedelta(days=retry_days)
-        blocked = {
-            code for code, value in attempts.items()
-            if (moment := _parse_iso(value)) is not None
-            and moment >= cutoff.replace(tzinfo=None)
-        }
-        return [item for item in pending if item[0] not in blocked]
+    def _filter_cooldown(
+        self,
+        key: str,
+        pending: list[tuple[str, str]],
+        retry_days: int,
+        *,
+        period: str | None = None,
+    ) -> list[tuple[str, str]]:
+        """失败冷却过滤：只放行 `last_attempt + cooldown <= now` 的股票。
+
+        2026-12-05 P0：旧实现是
+        `blocked = {code for ... if moment >= now - retry_days}`，两个缺陷：
+
+        1. **边界差一** —— `moment == now - retry_days`（到期那一刻）仍判"在冷却"，
+           窗口被悄悄拉长；
+        2. **自我续期** —— 冷却态只有时间戳、没有次数，`_record_attempts` 每次失败
+           都用 `now` 覆盖，于是 `balance_sheet_ext` 的 102 只在"到期 → 重抓 →
+           失败 → 再覆盖"的循环里永远排不空（`remaining=102` 恒定、`targeted=0`）。
+
+        现在判定与排期由 `update_parts/supplement_cooldown.py::plan_cooldown`
+        给出（到期即进队、逐次退避、连续失败降级），这里只保留调用形状，
+        并把分账记到 `last_cooldown_blocked` / `last_cooldown_plan` 供上层复用。
+        """
+        plan = self._cooldown_plan(key, pending, retry_days, period=period)
+        self._last_cooldown_plan = plan
+        self._last_cooldown_blocked = len(plan.blocked)
+        return list(plan.ready)
 
     # ─── 网络层（测试通过 monkeypatch 本方法离线化）───────────────────
 
@@ -1769,6 +1933,7 @@ class SupplementFetcher:
         timeout: float = 25.0,
         deadline_seconds: float = 0.0,
         retry_days: int = 0,
+        degrade_after: int = 0,
         progress_cb: Callable[[str, dict[str, Any]], None] | None = None,
         field_map: Mapping[str, str] | None = None,
         force_codes: Sequence[str] | None = None,
@@ -1779,7 +1944,10 @@ class SupplementFetcher:
             max_stocks: 本轮最多处理的股票数（0=不设上限，仅测试/手动用）。
             deadline_seconds: 本轮最大耗时（秒）；到点后剩余股票转 deferred，
                 下一轮继续（按 max_report_date 升序，进度只前进不回头）。
-            retry_days: 失败冷却天数，抓过但仍无该期数据的股票在冷却期内跳过。
+            retry_days: 失败冷却天数（**上限**：逐次退避 1,2,4,… 用它封顶），
+                抓过但仍无该期数据的股票在冷却期内跳过。
+            degrade_after: 连续失败多少次后降级为 `permanently_unavailable`
+                （0=用配置 `update.supplement_degrade_after_failures`，缺省 5）。
             field_map: 临时覆盖 spec 的字段映射（同一张表可能存在两种口径，
                 例如 `exchange_gain` 的"公允价值变动收益 vs 汇兑收益"之辨）；
                 只影响解析，不影响待补判据。
@@ -1789,6 +1957,16 @@ class SupplementFetcher:
              deferred, rows_written, skipped_empty_rows, failed_codes,
              elapsed_seconds}
 
+            冷却/降级四件套（2026-12-05，要求"每轮状态可解释"）：
+            `pending_total` = 本轮开始时判据认为待补的总数（不过滤、不截断），
+            且恒等于 `targeted + batch_capped + cooldown_blocked +
+            permanently_unavailable`（四个桶互斥；`deferred`⊆`targeted`，是同一批里
+            被截止时间截断的尾巴）；
+            `permanently_unavailable` = 其中**已降级**、本轮直接跳过的数量，
+            `degraded_this_round` = 本轮新降级数量；
+            `failure_counts` / `next_attempt_at` = 逐只"失败几次 / 何时可试"，
+            `remaining_pending` = 仍**可行动**的剩余（已降级的不算）。
+
             `skipped_empty_rows`：本轮"覆盖到但全列 NULL"的行数（每张表各计一行）。
             这些 (股票, 报告期) 的旧行**原样保留**，不会被删除。
         """
@@ -1796,6 +1974,8 @@ class SupplementFetcher:
         spec = SPECS[key]
         if field_map is not None:
             spec = replace(spec, field_map=dict(field_map))
+        # 2026-12-05：冷却/退避/降级参数（降级阈值默认读配置，见 supplement_cooldown.py）。
+        policy = self._cooldown_policy(retry_days, degrade_after)
         # 2026-11-16（依据 S5 P0-6）：按目标表**真实**列集合裁剪 spec。
         # 主控还没加的列（`financial_sector_items.insurance_contract_liability`）
         # 绝不能出现在 INSERT 里，否则整批 `INSERT ... BY NAME` 直接失败。
@@ -1819,6 +1999,14 @@ class SupplementFetcher:
             "skipped_empty_sample": [],
             "failed_codes": [],
             "remaining_pending": 0,
+            "pending_total": 0,
+            "cooldown_blocked": 0,
+            "permanently_unavailable": 0,
+            "permanently_unavailable_total": 0,
+            "degraded_this_round": 0,
+            "batch_capped": 0,
+            "failure_counts": {},
+            "next_attempt_at": {},
             "elapsed_seconds": 0.0,
         }
         if not resolved_periods:
@@ -1831,6 +2019,12 @@ class SupplementFetcher:
             all_pending = self.pending_codes(
                 key, resolved_periods, retry_days=retry_days,
             )
+            # 2026-12-05：`pending_codes` 顺手把冷却分账（可试/冷却中/已降级 +
+            # 每只失败次数 + 下次可试时刻）记在 `last_cooldown_plan` 上，这里
+            # 直接复用 —— 冷却态只解析一次，日志与 `remaining` 不会各说各话。
+            plan = self.last_cooldown_plan
+            # `force_codes` 点名的股票不在判据集合里，单独计数，别把四桶账算歪。
+            forced_extra = 0
             pending = all_pending[:max_stocks] if max_stocks > 0 else all_pending
             # 2026-11-17（依据 S5 P0-3）：`force_codes` 用于"判据认为已追平、
             # 但库里该期只有半空壳"的存量修复——pending 判据只看"有没有行"、
@@ -1852,6 +2046,7 @@ class SupplementFetcher:
                     if extra:
                         pending = list(pending) + extra
                         all_pending = pending
+                        forced_extra = len(extra)
         except Exception as error:  # noqa: BLE001 - 判据查询失败只影响本数据集
             logger.warning("补采待补查询失败(%s): %s", key, error)
             report["status"] = "failed"
@@ -1866,17 +2061,41 @@ class SupplementFetcher:
             # 当成"该域已追平"→ 推进水位 → 待补数永远不动（`balance_sheet_ext`
             # 105 只连续多轮不变就是这么来的），`CHAIN_PROGRESS_STALLED` 因此永久红。
             blocked = self.last_cooldown_blocked
+            report.update({
+                "pending_total": plan.total + forced_extra,
+                "cooldown_blocked": blocked,
+                # 本轮**因已降级**被跳过的数量（四桶之一，见 docstring）
+                "permanently_unavailable": len(plan.degraded),
+                "permanently_unavailable_total": len(plan.degraded),
+                "failure_counts": dict(plan.failures),
+                "next_attempt_at": {
+                    code: moment.isoformat()
+                    for code, moment in plan.next_attempt.items()
+                },
+            })
             if blocked > 0:
                 report["reason"] = "all_pending_in_cooldown"
                 report["status"] = "deferred"
-                report["remaining_pending"] = blocked
-                report["cooldown_blocked"] = blocked
+                report["remaining_pending"] = plan.actionable
                 logger.info(
                     "补采 %s：%d 只待补全部处于失败冷却，本轮跳过（不计为已追平）",
                     key, blocked,
                 )
+                # 2026-12-05（要求"状态可解释"）：把"失败几次 / 下次何时可试"
+                # 逐轮打出来，`remaining=102 & targeted=0` 不再是一句无解的话。
+                logger.info(
+                    "补采 %s：冷却窗口明细 → %s",
+                    key, describe_plan(plan, policy=policy),
+                )
             else:
                 report["reason"] = "no_pending_codes"
+                report["remaining_pending"] = plan.actionable
+                if plan.degraded:
+                    logger.info(
+                        "补采 %s：%d 只已降级为永久不可得（不占 remaining），"
+                        "本轮无其它待补",
+                        key, len(plan.degraded),
+                    )
             report["elapsed_seconds"] = round(time.time() - started, 2)
             return report
 
@@ -2001,11 +2220,25 @@ class SupplementFetcher:
             })
             return report
 
-        # 只把**真正尝试过**的股票记入失败冷却：deferred 是"截止时间到了、
-        # 还没来得及抓"，若也记进去会被冷却窗口白挡 7 天。
-        self._record_attempts(
-            key, list(fetched_codes) + failed_codes + no_data_codes,
+        # 只把**真正尝试过**的股票记进账本：deferred 是"截止时间到了、还
+        # 没来得及抓"，若也记进去会被冷却窗口白挡。
+        # 2026-12-05：记的不再是"一个时间戳"，而是 (失败次数, 真实尝试时刻,
+        # 报告期) 三元组 —— 成功清零、失败累加、连续失败达阈值即降级。
+        degraded_now = self._record_outcomes(
+            key,
+            succeeded=list(fetched_codes),
+            failed=list(failed_codes) + list(no_data_codes),
+            period=str(resolved_periods[0])[:10],
+            policy=policy,
         )
+        if degraded_now:
+            # 只在**降级的那一刻**打这一条（此后这些代码已不在 pending 里，
+            # 不会再降级第二次）—— 日志不重复刷屏是这个域可运维的前提。
+            logger.warning(
+                "补采 %s：降级 %d 只（连续失败≥%d）为 permanently_unavailable，"
+                "不再进队、不再计入 remaining；样本=%s",
+                key, len(degraded_now), policy.degrade_after, degraded_now[:10],
+            )
 
         updated = len(fetched_codes)
         if updated == 0:
@@ -2040,9 +2273,29 @@ class SupplementFetcher:
             "skipped_empty_sample": self.skipped_empty_sample,
             "failed_codes": failed_codes[:20],
             "no_data_codes": no_data_codes[:20],
-            # 本轮之后还剩多少只待补（含本轮 deferred）。调用方据此决定
-            # 是否推进水位：还有残留就下一轮继续，否则会被间隔白挡 7 天。
-            "remaining_pending": max(0, len(all_pending) - updated),
+            # 本轮之后还剩多少只**可行动**待补（含冷却中的，**不含**已降级
+            # 的）。调用方据此决定是否推进水位：还有残留就下一轮继续，否则
+            # 会被间隔白挡 7 天。已降级的若不剔掉，`remaining` 永远归不了零 ——
+            # 那正是"每轮空转、永远补不上"的另一半病因。
+            "remaining_pending": max(
+                0, plan.actionable - updated - len(degraded_now),
+            ),
+            # ── 本轮状态的四个可核对桶（互斥，和 = `pending_total`）──
+            # targeted（进队）+ batch_capped（够得着但被每轮上限挡）
+            # + cooldown_blocked（还在冷却）+ permanently_unavailable（已降级）。
+            # `deferred` 是 targeted 里被截止时间截断的尾巴，故不单列成桶。
+            "pending_total": plan.total + forced_extra,
+            "cooldown_blocked": len(plan.blocked),
+            "permanently_unavailable": len(plan.degraded),
+            "permanently_unavailable_total": len(plan.degraded) + len(degraded_now),
+            "degraded_this_round": len(degraded_now),
+            "batch_capped": plan.capped(max_stocks),
+            # 逐只"失败几次 / 何时可试"：`remaining` 的解释力全在这两个字典里。
+            "failure_counts": dict(plan.failures),
+            "next_attempt_at": {
+                code: moment.isoformat()
+                for code, moment in plan.next_attempt.items()
+            },
             "guard_rejections": len(self.guard_rejections),
             "guard_rejection_sample": self.guard_rejections[:10],
             "elapsed_seconds": round(time.time() - started, 2),
@@ -2054,21 +2307,22 @@ class SupplementFetcher:
             report["no_data"], report["deferred"], report["remaining_pending"],
             written, report["elapsed_seconds"],
         )
+        if plan.blocked or plan.degraded:
+            # 有股票没进队时必须能解释：谁在冷却、失败几次、下次何时可试。
+            logger.info(
+                "补采 %s：冷却窗口明细 → %s",
+                key, describe_plan(plan, policy=policy),
+            )
         return report
 
 
 def _parse_iso(value: Any) -> datetime | None:
-    """解析 data_refresh_state 里的 ISO 时间戳；无法解析返回 None。"""
-    text = str(value or "").strip()
-    if not text:
-        return None
-    try:
-        parsed = datetime.fromisoformat(text.replace("Z", "+00:00"))
-    except ValueError:
-        return None
-    if parsed.tzinfo is not None:
-        parsed = parsed.astimezone(UTC).replace(tzinfo=None)
-    return parsed
+    """解析 data_refresh_state 里的 ISO 时间戳；无法解析返回 None。
+
+    2026-12-05：实现搬进 `update_parts/supplement_cooldown.py::parse_iso`
+    （冷却账本的读写都在那边，解析只留一份）；这里保留同名别名给既有调用点。
+    """
+    return parse_iso(value)
 
 
 # ─── 金融监管指标（6 列）──────────────────────────────────────────────

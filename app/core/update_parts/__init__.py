@@ -30,6 +30,11 @@
 - ``financial_history`` — 财务三表的**历史水位与存量补齐**（2026-11 新股 TTM
   事故：`num` 按本地已有期数动态给、历史残缺时整段重写、`replenish_missing_core_data`
   并入"财报期数 < 5 的已上市股票"并回报 `history_backfill`）；``update.py`` 只留同名薄委托。
+- ``supplement_cooldown`` — 补采失败冷却的**纯策略**（`plan_cooldown`：真实到期 /
+  逐次退避 / 连续失败降级 `permanently_unavailable`）。2026-12-05 P0：
+  `balance_sheet_ext` 102 只"每轮都 0 只更新、永远补不上"，根因是冷却态只有
+  时间戳、每次失败都用 `now` 覆盖（自我续期）且没有降级出口；读写状态仍留在
+  ``app/core/supplement.py``，本模块只管判定，故可脱离 DB/DuckDB 单测时间轴。
 - ``flow`` — ``_run_incremental_update_flow`` 的单次更新主流程编排（493 行，**不**
   再切分：步骤顺序就是它的语义）。30 处 ``report_step`` 的首次出现顺序是
   ``update_steps.STEP_ORDER`` 的运行时来源，故逐行平移搬运；``logger`` 与四个

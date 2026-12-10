@@ -237,6 +237,13 @@ update:
   fixed_assets_concurrency: 8
   fixed_assets_deadline_seconds: 240
   fixed_assets_missing_retry_days: 7
+  # 补采失败降级阈值（2026-12-05 P0，`balance_sheet_ext` 102 只永远补不上）：
+  # 同一股票对**同一目标报告期**连续失败达到该次数 → 降级为
+  # `permanently_unavailable`：不再进队、也不再计入 remaining（季报推进后自动复活）。
+  # 四个补采域（现金流/资产负债补充/扣非/固定资产）共用。旧实现只有"最后尝试
+  # 时刻"、没有失败次数，每轮失败都把时间戳刷成 now → 102 只永远卡在冷却里空转。
+  # 判定与退避实现：`app/core/update_parts/supplement_cooldown.py`。
+  supplement_degrade_after_failures: 5
   regulatory_metrics_auto_enabled: true
   regulatory_metrics_refresh_interval_days: 7
   regulatory_metrics_max_stocks_per_run: 200   # 银行+券商全量约 150 只
