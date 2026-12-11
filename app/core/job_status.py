@@ -26,6 +26,9 @@ _STATUS_SEVERITY: dict[str, int] = {
     # 2026-12-04：`up_to_date` 是"没有待补数据"的**良性**终止态（hk_prices 等
     # 按数据侧判待补的低频域会产生它）。此前未登记 → 落到 _UNKNOWN_STATUS_RANK
     # = partial → 前端显示"未知状态"且 last_success_at 不写。与 skipped 同级。
+    # ⚠️ 2026-12-11：只登记 rank **不够**。`aggregate_job_status` 的"全部成功"
+    # 判据按 `_SUCCESS_EQUIVALENT` 走、`executed` 又只排除 skipped/deferred，
+    # 于是 `up_to_date` 仍被当成降级 —— 见 `_BENIGN_TERMINAL_STATUSES`。
     "up_to_date": 1,
     "skipped": 1,
 }
@@ -34,6 +37,20 @@ _STATUS_SEVERITY: dict[str, int] = {
 # 白搭：它原来只认 {"success", "ok"} → 整轮仍会被判成 partial。
 _SUCCESS_EQUIVALENT: frozenset[str] = frozenset(
     {"success", "ok", "success_with_retries"}
+)
+#: **良性终止态**：这些状态既不说明"跑成功了"，也不说明"降级了"，因此不参与
+#: 整轮归并（`aggregate_job_status` 的 executed 集合把它们当"没执行"）。
+#:
+#: * ``skipped`` / ``deferred`` —— 未执行 / 预算或冷却用完顺延（有界续传）；
+#: * ``up_to_date`` —— "这一域没有待补数据"（2026-12-11 追加）。它是
+#:   `scripts/fetch_hk_prices.py` 无待补时的返回值，由
+#:   `update.py::_refresh_hk_prices` 原样写进步骤字典，**每轮都会出现**。
+#:   只登记 `_STATUS_SEVERITY` 的 rank 而漏了这一处，就会出现 2026-12-11 线上
+#:   那一幕：价格步的 5 只失败**全部**已进 retry_list、升级日志也打了
+#:   （`增量更新完成: partial（其中 5 只进入重试队列…）`），整轮却因为 hk_prices
+#:   报了 `up_to_date` 而永远 `partial`、`last_success_at` 不写。
+_BENIGN_TERMINAL_STATUSES: frozenset[str] = frozenset(
+    {"skipped", "deferred", "up_to_date"}
 )
 # 未登记的状态码按 partial 处理（保守：不认识的情况不允许显示为成功）。
 _UNKNOWN_STATUS_RANK = _STATUS_SEVERITY["partial"]
@@ -56,13 +73,18 @@ def aggregate_job_status(steps: dict[str, Any]) -> str:
         str(step.get("status", "partial")) if isinstance(step, dict) else str(step)
         for step in steps.values()
     ]
+    # 文本归一与 :func:`_step_status` 同口径：大小写/首尾空白不改变语义
+    # （`" UP_TO_DATE "` 不是降级）；未登记/空值仍按未知 → partial 档处理。
+    normalized = [status.strip().lower() for status in statuses]
     # `deferred` = 本轮预算/冷却用完、顺延到下一轮继续（有界续传），**不是失败**。
     # 2026-11-21 实测：cashflow_supplement / balance_sheet_ext / deducted_profit /
     # fixed_assets 常态 `deferred`（`all_pending_in_cooldown`），旧聚合把它们当
     # "非 success" → 整轮永远 partial → 真失败被淹没。按 `skipped` 同级处理，
     # deferred 的数量仍在各自 step 的 details 里如实可查。
+    # 2026-12-11：`up_to_date`（hk_prices 等按数据侧判待补的域"没有待补数据"）
+    # 与它们同级，同样**不参与**归并 —— 见 :data:`_BENIGN_TERMINAL_STATUSES`。
     executed = [
-        status for status in statuses if status not in {"skipped", "deferred"}
+        status for status in normalized if status not in _BENIGN_TERMINAL_STATUSES
     ]
     if not executed or all(status in _SUCCESS_EQUIVALENT for status in executed):
         return "success"

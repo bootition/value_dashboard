@@ -1428,9 +1428,18 @@ def _promote_retryable_failures(
        —— 价格步的清单是 ``failed_codes[:20]``（真实现如此），数目对不上就
        证明不了"**全部**可重试"，按真 partial 处理；
     3. 清单里**每一只**都能在 ``retry_list`` 里查到（``data_type`` 对得上、
-       ``retry_count < max_retries``、``error_kind`` 不是 legal_empty /
-       source_unsupported）—— 见 `retry_tasks.retryable_failure_codes`；
+       ``retry_count < max_retries``、``error_kind`` 属于**白名单**
+       ``retry_tasks.RETRYABLE_ERROR_KINDS`` = ``{source_unavailable, deadline}``）
+       —— 见 `retry_tasks.retryable_failure_codes`。⚠️ 这里到 2026-12-08 复审 P0-2
+       为止是**黑名单**（排除 legal_empty / source_unsupported），那两类在录入阶段
+       就转成 missing_list、根本进不了队列，黑名单等价于"什么都不挡"；现在两侧都
+       只认白名单，`error_kind` 的取值来源仍只有 `update_parts/retry.py` 一份；
     4. 第 3 条查不到/查询报错 → 空集 → 不升级（宁可少报 success，绝不假绿）。
+
+    本函数只负责**步骤级**结论。整轮能否归并成 ``success`` 还取决于
+    `app/core/job_status.py::aggregate_job_status` 是否把 ``success_with_retries``
+    算作成功等价、并忽略 ``up_to_date`` 这类良性终止态 —— 2026-12-11 线上那轮
+    "升级日志打了、整轮仍 partial"就是后者漏判（不是本函数的四个条件不成立）。
 
     返回披露摘要 ``{"count": 只数, "by_data_type": {…}, "steps": {…}}``：失败
     清单与计数**不删不改**，另加 ``retryable_failed`` / ``retryable_failed_codes``
