@@ -156,12 +156,19 @@ export function updateStepStatusLabel(status?: string | null): string {
   switch (key) {
     case 'success':
       return '完成'
+    case 'success_with_retries':
+      return '完成（含待重试）'
+    case 'up_to_date':
+      return '已是最新'
     case 'partial':
       return '部分完成'
     case 'skipped':
       return '跳过'
     case 'failed':
+    case 'error':
       return '失败'
+    case 'rejected':
+      return '已拒绝'
     case 'running':
       return '进行中'
     case 'blocked':

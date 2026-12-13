@@ -35,11 +35,60 @@ interface MissingItem {
   reason_code: string
 }
 
+type HealthStatus = 'healthy' | 'degraded' | 'unknown'
+
+interface DataHealthDimension {
+  latest_date: string | null
+  current_count: number | null
+  lagging_count: number | null
+}
+
+interface DataHealth {
+  schema_version: number
+  status?: HealthStatus
+  catch_up_status?: 'caught_up' | 'pending' | 'unknown'
+  checked_at: string | null
+  target_date: string | null
+  active_count: number | null
+  raw: DataHealthDimension | null
+  qfq: DataHealthDimension | null
+  lagging: { stock_count: number | null; truncated: boolean | null } | null
+  retry: { pending_count: number | null; due_count: number | null; price_pending_count: number | null } | null
+  pending: boolean | null
+  last_caught_up_at: string | null
+  errors: string[]
+}
+
+interface WatchdogIssue {
+  name: string
+  status: 'WARN' | 'FAIL'
+  message: string
+  evidence: Record<string, unknown>
+}
+
+interface WatchdogHealth {
+  status?: HealthStatus
+  stale: boolean | null
+  error: string | null
+  check_at: string | null
+  age_seconds: number | null
+  last_report: {
+    schema_version: number
+    check_at: string
+    health: 'healthy' | 'degraded'
+    issues: WatchdogIssue[]
+    action: 'restart' | 'restart-failed' | null
+    source: string
+  } | null
+}
+
 interface DataSummary {
   checking?: boolean
   stale?: boolean
   updating?: boolean
   summary_as_of?: string | null
+  data_health?: DataHealth | null
+  watchdog?: WatchdogHealth | null
   stock_count: number
   price_raw_count: number
   price_qfq_count: number
@@ -145,16 +194,26 @@ const updateStepChips = computed(() => {
  * 步骤标签的颜色（2026-11-22 用户要求：「如果不需要继续做了，那就直接跳成绿色，
  * 为什么还要留成灰色？」）。
  *
- * 口径：**只有真失败是红、部分完成是黄**；其余状态（完成 / 跳过 / 顺延下一轮 /
- * 源侧无数据 …）全都是**绿的 "已完成"**——因为它们都表示"这轮对它没有待办"，
- * 灰色会让人以为"没做完"。
+ * 口径：完成 / 跳过 / 顺延下一轮等良性终态为绿，失败为红；部分完成与
+ * `success_with_retries`（进程完成但数据待追平）为黄，进行中为蓝。
+ * 未登记状态一律为黄，不给未知事实套默认健康绿。
  */
-function stepChipType(status: string): 'success' | 'warning' | 'error' {
-  const key = (status || '').toLowerCase()
-  if (key === 'failed' || key === 'error' || key === 'blocked') return 'error'
-  if (key === 'partial') return 'warning'
-  return 'success'
+function stepChipType(status: string): 'success' | 'warning' | 'error' | 'info' | 'default' {
+  const key = (status || '').trim().toLowerCase()
+  if (['failed', 'error', 'blocked', 'rejected'].includes(key)) return 'error'
+  if (['partial', 'success_with_retries'].includes(key)) return 'warning'
+  if (['running', 'pending'].includes(key)) return 'info'
+  if (key === '') return 'default'
+  if (['success', 'ok', 'done', 'skipped', 'deferred', 'up_to_date', 'unavailable', 'missing'].includes(key)) {
+    return 'success'
+  }
+  // 未登记的自定义终态不能沿用历史 default=success：那会把未知事实染成健康绿。
+  return 'warning'
 }
+
+const hasStepsAwaitingRetry = computed(() =>
+  updateStepChips.value.some((chip) => chip.status.trim().toLowerCase() === 'success_with_retries'),
+)
 
 const updateElapsedLabel = computed(() =>
   formatElapsed(autoUpdate.value?.progress?.started_at ?? null),
@@ -256,6 +315,100 @@ const researchableDescription = computed<string>(() => {
   const periodPart = period ? `财报报告期截至 ${period}` : '财报报告期统计中'
   const prefix = price && period ? '数据可研究：' : '正在核对数据：'
   return `${prefix}${pricePart}，${periodPart}。`
+})
+
+// 轮次状态、业务数据健康、外部值守是三个不同事实。尤其不能用
+// last_success_at / finished 把缺失水位或陈旧值守报告包装成“健康”。
+const dataHealth = computed(() => summary.value?.data_health ?? null)
+const watchdog = computed(() => summary.value?.watchdog ?? null)
+
+function knownHealthStatus(status: string | undefined): HealthStatus {
+  return status === 'healthy' || status === 'degraded' ? status : 'unknown'
+}
+
+function healthAlertType(status: HealthStatus): 'success' | 'warning' {
+  return status === 'healthy' ? 'success' : 'warning'
+}
+
+const dataHealthStatus = computed<HealthStatus>(() => knownHealthStatus(dataHealth.value?.status))
+const dataHealthStatusLabel = computed(() => ({
+  healthy: '已追平',
+  degraded: '数据仍待追平',
+  unknown: '业务健康未知',
+}[dataHealthStatus.value]))
+const catchUpStatus = computed(() => {
+  const status = dataHealth.value?.catch_up_status
+  return status === 'caught_up' || status === 'pending' ? status : 'unknown'
+})
+const catchUpLabel = computed(() => ({
+  caught_up: '追平状态：已追平',
+  pending: '追平状态：待追平',
+  unknown: '追平状态：未知',
+}[catchUpStatus.value]))
+const catchUpTagType = computed<'success' | 'warning' | 'default'>(() => {
+  if (catchUpStatus.value === 'caught_up') return 'success'
+  if (catchUpStatus.value === 'pending') return 'warning'
+  return 'default'
+})
+const dataHealthDescription = computed(() => {
+  if (dataHealthStatus.value === 'unknown') {
+    return dataHealth.value?.errors?.includes('no_persisted_evidence') || !dataHealth.value
+      ? '尚无持久化数据水位证据，无法判断是否追平；最近一轮进程成功不能代替业务健康。'
+      : '部分业务健康证据缺失或读取失败，无法确认当前追平状态。'
+  }
+  if (dataHealthStatus.value === 'degraded') {
+    return '业务数据仍有滞后或待重试项。即使自动更新轮次已完成，也不能视为数据已全部追平。'
+  }
+  return '根据最近一次持久化数据水位证据，原始价格与前复权价格均已追平。'
+})
+
+const WATCHDOG_ERROR_LABELS: Readonly<Record<string, string>> = {
+  report_missing: '尚未收到值守报告，不能据此判断服务健康。',
+  invalid_json: '值守报告格式损坏，不能采用其中的健康结论。',
+  invalid_report: '值守报告字段不完整，不能采用其中的健康结论。',
+  unsupported_schema_version: '值守报告版本不受支持，不能采用其中的健康结论。',
+  read_failed: '值守报告读取失败，不能确认当前值守状态。',
+  stale_report: '值守报告陈旧，旧的健康结论已失效；请检查计划任务与报告写入通道。',
+}
+
+const watchdogStatus = computed<HealthStatus>(() => {
+  const report = watchdog.value
+  // fail closed：陈旧、错误、缺 stale=false 都不能显示当前健康。
+  if (!report || report.error || report.stale !== false) return 'unknown'
+  return knownHealthStatus(report.status)
+})
+const watchdogStatusLabel = computed(() => ({
+  healthy: '当前值守检查正常',
+  degraded: '当前值守检查发现异常',
+  unknown: '当前值守健康未知',
+}[watchdogStatus.value]))
+const watchdogDescription = computed(() => {
+  if (watchdogStatus.value === 'healthy') {
+    return '最近一次未陈旧的值守报告未报告 WARN 或 FAIL。'
+  }
+  if (watchdogStatus.value === 'degraded') {
+    return '以下是当前值守报告中的异常；它与业务数据是否追平分开判断。'
+  }
+  const error = watchdog.value?.error
+  return (error && WATCHDOG_ERROR_LABELS[error])
+    || '缺少可信的当前值守报告，未知健康不得假定为正常。'
+})
+const watchdogIssues = computed(() => {
+  if (watchdogStatus.value === 'healthy') return []
+  return (watchdog.value?.last_report?.issues ?? []).filter(
+    (issue) => issue && (issue.status === 'WARN' || issue.status === 'FAIL'),
+  )
+})
+const watchdogIssuesTitle = computed(() =>
+  watchdog.value?.stale === true
+    ? '陈旧报告中的异常（仅作历史证据，不代表当前健康）'
+    : '值守报告中的异常',
+)
+const watchdogActionLabel = computed(() => {
+  const action = watchdog.value?.last_report?.action
+  if (action === 'restart') return '值守已尝试重启服务'
+  if (action === 'restart-failed') return '值守尝试重启服务失败'
+  return ''
 })
 
 // 后端时间均为 UTC ISO 字符串，展示为本地时间
@@ -449,7 +602,7 @@ function autoUpdateStateLabel(state: string): string {
     disabled: '已关闭', finished: '已完成', failed: '失败',
     enabled: '已开启',
   }
-  return labels[state] || state
+  return labels[state] || '状态未知'
 }
 
 function autoUpdateTagType(state: string): 'success' | 'warning' | 'error' | 'info' | 'default' {
@@ -524,6 +677,99 @@ function autoUpdateTagType(state: string): 'success' | 'warning' | 'error' | 'in
         </p>
       </template>
 
+      <n-card
+        id="business-health-watchdog"
+        title="业务数据健康与值守"
+        size="small"
+        style="margin-bottom: 16px;"
+      >
+        <n-space vertical :size="12">
+          <n-alert
+            id="data-health-alert"
+            :type="healthAlertType(dataHealthStatus)"
+            :show-icon="true"
+            :title="`业务数据健康：${dataHealthStatusLabel}`"
+          >
+            <n-space vertical :size="8">
+              <span>{{ dataHealthDescription }}</span>
+              <n-space size="small" align="center">
+                <n-tag size="small" :type="catchUpTagType">{{ catchUpLabel }}</n-tag>
+                <span style="color:#7d8a82; font-size:12px;">
+                  证据时间：{{ dataHealth?.checked_at || '未知' }}
+                </span>
+              </n-space>
+              <n-descriptions bordered :column="4" size="small">
+                <n-descriptions-item label="目标交易日">
+                  {{ dataHealth?.target_date || '未知' }}
+                </n-descriptions-item>
+                <n-descriptions-item label="原始价格日期 / 滞后">
+                  {{ dataHealth?.raw?.latest_date || '未知' }} /
+                  {{ dataHealth?.raw?.lagging_count ?? '未知' }}
+                </n-descriptions-item>
+                <n-descriptions-item label="前复权价格日期 / 滞后">
+                  {{ dataHealth?.qfq?.latest_date || '未知' }} /
+                  {{ dataHealth?.qfq?.lagging_count ?? '未知' }}
+                </n-descriptions-item>
+                <n-descriptions-item label="待重试 / 价格待重试">
+                  {{ dataHealth?.retry?.pending_count ?? '未知' }} /
+                  {{ dataHealth?.retry?.price_pending_count ?? '未知' }}
+                </n-descriptions-item>
+                <n-descriptions-item label="滞后股票数">
+                  {{ dataHealth?.lagging?.stock_count ?? '未知' }}
+                </n-descriptions-item>
+                <n-descriptions-item label="活跃股票数">
+                  {{ dataHealth?.active_count ?? '未知' }}
+                </n-descriptions-item>
+                <n-descriptions-item label="上次有证据追平">
+                  {{ dataHealth?.last_caught_up_at || '尚无追平证据' }}
+                </n-descriptions-item>
+                <n-descriptions-item label="健康证据来源">
+                  持久化数据水位与待办事实（非轮次成功时间）
+                </n-descriptions-item>
+              </n-descriptions>
+            </n-space>
+          </n-alert>
+
+          <n-alert
+            id="watchdog-health-alert"
+            :type="healthAlertType(watchdogStatus)"
+            :show-icon="true"
+            :title="`服务值守：${watchdogStatusLabel}`"
+          >
+            <n-space vertical :size="8">
+              <span>{{ watchdogDescription }}</span>
+              <n-space size="small" align="center">
+                <n-tag
+                  v-if="watchdog?.stale === true"
+                  size="small"
+                  type="warning"
+                >报告陈旧</n-tag>
+                <span style="color:#7d8a82; font-size:12px;">
+                  报告时间：{{ watchdog?.check_at || '未知' }}
+                </span>
+                <span v-if="watchdogActionLabel" style="font-size:12px;">{{ watchdogActionLabel }}</span>
+              </n-space>
+              <div v-if="watchdogIssues.length" id="watchdog-issues">
+                <strong style="display:block; margin-bottom:6px;">{{ watchdogIssuesTitle }}</strong>
+                <n-space vertical :size="6">
+                  <n-space
+                    v-for="issue in watchdogIssues"
+                    :key="`${issue.name}:${issue.status}:${issue.message}`"
+                    align="center"
+                    size="small"
+                  >
+                    <n-tag size="small" :type="issue.status === 'FAIL' ? 'error' : 'warning'">
+                      {{ issue.status === 'FAIL' ? '失败' : '警告' }}
+                    </n-tag>
+                    <span :title="issue.name">{{ issue.message }}</span>
+                  </n-space>
+                </n-space>
+              </div>
+            </n-space>
+          </n-alert>
+        </n-space>
+      </n-card>
+
         <section class="status-workbench">
         <!-- 自动更新状态（PRD §7.3 只读展示） -->
         <n-card title="自动更新" size="small" v-if="autoUpdate">
@@ -568,6 +814,16 @@ function autoUpdateTagType(state: string): 'success' | 'warning' | 'error' | 'in
             title="上次更新失败"
           >
             {{ autoUpdate.last_error }}
+          </n-alert>
+          <n-alert
+            v-if="hasStepsAwaitingRetry && !effectiveRunning"
+            id="update-data-catchup-notice"
+            type="warning"
+            :show-icon="true"
+            style="margin-top: 12px"
+            title="轮次已结束，数据仍待追平"
+          >
+            有失败数据已登记重试。轮次进程结束不代表这些数据已经补齐；请查看下方“待重试”及业务数据健康状态。
           </n-alert>
           <n-alert
             v-if="effectiveRunning && autoUpdate.current_stage !== 'running'"
