@@ -2674,3 +2674,122 @@ def test_audit_json_is_stable() -> None:
     )
     assert len(dumped) == 4
     assert all(item["status"] in {"proven", "unsupported"} for item in dumped)
+
+
+# --------------------------------------------------------------------------- #
+# 8. task-89 下一阶段：未知 receiver Attribute call 必须由 value-role 结构化证明
+#    未知工厂/外部对象/可变 ModuleType 上不可默认无影响；plain data method、
+#    类型化容器循环和 provider 明确来源仍然可证。
+# --------------------------------------------------------------------------- #
+def _task89_tail() -> str:
+    return (
+        'def calls(reader: _Reader):\n'
+        '    day = datetime.date.fromisoformat("2025-01-01")\n'
+        '    return reader.rows(f"SELECT \'{day.isoformat()}\'")\n'
+    )
+
+
+def _task89_source(body: str) -> str:
+    return _cursor_source(_task141_evil() + body + _task89_tail())
+
+
+def test_task89_unknown_receiver_attribute_call_fails_closed() -> None:
+    bodies = {
+        "unknown_factory_method": (
+            'def make_thing():\n'
+            '    return object()\n\n\n'
+            'class Holder:\n'
+            '    def go(self):\n'
+            '        thing = make_thing()\n'
+            '        thing.patch()\n\n\n'
+            'Holder().go()\n\n\n'
+        ),
+        "unknown_factory_chained_call": (
+            'def make_foreign():\n'
+            '    return object()\n\n\n'
+            'class Holder:\n'
+            '    def go(self):\n'
+            '        make_foreign().scalar()\n\n\n'
+            'Holder().go()\n\n\n'
+        ),
+        "foreign_class_native_body": (
+            'class Foreign:\n'
+            '    def patch(self):\n'
+            '        self.ns["setattr"](datetime, "date", EvilDate)\n\n\n'
+            'Foreign().patch()\n\n\n'
+        ),
+        "unclassified_module_type_write": (
+            'import types\n\n\n'
+            'class Holder:\n'
+            '    def go(self):\n'
+            '        ns = types.ModuleType("probe")\n'
+            '        ns.marker = EvilDate\n\n\n'
+            'Holder().go()\n\n\n'
+        ),
+        "unproven_to_parquet": (
+            'def make_frame():\n'
+            '    return object()\n\n\n'
+            'class Holder:\n'
+            '    def go(self):\n'
+            '        frame = make_frame()\n'
+            '        frame.to_parquet("probe.parquet")\n\n\n'
+            'Holder().go()\n\n\n'
+        ),
+        "unproven_logger_info": (
+            'def make_logger():\n'
+            '    return object()\n\n\n'
+            'class Holder:\n'
+            '    def go(self):\n'
+            '        thing = make_logger()\n'
+            '        thing.info("probe")\n\n\n'
+            'Holder().go()\n\n\n'
+        ),
+    }
+    for label, body in bodies.items():
+        proof = _cursor_proof(_task89_source(body))
+        assert proof.status == "unsupported", (label, proof.rejections)
+
+
+def test_task89_plain_data_methods_and_typed_container_loops_stay_proven() -> None:
+    body = _task141_evil() + (
+        'def patch(d):\n'
+        '    getattr(d, "x")\n\n\n'
+        'def quote(text: str) -> str:\n'
+        '    return text.replace("x", "")\n\n\n'
+        'class DataHolder:\n'
+        '    def label(self):\n'
+        '        return "probe"\n\n\n'
+        'def pick(values: dict[str, str]) -> str:\n'
+        '    return values.get("k", "")\n\n\n'
+        'def first_entry(values: dict[str, str]) -> str:\n'
+        '    for entry in values.items():\n'
+        '        return entry[1]\n'
+        '    return ""\n\n\n'
+        'def calls(reader: _Reader):\n'
+        '    patch(quote("x"))\n'
+        '    patch(pick({"k": "v"}))\n'
+        '    patch(first_entry({"k": "v"}))\n'
+        '    patch(DataHolder().label())\n'
+        '    day = datetime.date.fromisoformat("2025-01-01")\n'
+        '    return reader.rows(f"SELECT \'{day.isoformat()}\'")\n'
+    )
+    proof = _cursor_proof(_cursor_source(body))
+    assert proof.status == STATUS_PROVEN, proof.rejections
+
+
+def test_task89_provider_sources_and_file_output_stay_proven() -> None:
+    body = _task141_evil() + (
+        'import hashlib\n'
+        'import logging\n'
+        'from pathlib import Path\n\n\n'
+        'logger = logging.getLogger("probe")\n\n\n'
+        'class Ops:\n'
+        '    def run(self, path: Path):\n'
+        '        digest = hashlib.sha256(b"probe")\n'
+        '        logger.info("probe")\n'
+        '        path.write_text(digest.hexdigest(), encoding="utf-8")\n\n\n'
+        'Ops().run(Path("probe.txt"))\n\n\n'
+        + _task89_tail()
+    )
+    proof = _cursor_proof(_cursor_source(body))
+    assert proof.status == STATUS_PROVEN, proof.rejections
