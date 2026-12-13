@@ -1,0 +1,2665 @@
+"""有界、纯 AST 的只读 SQL 来源证明（task-89 探测模块）。
+
+本模块不 import 主扫描器、不执行 SQL、不写任何库；它只把三类真实来源形状
+解析成可被主扫描器消费的事实（owner / parameter / 真实 callee / evidence）：
+
+1. SQLite 惰性只读属性：只认 getter 实际返回值上那个 sqlite3.connect，
+   要求 file: URI、mode=ro 且 uri=True；初始化 None、close() 置 None 可以，
+   任何不可证的 non-None 赋值、读写 fallback、多 return 形态一律 unsupported。
+   事实里带 scope=primary_database_only：mode=ro 只保护主库。
+2. _cursor 的 SQL 参数：沿类内转发链（self.row/self.rows/self.scalar ->
+   self._cursor）和文件内真实调用点，把每个实际参数分类为
+   select / readonly_pragma；identifier 只接受结构证明过的加引号 helper
+   （内部双引号加倍），值洞只接受 isoformat() 或结构证明只返回 ISO/None 的
+   本地函数。未知/多态/ATTACH/跨 schema 引用一律 unsupported。
+3. _RawStore(conn) -> 字面 import 的 schema.py::init_duckdb_schema：
+   沿 real module source 递归，把 read_query / execute_script 的实际参数绑定
+   成事实；只有「单条 strict SELECT」与「全部是 CREATE/ALTER/DROP 的多语句
+   DDL 脚本」可被证明。DDL 是写操作，所以仅在调用方目的地被静态证明
+   dest.exists() 先抛错的 fresh-only 路径上才判 proven。schema helper 注入的
+   DML/ATTACH/未知 SQL 仍然失败。transaction()/write_connection() 的裸连接体
+   不逐条证明（边界写进 boundaries），但其中的字面 ATTACH/COPY 会拒绝。
+
+明确不做（file-local 与 external 未验证边界都写进 Proof.boundaries）：
+* 不证明 DuckDBStore.read_connection 只读——单独事实显示它有 RW fallback，
+  名字/装饰器/yield 都不算证据；
+* 不枚举模块之外的 caller（本模块只证明文件内可见调用点），公共方法若可能被
+  外部以未知 SQL 调用，必须由调用方把边界传播出去；
+* 不做运行期验证；临时 SQLite/DuckDB 能力反例在测试里。
+"""
+
+from __future__ import annotations
+
+import ast
+from collections.abc import Iterable
+from dataclasses import dataclass, field
+from pathlib import Path
+
+STATUS_PROVEN = "proven"
+STATUS_UNSUPPORTED = "unsupported"
+
+# pattern 洞标记：加引号 identifier / ISO 值 / 未证明洞
+_QID = "\x01"
+_ISO = "\x02"
+_UNKNOWN = "\x00"
+_BACKTICK = chr(96)
+
+_READONLY_PRAGMAS = frozenset(
+    {
+        "table_info",
+        "table_xinfo",
+        "table_list",
+        "index_list",
+        "index_info",
+        "index_xinfo",
+        "foreign_key_list",
+        "database_list",
+        "collation_list",
+        "compile_options",
+    }
+)
+_DML_WORDS = frozenset({"insert", "update", "delete", "merge", "replace", "upsert", "truncate"})
+_MULTI_DB_WORDS = frozenset({"attach", "detach"})
+_FILE_WORDS = frozenset({"copy", "export", "import", "install", "load", "vacuum", "checkpoint"})
+_WRITE_WORDS = (
+    _DML_WORDS
+    | _MULTI_DB_WORDS
+    | _FILE_WORDS
+    | frozenset(
+        {
+            "create",
+            "alter",
+            "drop",
+            "pragma",
+            "set",
+            "reset",
+            "call",
+            "grant",
+            "revoke",
+            "into",
+            "outfile",
+            "dumpfile",
+        }
+    )
+)
+_DDL_HEADS = frozenset({"create", "alter", "drop"})
+_DDL_OBJECTS = frozenset({"table", "index", "view", "sequence", "schema", "macro", "type"})
+_READ_HEADS = frozenset({"select", "with", "show", "explain", "describe", "values"})
+
+_PROOF_BOUNDARIES_COMMON = (
+    "file-local：只证明本模块 AST 中可见的调用点；模块外 import/动态调用未枚举",
+    "纯静态：未执行 SQL、未打开数据库；运行期能力由测试里的临时库反例覆盖",
+)
+
+
+# --------------------------------------------------------------------------- #
+# 公共事实模型（主扫描器可直接消费/序列化）
+# --------------------------------------------------------------------------- #
+@dataclass(frozen=True)
+class SqlFact:
+    """一条被静态分类过的 SQL 参数事实。"""
+
+    kind: str
+    statements: int = 0
+    main_only: bool = False
+    text_preview: str = ""
+    text_length: int = 0
+    evidence: str = ""
+
+    def to_dict(self) -> dict:
+        return {
+            "kind": self.kind,
+            "statements": self.statements,
+            "main_only": self.main_only,
+            "text_preview": self.text_preview,
+            "text_length": self.text_length,
+            "evidence": self.evidence,
+        }
+
+
+@dataclass(frozen=True)
+class Binding:
+    """一个真实调用点：callee/参数/参数 owner/实际 SQL 参数事实。"""
+
+    callee: str
+    callee_line: int
+    parameter: str
+    parameter_owner: str
+    caller_line: int
+    via: tuple[str, ...]
+    sql: SqlFact
+
+    def to_dict(self) -> dict:
+        return {
+            "callee": self.callee,
+            "callee_line": self.callee_line,
+            "parameter": self.parameter,
+            "parameter_owner": self.parameter_owner,
+            "caller_line": self.caller_line,
+            "via": list(self.via),
+            "sql": self.sql.to_dict(),
+        }
+
+
+@dataclass(frozen=True)
+class Proof:
+    """单个来源形状的证明结果；unsupported 必须带 rejections。"""
+
+    name: str
+    status: str
+    owners: tuple[str, ...] = ()
+    bindings: tuple[Binding, ...] = ()
+    evidence: tuple[str, ...] = ()
+    rejections: tuple[str, ...] = ()
+    boundaries: tuple[str, ...] = ()
+
+    @property
+    def ok(self) -> bool:
+        return self.status == STATUS_PROVEN
+
+    def to_dict(self) -> dict:
+        return {
+            "name": self.name,
+            "status": self.status,
+            "owners": list(self.owners),
+            "bindings": [item.to_dict() for item in self.bindings],
+            "evidence": list(self.evidence),
+            "rejections": list(self.rejections),
+            "boundaries": list(self.boundaries),
+        }
+
+
+# --------------------------------------------------------------------------- #
+# 小型 SQL lexer + 分类器（只判结构，不做语义执行）
+# --------------------------------------------------------------------------- #
+@dataclass(frozen=True)
+class _Token:
+    kind: str
+    value: str
+
+
+def _tokenize_sql(text: str) -> list[_Token] | None:
+    tokens: list[_Token] = []
+    index = 0
+    length = len(text)
+    closers = {"'": "'", '"': '"', _BACKTICK: _BACKTICK, "[": "]"}
+    while index < length:
+        char = text[index]
+        if char.isspace():
+            index += 1
+            continue
+        if text.startswith("--", index):
+            end = text.find("\n", index)
+            if end < 0:
+                return tokens
+            index = end + 1
+            continue
+        if text.startswith("/*", index):
+            end = text.find("*/", index + 2)
+            if end < 0:
+                return None
+            index = end + 2
+            continue
+        closer = closers.get(char)
+        if closer is not None:
+            value: list[str] = []
+            index += 1
+            while index < length:
+                current = text[index]
+                if current == closer:
+                    if index + 1 < length and text[index + 1] == closer and closer != "]":
+                        value.append(closer)
+                        index += 2
+                        continue
+                    index += 1
+                    break
+                value.append(current)
+                index += 1
+            else:
+                return None
+            kind = "string" if char == "'" else "ident"
+            joined = "".join(value)
+            tokens.append(_Token(kind, joined if kind == "string" else joined.lower()))
+            continue
+        if char.isalpha() or char == "_":
+            end = index + 1
+            while end < length and (text[end].isalnum() or text[end] in {"_", "$"}):
+                end += 1
+            tokens.append(_Token("word", text[index:end].lower()))
+            index = end
+            continue
+        if char.isdigit():
+            end = index + 1
+            while end < length and (text[end].isdigit() or text[end] == "."):
+                end += 1
+            tokens.append(_Token("number", text[index:end]))
+            index = end
+            continue
+        tokens.append(_Token("punct", char))
+        index += 1
+    return tokens
+
+
+def _split_statements(tokens: list[_Token]) -> list[list[_Token]]:
+    statements: list[list[_Token]] = []
+    current: list[_Token] = []
+    for token in tokens:
+        if token.kind == "punct" and token.value == ";":
+            if current:
+                statements.append(current)
+            current = []
+        else:
+            current.append(token)
+    if current:
+        statements.append(current)
+    return statements
+
+
+def _has_schema_qualifier(tokens: list[_Token]) -> bool:
+    """任何 word.ident 引用（main 除外）都可能指向 ATTACH 的其它库。"""
+    for index in range(len(tokens) - 2):
+        left, dot, right = tokens[index : index + 3]
+        if (
+            dot.kind == "punct"
+            and dot.value == "."
+            and left.kind in {"word", "ident"}
+            and right.kind in {"word", "ident"}
+            and left.value != "main"
+        ):
+            return True
+    return False
+
+
+def _ddl_allowed(words: list[str]) -> bool:
+    head = words[0]
+    if head == "create":
+        body = words[1:]
+        while body and body[0] in {"or", "replace", "unique", "temporary", "temp"}:
+            body = body[1:]
+        if not body or body[0] not in _DDL_OBJECTS:
+            return False
+        return not ("as" in words and "select" in words)
+    if head == "alter":
+        return len(words) > 1 and words[1] in _DDL_OBJECTS
+    if head == "drop":
+        return len(words) > 1 and words[1] in _DDL_OBJECTS
+    return False
+
+
+def _classify_statement(tokens: list[_Token]) -> tuple[str, bool, str]:
+    """返回 (kind, main_only, evidence)。"""
+    words = [token.value for token in tokens if token.kind == "word"]
+    if not words:
+        return "unknown", False, "empty statement"
+    head = words[0]
+    main_only = not _has_schema_qualifier(tokens)
+    if head in _READ_HEADS:
+        banned = sorted(word for word in words if word in _WRITE_WORDS)
+        if banned:
+            if banned[0] in _MULTI_DB_WORDS:
+                return "attach", main_only, f"attach word inside {head}: {banned[:3]}"
+            if banned[0] in _DML_WORDS:
+                return "dml", main_only, f"CTE/DML word inside {head}: {banned[:3]}"
+            if banned[0] in _FILE_WORDS:
+                return "file_write", main_only, f"file op inside {head}: {banned[:3]}"
+            return "write", main_only, f"write word inside {head}: {banned[:3]}"
+        if head == "with" and "select" not in words:
+            return "unknown", main_only, "WITH without SELECT"
+        return "select", main_only, f"{head} with no write words"
+    if head == "pragma":
+        if any(token.kind == "punct" and token.value == "=" for token in tokens):
+            return "write", main_only, "PRAGMA assignment"
+        rest = [token.value for token in tokens[1:] if token.kind in {"word", "ident"}]
+        if not rest:
+            return "unknown", main_only, "PRAGMA without name"
+        name = rest[0]
+        if name in _READONLY_PRAGMAS:
+            return "readonly_pragma", main_only, f"PRAGMA {name} in readonly allowlist"
+        return "write", main_only, f"PRAGMA {name} not in readonly allowlist"
+    if head in _DML_WORDS:
+        return "dml", main_only, f"DML {head}"
+    if head in _MULTI_DB_WORDS:
+        return "attach", main_only, f"{head} targets another database"
+    if head in _FILE_WORDS:
+        return "file_write", main_only, f"file operation {head}"
+    if head in _DDL_HEADS:
+        if _ddl_allowed(words):
+            return "ddl", main_only, f"DDL {head} in fresh-schema allowlist"
+        return "write", main_only, f"DDL {head} outside allowlist"
+    return "unknown", main_only, f"first word {head}"
+
+
+def _classify_pattern(pattern: str) -> SqlFact:
+    if _UNKNOWN in pattern:
+        return SqlFact("unknown", evidence="dynamic SQL hole not proven")
+    preview_source = pattern.replace(_QID, '"quoted_identifier"').replace(_ISO, "1970-01-01")
+    tokens = _tokenize_sql(preview_source)
+    if tokens is None:
+        return SqlFact("unknown", evidence="unterminated SQL literal/comment")
+    statements = _split_statements(tokens)
+    if not statements:
+        return SqlFact("unknown", evidence="empty SQL")
+    classified = [_classify_statement(statement) for statement in statements]
+    kinds = [item[0] for item in classified]
+    preview = preview_source.replace("\n", " ")[:200]
+    if len(statements) == 1:
+        kind, main_only, evidence = classified[0]
+        return SqlFact(
+            kind,
+            statements=1,
+            main_only=main_only,
+            text_preview=preview,
+            text_length=len(preview_source),
+            evidence=evidence,
+        )
+    if all(kind == "ddl" for kind in kinds) and all(item[1] for item in classified):
+        return SqlFact(
+            "ddl_script",
+            statements=len(statements),
+            text_preview=preview,
+            text_length=len(preview_source),
+            evidence=f"{len(statements)} DDL statements, every statement in allowlist",
+        )
+    return SqlFact(
+        "multi_statement",
+        statements=len(statements),
+        main_only=False,
+        text_preview=preview,
+        text_length=len(preview_source),
+        evidence=f"multi-statement kinds={sorted(set(kinds))}",
+    )
+
+
+# --------------------------------------------------------------------------- #
+# AST 基础设施
+# --------------------------------------------------------------------------- #
+@dataclass(frozen=True)
+class _Import:
+    module: str
+    name: str | None
+    line: int
+
+
+def _imports(tree: ast.Module) -> dict[str, _Import]:
+    result: dict[str, _Import] = {}
+    for node in ast.walk(tree):
+        if isinstance(node, ast.Import):
+            for alias in node.names:
+                result[alias.asname or alias.name.split(".")[0]] = _Import(
+                    alias.name, None, node.lineno
+                )
+        elif isinstance(node, ast.ImportFrom) and node.module and node.level == 0:
+            for alias in node.names:
+                result[alias.asname or alias.name] = _Import(node.module, alias.name, node.lineno)
+    return result
+
+
+_MISSING = object()
+
+
+def _literal_value(node: ast.expr | None) -> object:
+    if isinstance(node, ast.Constant) and isinstance(node.value, (str, int, float, bool)):
+        return node.value
+    if isinstance(node, ast.Constant) and node.value is None:
+        return None
+    return _MISSING
+
+
+def _raw_assignments(tree: ast.Module) -> dict[str, list[ast.expr]]:
+    result: dict[str, list[ast.expr]] = {}
+    for node in tree.body:
+        if isinstance(node, ast.Assign):
+            for target in node.targets:
+                if isinstance(target, ast.Name):
+                    result.setdefault(target.id, []).append(node.value)
+    return result
+
+
+def _module_constants(tree: ast.Module) -> dict[str, object]:
+    raw: dict[str, list[object]] = {}
+    for node in tree.body:
+        if isinstance(node, ast.Assign):
+            targets, value = node.targets, node.value
+        elif isinstance(node, ast.AnnAssign):
+            targets, value = [node.target], node.value
+        else:
+            continue
+        for target in targets:
+            if isinstance(target, ast.Name):
+                raw.setdefault(target.id, []).append(_literal_value(value))
+    result: dict[str, object] = {}
+    for name, values in raw.items():
+        if (
+            values
+            and all(value is not _MISSING for value in values)
+            and all(value == values[0] for value in values)
+        ):
+            result[name] = values[0]
+    return result
+
+
+def _local_assignments(
+    function: ast.FunctionDef | ast.AsyncFunctionDef,
+) -> dict[str, list[ast.expr]]:
+    result: dict[str, list[ast.expr]] = {}
+    for node in ast.walk(function):
+        if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef)) and node is not function:
+            continue
+        if isinstance(node, ast.Assign):
+            for target in node.targets:
+                if isinstance(target, ast.Name):
+                    result.setdefault(target.id, []).append(node.value)
+        elif isinstance(node, ast.AnnAssign) and isinstance(node.target, ast.Name) and node.value:
+            result.setdefault(node.target.id, []).append(node.value)
+    return result
+
+
+def _definition_nodes(tree: ast.Module) -> dict[str, ast.FunctionDef | ast.AsyncFunctionDef]:
+    return {
+        node.name: node
+        for node in tree.body
+        if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef))
+    }
+
+
+def _dotted(node: ast.expr) -> str:
+    if isinstance(node, ast.Name):
+        return node.id
+    if isinstance(node, ast.Attribute):
+        return f"{_dotted(node.value)}.{node.attr}"
+    return "<dynamic>"
+
+
+def _call_name(node: ast.expr, imports: dict[str, _Import]) -> str:
+    if isinstance(node, ast.Name):
+        entry = imports.get(node.id)
+        if entry is None:
+            return node.id
+        if entry.name is None:
+            return entry.module
+        return f"{entry.module}.{entry.name}"
+    if isinstance(node, ast.Attribute):
+        base = node.value
+        if isinstance(base, ast.Name):
+            entry = imports.get(base.id)
+            if entry is not None:
+                root = entry.module if entry.name is None else f"{entry.module}.{entry.name}"
+            else:
+                root = base.id
+            return f"{root}.{node.attr}"
+        return f"{_dotted(base)}.{node.attr}"
+    return _dotted(node)
+
+
+def _enclosing_function(
+    tree: ast.Module, lineno: int
+) -> ast.FunctionDef | ast.AsyncFunctionDef | None:
+    candidates = [
+        node
+        for node in ast.walk(tree)
+        if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef))
+        and node.lineno <= lineno <= (node.end_lineno or node.lineno)
+    ]
+    if not candidates:
+        return None
+    return max(candidates, key=lambda node: node.lineno)
+
+
+def _enclosing_class(tree: ast.Module, lineno: int) -> ast.ClassDef | None:
+    candidates = [
+        node
+        for node in ast.walk(tree)
+        if isinstance(node, ast.ClassDef)
+        and node.lineno <= lineno <= (node.end_lineno or node.lineno)
+    ]
+    if not candidates:
+        return None
+    return max(candidates, key=lambda node: node.lineno)
+
+
+# --------------------------------------------------------------------------- #
+# 结构证明：加引号 identifier helper / ISO producer
+# --------------------------------------------------------------------------- #
+def _flatten_add(node: ast.expr) -> list[ast.expr] | None:
+    if isinstance(node, ast.BinOp) and isinstance(node.op, ast.Add):
+        left = _flatten_add(node.left)
+        right = _flatten_add(node.right)
+        if left is None or right is None:
+            return None
+        return left + right
+    return [node]
+
+
+def _quote_literal(node: ast.expr) -> str | None:
+    if isinstance(node, ast.Constant) and isinstance(node.value, str) and node.value in {'"', "'"}:
+        return node.value
+    return None
+
+
+def _is_doubling_replace(node: ast.expr) -> bool:
+    if not isinstance(node, ast.Call) or not isinstance(node.func, ast.Attribute):
+        return False
+    if node.func.attr != "replace" or len(node.args) != 2 or node.keywords:
+        return False
+    first, second = node.args
+    if not (isinstance(first, ast.Constant) and isinstance(second, ast.Constant)):
+        return False
+    quote, replacement = first.value, second.value
+    return (
+        isinstance(quote, str)
+        and quote in {'"', "'"}
+        and isinstance(replacement, str)
+        and replacement == quote * 2
+    )
+
+
+def _is_quote_body(node: ast.expr) -> bool:
+    parts = _flatten_add(node)
+    if parts is None or len(parts) != 3:
+        return False
+    first = _quote_literal(parts[0])
+    same = _quote_literal(parts[2])
+    return first is not None and first == same and _is_doubling_replace(parts[1])
+
+
+def _quoted_identifier_helpers(tree: ast.Module) -> dict[str, str]:
+    """结构证明：return '"' + name.replace('"', '""') + '"'。"""
+    helpers: dict[str, str] = {}
+    rebound = {name for name, values in _raw_assignments(tree).items() if len(values) > 1}
+    for node in tree.body:
+        if not isinstance(node, ast.FunctionDef) or node.name in rebound:
+            continue
+        returns = [item for item in ast.walk(node) if isinstance(item, ast.Return)]
+        if len(returns) != 1 or returns[0].value is None:
+            continue
+        if _is_quote_body(returns[0].value):
+            helpers[node.name] = f"identifier_quoted:{node.name}:quote+replace(doubling)+quote"
+    return helpers
+
+
+def _iso_producers(tree: ast.Module) -> dict[str, str]:
+    """结构证明：函数所有 return 只能是 None / *.isoformat() / 另一个 ISO producer。"""
+    functions = _definition_nodes(tree)
+    result: dict[str, str] = {}
+    cache: dict[str, bool] = {}
+
+    def is_producer(name: str, stack: tuple[str, ...]) -> bool:
+        if name in cache:
+            return cache[name]
+        if name in stack or name not in functions:
+            return False
+        function = functions[name]
+        returns = [node for node in ast.walk(function) if isinstance(node, ast.Return)]
+        if not returns:
+            return False
+        for item in returns:
+            value = item.value
+            if value is None or (isinstance(value, ast.Constant) and value.value is None):
+                continue
+            if isinstance(value, ast.Call):
+                if isinstance(value.func, ast.Attribute) and value.func.attr == "isoformat":
+                    continue
+                if isinstance(value.func, ast.Name) and is_producer(value.func.id, stack + (name,)):
+                    continue
+            return False
+        cache[name] = True
+        return True
+
+    for name in functions:
+        if is_producer(name, ()):
+            result[name] = f"iso_producer:{name}:all returns None or isoformat()"
+    return result
+
+
+def _function_iso_producer(
+    function: ast.FunctionDef | ast.AsyncFunctionDef,
+    scope: _Scope,
+    stack: tuple[int, ...] = (),
+) -> bool:
+    """结构证明：任意（含类方法）函数只返回 None / isoformat() / ISO producer。"""
+    if id(function) in scope.iso_cache:
+        return scope.iso_cache[id(function)]
+    if id(function) in stack:
+        return False
+    returns = [node for node in ast.walk(function) if isinstance(node, ast.Return)]
+    if not returns:
+        return False
+    for item in returns:
+        value = item.value
+        if value is None or (isinstance(value, ast.Constant) and value.value is None):
+            continue
+        if isinstance(value, ast.Call):
+            if isinstance(value.func, ast.Attribute) and value.func.attr == "isoformat":
+                continue
+            if isinstance(value.func, ast.Name) and value.func.id in scope.iso:
+                continue
+            if isinstance(value.func, ast.Attribute):
+                klass = _receiver_class(value.func.value, scope, function, frozenset())
+                target = _find_method(scope, klass, value.func.attr) if klass else None
+                if target is not None and _function_iso_producer(
+                    target, scope, stack + (id(function),)
+                ):
+                    continue
+            if (
+                isinstance(value.func, ast.Name)
+                and value.func.id in scope.functions
+                and _function_iso_producer(
+                    scope.functions[value.func.id], scope, stack + (id(function),)
+                )
+            ):
+                continue
+            return False
+    scope.iso_cache[id(function)] = True
+    return True
+
+
+@dataclass
+class _Scope:
+    module: str
+    tree: ast.Module
+    consts: dict[str, object]
+    quoted: dict[str, str]
+    iso: dict[str, str]
+    functions: dict[str, ast.FunctionDef | ast.AsyncFunctionDef]
+    classes: dict[str, ast.ClassDef]
+    imports: dict[str, _Import]
+    iso_cache: dict[int, bool] = field(default_factory=dict)
+
+    @classmethod
+    def build(cls, tree: ast.Module, module: str) -> _Scope:
+        return cls(
+            module=module,
+            tree=tree,
+            consts=_module_constants(tree),
+            quoted=_quoted_identifier_helpers(tree),
+            iso=_iso_producers(tree),
+            functions=_definition_nodes(tree),
+            classes={node.name: node for node in tree.body if isinstance(node, ast.ClassDef)},
+            imports=_imports(tree),
+        )
+
+
+# --------------------------------------------------------------------------- #
+# SQL/URI 表达式解析
+# --------------------------------------------------------------------------- #
+def _dedupe(items: Iterable[str]) -> list[str]:
+    result: list[str] = []
+    for item in items:
+        if item not in result:
+            result.append(item)
+    return result
+
+
+def _concat_candidates(left: list[str], right: list[str], limit: int) -> list[str] | None:
+    if not left or not right:
+        return None
+    return _dedupe([first + second for first in left for second in right])[:limit]
+
+
+def _hole_patterns(
+    node: ast.expr,
+    scope: _Scope,
+    owner: ast.FunctionDef | ast.AsyncFunctionDef | None,
+    *,
+    depth: int = 0,
+    bound: frozenset[str] = frozenset(),
+    drop_none: bool = False,
+) -> list[str]:
+    """把一个值洞解析成 pattern 片段（含洞标记）。"""
+    if depth > 8:
+        return [_UNKNOWN]
+    if isinstance(node, ast.Constant):
+        value = node.value
+        if isinstance(value, (str, int, float)) and not isinstance(value, bool):
+            return [str(value)]
+        if value is None and drop_none:
+            return []
+        return [_UNKNOWN]
+    if isinstance(node, ast.Call):
+        func = node.func
+        if isinstance(func, ast.Name) and func.id in scope.quoted:
+            if len(node.args) == 1 and not node.keywords:
+                return [_QID]
+            return [_UNKNOWN]
+        if isinstance(func, ast.Attribute) and func.attr == "isoformat" and not node.args:
+            return [_ISO]
+        if isinstance(func, ast.Name) and func.id in scope.iso:
+            return [_ISO]
+        if isinstance(func, ast.Attribute):
+            klass = _receiver_class(func.value, scope, owner, bound)
+            method = _find_method(scope, klass, func.attr) if klass else None
+            if method is not None and _function_iso_producer(method, scope):
+                return [_ISO]
+        resolved = _resolve_patterns(node, scope, owner, depth=depth + 1, bound=bound)
+        if resolved:
+            return resolved
+        return [_UNKNOWN]
+    if isinstance(node, ast.IfExp):
+        return _dedupe(
+            _hole_patterns(
+                node.body, scope, owner, depth=depth + 1, bound=bound, drop_none=drop_none
+            )
+            + _hole_patterns(
+                node.orelse, scope, owner, depth=depth + 1, bound=bound, drop_none=drop_none
+            )
+        )
+    if isinstance(node, ast.Name):
+        if node.id in bound:
+            return [_UNKNOWN]
+        local = _local_assignments(owner) if owner is not None else {}
+        values = local.get(node.id)
+        if values:
+            result: list[str] = []
+            for value in values:
+                result.extend(
+                    _hole_patterns(
+                        value, scope, owner, depth=depth + 1, bound=bound, drop_none=drop_none
+                    )
+                )
+            return _dedupe(result)
+        if node.id in scope.consts and isinstance(scope.consts[node.id], str):
+            return [scope.consts[node.id]]
+        actuals = _parameter_hole_actuals(node.id, scope, owner)
+        if actuals is not None:
+            return _dedupe(actuals)
+        return [_UNKNOWN]
+    if isinstance(node, (ast.JoinedStr, ast.BinOp)):
+        resolved = _resolve_patterns(node, scope, owner, depth=depth + 1, bound=bound)
+        return resolved if resolved else [_UNKNOWN]
+    return [_UNKNOWN]
+
+
+def _parameter_hole_actuals(
+    name: str,
+    scope: _Scope,
+    owner: ast.FunctionDef | ast.AsyncFunctionDef | None,
+) -> list[str] | None:
+    """函数参数的实参洞：只接受文件内全部调用点可解析的值。"""
+    if not isinstance(owner, (ast.FunctionDef, ast.AsyncFunctionDef)):
+        return None
+    positional = [arg.arg for arg in owner.args.posonlyargs] + [arg.arg for arg in owner.args.args]
+    if name not in positional or owner.args.vararg or owner.args.kwarg:
+        return None
+    index = positional.index(name)
+    is_method = bool(positional) and positional[0] in {"self", "cls"}
+    positional_index = index - 1 if is_method else index
+    if positional_index < 0:
+        return None
+    calls = _calls_to_function(scope, owner.name, is_method=is_method)
+    if not calls:
+        return None
+    result: list[str] = []
+    rejects_none = _function_rejects_none(owner, name)
+    for call, caller in calls:
+        if call.keywords or any(isinstance(arg, ast.Starred) for arg in call.args):
+            return None
+        if positional_index >= len(call.args):
+            return None
+        actual = call.args[positional_index]
+        if rejects_none and isinstance(actual, ast.Constant) and actual.value is None:
+            # 该调用点传入 None，但函数在入口就 if <param> is None: return，
+            # 永远到不了 SQL sink；不能把它当成未知 SQL 洞。
+            continue
+        result.extend(_hole_patterns(actual, scope, caller, drop_none=rejects_none))
+    return _dedupe(result)
+
+
+def _function_rejects_none(
+    function: ast.FunctionDef | ast.AsyncFunctionDef, parameter: str
+) -> bool:
+    for statement in function.body:
+        if not isinstance(statement, ast.If):
+            continue
+        test = statement.test
+        if not (
+            isinstance(test, ast.Compare)
+            and isinstance(test.left, ast.Name)
+            and test.left.id == parameter
+            and len(test.ops) == 1
+            and isinstance(test.ops[0], ast.Is)
+            and len(test.comparators) == 1
+            and isinstance(test.comparators[0], ast.Constant)
+            and test.comparators[0].value is None
+        ):
+            continue
+        if any(isinstance(node, ast.Return) for node in ast.walk(statement)):
+            return True
+    return False
+
+
+def _calls_to_function(
+    scope: _Scope, name: str, *, is_method: bool
+) -> list[tuple[ast.Call, ast.FunctionDef | ast.AsyncFunctionDef | None]]:
+    calls: list[tuple[ast.Call, ast.FunctionDef | ast.AsyncFunctionDef | None]] = []
+    for node in ast.walk(scope.tree):
+        if not isinstance(node, ast.Call):
+            continue
+        if is_method:
+            if not (isinstance(node.func, ast.Attribute) and node.func.attr == name):
+                continue
+        elif not (isinstance(node.func, ast.Name) and node.func.id == name):
+            continue
+        calls.append((node, _enclosing_function(scope.tree, node.lineno)))
+    return calls
+
+
+def _receiver_class(
+    node: ast.expr,
+    scope: _Scope,
+    owner: ast.FunctionDef | ast.AsyncFunctionDef | None,
+    bound: frozenset[str] = frozenset(),
+) -> str | None:
+    if isinstance(node, ast.Name):
+        if node.id in {"self", "cls"}:
+            klass = _enclosing_class(scope.tree, getattr(owner, "lineno", 0) or 0)
+            return klass.name if klass else None
+        if node.id in bound:
+            return None
+        local = _local_assignments(owner) if owner is not None else {}
+        values = local.get(node.id)
+        if values:
+            classes = {_instance_class(value, scope, owner, bound | {node.id}) for value in values}
+            classes.discard(None)
+            return next(iter(classes)) if len(classes) == 1 else None
+        if isinstance(owner, (ast.FunctionDef, ast.AsyncFunctionDef)):
+            for argument in owner.args.args:
+                if argument.arg == node.id:
+                    annotation = argument.annotation
+                    if isinstance(annotation, ast.Name) and annotation.id in scope.classes:
+                        return annotation.id
+                    return None
+    return _instance_class(node, scope, owner, bound)
+
+
+def _instance_class(
+    node: ast.expr,
+    scope: _Scope,
+    owner: ast.FunctionDef | ast.AsyncFunctionDef | None,
+    bound: frozenset[str] = frozenset(),
+) -> str | None:
+    if isinstance(node, ast.IfExp):
+        left = _instance_class(node.body, scope, owner, bound)
+        right = _instance_class(node.orelse, scope, owner, bound)
+        return left if left == right else None
+    if (
+        isinstance(node, ast.Call)
+        and isinstance(node.func, ast.Name)
+        and node.func.id in scope.classes
+    ):
+        return node.func.id
+    if isinstance(node, ast.Name) and node.id not in bound:
+        local = _local_assignments(owner) if owner is not None else {}
+        values = local.get(node.id)
+        if values:
+            classes = {_instance_class(value, scope, owner, bound | {node.id}) for value in values}
+            classes.discard(None)
+            return next(iter(classes)) if len(classes) == 1 else None
+    return None
+
+
+def _find_method(scope: _Scope, class_name: str | None, name: str) -> ast.FunctionDef | None:
+    klass = scope.classes.get(class_name or "")
+    if klass is None:
+        return None
+    matches = [
+        node for node in klass.body if isinstance(node, ast.FunctionDef) and node.name == name
+    ]
+    return matches[0] if len(matches) == 1 else None
+
+
+def _resolve_patterns(
+    node: ast.expr,
+    scope: _Scope,
+    owner: ast.FunctionDef | ast.AsyncFunctionDef | None,
+    *,
+    depth: int = 0,
+    bound: frozenset[str] = frozenset(),
+    candidates_limit: int = 8,
+) -> list[str] | None:
+    """把 SQL 表达式解析成候选 pattern；None 表示根表达式不可解析。"""
+    if depth > 10:
+        return None
+    if isinstance(node, ast.Constant):
+        return [node.value] if isinstance(node.value, str) else None
+    if isinstance(node, ast.Name):
+        if node.id in bound:
+            return None
+        local = _local_assignments(owner) if owner is not None else {}
+        values = local.get(node.id)
+        if values:
+            patterns: list[str] = []
+            for value in values:
+                resolved = _resolve_patterns(
+                    value, scope, owner, depth=depth + 1, bound=bound | {node.id}
+                )
+                if resolved is None:
+                    return None
+                patterns.extend(resolved)
+            return _dedupe(patterns)[:candidates_limit]
+        if node.id in scope.consts and isinstance(scope.consts[node.id], str):
+            return [scope.consts[node.id]]
+        return None
+    if isinstance(node, ast.JoinedStr):
+        patterns = [""]
+        for value in node.values:
+            if isinstance(value, ast.Constant) and isinstance(value.value, str):
+                parts = [value.value]
+            elif isinstance(value, ast.FormattedValue):
+                if value.format_spec is not None or value.conversion not in {-1, None}:
+                    parts = [_UNKNOWN]
+                else:
+                    parts = _hole_patterns(value.value, scope, owner, depth=depth + 1, bound=bound)
+            else:
+                parts = [_UNKNOWN]
+            patterns = _concat_candidates(patterns, parts, candidates_limit)
+            if patterns is None:
+                return None
+        return patterns
+    if isinstance(node, ast.BinOp) and isinstance(node.op, ast.Add):
+        left = _resolve_patterns(node.left, scope, owner, depth=depth + 1, bound=bound)
+        right = _resolve_patterns(node.right, scope, owner, depth=depth + 1, bound=bound)
+        if left is None or right is None:
+            return None
+        return _concat_candidates(left, right, candidates_limit)
+    if isinstance(node, ast.IfExp):
+        left = _resolve_patterns(node.body, scope, owner, depth=depth + 1, bound=bound)
+        right = _resolve_patterns(node.orelse, scope, owner, depth=depth + 1, bound=bound)
+        if left is None or right is None:
+            return None
+        return _dedupe(left + right)[:candidates_limit]
+    if isinstance(node, ast.Call):
+        func = node.func
+        if isinstance(func, ast.Name) and func.id in scope.quoted:
+            if len(node.args) == 1 and not node.keywords:
+                return [_QID]
+            return None
+        if isinstance(func, ast.Attribute) and func.attr == "replace":
+            base = _resolve_patterns(func.value, scope, owner, depth=depth + 1, bound=bound)
+            if (
+                len(node.args) == 2
+                and not node.keywords
+                and len(base or []) == 1
+                and isinstance(node.args[0], ast.Constant)
+                and isinstance(node.args[1], ast.Constant)
+                and isinstance(node.args[0].value, str)
+                and isinstance(node.args[1].value, str)
+                and _UNKNOWN not in base[0]
+                and _QID not in base[0]
+            ):
+                return [base[0].replace(node.args[0].value, node.args[1].value)]
+            return None
+        if isinstance(func, ast.Attribute) and func.attr == "join":
+            separator = _resolve_patterns(func.value, scope, owner, depth=depth + 1)
+            if (
+                len(node.args) == 1
+                and not node.keywords
+                and len(separator or []) == 1
+                and _UNKNOWN not in separator[0]
+            ):
+                fragments = _resolve_list_fragments(
+                    node.args[0], scope, owner, depth=depth + 1, bound=bound
+                )
+                if fragments is not None:
+                    return [separator[0].join(fragments)]
+            return None
+        return None
+    return None
+
+
+def _resolve_list_fragments(
+    node: ast.expr,
+    scope: _Scope,
+    owner: ast.FunctionDef | ast.AsyncFunctionDef | None,
+    *,
+    depth: int = 0,
+    bound: frozenset[str] = frozenset(),
+) -> list[str] | None:
+    """把 ["COUNT(*)"] + [f"COUNT({_quoted(c)})" for c in cols] 解析成片段列表。"""
+    if depth > 6:
+        return None
+    if isinstance(node, ast.List):
+        fragments: list[str] = []
+        for element in node.elts:
+            resolved = _resolve_patterns(element, scope, owner, depth=depth + 1, bound=bound)
+            if resolved is None or len(resolved) != 1:
+                return None
+            fragments.append(resolved[0])
+        return fragments
+    if isinstance(node, ast.BinOp) and isinstance(node.op, ast.Add):
+        left = _resolve_list_fragments(node.left, scope, owner, depth=depth + 1, bound=bound)
+        right = _resolve_list_fragments(node.right, scope, owner, depth=depth + 1, bound=bound)
+        if left is None or right is None:
+            return None
+        return left + right
+    if isinstance(node, ast.ListComp) and len(node.generators) == 1:
+        generator = node.generators[0]
+        if generator.is_async or generator.ifs:
+            return None
+        targets = {
+            target.id for target in ast.walk(generator.target) if isinstance(target, ast.Name)
+        }
+        resolved = _resolve_patterns(node.elt, scope, owner, depth=depth + 1, bound=bound | targets)
+        if resolved is None or len(resolved) != 1:
+            return None
+        return [resolved[0]]
+    if isinstance(node, ast.Name):
+        local = _local_assignments(owner) if owner is not None else {}
+        values = local.get(node.id)
+        if values:
+            fragments: list[str] = []
+            for value in values:
+                resolved = _resolve_list_fragments(
+                    value, scope, owner, depth=depth + 1, bound=bound | {node.id}
+                )
+                if resolved is None:
+                    return None
+                fragments.extend(resolved)
+            return fragments
+    return None
+
+
+# --------------------------------------------------------------------------- #
+# SQLite 惰性只读属性
+# --------------------------------------------------------------------------- #
+def _uri_skeleton(
+    node: ast.expr,
+    scope: _Scope,
+    owner: ast.FunctionDef | ast.AsyncFunctionDef | None,
+) -> str | None:
+    """URI 字符串的骨架：动态段统一成 UNKNOWN，只保留字面分隔符。"""
+    if isinstance(node, ast.Constant):
+        return node.value if isinstance(node.value, str) else None
+    if isinstance(node, ast.JoinedStr):
+        parts: list[str] = []
+        for value in node.values:
+            if isinstance(value, ast.Constant) and isinstance(value.value, str):
+                parts.append(value.value)
+            elif isinstance(value, ast.FormattedValue) and value.format_spec is None:
+                if (
+                    isinstance(value.value, ast.Call)
+                    and isinstance(value.value.func, ast.Attribute)
+                    and value.value.func.attr == "as_uri"
+                ):
+                    parts.append("file:")
+                else:
+                    parts.append(_UNKNOWN)
+            else:
+                parts.append(_UNKNOWN)
+        return "".join(parts)
+    if isinstance(node, ast.BinOp) and isinstance(node.op, ast.Add):
+        left = _uri_skeleton(node.left, scope, owner)
+        right = _uri_skeleton(node.right, scope, owner)
+        if left is None or right is None:
+            return None
+        return left + right
+    if (
+        isinstance(node, ast.Call)
+        and isinstance(node.func, ast.Attribute)
+        and node.func.attr == "as_uri"
+    ):
+        return "file:"
+    return None
+
+
+def _sqlite_readonly_connect_kind(
+    node: ast.expr,
+    scope: _Scope,
+    owner: ast.FunctionDef | ast.AsyncFunctionDef | None,
+) -> tuple[str, str] | None:
+    """只认 sqlite3.connect(uri, uri=True) 且 URI 的 mode 恰为 ro。"""
+    if not isinstance(node, ast.Call) or not isinstance(node.func, ast.Attribute):
+        return None
+    if _call_name(node.func, scope.imports) != "sqlite3.connect":
+        return None
+    if not node.args or len(node.args) != 1:
+        return None
+    uri_keyword = None
+    for keyword in node.keywords:
+        if keyword.arg is None:
+            return None
+        if keyword.arg == "uri":
+            uri_keyword = keyword
+    if uri_keyword is None:
+        return None
+    if not (isinstance(uri_keyword.value, ast.Constant) and uri_keyword.value.value is True):
+        return None
+    skeleton = _uri_skeleton(node.args[0], scope, owner)
+    if skeleton is None or not skeleton.startswith("file:"):
+        return None
+    question = skeleton.find("?")
+    if question < 0:
+        return None
+    query = skeleton[question + 1 :]
+    if _UNKNOWN in query or "#" in query:
+        return None
+    parts = query.split("&")
+    mode_parts = [part for part in parts if part.startswith("mode=")]
+    if mode_parts != ["mode=ro"]:
+        return None
+    if any(part.startswith("mode") and part != "mode=ro" for part in parts if part):
+        return None
+    path_part = skeleton[:question]
+    dynamic = _UNKNOWN in path_part
+    evidence = "sqlite3.connect(uri=True) + file: URI + exactly one mode=ro" + (
+        "; dynamic path precedes the only query separator" if dynamic else ""
+    )
+    return ("sqlite_uri_mode_ro", evidence)
+
+
+def _readonly_connect_kind(
+    node: ast.expr,
+    scope: _Scope,
+    owner: ast.FunctionDef | ast.AsyncFunctionDef | None,
+) -> tuple[str, str] | None:
+    sqlite_kind = _sqlite_readonly_connect_kind(node, scope, owner)
+    if sqlite_kind:
+        return sqlite_kind
+    if (
+        isinstance(node, ast.Call)
+        and isinstance(node.func, ast.Attribute)
+        and _call_name(node.func, scope.imports) == "duckdb.connect"
+    ):
+        read_only = next((keyword for keyword in node.keywords if keyword.arg == "read_only"), None)
+        if (
+            read_only is not None
+            and isinstance(read_only.value, ast.Constant)
+            and read_only.value.value is True
+            and not any(keyword.arg is None for keyword in node.keywords)
+        ):
+            return ("duckdb_connect_read_only", "duckdb.connect(read_only=True)")
+    return None
+
+
+def _property_getters(klass: ast.ClassDef, name: str) -> list[ast.FunctionDef]:
+    return [
+        node
+        for node in klass.body
+        if isinstance(node, ast.FunctionDef)
+        and node.name == name
+        and any(
+            isinstance(decorator, ast.Name) and decorator.id == "property"
+            for decorator in node.decorator_list
+        )
+    ]
+
+
+def prove_sqlite_lazy_readonly(
+    tree: ast.Module,
+    *,
+    module: str,
+    class_name: str,
+    property_name: str,
+) -> Proof:
+    """证明惰性属性实际返回的连接是 mode=ro 主库连接；任何 fallback/重绑失败。"""
+    scope = _Scope.build(tree, module)
+    owner_name = f"{module}::{class_name}.{property_name}"
+    rejections: list[str] = []
+    evidence: list[str] = [
+        "lazy getter：唯一 Return 返回 self.<field>；field 的 non-None 赋值只在 getter 内",
+        "scope=primary_database_only：mode=ro 只保护主库，ATTACH/跨 schema 查询不在覆盖内",
+    ]
+    bindings: list[Binding] = []
+    klass = scope.classes.get(class_name)
+    if klass is None:
+        rejections.append(f"class {class_name} not found in {module}")
+        return Proof(
+            "sqlite_lazy_readonly",
+            STATUS_UNSUPPORTED,
+            (owner_name,),
+            (),
+            tuple(evidence),
+            tuple(rejections),
+            _PROOF_BOUNDARIES_COMMON,
+        )
+    getters = _property_getters(klass, property_name)
+    if len(getters) != 1:
+        rejections.append(f"expected exactly one @property {property_name}, got {len(getters)}")
+        return Proof(
+            "sqlite_lazy_readonly",
+            STATUS_UNSUPPORTED,
+            (owner_name,),
+            (),
+            tuple(evidence),
+            tuple(rejections),
+            _PROOF_BOUNDARIES_COMMON,
+        )
+    getter = getters[0]
+    for other in klass.body:
+        if isinstance(other, ast.FunctionDef) and any(
+            isinstance(decorator, ast.Attribute) and decorator.attr == "setter"
+            for decorator in other.decorator_list
+        ):
+            rejections.append(f"{property_name} has a setter; connection can be rebound")
+    returns = [node for node in ast.walk(getter) if isinstance(node, ast.Return)]
+    if len(returns) != 1 or returns[0].value is None:
+        rejections.append(f"getter has {len(returns)} returns; exactly one value return required")
+    if not getter.body or not isinstance(getter.body[-1], ast.Return):
+        rejections.append("getter does not end in Return (implicit None path)")
+    field_name = ""
+    if (
+        len(returns) == 1
+        and isinstance(returns[0].value, ast.Attribute)
+        and isinstance(returns[0].value.value, ast.Name)
+        and returns[0].value.value.id == "self"
+    ):
+        field_name = returns[0].value.attr
+    else:
+        rejections.append("getter does not return self.<field>")
+    if any(isinstance(node, ast.ExceptHandler) for node in ast.walk(getter)):
+        rejections.append("getter has except handler (unproven fallback shape)")
+    connect_calls: list[ast.Call] = []
+    if field_name:
+        for function in [node for node in klass.body if isinstance(node, ast.FunctionDef)]:
+            for node in ast.walk(function):
+                if isinstance(node, (ast.Assign, ast.AnnAssign)):
+                    targets = node.targets if isinstance(node, ast.Assign) else [node.target]
+                    value = node.value
+                    for target in targets:
+                        if not (
+                            isinstance(target, ast.Attribute)
+                            and isinstance(target.value, ast.Name)
+                            and target.value.id == "self"
+                            and target.attr == field_name
+                        ):
+                            continue
+                        if isinstance(value, ast.Constant) and value.value is None:
+                            continue
+                        kind = _readonly_connect_kind(value, scope, function)
+                        if kind is None:
+                            rejections.append(
+                                f"line {node.lineno}: non-None assignment to self.{field_name} "
+                                "is not a proven readonly connection"
+                            )
+                        else:
+                            evidence.append(f"line {node.lineno}: {kind[1]}")
+                            if function is getter:
+                                connect_calls.append(value)  # type: ignore[arg-type]
+                elif isinstance(node, ast.AugAssign) and isinstance(node.target, ast.Attribute):
+                    if isinstance(node.target.value, ast.Name) and node.target.attr == field_name:
+                        rejections.append(f"line {node.lineno}: AugAssign to self.{field_name}")
+        for node in ast.walk(tree):
+            if (
+                isinstance(node, ast.Attribute)
+                and node.attr == field_name
+                and isinstance(node.value, ast.Name)
+                and node.value.id != "self"
+                and isinstance(node.ctx, ast.Store)
+            ):
+                rejections.append(f"line {node.lineno}: {field_name} rebound outside the class")
+            if (
+                isinstance(node, ast.Call)
+                and isinstance(node.func, ast.Name)
+                and node.func.id == "setattr"
+                and len(node.args) >= 2
+                and isinstance(node.args[1], ast.Constant)
+                and node.args[1].value == field_name
+            ):
+                rejections.append(f"line {node.lineno}: setattr rebinding {field_name}")
+    if not connect_calls:
+        rejections.append("no proven readonly connect in getter")
+    for call in connect_calls:
+        kind = _sqlite_readonly_connect_kind(call, scope, getter)
+        if kind is None:
+            continue
+        bindings.append(
+            Binding(
+                callee="sqlite3.connect",
+                callee_line=call.lineno,
+                parameter="uri",
+                parameter_owner=f"{owner_name}",
+                caller_line=getter.lineno,
+                via=(owner_name,),
+                sql=SqlFact(
+                    kind=kind[0],
+                    statements=1,
+                    main_only=True,
+                    text_preview=kind[1],
+                    evidence=kind[1],
+                ),
+            )
+        )
+    status = STATUS_UNSUPPORTED if rejections else STATUS_PROVEN
+    return Proof(
+        "sqlite_lazy_readonly",
+        status,
+        (owner_name,),
+        tuple(bindings),
+        tuple(evidence),
+        tuple(rejections),
+        _PROOF_BOUNDARIES_COMMON
+        + (
+            "dynamic path 段被当作文件路径：若它含 URI 查询分隔符，mode 事实失效；"
+            "本证明只接受唯一一个 '?' 且 query 恰为 mode=ro",
+            "未证明该属性只被本模块使用；外部赋值/反射 setattr 只按字面与 setattr 检查",
+        ),
+    )
+
+
+# --------------------------------------------------------------------------- #
+# _cursor：严格 SELECT / 只读 PRAGMA 参数证明
+# --------------------------------------------------------------------------- #
+def _owner_name(
+    module: str,
+    klass: ast.ClassDef | None,
+    function: ast.AST | None,
+) -> str:
+    parts: list[str] = []
+    if klass is not None:
+        parts.append(klass.name)
+    if isinstance(function, (ast.FunctionDef, ast.AsyncFunctionDef)):
+        parts.append(function.name)
+    suffix = ".".join(parts)
+    return f"{module}::{suffix}" if suffix else module
+
+
+def _parents(tree: ast.Module) -> dict[int, ast.AST]:
+    parents: dict[int, ast.AST] = {}
+    for node in ast.walk(tree):
+        for child in ast.iter_child_nodes(node):
+            parents[id(child)] = node
+    return parents
+
+
+def _method_param(function: ast.FunctionDef) -> str | None:
+    arguments = list(function.args.posonlyargs) + list(function.args.args)
+    if arguments and arguments[0].arg in {"self", "cls"}:
+        arguments = arguments[1:]
+    if len(arguments) != 1 or function.args.vararg or function.args.kwarg:
+        return None
+    return arguments[0].arg
+
+
+def _sql_chain_methods(
+    scope: _Scope, klass: ast.ClassDef
+) -> tuple[dict[str, tuple[ast.FunctionDef, str, str]], list[str]]:
+    """结构发现：参数流向 *.execute() 的终结点，以及 self.<m>(param) 转发链。"""
+    rejections: list[str] = []
+    parents = _parents(scope.tree)
+    methods = {node.name: node for node in klass.body if isinstance(node, ast.FunctionDef)}
+    terminal: set[str] = set()
+    edges: dict[str, set[str]] = {}
+    receivers: dict[str, list[ast.expr]] = {}
+    for name, function in methods.items():
+        param = _method_param(function)
+        if param is None:
+            continue
+        uses = [
+            node
+            for node in ast.walk(function)
+            if isinstance(node, ast.Name)
+            and node.id == param
+            and not any(
+                isinstance(parent, (ast.FunctionDef, ast.AsyncFunctionDef))
+                and parent is not function
+                for parent in [parents.get(id(node))]
+                if parent is not None
+            )
+        ]
+        if not uses:
+            continue
+        is_terminal = False
+        forwarded: set[str] = set()
+        bad = False
+        for node in uses:
+            parent = parents.get(id(node))
+            if not isinstance(parent, ast.Call):
+                bad = True
+                break
+            if not isinstance(parent.func, ast.Attribute):
+                bad = True
+                break
+            attr = parent.func.attr
+            if attr in {"executemany", "executescript"}:
+                rejections.append(f"{name}: uses {attr} (multi-statement/parameterized sink)")
+                bad = True
+                break
+            if attr == "execute" and parent.args and parent.args[0] is node:
+                is_terminal = True
+                receivers.setdefault(name, []).append(parent.func.value)
+                continue
+            if attr in methods and len(parent.args) == 1 and not parent.keywords:
+                forwarded.add(attr)
+                continue
+            bad = True
+            break
+        if bad:
+            continue
+        if is_terminal and not forwarded:
+            terminal.add(name)
+        elif forwarded and not is_terminal:
+            edges[name] = forwarded
+    changed = True
+    while changed:
+        changed = False
+        for name, targets in edges.items():
+            if name not in terminal and targets & terminal:
+                terminal.add(name)
+                changed = True
+    chain: dict[str, tuple[ast.FunctionDef, str, str]] = {}
+    for name, targets in edges.items():
+        if name in terminal:
+            resolved = sorted(target for target in targets if target in terminal)
+            if len(resolved) != 1:
+                rejections.append(f"{name}: forwards to multiple sinks {sorted(targets)}")
+                continue
+            chain[name] = (methods[name], _method_param(methods[name]) or "", resolved[0])
+    for name in terminal:
+        chain[name] = (methods[name], _method_param(methods[name]) or "", "")
+    return chain, rejections
+
+
+def prove_strict_select_cursor(
+    tree: ast.Module,
+    *,
+    module: str,
+    class_name: str,
+    method_name: str = "_cursor",
+    connection_property: str = "sqlite",
+) -> Proof:
+    """沿真实类内转发链收集 _cursor 的实际 SQL 参数并分类。"""
+    scope = _Scope.build(tree, module)
+    owner_name = f"{module}::{class_name}.{method_name}"
+    rejections: list[str] = []
+    evidence: list[str] = [
+        "collect call sites：_cursor 及其文件内转发方法（self.row/rows/scalar）的全部实际参数",
+        "每个实际参数必须解析为单条 SELECT 或只读 PRAGMA，且只引用主 schema；未知/多值/ATTACH 全拒绝",
+    ]
+    bindings: list[Binding] = []
+    klass = scope.classes.get(class_name)
+    if klass is None:
+        rejections.append(f"class {class_name} not found in {module}")
+        return Proof(
+            "cursor_strict_select",
+            STATUS_UNSUPPORTED,
+            (owner_name,),
+            (),
+            tuple(evidence),
+            tuple(rejections),
+            _PROOF_BOUNDARIES_COMMON,
+        )
+    chain, chain_rejections = _sql_chain_methods(scope, klass)
+    rejections.extend(chain_rejections)
+    if method_name not in chain or chain[method_name][2]:
+        rejections.append(f"{method_name} is not a terminal execute() sink")
+    cursor_param = chain.get(method_name, (None, "", ""))[1]
+    parents = _parents(scope.tree)
+    call_count = 0
+    for node in ast.walk(tree):
+        if not isinstance(node, ast.Call) or not isinstance(node.func, ast.Attribute):
+            continue
+        name = node.func.attr
+        if name not in chain:
+            continue
+        receiver_class = _receiver_class(
+            node.func.value, scope, _enclosing_function(tree, node.lineno)
+        )
+        if receiver_class != class_name:
+            rejections.append(
+                f"line {node.lineno}: {name}() receiver not proven to be {class_name} "
+                f"(got {receiver_class or 'unknown'})"
+            )
+            continue
+        if len(node.args) != 1 or node.keywords or isinstance(node.args[0], ast.Starred):
+            rejections.append(
+                f"line {node.lineno}: {name}() takes exactly one positional SQL arg here"
+            )
+            continue
+        function, parameter, _target = chain[name]
+        caller = _enclosing_function(tree, node.lineno)
+        if (
+            caller is not None
+            and caller.name in chain
+            and isinstance(node.args[0], ast.Name)
+            and node.args[0].id == chain[caller.name][1]
+        ):
+            # 类内转发边（self.row(sql) -> self._cursor(sql)）已由外层真实
+            # 调用点覆盖；这里再记一次既重复又把参数误判成未知。
+            continue
+        patterns = _resolve_patterns(node.args[0], scope, caller)
+        if patterns is None:
+            rejections.append(f"line {node.lineno}: SQL argument of {name}() is not resolvable")
+            continue
+        if len(patterns) > 4:
+            rejections.append(
+                f"line {node.lineno}: {name}() has {len(patterns)} candidate SQL values"
+            )
+            continue
+        for pattern in patterns:
+            fact = _classify_pattern(pattern)
+            caller_owner = _owner_name(module, _enclosing_class(tree, node.lineno), caller)
+            allowed = fact.kind in {"select", "readonly_pragma"}
+            if not allowed:
+                rejections.append(
+                    f"line {node.lineno}: {name}() SQL kind={fact.kind} "
+                    f"({fact.evidence}) is not strict SELECT/readonly PRAGMA"
+                )
+                continue
+            if fact.statements != 1:
+                rejections.append(
+                    f"line {node.lineno}: {name}() passes {fact.statements} statements"
+                )
+                continue
+            if not fact.main_only:
+                rejections.append(
+                    f"line {node.lineno}: {name}() SQL may target a non-main schema "
+                    "(mode=ro protects the primary database only)"
+                )
+                continue
+            if _QID in pattern:
+                evidence.append(
+                    f"line {node.lineno}: {name}() identifier hole comes from a structurally "
+                    "proven quoting helper (quote + doubled embedded quotes)"
+                )
+            if _ISO in pattern:
+                evidence.append(
+                    f"line {node.lineno}: {name}() value hole comes from isoformat()/"
+                    "structurally proven ISO producer"
+                )
+            bindings.append(
+                Binding(
+                    callee=f"{module}::{class_name}.{name}",
+                    callee_line=function.lineno,
+                    parameter=parameter,
+                    parameter_owner=f"{owner_name}.{cursor_param}",
+                    caller_line=node.lineno,
+                    via=(caller_owner, f"self.{name}" if name != method_name else name),
+                    sql=fact,
+                )
+            )
+            call_count += 1
+    if call_count == 0:
+        rejections.append("no proven SQL argument reached the cursor sink")
+    # 方法作为值传递 / 反射访问 / 重绑：都不能声称覆盖全部调用点。
+    for node in ast.walk(tree):
+        if isinstance(node, ast.Attribute) and node.attr in chain:
+            parent = parents.get(id(node))
+            if not (isinstance(parent, ast.Call) and parent.func is node):
+                rejections.append(
+                    f"line {node.lineno}: {node.attr} passed as a value (call sites not enumerable)"
+                )
+        if (
+            isinstance(node, ast.Call)
+            and isinstance(node.func, ast.Name)
+            and node.func.id == "getattr"
+            and len(node.args) >= 2
+            and isinstance(node.args[1], ast.Constant)
+            and node.args[1].value in chain
+        ):
+            rejections.append(
+                f"line {node.lineno}: getattr resolves {node.args[1].value} dynamically"
+            )
+        if (
+            isinstance(node, ast.Attribute)
+            and node.attr in chain
+            and isinstance(node.ctx, ast.Store)
+        ):
+            rejections.append(f"line {node.lineno}: {node.attr} rebound")
+        if (
+            isinstance(node, ast.Attribute)
+            and node.attr == connection_property
+            and isinstance(node.ctx, ast.Store)
+        ):
+            rejections.append(
+                f"line {node.lineno}: {connection_property} property/attribute rebound"
+            )
+    lazy = prove_sqlite_lazy_readonly(
+        tree, module=module, class_name=class_name, property_name=connection_property
+    )
+    if lazy.ok:
+        evidence.extend(lazy.evidence)
+        evidence.append(f"sqlite receiver: {lazy.owners[0]}")
+    else:
+        rejections.append(
+            f"sqlite receiver property {connection_property} is not proven read-only: "
+            + "; ".join(lazy.rejections)
+        )
+    receivers = {
+        ast.unparse(receiver)
+        for _function, _param, _target in chain.values()
+        for receiver in _execute_receivers(_function)
+    }
+    for receiver in sorted(receivers):
+        if receiver == f"self.{connection_property}":
+            continue
+        evidence.append(
+            f"receiver {receiver}: 只读来源未由本模块证明（caller-owned），"
+            "但 SQL 参数本身被证明为 strict SELECT/readonly PRAGMA，语句级不写库"
+        )
+    duck_owner = f"{module}::{class_name}.__init__.duck"
+    evidence.append(
+        f"duck 连接 owner {duck_owner} 由调用方提供；duckdb.read_connection 的"
+        "定义审计单独给出（见 duckdb_read_connection proof，含 RW fallback）"
+    )
+    status = STATUS_UNSUPPORTED if rejections else STATUS_PROVEN
+    return Proof(
+        "cursor_strict_select",
+        status,
+        (owner_name, *lazy.owners),
+        tuple(bindings),
+        tuple(evidence),
+        tuple(rejections),
+        _PROOF_BOUNDARIES_COMMON
+        + (
+            "文件内调用点闭包：公共转发方法（row/rows/scalar）若被模块外以未知 SQL 调用，"
+            "本证明不覆盖；调用方必须把该边界传播出去",
+            "DuckDB 分支的连接由 caller 传入，未证明 read_only；只证明 SQL 语句形状",
+        ),
+    )
+
+
+def _execute_receivers(function: ast.FunctionDef) -> list[ast.expr]:
+    receivers: list[ast.expr] = []
+    for node in ast.walk(function):
+        if (
+            isinstance(node, ast.Call)
+            and isinstance(node.func, ast.Attribute)
+            and node.func.attr == "execute"
+        ):
+            receivers.append(node.func.value)
+    return receivers
+
+
+# --------------------------------------------------------------------------- #
+# DuckDBStore.read_connection 的真实定义审计（名字/yield 不算证据）
+# --------------------------------------------------------------------------- #
+def prove_duckdb_read_connection(
+    caller_tree: ast.Module,
+    *,
+    caller_module: str,
+    project_root: Path,
+    class_name: str = "DuckDBStore",
+    method_name: str = "read_connection",
+) -> Proof:
+    """审计字面 import 的真实定义；connect 的 read_only 不是字面 True 就不算只读。"""
+    caller_scope = _Scope.build(caller_tree, caller_module)
+    module_name = "app.core.storage.duckdb_store"
+    imported = any(
+        entry.module == module_name and entry.name == class_name
+        for entry in caller_scope.imports.values()
+    )
+    owners = (f"{module_name}::{class_name}.{method_name}",)
+    rejections: list[str] = []
+    evidence: list[str] = []
+    bindings: list[Binding] = []
+    if not imported:
+        rejections.append(f"caller has no literal 'from {module_name} import {class_name}'")
+        return Proof(
+            "duckdb_read_connection",
+            STATUS_UNSUPPORTED,
+            owners,
+            (),
+            (),
+            tuple(rejections),
+            _PROOF_BOUNDARIES_COMMON,
+        )
+    module_path = project_root.joinpath(*module_name.split(".")).with_suffix(".py")
+    if not module_path.is_file():
+        rejections.append(f"real module source not found: {module_path}")
+        return Proof(
+            "duckdb_read_connection",
+            STATUS_UNSUPPORTED,
+            owners,
+            (),
+            (),
+            tuple(rejections),
+            _PROOF_BOUNDARIES_COMMON,
+        )
+    try:
+        target_tree = ast.parse(module_path.read_text(encoding="utf-8"))
+    except (OSError, SyntaxError) as error:
+        rejections.append(f"cannot parse {module_path}: {error}")
+        return Proof(
+            "duckdb_read_connection",
+            STATUS_UNSUPPORTED,
+            owners,
+            (),
+            (),
+            tuple(rejections),
+            _PROOF_BOUNDARIES_COMMON,
+        )
+    target_scope = _Scope.build(target_tree, module_name)
+    klass = target_scope.classes.get(class_name)
+    method = _find_method(target_scope, class_name, method_name)
+    if klass is None or method is None:
+        rejections.append(f"{class_name}.{method_name} not found in real module source")
+        return Proof(
+            "duckdb_read_connection",
+            STATUS_UNSUPPORTED,
+            owners,
+            (),
+            (),
+            tuple(rejections),
+            _PROOF_BOUNDARIES_COMMON,
+        )
+    found: list[tuple[ast.Call, tuple[str, ...]]] = []
+    visited: set[int] = set()
+
+    def forwarded_expression(node: ast.Call, target: ast.FunctionDef) -> str | None:
+        if target.args.kwarg is None:
+            return None
+        keyword = next((kw for kw in node.keywords if kw.arg == "read_only"), None)
+        return ast.unparse(keyword.value) if keyword is not None else None
+
+    forwarded: list[str] = []
+
+    def walk(function: ast.FunctionDef, via: tuple[str, ...], depth: int) -> None:
+        if depth > 4 or id(function) in visited:
+            return
+        visited.add(id(function))
+        for node in ast.walk(function):
+            if not isinstance(node, ast.Call):
+                continue
+            name = _call_name(node.func, target_scope.imports)
+            if name == "duckdb.connect":
+                found.append((node, via + (function.name,)))
+                continue
+            if (
+                isinstance(node.func, ast.Attribute)
+                and isinstance(node.func.value, ast.Name)
+                and node.func.value.id in {"self"}
+            ):
+                target = _find_method(target_scope, class_name, node.func.attr)
+                if target is not None:
+                    hint = forwarded_expression(node, target)
+                    if hint is not None:
+                        forwarded.append(hint)
+                    walk(target, via + (function.name,), depth + 1)
+                continue
+            if isinstance(node.func, ast.Name) and node.func.id in target_scope.functions:
+                target_function = target_scope.functions[node.func.id]
+                hint = forwarded_expression(node, target_function)
+                if hint is not None:
+                    forwarded.append(hint)
+                walk(target_function, via + (function.name,), depth + 1)
+
+    walk(method, (), 0)
+    if not found:
+        rejections.append("no duckdb.connect call reachable from the method")
+    for call, via in found:
+        read_only = next((keyword for keyword in call.keywords if keyword.arg == "read_only"), None)
+        forwarded_literal = (
+            forwarded[0].strip() == "True"
+            if read_only is None
+            and any(keyword.arg is None for keyword in call.keywords)
+            and forwarded
+            else False
+        )
+        if read_only is not None:
+            expression = ast.unparse(read_only.value)
+        elif forwarded:
+            expression = f"**kwargs forwarded from {forwarded[0]}"
+        else:
+            expression = "<missing>"
+        if (
+            read_only is not None
+            and isinstance(read_only.value, ast.Constant)
+            and read_only.value.value is True
+        ) or forwarded_literal:
+            evidence.append(
+                f"line {call.lineno}: duckdb.connect(read_only=True) via {'->'.join(via)}"
+            )
+            bindings.append(
+                Binding(
+                    callee="duckdb.connect",
+                    callee_line=call.lineno,
+                    parameter="read_only",
+                    parameter_owner=f"{module_name}::{class_name}.{method_name}",
+                    caller_line=method.lineno,
+                    via=via,
+                    sql=SqlFact(
+                        kind="duckdb_read_only_connect",
+                        statements=1,
+                        text_preview=expression,
+                        evidence="literal True",
+                    ),
+                )
+            )
+        elif (
+            read_only is not None
+            and isinstance(read_only.value, ast.Constant)
+            and read_only.value.value is False
+        ):
+            rejections.append(
+                f"line {call.lineno}: duckdb.connect(read_only=False) via {'->'.join(via)}"
+            )
+        else:
+            rejections.append(
+                f"line {call.lineno}: duckdb.connect(read_only={expression}) via "
+                f"{'->'.join(via)} 不是字面 True；存在 RW fallback，不能凭名字/yield 判只读"
+            )
+    status = STATUS_PROVEN if evidence and not rejections else STATUS_UNSUPPORTED
+    return Proof(
+        "duckdb_read_connection",
+        status,
+        owners,
+        tuple(bindings),
+        tuple(evidence),
+        tuple(rejections),
+        _PROOF_BOUNDARIES_COMMON
+        + (
+            "只审计 read_connection 及其文件内 helper 的 connect 参数；不枚举调用方",
+            "只有 read_only 字面 True 才算只读；变量/取反/异常回退都不算",
+        ),
+    )
+
+
+# --------------------------------------------------------------------------- #
+# _RawStore(conn) -> 字面 import 的 schema.py::init_duckdb_schema
+# --------------------------------------------------------------------------- #
+@dataclass
+class _StoreClassSpec:
+    class_name: str
+    field: str
+    methods: dict[str, ast.FunctionDef]
+    sql_params: dict[str, str]
+
+
+def _target_arg(call: ast.Call, *, keywords: tuple[str, ...] = ()) -> ast.expr | None:
+    if any(keyword.arg is None for keyword in call.keywords):
+        return None
+    if any(isinstance(arg, ast.Starred) for arg in call.args):
+        return None
+    if len(call.args) > 1:
+        return None
+    if call.args:
+        return call.args[0]
+    selected = [keyword.value for keyword in call.keywords if keyword.arg in keywords]
+    return selected[0] if len(selected) == 1 and len(call.keywords) == 1 else None
+
+
+def _init_field(klass: ast.ClassDef) -> tuple[str, str] | None:
+    inits = [
+        node for node in klass.body if isinstance(node, ast.FunctionDef) and node.name == "__init__"
+    ]
+    if len(inits) != 1:
+        return None
+    init = inits[0]
+    params = [argument.arg for argument in init.args.args]
+    if len(params) != 2 or init.args.vararg or init.args.kwarg or init.args.kwonlyargs:
+        return None
+    field_name = ""
+    for statement in init.body:
+        if isinstance(statement, ast.Expr) and isinstance(statement.value, ast.Constant):
+            continue
+        value: ast.expr | None = None
+        targets: list[ast.expr] = []
+        if isinstance(statement, ast.Assign):
+            targets, value = statement.targets, statement.value
+        elif isinstance(statement, ast.AnnAssign):
+            targets, value = [statement.target], statement.value
+        else:
+            return None
+        for target in targets:
+            if not (
+                isinstance(target, ast.Attribute)
+                and isinstance(target.value, ast.Name)
+                and target.value.id == "self"
+            ):
+                return None
+            if field_name and field_name != target.attr:
+                return None
+            if not (isinstance(value, ast.Name) and value.id == params[1]):
+                return None
+            field_name = target.attr
+    return (field_name, params[1]) if field_name else None
+
+
+def _method_param_names(function: ast.FunctionDef) -> list[str] | None:
+    arguments = list(function.args.posonlyargs) + list(function.args.args)
+    if arguments and arguments[0].arg in {"self", "cls"}:
+        arguments = arguments[1:]
+    if function.args.vararg or function.args.kwarg or function.args.kwonlyargs:
+        return None
+    return [argument.arg for argument in arguments]
+
+
+def _class_lookup(scope: _Scope) -> dict[str, ast.ClassDef]:
+    """模块内任意层级（含函数内嵌套类）的唯一类定义；重名视为不可审计。"""
+    raw: dict[str, list[ast.ClassDef]] = {}
+    for node in ast.walk(scope.tree):
+        if isinstance(node, ast.ClassDef):
+            raw.setdefault(node.name, []).append(node)
+    return {name: nodes[0] for name, nodes in raw.items() if len(nodes) == 1}
+
+
+def _audit_store_class(
+    scope: _Scope, class_name: str, module: str
+) -> tuple[_StoreClassSpec | None, list[str]]:
+    """实际 store 类必须是纯 pass-through：__init__ 只存 conn，方法不改写 SQL。"""
+    rejections: list[str] = []
+    klass = _class_lookup(scope).get(class_name)
+    if klass is None:
+        return None, [f"store class {class_name} not found in {module}"]
+    if klass.bases:
+        rejections.append(
+            f"{class_name} inherits {[ast.unparse(base) for base in klass.bases]}; inheritance not audited"
+        )
+    for reserved in {"__getattr__", "__getattribute__", "__setattr__"}:
+        if any(isinstance(node, ast.FunctionDef) and node.name == reserved for node in klass.body):
+            rejections.append(
+                f"{class_name}.{reserved} can synthesize methods; store proof impossible"
+            )
+    field_spec = _init_field(klass)
+    if field_spec is None:
+        return None, rejections + [
+            f"{class_name}.__init__ is not a single self.<field> = conn binding"
+        ]
+    field_name, _param = field_spec
+    methods = {
+        node.name: node
+        for node in klass.body
+        if isinstance(node, ast.FunctionDef) and node.name not in {"__init__"}
+    }
+    if (
+        any(node.name == "__init__" for node in klass.body if isinstance(node, ast.FunctionDef))
+        and not field_name
+    ):
+        return None, rejections + [f"{class_name}.__init__ field not proven"]
+    sql_params: dict[str, str] = {}
+
+    def statements(function: ast.FunctionDef) -> list[ast.stmt]:
+        return [
+            statement
+            for statement in function.body
+            if not (isinstance(statement, ast.Expr) and isinstance(statement.value, ast.Constant))
+        ]
+
+    def self_field(call: ast.Call, method: str) -> bool:
+        if not isinstance(call.func, ast.Attribute):
+            return False
+        receiver = call.func.value
+        return (
+            call.func.attr == "execute"
+            and isinstance(receiver, ast.Attribute)
+            and isinstance(receiver.value, ast.Name)
+            and receiver.value.id == "self"
+            and receiver.attr == field_name
+        )
+
+    execute_script = methods.get("execute_script")
+    if execute_script is None:
+        rejections.append(f"{class_name}.execute_script missing")
+    else:
+        params = _method_param_names(execute_script)
+        body = statements(execute_script)
+        if params is None or len(params) != 1:
+            rejections.append(f"{class_name}.execute_script signature not a single SQL parameter")
+        elif (
+            len(body) != 1
+            or not isinstance(body[0], ast.Expr)
+            or not isinstance(body[0].value, ast.Call)
+        ):
+            rejections.append(
+                f"{class_name}.execute_script body is not exactly self.conn.execute(sql)"
+            )
+        else:
+            call = body[0].value
+            if not self_field(call, "execute_script") or len(call.args) != 1 or call.keywords:
+                rejections.append(
+                    f"{class_name}.execute_script rewrites/passes extra SQL arguments"
+                )
+            elif not (isinstance(call.args[0], ast.Name) and call.args[0].id == params[0]):
+                rejections.append(
+                    f"{class_name}.execute_script does not execute the exact sql parameter"
+                )
+            else:
+                sql_params["execute_script"] = params[0]
+
+    read_query = methods.get("read_query")
+    if read_query is None:
+        rejections.append(f"{class_name}.read_query missing")
+    else:
+        params = _method_param_names(read_query)
+        body = statements(read_query)
+        if params is None or len(params) != 2:
+            rejections.append(f"{class_name}.read_query signature not (sql, params)")
+        elif len(body) != 1 or not isinstance(body[0], ast.Return) or body[0].value is None:
+            rejections.append(f"{class_name}.read_query body is not a single return")
+        else:
+            value = body[0].value
+            fetchall = (
+                isinstance(value, ast.Call)
+                and isinstance(value.func, ast.Attribute)
+                and value.func.attr == "fetchall"
+                and not value.args
+                and not value.keywords
+            )
+            execute = value.func.value if fetchall else None
+            if not fetchall or not isinstance(execute, ast.Call):
+                rejections.append(
+                    f"{class_name}.read_query is not self.conn.execute(...).fetchall()"
+                )
+            elif not self_field(execute, "read_query"):
+                rejections.append(f"{class_name}.read_query uses a non-conn sink")
+            elif not execute.args or not (
+                isinstance(execute.args[0], ast.Name) and execute.args[0].id == params[0]
+            ):
+                rejections.append(
+                    f"{class_name}.read_query does not execute the exact sql parameter"
+                )
+            else:
+                sql_params["read_query"] = params[0]
+
+    for name in ("transaction", "write_connection"):
+        function = methods.get(name)
+        if function is None:
+            rejections.append(f"{class_name}.{name} missing")
+            continue
+        params = _method_param_names(function)
+        body = statements(function)
+        yields = [
+            statement.value
+            for statement in body
+            if isinstance(statement, ast.Expr) and isinstance(statement.value, ast.Yield)
+        ]
+        valid_yield = (
+            len(yields) == 1
+            and isinstance(yields[0].value, ast.Attribute)
+            and isinstance(yields[0].value.value, ast.Name)
+            and yields[0].value.value.id == "self"
+            and yields[0].value.attr == field_name
+        )
+        if params != [] or len(body) != 1 or not valid_yield:
+            rejections.append(
+                f"{class_name}.{name} is not a pure 'yield self.{field_name}' context manager"
+            )
+    if rejections:
+        return None, rejections
+    return _StoreClassSpec(class_name, field_name, methods, sql_params), []
+
+
+def _resolve_write_connect(
+    scope: _Scope, conn_expr: ast.expr, call_line: int, caller_module: str
+) -> tuple[bool, list[str], list[str]]:
+    """证明 conn 来自只写 fresh destination：read_only=False 且 dest.exists() 先抛错。"""
+    rejections: list[str] = []
+    evidence: list[str] = []
+    function = _enclosing_function(scope.tree, call_line)
+    if function is None:
+        return (
+            False,
+            [],
+            ["store construction is not inside a function; fresh destination unproven"],
+        )
+    if isinstance(conn_expr, ast.Name):
+        values = _local_assignments(function).get(conn_expr.id, [])
+        if len(values) != 1:
+            return (
+                False,
+                [],
+                [
+                    f"conn name {conn_expr.id} has {len(values)} assignments; connection provenance unproven"
+                ],
+            )
+        conn_expr = values[0]
+    dest_node: ast.Name | None = None
+    read_only_ok = False
+    connect_line = conn_expr.lineno
+    connector_body_line = 0
+    if isinstance(conn_expr, ast.Call) and isinstance(conn_expr.func, ast.Name):
+        local = scope.functions.get(conn_expr.func.id)
+        if local is not None:
+            parameters = [argument.arg for argument in local.args.args]
+            if len(parameters) != 2 or local.args.vararg or local.args.kwarg:
+                rejections.append(f"{local.name} signature is not (path, read_only)")
+            else:
+                if conn_expr.args and isinstance(conn_expr.args[0], ast.Name):
+                    dest_node = conn_expr.args[0]
+                keyword = next(
+                    (item for item in conn_expr.keywords if item.arg == parameters[1]), None
+                )
+                if keyword is None and len(conn_expr.args) >= 2:
+                    keyword_value: ast.expr | None = conn_expr.args[1]
+                else:
+                    keyword_value = keyword.value if keyword is not None else None
+                if (
+                    keyword_value is not None
+                    and isinstance(keyword_value, ast.Constant)
+                    and keyword_value.value is False
+                ):
+                    read_only_ok = True
+                returns = [node for node in ast.walk(local) if isinstance(node, ast.Return)]
+                if len(returns) != 1 or not isinstance(returns[0].value, ast.Call):
+                    rejections.append(f"{local.name} is not a single duckdb.connect return")
+                else:
+                    connect = returns[0].value
+                    connector_body_line = connect.lineno
+                    if _call_name(connect.func, scope.imports) != "duckdb.connect":
+                        rejections.append(f"{local.name} does not call duckdb.connect")
+                    read_keyword = next(
+                        (item for item in connect.keywords if item.arg == "read_only"), None
+                    )
+                    if not (
+                        read_keyword is not None
+                        and isinstance(read_keyword.value, ast.Name)
+                        and read_keyword.value.id == parameters[1]
+                    ):
+                        rejections.append(f"{local.name} does not forward read_only unchanged")
+                    first = connect.args[0] if connect.args else None
+                    path_name = ""
+                    if isinstance(first, ast.Name):
+                        path_name = first.id
+                    elif (
+                        isinstance(first, ast.Call)
+                        and isinstance(first.func, ast.Name)
+                        and first.func.id == "str"
+                        and first.args
+                        and isinstance(first.args[0], ast.Name)
+                    ):
+                        path_name = first.args[0].id
+                    if path_name != parameters[0]:
+                        rejections.append(f"{local.name} connect path is not its path parameter")
+    elif isinstance(conn_expr, ast.Call) and isinstance(conn_expr.func, ast.Attribute):
+        if _call_name(conn_expr.func, scope.imports) != "duckdb.connect":
+            rejections.append("conn is not duckdb.connect")
+        else:
+            connector_body_line = conn_expr.lineno
+            if conn_expr.args and isinstance(conn_expr.args[0], ast.Name):
+                dest_node = conn_expr.args[0]
+            keyword = next((item for item in conn_expr.keywords if item.arg == "read_only"), None)
+            read_only_ok = bool(
+                keyword is not None
+                and isinstance(keyword.value, ast.Constant)
+                and keyword.value.value is False
+            )
+    else:
+        rejections.append("conn expression is not a local connector/duckdb.connect")
+    if not read_only_ok:
+        rejections.append("connection is not opened with a literal read_only=False")
+    if dest_node is None:
+        rejections.append("destination expression is not a simple Name")
+        return False, evidence, rejections
+    guarded = False
+    guard_line = 0
+    for statement in function.body:
+        if not isinstance(statement, ast.If):
+            continue
+        test = statement.test
+        if not (
+            isinstance(test, ast.Call)
+            and isinstance(test.func, ast.Attribute)
+            and test.func.attr == "exists"
+            and isinstance(test.func.value, ast.Name)
+            and test.func.value.id == dest_node.id
+        ):
+            continue
+        if statement.lineno < connect_line and any(
+            isinstance(node, ast.Raise) for node in ast.walk(statement)
+        ):
+            guarded = True
+            guard_line = statement.lineno
+    if not guarded:
+        rejections.append(
+            f"no 'if {dest_node.id}.exists(): raise' before connect; destination may already exist"
+        )
+    rebindings = [
+        node.lineno
+        for node in ast.walk(function)
+        if isinstance(node, ast.Assign)
+        and any(
+            isinstance(target, ast.Name) and target.id == dest_node.id for target in node.targets
+        )
+        and guard_line < node.lineno < connect_line
+    ]
+    if rebindings:
+        rejections.append(
+            f"destination {dest_node.id} rebound between guard and connect: {rebindings}"
+        )
+    if not rejections:
+        evidence.append(
+            f"fresh_destination: line {guard_line} 'if {dest_node.id}.exists(): raise' dominates "
+            f"line {connect_line} connector call (duckdb.connect body line {connector_body_line}, "
+            "read_only=False)"
+        )
+    return (not rejections), evidence, rejections
+
+
+def _enclosing_with(parents: dict[int, ast.AST], node: ast.AST) -> ast.With | None:
+    current = parents.get(id(node))
+    steps = 0
+    while current is not None and steps < 12:
+        if isinstance(current, ast.With):
+            return current
+        current = parents.get(id(current))
+        steps += 1
+    return None
+
+
+def _audit_schema_function(
+    schema_scope: _Scope,
+    function: ast.FunctionDef,
+    store_param: str,
+    class_spec: _StoreClassSpec,
+    caller_module: str,
+    *,
+    depth: int = 0,
+    visited: frozenset[int] = frozenset(),
+) -> tuple[list[Binding], list[str], list[str], list[str]]:
+    """递归审计 schema 函数内 store.read_query/execute_script 的真实参数绑定。"""
+    bindings: list[Binding] = []
+    rejections: list[str] = []
+    evidence: list[str] = []
+    boundaries: list[str] = []
+    if depth > 3 or id(function) in visited:
+        return bindings, ["schema helper recursion exceeded/cycled"], evidence, boundaries
+    visited = visited | {id(function)}
+    parents = _parents(schema_scope.tree)
+    schema_owner = f"{schema_scope.module}::{function.name}"
+
+    def sql_argument(call: ast.Call) -> ast.expr | None:
+        if any(keyword.arg is None for keyword in call.keywords):
+            return None
+        if any(isinstance(arg, ast.Starred) for arg in call.args):
+            return None
+        if len(call.args) == 1 and not call.keywords:
+            return call.args[0]
+        if not call.args:
+            selected = [
+                keyword.value
+                for keyword in call.keywords
+                if keyword.arg in {"sql", "script", "query"}
+            ]
+            if len(selected) == 1 and len(call.keywords) == 1:
+                return selected[0]
+        return None
+
+    for node in ast.walk(function):
+        if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef)) and node is not function:
+            # store 闭包逃逸到嵌套函数：调用时机不可见，拒绝。
+            for inner in ast.walk(node):
+                if isinstance(inner, ast.Name) and inner.id == store_param:
+                    rejections.append(
+                        f"line {inner.lineno}: store escapes into nested function {node.name}"
+                    )
+            continue
+        if not isinstance(node, ast.Call):
+            continue
+        func = node.func
+        if (
+            isinstance(func, ast.Attribute)
+            and isinstance(func.value, ast.Name)
+            and func.value.id == store_param
+        ):
+            method = func.attr
+            if method in {"read_query", "execute_script"}:
+                argument = sql_argument(node)
+                if argument is None:
+                    rejections.append(
+                        f"line {node.lineno}: {method} SQL argument shape not audited"
+                    )
+                    continue
+                patterns = _resolve_patterns(argument, schema_scope, function)
+                if patterns is None or len(patterns) != 1:
+                    rejections.append(
+                        f"line {node.lineno}: {method} actual SQL argument not a single literal"
+                    )
+                    continue
+                fact = _classify_pattern(patterns[0])
+                expected = "select" if method == "read_query" else "ddl_script"
+                allowed = fact.kind == expected or (
+                    method == "execute_script" and fact.kind == "ddl" and fact.statements == 1
+                )
+                if not allowed:
+                    rejections.append(
+                        f"line {node.lineno}: schema {method} SQL kind={fact.kind} "
+                        f"({fact.evidence}) is not {expected}"
+                    )
+                    continue
+                if method == "read_query" and fact.statements != 1:
+                    rejections.append(
+                        f"line {node.lineno}: read_query passes {fact.statements} statements"
+                    )
+                    continue
+                class_method = class_spec.methods.get(method)
+                parameter = class_spec.sql_params.get(method, "sql")
+                bindings.append(
+                    Binding(
+                        callee=f"{schema_scope.module}::{function.name} -> store.{method}",
+                        callee_line=class_method.lineno
+                        if class_method is not None
+                        else function.lineno,
+                        parameter=parameter,
+                        parameter_owner=(
+                            f"{caller_module}::{class_spec.class_name}.{method}.{parameter}"
+                        ),
+                        caller_line=node.lineno,
+                        via=(schema_owner, f"store.{method}"),
+                        sql=fact,
+                    )
+                )
+                continue
+            if method in {"transaction", "write_connection"}:
+                with_node = _enclosing_with(parents, node)
+                if with_node is None:
+                    rejections.append(f"line {node.lineno}: {method}() not used in a with block")
+                    continue
+                conn_name = ""
+                if with_node.items and with_node.items[0].optional_vars is not None:
+                    optional = with_node.items[0].optional_vars
+                    if isinstance(optional, ast.Name):
+                        conn_name = optional.id
+                if not conn_name:
+                    rejections.append(
+                        f"line {node.lineno}: {method}() context value not bound to a Name"
+                    )
+                    continue
+                dynamic = 0
+                for child in ast.walk(with_node):
+                    if not (
+                        isinstance(child, ast.Call)
+                        and isinstance(child.func, ast.Attribute)
+                        and isinstance(child.func.value, ast.Name)
+                        and child.func.value.id == conn_name
+                        and child.func.attr in {"execute", "executescript", "executemany"}
+                    ):
+                        continue
+                    if child.func.attr != "execute":
+                        rejections.append(
+                            f"line {child.lineno}: raw {conn_name}.{child.func.attr} is not audited"
+                        )
+                        continue
+                    raw_argument = child.args[0] if child.args else None
+                    patterns = (
+                        _resolve_patterns(raw_argument, schema_scope, function)
+                        if raw_argument is not None
+                        else None
+                    )
+                    if not patterns or len(patterns) != 1:
+                        dynamic += 1
+                        continue
+                    raw_fact = _classify_pattern(patterns[0])
+                    if _UNKNOWN in patterns[0]:
+                        dynamic += 1
+                    elif raw_fact.kind in {"attach", "file_write", "unknown"}:
+                        rejections.append(
+                            f"line {child.lineno}: raw bootstrap write kind={raw_fact.kind} is refused"
+                        )
+                if dynamic:
+                    boundaries.append(
+                        f"{schema_owner}: {dynamic} dynamic/f-string raw bootstrap statements on "
+                        f"{conn_name} not individually audited（fresh-only 限定其风险）"
+                    )
+                evidence.append(
+                    f"{schema_owner}: store.{method}() raw connection writes bounded by fresh-only destination"
+                )
+                continue
+            if method == "_assert_simple_identifier":
+                if method in class_spec.methods:
+                    rejections.append(
+                        "store._assert_simple_identifier defined on actual store; body not audited"
+                    )
+                else:
+                    evidence.append(
+                        f"line {node.lineno}: store.{method} absent on actual {class_spec.class_name}; "
+                        "call raises AttributeError before any SQL"
+                    )
+                continue
+            if method not in class_spec.methods:
+                evidence.append(
+                    f"line {node.lineno}: store.{method} absent on actual {class_spec.class_name}; "
+                    "call raises AttributeError before any SQL"
+                )
+                continue
+            rejections.append(f"line {node.lineno}: store method {method} not audited")
+            continue
+        if (
+            isinstance(func, ast.Name)
+            and func.id in schema_scope.functions
+            and node.args
+            and isinstance(node.args[0], ast.Name)
+            and node.args[0].id == store_param
+        ):
+            helper = schema_scope.functions[func.id]
+            helper_params = [
+                argument.arg for argument in helper.args.posonlyargs + helper.args.args
+            ]
+            if not helper_params or helper.args.vararg or helper.args.kwarg:
+                rejections.append(f"line {node.lineno}: helper {func.id} signature not audited")
+                continue
+            node_bindings, node_rejections, node_evidence, node_boundaries = _audit_schema_function(
+                schema_scope,
+                helper,
+                helper_params[0],
+                class_spec,
+                caller_module,
+                depth=depth + 1,
+                visited=visited,
+            )
+            for binding in node_bindings:
+                bindings.append(
+                    Binding(
+                        callee=binding.callee,
+                        callee_line=binding.callee_line,
+                        parameter=binding.parameter,
+                        parameter_owner=binding.parameter_owner,
+                        caller_line=binding.caller_line,
+                        via=(schema_owner, f"{func.id}(store)", *binding.via),
+                        sql=binding.sql,
+                    )
+                )
+            rejections.extend(node_rejections)
+            evidence.extend(node_evidence)
+            boundaries.extend(node_boundaries)
+            continue
+    # store 只能作为 store.<method>/helper(store) 使用，其它形态视为逃逸。
+    for node in ast.walk(function):
+        if not (isinstance(node, ast.Name) and node.id == store_param):
+            continue
+        parent = parents.get(id(node))
+        if isinstance(parent, ast.Attribute) and parent.value is node:
+            grand = parents.get(id(parent))
+            if isinstance(grand, ast.Call) and grand.func is parent:
+                continue
+        if isinstance(parent, ast.Call) and node in parent.args:
+            continue
+        rejections.append(f"line {node.lineno}: store parameter escapes to {type(parent).__name__}")
+    return bindings, rejections, evidence, boundaries
+
+
+def prove_schema_init_fresh_store(
+    caller_tree: ast.Module,
+    *,
+    caller_module: str,
+    project_root: Path,
+    function_name: str = "init_duckdb_schema",
+    schema_module: str = "app.core.storage.schema",
+) -> Proof:
+    """字面 import + real module source + fresh-only destination 的 schema 初始化证明。"""
+    caller_scope = _Scope.build(caller_tree, caller_module)
+    target = f"{schema_module}.{function_name}"
+    owners = (f"{schema_module}::{function_name}",)
+    rejections: list[str] = []
+    evidence: list[str] = []
+    boundaries: list[str] = list(_PROOF_BOUNDARIES_COMMON)
+    bindings: list[Binding] = []
+    imported = any(
+        entry.module == schema_module and entry.name == function_name
+        for entry in caller_scope.imports.values()
+    )
+    if not imported and not any(
+        entry.module == schema_module and entry.name is None
+        for entry in caller_scope.imports.values()
+    ):
+        return Proof(
+            "fresh_only_schema_init",
+            STATUS_UNSUPPORTED,
+            owners,
+            (),
+            (),
+            (f"no literal import of {schema_module}.{function_name}",),
+            tuple(boundaries),
+        )
+    call_sites = [
+        node
+        for node in ast.walk(caller_tree)
+        if isinstance(node, ast.Call) and _call_name(node.func, caller_scope.imports) == target
+    ]
+    if not call_sites:
+        return Proof(
+            "fresh_only_schema_init",
+            STATUS_UNSUPPORTED,
+            owners,
+            (),
+            (),
+            (f"no call to {target} in {caller_module}",),
+            tuple(boundaries),
+        )
+    schema_path = project_root.joinpath(*schema_module.split(".")).with_suffix(".py")
+    if not schema_path.is_file():
+        return Proof(
+            "fresh_only_schema_init",
+            STATUS_UNSUPPORTED,
+            owners,
+            (),
+            (),
+            (f"real schema module source not found: {schema_path}",),
+            tuple(boundaries),
+        )
+    try:
+        schema_tree = ast.parse(schema_path.read_text(encoding="utf-8"))
+    except (OSError, SyntaxError) as error:
+        return Proof(
+            "fresh_only_schema_init",
+            STATUS_UNSUPPORTED,
+            owners,
+            (),
+            (),
+            (f"cannot parse {schema_path}: {error}",),
+            tuple(boundaries),
+        )
+    schema_scope = _Scope.build(schema_tree, schema_module)
+    schema_function = schema_scope.functions.get(function_name)
+    if schema_function is None:
+        return Proof(
+            "fresh_only_schema_init",
+            STATUS_UNSUPPORTED,
+            owners,
+            (),
+            (),
+            (f"{schema_module}.{function_name} not found in real module source",),
+            tuple(boundaries),
+        )
+    parameters = [
+        argument.arg for argument in schema_function.args.posonlyargs + schema_function.args.args
+    ]
+    if not parameters or schema_function.args.vararg or schema_function.args.kwarg:
+        rejections.append(f"{function_name} does not take a single store parameter")
+    else:
+        store_param = parameters[0]
+        for call in call_sites:
+            argument = _target_arg(call, keywords=("store",))
+            if argument is None:
+                rejections.append(f"line {call.lineno}: {function_name} call shape not audited")
+                continue
+            if not (isinstance(argument, ast.Call) and isinstance(argument.func, ast.Name)):
+                rejections.append(
+                    f"line {call.lineno}: store argument is not a local class instantiation"
+                )
+                continue
+            class_name = argument.func.id
+            if class_name not in _class_lookup(caller_scope):
+                rejections.append(
+                    f"line {call.lineno}: store class {class_name} not defined in caller module"
+                )
+                continue
+            if (
+                len(argument.args) != 1
+                or argument.keywords
+                or isinstance(argument.args[0], ast.Starred)
+            ):
+                rejections.append(
+                    f"line {call.lineno}: {class_name}() constructor shape not audited"
+                )
+                continue
+            fresh_ok, fresh_evidence, fresh_rejections = _resolve_write_connect(
+                caller_scope, argument.args[0], call.lineno, caller_module
+            )
+            rejections.extend(fresh_rejections)
+            evidence.extend(fresh_evidence)
+            if not fresh_ok:
+                continue
+            class_spec, class_rejections = _audit_store_class(
+                caller_scope, class_name, caller_module
+            )
+            rejections.extend(class_rejections)
+            if class_spec is None:
+                continue
+            evidence.append(
+                f"store class {caller_module}::{class_name}: __init__ stores conn; "
+                f"execute_script/read_query/transaction pass through self.{class_spec.field}"
+            )
+            node_bindings, node_rejections, node_evidence, node_boundaries = _audit_schema_function(
+                schema_scope, schema_function, store_param, class_spec, caller_module
+            )
+            bindings.extend(node_bindings)
+            rejections.extend(node_rejections)
+            evidence.extend(node_evidence)
+            boundaries.extend(node_boundaries)
+    script_bindings = [
+        binding for binding in bindings if binding.callee.endswith("store.execute_script")
+    ]
+    query_bindings = [
+        binding for binding in bindings if binding.callee.endswith("store.read_query")
+    ]
+    if not script_bindings:
+        rejections.append("no proven execute_script DDL argument reached the real schema function")
+    if not query_bindings:
+        rejections.append("no proven read_query SELECT argument reached the real schema function")
+    if any(binding.sql.kind != "select" for binding in query_bindings):
+        rejections.append("schema read_query contains a non-SELECT argument")
+    boundaries.append(
+        f"{schema_module}.{function_name} 的 transaction()/write_connection() 裸连接体不逐条证明；"
+        "只拒绝字面 ATTACH/COPY/未知语句，fresh-only 目的地限定其风险"
+    )
+    boundaries.append(
+        f"只证明 {caller_module} 里这一次 store 绑定；schema 函数的其它调用方（真实 DuckDBStore）不在本证明内"
+    )
+    status = STATUS_PROVEN if not rejections else STATUS_UNSUPPORTED
+    return Proof(
+        "fresh_only_schema_init",
+        status,
+        owners,
+        tuple(bindings),
+        tuple(_dedupe(evidence)),
+        tuple(rejections),
+        tuple(boundaries),
+    )
+
+
+# --------------------------------------------------------------------------- #
+# 仓库内三个真实目标的便捷入口（主扫描器可 import 后用 fact/evidence 判分）
+# --------------------------------------------------------------------------- #
+def load_module_tree(path: Path) -> ast.Module:
+    return ast.parse(path.read_text(encoding="utf-8"), filename=str(path))
+
+
+def audit_repository(project_root: Path) -> tuple[Proof, ...]:
+    """对真实目标返回事实（不执行、不写库）；无法解析直接抛 ValueError。"""
+    export_path = project_root / "scripts" / "export_data_package.py"
+    rebuild_path = project_root / "scripts" / "rebuild_duckdb.py"
+    export_tree = load_module_tree(export_path)
+    rebuild_tree = load_module_tree(rebuild_path)
+    return (
+        prove_sqlite_lazy_readonly(
+            export_tree,
+            module="scripts/export_data_package.py",
+            class_name="_Reader",
+            property_name="sqlite",
+        ),
+        prove_strict_select_cursor(
+            export_tree,
+            module="scripts/export_data_package.py",
+            class_name="_Reader",
+            method_name="_cursor",
+        ),
+        prove_duckdb_read_connection(
+            export_tree,
+            caller_module="scripts/export_data_package.py",
+            project_root=project_root,
+        ),
+        prove_schema_init_fresh_store(
+            rebuild_tree,
+            caller_module="scripts/rebuild_duckdb.py",
+            project_root=project_root,
+        ),
+    )
