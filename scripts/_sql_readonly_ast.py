@@ -318,6 +318,15 @@ def _classify_statement(tokens: list[_Token]) -> tuple[str, bool, str]:
             if banned[0] in _MULTI_DB_WORDS:
                 return "attach", main_only, f"attach word inside {head}: {banned[:3]}"
             if banned[0] in _DML_WORDS:
+                if head == "with":
+                    # CTE 头部的 DML 不是一条可独立分类的 DML 语句：与
+                    # readonly_sql_fact 的公开拒绝保持一致，不得在这里再拆成
+                    # 第二条正常 DML fact。
+                    return (
+                        "unknown",
+                        main_only,
+                        f"CTE/with statement contains DML {banned[:3]}: not a sole readable statement",
+                    )
                 return "dml", main_only, f"CTE/DML word inside {head}: {banned[:3]}"
             if banned[0] in _FILE_WORDS:
                 return "file_write", main_only, f"file op inside {head}: {banned[:3]}"
@@ -1194,6 +1203,69 @@ def _is_native_slot(expr: ast.expr, names: set[str]) -> bool:
     )
 
 
+def _call_argument_bindings(
+    function: ast.FunctionDef | ast.AsyncFunctionDef,
+    call: ast.Call,
+    *,
+    skip_first: bool = False,
+) -> dict[str, ast.expr] | None:
+    """把一次调用按形参位置/keyword/default 映射成实际实参 source。
+
+    只接受可静态枚举的形状：positional、keyword、literal dict 的 ** 展开、函数
+    default。Starred 实参、未知 ** 展开、重复/未知 keyword、缺必填参数一律 None
+    （调用方必须按 Unsupported 处理，不得用位置 index 猜语义）。
+    """
+    positional = [argument.arg for argument in function.args.posonlyargs + function.args.args]
+    keyword_only = [argument.arg for argument in function.args.kwonlyargs]
+    if function.args.vararg is not None or function.args.kwarg is not None:
+        return None
+    if skip_first:
+        if not positional:
+            return None
+        positional = positional[1:]
+    defaults = function.args.defaults
+    positional_defaults: dict[str, ast.expr] = {}
+    if defaults:
+        default_names = positional[len(positional) - len(defaults) :]
+        for name, default in zip(default_names, defaults, strict=False):
+            positional_defaults[name] = default
+    keyword_defaults = {
+        name: default
+        for name, default in zip(keyword_only, function.args.kw_defaults, strict=False)
+        if default is not None
+    }
+    bound: dict[str, ast.expr] = {}
+    for position, argument in enumerate(call.args):
+        if isinstance(argument, ast.Starred) or position >= len(positional):
+            return None
+        name = positional[position]
+        if name in bound:
+            return None
+        bound[name] = argument
+    for keyword in call.keywords:
+        if keyword.arg is None:
+            if not isinstance(keyword.value, ast.Dict):
+                return None
+            for key, value in zip(keyword.value.keys, keyword.value.values, strict=False):
+                if not (isinstance(key, ast.Constant) and isinstance(key.value, str)):
+                    return None
+                if value is None or key.value in bound or key.value not in positional + keyword_only:
+                    return None
+                bound[key.value] = value
+            continue
+        if keyword.arg in bound or keyword.arg not in positional + keyword_only:
+            return None
+        bound[keyword.arg] = keyword.value
+    for name in positional + keyword_only:
+        if name in bound:
+            continue
+        default = positional_defaults.get(name) or keyword_defaults.get(name)
+        if default is None:
+            return None
+        bound[name] = default
+    return bound
+
+
 def _native_patched_tree(
     tree: ast.Module,
     inventory: BindingInventory,
@@ -1409,23 +1481,31 @@ def _native_patched_tree(
                     continue
                 if not (isinstance(base, ast.Name) and base.id in params):
                     continue
+                is_method = bool(helper.args.posonlyargs or helper.args.args) and (
+                    helper.args.posonlyargs + helper.args.args
+                )[0].arg in {"self", "cls"}
                 for call in ast.walk(tree):
-                    if not (
-                        isinstance(call, ast.Call)
-                        and isinstance(call.func, ast.Name)
-                        and call.func.id == helper.name
-                    ):
+                    if not isinstance(call, ast.Call):
                         continue
-                    if key is None:
-                        actuals = list(call.args)
+                    if isinstance(call.func, ast.Name) and call.func.id == helper.name:
+                        call_first = False
+                    elif (
+                        isinstance(call.func, ast.Attribute)
+                        and call.func.attr == helper.name
+                        and is_method
+                    ):
+                        call_first = True
                     else:
-                        position = [
-                            argument.arg for argument in helper.args.args
-                        ].index(base.id)
-                        actuals = [call.args[position]] if position < len(call.args) else []
-                    for actual in actuals:
-                        if isinstance(actual, ast.Starred) or not plain_data_base(actual):
-                            return True
+                        continue
+                    mapping = _call_argument_bindings(helper, call, skip_first=call_first)
+                    if mapping is None:
+                        # 未知 ** 展开/冲突/keyword 使实参来源无法归属：fail closed。
+                        return True
+                    actual = mapping.get(base.id)
+                    if actual is None:
+                        return True
+                    if isinstance(actual, ast.Starred) or not plain_data_base(actual):
+                        return True
 
     for node in ast.walk(tree):
         if isinstance(node, (ast.Assign, ast.AugAssign, ast.AnnAssign)):
@@ -4470,7 +4550,70 @@ def _audit_call_capabilities(
     # returned by a local helper is still the same capability, whatever the receiver
     # name. Unproven callee shapes may not be silently skipped just because they pass
     # a symbol rather than a literal SQL argument.
-    cap_paths: set[str] = set(cap_names)
+    cap_paths: set[str] = set(cap_names) | set(bound_names)
+    local_classes = _class_lookup(scope)
+    class_fields: dict[str, dict[str, str]] = {}
+    for class_name, klass in local_classes.items():
+        fields: dict[str, str] = {}
+        for item in klass.body:
+            if not (isinstance(item, ast.FunctionDef) and item.name == "__init__"):
+                continue
+            for statement in ast.walk(item):
+                if not (isinstance(statement, ast.Assign) and len(statement.targets) == 1):
+                    continue
+                target = statement.targets[0]
+                if (
+                    isinstance(target, ast.Attribute)
+                    and isinstance(target.value, ast.Name)
+                    and target.value.id in {"self", "cls"}
+                    and isinstance(statement.value, ast.Name)
+                ):
+                    fields[target.attr] = statement.value.id
+        class_fields[class_name] = fields
+    instances: dict[str, list[tuple[str, dict[str, ast.expr]]]] = {}
+    for node in ast.walk(function):
+        targets: list[ast.expr] = []
+        value: ast.expr | None = None
+        if isinstance(node, ast.Assign):
+            targets, value = node.targets, node.value
+        elif isinstance(node, (ast.AnnAssign, ast.NamedExpr)):
+            targets, value = [node.target], node.value
+        if (
+            value is None
+            or not isinstance(value, ast.Call)
+            or not isinstance(value.func, ast.Name)
+            or value.func.id not in local_classes
+        ):
+            continue
+        init = next(
+            (
+                item
+                for item in local_classes[value.func.id].body
+                if isinstance(item, ast.FunctionDef) and item.name == "__init__"
+            ),
+            None,
+        )
+        if init is None:
+            continue
+        mapping = _call_argument_bindings(init, value, skip_first=True)
+        if mapping is None:
+            continue
+        for target in targets:
+            if isinstance(target, ast.Name):
+                instances.setdefault(target.id, []).append((value.func.id, mapping))
+
+    def _field_cap(expr: ast.expr) -> bool:
+        if not (isinstance(expr, ast.Attribute) and isinstance(expr.value, ast.Name)):
+            return False
+        for class_name, mapping in instances.get(expr.value.id, ()):
+            parameter = class_fields.get(class_name, {}).get(expr.attr)
+            if (
+                parameter is not None
+                and parameter in mapping
+                and _cap_value(mapping[parameter])
+            ):
+                return True
+        return False
 
     def _cap_value(expr: ast.expr) -> bool:
         text = ast.unparse(expr)
@@ -4481,6 +4624,8 @@ def _audit_call_capabilities(
         if isinstance(expr, ast.Attribute):
             if expr.attr in _SQL_SINK_METHODS:
                 return True
+            if _field_cap(expr):
+                return True
             return _cap_value(expr.value)
         if isinstance(expr, ast.Subscript):
             return _cap_value(expr.value)
@@ -4490,16 +4635,24 @@ def _audit_call_capabilities(
             return any(_cap_value(element) for element in expr.elts)
         if isinstance(expr, ast.Dict):
             return any(_cap_value(value) for value in expr.values)
+        if isinstance(expr, ast.IfExp):
+            return _cap_value(expr.body) or _cap_value(expr.orelse)
         return False
 
     def _rooted_cap(expr: ast.expr) -> bool:
         text = ast.unparse(expr)
         if text in cap_paths:
             return True
+        if isinstance(expr, ast.Name):
+            return expr.id in bound_names or expr.id in cap_names
         if isinstance(expr, (ast.Subscript, ast.Attribute)):
+            if _field_cap(expr):
+                return True
             return _rooted_cap(expr.value)
         if isinstance(expr, ast.Call) and isinstance(expr.func, ast.Name):
             return expr.func.id in cap_returning
+        if isinstance(expr, ast.IfExp):
+            return _rooted_cap(expr.body) or _rooted_cap(expr.orelse)
         if isinstance(expr, (ast.List, ast.Tuple, ast.Set)):
             return any(_rooted_cap(element) for element in expr.elts)
         if isinstance(expr, ast.Dict):
@@ -4597,7 +4750,7 @@ def _audit_call_capabilities(
                 f"line {node.lineno}: SQL capability attribute call is an indirect sink"
             )
             continue
-        if isinstance(node.func, ast.Name) and node.func.id in cap_names:
+        if isinstance(node.func, ast.Name) and _rooted_cap(node.func):
             rejections.append(
                 f"line {node.lineno}: capability alias {node.func.id!r} invoked as "
                 "callable; not a collected SQL sink"
@@ -4622,6 +4775,20 @@ def _audit_call_capabilities(
         if store_param in [getattr(argument, "id", None) for argument in node.args]:
             continue
         if not (capability_args or sql_args or is_store_call):
+            # 未知 Call path 不能因为“SQL 参数没被解析成 danger”就默认安全：
+            # 本地赋值的 callable 若无法归类 callee/return，必须 fail closed。
+            if isinstance(node.func, ast.Name):
+                callee_name = node.func.id
+                if (
+                    callee_name not in scope.functions
+                    and callee_name not in _PURE_BUILTINS
+                    and callee_name not in _class_lookup(scope)
+                    and _local_value_nodes(scope, function, callee_name)
+                ):
+                    rejections.append(
+                        f"line {node.lineno}: callable {callee_name!r} has no file-local "
+                        "callee/return classification"
+                    )
             continue
         callee = scope.functions.get(node.func.id) if isinstance(node.func, ast.Name) else None
         if callee is not None and benign_helper(callee):

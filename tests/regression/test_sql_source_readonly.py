@@ -1464,6 +1464,135 @@ def test_task124_stored_method_and_symbolic_sql_are_unsupported(tmp_path: Path) 
     assert _schema_proof(tmp_path, _caller(), dict_stored).status == "unsupported"
 
 
+_TASK126_EVIL = '''from datetime import datetime
+
+
+class EvilDateTime:
+    def isoformat(self):
+        return "x'"
+
+
+'''
+_TASK126_CALL = (
+    "def calls(reader: _Reader):\n"
+    "    day = datetime.datetime.fromisoformat('2025-01-01T00:00:00')\n"
+    "    return reader.rows(f\"SELECT '{day.isoformat()}'\")"
+)
+
+
+def test_task126_native_parameter_binding_uses_actual_source() -> None:
+    cases = {
+        "keyword": (
+            _TASK126_EVIL
+            + "def _patch(cache, key):\n"
+            "    cache[key] = EvilDateTime\n\n\n"
+            "def calls(reader: _Reader):\n"
+            "    cache = getattr(datetime, '__dict__')\n"
+            "    _patch(c=cache, key='datetime')\n"
+            "    day = datetime.datetime.fromisoformat('2025-01-01T00:00:00')\n"
+            "    return reader.rows(f\"SELECT '{day.isoformat()}'\")"
+        ),
+        "dict_expansion": (
+            _TASK126_EVIL
+            + "def _patch(c, key):\n"
+            "    c[key] = EvilDateTime\n\n\n"
+            "def calls(reader: _Reader):\n"
+            "    box = getattr(datetime, '__dict__')\n"
+            "    _patch(**{'c': box, 'key': 'datetime'})\n"
+            "    day = datetime.datetime.fromisoformat('2025-01-01T00:00:00')\n"
+            "    return reader.rows(f\"SELECT '{day.isoformat()}'\")"
+        ),
+        "default_source": (
+            _TASK126_EVIL
+            + "def _patch(cache=getattr(datetime, '__dict__'), key='datetime'):\n"
+            "    cache[key] = EvilDateTime\n\n\n"
+            "def calls(reader: _Reader):\n"
+            "    _patch()\n"
+            "    day = datetime.datetime.fromisoformat('2025-01-01T00:00:00')\n"
+            "    return reader.rows(f\"SELECT '{day.isoformat()}'\")"
+        ),
+        "renamed_positional": (
+            _TASK126_EVIL
+            + "def _patch(target, slot):\n"
+            "    target[slot] = EvilDateTime\n\n\n"
+            "def calls(reader: _Reader):\n"
+            "    box = getattr(datetime, '__dict__')\n"
+            "    _patch(box, 'datetime')\n"
+            "    day = datetime.datetime.fromisoformat('2025-01-01T00:00:00')\n"
+            "    return reader.rows(f\"SELECT '{day.isoformat()}'\")"
+        ),
+    }
+    for label, source in cases.items():
+        assert _cursor_proof(_cursor_source(source)).status == "unsupported", label
+
+    plain = _cursor_source(
+        _TASK126_EVIL
+        + "def _patch(target, slot):\n"
+        "    target[slot] = EvilDateTime\n\n\n"
+        + _TASK126_CALL.replace(
+            "def calls(reader: _Reader):\n",
+            "def calls(reader: _Reader):\n    _patch({}, 'x')\n",
+        )
+    )
+    assert _cursor_proof(plain).status == STATUS_PROVEN
+
+
+def test_task126_capability_actual_owner_and_unknown_calls(tmp_path: Path) -> None:
+    symbolic = "        unknown = object()\n"
+    bind_case = _SCHEMA_MODULE.replace(
+        '    rows = store.read_query("SELECT 1 FROM alpha")',
+        "    with store.transaction() as conn:\n"
+        "        mm = _bind(conn)\n"
+        + symbolic
+        + "        mm(unknown)\n"
+        '    rows = store.read_query("SELECT 1 FROM alpha")',
+    ).replace(
+        "def init_duckdb_schema(store):",
+        "def _bind(c):\n    return c.execute\n\n\ndef init_duckdb_schema(store):",
+    )
+    assert _schema_proof(tmp_path, _caller(), bind_case).status == "unsupported"
+
+    ctor_case = _SCHEMA_MODULE.replace(
+        '    rows = store.read_query("SELECT 1 FROM alpha")',
+        "    with store.transaction() as conn:\n"
+        "        h = _Holder(conn.execute)\n"
+        + symbolic
+        + "        h.m(unknown)\n"
+        '    rows = store.read_query("SELECT 1 FROM alpha")',
+    ).replace(
+        "def init_duckdb_schema(store):",
+        "class _Holder:\n"
+        "    def __init__(self, m):\n"
+        "        self.m = m\n\n\n"
+        "def init_duckdb_schema(store):",
+    )
+    assert _schema_proof(tmp_path, _caller(), ctor_case).status == "unsupported"
+
+    ifexp_case = _SCHEMA_MODULE.replace(
+        '    rows = store.read_query("SELECT 1 FROM alpha")',
+        "    with store.transaction() as conn:\n"
+        "        m = conn.execute if True else conn.execute\n"
+        + symbolic
+        + "        m(unknown)\n"
+        '    rows = store.read_query("SELECT 1 FROM alpha")',
+    )
+    assert _schema_proof(tmp_path, _caller(), ifexp_case).status == "unsupported"
+
+
+def test_task126_cte_dml_is_not_a_normal_dml_fact(tmp_path: Path) -> None:
+    cte_sql = "WITH t AS (SELECT 1 AS x) DELETE FROM stock_meta WHERE is_listed IS NULL"
+    assert readonly_sql_fact(cte_sql) is None
+    cte = _SCHEMA_MODULE.replace(
+        '    rows = store.read_query("SELECT 1 FROM alpha")',
+        "    with store.transaction() as conn:\n"
+        f'        conn.execute("{cte_sql}")\n'
+        '    rows = store.read_query("SELECT 1 FROM alpha")',
+    )
+    proof = _schema_proof(tmp_path, _caller(), cte)
+    assert proof.status == "unsupported"
+    assert all(binding.sql.operation != "with" for binding in proof.bindings)
+
+
 def test_audit_json_is_stable() -> None:
     dumped = json.loads(
         json.dumps(
