@@ -383,315 +383,436 @@ def _assigned_name(scope: ast.AST, value: ast.expr) -> str:
     raise _Unsupported("assignment_target_missing")
 
 
+def _module_single_assign(tree: ast.Module, name: str) -> ast.Assign:
+    assignments = [
+        node
+        for node in tree.body
+        if isinstance(node, ast.Assign)
+        and len(node.targets) == 1
+        and isinstance(node.targets[0], ast.Name)
+        and node.targets[0].id == name
+    ]
+    if len(assignments) != 1:
+        raise _Unsupported(f"module_literal_binding_not_unique:{name}")
+    if _binding_nodes(tree, name) != assignments:
+        raise _Unsupported(f"module_literal_binding_rebound:{name}")
+    return assignments[0]
+
+
+def _verify_standard_path_names(tree: ast.Module, expr: ast.expr) -> None:
+    """Every free name of the literal SPLIT_SCRIPT path must be a standard binding."""
+    free_names = {node.id for node in ast.walk(expr) if isinstance(node, ast.Name)}
+    if not free_names <= {"SPLIT_SCRIPT", "PROJECT_ROOT", "Path", "__file__"}:
+        raise _Unsupported(f"path_free_names:{sorted(free_names)}")
+    split_assign = _module_single_assign(tree, "SPLIT_SCRIPT")
+    value = split_assign.value
+    if not (
+        isinstance(value, ast.BinOp)
+        and isinstance(value.op, ast.Div)
+        and isinstance(value.right, ast.Constant)
+        and value.right.value == "cold_archive_split.py"
+        and isinstance(value.left, ast.BinOp)
+        and isinstance(value.left.op, ast.Div)
+        and isinstance(value.left.right, ast.Constant)
+        and value.left.right.value == "scripts"
+        and isinstance(value.left.left, ast.Name)
+        and value.left.left.id == "PROJECT_ROOT"
+    ):
+        raise _Unsupported("split_script_not_standard_literal")
+    project_assign = _module_single_assign(tree, "PROJECT_ROOT")
+    project_value = project_assign.value
+    if not (
+        isinstance(project_value, ast.Subscript)
+        and isinstance(project_value.value, ast.Attribute)
+        and project_value.value.attr == "parents"
+        and isinstance(project_value.slice, ast.Constant)
+        and isinstance(project_value.slice.value, int)
+        and isinstance(project_value.value.value, ast.Call)
+        and isinstance(project_value.value.value.func, ast.Attribute)
+        and project_value.value.value.func.attr == "resolve"
+        and not project_value.value.value.args
+        and not project_value.value.value.keywords
+        and isinstance(project_value.value.value.func.value, ast.Call)
+        and isinstance(project_value.value.value.func.value.func, ast.Name)
+        and project_value.value.value.func.value.func.id == "Path"
+        and len(project_value.value.value.func.value.args) == 1
+        and isinstance(project_value.value.value.func.value.args[0], ast.Name)
+        and project_value.value.value.func.value.args[0].id == "__file__"
+    ):
+        raise _Unsupported("project_root_not_standard_path")
+    path_imports = [
+        node
+        for node in tree.body
+        if isinstance(node, ast.ImportFrom)
+        and node.module == "pathlib"
+        and any(alias.name == "Path" for alias in node.names)
+    ]
+    if len(path_imports) != 1:
+        raise _Unsupported("path_import_not_unique")
+    path_local = [
+        alias.asname or alias.name
+        for alias in path_imports[0].names
+        if alias.name == "Path"
+    ]
+    if path_local != ["Path"]:
+        raise _Unsupported("path_import_alias")
+    for guarded in ("SPLIT_SCRIPT", "PROJECT_ROOT"):
+        for node in ast.walk(tree):
+            if isinstance(node, (ast.Import, ast.ImportFrom)):
+                for alias in node.names:
+                    if (alias.asname or alias.name.split(".")[0]) == guarded:
+                        raise _Unsupported(f"path_free_name_imported:{guarded}")
+    alias_map: dict[str, str] = {}
+    for node in tree.body:
+        if (
+            isinstance(node, ast.Assign)
+            and len(node.targets) == 1
+            and isinstance(node.targets[0], ast.Name)
+            and isinstance(node.value, ast.Name)
+        ):
+            alias_map[node.targets[0].id] = node.value.id
+
+    def resolves_to_namespace(expr: ast.expr) -> bool:
+        if not (isinstance(expr, ast.Call) and isinstance(expr.func, ast.Name)):
+            return False
+        name = expr.func.id
+        seen: set[str] = set()
+        while name in alias_map and name not in seen:
+            seen.add(name)
+            name = alias_map[name]
+        return name in {"globals", "locals", "vars"}
+
+    for name in ("Path", "__file__"):
+        if _binding_nodes(tree, name):
+            raise _Unsupported(f"path_free_name_rebound:{name}")
+        if any(
+            isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef))
+            and node.name == name
+            for node in ast.walk(tree)
+        ):
+            raise _Unsupported(f"path_free_name_defined:{name}")
+        for node in ast.walk(tree):
+            if isinstance(node, (ast.Import, ast.ImportFrom)):
+                for alias in node.names:
+                    if (alias.asname or alias.name.split(".")[0]) == name and node is not path_imports[0]:
+                        raise _Unsupported(f"path_free_name_imported:{name}")
+    for node in ast.walk(tree):
+        if isinstance(node, ast.Call) and isinstance(node.func, ast.Name) and node.func.id in {"exec", "eval", "compile", "__import__"}:
+            raise _Unsupported(f"dynamic_execution:{node.func.id}")
+        if isinstance(node, ast.Attribute) and node.attr in {"__dict__", "__setattr__", "__setitem__", "__delitem__"}:
+            raise _Unsupported(f"namespace_reflection:{node.attr}")
+        if (
+            isinstance(node, ast.Call)
+            and isinstance(node.func, ast.Attribute)
+            and node.func.attr in {"update", "setdefault", "clear", "pop"}
+            and resolves_to_namespace(node.func.value)
+        ):
+            raise _Unsupported("namespace_reflection_update")
+        if isinstance(node, (ast.Assign, ast.AugAssign, ast.Delete)):
+            assigned = (
+                list(node.targets)
+                if isinstance(node, (ast.Assign, ast.Delete))
+                else [node.target]
+            )
+            for target in assigned:
+                if isinstance(target, ast.Subscript) and resolves_to_namespace(target.value):
+                    raise _Unsupported("namespace_reflection_store")
+                if (
+                    isinstance(target, ast.Subscript)
+                    and isinstance(target.value, ast.Attribute)
+                    and target.value.attr == "modules"
+                    and isinstance(target.value.value, ast.Name)
+                    and target.value.value.id == "sys"
+                ):
+                    if isinstance(node, (ast.AugAssign, ast.Delete)):
+                        raise _Unsupported("sys_modules_write")
+                    if not (
+                        isinstance(target.slice, ast.Name)
+                        and isinstance(node.value, ast.Name)
+                    ):
+                        raise _Unsupported("sys_modules_write")
+        if (
+            isinstance(node, ast.Call)
+            and isinstance(node.func, ast.Attribute)
+            and node.func.attr in {"update", "setdefault", "clear", "pop"}
+            and isinstance(node.func.value, ast.Attribute)
+            and node.func.value.attr == "modules"
+            and isinstance(node.func.value.value, ast.Name)
+            and node.func.value.value.id == "sys"
+        ):
+            raise _Unsupported("sys_modules_method_mutation")
+
+
 def _verify_loader(
     loader: ast.FunctionDef,
     switch_file: Path,
     module: dict[str, list[ast.expr]],
     functions: dict[str, ast.FunctionDef],
 ) -> tuple[Path, str]:
+    if loader.decorator_list:
+        raise _Unsupported(f"loader_decorated:{loader.name}")
     args = loader.args
     if args.posonlyargs or args.args or args.vararg or args.kwonlyargs or args.kwarg:
         raise _Unsupported(f"loader_signature_not_literal:{loader.name}")
-    local = _local_values(loader)
-    lookup = _lookup_factory(module, local)
-    spec_calls = [
-        node
-        for node in ast.walk(loader)
-        if isinstance(node, ast.Call)
-        and isinstance(node.func, ast.Attribute)
-        and node.func.attr == "spec_from_file_location"
+    body = [
+        statement
+        for statement in loader.body
+        if not (
+            isinstance(statement, ast.Expr)
+            and isinstance(statement.value, ast.Constant)
+            and isinstance(statement.value.value, str)
+        )
     ]
-    if len(spec_calls) != 1:
-        raise _Unsupported(f"loader_spec_calls_not_unique:{loader.name}")
-    spec_call = spec_calls[0]
-    if len(spec_call.args) != 2 or spec_call.keywords:
-        raise _Unsupported(f"loader_spec_shape:{loader.name}")
-    split_path = _resolve_path(spec_call.args[1], switch_file, lookup)
-    if not split_path.is_file():
-        raise _Unsupported(f"split_source_missing:{split_path.name}")
-    if split_path.name != "cold_archive_split.py" or split_path.parent.name != "scripts":
-        raise _Unsupported(f"loader_spec_path_not_literal_sibling:{split_path.name}")
+    if len(body) != 10:
+        raise _Unsupported(f"loader_statement_sequence:{len(body)}")
+    switch_tree = _parse(switch_file)
+
+    def single_name_assign(statement: ast.stmt) -> str:
+        if not (
+            isinstance(statement, ast.Assign)
+            and len(statement.targets) == 1
+            and isinstance(statement.targets[0], ast.Name)
+        ):
+            raise _Unsupported(f"loader_statement_not_assign:{type(statement).__name__}")
+        return statement.targets[0].id
+
+    name_var = single_name_assign(body[0])
     if not (
-        isinstance(spec_call.func, ast.Attribute)
+        isinstance(body[0].value, ast.Constant)
+        and isinstance(body[0].value.value, str)
+        and body[0].value.value
+    ):
+        raise _Unsupported("loader_name_not_literal")
+    existing_var = single_name_assign(body[1])
+    if not (
+        isinstance(body[1].value, ast.Call)
+        and isinstance(body[1].value.func, ast.Attribute)
+        and body[1].value.func.attr == "get"
+        and isinstance(body[1].value.func.value, ast.Attribute)
+        and body[1].value.func.value.attr == "modules"
+        and isinstance(body[1].value.func.value.value, ast.Name)
+        and body[1].value.func.value.value.id == "sys"
+        and len(body[1].value.args) == 1
+        and isinstance(body[1].value.args[0], ast.Name)
+        and body[1].value.args[0].id == name_var
+        and not body[1].value.keywords
+    ):
+        raise _Unsupported("loader_cache_lookup")
+    if not (
+        isinstance(body[2], ast.If)
+        and not body[2].orelse
+        and len(body[2].body) == 1
+        and isinstance(body[2].body[0], ast.Return)
+        and isinstance(body[2].test, ast.Call)
+        and isinstance(body[2].test.func, ast.Name)
+        and len(body[2].test.args) == 1
+        and isinstance(body[2].test.args[0], ast.Name)
+        and body[2].test.args[0].id == existing_var
+        and not body[2].test.keywords
+    ):
+        raise _Unsupported("loader_cache_positive_branch")
+    if not (
+        isinstance(body[3], ast.Assign)
+        and len(body[3].targets) == 1
+        and isinstance(body[3].targets[0], ast.Name)
+    ):
+        raise _Unsupported("loader_spec_assignment")
+    spec_var = body[3].targets[0].id
+    spec_call = body[3].value
+    if not (
+        isinstance(spec_call, ast.Call)
+        and isinstance(spec_call.func, ast.Attribute)
         and spec_call.func.attr == "spec_from_file_location"
         and isinstance(spec_call.func.value, ast.Attribute)
         and spec_call.func.value.attr == "util"
         and isinstance(spec_call.func.value.value, ast.Name)
         and spec_call.func.value.value.id == "importlib"
+        and len(spec_call.args) == 2
+        and isinstance(spec_call.args[0], ast.Name)
+        and spec_call.args[0].id == name_var
+        and not spec_call.keywords
     ):
-        raise _Unsupported(f"loader_spec_call_not_importlib:{loader.name}")
-    if not isinstance(spec_call.args[1], ast.Name):
-        raise _Unsupported(f"loader_spec_source_not_name:{loader.name}")
-    switch_tree = _parse(switch_file)
-    split_assignments = [
+        raise _Unsupported("loader_spec_call")
+    path_expr = spec_call.args[1]
+    _verify_standard_path_names(switch_tree, path_expr)
+    lookup = _lookup_factory(module, _local_values(loader))
+    split_path = _resolve_path(path_expr, switch_file, lookup)
+    if not split_path.is_file():
+        raise _Unsupported(f"split_source_missing:{split_path.name}")
+    if split_path.name != "cold_archive_split.py" or split_path.parent.name != "scripts":
+        raise _Unsupported(f"loader_spec_path_not_literal_sibling:{split_path.name}")
+    if not (
+        isinstance(body[4], ast.If)
+        and not body[4].orelse
+        and len(body[4].body) == 1
+        and isinstance(body[4].body[0], ast.Raise)
+        and isinstance(body[4].test, ast.BoolOp)
+        and isinstance(body[4].test.op, ast.Or)
+        and len(body[4].test.values) == 2
+    ):
+        raise _Unsupported("loader_spec_loader_check")
+    checked_spec = False
+    checked_loader = False
+    for child in ast.walk(body[4].test):
+        if not (isinstance(child, ast.Compare) and any(isinstance(op, ast.Is) for op in child.ops)):
+            continue
+        if (
+            isinstance(child.left, ast.Name)
+            and child.left.id == spec_var
+            and any(isinstance(item, ast.Constant) and item.value is None for item in child.comparators)
+        ):
+            checked_spec = True
+        if (
+            isinstance(child.left, ast.Attribute)
+            and child.left.attr == "loader"
+            and isinstance(child.left.value, ast.Name)
+            and child.left.value.id == spec_var
+            and any(isinstance(item, ast.Constant) and item.value is None for item in child.comparators)
+        ):
+            checked_loader = True
+    if not (checked_spec and checked_loader):
+        raise _Unsupported("loader_spec_loader_unchecked")
+    module_var = single_name_assign(body[5])
+    if not (
+        isinstance(body[5].value, ast.Call)
+        and isinstance(body[5].value.func, ast.Attribute)
+        and body[5].value.func.attr == "module_from_spec"
+        and isinstance(body[5].value.func.value, ast.Attribute)
+        and body[5].value.func.value.attr == "util"
+        and isinstance(body[5].value.func.value.value, ast.Name)
+        and body[5].value.func.value.value.id == "importlib"
+        and len(body[5].value.args) == 1
+        and isinstance(body[5].value.args[0], ast.Name)
+        and body[5].value.args[0].id == spec_var
+        and not body[5].value.keywords
+    ):
+        raise _Unsupported("loader_module_from_spec")
+    if not (
+        isinstance(body[6], ast.Assign)
+        and len(body[6].targets) == 1
+        and isinstance(body[6].targets[0], ast.Subscript)
+        and isinstance(body[6].targets[0].value, ast.Attribute)
+        and body[6].targets[0].value.attr == "modules"
+        and isinstance(body[6].targets[0].value.value, ast.Name)
+        and body[6].targets[0].value.value.id == "sys"
+        and isinstance(body[6].targets[0].slice, ast.Name)
+        and body[6].targets[0].slice.id == name_var
+        and isinstance(body[6].value, ast.Name)
+        and body[6].value.id == module_var
+    ):
+        raise _Unsupported("loader_registry_store")
+    if not (
+        isinstance(body[7], ast.Expr)
+        and isinstance(body[7].value, ast.Call)
+        and isinstance(body[7].value.func, ast.Attribute)
+        and body[7].value.func.attr == "exec_module"
+        and isinstance(body[7].value.func.value, ast.Attribute)
+        and body[7].value.func.value.attr == "loader"
+        and isinstance(body[7].value.func.value.value, ast.Name)
+        and body[7].value.func.value.value.id == spec_var
+        and len(body[7].value.args) == 1
+        and isinstance(body[7].value.args[0], ast.Name)
+        and body[7].value.args[0].id == module_var
+        and not body[7].value.keywords
+    ):
+        raise _Unsupported("loader_exec_module")
+    if not (
+        isinstance(body[8], ast.Assign)
+        and len(body[8].targets) == 1
+        and isinstance(body[8].targets[0], ast.Attribute)
+        and isinstance(body[8].targets[0].value, ast.Name)
+        and body[8].targets[0].value.id == module_var
+        and isinstance(body[8].targets[0].attr, str)
+        and isinstance(body[8].value, ast.Attribute)
+        and body[8].value.attr == "st_mtime_ns"
+        and isinstance(body[8].value.value, ast.Call)
+        and isinstance(body[8].value.value.func, ast.Attribute)
+        and body[8].value.value.func.attr == "stat"
+        and isinstance(body[8].value.value.func.value, ast.Name)
+        and body[8].value.value.func.value.id == _path_root_name(path_expr)
+        and not body[8].value.value.args
+        and not body[8].value.value.keywords
+    ):
+        raise _Unsupported("loader_marker_assignment")
+    if not (
+        isinstance(body[9], ast.Return)
+        and isinstance(body[9].value, ast.Name)
+        and body[9].value.id == module_var
+    ):
+        raise _Unsupported("loader_final_return")
+    tree_parents = _parents(switch_tree)
+
+    def enclosing_function(node: ast.AST) -> ast.AST | None:
+        current = tree_parents.get(node)
+        while current is not None and not isinstance(current, ast.FunctionDef):
+            current = tree_parents.get(current)
+        return current
+
+    sys_registry_writes = [
         node
-        for node in switch_tree.body
+        for node in ast.walk(switch_tree)
         if isinstance(node, ast.Assign)
+        and isinstance(enclosing_function(node), ast.FunctionDef)
+        and enclosing_function(node).name == loader.name
+        and enclosing_function(node).lineno == loader.lineno
         and len(node.targets) == 1
-        and isinstance(node.targets[0], ast.Name)
-        and node.targets[0].id == spec_call.args[1].id
+        and isinstance(node.targets[0], ast.Subscript)
+        and isinstance(node.targets[0].value, ast.Attribute)
+        and node.targets[0].value.attr == "modules"
+        and isinstance(node.targets[0].value.value, ast.Name)
+        and node.targets[0].value.value.id == "sys"
     ]
-    if len(split_assignments) != 1:
-        raise _Unsupported(f"split_source_binding_not_unique:{loader.name}")
-    if _binding_nodes(switch_tree, spec_call.args[1].id) != split_assignments:
-        raise _Unsupported(f"split_source_rebound:{loader.name}")
-    if _module_scope_conflict(
-        switch_tree,
-        {spec_call.args[1].id, "__file__"},
-        {id(split_assignments[0])},
-    ):
-        raise _Unsupported(f"split_source_scope_conflict:{loader.name}")
-    spec_name = _assigned_name(loader, spec_call)
-    spec_assign = next(
-        (
-            node
-            for node in loader.body
-            if isinstance(node, ast.Assign)
-            and len(node.targets) == 1
-            and isinstance(node.targets[0], ast.Name)
-            and node.targets[0].id == spec_name
-            and node.value is spec_call
-        ),
-        None,
-    )
-    if spec_assign is None:
-        raise _Unsupported(f"loader_spec_not_direct_binding:{loader.name}")
-    if _binding_nodes(loader, spec_name) != [spec_assign]:
-        raise _Unsupported(f"loader_spec_rebound:{loader.name}")
-    spec_none_checked = False
-    loader_none_checked = False
-    for node in ast.walk(loader):
-        if not isinstance(node, ast.If):
-            continue
-        if not any(isinstance(item, ast.Raise) for item in ast.walk(node)):
-            continue
-        for child in ast.walk(node.test):
+    if len(sys_registry_writes) != 1 or (
+        sys_registry_writes[0].lineno,
+        sys_registry_writes[0].col_offset,
+    ) != (body[6].lineno, body[6].col_offset):
+        raise _Unsupported("loader_registry_writes")
+    for node in switch_tree.body:
+        if isinstance(node, (ast.Import, ast.ImportFrom)):
+            for alias in node.names:
+                local_name = alias.asname or alias.name.split(".")[0]
+                if local_name in {name_var, spec_var, module_var, loader.name}:
+                    raise _Unsupported(f"loader_module_name_imported:{local_name}")
+    canonical_positions = {
+        (body[0].lineno, body[0].col_offset),
+        (body[3].lineno, body[3].col_offset),
+        (body[5].lineno, body[5].col_offset),
+    }
+    for guarded_name in {name_var, spec_var, module_var}:
+        for site in _binding_nodes(switch_tree, guarded_name):
+            owner = enclosing_function(site)
             if (
-                isinstance(child, ast.Compare)
-                and isinstance(child.left, ast.Name)
-                and child.left.id == spec_name
-                and any(isinstance(op, ast.Is) for op in child.ops)
-                and any(
-                    isinstance(item, ast.Constant) and item.value is None
-                    for item in child.comparators
+                owner is not None
+                and not (
+                    isinstance(owner, ast.FunctionDef)
+                    and owner.name == loader.name
+                    and owner.lineno == loader.lineno
                 )
             ):
-                spec_none_checked = True
-            if (
-                isinstance(child, ast.Compare)
-                and isinstance(child.left, ast.Attribute)
-                and child.left.attr == "loader"
-                and isinstance(child.left.value, ast.Name)
-                and child.left.value.id == spec_name
-                and any(isinstance(op, ast.Is) for op in child.ops)
-                and any(
-                    isinstance(item, ast.Constant) and item.value is None
-                    for item in child.comparators
-                )
-            ):
-                loader_none_checked = True
-    if not (spec_none_checked and loader_none_checked):
-        raise _Unsupported(f"loader_spec_loader_unchecked:{loader.name}")
-    module_name = None
-    module_assign: ast.Assign | None = None
-    for node in ast.walk(loader):
-        if (
-            not isinstance(node, ast.Assign)
-            or len(node.targets) != 1
-            or not isinstance(node.targets[0], ast.Name)
-        ):
-            continue
-        value = node.value
-        if (
-            isinstance(value, ast.Call)
-            and isinstance(value.func, ast.Attribute)
-            and value.func.attr == "module_from_spec"
-            and len(value.args) == 1
-            and isinstance(value.args[0], ast.Name)
-            and value.args[0].id == spec_name
-        ):
-            module_name = node.targets[0].id
-            module_assign = node
-    if module_name is None:
-        raise _Unsupported(f"loader_module_chain_missing:{loader.name}")
-    if module_assign is None or not any(
-        statement is module_assign for statement in loader.body
-    ):
-        raise _Unsupported(f"loader_module_not_direct_binding:{loader.name}")
-    if _binding_nodes(loader, module_name) != [module_assign]:
-        raise _Unsupported(f"loader_module_aliased_or_rebound:{loader.name}")
-    if loader.decorator_list:
-        raise _Unsupported(f"loader_decorated:{loader.name}")
-    switch_tree = _parse(switch_file)
-    loader_defs = [
-        node
-        for node in switch_tree.body
-        if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef))
-        and node.name == loader.name
-    ]
-    if (
-        len(loader_defs) != 1
-        or loader_defs[0].lineno != loader.lineno
-        or loader_defs[0].decorator_list
-    ):
-        raise _Unsupported(f"loader_def_replaced:{loader.name}")
+                continue
+            if (site.lineno, site.col_offset) not in canonical_positions:
+                raise _Unsupported(f"loader_name_conflict:{guarded_name}")
     if _binding_nodes(switch_tree, loader.name):
         raise _Unsupported(f"loader_name_rebound:{loader.name}")
-    marker_assignments = [
-        node
-        for node in ast.walk(loader)
-        if isinstance(node, ast.Assign)
-        and len(node.targets) == 1
-        and isinstance(node.targets[0], ast.Attribute)
-        and isinstance(node.targets[0].value, ast.Name)
-        and node.targets[0].value.id == module_name
-    ]
-    if len(marker_assignments) != 1:
-        raise _Unsupported(f"loader_marker_base:{loader.name}")
-    marker_value = marker_assignments[0].value
-    if not (
-        isinstance(marker_value, ast.Attribute)
-        and marker_value.attr == "st_mtime_ns"
-        and isinstance(marker_value.value, ast.Call)
-        and isinstance(marker_value.value.func, ast.Attribute)
-        and marker_value.value.func.attr == "stat"
+    if _binding_nodes(loader, name_var) != [body[0]] or _binding_nodes(loader, existing_var) != [body[1]]:
+        raise _Unsupported("loader_cache_names_rebound")
+    if _binding_nodes(loader, spec_var) != [body[3]] or _binding_nodes(loader, module_var) != [body[5]]:
+        raise _Unsupported("loader_alias_rebound")
+    if not _verify_cache_guard(
+        body[2].body[0], loader, switch_file, split_path, module, _local_values(loader), lookup, functions
     ):
-        raise _Unsupported(f"loader_marker_value:{loader.name}")
-    registered = [
-        node
-        for node in ast.walk(loader)
-        if isinstance(node, ast.Assign)
-        and len(node.targets) == 1
-        and isinstance(node.targets[0], ast.Subscript)
-        and isinstance(node.targets[0].value, ast.Attribute)
-        and node.targets[0].value.attr == "modules"
-        and isinstance(node.targets[0].value.value, ast.Name)
-        and node.targets[0].value.value.id == "sys"
-        and isinstance(node.targets[0].slice, ast.Name)
-        and isinstance(node.value, ast.Name)
-        and node.value.id == module_name
-    ]
-    if len(registered) != 1:
-        raise _Unsupported(f"loader_registration:{loader.name}")
-    registry_var = registered[0].targets[0].slice.id
-    if registry_var != spec_call.args[0].id:
-        raise _Unsupported(f"loader_registry_name_mismatch:{loader.name}")
-    registry_literal = _single(local.get(spec_call.args[0].id), spec_call.args[0].id)
-    if not (
-        isinstance(registry_literal, ast.Constant)
-        and isinstance(registry_literal.value, str)
-    ):
-        raise _Unsupported(f"loader_registry_name_not_literal:{loader.name}")
-    all_sys_writes = [
-        node
-        for node in ast.walk(loader)
-        if isinstance(node, ast.Assign)
-        and len(node.targets) == 1
-        and isinstance(node.targets[0], ast.Subscript)
-        and isinstance(node.targets[0].value, ast.Attribute)
-        and node.targets[0].value.attr == "modules"
-        and isinstance(node.targets[0].value.value, ast.Name)
-        and node.targets[0].value.value.id == "sys"
-    ]
-    if len(all_sys_writes) != 1:
-        raise _Unsupported(f"loader_sys_modules_writes:{loader.name}")
-    for node in ast.walk(switch_tree):
-        if (
-            isinstance(node, ast.Assign)
-            and len(node.targets) == 1
-            and isinstance(node.targets[0], ast.Subscript)
-            and isinstance(node.targets[0].value, ast.Attribute)
-            and node.targets[0].value.attr == "modules"
-            and isinstance(node.targets[0].value.value, ast.Name)
-            and node.targets[0].value.value.id == "sys"
-        ) and (node.lineno, node.col_offset) != (
-            registered[0].lineno,
-            registered[0].col_offset,
-        ):
-            raise _Unsupported(f"unexpected_sys_modules_write:{loader.name}")
-    executed = [
-        node
-        for node in ast.walk(loader)
-        if isinstance(node, ast.Call)
-        and isinstance(node.func, ast.Attribute)
-        and node.func.attr == "exec_module"
-        and len(node.args) == 1
-        and isinstance(node.args[0], ast.Name)
-        and node.args[0].id == module_name
-        and isinstance(node.func.value, ast.Attribute)
-        and node.func.value.attr == "loader"
-        and isinstance(node.func.value.value, ast.Name)
-        and node.func.value.value.id == spec_name
-    ]
-    if len(executed) != 1:
-        raise _Unsupported(f"loader_exec_same_module:{loader.name}")
-    identity_attrs = {"__file__", "__loader__", "__spec__", "__path__", "__cached__"}
-    for node in ast.walk(loader):
-        if isinstance(node, (ast.Assign, ast.AnnAssign, ast.AugAssign)):
-            assigned = (
-                node.targets
-                if isinstance(node, ast.Assign)
-                else [node.target]
-            )
-            for target in assigned:
-                if (
-                    isinstance(target, ast.Attribute)
-                    and isinstance(target.value, ast.Name)
-                    and (
-                        target.value.id == spec_name
-                        or (
-                            target.value.id == module_name
-                            and target.attr in identity_attrs
-                        )
-                    )
-                ):
-                    raise _Unsupported(f"loader_identity_attribute_write:{loader.name}")
-                if (
-                    isinstance(target, ast.Subscript)
-                    and isinstance(target.value, ast.Name)
-                    and target.value.id in {spec_name, module_name}
-                ):
-                    raise _Unsupported(f"loader_identity_subscript_write:{loader.name}")
-        if (
-            isinstance(node, ast.Call)
-            and isinstance(node.func, ast.Name)
-            and node.func.id == "setattr"
-            and node.args
-            and isinstance(node.args[0], ast.Name)
-            and node.args[0].id in {spec_name, module_name}
-        ):
-            raise _Unsupported(f"loader_setattr_identity:{loader.name}")
-    for node in ast.walk(switch_tree):
-        if isinstance(node, ast.Call) and isinstance(node.func, ast.Name) and node.func.id in {"exec", "eval", "compile", "__import__"}:
-            raise _Unsupported(f"dynamic_execution:{node.func.id}:{loader.name}")
-        if (
-            isinstance(node, ast.Call)
-            and isinstance(node.func, ast.Attribute)
-            and node.func.attr in {"update", "setdefault", "clear"}
-            and isinstance(node.func.value, ast.Call)
-            and isinstance(node.func.value.func, ast.Name)
-            and node.func.value.func.id in {"globals", "locals", "vars"}
-        ):
-            raise _Unsupported(f"namespace_reflection_update:{loader.name}")
-    name_expr = _single(local.get(spec_call.args[0].id) if isinstance(spec_call.args[0], ast.Name) else None, "spec_name")
-    if not (isinstance(name_expr, ast.Constant) and isinstance(name_expr.value, str)):
-        raise _Unsupported(f"loader_spec_name_not_literal:{loader.name}")
-    loader_returns = _returns(loader)
-    if not loader_returns or not (
-        isinstance(loader_returns[-1].value, ast.Name)
-        and loader_returns[-1].value.id == module_name
-    ):
-        raise _Unsupported(f"loader_final_return_not_module:{loader.name}")
-    for other in loader_returns[:-1]:
-        if not _verify_cache_guard(
-            other, loader, switch_file, split_path, module, local, lookup, functions
-        ):
-            raise _Unsupported(f"loader_extra_return:{loader.name}")
+        raise _Unsupported(f"loader_extra_return:{loader.name}")
     evidence = (
-        f"{loader.name}: spec_from_file_location path resolves to {split_path.name} "
-        f"(line {loader.lineno})"
+        f"{loader.name}: canonical 10-statement literal sibling loader sequence; "
+        f"source={split_path.name}"
     )
     return split_path.resolve(), evidence
+
+
+def _path_root_name(expr: ast.expr) -> str:
+    if isinstance(expr, ast.Name):
+        return expr.id
+    raise _Unsupported("loader_path_not_name")
 
 
 def _module_scope_conflict(
@@ -701,9 +822,7 @@ def _module_scope_conflict(
 ) -> bool:
     allowed = allowed_nodes or set()
     for name in protected:
-        if any(
-            id(node) not in allowed for node in _binding_nodes(tree, name)
-        ):
+        if any(id(node) not in allowed for node in _binding_nodes(tree, name)):
             return True
 
     def targets_of(node: ast.AST) -> list[ast.expr]:

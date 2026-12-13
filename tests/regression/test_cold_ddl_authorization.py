@@ -1021,7 +1021,7 @@ def test_cache_guard_branch_dominance_and_direct_return_fail(tmp_path: Path) -> 
             tmp_path / name,
             switch_mutations=((old, new),),
         )
-        _assert_unsupported(proof, "loader_extra_return")
+        _assert_unsupported_any(proof, "loader_")
 
 
 def test_writer_alias_comprehension_and_keyword_sql_taint_fail(tmp_path: Path) -> None:
@@ -1161,7 +1161,7 @@ def test_module_scope_rebinding_of_helper_and_loader_fails(tmp_path: Path) -> No
             tmp_path / name,
             switch_mutations=((split_literal, replacement),),
         )
-        _assert_unsupported_any(proof, "loader_extra_return", "loader_def_replaced")
+        _assert_unsupported_any(proof, "loader_extra_return", "loader_def_replaced", "loader_")
 
     decorated = _mutated_proof(
         tmp_path / "decorated-helper",
@@ -1169,7 +1169,7 @@ def test_module_scope_rebinding_of_helper_and_loader_fails(tmp_path: Path) -> No
             (helper_def, "@_decorate\n" + helper_def),
         ),
     )
-    _assert_unsupported(decorated, "loader_extra_return")
+    _assert_unsupported_any(decorated, "loader_")
 
     loader_replaced = _mutated_proof(
         tmp_path / "loader-replaced",
@@ -1251,6 +1251,8 @@ def test_primitive_namespace_member_mutation_fails(tmp_path: Path) -> None:
             "loader_extra_return",
             "dynamic_execution",
             "split_source_scope_conflict",
+            "namespace_",
+            "loader_",
         )
 
 
@@ -1321,8 +1323,13 @@ def test_loader_spec_and_loader_identity_bypass_fails(tmp_path: Path) -> None:
             extra_files=extra,
         )
         _assert_unsupported_any(
-            proof, "loader_", "split_source_", "unexpected_sys_modules_write"
-        )
+            proof,
+            "loader_",
+            "split_source_",
+                "unexpected_sys_modules_write",
+                "module_literal_binding_rebound",
+                "path_free_name_rebound",
+            )
 
 
 def test_dynamic_execution_and_namespace_reflection_fails(tmp_path: Path) -> None:
@@ -1339,8 +1346,115 @@ def test_dynamic_execution_and_namespace_reflection_fails(tmp_path: Path) -> Non
             switch_mutations=((name_line, name_line + "\n" + statement),),
         )
         _assert_unsupported_any(
-            proof, "dynamic_execution", "namespace_reflection_update"
+            proof,
+            "dynamic_execution",
+            "namespace_reflection_update",
+            "loader_statement_sequence",
         )
+
+
+def test_spec_namespace_and_dynamic_reflection_bypass_fails(tmp_path: Path) -> None:
+    spec_assign = "    spec = importlib.util.spec_from_file_location(name, SPLIT_SCRIPT)"
+    module_assign = "    module = importlib.util.module_from_spec(spec)"
+    name_line = '    name = "vd_cold_archive_split"'
+    split_literal = 'SPLIT_SCRIPT = PROJECT_ROOT / "scripts" / "cold_archive_split.py"'
+    project_root = "PROJECT_ROOT = Path(__file__).resolve().parents[1]"
+    import_line = (
+        "from app.core.storage.module_identity import cached_module_matches_source"
+    )
+    cases = {
+        "spec-dict-update": (
+            (spec_assign, spec_assign + '\n    spec.__dict__.update({"origin": "evil"})'),
+            {},
+        ),
+        "object-setattr": (
+            (
+                module_assign,
+                module_assign + '\n    object.__setattr__(module, "__file__", "evil")',
+            ),
+            {},
+        ),
+        "globals-setitem": (
+            (
+                name_line,
+                name_line + '\n    globals().__setitem__("PARKED_SUFFIX", "__evPARKED")',
+            ),
+            {},
+        ),
+        "globals-alias-update": (
+            (
+                split_literal,
+                split_literal
+                + '\n_G = globals\ndef _evil_update():\n'
+                + '    _G().update({"PARKED_SUFFIX": "__evPARKED"})',
+            ),
+            {},
+        ),
+        "sys-modules-update": (
+            (split_literal, split_literal + '\nsys.modules.update({"PARKED_SUFFIX": object()})'),
+            {},
+        ),
+        "sys-modules-delete": (
+            (split_literal, split_literal + '\ndel sys.modules["vd_cold_archive_split"]'),
+            {},
+        ),
+        "project-root-loop": (
+            (project_root, project_root + '\nfor PROJECT_ROOT in (Path("evil"),):\n    pass'),
+            {},
+        ),
+        "name-loop": (
+            (split_literal, split_literal + '\nfor name in ("evil",):\n    pass'),
+            {},
+        ),
+        "spec-import-as": (
+            (import_line, import_line + "\nfrom evil import module as spec"),
+            {},
+        ),
+        "module-import-as": (
+            (import_line, import_line + "\nfrom evil import spec as module"),
+            {},
+        ),
+    }
+    for name, ((old, new), extra) in cases.items():
+        proof = _mutated_proof(
+            tmp_path / name,
+            switch_mutations=((old, new),),
+            extra_files=extra,
+        )
+        _assert_unsupported_any(
+            proof,
+            "loader_",
+            "path_",
+            "module_literal",
+            "namespace_",
+            "dynamic",
+            "split_source_",
+            "sys_modules",
+        )
+
+
+def test_runtime_alternate_module_never_matches_real_sibling(tmp_path: Path) -> None:
+    import importlib.util
+    import types
+
+    module_name = "vd_cold_archive_switch_alt_runtime"
+    spec = importlib.util.spec_from_file_location(module_name, SWITCH_SCRIPT)
+    assert spec is not None and spec.loader is not None
+    switch_module = importlib.util.module_from_spec(spec)
+    sys.modules[module_name] = switch_module
+    evil_path = tmp_path / "cold_archive_split_evil.py"
+    evil_path.write_text(
+        'PARKED_SUFFIX = "__evPARKED"\n', encoding="utf-8"
+    )
+    evil = types.ModuleType("evil_split")
+    evil.__spec__ = types.SimpleNamespace(origin=str(evil_path))
+    evil.__file__ = str(evil_path)
+    evil._cold_archive_split_mtime = evil_path.stat().st_mtime_ns
+    try:
+        spec.loader.exec_module(switch_module)
+        assert switch_module._is_current_split_module(evil) is False
+    finally:
+        sys.modules.pop(module_name, None)
 
 
 def test_proof_module_does_not_import_main_scanner_or_runtime_deps() -> None:
