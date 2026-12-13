@@ -3034,3 +3034,85 @@ def test_task89r_module_type_dict_alias_write_fails_closed() -> None:
         + tail
     )
     assert _cursor_proof(_cursor_source(source)).status == "unsupported"
+
+
+def test_task89r_effect_preflight_runs_without_iso_gate() -> None:
+    # unknown receiver / foreign resource arg / ModuleType dict write 不能靠
+    # 日期构造或 ISO 转换把 entry preflight 打开；没有 Date/ISO 也必须 Unsupported。
+    cases = {
+        "global_unknown_patch": (
+            "def make_thing():\n"
+            "    return object()\n\n\n"
+            "thing = make_thing()\n"
+            "thing.patch()\n"
+        ),
+        "foreign_reader_class": (
+            "from my_helpers import retarget\n\n\n"
+            "retarget(_Reader)\n"
+        ),
+        "foreign_reader_instance": (
+            "from my_helpers import retarget\n\n\n"
+            "def go(reader: _Reader):\n"
+            "    retarget(reader)\n\n\n"
+            "go(_Reader())\n"
+        ),
+        "module_type_dict_alias": (
+            "import types\n\n\n"
+            'ns = types.ModuleType("probe")\n'
+            "raw = ns.__dict__\n"
+            'raw["setattr"] = int\n'
+        ),
+    }
+    for label, body in cases.items():
+        proof = _cursor_proof(_cursor_source(body))
+        assert proof.status == "unsupported", (label, proof.rejections)
+
+
+def test_task89r_effect_preflight_applies_to_lazy_and_schema(tmp_path: Path) -> None:
+    unknown_patch = (
+        "\n\ndef make_thing():\n"
+        "    return object()\n\n\n"
+        "thing = make_thing()\n"
+        "thing.patch()\n"
+    )
+    lazy = _lazy_proof(
+        _lazy_source(
+            "self._sqlite = open_readonly_sqlite(self._sqlite_path)",
+            extra=unknown_patch,
+        )
+    )
+    assert lazy.status == "unsupported", lazy.rejections
+
+    schema = _schema_proof(tmp_path, _caller() + unknown_patch)
+    assert schema.status == "unsupported", schema.rejections
+
+
+def test_task89r_import_member_capability_route_fails_closed() -> None:
+    # import 模块/成员调用不能凭“来自 import”整体放行：未声明 typed API 的
+    # module member 收到 _Reader/class 能力实参时可能把身份转发给未知代码改写。
+    tail = "def calls(reader: _Reader):\n" + _task141_iso_tail()
+    cases = {
+        "foreign_module_member": (
+            "import my_helpers\n\n\nmy_helpers.retarget(_Reader)\n\n\n"
+        ),
+        "literal_dunder_import_member": (
+            '__import__("my_helpers").retarget(_Reader)\n\n\n'
+        ),
+    }
+    for label, body in cases.items():
+        proof = _cursor_proof(_cursor_source(_task141_evil() + body + tail))
+        assert proof.status == "unsupported", (label, proof.rejections)
+
+
+def test_task89r_import_member_without_capability_stays_proven() -> None:
+    # 无 capability 实参的普通外部 module 调用不是本模块 namespace 写；
+    # 这条边界与上一反例成对存在（不是“import 一律 safe”）。
+    body = (
+        "import my_helpers\n\n\n"
+        "def calls(reader: _Reader):\n"
+        '    my_helpers.run("probe")\n'
+        '    reader.rows("SELECT 1")\n'
+        "    return 1\n"
+    )
+    proof = _cursor_proof(_cursor_source(_task141_evil() + body))
+    assert proof.status == STATUS_PROVEN, proof.rejections

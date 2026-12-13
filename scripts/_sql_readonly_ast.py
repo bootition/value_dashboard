@@ -1408,6 +1408,7 @@ def _native_patched_tree(
     imports: dict[str, _Import],
     module_names: set[str],
     members: frozenset[str] = _NATIVE_MEMBERS,
+    force_closure: bool = False,
 ) -> bool:
     """真实 native source：只从 literal import 的名字及其 vars()/__dict__ alias 出发。"""
     names = {
@@ -1415,7 +1416,7 @@ def _native_patched_tree(
         for local, entry in imports.items()
         if entry.module in module_names or (entry.name and entry.module in module_names)
     }
-    if not names:
+    if not names and not force_closure:
         return False
     aliases: set[str] = set()
     source_slots = {f"vars({name})" for name in names} | {f"{name}.__dict__" for name in names}
@@ -2395,6 +2396,10 @@ def _native_patched_tree(
                 and isinstance(value.func, ast.Name)
                 and value.func.id in {"dict", "list", "set"}
             ):
+                kinds.add("plain")
+            elif isinstance(value, ast.Constant):
+                # file-local class 的字面量字段是普通数据（如 Row.name = "probe"），
+                # 不是 module/member namespace；未知来源才保持 unknown。
                 kinds.add("plain")
             else:
                 kinds.add("unknown")
@@ -4149,6 +4154,42 @@ def _native_patched_tree(
             return False
         return _local_owner_attr(call, func.value)
 
+    def _file_local_unknown_actual(actual: ast.expr, owner: ast.AST | None) -> bool:
+        """当前文件内的 unknown factory 来源：Call 或本地绑定到 Call 的名字。"""
+        if isinstance(actual, ast.Call):
+            return True
+        if isinstance(actual, ast.Name) and owner is not None:
+            values = _assigned_values(owner, actual.id)
+            if not values:
+                values = instance_values.get(actual.id) or []
+            return any(isinstance(value, ast.Call) for value in values)
+        return False
+
+
+    def _external_actual_boundary(actual: ast.expr, owner: ast.AST | None) -> bool:
+        """unknown actual 只有确属文件外 context 才允许：owner 形参且文件内无调用点。"""
+        if not isinstance(actual, ast.Name) or not isinstance(
+            owner, (ast.FunctionDef, ast.AsyncFunctionDef)
+        ):
+            return False
+        parameters = {
+            argument.arg
+            for argument in owner.args.posonlyargs
+            + owner.args.args
+            + owner.args.kwonlyargs
+        }
+        if actual.id not in parameters:
+            return False
+        for node in ast.walk(tree):
+            if (
+                isinstance(node, ast.Call)
+                and isinstance(node.func, ast.Name)
+                and node.func.id == owner.name
+            ):
+                return False
+        return True
+
+
     def _helper_actuals_ok(
         target: ast.FunctionDef | ast.AsyncFunctionDef,
         call: ast.Call,
@@ -4210,7 +4251,9 @@ def _native_patched_tree(
             if actual is None:
                 return False
             actual_role = _expr_role(actual, owner, depth + 1)
-            if actual_role not in _SAFE_DATA_ROLES and actual_role != _ROLE_UNKNOWN:
+            if actual_role in _SAFE_DATA_ROLES:
+                continue
+            if actual_role != _ROLE_UNKNOWN:
                 return False
         return True
 
@@ -4312,9 +4355,22 @@ def _native_patched_tree(
             while isinstance(imported_root, ast.Attribute):
                 imported_root = imported_root.value
             if isinstance(imported_root, ast.Name) and imported_root.id in imports:
-                # import 模块/member/class 链上的只读 fabricator
-                # （date.fromisoformat / datetime.date.fromisoformat / hashlib.sha256）；
-                # 真实篡改由上方 target/mutation 分支拦截，不能把 import 名本身当 taint。
+                # import 模块/member 链上的调用必须取得真实 typed return/effect：
+                # 未声明成员只有在 from-import 且无 capability 实参时才按普通外部调用，
+                # 否则不能凭 import 名整体放行。
+                imported_entry = imports[imported_root.id]
+                call_role = _call_role(node, function_owner, 1)
+                if capability_args and not _proven_argument_api(node):
+                    return False
+                if imported_entry.name is None:
+                    # 普通 module 对象上的未知成员（pyarrow/qt 等）：没有 capability
+                    # 实参时只可能是外部调用，不是本模块 namespace 写；有 capability
+                    # 实参必须由 _proven_argument_api 的 canonical 契约放行。
+                    continue
+                if call_role == _ROLE_UNKNOWN and not _proven_argument_api(node):
+                    # from-import 成员不是 canonical provider/foreign API 时不能当
+                    # typed fabricator（防止 any import member 放行）。
+                    return False
                 continue
             if _is_native_slot(receiver, names):
                 continue
@@ -4455,6 +4511,205 @@ def _native_patched_tree(
                 return True
         return False
 
+    def _parameter_names(function: ast.AST | None) -> set[str]:
+        """函数的全部形参名；非函数返回空集。"""
+        if not isinstance(function, (ast.FunctionDef, ast.AsyncFunctionDef)):
+            return set()
+        names = {
+            argument.arg
+            for argument in function.args.posonlyargs
+            + function.args.args
+            + function.args.kwonlyargs
+        }
+        if function.args.vararg is not None:
+            names.add(function.args.vararg.arg)
+        if function.args.kwarg is not None:
+            names.add(function.args.kwarg.arg)
+        return names
+
+    def _enclosing_function_node(node: ast.AST | None) -> ast.AST | None:
+        """按真实父子链找 owner function（不依赖同名方法会互相覆盖的 name map）。"""
+        current = role_parents.get(id(node)) if node is not None else None
+        while current is not None:
+            if isinstance(current, (ast.FunctionDef, ast.AsyncFunctionDef)):
+                return current
+            current = role_parents.get(id(current))
+        return None
+
+    def _typed_provider_annotation(annotation: ast.expr | None) -> bool:
+        """annotation 指明具体 class/provider（Name/Attribute/union）才算 typed。"""
+        if annotation is None:
+            return False
+        if isinstance(annotation, ast.Constant):
+            return False
+        if isinstance(annotation, ast.Name):
+            return annotation.id not in {
+                "Any",
+                "object",
+                "str",
+                "int",
+                "float",
+                "bool",
+                "bytes",
+                "dict",
+                "list",
+                "tuple",
+                "set",
+                "frozenset",
+            }
+        if isinstance(annotation, ast.Attribute):
+            return True
+        if isinstance(annotation, ast.BinOp) and isinstance(annotation.op, ast.BitOr):
+            return _typed_provider_annotation(
+                annotation.left
+            ) or _typed_provider_annotation(annotation.right)
+        return False
+
+    def _interface_creation(
+        expr: ast.expr, call: ast.AST | None, depth: int = 0
+    ) -> bool:
+        """caller/import/file-local factory 表达式产出的接口对象（含 with 上下文）。"""
+        if depth > 3:
+            return False
+        if isinstance(expr, (ast.Name, ast.Attribute)):
+            return _argument_interface(expr, call, depth + 1)
+        if not isinstance(expr, ast.Call):
+            return False
+        callee = expr.func
+        if isinstance(callee, ast.Name):
+            return (
+                callee.id in imports
+                or callee.id in local_functions
+                or callee.id in local_class_defs
+                or callee.id in _PURE_BUILTINS
+                or callee.id in _BUILTIN_CALLABLE_NAMES
+            )
+        if isinstance(callee, ast.Attribute):
+            root: ast.expr = callee.value
+            while isinstance(root, ast.Attribute):
+                root = root.value
+            if isinstance(root, ast.Name) and root.id in imports:
+                return True
+            return _argument_interface(callee.value, call, depth + 1)
+        return False
+
+    def _argument_interface(
+        receiver: ast.expr | None, call: ast.AST | None, depth: int = 0
+    ) -> bool:
+        """caller-provided（形参/with/self 字段或属性）的接口对象。
+
+        这类对象上的方法调用不构成本模块 namespace 写；它与“未知 local factory
+        产出的对象”严格分开（后者只对 handle/conn 方法名由 _created_handle 放行）。
+        """
+        if receiver is None or depth > 3:
+            return False
+        owner = _enclosing_function_node(call)
+        if isinstance(receiver, ast.Name):
+            if isinstance(owner, (ast.FunctionDef, ast.AsyncFunctionDef)):
+                if receiver.id in _parameter_names(owner):
+                    if not _assigned_values(owner, receiver.id):
+                        return True
+                    annotation = next(
+                        (
+                            argument.annotation
+                            for argument in owner.args.posonlyargs
+                            + owner.args.args
+                            + owner.args.kwonlyargs
+                            if argument.arg == receiver.id
+                        ),
+                        None,
+                    )
+                    if _typed_provider_annotation(annotation):
+                        # typed provider 形参（即使函数体内重新赋成同一接口）仍是
+                        # caller-owned 接口对象；非 typed annotation 才要求未重绑。
+                        return True
+                for value in _assigned_values(owner, receiver.id):
+                    if (
+                        isinstance(value, ast.Name)
+                        and value.id != receiver.id
+                        and _argument_interface(value, call, depth + 1)
+                    ):
+                        return True
+                for node in ast.walk(owner):
+                    if not isinstance(node, (ast.With, ast.AsyncWith)):
+                        continue
+                    for item in node.items:
+                        if not (
+                            isinstance(item.optional_vars, ast.Name)
+                            and item.optional_vars.id == receiver.id
+                        ):
+                            continue
+                        if _interface_creation(item.context_expr, call, depth + 1):
+                            return True
+            return False
+        if isinstance(receiver, ast.Attribute):
+            if (
+                isinstance(receiver.value, ast.Name)
+                and receiver.value.id in {"self", "cls"}
+            ):
+                class_name = _enclosing_class_name(call) if call is not None else ""
+                if not class_name:
+                    return False
+                member = _method_defs(class_name).get(receiver.attr)
+                if member is not None:
+                    return _native_effect_free(member, 1)
+                for value in _class_field_values(class_name).get(receiver.attr) or []:
+                    if isinstance(value, ast.Name) and any(
+                        value.id in _parameter_names(method)
+                        for method in _method_defs(class_name).values()
+                    ):
+                        return True
+                    if _interface_creation(value, call, depth + 1):
+                        return True
+                return False
+            return _argument_interface(receiver.value, call, depth + 1)
+        if isinstance(receiver, ast.Call):
+            callee = receiver.func
+            if (
+                isinstance(callee, ast.Attribute)
+                and callee.attr in _CONN_METHODS
+                and (
+                    _argument_interface(callee.value, call, depth + 1)
+                    or _created_handle(callee.value, call)
+                )
+            ):
+                return True
+            return _interface_creation(receiver, call, depth + 1)
+        return False
+
+    def _created_handle(receiver: ast.expr | None, call: ast.AST | None) -> bool:
+        """creation-owned handle：只对 conn/cursor 方法名放行（ephemeral handle）。"""
+        if receiver is None:
+            return False
+        owner = _enclosing_function_node(call)
+        if isinstance(receiver, ast.Name) and isinstance(
+            owner, (ast.FunctionDef, ast.AsyncFunctionDef)
+        ):
+            for value in _assigned_values(owner, receiver.id):
+                if isinstance(value, ast.Call):
+                    return _interface_creation(value, call, 1)
+            return False
+        if isinstance(receiver, ast.Call):
+            return _interface_creation(receiver, call, 1)
+        return False
+
+    def _literal_import_module(expr: ast.expr) -> str:
+        """__import__("pkg").attr 链的精确 module 路径；非字面/带 kwargs 返回 ""。"""
+        if (
+            isinstance(expr, ast.Call)
+            and isinstance(expr.func, ast.Name)
+            and expr.func.id == "__import__"
+            and len(expr.args) >= 1
+            and not expr.keywords
+            and isinstance(expr.args[0], ast.Constant)
+            and isinstance(expr.args[0].value, str)
+        ):
+            return expr.args[0].value
+        if isinstance(expr, ast.Attribute):
+            base = _literal_import_module(expr.value)
+            return f"{base}.{expr.attr}" if base else ""
+        return ""
+
     def _local_method_effect(call: ast.Call, func: ast.Attribute) -> bool | None:
         """True=无 native 副作用；False=本地 owner 有副作用；None=非本地 owner。"""
         receiver = func.value
@@ -4462,22 +4717,59 @@ def _native_patched_tree(
             return False
         if _conn_capability_call(call, func):
             return True
-        if func.attr in _CONN_METHODS:
-            # conn/cursor 方法本身不是 native namespace 写；SQL 参数是否被收证由
-            # SQL sink 审计单独负责，这里只裁定“是否篡改模块命名空间”。
+        if func.attr in _CONN_METHODS and (
+            _argument_interface(receiver, call) or _created_handle(receiver, call)
+        ):
+            # 方法名不是 owner 证明：只有本地 class 字段/实例、caller-provided
+            # 接口对象或 creation/argument field 的 handle 才能走 conn 名字。
             return True
+        # 未知 receiver 的 .execute 继续落到下面的 value-role/owner 关闭。
         imported_root = receiver
         while isinstance(imported_root, ast.Attribute):
             imported_root = imported_root.value
         if isinstance(imported_root, ast.Name) and imported_root.id in imports:
-            return True
+            imported_owner = enclosing_function_by_node.get(id(call))
+            capability_args = any(
+                _capability_argument(argument, imported_owner)
+                for argument in call.args
+                if not isinstance(argument, ast.Starred)
+            ) or any(
+                _capability_argument(keyword.value, imported_owner)
+                for keyword in call.keywords
+            )
+            imported_entry = imports[imported_root.id]
+            call_role = _call_role(call, imported_owner, 1)
+            if capability_args and not _proven_argument_api(call):
+                return False
+            # from-import 成员没有真实 typed 契约时不按 import 名放行；
+            # 普通 module 对象上的未知成员仍需无 capability 实参。
+            return imported_entry.name is None or call_role != _ROLE_UNKNOWN
         if (
             isinstance(imported_root, ast.Call)
             and isinstance(imported_root.func, ast.Name)
             and imported_root.func.id == "__import__"
         ):
-            # 动态字面 import 得到的 module 也是只读 fabricator 来源；篡改会走赋值分支。
-            return True
+            imported_owner = enclosing_function_by_node.get(id(call))
+            capability_args = any(
+                _capability_argument(argument, imported_owner)
+                for argument in call.args
+                if not isinstance(argument, ast.Starred)
+            ) or any(
+                _capability_argument(keyword.value, imported_owner)
+                for keyword in call.keywords
+            )
+            # literal __import__ 不能单独豁免其所有方法：先解析精确 module 路径，
+            # 只有 canonical provider 模块/成员给 typed 角色时才放行，且不接受
+            # capability 实参。
+            module_path = _literal_import_module(receiver)
+            provider = module_path.split(".", 1)[0] if module_path else ""
+            member = module_path.rsplit(".", 1)[-1] if "." in module_path else ""
+            typed = (
+                _PROVIDER_APIS.get(provider, {}).get(member, "")
+                if member
+                else _PROVIDER_MODULE_ROLES.get(provider, "")
+            )
+            return bool(typed) and not capability_args
         if _is_native_slot(receiver, names):
             return True
         if isinstance(receiver, ast.Name) and receiver.id in {"self", "cls"}:
@@ -4518,6 +4810,10 @@ def _native_patched_tree(
             # receiver 已有 typed 值/handle 角色（data/path/parser/conn/...）：属性方法
             # 调用不是 module namespace 写；INSTANCE/CLASS 仍必须走 file-local class
             # owner 解析（上面已处理），未解析即 fail closed。
+            return None
+        if _argument_interface(receiver, call):
+            # caller-provided/argument field 的接口对象（typed provider、with 绑定、
+            # self 字段/属性）：其上方法调用不构成本模块 namespace 写。
             return None
         # whole-tree unknown Attribute callee：receiver 来源/返回角色均未证，
         # 不能默认“无副作用”；否则 global/plain function 中的 thing.patch() 会漏过。
@@ -4881,6 +5177,8 @@ def _native_patched_tree(
             if func.id in imports and (
                 _foreign_call_role(func) or _provider_call_role(func)
             ):
+                # 显式 typed 的外部 API 已有参数/返回契约；未声明的外来 callee
+                # 落到下面的 capability 实参检查，不能按 import 名整体放行。
                 continue
         else:
             continue
@@ -4891,17 +5189,27 @@ def _native_patched_tree(
             # （如 spec.table 的 field_kind=unknown）当作 capability。
             if _module_like(argument) or _is_reflection(argument):
                 return True
-            if isinstance(argument, ast.Name) and (
-                argument.id in local_class_defs or argument.id in imports
-            ):
-                return True
+            if isinstance(argument, ast.Name):
+                if argument.id in local_class_defs:
+                    return True
+                entry = imports.get(argument.id)
+                # from-import 的常量/值是普通数据，不是 module capability；
+                # 只有 import 的 module 对象才算。
+                if entry is not None and entry.name is None:
+                    return True
+                full_name = _imported_entry_name(argument)
+                if full_name and full_name in _FOREIGN_TYPE_ROLES:
+                    # from-import 的 canonical typed class（datetime.datetime 等）
+                    # 仍是可被外来代码改名/替换的 capability。
+                    return True
             if _local_class_of(argument, owner):
                 return True
-            root_expr = argument
-            while isinstance(root_expr, ast.Attribute):
-                root_expr = root_expr.value
-            if isinstance(root_expr, ast.Name) and root_expr.id in imports:
-                return True
+            if isinstance(argument, ast.Attribute):
+                root_expr: ast.expr = argument
+                while isinstance(root_expr, ast.Attribute):
+                    root_expr = root_expr.value
+                if isinstance(root_expr, ast.Name) and root_expr.id in imports:
+                    return True
             return _expr_role(argument, owner, 1) in _RESOURCE_ROLES
 
         capability_actual = any(
@@ -4939,6 +5247,144 @@ def _sys_modules_mutated(scope: _Scope) -> bool:
         if mutation.base == "sys" and mutation.name in {None, "modules"}:
             return True
     return False
+
+
+def _module_type_namespace_write(tree: ast.Module, imports: dict[str, _Import]) -> bool:
+    """types.ModuleType()/importlib.import_module() 得到的可变 namespace 被写入。
+
+    这类对象只按“可变 module/namespace”身份跟踪：构造别名、__dict__/vars()
+    别名以及它们的属性/下标写都必须 Unsupported；不把它降级成普通 dict 数据。
+    """
+    factories: set[str] = {
+        local
+        for local, entry in imports.items()
+        if (entry.module == "types" and entry.name == "ModuleType")
+        or (entry.module == "importlib" and entry.name == "import_module")
+    }
+
+    def _factory_call(expr: ast.expr) -> bool:
+        if not isinstance(expr, ast.Call):
+            return False
+        callee = expr.func
+        if isinstance(callee, ast.Name):
+            return callee.id in factories
+        if not isinstance(callee, ast.Attribute):
+            return False
+        if not isinstance(callee.value, ast.Name):
+            return False
+        entry = imports.get(callee.value.id)
+        if entry is None:
+            return False
+        return (entry.module, entry.name) in {
+            ("types", None),
+            ("importlib", None),
+        } and callee.attr in {"ModuleType", "import_module"}
+
+    module_aliases: set[str] = set()
+    dict_aliases: set[str] = set()
+    changed = True
+    while changed:
+        changed = False
+        for node in ast.walk(tree):
+            targets: list[ast.expr] = []
+            value: ast.expr | None = None
+            if isinstance(node, ast.Assign):
+                targets, value = node.targets, node.value
+            elif isinstance(node, (ast.AnnAssign, ast.NamedExpr)) and node.value is not None:
+                targets, value = [node.target], node.value
+            if value is None:
+                continue
+            created = _factory_call(value)
+            namespace_dict = (
+                isinstance(value, ast.Attribute)
+                and value.attr == "__dict__"
+                and isinstance(value.value, ast.Name)
+                and value.value.id in module_aliases
+            ) or (
+                isinstance(value, ast.Call)
+                and isinstance(value.func, ast.Name)
+                and value.func.id == "vars"
+                and len(value.args) == 1
+                and isinstance(value.args[0], ast.Name)
+                and value.args[0].id in module_aliases
+            )
+            for target in targets:
+                if not isinstance(target, ast.Name):
+                    continue
+                if created and target.id not in module_aliases:
+                    module_aliases.add(target.id)
+                    changed = True
+                if namespace_dict and target.id not in dict_aliases:
+                    dict_aliases.add(target.id)
+                    changed = True
+
+    def _namespace_expr(expr: ast.expr) -> bool:
+        if isinstance(expr, ast.Name):
+            return expr.id in module_aliases or expr.id in dict_aliases
+        if isinstance(expr, ast.Attribute):
+            if expr.attr == "__dict__":
+                return _namespace_expr(expr.value)
+            return False
+        if isinstance(expr, ast.Call):
+            if (
+                isinstance(expr.func, ast.Name)
+                and expr.func.id == "vars"
+                and len(expr.args) == 1
+            ):
+                return _namespace_expr(expr.args[0])
+            return _factory_call(expr)
+        return False
+
+    for node in ast.walk(tree):
+        targets: list[ast.expr] = []
+        if isinstance(node, ast.Assign):
+            targets = list(node.targets)
+        elif isinstance(node, (ast.AnnAssign, ast.AugAssign, ast.Delete)):
+            targets = [node.target]
+        for target in targets:
+            if isinstance(target, (ast.Subscript, ast.Attribute)) and _namespace_expr(
+                target.value
+            ):
+                return True
+        if not isinstance(node, ast.Call):
+            continue
+        callee = node.func
+        if not (
+            isinstance(callee, ast.Name)
+            and callee.id in {"setattr", "delattr"}
+        ):
+            continue
+        if node.args and _namespace_expr(node.args[0]):
+            return True
+    return False
+
+
+def _tree_effect_preflight(scope: _Scope) -> list[str]:
+    """入口级 effect/preflight：与 datetime/ISO 证明是否存在无关。
+
+    unknown receiver Attribute call、foreign callee 收到 module/class/reader/connection
+    资源实参、ModuleType/namespace dict write 必须在每个 proof 的入口失败，不能等
+    ISO/date 证明顺带触发。分析范围内所有 call/statement 一视同仁；未被调用的
+    file-local helper 若内部仍是 unknown effect 也按 Unsupported。
+    """
+    module_names = {entry.module.split(".", 1)[0] for entry in scope.imports.values()}
+    if _native_patched_tree(
+        scope.tree,
+        scope.inventory,
+        scope.imports,
+        module_names,
+        force_closure=True,
+    ):
+        return [
+            "tree contains unproven native effect/unknown callee (entry preflight, "
+            "independent of datetime/ISO proof)"
+        ]
+    if _module_type_namespace_write(scope.tree, scope.imports) or _sys_modules_mutated(scope):
+        return [
+            "tree writes a ModuleType/importlib namespace or sys.modules (entry preflight, "
+            "independent of datetime/ISO proof)"
+        ]
+    return []
 
 
 _CONTAINER_MUTATORS = frozenset(
@@ -6351,7 +6797,7 @@ def prove_sqlite_lazy_readonly(
     """证明惰性属性实际返回的连接是 mode=ro 主库连接；任何 fallback/重绑失败。"""
     scope = _Scope.build(tree, module)
     owner_name = f"{module}::{class_name}.{property_name}"
-    rejections: list[str] = []
+    rejections: list[str] = _tree_effect_preflight(scope)
     evidence: list[str] = [
         "lazy getter：唯一 Return 返回 self.<field>；field 的 non-None 赋值只在 getter 内",
         "scope=primary_database_only：mode=ro 只保护主库，ATTACH/跨 schema 查询不在覆盖内",
@@ -6640,7 +7086,7 @@ def prove_strict_select_cursor(
     """沿真实类内转发链收集 _cursor 的实际 SQL 参数并分类。"""
     scope = _Scope.build(tree, module)
     owner_name = f"{module}::{class_name}.{method_name}"
-    rejections: list[str] = []
+    rejections: list[str] = _tree_effect_preflight(scope)
     evidence: list[str] = [
         "collect call sites：_cursor 及其文件内转发方法（self.row/rows/scalar）的全部实际参数",
         "每个实际参数必须解析为单条 SELECT 或只读 PRAGMA，且只引用主 schema；未知/多值/ATTACH 全拒绝",
@@ -7697,9 +8143,9 @@ def prove_schema_init_fresh_store(
 ) -> Proof:
     """字面 import + real module source + fresh-only destination 的 schema 初始化证明。"""
     caller_scope = _Scope.build(caller_tree, caller_module)
+    rejections: list[str] = _tree_effect_preflight(caller_scope)
     target = f"{schema_module}.{function_name}"
     owners = (f"{schema_module}::{function_name}",)
-    rejections: list[str] = []
     evidence: list[str] = []
     boundaries: list[str] = list(_PROOF_BOUNDARIES_COMMON)
     bindings: list[Binding] = []
@@ -7832,6 +8278,7 @@ def prove_schema_init_fresh_store(
             tuple(boundaries),
         )
     schema_scope = _Scope.build(schema_tree, schema_module)
+    rejections.extend(_tree_effect_preflight(schema_scope))
     schema_function = schema_scope.functions.get(function_name)
     if schema_function is None:
         return Proof(
