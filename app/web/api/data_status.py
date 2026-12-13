@@ -23,6 +23,7 @@ from fastapi import APIRouter, HTTPException, Query, Request
 from app.core.financial_period import CN_TZ
 from app.core.missing_conditions import actionable_missing_condition
 from app.core.quality.null_reasons import DOMAINS, reason_distribution
+from app.core.update_health import load_business_health, read_watchdog_latest
 
 logger = logging.getLogger(__name__)
 
@@ -179,6 +180,14 @@ def _store_summary(request: Request, summary: dict) -> None:
 _actionable_missing_condition = actionable_missing_condition
 
 
+def _with_operational_health(summary: dict, sqlite) -> dict:
+    """Overlay fresh durable/watchdog facts on both fresh and cached summaries."""
+    result = dict(summary)
+    result["data_health"] = load_business_health(sqlite)
+    result["watchdog"] = read_watchdog_latest()
+    return result
+
+
 def _freshness_ages(duck, *, now: datetime | None = None) -> dict:
     """Return price/data staleness ages for the data-status summary.
 
@@ -314,7 +323,7 @@ def get_summary(request: Request) -> dict:
     )
     if needs_refresh:
         _ensure_summary_refresh(request)
-    return cached
+    return _with_operational_health(cached, request.app.state.sqlite)
 
 
 def _ensure_summary_refresh(request: Request) -> None:
@@ -465,7 +474,7 @@ def _lightweight_summary(request: Request) -> dict:
         last_update = None
     # reports/199 §3：占位摘要不再交白卷（`dates: {}` 会被前端渲染成「—」）。
     dates = _lightweight_dates(request)
-    return {
+    summary = {
         "data_quality": {
             "minimum_data_readiness": readiness,
             "dates": dates,
@@ -489,6 +498,7 @@ def _lightweight_summary(request: Request) -> dict:
         "stale_reason": "auto_update_active_no_cache",
         "checking": True,
     }
+    return _with_operational_health(summary, request.app.state.sqlite)
 
 
 def _build_summary_from_state(state) -> dict:
@@ -500,7 +510,7 @@ def _build_summary_from_state(state) -> dict:
 
     startup_readiness = getattr(state, "startup_readiness", None)
     if isinstance(startup_readiness, dict) and startup_readiness.get("checking"):
-        return {
+        return _with_operational_health({
             "data_quality": {
                 "minimum_data_readiness": dict(startup_readiness),
                 "dates": {},
@@ -513,7 +523,7 @@ def _build_summary_from_state(state) -> dict:
             },
             "minimum_data_readiness": dict(startup_readiness),
             "checking": True,
-        }
+        }, sqlite)
 
     try:
         summary: dict = {"data_quality": build_data_quality_status_cached(duck, sqlite)}
@@ -856,7 +866,7 @@ def _build_summary_from_state(state) -> dict:
     if errors:
         raise HTTPException(status_code=503, detail={"error": "data status is partially unavailable", "fields": errors})
 
-    return summary
+    return _with_operational_health(summary, sqlite)
 
 
 @router.post("/auto-update/trigger")

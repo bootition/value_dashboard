@@ -17,9 +17,11 @@ import uuid
 from datetime import UTC, datetime
 from typing import Any
 
+from app.core.job_status import status_policy
 from app.core.storage.duckdb_store import DuckDBStore
 from app.core.storage.path_policy import DatabasePathSet, PathIsolationError
 from app.core.storage.sqlite_store import SQLiteStore
+from app.core.update_health import refresh_business_health
 from app.core.update_steps import STEP_ORDER
 
 logger = logging.getLogger(__name__)
@@ -88,6 +90,102 @@ STEP_LABELS: dict[str, str] = {
     **{step.name: (step.label or step.name) for step in STEP_ORDER},
     "check": "更新检查",
 }
+
+_TERMINAL_REASON_LIMIT = 1000
+_TERMINAL_FAILED_STEP_LIMIT = 20
+_TERMINAL_STEP_SUMMARY_LIMIT = 64
+_TERMINAL_NAME_LIMIT = 100
+
+
+def _summary_text(value: Any) -> str | None:
+    if value is None:
+        return None
+    text = str(value)
+    return text[:_TERMINAL_REASON_LIMIT] + ("…" if len(text) > _TERMINAL_REASON_LIMIT else "")
+
+
+def _bounded_step_summary(raw_name: Any, raw_step: Any) -> tuple[str, dict[str, Any]]:
+    name = str(raw_name)[:_TERMINAL_NAME_LIMIT]
+    step = raw_step if isinstance(raw_step, dict) else {"status": raw_step}
+    raw_status = step.get("status")
+    status = (
+        str(raw_status).strip().lower()[:_TERMINAL_NAME_LIMIT]
+        if raw_status is not None else "partial"
+    )
+    return name, {
+        "status": status,
+        "reason": _summary_text(step.get("reason")),
+        "error": _summary_text(step.get("error")),
+    }
+
+
+def _failed_step_summaries(step_summaries: dict[str, dict[str, Any]]) -> list[dict[str, Any]]:
+    return [
+        {
+            "step": name,
+            "status": summary["status"],
+            "reason": summary["reason"] or summary["error"],
+        }
+        for name, summary in step_summaries.items()
+        if status_policy(summary["status"]).rank >= status_policy("partial").rank
+    ]
+
+
+def _terminal_progress(
+    report: dict[str, Any],
+    *,
+    job_id: str,
+    started_at: str,
+    previous: dict[str, Any],
+) -> dict[str, Any]:
+    """Bounded, restart-readable audit data independent of the 20-line detail ring."""
+    raw_steps = report.get("steps") or {}
+    if not isinstance(raw_steps, dict):
+        raw_steps = {}
+    step_summaries = dict(previous.get("step_summaries") or {})
+    for raw_name, raw_step in raw_steps.items():
+        name, summary = _bounded_step_summary(raw_name, raw_step)
+        previous_summary = step_summaries.get(name, {})
+        for key in ("reason", "error"):
+            if summary[key] is None and previous_summary.get(key) is not None:
+                summary[key] = previous_summary[key]
+        step_summaries[name] = summary
+    failed_steps = _failed_step_summaries(step_summaries)
+    summaries_truncated = (
+        len(step_summaries) > _TERMINAL_STEP_SUMMARY_LIMIT
+        or bool((previous.get("terminal_summary") or {}).get("step_summaries_truncated"))
+    )
+    step_summaries = dict(list(step_summaries.items())[:_TERMINAL_STEP_SUMMARY_LIMIT])
+    raw_status = report.get("status")
+    status = (
+        str(raw_status).strip().lower()[:_TERMINAL_NAME_LIMIT]
+        if raw_status is not None else "partial"
+    )
+    terminal_reason = _summary_text(report.get("reason") or report.get("error"))
+    if terminal_reason is None:
+        terminal_reason = next(
+            (step["reason"] for step in failed_steps if step["reason"]), None,
+        )
+    terminal_summary = {
+        "status": status,
+        "reason": terminal_reason,
+        "finished_at": datetime.now(UTC).isoformat(),
+        "failed_step_count": len(failed_steps),
+        "failed_steps": failed_steps[:_TERMINAL_FAILED_STEP_LIMIT],
+        "failed_steps_truncated": len(failed_steps) > _TERMINAL_FAILED_STEP_LIMIT,
+        "step_summaries_truncated": summaries_truncated,
+    }
+    return {
+        "phase": "done",
+        "job_id": job_id,
+        "started_at": started_at,
+        "status": status,
+        "reason": _summary_text(report.get("reason")),
+        "steps": {name: step["status"] for name, step in step_summaries.items()},
+        "step_summaries": step_summaries,
+        "terminal_summary": terminal_summary,
+        "log": list(previous.get("log", []))[-20:],
+    }
 
 
 class AutoUpdateController:
@@ -314,6 +412,15 @@ class AutoUpdateController:
 
     # ─── 执行 ────────────────────────────────────────────────────
 
+    def _publish_business_health(self) -> None:
+        """Persist catch-up evidence separately from this round's process result."""
+        try:
+            health = refresh_business_health(self.duck, self.sqlite)
+            if health.get("status") == "unknown":
+                logger.warning("业务数据健康未知：%s", health.get("errors"))
+        except Exception:  # noqa: BLE001 - health observation must not rewrite job outcome
+            logger.exception("业务数据健康观察失败；不将其解释为已追平")
+
     def run_once(self, *, max_stocks: int = 0) -> dict[str, Any]:
         """立即执行一次增量更新（手动触发或启动后自动触发）。
 
@@ -357,22 +464,57 @@ class AutoUpdateController:
         def progress(step_name: str, step: dict[str, Any]) -> None:
             with self._lock:
                 previous = self._progress.get("steps", {})
-                status = step.get("status")
+                name, event_summary = _bounded_step_summary(step_name, step)
+                status = event_summary["status"]
+                policy = status_policy(status)
+                step_summaries = dict(self._progress.get("step_summaries") or {})
+                step_summaries[name] = event_summary
+                event_failed_steps = _failed_step_summaries(step_summaries)
+                terminal_summary = self._progress.get("terminal_summary")
+                if policy.rank >= status_policy("partial").rank:
+                    terminal_summary = {
+                        "status": status,
+                        "reason": event_summary["reason"] or event_summary["error"],
+                        "finished_at": None,
+                        "failed_step_count": len(event_failed_steps),
+                        "failed_steps": event_failed_steps[:_TERMINAL_FAILED_STEP_LIMIT],
+                        "failed_steps_truncated": (
+                            len(event_failed_steps) > _TERMINAL_FAILED_STEP_LIMIT
+                        ),
+                        "step_summaries_truncated": (
+                            len(step_summaries) > _TERMINAL_STEP_SUMMARY_LIMIT
+                            or bool((terminal_summary or {}).get("step_summaries_truncated"))
+                        ),
+                    }
+                step_summaries = dict(
+                    list(step_summaries.items())[:_TERMINAL_STEP_SUMMARY_LIMIT]
+                )
                 self._progress = {
                     "phase": f"step:{step_name}",
                     "job_id": job_id,
                     "started_at": started_at,
                     "steps": {**previous, step_name: step.get("status")},
+                    "step_summaries": step_summaries,
+                    "terminal_summary": terminal_summary,
+                    "log": self._progress.get("log", []),
                 }
                 label = STEP_LABELS.get(step_name, step_name)
-                if status == "success":
+                if policy.success_equivalent:
                     ok = step.get("success")
                     message = f"{label} 完成（成功 {step.get('success', 0)}，失败 {step.get('failed', 0)}）" if ok is not None else f"{label} 完成"
+                    if status == "success_with_retries":
+                        message += "；本轮失败已进入重试队列"
                     _append_log(message)
                 elif status == "skipped":
                     _append_log(f"{label} 跳过：{step.get('reason', '无变化')}")
-                elif status in {"failed", "partial"}:
+                elif status == "up_to_date":
+                    _append_log(f"{label} 已最新：{step.get('reason') or '无待补数据'}")
+                elif status == "deferred":
+                    _append_log(f"{label} 顺延：{step.get('reason') or '等待下一轮预算/冷却'}")
+                elif policy.rank >= status_policy("partial").rank:
                     _append_log(f"{label} {status}：{step.get('reason') or step.get('error') or ''}")
+                else:
+                    _append_log(f"{label} {status}")
                 self._persist()
                 last_persist[0] = time.monotonic()
 
@@ -425,44 +567,66 @@ class AutoUpdateController:
 
             with self._lock:
                 self._progress.pop("live", None)
-                if report.get("status") == "success":
+                report_status = report.get("status")
+                policy = status_policy(report_status)
+                if policy.success_equivalent:
                     self._current_stage = "finished"
+                    # A completed round is not evidence that raw/qfq/retry are caught up.
                     self._last_success_at = datetime.now(UTC).isoformat()
                     self._last_error = None
-                    _append_log("自动更新完成")
-                elif report.get("status") == "skipped":
+                    if str(report_status).strip().lower() == "success_with_retries":
+                        _append_log("自动更新完成（本轮失败已登记重试，业务是否追平另核数据水位）")
+                    else:
+                        _append_log("自动更新完成")
+                elif policy.benign_terminal:
                     # C9修复(报告41): 跨进程锁被拒/开关关闭等 skipped 状态不得误记
                     # failed——保持可查询的 idle，不产生错误。
                     self._current_stage = "idle"
                     self._last_error = None
-                    _append_log(f"跳过更新：{report.get('reason')}")
-                elif report.get("status") == "partial":
+                    normalized_status = str(report_status).strip().lower()
+                    if normalized_status == "up_to_date":
+                        _append_log("自动更新无需执行：各数据域均已最新")
+                    elif normalized_status == "deferred":
+                        _append_log(f"自动更新顺延：{report.get('reason') or '等待下一轮'}")
+                    else:
+                        _append_log(f"跳过更新：{report.get('reason')}")
+                elif policy.rank == status_policy("partial").rank:
                     # 部分步骤降级（如 universe 源不可用但价格/指标正常）不是失败：
                     # readiness 门禁仍 PASS，失败股票已进 retry_list 由后续轮次重试。
                     # 不得设置 last_error，否则状态页误报"状态读取失败"。
                     self._current_stage = "finished"
                     self._last_error = None
-                    _append_log("自动更新完成（部分步骤降级，详见各步骤状态）")
+                    _append_log("自动更新完成（部分步骤降级或状态未知，详见各步骤状态）")
                 else:
                     self._current_stage = "failed"
                     self._last_error = f"update status: {report.get('status')}"
                     if report.get("error"):
                         _append_log(f"更新失败：{report['error']}")
-                self._progress = {
-                    "phase": "done",
-                    "job_id": job_id,
-                    "started_at": started_at,
-                    "status": report.get("status"),
-                    "reason": report.get("reason"),
-                    "steps": {k: v.get("status") for k, v in report.get("steps", {}).items()},
-                    "log": self._progress.get("log", []),
-                }
+                self._progress = _terminal_progress(
+                    report,
+                    job_id=job_id,
+                    started_at=started_at,
+                    previous=self._progress,
+                )
                 self._persist()
+            self._publish_business_health()
             return report
         except Exception as error:
             logger.exception("自动更新失败")
             with self._lock:
                 self._current_stage = "failed"
                 self._last_error = str(error)
+                failure = {
+                    "status": "failed",
+                    "error": str(error),
+                    "steps": self._progress.get("step_summaries", self._progress.get("steps", {})),
+                }
+                self._progress = _terminal_progress(
+                    failure,
+                    job_id=job_id,
+                    started_at=started_at,
+                    previous=self._progress,
+                )
                 self._persist()
+            self._publish_business_health()
             return {"status": "failed", "error": str(error)}

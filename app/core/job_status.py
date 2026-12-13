@@ -2,58 +2,59 @@
 
 from __future__ import annotations
 
+from dataclasses import dataclass
 from typing import Any
 
-__all__ = ["aggregate_job_status", "merge_step_status"]
+__all__ = [
+    "STATUS_POLICY",
+    "StatusPolicy",
+    "aggregate_job_status",
+    "is_benign_terminal",
+    "is_success_equivalent",
+    "merge_step_status",
+    "status_policy",
+]
 
-# 2026-11-12 契约 §2：严重度阶梯。数值越大越严重，用于"最坏步骤"归并。
-# rejected 位于顶端：一次被门禁拒绝的步骤绝不能被后续 success 覆盖。
-_STATUS_SEVERITY: dict[str, int] = {
-    "rejected": 5,
-    "failed": 4,
-    "error": 4,
-    "partial": 3,
-    "success": 2,
-    "ok": 2,
-    # 2026-12-08 复审 P1-6：`success_with_retries` = "本步有失败，但每一条失败都已进
-    # `retry_list` 且还有剩余重试次数"（定义在
-    # `app/core/update_parts/retry_tasks.py::SUCCESS_WITH_RETRIES`）。
-    # 它**与 success 同级**（rank 2，不是 3）：语义上"数据会在下一轮自动补上"，
-    # 失败清单/计数仍原样留在步骤字典里可查。此前未登记 → 落到
-    # `_UNKNOWN_STATUS_RANK` = partial，任何按 rank 归并/展示的消费者（不只是整轮那
-    # 一个归并点）都会把它当降级——正是 `up_to_date` 踩过的同一个坑。
-    "success_with_retries": 2,
-    # 2026-12-04：`up_to_date` 是"没有待补数据"的**良性**终止态（hk_prices 等
-    # 按数据侧判待补的低频域会产生它）。此前未登记 → 落到 _UNKNOWN_STATUS_RANK
-    # = partial → 前端显示"未知状态"且 last_success_at 不写。与 skipped 同级。
-    # ⚠️ 2026-12-11：只登记 rank **不够**。`aggregate_job_status` 的"全部成功"
-    # 判据按 `_SUCCESS_EQUIVALENT` 走、`executed` 又只排除 skipped/deferred，
-    # 于是 `up_to_date` 仍被当成降级 —— 见 `_BENIGN_TERMINAL_STATUSES`。
-    "up_to_date": 1,
-    "skipped": 1,
+
+@dataclass(frozen=True)
+class StatusPolicy:
+    """All aggregation semantics for one registered step status.
+
+    ``wholly_failed`` is deliberately narrower than "failed": only failed/error
+    make an otherwise empty round wholly failed. ``rejected`` and a mixture with
+    successful steps retain the historical ``partial`` result.
+    """
+
+    rank: int
+    success_equivalent: bool = False
+    benign_terminal: bool = False
+    wholly_failed: bool = False
+
+
+# The single registration point. Rank, success equivalence and benign termination
+# must not drift into three independently maintained lists (reports/211 §2.2).
+STATUS_POLICY: dict[str, StatusPolicy] = {
+    "rejected": StatusPolicy(rank=5),
+    "failed": StatusPolicy(rank=4, wholly_failed=True),
+    "error": StatusPolicy(rank=4, wholly_failed=True),
+    "partial": StatusPolicy(rank=3),
+    "success": StatusPolicy(rank=2, success_equivalent=True),
+    "ok": StatusPolicy(rank=2, success_equivalent=True),
+    "success_with_retries": StatusPolicy(rank=2, success_equivalent=True),
+    "up_to_date": StatusPolicy(rank=1, benign_terminal=True),
+    "skipped": StatusPolicy(rank=1, benign_terminal=True),
+    "deferred": StatusPolicy(rank=1, benign_terminal=True),
 }
-# 与 success 同义的状态（`success_with_retries` 归并后仍是 success）。
-# `aggregate_job_status` 的"全部成功"判据必须按这个集合走，否则登记了 rank 也
-# 白搭：它原来只认 {"success", "ok"} → 整轮仍会被判成 partial。
-_SUCCESS_EQUIVALENT: frozenset[str] = frozenset(
-    {"success", "ok", "success_with_retries"}
+
+# Read-only compatibility views for existing consumers. They are derived, not
+# additional status registries.
+_STATUS_SEVERITY = {name: policy.rank for name, policy in STATUS_POLICY.items()}
+_SUCCESS_EQUIVALENT = frozenset(
+    name for name, policy in STATUS_POLICY.items() if policy.success_equivalent
 )
-#: **良性终止态**：这些状态既不说明"跑成功了"，也不说明"降级了"，因此不参与
-#: 整轮归并（`aggregate_job_status` 的 executed 集合把它们当"没执行"）。
-#:
-#: * ``skipped`` / ``deferred`` —— 未执行 / 预算或冷却用完顺延（有界续传）；
-#: * ``up_to_date`` —— "这一域没有待补数据"（2026-12-11 追加）。它是
-#:   `scripts/fetch_hk_prices.py` 无待补时的返回值，由
-#:   `update.py::_refresh_hk_prices` 原样写进步骤字典，**每轮都会出现**。
-#:   只登记 `_STATUS_SEVERITY` 的 rank 而漏了这一处，就会出现 2026-12-11 线上
-#:   那一幕：价格步的 5 只失败**全部**已进 retry_list、升级日志也打了
-#:   （`增量更新完成: partial（其中 5 只进入重试队列…）`），整轮却因为 hk_prices
-#:   报了 `up_to_date` 而永远 `partial`、`last_success_at` 不写。
-_BENIGN_TERMINAL_STATUSES: frozenset[str] = frozenset(
-    {"skipped", "deferred", "up_to_date"}
+_BENIGN_TERMINAL_STATUSES = frozenset(
+    name for name, policy in STATUS_POLICY.items() if policy.benign_terminal
 )
-# 未登记的状态码按 partial 处理（保守：不认识的情况不允许显示为成功）。
-_UNKNOWN_STATUS_RANK = _STATUS_SEVERITY["partial"]
 
 
 def _step_status(step: dict[str, Any] | None) -> str:
@@ -63,32 +64,31 @@ def _step_status(step: dict[str, Any] | None) -> str:
     return text or "partial"
 
 
+def status_policy(status: Any) -> StatusPolicy:
+    """Return registered semantics; unknown/missing values conservatively use partial."""
+    text = str(status).strip().lower() if status is not None else ""
+    return STATUS_POLICY.get(text, STATUS_POLICY["partial"])
+
+
+def is_success_equivalent(status: Any) -> bool:
+    return status_policy(status).success_equivalent
+
+
+def is_benign_terminal(status: Any) -> bool:
+    return status_policy(status).benign_terminal
+
+
 def _status_rank(status: str) -> int:
-    return _STATUS_SEVERITY.get(status, _UNKNOWN_STATUS_RANK)
+    return status_policy(status).rank
 
 
 def aggregate_job_status(steps: dict[str, Any]) -> str:
     """Derive a parent status without hiding failed or incomplete steps."""
-    statuses = [
-        str(step.get("status", "partial")) if isinstance(step, dict) else str(step)
-        for step in steps.values()
-    ]
-    # 文本归一与 :func:`_step_status` 同口径：大小写/首尾空白不改变语义
-    # （`" UP_TO_DATE "` 不是降级）；未登记/空值仍按未知 → partial 档处理。
-    normalized = [status.strip().lower() for status in statuses]
-    # `deferred` = 本轮预算/冷却用完、顺延到下一轮继续（有界续传），**不是失败**。
-    # 2026-11-21 实测：cashflow_supplement / balance_sheet_ext / deducted_profit /
-    # fixed_assets 常态 `deferred`（`all_pending_in_cooldown`），旧聚合把它们当
-    # "非 success" → 整轮永远 partial → 真失败被淹没。按 `skipped` 同级处理，
-    # deferred 的数量仍在各自 step 的 details 里如实可查。
-    # 2026-12-11：`up_to_date`（hk_prices 等按数据侧判待补的域"没有待补数据"）
-    # 与它们同级，同样**不参与**归并 —— 见 :data:`_BENIGN_TERMINAL_STATUSES`。
-    executed = [
-        status for status in normalized if status not in _BENIGN_TERMINAL_STATUSES
-    ]
-    if not executed or all(status in _SUCCESS_EQUIVALENT for status in executed):
+    normalized = [_step_status(step) for step in steps.values()]
+    executed = [status for status in normalized if not is_benign_terminal(status)]
+    if not executed or all(is_success_equivalent(status) for status in executed):
         return "success"
-    if all(status in {"failed", "error"} for status in executed):
+    if all(status_policy(status).wholly_failed for status in executed):
         return "failed"
     return "partial"
 
@@ -130,17 +130,24 @@ def merge_step_status(
         executed.append(normalized)
 
     if not executed:
-        return {"status": "skipped", "reason": reason, "sub_steps": [], **extra}
+        skipped = {"status": "skipped", "reason": reason, "sub_steps": [], **extra}
+        skipped.update({"status": "skipped", "reason": reason, "sub_steps": []})
+        return skipped
 
     worst = executed[0]
     for step in executed[1:]:
         if _status_rank(_step_status(step)) > _status_rank(_step_status(worst)):
             worst = step
 
-    worst_status = _step_status(worst)
+    raw_worst_status = _step_status(worst)
+    worst_status = (
+        raw_worst_status if raw_worst_status in STATUS_POLICY else "partial"
+    )
     worst_reason = reason
     for step in executed:
-        if _step_status(step) != worst_status:
+        step_status = _step_status(step)
+        canonical_status = step_status if step_status in STATUS_POLICY else "partial"
+        if canonical_status != worst_status:
             continue
         candidate = step.get("reason")
         if candidate:
@@ -153,4 +160,11 @@ def merge_step_status(
         "sub_steps": executed,
     }
     merged.update(extra)
+    # Derived status/reason/evidence cannot be overwritten by an arbitrary extra
+    # payload; unrelated compatibility fields still pass through unchanged.
+    merged.update({
+        "status": worst_status,
+        "reason": worst_reason,
+        "sub_steps": executed,
+    })
     return merged
