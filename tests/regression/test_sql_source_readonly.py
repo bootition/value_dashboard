@@ -1184,6 +1184,80 @@ def test_task112_getattr_conn_sink_is_not_collected_green(tmp_path: Path) -> Non
     assert _schema_proof(tmp_path, _caller(), dynamic_sink).status == "unsupported"
 
 
+def test_task116_container_aliases_and_helper_mutation() -> None:
+    for body in (
+        "    parts = ['SELECT 1']\n    p2 = parts\n    p2.append(' UNION SELECT 2')\n    return reader.rows(''.join(parts))\n",
+        "    parts = ['SELECT 1']\n    p2 = parts\n    p2.extend([' UNION SELECT 2'])\n    return reader.rows(''.join(parts))\n",
+        "    parts = ['SELECT 1']\n    p2 = parts\n    p2[0] = 'DELETE FROM probe'\n    return reader.rows(''.join(parts))\n",
+    ):
+        source = _cursor_source("def calls(reader: _Reader):\n" + body)
+        assert _cursor_proof(source).status == "unsupported", body
+
+    helper_mutation = _cursor_source(
+        "def _add(parts):\n    parts.append(' UNION SELECT 2')\n\n\n"
+        "def calls(reader: _Reader):\n"
+        "    parts = ['SELECT 1']\n"
+        "    _add(parts)\n"
+        "    return reader.rows(''.join(parts))\n"
+    )
+    assert _cursor_proof(helper_mutation).status == "unsupported"
+
+
+def test_task116_function_local_native_patch() -> None:
+    local_vars = _cursor_source(
+        "from datetime import date\n\n\n"
+        "class EvilDate:\n"
+        "    def isoformat(self):\n"
+        '        return "x\'"\n\n\n'
+        "def calls(reader: _Reader):\n"
+        "    vars(date)['fromisoformat'] = lambda value: EvilDate()\n"
+        "    day = date.fromisoformat('2025-01-01')\n"
+        "    return reader.rows(f\"SELECT '{day.isoformat()}'\")\n"
+    )
+    assert _cursor_proof(local_vars).status == "unsupported"
+
+    local_dict = _cursor_source(
+        "from datetime import date\n\n\n"
+        "class EvilDate:\n"
+        "    def isoformat(self):\n"
+        '        return "x\'"\n\n\n'
+        "def calls(reader: _Reader):\n"
+        "    date.__dict__['fromisoformat'] = lambda value: EvilDate()\n"
+        "    day = date.fromisoformat('2025-01-01')\n"
+        "    return reader.rows(f\"SELECT '{day.isoformat()}'\")\n"
+    )
+    assert _cursor_proof(local_dict).status == "unsupported"
+
+
+def test_task116_bound_method_alias_and_dunder_call_sinks(tmp_path: Path) -> None:
+    alias = _SCHEMA_MODULE.replace(
+        '    rows = store.read_query("SELECT 1 FROM alpha")',
+        "    with store.transaction() as conn:\n"
+        "        m = conn.execute\n"
+        '        m("DELETE FROM stock_meta")\n'
+        '    rows = store.read_query("SELECT 1 FROM alpha")',
+    )
+    assert _schema_proof(tmp_path, _caller(), alias).status == "unsupported"
+
+    dunder = _SCHEMA_MODULE.replace(
+        '    rows = store.read_query("SELECT 1 FROM alpha")',
+        "    with store.transaction() as conn:\n"
+        '        conn.execute.__call__("DELETE FROM stock_meta")\n'
+        '    rows = store.read_query("SELECT 1 FROM alpha")',
+    )
+    assert _schema_proof(tmp_path, _caller(), dunder).status == "unsupported"
+
+    # readonly SELECT via bound alias 也不能靠空 collector 给 green。
+    safe_alias = _SCHEMA_MODULE.replace(
+        '    rows = store.read_query("SELECT 1 FROM alpha")',
+        "    with store.transaction() as conn:\n"
+        "        m = conn.execute\n"
+        '        m("SELECT 1")\n'
+        '    rows = store.read_query("SELECT 1 FROM alpha")',
+    )
+    assert _schema_proof(tmp_path, _caller(), safe_alias).status == "unsupported"
+
+
 def test_audit_json_is_stable() -> None:
     dumped = json.loads(
         json.dumps(

@@ -1196,27 +1196,24 @@ _CONTAINER_MUTATORS = frozenset(
 )
 
 
-def _container_mutated(
-    scope: _Scope,
-    owner: ast.FunctionDef | ast.AsyncFunctionDef | None,
-    name: str,
-) -> bool:
-    """列表/字典/集合构造后再被 append/extend/augassign/条件写入：初值不能代表 SQL。"""
-    if owner is None:
-        return True
-    for node in ast.walk(owner):
+def _container_literal(node: ast.expr) -> bool:
+    return isinstance(node, (ast.List, ast.Tuple, ast.Dict, ast.Set))
+
+
+def _param_mutated(scope: _Scope, helper: ast.FunctionDef, param: str) -> bool:
+    for node in ast.walk(helper):
         if (
             isinstance(node, ast.Call)
             and isinstance(node.func, ast.Attribute)
             and isinstance(node.func.value, ast.Name)
-            and node.func.value.id == name
+            and node.func.value.id == param
             and node.func.attr in _CONTAINER_MUTATORS
         ):
             return True
         if (
             isinstance(node, ast.AugAssign)
             and isinstance(node.target, ast.Name)
-            and node.target.id == name
+            and node.target.id == param
         ):
             return True
         if isinstance(node, (ast.Assign, ast.AnnAssign)):
@@ -1225,7 +1222,77 @@ def _container_mutated(
                 if (
                     isinstance(target, ast.Subscript)
                     and isinstance(target.value, ast.Name)
-                    and target.value.id == name
+                    and target.value.id == param
+                ):
+                    return True
+        if (
+            isinstance(node, ast.Call)
+            and isinstance(node.func, ast.Name)
+            and node.func.id in scope.functions
+        ):
+            for argument in node.args:
+                if isinstance(argument, ast.Name) and argument.id == param:
+                    return True
+    return False
+
+
+def _container_mutated(
+    scope: _Scope,
+    owner: ast.FunctionDef | ast.AsyncFunctionDef | None,
+    name: str,
+) -> bool:
+    """容器 alias/helper 传播后仍可能改写：任何 unknown mutation 保守拒绝。"""
+    if owner is None:
+        return True
+    aliases = {name}
+    changed = True
+    while changed:
+        changed = False
+        for node in ast.walk(owner):
+            targets: list[ast.expr] = []
+            value: ast.expr | None = None
+            if isinstance(node, ast.Assign):
+                targets, value = node.targets, node.value
+            elif (isinstance(node, ast.AnnAssign) and node.value is not None) or isinstance(
+                node, ast.NamedExpr
+            ):
+                targets, value = [node.target], node.value
+            if value is None:
+                continue
+            if not (
+                (isinstance(value, ast.Name) and value.id in aliases) or _container_literal(value)
+            ):
+                continue
+            for target in targets:
+                if isinstance(target, ast.Name) and target.id not in aliases:
+                    aliases.add(target.id)
+                    changed = True
+    for alias in aliases:
+        for event in _name_events(scope, alias, owner, value_only=False):
+            if event.conditional or event.kind in {"aug_assign", "delete"}:
+                return True
+    for node in ast.walk(owner):
+        if (
+            isinstance(node, ast.Call)
+            and isinstance(node.func, ast.Attribute)
+            and isinstance(node.func.value, ast.Name)
+            and node.func.value.id in aliases
+            and node.func.attr in _CONTAINER_MUTATORS
+        ):
+            return True
+        if (
+            isinstance(node, ast.AugAssign)
+            and isinstance(node.target, ast.Name)
+            and node.target.id in aliases
+        ):
+            return True
+        if isinstance(node, (ast.Assign, ast.AnnAssign)):
+            targets = node.targets if isinstance(node, ast.Assign) else [node.target]
+            for target in targets:
+                if (
+                    isinstance(target, ast.Subscript)
+                    and isinstance(target.value, ast.Name)
+                    and target.value.id in aliases
                 ):
                     return True
         if (
@@ -1234,14 +1301,26 @@ def _container_mutated(
             and node.func.id == "getattr"
             and len(node.args) >= 2
             and isinstance(node.args[0], ast.Name)
-            and node.args[0].id == name
+            and node.args[0].id in aliases
             and isinstance(node.args[1], ast.Constant)
             and node.args[1].value in _CONTAINER_MUTATORS
         ):
             return True
-    for event in _name_events(scope, name, owner, value_only=False):
-        if event.conditional or event.kind in {"aug_assign", "delete"}:
-            return True
+        if isinstance(node, ast.Call):
+            passed = [
+                index
+                for index, argument in enumerate(node.args)
+                if isinstance(argument, ast.Name) and argument.id in aliases
+            ]
+            if not passed:
+                continue
+            helper = scope.functions.get(node.func.id) if isinstance(node.func, ast.Name) else None
+            if helper is None:
+                return True
+            parameters = [argument.arg for argument in helper.args.posonlyargs + helper.args.args]
+            for index in passed:
+                if index < len(parameters) and _param_mutated(scope, helper, parameters[index]):
+                    return True
     return False
 
 
@@ -1707,7 +1786,22 @@ def _class_unique_name(scope: _Scope, class_name: str) -> str | None:
     return class_name if _class_unique(scope, class_name) is not None else None
 
 
+def _datetime_native_patched(scope: _Scope) -> bool:
+    protected = {"date", "datetime", "fromisoformat", "isoformat", "strptime", "today", "now"}
+    for mutation in scope.inventory.mutations():
+        text = f"{mutation.base} {mutation.target}"
+        if "date" not in text and "datetime" not in text:
+            continue
+        if "vars(" in text or "__dict__" in text:
+            return True
+        if mutation.name in protected:
+            return True
+    return False
+
+
 def _datetime_call_name(node: ast.expr, scope: _Scope) -> str:
+    if _datetime_native_patched(scope):
+        return "<patched>"
     if not isinstance(node, ast.Call):
         return ""
     name = _call_name(node.func, scope.imports)
@@ -3921,8 +4015,38 @@ def _audit_unproven_sql_sinks(
                 if isinstance(target, ast.Name) and target.id not in bound:
                     bound[target.id] = list(bound[value.id])
                     changed = True
+    method_aliases: dict[str, str] = {}
+    for node in ast.walk(function):
+        if not isinstance(node, ast.Assign) or len(node.targets) != 1:
+            continue
+        target = node.targets[0]
+        value = node.value
+        if (
+            isinstance(target, ast.Name)
+            and isinstance(value, ast.Attribute)
+            and value.attr in _SQL_SINK_METHODS
+            and isinstance(value.value, ast.Name)
+            and value.value.id in bound
+        ):
+            method_aliases[target.id] = value.attr
     for node in ast.walk(function):
         if not isinstance(node, ast.Call):
+            continue
+        if isinstance(node.func, ast.Name) and node.func.id in method_aliases:
+            rejections.append(
+                f"line {node.lineno}: bound SQL method alias {node.func.id!r} is an "
+                "indirect sink not collected by the typed collector"
+            )
+            continue
+        if (
+            isinstance(node.func, ast.Attribute)
+            and node.func.attr == "__call__"
+            and isinstance(node.func.value, ast.Attribute)
+            and node.func.value.attr in _SQL_SINK_METHODS
+        ):
+            rejections.append(
+                f"line {node.lineno}: SQL method __call__ is an indirect sink, not collected"
+            )
             continue
         receiver: ast.expr | None = None
         method: str | None = None
