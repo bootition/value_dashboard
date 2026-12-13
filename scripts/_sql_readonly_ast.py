@@ -1217,7 +1217,9 @@ def _call_argument_bindings(
     """
     positional = [argument.arg for argument in function.args.posonlyargs + function.args.args]
     keyword_only = [argument.arg for argument in function.args.kwonlyargs]
-    if function.args.vararg is not None or function.args.kwarg is not None:
+    kwarg_name = function.args.kwarg.arg if function.args.kwarg is not None else None
+    # *args 交织无法按声明位置归属实参 source，保持 fail closed。
+    if function.args.vararg is not None:
         return None
     if skip_first:
         if not positional:
@@ -1234,7 +1236,9 @@ def _call_argument_bindings(
         for name, default in zip(keyword_only, function.args.kw_defaults, strict=False)
         if default is not None
     }
+    bindable = positional + keyword_only
     bound: dict[str, ast.expr] = {}
+    extra_keywords: dict[str, ast.expr] = {}
     for position, argument in enumerate(call.args):
         if isinstance(argument, ast.Starred) or position >= len(positional):
             return None
@@ -1249,21 +1253,124 @@ def _call_argument_bindings(
             for key, value in zip(keyword.value.keys, keyword.value.values, strict=False):
                 if not (isinstance(key, ast.Constant) and isinstance(key.value, str)):
                     return None
-                if value is None or key.value in bound or key.value not in positional + keyword_only:
+                if value is None or key.value in bound or key.value in extra_keywords:
                     return None
-                bound[key.value] = value
+                if key.value in bindable:
+                    bound[key.value] = value
+                elif kwarg_name is not None:
+                    extra_keywords[key.value] = value
+                else:
+                    return None
             continue
-        if keyword.arg in bound or keyword.arg not in positional + keyword_only:
+        if keyword.arg in bound or keyword.arg in extra_keywords:
             return None
-        bound[keyword.arg] = keyword.value
-    for name in positional + keyword_only:
+        if keyword.arg in bindable:
+            bound[keyword.arg] = keyword.value
+        elif kwarg_name is not None:
+            extra_keywords[keyword.arg] = keyword.value
+        else:
+            return None
+    for name in bindable:
         if name in bound:
             continue
         default = positional_defaults.get(name) or keyword_defaults.get(name)
         if default is None:
             return None
         bound[name] = default
+    if kwarg_name is not None:
+        # **kwargs 容器按 keyword key 映射到 actual source（含 literal dict ** 展开）。
+        bound[kwarg_name] = ast.Dict(
+            keys=[ast.Constant(value=key) for key in extra_keywords],
+            values=list(extra_keywords.values()),
+        )
+    elif extra_keywords:
+        return None
     return bound
+
+
+def _bound_literal_sources(
+    expr: ast.expr, mapping: dict[str, ast.expr], tree: ast.Module
+) -> list[str] | None:
+    """在形参绑定 map 上把表达式解释成可能的 literal 字符串；不可证则 None。"""
+    if isinstance(expr, ast.Constant) and isinstance(expr.value, str):
+        return [expr.value]
+    if isinstance(expr, ast.Name):
+        if expr.id in mapping:
+            return _bound_literal_sources(mapping[expr.id], mapping, tree)
+        values: list[str] = []
+        for item in ast.walk(tree):
+            if isinstance(item, (ast.Assign, ast.AnnAssign)):
+                targets = item.targets if isinstance(item, ast.Assign) else [item.target]
+                if any(isinstance(target, ast.Name) and target.id == expr.id for target in targets):
+                    if not (
+                        isinstance(item.value, ast.Constant)
+                        and isinstance(item.value.value, str)
+                    ):
+                        return None
+                    values.append(item.value.value)
+        return values or None
+    if isinstance(expr, ast.Subscript):
+        keys = _bound_literal_sources(expr.slice, mapping, tree)
+        if keys is None:
+            return None
+        if isinstance(expr.value, ast.Name) and expr.value.id in mapping:
+            base = mapping[expr.value.id]
+            if isinstance(base, ast.Dict):
+                result: list[str] = []
+                for key, value in zip(base.keys, base.values, strict=False):
+                    if not (isinstance(key, ast.Constant) and isinstance(key.value, str)):
+                        return None
+                    if key.value in keys:
+                        got = _bound_literal_sources(value, mapping, tree)
+                        if got is None:
+                            return None
+                        result.extend(got)
+                return result or None
+        return None
+    if isinstance(expr, ast.IfExp):
+        left = _bound_literal_sources(expr.body, mapping, tree)
+        right = _bound_literal_sources(expr.orelse, mapping, tree)
+        if left is None or right is None:
+            return None
+        return left + right
+    return None
+
+
+def _bound_source_exprs(
+    expr: ast.expr, mapping: dict[str, ast.expr], tree: ast.Module
+) -> list[ast.expr] | None:
+    """在形参绑定 map 上把表达式解释成实际实参 source 表达式；不可证则 None。"""
+    if isinstance(expr, ast.Name):
+        actual = mapping.get(expr.id)
+        return [actual] if actual is not None else None
+    if isinstance(expr, ast.Subscript):
+        bases = _bound_source_exprs(expr.value, mapping, tree)
+        if bases is None:
+            return None
+        keys = _bound_literal_sources(expr.slice, mapping, tree)
+        if keys is None:
+            return None
+        result: list[ast.expr] = []
+        for base in bases:
+            if not isinstance(base, ast.Dict):
+                return None
+            matched = False
+            for key, value in zip(base.keys, base.values, strict=False):
+                if not (isinstance(key, ast.Constant) and isinstance(key.value, str)):
+                    return None
+                if key.value in keys:
+                    result.append(value)
+                    matched = True
+            if not matched:
+                return None
+        return result
+    if isinstance(expr, ast.IfExp):
+        left = _bound_source_exprs(expr.body, mapping, tree)
+        right = _bound_source_exprs(expr.orelse, mapping, tree)
+        if left is None or right is None:
+            return None
+        return left + right
+    return None
 
 
 def _native_patched_tree(
@@ -1449,63 +1556,91 @@ def _native_patched_tree(
             return False
         return True
 
-    # A local helper that writes a dynamic/protected key through one of its parameters
-    # owns whatever the call sites pass: unproven actuals default to unsupported.
+    def _root_param(expr: ast.expr) -> str | None:
+        while isinstance(expr, (ast.Subscript, ast.Attribute)):
+            expr = expr.value
+        return expr.id if isinstance(expr, ast.Name) else None
+
+    mutation_methods = {
+        "update",
+        "setdefault",
+        "__setitem__",
+        "__setattr__",
+        "clear",
+        "pop",
+        "popitem",
+    }
+    # 本地 helper 通过形参（含 **kwargs 容器 slot）写 member/容器时，按 callsite
+    # positional/keyword/default/literal-dict-** 的实际 source 归属；不可证即
+    # 调用侧明确 Unsupported，不得因 None 跳过 native 检查。
     for helper in local_functions.values():
         params = {
             argument.arg
             for argument in helper.args.posonlyargs + helper.args.args + helper.args.kwonlyargs
         }
+        if helper.args.kwarg is not None:
+            params.add(helper.args.kwarg.arg)
+        sites: list[tuple[str, ast.expr, ast.expr | None, str | None]] = []
         for node in ast.walk(helper):
-            if not isinstance(node, (ast.Assign, ast.AugAssign, ast.AnnAssign)):
-                continue
-            targets = node.targets if isinstance(node, ast.Assign) else [node.target]
-            for target in targets:
-                base: ast.expr
-                key: ast.expr | None
-                if isinstance(target, ast.Subscript):
-                    base, key = target.value, target.slice
-                    dynamic_key = not (
-                        isinstance(key, ast.Constant) and isinstance(key.value, str)
-                    )
-                    protected = (
-                        isinstance(key, ast.Constant)
-                        and isinstance(key.value, str)
-                        and key.value in members
-                    )
-                    if not (dynamic_key or protected):
-                        continue
-                elif isinstance(target, ast.Attribute) and target.attr in members:
-                    base, key = target.value, None
-                else:
-                    continue
-                if not (isinstance(base, ast.Name) and base.id in params):
-                    continue
-                is_method = bool(helper.args.posonlyargs or helper.args.args) and (
-                    helper.args.posonlyargs + helper.args.args
-                )[0].arg in {"self", "cls"}
-                for call in ast.walk(tree):
-                    if not isinstance(call, ast.Call):
-                        continue
-                    if isinstance(call.func, ast.Name) and call.func.id == helper.name:
-                        call_first = False
+            if isinstance(node, (ast.Assign, ast.AugAssign, ast.AnnAssign)):
+                targets = node.targets if isinstance(node, ast.Assign) else [node.target]
+                for target in targets:
+                    if isinstance(target, ast.Subscript) and _root_param(target.value) in params:
+                        sites.append(("subscript", target.value, target.slice, None))
                     elif (
-                        isinstance(call.func, ast.Attribute)
-                        and call.func.attr == helper.name
-                        and is_method
+                        isinstance(target, ast.Attribute)
+                        and target.attr in members
+                        and _root_param(target.value) in params
                     ):
-                        call_first = True
-                    else:
-                        continue
-                    mapping = _call_argument_bindings(helper, call, skip_first=call_first)
-                    if mapping is None:
-                        # 未知 ** 展开/冲突/keyword 使实参来源无法归属：fail closed。
+                        sites.append(("member", target.value, None, target.attr))
+            if (
+                isinstance(node, ast.Call)
+                and isinstance(node.func, ast.Attribute)
+                and node.func.attr in mutation_methods
+                and _root_param(node.func.value) in params
+            ):
+                sites.append(("mutate", node.func.value, None, node.func.attr))
+        if not sites:
+            continue
+        is_method = bool(helper.args.posonlyargs or helper.args.args) and (
+            helper.args.posonlyargs + helper.args.args
+        )[0].arg in {"self", "cls"}
+        for call in ast.walk(tree):
+            if not isinstance(call, ast.Call):
+                continue
+            if isinstance(call.func, ast.Name) and call.func.id == helper.name:
+                call_first = False
+            elif (
+                isinstance(call.func, ast.Attribute)
+                and call.func.attr == helper.name
+                and is_method
+            ):
+                call_first = True
+            else:
+                continue
+            mapping = _call_argument_bindings(helper, call, skip_first=call_first)
+            if mapping is None:
+                # dynamic ** 展开/冲突/*args 交织/未知 keyword：实参来源不可归属。
+                return True
+            for kind, base_expr, key_expr, _member in sites:
+                sources = _bound_source_exprs(base_expr, mapping, tree)
+                if sources is None:
+                    return True
+                if kind in {"member", "mutate"}:
+                    if any(not plain_data_base(source) for source in sources):
                         return True
-                    actual = mapping.get(base.id)
-                    if actual is None:
-                        return True
-                    if isinstance(actual, ast.Starred) or not plain_data_base(actual):
-                        return True
+                    continue
+                keys = (
+                    _bound_literal_sources(key_expr, mapping, tree)
+                    if key_expr is not None
+                    else None
+                )
+                if keys is None:
+                    return True
+                if any(key in members for key in keys) and any(
+                    not plain_data_base(source) for source in sources
+                ):
+                    return True
 
     for node in ast.walk(tree):
         if isinstance(node, (ast.Assign, ast.AugAssign, ast.AnnAssign)):
@@ -1578,6 +1713,62 @@ def _native_patched_tree(
                     return True
                 if isinstance(argument, ast.Name) and argument.id in aliases:
                     return True
+
+    # native module/source 身份失效：setattr / __setattr__ / __setitem__ / 容器
+    # update 按 native builtin 身份处理；receiver 非真正 plain-data map 即拒绝，
+    # 不能只依赖 class mappingproxy 的运行期 TypeError。
+    setattr_names = {"setattr"}
+    changed = True
+    while changed:
+        changed = False
+        for item in ast.walk(tree):
+            if not isinstance(item, ast.Assign):
+                continue
+            value = item.value
+            is_setattr = (isinstance(value, ast.Name) and value.id in setattr_names) or (
+                isinstance(value, ast.Attribute)
+                and value.attr in {"setattr", "__setattr__", "__setitem__"}
+            )
+            if not is_setattr:
+                continue
+            for target in item.targets:
+                if isinstance(target, ast.Name) and target.id not in setattr_names:
+                    setattr_names.add(target.id)
+                    changed = True
+    tainted_callables: set[str] = set()
+    for item in ast.walk(tree):
+        if not isinstance(item, ast.Assign):
+            continue
+        if not isinstance(item.value, (ast.Attribute, ast.Name, ast.Subscript)):
+            continue
+        if not _value_tainted(item.value):
+            continue
+        for target in item.targets:
+            if isinstance(target, ast.Name):
+                tainted_callables.add(target.id)
+    for item in ast.walk(tree):
+        if not isinstance(item, ast.Call):
+            continue
+        receiver: ast.expr | None = None
+        if (
+            isinstance(item.func, ast.Name)
+            and (item.func.id in setattr_names or item.func.id in tainted_callables)
+            and len(item.args) >= 2
+        ):
+            receiver = item.args[0]
+        elif isinstance(item.func, ast.Attribute) and item.func.attr in {"__setattr__", "__setitem__"}:
+            receiver = item.func.value
+        elif (
+            isinstance(item.func, ast.Attribute)
+            and item.func.attr in {"update", "setdefault", "clear", "pop", "popitem"}
+            and _value_tainted(item.func.value)
+        ):
+            return True
+        if receiver is None:
+            continue
+        if plain_data_base(receiver):
+            continue
+        return True
     return False
 
 
@@ -4373,7 +4564,25 @@ def _audit_connection_body(
             )
         elif any(event.unproven for event in events):
             rejections.append(f"conn alias {alias} has unproven binding")
-    scoped_statements = [stmt for stmt in function.body if stmt.lineno >= with_node.lineno]
+    # 从该 with 开始审计后续同 conn 的语句，直到同名 conn 被另一个 with 重新绑定：
+    # 既保留 with 之后仍用该 conn 的真实语句，也不把后续第二个 with 的同一
+    # source statement 重复记两次（source identity 唯一，不是行号授权）。
+    body_statements = list(function.body)
+    try:
+        start_index = body_statements.index(with_node)
+    except ValueError:
+        start_index = 0
+    scoped_statements: list[ast.stmt] = []
+    for statement in body_statements[start_index:]:
+        if statement is not with_node and isinstance(statement, ast.With):
+            rebinds = any(
+                isinstance(item.optional_vars, ast.Name)
+                and item.optional_vars.id == conn_name
+                for item in statement.items
+            )
+            if rebinds:
+                break
+        scoped_statements.append(statement)
     for alias in sorted(aliases):
         scan(scoped_statements, alias, function.name, 0)
     dml = sum(1 for binding in bindings if binding.sql.kind == "dml")

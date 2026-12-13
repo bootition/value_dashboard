@@ -1593,6 +1593,129 @@ def test_task126_cte_dml_is_not_a_normal_dml_fact(tmp_path: Path) -> None:
     assert all(binding.sql.operation != "with" for binding in proof.bindings)
 
 
+def test_task127_kwargs_container_slot_ownership() -> None:
+    evil = (
+        'from datetime import datetime\n\n\n'
+        'class EvilDateTime:\n'
+        '    def isoformat(self):\n'
+        '        return "x\'"\n\n\n'
+    )
+    kwarg_container = _cursor_source(
+        evil
+        + 'def _patch(**kw):\n'
+        '    kw["cache"][kw["key"]] = EvilDateTime\n\n\n'
+        'def calls(reader: _Reader):\n'
+        '    cache = getattr(datetime, "__dict__")\n'
+        '    _patch(cache=cache, key="datetime")\n'
+        '    day = datetime.datetime.fromisoformat("2025-01-01T00:00:00")\n'
+        '    return reader.rows(f"SELECT \'{day.isoformat()}\'")'
+    )
+    assert _cursor_proof(kwarg_container).status == "unsupported"
+
+    kwarg_update = _cursor_source(
+        evil
+        + 'def _patch(**kw):\n'
+        '    kw["cache"].update({"datetime": EvilDateTime})\n\n\n'
+        'def calls(reader: _Reader):\n'
+        '    cache = getattr(datetime, "__dict__")\n'
+        '    _patch(cache=cache)\n'
+        '    day = datetime.datetime.fromisoformat("2025-01-01T00:00:00")\n'
+        '    return reader.rows(f"SELECT \'{day.isoformat()}\'")'
+    )
+    assert _cursor_proof(kwarg_update).status == "unsupported"
+
+    dynamic_expansion = _cursor_source(
+        evil
+        + 'def _patch(**kw):\n'
+        '    kw["cache"][kw["key"]] = EvilDateTime\n\n\n'
+        'def calls(reader: _Reader):\n'
+        '    cache = getattr(datetime, "__dict__")\n'
+        '    opts = {}\n'
+        '    _patch(**opts, cache=cache, key="datetime")\n'
+        '    day = datetime.datetime.fromisoformat("2025-01-01T00:00:00")\n'
+        '    return reader.rows(f"SELECT \'{day.isoformat()}\'")'
+    )
+    assert _cursor_proof(dynamic_expansion).status == "unsupported"
+
+    plain_control = _cursor_source(
+        'from datetime import datetime\n\n\n'
+        'def _patch(**kw):\n'
+        '    kw["cache"][kw["key"]] = 1\n\n\n'
+        'def calls(reader: _Reader):\n'
+        '    _patch(cache={}, key="x")\n'
+        '    day = datetime.fromisoformat("2025-01-01")\n'
+        '    return reader.rows(f"SELECT \'{day.isoformat()}\'")'
+    )
+    assert _cursor_proof(plain_control).status == STATUS_PROVEN
+
+
+def test_task127_setattr_native_identity_invalidation(tmp_path: Path) -> None:
+    hijacked_caller = _caller().replace(
+        '    conn = _connect(dest, read_only=False)',
+        '    setattr(duckdb, "connect", lambda *a, **k: None)\n'
+        '    conn = _connect(dest, read_only=False)',
+    )
+    assert _schema_proof(tmp_path, hijacked_caller).status == "unsupported"
+
+    evil = (
+        'from datetime import datetime\n\n\n'
+        'class EvilDateTime:\n'
+        '    def isoformat(self):\n'
+        '        return "x\'"\n\n\n'
+    )
+    native = _cursor_source(
+        evil
+        + 'setattr(datetime, "fromisoformat", lambda *a: EvilDateTime())\n\n\n'
+        'def calls(reader: _Reader):\n'
+        '    day = datetime.fromisoformat("2025-01-01")\n'
+        '    return reader.rows(f"SELECT \'{day.isoformat()}\'")'
+    )
+    assert _cursor_proof(native).status == "unsupported"
+
+    alias = _cursor_source(
+        evil
+        + 'setter = setattr\n'
+        'setter(datetime, "fromisoformat", lambda *a: EvilDateTime())\n\n\n'
+        'def calls(reader: _Reader):\n'
+        '    day = datetime.fromisoformat("2025-01-01")\n'
+        '    return reader.rows(f"SELECT \'{day.isoformat()}\'")'
+    )
+    assert _cursor_proof(alias).status == "unsupported"
+
+    plain_control = _cursor_source(
+        'import duckdb\n\n\n'
+        '_plain = {}\n'
+        'setattr(_plain, "connect", 1)\n\n\n'
+        'def calls(reader: _Reader):\n'
+        '    return reader.rows("SELECT 1")'
+    )
+    assert _cursor_proof(plain_control).status == STATUS_PROVEN
+
+
+def test_task127_second_transaction_does_not_duplicate_facts(tmp_path: Path) -> None:
+    original = (
+        '    with store.transaction() as conn:\n'
+        '        conn.execute("INSERT INTO schema_migrations (version) VALUES (1)")\n'
+        '        conn.execute("UPDATE stock_meta SET is_listed = TRUE WHERE is_listed IS NULL")\n'
+    )
+    split = (
+        '    with store.transaction() as conn:\n'
+        '        conn.execute("INSERT INTO schema_migrations (version) VALUES (1)")\n'
+        '    with store.transaction() as conn:\n'
+        '        conn.execute("UPDATE stock_meta SET is_listed = TRUE WHERE is_listed IS NULL")\n'
+    )
+    source = _SCHEMA_MODULE.replace(original, split)
+    proof = _schema_proof(tmp_path, _caller(), source)
+    assert proof.status == STATUS_PROVEN, proof.rejections
+    dml = [item for item in proof.bindings if item.sql.kind == "dml"]
+    assert len(dml) == 2, [(item.sql.operation, item.sql.targets) for item in dml]
+    identities = {
+        (item.callee_line, item.caller_line, item.sql.operation, item.sql.targets)
+        for item in dml
+    }
+    assert len(identities) == len(dml)
+
+
 def test_audit_json_is_stable() -> None:
     dumped = json.loads(
         json.dumps(
