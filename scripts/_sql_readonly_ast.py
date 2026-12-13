@@ -1466,6 +1466,9 @@ def _native_patched_tree(
         for node in ast.walk(tree)
         if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef))
     }
+    # 结构已证的 quoted identifier helper：其 body 是按字节模板验证过的字符串拼接，
+    # 内部对未注解参数的 .replace 等纯字符串操作不构成 native namespace 写。
+    quoted_helper_names: set[str] = set(_quoted_identifier_helpers(tree))
     containers: set[str] = set()
     extra_slots: set[str] = set()
     tainted: set[str] = set(aliases)
@@ -1686,12 +1689,12 @@ def _native_patched_tree(
             targets, value = [item.target], item.value
         if value is None:
             continue
-        names: set[str] = set()
+        assigned_names: set[str] = set()
         for target in targets:
             for node in ast.walk(target):
                 if isinstance(node, ast.Name):
-                    names.add(node.id)
-        if not names:
+                    assigned_names.add(node.id)
+        if not assigned_names:
             continue
         risky = any(
             isinstance(node, ast.Name)
@@ -1701,9 +1704,9 @@ def _native_patched_tree(
             value, (ast.IfExp, ast.Call, ast.Lambda, ast.Subscript, ast.Dict, ast.List, ast.Tuple)
         )
         if risky and not isinstance(value, ast.Name):
-            unknown_callee_names.update(names)
+            unknown_callee_names.update(assigned_names)
         if isinstance(item, ast.NamedExpr):
-            unknown_callee_names.update(names)
+            unknown_callee_names.update(assigned_names)
     for item in ast.walk(tree):
         if not isinstance(item, ast.Call):
             continue
@@ -2153,11 +2156,17 @@ def _native_patched_tree(
     def _is_module_factory_call(expr: ast.expr) -> bool:
         return isinstance(expr, ast.Call) and _call_name(expr.func, imports) in _MODULE_FACTORY_NAMES
 
+    module_like_functions: set[str] = set()
+
     def _module_like(expr: ast.expr | None) -> bool:
         if expr is None:
             return False
         if isinstance(expr, ast.Name):
             return expr.id in module_like_names
+        if isinstance(expr, ast.Attribute):
+            return expr.attr == "__dict__" or _module_like(expr.value)
+        if isinstance(expr, ast.Call) and isinstance(expr.func, ast.Name):
+            return expr.func.id in module_like_functions
         return _is_module_factory_call(expr)
 
     def _imported_call(expr: ast.expr) -> bool:
@@ -2179,12 +2188,22 @@ def _native_patched_tree(
                 targets_list, value = list(item.targets), item.value
             elif isinstance(item, (ast.AnnAssign, ast.NamedExpr)) and item.value is not None:
                 targets_list, value = [item.target], item.value
-            if value is None or not _module_like(value):
+            if value is None:
                 continue
-            for target in targets_list:
-                if isinstance(target, ast.Name) and target.id not in module_like_names:
-                    module_like_names.add(target.id)
-                    changed = True
+            if _module_like(value):
+                for target in targets_list:
+                    if isinstance(target, ast.Name) and target.id not in module_like_names:
+                        module_like_names.add(target.id)
+                        changed = True
+        for helper_name, helper in local_functions.items():
+            if helper_name in module_like_functions:
+                continue
+            if any(
+                isinstance(item, ast.Return) and _module_like(item.value)
+                for item in ast.walk(helper)
+            ):
+                module_like_functions.add(helper_name)
+                changed = True
 
     def _instance_class(expr: ast.expr, depth: int = 0) -> str:
         if depth > 4:
@@ -2236,6 +2255,33 @@ def _native_patched_tree(
     for name, classes in parameter_classes.items():
         parameter_class_map[name] = next(iter(classes)) if len(classes) == 1 else "<ambiguous>"
 
+    def _no_api_rebind(func: ast.expr) -> bool:
+        """canonical import 之后不得有本地/属性重绑，否则同名 API 不可信。"""
+        root: ast.expr = func
+        while isinstance(root, ast.Attribute):
+            root = root.value
+        root_name = root.id if isinstance(root, ast.Name) else ""
+        dotted = _dotted(func)
+        for item in ast.walk(tree):
+            if not isinstance(item, (ast.Assign, ast.AnnAssign, ast.AugAssign, ast.Delete)):
+                continue
+            targets = item.targets if isinstance(item, ast.Assign) else [item.target]
+            for target in targets:
+                if root_name and isinstance(target, ast.Name) and target.id == root_name:
+                    return False
+        for item in ast.walk(tree):
+            if not isinstance(item, (ast.Assign, ast.AnnAssign, ast.AugAssign, ast.Delete)):
+                continue
+            targets = item.targets if isinstance(item, ast.Assign) else [item.target]
+            for target in targets:
+                if isinstance(target, ast.Attribute) and _dotted(target) == dotted:
+                    return False
+        return True
+
+    def _trusted_call(func: ast.expr, dotted: str) -> bool:
+        """canonical module+member 全名 + no-rebind 才可给受信角色。"""
+        return _call_name(func, imports) == dotted and _no_api_rebind(func)
+
     # trusted readonly chain 值类型：file-local 类唯一的 @property getter 返回
     # self.<field>，该 field 只在类内由已核验只读工厂 open_readonly_sqlite(...)
     # 赋 non-None 值，且类没有 settter：只有这类 receiver 的方法调用才可派生数据。
@@ -2279,7 +2325,9 @@ def _native_patched_tree(
                     value = node.value
                     if value is None or not isinstance(value, ast.Call):
                         continue
-                    if not _call_name(value.func, imports).endswith("open_readonly_sqlite"):
+                    if not _trusted_call(
+                        value.func, "app.core.storage.sqlite_store.open_readonly_sqlite"
+                    ):
                         continue
                     for target in targets_list:
                         if (
@@ -3057,7 +3105,27 @@ def _native_patched_tree(
     _ROLE_MATCH = "match"
     _ROLE_LOGGER = "logger"
     _ROLE_PARSER = "parser"
+    _ROLE_FILE = "file"
+    _ROLE_HASH = "hash"
+    _ROLE_DUCKSTORE = "duckstore"
+    _ROLE_DUCKCONN = "duckconn"
+    _ROLE_PATHSET = "pathset"
     _SAFE_DATA_ROLES = frozenset({_ROLE_DATA, _ROLE_READONLY, _ROLE_DATAFRAME})
+    # typed 值角色：与 DATA 一样必须能穿过 Name/return/iterator 传播；
+    # 任何一处漏掉都会让同一 provider 来源在不同分支变成 UNKNOWN（不一致即权限缺口）。
+    _TYPED_VALUE_ROLES = frozenset(
+        {
+            _ROLE_PATH,
+            _ROLE_MATCH,
+            _ROLE_LOGGER,
+            _ROLE_PARSER,
+            _ROLE_FILE,
+            _ROLE_HASH,
+            _ROLE_DUCKSTORE,
+            _ROLE_DUCKCONN,
+            _ROLE_PATHSET,
+        }
+    )
     _CONN_METHODS = frozenset(
         {
             "execute",
@@ -3093,6 +3161,7 @@ def _native_patched_tree(
             "endswith",
             "startswith",
             "isoformat",
+            "fromisoformat",
             "strftime",
             "date",
             "weekday",
@@ -3141,7 +3210,9 @@ def _native_patched_tree(
                     value = node.value
                     if not isinstance(value, ast.Call):
                         continue
-                    if not _call_name(value.func, imports).endswith("open_readonly_sqlite"):
+                    if not _trusted_call(
+                        value.func, "app.core.storage.sqlite_store.open_readonly_sqlite"
+                    ):
                         continue
                     if any(
                         isinstance(target, ast.Attribute)
@@ -3237,6 +3308,78 @@ def _native_patched_tree(
         "logging": _ROLE_LOGGER,
         "argparse": _ROLE_PARSER,
         "pathlib": _ROLE_PATH,
+        "datetime": _ROLE_DATA,
+        "json": _ROLE_DATA,
+    }
+    # 显式 provider API：import 名只是定位，逐成员给出 typed 返回/副作用契约；
+    # 未列出的成员一律 Unsupported（不再按 import 名整体放行）。
+    _PROVIDER_APIS: dict[str, dict[str, str]] = {
+        "hashlib": {
+            "sha256": _ROLE_HASH,
+            "sha1": _ROLE_HASH,
+            "sha512": _ROLE_HASH,
+            "md5": _ROLE_HASH,
+            "blake2b": _ROLE_HASH,
+            "new": _ROLE_HASH,
+        },
+        "re": {
+            "compile": _ROLE_MATCH,
+            "match": _ROLE_MATCH,
+            "search": _ROLE_MATCH,
+            "fullmatch": _ROLE_MATCH,
+            "escape": _ROLE_DATA,
+            "findall": _ROLE_DATA,
+            "finditer": _ROLE_DATA,
+            "split": _ROLE_DATA,
+            "sub": _ROLE_DATA,
+            "subn": _ROLE_DATA,
+            "purge": _ROLE_NONE,
+        },
+        "logging": {
+            "getLogger": _ROLE_LOGGER,
+            "basicConfig": _ROLE_NONE,
+            "info": _ROLE_NONE,
+            "warning": _ROLE_NONE,
+            "error": _ROLE_NONE,
+            "debug": _ROLE_NONE,
+        },
+        "argparse": {"ArgumentParser": _ROLE_PARSER},
+        "pathlib": {
+            "Path": _ROLE_PATH,
+            "PurePath": _ROLE_PATH,
+            "PosixPath": _ROLE_PATH,
+            "PurePosixPath": _ROLE_PATH,
+        },
+        "datetime": {
+            "now": _ROLE_DATA,
+            "utcnow": _ROLE_DATA,
+            "today": _ROLE_DATA,
+            "fromisoformat": _ROLE_DATA,
+            "fromtimestamp": _ROLE_DATA,
+            "strptime": _ROLE_DATA,
+            "combine": _ROLE_DATA,
+            "date": _ROLE_DATA,
+            "datetime": _ROLE_DATA,
+            "timedelta": _ROLE_DATA,
+        },
+        "json": {"dumps": _ROLE_DATA, "loads": _ROLE_DATA},
+    }
+    # import 的 app/外部 API：显式 typed 契约；未列出的 import 调用一律 Unsupported。
+    _FOREIGN_NAME_API: dict[str, str] = {
+        "app.core.storage.sqlite_store.open_readonly_sqlite": _ROLE_READONLY,
+        "app.core.storage.update_lock.any_write_lock_active": _ROLE_DATA,
+        "app.core.financial_period.cn_today": _ROLE_DATA,
+        "app.core.storage.duckdb_store.DuckDBStore": _ROLE_DUCKSTORE,
+        "app.core.storage.path_policy.DatabasePathSet": _ROLE_PATHSET,
+        "app.core.storage.path_policy.require_formal_maintenance_paths": _ROLE_NONE,
+        "app.core.storage.schema.init_duckdb_schema": _ROLE_NONE,
+    }
+    _FOREIGN_TYPE_ROLES: dict[str, str] = {
+        "app.core.storage.duckdb_store.DuckDBStore": _ROLE_DUCKSTORE,
+        "app.core.storage.path_policy.DatabasePathSet": _ROLE_PATHSET,
+        "datetime.date": _ROLE_DATA,
+        "datetime.datetime": _ROLE_DATA,
+        "datetime.timedelta": _ROLE_DATA,
     }
 
     def _provider_of(expr: ast.expr) -> tuple[str, str]:
@@ -3262,19 +3405,7 @@ def _native_patched_tree(
         return "", ""
 
     def _provider_member_role(provider: str, member: str) -> str:
-        if provider == "hashlib":
-            return _ROLE_DATA
-        if provider == "re":
-            if member in {"match", "search", "fullmatch", "compile"}:
-                return _ROLE_MATCH
-            return _ROLE_DATA if member in {"escape", "findall", "finditer", "split"} else ""
-        if provider == "logging":
-            return _ROLE_LOGGER if member == "getLogger" else _ROLE_NONE
-        if provider == "pathlib":
-            return _ROLE_PATH if member in _PATH_ANNOTATIONS else ""
-        if provider == "argparse":
-            return _ROLE_PARSER if member in _PARSER_ANNOTATIONS else _ROLE_NONE
-        return ""
+        return _PROVIDER_APIS.get(provider, {}).get(member, "")
 
     def _annotation_role(annotation: ast.expr | None) -> str:
         """provider 明确名字的 annotation 才给角色；Any/object/Generic[...] 一律不可信。"""
@@ -3294,10 +3425,25 @@ def _native_patched_tree(
                 return _ROLE_LOGGER
             if annotation.id in _PARSER_ANNOTATIONS:
                 return _ROLE_PARSER
+            entry = imports.get(annotation.id)
+            if entry is not None and entry.name is not None:
+                key = f"{entry.module}.{entry.name}"
+                if key in _FOREIGN_TYPE_ROLES:
+                    return _FOREIGN_TYPE_ROLES[key]
+                if entry.module.split(".", 1)[0] == "datetime" and entry.name in {
+                    "date",
+                    "datetime",
+                    "timedelta",
+                }:
+                    return _ROLE_DATA
             return ""
         if isinstance(annotation, ast.Attribute):
             provider, member = _provider_of(annotation)
-            return _provider_member_role(provider, member) if provider else ""
+            if provider:
+                annotation_role = _provider_member_role(provider, member)
+                if annotation_role:
+                    return annotation_role
+            return _FOREIGN_TYPE_ROLES.get(_call_name(annotation, imports), "")
         if isinstance(annotation, ast.Subscript):
             base = annotation.value
             if isinstance(base, ast.Name) and base.id in _CONTAINER_ANNOTATIONS:
@@ -3308,6 +3454,7 @@ def _native_patched_tree(
             if len(roles) == 1 and next(iter(roles)) == _ROLE_DATA:
                 return _ROLE_DATA
         return ""
+
 
     def _param_annotation(owner: ast.AST | None, name: str) -> ast.expr | None:
         if owner is None or not isinstance(owner, (ast.FunctionDef, ast.AsyncFunctionDef)):
@@ -3360,7 +3507,158 @@ def _native_patched_tree(
             iter_role = _expr_role(iterable, owner, depth + 1)
             if iter_role in _SAFE_DATA_ROLES:
                 return _ROLE_DATA
+        # 推导式 target 与 for target 同一 value-role 语义。
+        for node in ast.walk(owner):
+            generators: list[ast.comprehension] = []
+            if isinstance(node, (ast.ListComp, ast.SetComp, ast.GeneratorExp, ast.DictComp)):
+                generators = list(node.generators)
+            for generator in generators:
+                targets = {
+                    target.id for target in ast.walk(generator.target) if isinstance(target, ast.Name)
+                }
+                if name not in targets:
+                    continue
+                iterable = generator.iter
+                if isinstance(iterable, ast.Call) and isinstance(iterable.func, ast.Attribute):
+                    receiver_role = _expr_role(iterable.func.value, owner, depth + 1)
+                    if iterable.func.attr in {"items", "keys", "values"} and (
+                        receiver_role in _SAFE_DATA_ROLES
+                    ):
+                        return _ROLE_DATA
+                iter_role = _expr_role(iterable, owner, depth + 1)
+                if iter_role in _SAFE_DATA_ROLES:
+                    return _ROLE_DATA
         return ""
+
+    def _guarded_param_role(owner: ast.AST | None, name: str) -> str:
+        """isinstance(param, date/datetime/str/...) 运行期类型守卫可把 Any 收窄为 data。"""
+        if owner is None:
+            return ""
+        for node in ast.walk(owner):
+            if not (
+                isinstance(node, ast.Call)
+                and isinstance(node.func, ast.Name)
+                and node.func.id == "isinstance"
+                and len(node.args) == 2
+                and isinstance(node.args[0], ast.Name)
+                and node.args[0].id == name
+            ):
+                continue
+            guard = node.args[1]
+            role = _annotation_role(guard)
+            if role == _ROLE_DATA:
+                return _ROLE_DATA
+        return ""
+
+    def _actual_param_role(owner: ast.AST | None, name: str, depth: int = 0) -> str:
+        """file-local helper 的形参从真实调用点 actual 继承 value-role（有界）。"""
+        if owner is None or depth > 3:
+            return ""
+        helper_names = [key for key, value in local_functions.items() if value is owner]
+        positional = list(owner.args.posonlyargs) + list(owner.args.args)
+        skip_first = bool(positional and positional[0].arg in {"self", "cls"})
+        roles: set[str] = set()
+        for helper_name in helper_names:
+            for call in ast.walk(tree):
+                if not (isinstance(call, ast.Call) and isinstance(call.func, ast.Name)):
+                    continue
+                if call.func.id != helper_name:
+                    continue
+                mapping = _call_argument_bindings(owner, call, skip_first=skip_first)
+                if mapping is None:
+                    return ""
+                actual = mapping.get(name)
+                if actual is None:
+                    return ""
+                roles.add(
+                    _expr_role(actual, enclosing_function_by_node.get(id(call)), depth + 1)
+                )
+        if len(roles) == 1:
+            only = next(iter(roles))
+            if only in _SAFE_DATA_ROLES:
+                return only
+        return ""
+
+    def _with_binding_role(owner: ast.AST | None, name: str, depth: int = 0) -> str:
+        """with ... as handle 的 binding 从 context call 的 typed role 继承。"""
+        if owner is None or depth > 4:
+            return ""
+        for node in ast.walk(owner):
+            if not isinstance(node, ast.With) or not _owned_by_loop(node, owner):
+                continue
+            for item in node.items:
+                if not (isinstance(item.optional_vars, ast.Name) and item.optional_vars.id == name):
+                    continue
+                context = item.context_expr
+                role = _call_role(context, owner, depth + 1) if isinstance(context, ast.Call) else ""
+                if role in {_ROLE_FILE, _ROLE_DUCKCONN, _ROLE_CURSOR}:
+                    return role
+        return ""
+
+    def _imported_entry_name(expr: ast.expr) -> str:
+        if isinstance(expr, ast.Name) and expr.id in imports:
+            entry = imports[expr.id]
+            return f"{entry.module}.{entry.name}" if entry.name else entry.module
+        return ""
+
+    def _is_reflection(expr: ast.expr) -> bool:
+        """__dict__/__class__ namespace/method lookup：不当普通 dict/data。"""
+        return isinstance(expr, ast.Attribute) and expr.attr in {"__dict__", "__class__"}
+
+
+    def _foreign_call_role(node: ast.expr) -> str:
+        """显式 typed 的外部/import API；未列出/非 canonical/被重绑即 ""。"""
+        name = _call_name(node, imports)
+        if name not in _FOREIGN_NAME_API or not _no_api_rebind(node):
+            return ""
+        return _FOREIGN_NAME_API[name]
+
+    def _provider_call_role(node: ast.expr) -> str:
+        provider, member = _provider_of(node)
+        if not provider:
+            return ""
+        return _provider_member_role(provider, member)
+
+    def _capability_argument(expr: ast.expr, owner: ast.AST | None) -> bool:
+        if _module_like(expr) or _is_module(expr) or _is_reflection(expr):
+            return True
+        if isinstance(expr, ast.Name) and expr.id in local_class_defs:
+            return True
+        if _local_class_of(expr, owner):
+            return True
+        role = _expr_role(expr, owner, 1)
+        if role in {_ROLE_READONLY, _ROLE_CURSOR}:
+            return True
+        name = _imported_entry_name(expr)
+        if name and name.split(".", 1)[0] in {
+            "datetime",
+            "sqlite3",
+            "duckdb",
+            "types",
+            "importlib",
+            "builtins",
+            "sys",
+            "os",
+        }:
+            return True
+        if isinstance(expr, (ast.List, ast.Tuple, ast.Set)):
+            return any(_capability_argument(element, owner) for element in expr.elts)
+        if isinstance(expr, ast.Dict):
+            return any(_capability_argument(value, owner) for value in expr.values)
+        return False
+
+    def _proven_argument_api(node: ast.Call) -> bool:
+        if isinstance(node.func, ast.Name):
+            if node.func.id in _PURE_BUILTINS or node.func.id in _BUILTIN_CALLABLE_NAMES:
+                return True
+            if node.func.id in local_functions or node.func.id in local_class_defs:
+                return True
+            return bool(_foreign_call_role(node.func) or _provider_call_role(node.func))
+        if isinstance(node.func, ast.Attribute):
+            if _readonly_dataframe(node, enclosing_function_by_node.get(id(node)), 1):
+                return True
+            return bool(_foreign_call_role(node.func) or _provider_call_role(node.func))
+        return False
 
     def _field_value_role(class_name: str, field: str, depth: int = 0) -> str:
         if depth > 5:
@@ -3376,6 +3674,28 @@ def _native_patched_tree(
             only = next(iter(roles))
             if only in {_ROLE_READONLY, _ROLE_CURSOR, _ROLE_DATAFRAME}:
                 return only
+        # 字段来源与局部变量同一 value-role：dataclass/AnnAssign 的显式
+        # annotation（不含 Any/object/Generic）可给出 provider 明确角色。
+        klass = local_class_defs.get(class_name)
+        if klass is not None:
+            for statement in klass.body:
+                if (
+                    isinstance(statement, ast.AnnAssign)
+                    and isinstance(statement.target, ast.Name)
+                    and statement.target.id == field
+                ):
+                    annotation_role = _annotation_role(statement.annotation)
+                    if annotation_role:
+                        return annotation_role
+            for member in klass.body:
+                if not isinstance(member, ast.FunctionDef):
+                    continue
+                for argument in member.args.posonlyargs + member.args.args + member.args.kwonlyargs:
+                    if argument.arg != field:
+                        continue
+                    annotation_role = _annotation_role(argument.annotation)
+                    if annotation_role:
+                        return annotation_role
         return ""
 
     def _attribute_role(expr: ast.Attribute, owner: ast.AST | None, depth: int = 0) -> str:
@@ -3392,18 +3712,24 @@ def _native_patched_tree(
             field_role = _field_value_role(class_name, expr.attr, depth + 1)
             if field_role:
                 return field_role
+            if _field_kind_of(expr) == "plain":
+                # file-local 类实例上的 plain dict/list 字段是数据容器，不是 namespace。
+                return _ROLE_DATA
             # self.attr / self.namespace 未证 readonly cursor/conn/dataframe 时不能当数据。
             return _ROLE_UNKNOWN
+        if _is_reflection(expr):
+            return _ROLE_UNKNOWN
         receiver_role = _expr_role(expr.value, owner, depth + 1)
-        if receiver_role in {
-            _ROLE_DATA,
-            _ROLE_PATH,
-            _ROLE_MATCH,
-            _ROLE_LOGGER,
-            _ROLE_PARSER,
-        }:
-            return receiver_role
+        if receiver_role in {_ROLE_DATA, _ROLE_PATHSET}:
+            return _ROLE_DATA
+        if receiver_role == _ROLE_PATH:
+            if expr.attr in {"parent", "anchor"}:
+                return _ROLE_PATH
+            if expr.attr in {"name", "stem", "suffix", "suffixes"}:
+                return _ROLE_DATA
+            return _ROLE_UNKNOWN
         if _field_kind_of(expr) == "plain":
+            # file-local 类的 plain dict/list 字段：属性访问仍是数据，不是 namespace。
             return _ROLE_DATA
         return _ROLE_UNKNOWN
 
@@ -3411,7 +3737,7 @@ def _native_patched_tree(
         callee = expr.func
         if not isinstance(callee, ast.Attribute) or callee.attr != "read_sql_query":
             return False
-        if not _call_name(callee, imports).endswith("pandas.read_sql_query"):
+        if not _trusted_call(callee, "pandas.read_sql_query"):
             return False
         if len(expr.args) < 2 or expr.keywords or isinstance(expr.args[1], ast.Starred):
             return False
@@ -3429,6 +3755,8 @@ def _native_patched_tree(
         callee = expr.func
         if isinstance(callee, ast.Name):
             if callee.id in _PURE_BUILTINS:
+                if callee.id in {"str", "repr", "format", "len", "bool"}:
+                    return _ROLE_DATA
                 roles = {_expr_role(argument, owner, depth + 1) for argument in expr.args}
                 return _ROLE_DATA if roles <= _SAFE_DATA_ROLES else _ROLE_UNKNOWN
             if callee.id in local_class_defs:
@@ -3436,15 +3764,16 @@ def _native_patched_tree(
             helper = local_functions.get(callee.id)
             if helper is not None:
                 return _return_role_of(helper, depth + 1)
-            if _call_name(callee, imports).endswith("open_readonly_sqlite"):
-                return _ROLE_READONLY
-            provider, member = _provider_of(callee)
-            if provider:
-                provider_role = _provider_member_role(provider, member)
-                if provider_role:
-                    return provider_role
+            foreign_role = _foreign_call_role(callee)
+            if foreign_role:
+                return foreign_role
+            provider_role = _provider_call_role(callee)
+            if provider_role:
+                return provider_role
             return _ROLE_UNKNOWN
         if not isinstance(callee, ast.Attribute):
+            return _ROLE_UNKNOWN
+        if _is_reflection(callee.value):
             return _ROLE_UNKNOWN
         if _readonly_dataframe(expr, owner, depth + 1):
             return _ROLE_DATAFRAME
@@ -3489,10 +3818,31 @@ def _native_patched_tree(
                 return _ROLE_DATAFRAME
         if receiver_role == _ROLE_DATA and callee.attr in _DATA_METHODS:
             return _ROLE_DATA
-        if receiver_role == _ROLE_PATH:
-            if callee.attr in {"read_text", "read_bytes", "exists", "is_file", "is_dir"}:
+        if receiver_role == _ROLE_FILE:
+            if callee.attr in {"read", "readline", "readlines", "readinto"}:
                 return _ROLE_DATA
-            if callee.attr in {"open", "unlink", "mkdir", "touch", "rmdir", "rename", "replace"}:
+            if callee.attr in {"write", "writelines", "flush", "close", "seek", "truncate"}:
+                return _ROLE_NONE
+        if receiver_role == _ROLE_HASH:
+            if callee.attr == "update":
+                return _ROLE_NONE
+            if callee.attr in {"hexdigest", "digest"}:
+                return _ROLE_DATA
+            if callee.attr == "copy":
+                return _ROLE_HASH
+        if receiver_role == _ROLE_DUCKCONN and callee.attr in _CONN_METHODS:
+            return _ROLE_CURSOR if callee.attr in {"execute", "cursor"} else _ROLE_NONE
+        if receiver_role == _ROLE_DUCKSTORE:
+            if callee.attr == "read_connection":
+                return _ROLE_DUCKCONN
+            if callee.attr in {"close"}:
+                return _ROLE_NONE
+        if receiver_role == _ROLE_PATH:
+            if callee.attr in {"read_text", "read_bytes", "exists", "is_file", "is_dir", "stat"}:
+                return _ROLE_DATA
+            if callee.attr == "open":
+                return _ROLE_FILE
+            if callee.attr in {"unlink", "mkdir", "touch", "rmdir", "rename", "replace"}:
                 return _ROLE_NONE
             if callee.attr in {"iterdir", "glob", "rglob", "is_relative_to"}:
                 return _ROLE_DATA
@@ -3534,11 +3884,14 @@ def _native_patched_tree(
                 "add_argument_group",
                 "add_mutually_exclusive_group",
                 "add_subparsers",
+                "add_parser",
                 "set_defaults",
             }:
                 return _ROLE_PARSER
             if callee.attr in {"parse_args", "parse_known_args"}:
                 return _ROLE_DATA
+            if callee.attr in {"print_help", "print_usage", "error", "exit"}:
+                return _ROLE_NONE
         return _ROLE_UNKNOWN
 
     def _expr_role(expr: ast.expr, owner: ast.AST | None, depth: int = 0) -> str:
@@ -3558,6 +3911,13 @@ def _native_patched_tree(
             if roles <= _SAFE_DATA_ROLES | {_ROLE_NONE}:
                 return _ROLE_DATA
             return _ROLE_UNKNOWN
+        if isinstance(expr, (ast.ListComp, ast.SetComp, ast.GeneratorExp, ast.DictComp)):
+            element = expr.value if isinstance(expr, ast.DictComp) else expr.elt
+            return (
+                _ROLE_DATA
+                if _expr_role(element, owner, depth + 1) in _SAFE_DATA_ROLES | {_ROLE_NONE}
+                else _ROLE_UNKNOWN
+            )
         if isinstance(expr, ast.JoinedStr):
             roles: set[str] = set()
             for value in expr.values:
@@ -3593,21 +3953,48 @@ def _native_patched_tree(
             if roles <= _SAFE_DATA_ROLES:
                 return _ROLE_DATA
             return _ROLE_UNKNOWN
+        if isinstance(expr, ast.Starred):
+            return _expr_role(expr.value, owner, depth + 1)
         if isinstance(expr, ast.Subscript):
             base = _expr_role(expr.value, owner, depth + 1)
             if base in _SAFE_DATA_ROLES or base == _ROLE_CURSOR:
                 return base
             return _ROLE_UNKNOWN
         if isinstance(expr, ast.Attribute):
+            if _is_reflection(expr):
+                return _ROLE_UNKNOWN
             return _attribute_role(expr, owner, depth + 1)
         if isinstance(expr, ast.Call):
             return _call_role(expr, owner, depth + 1)
         if isinstance(expr, ast.Name):
+            if expr.id in module_like_names:
+                return _ROLE_UNKNOWN
+            entry = imports.get(expr.id)
+            if entry is not None and entry.name is not None:
+                # from-import 的 typed 名字（date/Path/DuckDBStore...）本身有角色，
+                # 否则 x.y 链在 attr 解析前就被当成 UNKNOWN。
+                foreign_role = _FOREIGN_TYPE_ROLES.get(f"{entry.module}.{entry.name}", "")
+                if foreign_role:
+                    return foreign_role
+                module_root = entry.module.split(".", 1)[0]
+                if module_root in _PROVIDER_MODULE_ROLES:
+                    provider_role = _provider_member_role(module_root, entry.name)
+                    if provider_role:
+                        return provider_role
             if owner is not None:
+                binding_role = _with_binding_role(owner, expr.id, depth)
+                if binding_role:
+                    return binding_role
                 annotation = _param_annotation(owner, expr.id)
                 if annotation is not None:
                     annotation_role = _annotation_role(annotation)
-                    return annotation_role if annotation_role else _ROLE_UNKNOWN
+                    if annotation_role:
+                        return annotation_role
+                    guarded_role = _guarded_param_role(owner, expr.id)
+                    if guarded_role:
+                        return guarded_role
+                    actual_role = _actual_param_role(owner, expr.id, depth)
+                    return actual_role if actual_role else _ROLE_UNKNOWN
                 params = {
                     argument.arg
                     for argument in (
@@ -3621,29 +4008,51 @@ def _native_patched_tree(
                 if owner.args.kwarg is not None:
                     params.add(owner.args.kwarg.arg)
                 if expr.id in params:
-                    return _ROLE_UNKNOWN
+                    if owner.args.kwarg is not None and expr.id == owner.args.kwarg.arg:
+                        # **kwargs 是 plain mapping：取值/方法是数据操作，不是 namespace 写。
+                        return _ROLE_DATA
+                    if owner.args.vararg is not None and expr.id == owner.args.vararg.arg:
+                        return _ROLE_DATA
+                    guarded_role = _guarded_param_role(owner, expr.id)
+                    if guarded_role:
+                        return guarded_role
+                    actual_role = _actual_param_role(owner, expr.id, depth)
+                    return actual_role if actual_role else _ROLE_UNKNOWN
             values = _assigned_values(owner, expr.id)
             if not values:
                 values = instance_values.get(expr.id) or []
             if not values:
-                loop_role = _loop_item_role(owner, expr.id, depth + 1)
+                loop_role = _loop_item_role(owner, expr.id, depth)
                 if loop_role:
                     return loop_role
                 return _ROLE_UNKNOWN
             roles = {_expr_role(value, owner, depth + 1) for value in values}
             if len(roles) == 1 and next(iter(roles)) in _SAFE_DATA_ROLES | {_ROLE_CURSOR}:
                 return next(iter(roles))
-            if len(roles) == 1 and next(iter(roles)) in {
-                _ROLE_PATH,
-                _ROLE_MATCH,
-                _ROLE_LOGGER,
-                _ROLE_PARSER,
-            }:
+            if len(roles) == 1 and next(iter(roles)) in _TYPED_VALUE_ROLES:
                 return next(iter(roles))
             if roles <= _SAFE_DATA_ROLES:
                 return _ROLE_DATA
             return _ROLE_UNKNOWN
         return _ROLE_UNKNOWN
+
+    def _local_owner_attr(call: ast.Call, receiver: ast.expr) -> bool:
+        """self.<field> / local-class 实例字段：owner 是 file-local 类，字段来源另证。"""
+        if (
+            isinstance(receiver, ast.Attribute)
+            and isinstance(receiver.value, ast.Name)
+            and receiver.value.id in {"self", "cls"}
+        ):
+            class_name = _enclosing_class_name(call)
+            return bool(class_name and receiver.attr in _class_field_values(class_name))
+        class_name = _local_class_of(receiver, enclosing_function_by_node.get(id(call)))
+        return bool(class_name)
+
+    def _conn_capability_call(call: ast.Call, func: ast.Attribute) -> bool:
+        """SQL conn/cursor 方法：owner 必须是本地 class 字段/实例；SQL 参数另审。"""
+        if func.attr not in _CONN_METHODS:
+            return False
+        return _local_owner_attr(call, func.value)
 
     def _native_effect_free(function: ast.AST, depth: int = 0) -> bool:
         if depth > 6:
@@ -3693,22 +4102,34 @@ def _native_patched_tree(
             call_func = node.func
             if isinstance(call_func, (ast.Subscript, ast.Call)):
                 return False
+            function_owner = enclosing_function_by_node.get(id(node))
+            capability_args = any(
+                _capability_argument(argument, function_owner)
+                for argument in node.args
+                if not isinstance(argument, ast.Starred)
+            ) or any(
+                _capability_argument(keyword.value, function_owner) for keyword in node.keywords
+            )
             if isinstance(call_func, ast.Name):
                 if call_func.id in setattr_aliases or call_func.id in bound_callables:
                     return False
-                if not (
-                    call_func.id in local_functions
-                    or call_func.id in local_class_defs
-                    or call_func.id in _PURE_BUILTINS
-                    or call_func.id in _BUILTIN_CALLABLE_NAMES
-                    or call_func.id in imports
-                    or call_func.id in function_aliases
-                ):
-                    return False
                 target = local_functions.get(call_func.id)
-                if target is not None and not _native_effect_free(target, depth + 1):
-                    return False
-                continue
+                if target is not None:
+                    if not _native_effect_free(target, depth + 1):
+                        return False
+                    continue
+                if call_func.id in local_class_defs:
+                    continue
+                if call_func.id in _PURE_BUILTINS or call_func.id in _BUILTIN_CALLABLE_NAMES:
+                    continue
+                if call_func.id in imports or call_func.id in function_aliases:
+                    # 外部 API 必须显式 typed：argument contract + return/effect。
+                    if not (_foreign_call_role(call_func) or _provider_call_role(call_func)):
+                        return False
+                    if capability_args and not _proven_argument_api(node):
+                        return False
+                    continue
+                return False
             if not isinstance(call_func, ast.Attribute):
                 return False
             if call_func.attr in {
@@ -3719,51 +4140,62 @@ def _native_patched_tree(
                 "setattr",
             }:
                 return False
-            if call_func.attr in _CONN_METHODS:
-                continue
-            if call_func.attr in _DATA_METHODS:
-                # 纯数据方法不写 module namespace（DataFrame 不是 namespace）；
-                # 文件输出 to_parquet/export 等仍要由 receiver 的 value-role 证明。
-                continue
+            if _is_reflection(call_func):
+                return False
             receiver = call_func.value
+            if _is_reflection(receiver):
+                return False
+            if _conn_capability_call(node, call_func):
+                continue
+            imported_root = receiver
+            while isinstance(imported_root, ast.Attribute):
+                imported_root = imported_root.value
+            if isinstance(imported_root, ast.Name) and imported_root.id in imports:
+                # import 模块/member/class 链上的只读 fabricator
+                # （date.fromisoformat / datetime.date.fromisoformat / hashlib.sha256）；
+                # 真实篡改由上方 target/mutation 分支拦截，不能把 import 名本身当 taint。
+                continue
+            if _is_native_slot(receiver, names):
+                continue
+            if isinstance(receiver, ast.Call):
+                inner = receiver.func
+                if (
+                    isinstance(inner, ast.Attribute)
+                    and isinstance(inner.value, ast.Name)
+                    and inner.value.id in {"self", "cls"}
+                ):
+                    inner_class = _enclosing_class_name(receiver)
+                    inner_target = (
+                        _method_defs(inner_class).get(inner.attr) if inner_class else None
+                    )
+                    if inner_target is not None and _native_effect_free(inner_target, depth + 1):
+                        continue
+                    return False
             if isinstance(receiver, ast.Name) and receiver.id in {"self", "cls"}:
                 class_name = _enclosing_class_name(node)
-                if class_name:
-                    methods = _method_defs(class_name)
-                    target = methods.get(call_func.attr)
-                    if target is not None:
-                        if not _native_effect_free(target, depth + 1):
-                            return False
-                    elif (
-                        _class_field_kind(class_name, call_func.attr) != "plain"
-                        or call_func.attr not in _class_field_values(class_name)
-                    ):
-                        return False
+                if not class_name:
+                    return False
+                target = _method_defs(class_name).get(call_func.attr)
+                if target is None or not _native_effect_free(target, depth + 1):
+                    return False
                 continue
-            if _is_member(receiver) or _module_dict_ref(receiver):
-                return False
-            if _module_like(receiver):
-                return False
-            if _imported_call(receiver):
-                continue
-            if _is_native_slot(receiver, names) or (
-                isinstance(receiver, ast.Name) and receiver.id in imports
+            if (
+                _is_member(receiver)
+                or _module_dict_ref(receiver)
+                or _module_like(receiver)
+                or _value_tainted(receiver)
             ):
-                # native module/form 上的函数调用是该模块自己的只读 fabricator
-                # （date.fromisoformat / datetime.now / pd.read_sql_query），不是
-                # 命名空间写入；真正的篡改由 setattr/__dict__/下标分支拦截。
-                continue
-            if _value_tainted(receiver):
                 return False
-            function_owner = enclosing_function_by_node.get(id(node))
             class_name = _local_class_of(receiver, function_owner)
             if class_name:
                 target = _method_defs(class_name).get(call_func.attr)
                 if target is None or not _native_effect_free(target, depth + 1):
                     return False
                 continue
-            # 未知 receiver 的 Attribute callee 不做“默认无副作用”假设：必须由同一
-            # value-role 模型证明其返回角色/无 namespace 写；未分类即保守失败。
+            if capability_args and not _proven_argument_api(node):
+                return False
+            # 未知/非本地 receiver 的 Attribute callee 不做“默认无副作用”假设：
+            # 必须由同一 value-role 模型给出 typed 返回/effect；未分类即保守失败。
             if _call_role(node, function_owner, 1) == _ROLE_UNKNOWN:
                 return False
         return True
@@ -3797,7 +4229,9 @@ def _native_patched_tree(
                             roles.add(value_role)
                     if not roles:
                         role = _ROLE_NONE
-                    elif len(roles) == 1 and next(iter(roles)) in _SAFE_DATA_ROLES | {_ROLE_CURSOR}:
+                    elif len(roles) == 1 and next(iter(roles)) in (
+                        _SAFE_DATA_ROLES | _TYPED_VALUE_ROLES | {_ROLE_CURSOR}
+                    ):
                         role = next(iter(roles))
                     elif roles <= _SAFE_DATA_ROLES:
                         role = _ROLE_DATA
@@ -3808,49 +4242,118 @@ def _native_patched_tree(
         _return_role_cache[key] = role
         return role
 
+    def _method_native_evidence(function: ast.FunctionDef, depth: int = 0) -> bool:
+        """方法 body 内的真实 native namespace 改写证据（不做全量 effect 证明）。"""
+        if depth > 3:
+            return True
+        for node in ast.walk(function):
+            if isinstance(node, (ast.Assign, ast.AnnAssign, ast.AugAssign, ast.Delete)):
+                targets = node.targets if isinstance(node, ast.Assign) else [node.target]
+                for target in targets:
+                    if isinstance(target, ast.Attribute):
+                        if (
+                            _is_module(target.value)
+                            or _is_dict(target.value)
+                            or _is_member(target.value)
+                            or _module_like(target.value)
+                            or _value_tainted(target.value)
+                        ):
+                            return True
+                    elif isinstance(target, ast.Subscript):
+                        base = target.value
+                        if (
+                            _is_module(base)
+                            or _is_dict(base)
+                            or _is_member(base)
+                            or _module_dict_ref(base)
+                            or _module_like(base)
+                            or _value_tainted(base)
+                        ):
+                            return True
+            if not isinstance(node, ast.Call):
+                continue
+            call_func = node.func
+            if isinstance(call_func, (ast.Subscript, ast.Call)):
+                return True
+            if isinstance(call_func, ast.Attribute) and call_func.attr in {
+                "__setattr__",
+                "__setitem__",
+                "__getattribute__",
+                "setattr",
+            }:
+                return True
+            if _is_reflection(call_func) or (
+                isinstance(call_func, ast.Attribute) and _is_reflection(call_func.value)
+            ):
+                return True
+            if isinstance(call_func, ast.Attribute) and (
+                _module_like(call_func.value) or _value_tainted(call_func.value)
+            ):
+                return True
+        return False
+
     def _local_method_effect(call: ast.Call, func: ast.Attribute) -> bool | None:
-        """True=无 native 副作用；False=未知/有原生副作用；None=非本地 owner。"""
+        """True=无 native 副作用；False=本地 owner 有副作用；None=非本地 owner。"""
         receiver = func.value
-        # 与 _native_effect_free 同一豁免：连接/游标方法与纯数据方法既不写
-        # module namespace，也不把 receiver 当 namespace 改写；文件输出仍由
-        # _call_role 的 receiver value-role 证明（to_parquet/export 不走名字豁免）。
-        if func.attr in _CONN_METHODS or func.attr in _DATA_METHODS:
+        if _is_reflection(receiver):
+            return False
+        if _conn_capability_call(call, func):
+            return True
+        if func.attr in _CONN_METHODS:
+            # conn/cursor 方法本身不是 native namespace 写；SQL 参数是否被收证由
+            # SQL sink 审计单独负责，这里只裁定“是否篡改模块命名空间”。
+            return True
+        imported_root = receiver
+        while isinstance(imported_root, ast.Attribute):
+            imported_root = imported_root.value
+        if isinstance(imported_root, ast.Name) and imported_root.id in imports:
+            return True
+        if (
+            isinstance(imported_root, ast.Call)
+            and isinstance(imported_root.func, ast.Name)
+            and imported_root.func.id == "__import__"
+        ):
+            # 动态字面 import 得到的 module 也是只读 fabricator 来源；篡改会走赋值分支。
+            return True
+        if _is_native_slot(receiver, names):
             return True
         if isinstance(receiver, ast.Name) and receiver.id in {"self", "cls"}:
             class_name = _enclosing_class_name(call)
             if not class_name:
                 return False
             target = _method_defs(class_name).get(func.attr)
-            if target is not None:
-                return _native_effect_free(target, 1)
-            return (
-                _class_field_kind(class_name, func.attr) == "plain"
-                and func.attr in _class_field_values(class_name)
-            )
-        class_name = _local_class_of(
-            receiver, enclosing_function_by_node.get(id(call))
-        )
-        if not class_name:
-            if isinstance(receiver, ast.Name) and receiver.id in imports:
-                return True
-            if _is_native_slot(receiver, names):
-                return True
-            if _module_like(receiver):
+            if target is None:
                 return False
-            if _imported_call(receiver):
-                return True
-            if isinstance(receiver, ast.Call):
-                # call-of-call 的 return 对象必须由 value-role 模型给出调用角色；
-                # imported module/class 构造链（date.fromisoformat(...).isoformat）除外。
-                call_role = _call_role(call, enclosing_function_by_node.get(id(call)), 1)
-                return call_role != _ROLE_UNKNOWN
-            # 顶层语句的调用形状由 _native_effect_free 的结构化证明覆盖；本分支
-            # 只裁定本地 owner 的方法体（未知 owner 不是默认无影响，见 _native_effect_free）。
+            return _native_effect_free(target, 1)
+        class_name = _local_class_of(receiver, enclosing_function_by_node.get(id(call)))
+        if class_name:
+            target = _method_defs(class_name).get(func.attr)
+            if target is None:
+                return False
+            return _native_effect_free(target, 1)
+        role = _call_role(call, enclosing_function_by_node.get(id(call)), 1)
+        if role != _ROLE_UNKNOWN:
+            # 同一 value-role 模型已证明语义（纯数据/provider/连接方法）→ 非 namespace 写。
             return None
-        target = _method_defs(class_name).get(func.attr)
-        if target is None:
+        if _is_member(receiver) or _module_dict_ref(receiver):
             return False
-        return _native_effect_free(target, 1)
+        if _module_like(receiver) or _value_tainted(receiver):
+            return False
+        if func.attr in _DATA_METHODS:
+            # 纯数据方法（join/get/replace/hexdigest/extend...）不写 module namespace；
+            # receiver 的值/返回角色由 SQL 洞解析单独证明，这里只裁定 patch 风险。
+            return None
+        enclosing = enclosing_function_by_node.get(id(call))
+        if enclosing is not None and enclosing.name in quoted_helper_names:
+            # 结构模板helper（_quoted）已被逐字节证明，其纯字符串操作不可能是 native 改写。
+            return None
+        if _expr_role(receiver, enclosing, 1) != _ROLE_UNKNOWN:
+            # receiver 已有 typed 值角色（data/path/parser/...）：属性方法调用不是
+            # module namespace 写；返回角色是否可证由 SQL 洞/调用方单独负责。
+            return None
+        # whole-tree unknown Attribute callee：receiver 来源/返回角色均未证，
+        # 不能默认“无副作用”；否则 global/plain function 中的 thing.patch() 会漏过。
+        return False
 
     for _function_node in local_functions.values():
         _return_role_of(_function_node)
@@ -4173,6 +4676,56 @@ def _native_patched_tree(
             if _unsafe_keys(keys):
                 return True
             continue
+        # 外部/未声明 typed 契约的 callee 收到 capability 实参（module/class/reader）时，
+        # 可能把 native 身份转发给未知代码做改写：不默认“无副作用”。
+        if isinstance(func, ast.Attribute):
+            if _call_role(item, enclosing_function_by_node.get(id(item)), 1) != _ROLE_UNKNOWN:
+                continue
+        elif isinstance(func, ast.Name):
+            if (
+                func.id in local_functions
+                or func.id in local_class_defs
+                or func.id in _PURE_BUILTINS
+                or func.id in _BUILTIN_CALLABLE_NAMES
+                or func.id in setattr_aliases
+                or func.id in bound_callables
+            ):
+                continue
+            if func.id in imports and (
+                _foreign_call_role(func) or _provider_call_role(func)
+            ):
+                continue
+        else:
+            continue
+        function_owner = enclosing_function_by_node.get(id(item))
+
+        def _capability_actual(argument: ast.expr, owner: ast.AST | None) -> bool:
+            # 只认真正的能力对象（module/namespace/class/reader），不把未知字段
+            # （如 spec.table 的 field_kind=unknown）当作 capability。
+            if _module_like(argument) or _is_reflection(argument):
+                return True
+            if isinstance(argument, ast.Name) and (
+                argument.id in local_class_defs or argument.id in imports
+            ):
+                return True
+            if _local_class_of(argument, owner):
+                return True
+            root_expr = argument
+            while isinstance(root_expr, ast.Attribute):
+                root_expr = root_expr.value
+            if isinstance(root_expr, ast.Name) and root_expr.id in imports:
+                return True
+            return _expr_role(argument, owner, 1) == _ROLE_CURSOR
+
+        capability_actual = any(
+            _capability_actual(argument, function_owner)
+            for argument in item.args
+            if not isinstance(argument, ast.Starred)
+        ) or any(
+            _capability_actual(keyword.value, function_owner) for keyword in item.keywords
+        )
+        if capability_actual:
+            return True
     return False
 
 

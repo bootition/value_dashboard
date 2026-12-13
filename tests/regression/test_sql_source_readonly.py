@@ -2793,3 +2793,107 @@ def test_task89_provider_sources_and_file_output_stay_proven() -> None:
     )
     proof = _cursor_proof(_cursor_source(body))
     assert proof.status == STATUS_PROVEN, proof.rejections
+
+
+# --------------------------------------------------------------------------- #
+# 9. task-143：整树 unknown Attribute 闭包 / foreign capability 实参 / canonical API
+#    审查反例：global 与 plain function 中 thing.patch()、foreign callee 收到
+#    _Reader/reader/datetime、ModuleType 直接 __dict__ 写、非 canonical 的同名
+#    SQLite factory / pandas module。默认 unknown 必须是 Unsupported，不是“无影响”。
+# --------------------------------------------------------------------------- #
+def test_task143_whole_tree_unknown_attribute_closure() -> None:
+    tail = "def calls(reader: _Reader):\n" + _task141_iso_tail()
+    global_patch = _cursor_source(
+        _task141_evil()
+        + "def make_thing():\n"
+        "    return object()\n\n\n"
+        "thing = make_thing()\n"
+        "thing.patch()\n\n\n"
+        + tail
+    )
+    assert _cursor_proof(global_patch).status == "unsupported"
+
+    plain_function_patch = _cursor_source(
+        _task141_evil()
+        + "def make_thing():\n"
+        "    return object()\n\n\n"
+        "def go():\n"
+        "    thing = make_thing()\n"
+        "    thing.patch()\n\n\n"
+        "go()\n\n\n"
+        + tail
+    )
+    assert _cursor_proof(plain_function_patch).status == "unsupported"
+
+    unknown_attribute_with_capability = _cursor_source(
+        _task141_evil()
+        + "def make_thing():\n"
+        "    return object()\n\n\n"
+        "thing = make_thing()\n"
+        'thing.patch(datetime, "date", EvilDate)\n\n\n'
+        + tail
+    )
+    assert _cursor_proof(unknown_attribute_with_capability).status == "unsupported"
+
+
+def test_task143_foreign_callee_capability_arguments() -> None:
+    tail = "def calls(reader: _Reader):\n" + _task141_iso_tail()
+    cases = {
+        "class_object": (
+            "from my_helpers import retarget\n\nretarget(_Reader)\n\n"
+        ),
+        "reader_instance": (
+            "from my_helpers import retarget\n\n"
+            "def go(reader: _Reader):\n"
+            "    retarget(reader)\n\n"
+            "go(_Reader())\n\n"
+        ),
+        "module_object": (
+            "from my_helpers import poison\n\npoison(datetime)\n\n"
+        ),
+    }
+    for label, body in cases.items():
+        proof = _cursor_proof(_cursor_source(_task141_evil() + body + tail))
+        assert proof.status == "unsupported", (label, proof.rejections)
+
+
+def test_task143_module_type_dict_write_fails_closed() -> None:
+    tail = "def calls(reader: _Reader):\n" + _task141_iso_tail()
+    direct = _cursor_source(
+        _task141_evil()
+        + "import types\n\n\n"
+        'ns = types.ModuleType("probe")\n'
+        'ns.__dict__["setattr"] = EvilDate\n\n\n'
+        + tail
+    )
+    assert _cursor_proof(direct).status == "unsupported"
+
+
+def test_task143_canonical_factory_and_pandas_identity() -> None:
+    # 外来 module 的同名 open_readonly_sqlite 不授予 readonly（必须 full module+member）。
+    foreign_factory = _lazy_source(
+        "self._sqlite = open_readonly_sqlite(self._sqlite_path)"
+    ).replace(
+        "from app.core.storage.sqlite_store import open_readonly_sqlite",
+        "from my_helpers import open_readonly_sqlite",
+    )
+    assert _lazy_proof(foreign_factory).status == "unsupported"
+
+    # canonical import 之后本地重绑同名 API 也不可信。
+    rebound_factory = _lazy_source(
+        "self._sqlite = open_readonly_sqlite(self._sqlite_path)",
+        extra="\nopen_readonly_sqlite = lambda *args: None\n",
+    )
+    assert _lazy_proof(rebound_factory).status == "unsupported"
+
+    # 非 canonical pandas：同名 read_sql_query 不能把结果当 trusted DataFrame。
+    tail = "def calls(reader: _Reader):\n" + _task141_iso_tail()
+    foreign_pandas = _cursor_source(
+        _task141_evil()
+        + "import my_pandas as pd\n\n\n"
+        "def calls(reader: _Reader, root):\n"
+        '    frame = pd.read_sql_query("SELECT 1", reader.sqlite)\n'
+        '    frame.to_parquet(root / "probe.parquet")\n\n\n'
+        + tail
+    )
+    assert _cursor_proof(foreign_pandas).status == "unsupported"
