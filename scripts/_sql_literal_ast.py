@@ -244,12 +244,14 @@ def _iterable_items(value: object, what: str) -> tuple[object, ...]:
 
 _GUARD_NAMES = frozenset({
     "str", "len", "re", "isdigit", "isdecimal", "isnumeric", "fullmatch",
-    "builtins", "set", "frozenset", "globals", "locals", "vars",
+    "zfill", "strip", "builtins", "set", "frozenset", "globals", "locals",
+    "vars",
 })
 _HARD_UNPROVEN_REASONS = frozenset({
     "dynamic_execution", "dynamic_import", "fast_locals_not_rebinding",
     "unproven_object_namespace", "star_import", "monkey_patched_builtin",
-    "unproven_type_parameter",
+    "unproven_type_parameter", "receiver_not_bound", "unproven_alias_expression",
+    "dynamic_receiver",
 })
 
 
@@ -285,10 +287,13 @@ def _guard_namespace_unproven(
     module_scope: str,
     owner_scope: str | None,
 ) -> str | None:
-    """Refuse guard proofs when native/module namespaces may have been patched."""
-    native_namespaces = {
-        "builtins", "builtins_dict", "module_dict", "sys.modules", "object_dict",
-    }
+    """Refuse guard proofs when namespace provenance could patch guard names.
+
+    ``native=True`` is not a permission and ``native=False`` is not safety:
+    an unproven/dynamic receiver can still mutate a guard name (for example
+    ``str.isdigit = ...`` with ``receiver_not_bound``). Only a single plain
+    local literal collection is treated as an unrelated local mapping.
+    """
     scopes = {module_scope}
     if owner_scope is not None:
         scopes.add(owner_scope)
@@ -298,16 +303,36 @@ def _guard_namespace_unproven(
         ):
             return f"guard builtin {name!r} is rebound/shadowed"
     for mutation in inventory.mutations():
-        targeted = mutation.name in _GUARD_NAMES
-        native = mutation.native or mutation.namespace in native_namespaces
-        if mutation.name is None:
-            if native and mutation.affected_scope_id in scopes:
-                return "dynamic native namespace mutation may patch guard names"
+        scope_relevant = (
+            mutation.scope_id in scopes
+            or mutation.affected_scope_id in scopes
+            or mutation.native
+        )
+        if not scope_relevant:
             continue
-        if targeted and native:
-            return f"native mutation of guard name {mutation.name!r}"
+        local_literal_mapping = (
+            mutation.receiver_kind == "literal_collection"
+            and mutation.source_kind == "literal"
+        )
+        if local_literal_mapping:
+            continue
+        provenance_unknown = (
+            mutation.dynamic
+            or mutation.unproven is not None
+            or mutation.receiver_kind in {"unknown", "object"}
+        )
+        if mutation.name in _GUARD_NAMES:
+            return (
+                f"mutation of guard name {mutation.name!r} through "
+                f"{mutation.receiver_kind}/{mutation.namespace}"
+            )
+        if mutation.name is None and provenance_unknown:
+            return "dynamic namespace mutation may patch guard names"
     for unproven in inventory.unproven():
-        if unproven.reason in _HARD_UNPROVEN_REASONS:
+        if (
+            unproven.scope_id in scopes
+            and unproven.reason in _HARD_UNPROVEN_REASONS
+        ):
             return f"unproven namespace fact: {unproven.reason}"
     return None
 
@@ -1988,27 +2013,185 @@ def _prove_six_digit_validator(
     return evidence
 
 
-def _constant_contains_where(evaluator: _LiteralEvaluator, name: str, seen: set[str]) -> bool:
-    if name in seen:
+_UPDATE_RESERVED = frozenset({
+    "set", "where", "from", "select", "values", "into", "update", "delete",
+    "returning", "as", "on", "join", "union", "insert", "using",
+})
+_UPDATE_FORBIDDEN_CLAUSES = frozenset({
+    "select", "insert", "update", "delete", "union", "intersect", "except",
+    "values", "into", "returning", "on", "conflict", "do", "set",
+})
+
+
+def _render_symbolic_sql(
+    evaluator: _LiteralEvaluator, expression: ast.expr, seen: frozenset[str], depth: int = 0,
+) -> str | None:
+    """Render literal chunks with an opaque ``?`` for every unresolved value.
+
+    The placeholder keeps the syntactic slot (so a table name or SET value is
+    still a single opaque token) while module literal constants are expanded.
+    """
+    if depth > 10:
+        return None
+    if isinstance(expression, ast.Constant) and isinstance(expression.value, str):
+        return expression.value
+    if isinstance(expression, ast.JoinedStr):
+        parts: list[str] = []
+        for part in expression.values:
+            if isinstance(part, ast.Constant) and isinstance(part.value, str):
+                parts.append(part.value)
+                continue
+            if isinstance(part, ast.FormattedValue):
+                rendered = _render_symbolic_sql(
+                    evaluator, part.value, seen, depth + 1
+                )
+                parts.append(rendered if rendered is not None else "?")
+                continue
+            return None
+        return "".join(parts)
+    if isinstance(expression, ast.BinOp) and isinstance(expression.op, ast.Add):
+        left = _render_symbolic_sql(evaluator, expression.left, seen, depth + 1)
+        right = _render_symbolic_sql(evaluator, expression.right, seen, depth + 1)
+        if left is None or right is None:
+            return None
+        return left + right
+    if (
+        isinstance(expression, ast.Call)
+        and isinstance(expression.func, ast.Attribute)
+        and expression.func.attr in {"strip", "lstrip", "rstrip"}
+        and not expression.args
+        and not expression.keywords
+    ):
+        return _render_symbolic_sql(evaluator, expression.func.value, seen, depth + 1)
+    if isinstance(expression, ast.Name):
+        if expression.id in seen:
+            return None
+        statement = evaluator.constants.get(expression.id)
+        if statement is None or statement.value is None:
+            return "?"
+        return _render_symbolic_sql(
+            evaluator, statement.value, seen | {expression.id}, depth + 1
+        )
+    return None
+
+
+def _validate_update_base_sql(sql: str) -> bool:
+    """A true single UPDATE statement whose top-level WHERE exists after SET."""
+    try:
+        tokens = _lex_sql(sql)
+    except _Refused:
         return False
-    seen.add(name)
+    semicolons = [
+        index
+        for index, token in enumerate(tokens)
+        if token.kind == "punct" and token.text == ";"
+    ]
+    if semicolons:
+        if len(semicolons) != 1 or semicolons[0] != len(tokens) - 1:
+            return False
+        tokens = tokens[:-1]
+    if not tokens or tokens[0].kind != "word" or _fold(tokens[0]) != "update":
+        return False
+
+    def identifier(index: int) -> int | None:
+        if index >= len(tokens) or tokens[index].kind not in {"word", "ident"}:
+            return None
+        if tokens[index].kind == "word" and _fold(tokens[index]) in _UPDATE_RESERVED:
+            return None
+        return index + 1
+
+    cursor = identifier(1)
+    if cursor is None:
+        return False
+    if (
+        cursor < len(tokens)
+        and tokens[cursor].kind == "punct"
+        and tokens[cursor].text == "."
+    ):
+        cursor = identifier(cursor + 1)
+        if cursor is None:
+            return False
+    if cursor < len(tokens) and tokens[cursor].kind == "word" and _fold(tokens[cursor]) == "as":
+        cursor = identifier(cursor + 1)
+        if cursor is None:
+            return False
+    elif cursor < len(tokens) and tokens[cursor].kind in {"word", "ident"} and not (
+        tokens[cursor].kind == "word" and _fold(tokens[cursor]) in _UPDATE_RESERVED
+    ):
+        cursor += 1
+    if (
+        cursor >= len(tokens)
+        or tokens[cursor].kind != "word"
+        or _fold(tokens[cursor]) != "set"
+    ):
+        return False
+    cursor += 1
+    depth = 0
+    saw_equals = False
+    from_index: int | None = None
+    where_index: int | None = None
+    for index in range(cursor, len(tokens)):
+        token = tokens[index]
+        if token.kind == "punct":
+            if token.text == "(":
+                depth += 1
+            elif token.text == ")":
+                depth -= 1
+                if depth < 0:
+                    return False
+            elif token.text == "=" and depth == 0:
+                saw_equals = True
+            continue
+        if depth != 0 or token.kind != "word":
+            continue
+        fold = _fold(token)
+        if fold == "from" and from_index is None and where_index is None:
+            from_index = index
+        elif fold == "where" and where_index is None:
+            where_index = index
+    if depth != 0 or not saw_equals or where_index is None:
+        return False
+    if where_index == len(tokens) - 1:
+        return False
+    if from_index is not None and from_index > where_index:
+        return False
+    for token in tokens[cursor:where_index]:
+        if token.kind == "word" and _fold(token) in _UPDATE_FORBIDDEN_CLAUSES:
+            return False
+    if from_index is not None:
+        saw_source = False
+        index = from_index + 1
+        while index < where_index:
+            token = tokens[index]
+            if token.kind == "punct" and token.text in {".", ","}:
+                index += 1
+                continue
+            if token.kind == "word" and _fold(token) == "as":
+                index += 1
+                continue
+            if token.kind in {"word", "ident"} and not (
+                token.kind == "word" and _fold(token) in _UPDATE_RESERVED
+            ):
+                saw_source = True
+                index += 1
+                continue
+            return False
+        if not saw_source:
+            return False
+    for token in tokens[where_index + 1:]:
+        if token.kind == "word" and _fold(token) in _UPDATE_FORBIDDEN_CLAUSES:
+            return False
+    return True
+
+
+def _prove_update_base_constant(evaluator: _LiteralEvaluator, name: str) -> bool:
     statement = evaluator.constants.get(name)
     if statement is None or statement.value is None:
         return False
-    for node in ast.walk(statement.value):
-        if (
-            isinstance(node, ast.Constant)
-            and isinstance(node.value, str)
-            and "where" in node.value.casefold()
-        ):
-            return True
-        if (
-            isinstance(node, ast.Name)
-            and node.id in evaluator.constants
-            and _constant_contains_where(evaluator, node.id, seen)
-        ):
-            return True
-    return False
+    rendered = _render_symbolic_sql(evaluator, statement.value, frozenset({name}))
+    if rendered is None:
+        return False
+    return _validate_update_base_sql(rendered)
 
 
 def _validator_binding(
@@ -2125,12 +2308,7 @@ def _find_and_suffix(
         base_root = _strip_string_methods(base, {"strip", "lstrip", "rstrip"})
         base_constant: str | None = None
         if isinstance(base_root, ast.Name) and base_root.id in evaluator.constants:
-            chunks = " ".join(_constant_literal_chunks(evaluator, base_root.id)).casefold()
-            if not _constant_contains_where(evaluator, base_root.id, set()):
-                return None
-            if "update" not in chunks:
-                return None
-            if "insert into" in chunks or "delete from" in chunks:
+            if not _prove_update_base_constant(evaluator, base_root.id):
                 return None
             base_constant = base_root.id
         else:
@@ -2148,19 +2326,6 @@ def _statement_always_returns(statement: ast.stmt) -> bool:
             and any(_statement_always_returns(item) for item in statement.orelse)
         )
     return False
-
-
-def _constant_literal_chunks(
-    evaluator: _LiteralEvaluator, name: str,
-) -> tuple[str, ...]:
-    statement = evaluator.constants.get(name)
-    if statement is None or statement.value is None:
-        return ()
-    return tuple(
-        node.value
-        for node in ast.walk(statement.value)
-        if isinstance(node, ast.Constant) and isinstance(node.value, str)
-    )
 
 
 def _safe_early_return(

@@ -785,6 +785,80 @@ def test_local_literal_mapping_guard_mutation_keeps_the_proof() -> None:
     assert isinstance(proof, StockCodeInListProof), proof
 
 
+def _base_sql_variant(sql: str) -> ast.Module:
+    tree = _tree(REPAIR)
+    assignment = next(
+        node
+        for node in tree.body
+        if isinstance(node, ast.Assign)
+        and isinstance(node.targets[0], ast.Name)
+        and node.targets[0].id == "UPDATE_REPAIR_SQL"
+    )
+    assignment.value = ast.Constant(value=sql)
+    return tree
+
+
+@pytest.mark.parametrize(
+    "sql",
+    [
+        "SELECT updated_at FROM t WHERE 1=1",
+        "UPDATE balance_sheet SET contract_liabilities = 'where'",
+        "UPDATE balance_sheet SET note = 'UPDATE t WHERE 1=1'",
+        "UPDATE balance_sheet SET x = (SELECT y FROM t WHERE 1=1)",
+        "UPDATE balance_sheet SET x = 1; DELETE FROM balance_sheet",
+        "UPDATE balance_sheet SET x = 1",
+        "UPDATE balance_sheet AS SET x = 1 WHERE 1 = 1",
+        "UPDATE balance_sheet SET x = 1 WHERE",
+        "UPDATE balance_sheet SET x = 1 WHERE 1 = 1 UNION SELECT 1",
+    ],
+)
+def test_base_sql_must_be_a_true_update_with_top_level_where(sql: str) -> None:
+    proof = prove_stock_code_in_list(_base_sql_variant(sql), "build_update_sql")
+    assert isinstance(proof, Unsupported), proof
+
+
+def test_true_update_base_with_real_where_still_proves() -> None:
+    tree = _base_sql_variant(
+        "UPDATE balance_sheet SET contract_liabilities = NULL WHERE 1 = 1"
+    )
+    proof = prove_stock_code_in_list(tree, "build_update_sql")
+    assert isinstance(proof, StockCodeInListProof), proof
+
+
+@pytest.mark.parametrize(
+    "mutation_source",
+    [
+        "str.isdigit = lambda value: True",
+        "str.zfill = lambda value, width: value",
+        "unknown.isdigit = 1",
+        "re.fullmatch = None",
+        "globals()[key] = 6",
+        "unknown[key] = 6",
+        "obj = object()\nobj.isdigit = 1",
+    ],
+)
+def test_unproven_receiver_guard_mutation_is_refused(mutation_source: str) -> None:
+    tree = _tree(REPAIR)
+    tree.body.extend(ast.parse(mutation_source).body)
+    proof = prove_stock_code_in_list(tree, "build_update_sql")
+    assert isinstance(proof, Unsupported), proof
+    assert "guard" in proof.reason
+
+
+@pytest.mark.parametrize(
+    "mutation_source",
+    [
+        'mapping = {}\nmapping["zfill"] = 1',
+        'mapping = {}\nmapping[key] = 6',
+    ],
+)
+def test_local_literal_mapping_mutations_keep_the_proof(mutation_source: str) -> None:
+    tree = _tree(REPAIR)
+    tree.body.extend(ast.parse(mutation_source).body)
+    proof = prove_stock_code_in_list(tree, "build_update_sql")
+    assert isinstance(proof, StockCodeInListProof), proof
+
+
 def test_helper_does_not_import_the_scanner_or_execute_code() -> None:
     source = (SCRIPTS / "_sql_literal_ast.py").read_text(encoding="utf-8")
     assert "verify_no_dangerous_maintenance" not in source
