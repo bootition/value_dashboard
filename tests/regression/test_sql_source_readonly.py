@@ -1975,6 +1975,72 @@ def test_task132_conn_alias_lifetime_and_file_context_sink(tmp_path: Path) -> No
     assert any("context" in item for item in open_proof.rejections)
 
 
+def test_task133_from_import_and_module_dict_setter_identity() -> None:
+    evil = (
+        'import builtins as bt\n'
+        'from builtins import setattr as ss\n'
+        'from datetime import datetime\n\n\n'
+        'class EvilDate:\n'
+        '    def isoformat(self):\n'
+        '        return "x\'"\n\n\n'
+    )
+    tail = (
+        'def calls(reader: _Reader):\n'
+        '    day = datetime.date.fromisoformat("2025-01-01")\n'
+        '    return reader.rows(f"SELECT \'{day.isoformat()}\'")\n'
+    )
+    from_import = _cursor_source(
+        evil + 'ss(datetime, "date", EvilDate)\n\n\n' + tail
+    )
+    assert _cursor_proof(from_import).status == "unsupported"
+
+    module_dict = {
+        'dict_attr': 'bt.__dict__["setattr"](datetime, "date", EvilDate)\n\n\n',
+        'vars': 'vars(bt)["setattr"](datetime, "date", EvilDate)\n\n\n',
+        'getattr_dict': (
+            'getattr(bt, "__dict__")["setattr"](datetime, "date", EvilDate)\n\n\n'
+        ),
+    }
+    for label, body in module_dict.items():
+        assert _cursor_proof(_cursor_source(evil + body + tail)).status == "unsupported", label
+
+    safe = _cursor_source(
+        'from datetime import datetime\n\n\n'
+        'def calls(reader: _Reader):\n'
+        '    total = len({"a": 1, "b": 2})\n'
+        '    if total < 0:\n'
+        '        raise RuntimeError("impossible")\n'
+        '    day = datetime.fromisoformat("2025-01-01")\n'
+        '    return reader.rows(f"SELECT \'{day.isoformat()}\'")\n'
+    )
+    assert _cursor_proof(safe).status == STATUS_PROVEN
+
+
+def test_task133_unknown_context_alias_and_container_receivers(tmp_path: Path) -> None:
+    original = (
+        '    with store.transaction() as conn:\n'
+        '        conn.execute("INSERT INTO schema_migrations (version) VALUES (1)")\n'
+        '        conn.execute("UPDATE stock_meta SET is_listed = TRUE WHERE is_listed IS NULL")\n'
+    )
+    alias_case = (
+        original
+        + '    with open("/tmp/probe.txt") as f:\n'
+        '        g = f\n'
+        '        g.execute("SELECT 1")\n'
+    )
+    alias_proof = _schema_proof(tmp_path, _caller(), _SCHEMA_MODULE.replace(original, alias_case))
+    assert alias_proof.status == "unsupported"
+
+    container_case = (
+        original
+        + '    with open("/tmp/probe.txt") as f:\n'
+        '        box = [f]\n'
+        '        box[0].execute("SELECT 1")\n'
+    )
+    container_proof = _schema_proof(tmp_path, _caller(), _SCHEMA_MODULE.replace(original, container_case))
+    assert container_proof.status == "unsupported"
+
+
 def test_audit_json_is_stable() -> None:
     dumped = json.loads(
         json.dumps(

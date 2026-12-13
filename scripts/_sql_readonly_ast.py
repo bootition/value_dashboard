@@ -1896,8 +1896,11 @@ def _native_patched_tree(
     # 参数票据按 literal/proven key 分析，未知 key 立即 Unsupported；不能把
     # len(args)>=2 当成所有 setter 的统一判据。
     setattr_aliases = {"setattr"}
-    # 真正的 builtins module identity：literal import（含 as alias）与 Name alias 链，
-    # 不用字符串等于 builtins 判断。
+    # 真正的 builtins module identity：literal import（含 as alias）、ImportFrom
+    # builtins.setattr（含 as alias）与 Name alias 链，不用字符串相等判断。
+    for local_name, entry in imports.items():
+        if entry.module == "builtins" and entry.name == "setattr":
+            setattr_aliases.add(local_name)
     builtins_refs = {"builtins"}
     for local_name, entry in imports.items():
         if entry.module == "builtins" and entry.name is None:
@@ -2003,6 +2006,54 @@ def _native_patched_tree(
     def _unsafe_keys(keys: list[str] | None) -> bool:
         return keys is None or any(key in members for key in keys)
 
+    native_ref_names = set(names) | set(builtins_refs)
+
+    def _module_dict_ref(expr: ast.expr) -> bool:
+        if (
+            isinstance(expr, ast.Call)
+            and isinstance(expr.func, ast.Name)
+            and expr.func.id == "vars"
+            and len(expr.args) == 1
+            and isinstance(expr.args[0], ast.Name)
+            and expr.args[0].id in native_ref_names
+        ):
+            return True
+        if (
+            isinstance(expr, ast.Attribute)
+            and expr.attr == "__dict__"
+            and isinstance(expr.value, ast.Name)
+            and expr.value.id in native_ref_names
+        ):
+            return True
+        return (
+            isinstance(expr, ast.Call)
+            and isinstance(expr.func, ast.Name)
+            and expr.func.id == "getattr"
+            and len(expr.args) >= 2
+            and isinstance(expr.args[0], ast.Name)
+            and expr.args[0].id in native_ref_names
+            and isinstance(expr.args[1], ast.Constant)
+            and expr.args[1].value == "__dict__"
+        )
+
+    native_member_values: set[str] = set()
+    changed = True
+    while changed:
+        changed = False
+        for item in ast.walk(tree):
+            if not isinstance(item, ast.Assign) or len(item.targets) != 1:
+                continue
+            target = item.targets[0]
+            value = item.value
+            if not isinstance(target, ast.Name):
+                continue
+            is_member = (
+                isinstance(value, ast.Subscript) and _module_dict_ref(value.value)
+            )
+            if is_member and target.id not in native_member_values:
+                native_member_values.add(target.id)
+                changed = True
+
     for item in ast.walk(tree):
         if not isinstance(item, ast.Call):
             continue
@@ -2023,6 +2074,13 @@ def _native_patched_tree(
             and func.func.id == "getattr"
         ):
             # 动态 getattr 出来的 setter/任意 native function 一律不可证。
+            return True
+        if isinstance(func, ast.Subscript):
+            base = func.value
+            if _value_tainted(base) or _module_dict_ref(base):
+                # native module/member 字典索引出来的 callable 不能当 free value。
+                return True
+        if isinstance(func, ast.Name) and func.id in native_member_values:
             return True
         if isinstance(func, ast.Subscript) and _value_tainted(func.value):
             return True
@@ -5437,6 +5495,7 @@ def _audit_unproven_sql_sinks(
                     bound[target.id] = list(bound[value.id])
                     changed = True
     unknown_context_names: set[str] = set()
+    unknown_context_exprs: set[str] = set()
     for item in ast.walk(function):
         if not isinstance(item, ast.With):
             continue
@@ -5453,6 +5512,51 @@ def _audit_unproven_sql_sinks(
             )
             if not is_store:
                 unknown_context_names.add(binding.optional_vars.id)
+                unknown_context_exprs.add(binding.optional_vars.id)
+
+    def _uses_unknown_context(expr: ast.expr) -> bool:
+        for node in ast.walk(expr):
+            if isinstance(node, ast.Name) and node.id in unknown_context_names:
+                return True
+            if ast.unparse(node) in unknown_context_exprs:
+                return True
+        return False
+
+    changed = True
+    while changed:
+        changed = False
+        for item in ast.walk(function):
+            targets_list: list[ast.expr] = []
+            value: ast.expr | None = None
+            if isinstance(item, ast.Assign):
+                targets_list, value = list(item.targets), item.value
+            elif isinstance(item, (ast.AnnAssign, ast.NamedExpr)) and item.value is not None:
+                targets_list, value = [item.target], item.value
+            else:
+                continue
+            if not _uses_unknown_context(value):
+                continue
+            for target in targets_list:
+                text = ast.unparse(target)
+                if text not in unknown_context_exprs:
+                    unknown_context_exprs.add(text)
+                    changed = True
+                for name_node in ast.walk(target):
+                    if (
+                        isinstance(name_node, ast.Name)
+                        and name_node.id not in unknown_context_names
+                    ):
+                        unknown_context_names.add(name_node.id)
+                        changed = True
+
+    def _unknown_context_receiver(expr: ast.expr) -> bool:
+        current = expr
+        while isinstance(current, (ast.Subscript, ast.Attribute)):
+            if ast.unparse(current) in unknown_context_exprs:
+                return True
+            current = current.value
+        return isinstance(current, ast.Name) and current.id in unknown_context_names
+
     method_aliases: dict[str, str] = {}
     changed = True
     while changed:
@@ -5506,12 +5610,12 @@ def _audit_unproven_sql_sinks(
         if (
             isinstance(node.func, ast.Attribute)
             and node.func.attr in _SQL_SINK_METHODS
-            and isinstance(node.func.value, ast.Name)
-            and node.func.value.id in unknown_context_names
+            and _unknown_context_receiver(node.func.value)
         ):
             rejections.append(
                 f"line {node.lineno}: SQL sink on unknown/file context connection "
-                f"{node.func.value.id!r} is not a proven DB capability even for SELECT"
+                f"{ast.unparse(node.func.value)[:60]!r} is not a proven DB capability "
+                "even for SELECT"
             )
             continue
         receiver: ast.expr | None = None
