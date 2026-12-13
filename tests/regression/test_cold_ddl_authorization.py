@@ -388,13 +388,13 @@ def test_unproven_execute_sinks_are_audited_not_ignored(tmp_path: Path) -> None:
             (guard, guard + '\n    target.reader().execute("DROP TABLE stock_beta")'),
         ),
     )
-    _assert_unsupported(literal_sink, "unproven_execute_sink:DROP")
+    _assert_unsupported(literal_sink, "unproven_execute_sink")
 
     unknown_sink = _mutated_proof(
         tmp_path / "unknown-sink",
         switch_mutations=((guard, guard + "\n    target.reader().execute(_build_sql())"),),
     )
-    _assert_unsupported(unknown_sink, "unknown_sql")
+    _assert_unsupported(unknown_sink, "unproven_execute_sink")
 
     sibling_entry = _mutated_proof(
         tmp_path / "sibling-entry",
@@ -531,8 +531,128 @@ def test_identifier_guard_must_raise_from_the_validated_table_name(tmp_path: Pat
     _assert_unsupported(fake_borrow, "config_table_identifier_regex_weakened")
 
 
+def test_yes_flag_requires_store_true_and_literal_false_default(tmp_path: Path) -> None:
+    yes_line = (
+        '    parser.add_argument("--yes", action="store_true", '
+        'help="--drop-tables 真正执行（默认 dry-run）")'
+    )
+    truthy_default = _mutated_proof(
+        tmp_path / "yes-default",
+        switch_mutations=((yes_line, yes_line.replace('action="store_true", ', 'action="store_true", default=True, ')),),
+    )
+    _assert_unsupported(truthy_default, "yes_flag_default_not_literal_false")
+
+    variable_default = _mutated_proof(
+        tmp_path / "yes-variable",
+        switch_mutations=((yes_line, yes_line.replace('action="store_true", ', 'action="store_true", default=DRY_RUN, ')),),
+    )
+    _assert_unsupported(variable_default, "yes_flag_default_not_literal_false")
+
+    wrong_action = _mutated_proof(
+        tmp_path / "yes-action",
+        switch_mutations=((yes_line, yes_line.replace('action="store_true"', 'action="store_false"')),),
+    )
+    _assert_unsupported(wrong_action, "yes_flag_action_not_store_true")
+
+
+def test_execute_bool_must_not_be_shadowed_or_conditionally_bound(tmp_path: Path) -> None:
+    execute_line = "    execute = bool(args.yes)"
+    shadowed = _mutated_proof(
+        tmp_path / "bool-shadow",
+        switch_mutations=((execute_line, "    bool = _truth\n" + execute_line),),
+    )
+    _assert_unsupported(shadowed, "bool_builtin_shadowed")
+
+    conditional = _mutated_proof(
+        tmp_path / "bool-conditional",
+        switch_mutations=((execute_line, "    if _flag:\n        bool = _truth\n" + execute_line),),
+    )
+    _assert_unsupported(conditional, "bool_builtin_shadowed")
+
+    late = _mutated_proof(
+        tmp_path / "bool-late",
+        switch_mutations=((execute_line, execute_line + "\n    bool = _truth"),),
+    )
+    _assert_unsupported(late, "bool_builtin_shadowed")
+
+
+def test_readonly_sink_forms_and_write_pragmas_fail_closed(tmp_path: Path) -> None:
+    guard = "    if authorized is None:\n        return EXIT_REFUSED"
+    mutations = {
+        "getattr": '    getattr(connection, "execute")("DELETE FROM stock_beta")',
+        "duckdb-sql": '    duckdb.sql("DROP TABLE stock_beta")',
+        "pragma-write": '    connection.execute("PRAGMA journal_mode=WAL")',
+        "explain-dml": '    connection.execute("EXPLAIN ANALYZE DELETE FROM stock_beta")',
+    }
+    for name, statement in mutations.items():
+        proof = _mutated_proof(
+            tmp_path / name,
+            switch_mutations=((guard, guard + "\n" + statement),),
+        )
+        _assert_unsupported(proof, "unproven_execute_sink")
+
+
+def test_sink_closure_covers_main_reachable_sibling_helpers(tmp_path: Path) -> None:
+    proof = prove_cold_archive_ddl(SWITCH_SCRIPT)
+    assert proof.proved
+    assert any(
+        "main-reachable sibling" in evidence
+        for descriptor in proof.descriptors
+        for evidence in descriptor["evidence"]
+    )
+    poisoned_sibling = _mutated_proof(
+        tmp_path / "sibling-write",
+        split_mutations=(
+            ('f"SELECT COUNT(*) FROM {_ident(name)}"', 'f"DELETE FROM {_ident(name)}"'),
+        ),
+    )
+    _assert_unsupported(poisoned_sibling, "unproven_execute_sink")
+
+
+def test_runtime_loader_ignores_poisoned_sys_modules_cache() -> None:
+    import importlib.util
+    import types
+
+    module_name = "vd_cold_archive_switch_loader_regression"
+    spec = importlib.util.spec_from_file_location(module_name, SWITCH_SCRIPT)
+    assert spec is not None and spec.loader is not None
+    switch_module = importlib.util.module_from_spec(spec)
+    sys.modules[module_name] = switch_module
+    saved = sys.modules.get("vd_cold_archive_split")
+    poisoned = types.SimpleNamespace(PARKED_SUFFIX="__poisoned__")
+    sys.modules["vd_cold_archive_split"] = poisoned
+    try:
+        spec.loader.exec_module(switch_module)
+        loaded = switch_module._load_split_module()
+        assert loaded.PARKED_SUFFIX == "__cold_parked"
+        assert loaded is not poisoned
+        assert sys.modules["vd_cold_archive_split"].PARKED_SUFFIX == "__cold_parked"
+    finally:
+        sys.modules.pop(module_name, None)
+        if saved is None:
+            sys.modules.pop("vd_cold_archive_split", None)
+        else:
+            sys.modules["vd_cold_archive_split"] = saved
+
+
+def test_line_shifts_do_not_change_the_proof(tmp_path: Path) -> None:
+    proof = _mutated_proof(
+        tmp_path / "line-shift",
+        switch_mutations=(("import argparse\n", "import argparse\n\n\n# shifted comment\n"),),
+        split_mutations=(("import logging\n", "import logging\n\n\n# shifted comment\n"),),
+    )
+    assert proof.proved
+    assert len(proof.descriptors) == 4
+
+
 def test_proof_module_does_not_import_main_scanner_or_runtime_deps() -> None:
     module_source = (SCRIPTS_DIR / "_cold_ddl_ast.py").read_text(encoding="utf-8")
     assert "verify_no_dangerous_maintenance" not in module_source
     assert "import yaml" not in module_source
-    assert "from scripts." not in module_source
+    assert "from scripts._sql_ast_bindings import BindingInventory" in module_source
+    assert "from scripts._sql_readonly_ast import SqlFact, readonly_sql_fact" in module_source
+    assert "from scripts." not in module_source.replace(
+        "from scripts._sql_ast_bindings import BindingInventory", ""
+    ).replace(
+        "from scripts._sql_readonly_ast import SqlFact, readonly_sql_fact", ""
+    )

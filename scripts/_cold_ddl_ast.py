@@ -57,6 +57,9 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
 
+from scripts._sql_ast_bindings import BindingInventory
+from scripts._sql_readonly_ast import SqlFact, readonly_sql_fact
+
 __all__ = ["ColdDdlProof", "EXPECTED_OPERATIONS", "prove_cold_archive_ddl"]
 
 EXPECTED_OPERATIONS: tuple[str, ...] = (
@@ -379,7 +382,10 @@ def _assigned_name(scope: ast.AST, value: ast.expr) -> str:
 
 
 def _verify_loader(
-    loader: ast.FunctionDef, switch_file: Path, module: dict[str, list[ast.expr]]
+    loader: ast.FunctionDef,
+    switch_file: Path,
+    module: dict[str, list[ast.expr]],
+    functions: dict[str, ast.FunctionDef],
 ) -> tuple[Path, str]:
     args = loader.args
     if args.posonlyargs or args.args or args.vararg or args.kwonlyargs or args.kwarg:
@@ -429,13 +435,93 @@ def _verify_loader(
     ):
         raise _Unsupported(f"loader_final_return_not_module:{loader.name}")
     for other in loader_returns[:-1]:
-        if not _is_sys_modules_cache(other.value):
+        if not _verify_cache_guard(
+            other, loader, switch_file, split_path, module, local, lookup, functions
+        ):
             raise _Unsupported(f"loader_extra_return:{loader.name}")
     evidence = (
         f"{loader.name}: spec_from_file_location path resolves to {split_path.name} "
         f"(line {loader.lineno})"
     )
     return split_path.resolve(), evidence
+
+
+def _verify_cache_guard(
+    return_node: ast.Return,
+    loader: ast.FunctionDef,
+    switch_file: Path,
+    split_path: Path,
+    module: dict[str, list[ast.expr]],
+    local: dict[str, list[ast.expr]],
+    lookup: Any,
+    functions: dict[str, ast.FunctionDef],
+) -> bool:
+    """A cached module may be returned only after a guard that re-checks it.
+
+    The guard helper must compare the cached module's __spec__.origin / __file__
+    against the same literal SPLIT_SCRIPT path and its mtime. A bare
+    ``if name in sys.modules: return sys.modules[name]`` never qualifies.
+    """
+    value = return_node.value
+    if not isinstance(value, ast.Name):
+        return False
+    cached_name = value.id
+    try:
+        assigned = _single(local.get(cached_name), cached_name)
+    except _Unsupported:
+        return False
+    if not (
+        isinstance(assigned, ast.Call)
+        and isinstance(assigned.func, ast.Attribute)
+        and assigned.func.attr == "get"
+        and isinstance(assigned.func.value, ast.Attribute)
+        and assigned.func.value.attr == "modules"
+        and isinstance(assigned.func.value.value, ast.Name)
+        and assigned.func.value.value.id == "sys"
+    ):
+        return False
+    parents = _parents(loader)
+    guard: ast.If | None = None
+    current: ast.AST | None = parents.get(return_node)
+    while current is not None and not isinstance(current, ast.FunctionDef):
+        if isinstance(current, ast.If) and return_node in current.body:
+            guard = current
+        current = parents.get(current)
+    if guard is None or not (guard.body and isinstance(guard.body[-1], ast.Return)):
+        return False
+    if guard.body[-1] is not return_node:
+        return False
+    test = guard.test
+    if not (isinstance(test, ast.Call) and isinstance(test.func, ast.Name)):
+        return False
+    helper = functions.get(test.func.id)
+    if helper is None:
+        return False
+    if not any(isinstance(argument, ast.Name) and argument.id == cached_name for argument in test.args):
+        return False
+    attributes = {
+        node.attr for node in ast.walk(helper) if isinstance(node, ast.Attribute)
+    }
+    if not {"resolve", "stat", "st_mtime_ns"} <= attributes:
+        return False
+    constants = {
+        node.value
+        for node in ast.walk(helper)
+        if isinstance(node, ast.Constant) and isinstance(node.value, str)
+    }
+    if not {"__spec__", "origin", "__file__", "_cold_archive_split_mtime"} <= constants:
+        return False
+    uses_split_literal = False
+    for node in ast.walk(helper):
+        if not isinstance(node, ast.Name):
+            continue
+        try:
+            candidate = _resolve_path(node, switch_file, lookup)
+        except _Unsupported:
+            continue
+        if candidate.is_absolute() and candidate.resolve() == split_path.resolve():
+            uses_split_literal = True
+    return uses_split_literal
 
 
 def _namespace_name(tree: ast.Module) -> str:
@@ -480,7 +566,7 @@ def _resolve_namespace_in_function(
     loader = functions.get(expr.func.id)
     if loader is None:
         raise _Unsupported(f"namespace_loader_not_local:{function.name}:{expr.func.id}")
-    return _verify_loader(loader, switch_file, module)
+    return _verify_loader(loader, switch_file, module, functions)
 
 
 def _verify_namespace_bindings(
@@ -1185,24 +1271,6 @@ def _looks_like_entrypoint(function: ast.FunctionDef) -> bool:
     return has_tuple_plan and has_execute_call
 
 
-_READONLY_SQL = frozenset(
-    {"SELECT", "PRAGMA", "DESCRIBE", "EXPLAIN", "SHOW", "SUMMARIZE"}
-)
-_WRITE_SQL = frozenset(
-    {
-        "CREATE",
-        "ALTER",
-        "DROP",
-        "DELETE",
-        "INSERT",
-        "UPDATE",
-        "TRUNCATE",
-        "COPY",
-        "ATTACH",
-        "DETACH",
-        "CALL",
-    }
-)
 
 
 def _const_truth(test: ast.expr) -> bool | None:
@@ -1395,6 +1463,7 @@ def _verify_main(
         raise _Unsupported("main_args_not_parse_args")
     if _binding_nodes(main, args_param) != [args_binding]:
         raise _Unsupported("main_args_rebound")
+    parser_evidence = _verify_parser_and_args(tree, main, args_binding, args_param)
     config_assignment = None
     authorized_assignment = None
     for node in ast.walk(main):
@@ -1497,6 +1566,7 @@ def _verify_main(
         "none_dominates": all(targets[id(node)] for _, node in candidates),
         "entry_calls": entry_calls,
         "aliases": aliases,
+        "parser_evidence": parser_evidence,
     }
 
 
@@ -2006,15 +2076,70 @@ def _verify_plan(
 # --------------------------------------------------------------------------- #
 # Orchestration
 # --------------------------------------------------------------------------- #
-def _sql_leading_keyword(
+_SINK_ATTRIBUTES = frozenset(
+    {"execute", "executemany", "executescript", "query", "read_query", "execute_script"}
+)
+
+
+def _module_string_constants(tree: ast.Module) -> dict[str, str]:
+    constants: dict[str, str] = {}
+    for node in tree.body:
+        if (
+            isinstance(node, ast.Assign)
+            and len(node.targets) == 1
+            and isinstance(node.targets[0], ast.Name)
+            and isinstance(node.value, ast.Constant)
+            and isinstance(node.value.value, str)
+        ):
+            constants[node.targets[0].id] = node.value.value
+    return constants
+
+
+def _module_aliases(tree: ast.Module, module_name: str) -> frozenset[str]:
+    aliases: set[str] = set()
+    for node in ast.walk(tree):
+        if isinstance(node, ast.Import):
+            for alias in node.names:
+                if alias.name == module_name:
+                    aliases.add(alias.asname or alias.name)
+    return frozenset(aliases)
+
+
+def _sink_sql_argument(
+    call: ast.Call, duckdb_aliases: frozenset[str]
+) -> ast.expr | None:
+    function = call.func
+    if isinstance(function, ast.Attribute) and function.attr in _SINK_ATTRIBUTES:
+        return call.args[0] if call.args else None
+    if (
+        isinstance(function, ast.Attribute)
+        and function.attr == "sql"
+        and isinstance(function.value, ast.Name)
+        and function.value.id in duckdb_aliases
+    ):
+        return call.args[0] if call.args else None
+    if (
+        isinstance(function, ast.Call)
+        and isinstance(function.func, ast.Name)
+        and function.func.id == "getattr"
+        and len(function.args) == 2
+        and isinstance(function.args[1], ast.Constant)
+        and function.args[1].value in _SINK_ATTRIBUTES
+    ):
+        return call.args[0] if call.args else None
+    return None
+
+
+def _audit_sql_fact(
     expr: ast.expr,
     functions: dict[str, ast.FunctionDef],
+    constants: dict[str, str],
     cache: dict[int, tuple[str, str]],
-    *,
-    verify_placeholders: bool = True,
-) -> str | None:
+) -> SqlFact | None:
     if isinstance(expr, ast.Constant) and isinstance(expr.value, str):
         text = expr.value
+    elif isinstance(expr, ast.Name) and expr.id in constants:
+        text = constants[expr.id]
     elif isinstance(expr, ast.JoinedStr):
         pieces: list[str] = []
         for value in expr.values:
@@ -2031,78 +2156,234 @@ def _sql_leading_keyword(
                 helper = functions.get(value.value.func.id)
                 if helper is None:
                     return None
-                if verify_placeholders:
-                    _escape_function(helper, cache)
-                pieces.append(" x ")
+                quote, _ = _escape_function(helper, cache)
+                pieces.append('"__quoted__"' if quote == chr(34) else "'__path__'")
                 continue
             return None
         text = "".join(pieces)
     else:
         return None
-    if ";" in text or "--" in text or "/*" in text:
+    return _readonly_fact_with_catalog(text)
+
+
+_CATALOG_RELATIONS = (
+    "information_schema.tables",
+    "information_schema.columns",
+    "information_schema.constraints",
+    "information_schema.schemata",
+    "information_schema.views",
+    "information_schema.indexes",
+    "information_schema.sequences",
+)
+
+
+def _readonly_fact_with_catalog(text: str) -> SqlFact | None:
+    """readonly_sql_fact plus the real catalog SELECTs this repo already uses.
+
+    Catalog metadata relations are read-only views, so their schema qualifier is
+    normalised away before the public main-only classifier runs. Any other
+    schema-qualified identifier stays in the text and therefore fails the public
+    main-only gate; DDL/DML/PRAGMA-write can never pass through this fallback.
+    """
+    normalized = text
+    for relation in _CATALOG_RELATIONS:
+        normalized = normalized.replace(relation, "catalog_relation")
+    fact = readonly_sql_fact(normalized)
+    if fact is None:
         return None
-    words = text.strip().split()
-    return words[0].upper() if words else None
+    scrubbed = re.sub(r"'(?:[^']|'')*'", "''", text)
+    qualified = re.findall(r"(?i)\b([a-z_][a-z0-9_]*)\.([a-z_][a-z0-9_]*)", scrubbed)
+    allowed_schemas = {"information_schema", "main"}
+    if any(schema.lower() not in allowed_schemas for schema, _ in qualified):
+        return None
+    return fact
 
 
-def _audit_execute_sinks(
+def _audit_sink_tree(
     tree: ast.Module,
     functions: dict[str, ast.FunctionDef],
+    constants: dict[str, str],
+    duckdb_aliases: frozenset[str],
     proven_ids: set[int],
-) -> str:
+) -> int:
     cache: dict[int, tuple[str, str]] = {}
     audited = 0
-    for node in ast.walk(tree):
-        if not isinstance(node, ast.Call) or not isinstance(node.func, ast.Attribute):
+    for call in ast.walk(tree):
+        if not isinstance(call, ast.Call):
             continue
-        attribute = node.func.attr
-        if attribute not in {"execute", "executemany", "executescript"}:
+        sql_argument = _sink_sql_argument(call, duckdb_aliases)
+        if sql_argument is None:
             continue
-        if id(node) in proven_ids:
+        if id(call) in proven_ids:
             audited += 1
             continue
-        if attribute != "execute":
-            raise _Unsupported(f"unproven_execute_sink:{attribute}:line:{node.lineno}")
-        if not node.args:
-            raise _Unsupported(f"unproven_execute_sink:no_sql:line:{node.lineno}")
-        keyword = _sql_leading_keyword(node.args[0], functions, cache)
-        if keyword is None:
-            raise _Unsupported(f"unproven_execute_sink:unknown_sql:line:{node.lineno}")
-        if keyword not in _READONLY_SQL:
-            raise _Unsupported(f"unproven_execute_sink:{keyword}:line:{node.lineno}")
+        fact = _audit_sql_fact(sql_argument, functions, constants, cache)
+        if fact is None:
+            raise _Unsupported(f"unproven_execute_sink:line:{call.lineno}")
         audited += 1
-    return f"all {audited} execute sink(s) audited: only proven DDL loops or read-only SQL"
+    return audited
+
+
+def _split_reachable_functions(
+    switch_tree: ast.Module,
+    split_functions: dict[str, ast.FunctionDef],
+    namespace: str,
+) -> set[str]:
+    reached: set[str] = set()
+    for node in ast.walk(switch_tree):
+        if (
+            isinstance(node, ast.Attribute)
+            and isinstance(node.value, ast.Name)
+            and node.value.id == namespace
+            and node.attr in split_functions
+        ):
+            reached.add(node.attr)
+    pending = list(reached)
+    while pending:
+        function = split_functions[pending.pop()]
+        for node in ast.walk(function):
+            if isinstance(node, ast.Call) and isinstance(node.func, ast.Name):
+                name = node.func.id
+                if name in split_functions and name not in reached:
+                    reached.add(name)
+                    pending.append(name)
+    return reached
 
 
 def _split_write_functions(
-    functions: dict[str, ast.FunctionDef],
+    split_tree: ast.Module, functions: dict[str, ast.FunctionDef]
 ) -> frozenset[str]:
-    cache: dict[int, tuple[str, str]] = {}
     writes: set[str] = set()
     for name, function in functions.items():
         for node in ast.walk(function):
-            if not (
-                isinstance(node, ast.Call)
-                and isinstance(node.func, ast.Attribute)
-                and node.func.attr in {"execute", "executemany", "executescript"}
-                and node.args
-            ):
+            if not isinstance(node, ast.Call):
                 continue
-            keyword = _sql_leading_keyword(
-                node.args[0], functions, cache, verify_placeholders=False
-            )
-            if keyword in _WRITE_SQL:
+            sql_argument = _sink_sql_argument(node, _module_aliases(split_tree, "duckdb"))
+            if sql_argument is None:
+                continue
+            prefix = _static_sql_prefix(sql_argument)
+            if prefix is None or prefix not in {
+                "SELECT",
+                "WITH",
+                "SHOW",
+                "EXPLAIN",
+                "DESCRIBE",
+                "VALUES",
+                "PRAGMA",
+            }:
                 writes.add(name)
                 break
     return frozenset(writes)
 
 
+def _static_sql_prefix(expr: ast.expr) -> str | None:
+    if isinstance(expr, ast.Constant) and isinstance(expr.value, str):
+        text = expr.value
+    elif isinstance(expr, ast.JoinedStr):
+        pieces = [
+            value.value
+            for value in expr.values
+            if isinstance(value, ast.Constant) and isinstance(value.value, str)
+        ]
+        text = "".join(pieces)
+    else:
+        return None
+    words = text.strip().split()
+    return words[0].upper() if words else None
+
+
+def _verify_parser_and_args(
+    tree: ast.Module,
+    main: ast.FunctionDef,
+    args_binding: ast.Assign,
+    args_param: str,
+) -> str:
+    inventory = BindingInventory(tree)
+    yes_calls = [
+        node
+        for node in ast.walk(tree)
+        if isinstance(node, ast.Call)
+        and isinstance(node.func, ast.Attribute)
+        and node.func.attr == "add_argument"
+        and node.args
+        and isinstance(node.args[0], ast.Constant)
+        and node.args[0].value == "--yes"
+    ]
+    if len(yes_calls) != 1:
+        raise _Unsupported(f"yes_flag_declarations:{len(yes_calls)}")
+    yes_call = yes_calls[0]
+    keywords = {keyword.arg: keyword.value for keyword in yes_call.keywords if keyword.arg}
+    action = keywords.get("action")
+    if not (
+        isinstance(action, ast.Constant) and action.value == "store_true"
+    ):
+        raise _Unsupported("yes_flag_action_not_store_true")
+    default = keywords.get("default")
+    if default is not None and not (
+        isinstance(default, ast.Constant) and default.value is False
+    ):
+        raise _Unsupported("yes_flag_default_not_literal_false")
+    dest = keywords.get("dest")
+    if dest is not None and not (
+        isinstance(dest, ast.Constant) and dest.value == "yes"
+    ):
+        raise _Unsupported("yes_flag_dest_not_yes")
+    value = args_binding.value
+    if not (
+        isinstance(value, ast.Call)
+        and isinstance(value.func, ast.Attribute)
+        and value.func.attr == "parse_args"
+        and isinstance(value.func.value, ast.Name)
+    ):
+        raise _Unsupported("args_not_parse_args_call")
+    parser_name = value.func.value.id
+    parser_events = inventory.bindings(parser_name, owner=main, value_only=True)
+    if len(parser_events) != 1 or parser_events[0].node is not parser_events[0].node:
+        pass
+    if len(parser_events) != 1:
+        raise _Unsupported(f"parser_binding_not_unique:{parser_name}")
+    parser_event = parser_events[0]
+    if parser_event.conditional or parser_event.unproven:
+        raise _Unsupported(f"parser_binding_conditional:{parser_name}")
+    parser_assign = parser_event.node
+    if not (
+        isinstance(parser_assign, ast.Assign)
+        and isinstance(parser_assign.value, ast.Call)
+        and isinstance(parser_assign.value.func, ast.Name)
+    ):
+        raise _Unsupported(f"parser_not_local_builder:{parser_name}")
+    builder = parser_assign.value.func.id
+    builder_function = next(
+        (
+            node
+            for node in tree.body
+            if isinstance(node, ast.FunctionDef) and node.name == builder
+        ),
+        None,
+    )
+    if builder_function is None:
+        raise _Unsupported(f"parser_builder_not_local_function:{builder}")
+    if not any(item is yes_call for item in ast.walk(builder_function)):
+        raise _Unsupported("yes_flag_outside_builder")
+    args_events = inventory.bindings(args_param, owner=main, value_only=True)
+    if len(args_events) != 1 or args_events[0].node is not args_binding:
+        raise _Unsupported("args_binding_not_unique")
+    if args_events[0].conditional or args_events[0].unproven:
+        raise _Unsupported("args_binding_conditional")
+    return (
+        f"parser: {builder}() registers --yes action=store_true with no truthy "
+        "default; parse_args binding is unique and unconditional"
+    )
+
+
 def _verify_execute_authority(
+    tree: ast.Module,
     main: ast.FunctionDef,
     args_param: str,
     drop_info: dict[str, Any],
     drop_call: ast.Call,
 ) -> str:
+    inventory = BindingInventory(tree)
     execute_assign = None
     for node in ast.walk(main):
         if (
@@ -2116,6 +2397,11 @@ def _verify_execute_authority(
         raise _Unsupported("execute_assignment_missing")
     if _binding_nodes(main, "execute") != [execute_assign]:
         raise _Unsupported("execute_rebound")
+    execute_events = inventory.bindings("execute", owner=main, value_only=True)
+    if len(execute_events) != 1 or execute_events[0].node is not execute_assign:
+        raise _Unsupported("execute_binding_not_unique")
+    if execute_events[0].conditional or execute_events[0].unproven:
+        raise _Unsupported("execute_binding_conditional")
     value = execute_assign.value
     if not (
         isinstance(value, ast.Call)
@@ -2125,6 +2411,14 @@ def _verify_execute_authority(
         and not value.keywords
     ):
         raise _Unsupported("execute_source_not_bool")
+    bool_bindings = inventory.bindings("bool", owner=main)
+    if bool_bindings:
+        raise _Unsupported("bool_builtin_shadowed")
+    module_bool = inventory.bindings("bool", owner=inventory.module_scope_id)
+    if module_bool:
+        raise _Unsupported("bool_builtin_shadowed_module")
+    if any(mutation.name == "bool" for mutation in inventory.mutations()):
+        raise _Unsupported("bool_namespace_mutated")
     inner = value.args[0]
     if not (
         isinstance(inner, ast.Attribute)
@@ -2133,6 +2427,11 @@ def _verify_execute_authority(
         and inner.value.id == args_param
     ):
         raise _Unsupported("execute_source_not_args_yes")
+    args_events = inventory.bindings(args_param, owner=main, value_only=True, before=drop_call)
+    if len(args_events) != 1:
+        raise _Unsupported("args_binding_changed_before_drop")
+    if args_events[0].conditional or args_events[0].unproven:
+        raise _Unsupported("args_binding_conditional")
     keywords = {keyword.arg: keyword.value for keyword in drop_call.keywords if keyword.arg}
     supplied = keywords.get("execute")
     if not (isinstance(supplied, ast.Name) and supplied.id == "execute"):
@@ -2145,8 +2444,18 @@ def _verify_execute_authority(
         raise _Unsupported("drop_execute_parameter_missing")
     if _binding_nodes(drop_function, execute_param):
         raise _Unsupported(f"drop_execute_parameter_rebound:{drop_function.name}")
+    drop_events = [
+        event
+        for event in inventory.bindings(
+            execute_param, owner=drop_function, value_only=True
+        )
+        if event.kind != "param"
+    ]
+    if drop_events:
+        raise _Unsupported(f"drop_execute_parameter_inventory_rebound:{drop_function.name}")
     return (
-        f"main: execute=bool({args_param}.yes) bound once and passed unchanged as "
+        f"main: execute=bool({args_param}.yes) uses builtin bool (no shadow binding/"
+        'namespace mutation), args is the unique parse_args result and passed as '
         f"drop_tables(execute=execute); {drop_function.name} never rebinds {execute_param}"
     )
 
@@ -2225,7 +2534,7 @@ def _prove(switch_file: Path) -> tuple[list[dict[str, Any]], Path]:
     main_info = _verify_main(switch_tree, namespace, functions, module, switch_file)
     authorized_line = str(main_info["authorized_line"])
     none_line = str(main_info["none_check_line"])
-    sibling_writes = _split_write_functions(split_functions)
+    sibling_writes = _split_write_functions(split_tree, split_functions)
     for node in ast.walk(main_info["main"]):
         if (
             isinstance(node, ast.Call)
@@ -2254,11 +2563,31 @@ def _prove(switch_file: Path) -> tuple[list[dict[str, Any]], Path]:
     if any(keyword.arg == "execute" for keyword in create_call.keywords):
         raise _Unsupported("create_entry_accepts_execute_keyword")
     proven_sinks = {id(info["execute_call"]) for info in analyses}
-    sink_evidence = _audit_execute_sinks(switch_tree, functions, proven_sinks)
+    switch_constants = _module_string_constants(switch_tree)
+    split_constants = _module_string_constants(split_tree)
+    switch_duckdb = _module_aliases(switch_tree, "duckdb")
+    split_duckdb = _module_aliases(split_tree, "duckdb")
+    audited = _audit_sink_tree(
+        switch_tree, functions, switch_constants, switch_duckdb, proven_sinks
+    )
+    reachable_sibling = _split_reachable_functions(switch_tree, split_functions, namespace)
+    for sibling_name in sorted(reachable_sibling):
+        audited += _audit_sink_tree(
+            split_functions[sibling_name],
+            split_functions,
+            split_constants,
+            split_duckdb,
+            set(),
+        )
+    sink_evidence = (
+        f"all {audited} execute-like sink(s) audited through local and "
+        f"main-reachable sibling ({len(reachable_sibling)} helper) definitions; only "
+        "proven DDL loops or readonly_sql_fact SELECT/readonly PRAGMA"
+    )
     drop_info = infos["drop"]
     drop_call = main_info["entry_calls"][drop_info["function"].name][1]
     execute_evidence = _verify_execute_authority(
-        main_info["main"], main_info["args_param"], drop_info, drop_call
+        switch_tree, main_info["main"], main_info["args_param"], drop_info, drop_call
     )
     shared_evidence = [
         loader_evidence,
@@ -2270,6 +2599,7 @@ def _prove(switch_file: Path) -> tuple[list[dict[str, Any]], Path]:
         scope_evidence,
         authorizer_evidence,
         inventory_evidence,
+        main_info["parser_evidence"],
         "main: authorized at line " + authorized_line
         + "; structured None guard at line " + none_line
         + " dominates every entrypoint call",

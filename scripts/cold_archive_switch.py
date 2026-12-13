@@ -115,6 +115,7 @@ import logging
 import os
 import re
 import sys
+import types
 from collections.abc import Sequence
 from dataclasses import dataclass
 from pathlib import Path
@@ -184,17 +185,45 @@ def _load_split_module() -> Any:
     复用它的 manifest 校验 / 视图停车常量，避免两套实现漂移。模块必须先登记到
     ``sys.modules``：脚本里的 ``@dataclass`` 会在 exec 时通过
     ``sys.modules[cls.__module__]`` 取模块字典。
+
+    2026-12-13（task-94）：不再信任 ``sys.modules[name]`` 缓存。缓存条目可能被
+    测试隔离或其它加载器污染，直接返回它会绕过 ``SPLIT_SCRIPT`` 这个唯一事实来源。
+    只有「spec.origin 指回字面 SPLIT_SCRIPT、__file__ 一致、且按该文件 mtime 加载」的
+    条目才可复用；其它同名缓存一律丢弃并按字面路径重新构造+exec。这样既不盲信缓存
+    （污染/跨路径/文件已变都换新），又保持同一进程内 monkeypatch 所需的稳定模块身份。
+    登记只服务 dataclass 的 ``sys.modules[cls.__module__]`` 约束，不作为复用入口。
     """
     name = "vd_cold_archive_split"
-    if name in sys.modules:
-        return sys.modules[name]
+    existing = sys.modules.get(name)
+    if _is_current_split_module(existing):
+        return existing
     spec = importlib.util.spec_from_file_location(name, SPLIT_SCRIPT)
     if spec is None or spec.loader is None:
         raise SwitchError(f"无法加载 {SPLIT_SCRIPT}")
     module = importlib.util.module_from_spec(spec)
     sys.modules[name] = module
     spec.loader.exec_module(module)
+    module._cold_archive_split_mtime = SPLIT_SCRIPT.stat().st_mtime_ns  # type: ignore[attr-defined]
     return module
+
+
+def _is_current_split_module(module: Any) -> bool:
+    """Whether a cached sys.modules entry is provably the literal sibling file."""
+    if module is None or not isinstance(module, types.ModuleType):
+        return False
+    spec = getattr(module, "__spec__", None)
+    origin = getattr(spec, "origin", None)
+    if not isinstance(origin, str) or not origin:
+        return False
+    try:
+        if Path(origin).resolve() != SPLIT_SCRIPT.resolve():
+            return False
+        file_value = getattr(module, "__file__", None)
+        if not isinstance(file_value, str) or Path(file_value).resolve() != SPLIT_SCRIPT.resolve():
+            return False
+        return getattr(module, "_cold_archive_split_mtime", None) == SPLIT_SCRIPT.stat().st_mtime_ns
+    except OSError:
+        return False
 
 
 def _is_inside(child: Path, parent: Path) -> bool:
