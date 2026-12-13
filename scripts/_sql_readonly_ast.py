@@ -1248,31 +1248,86 @@ def _native_patched_tree(
                 if isinstance(target, ast.Name) and target.id not in aliases:
                     aliases.add(target.id)
                     changed = True
-    extra_slots: set[str] = set()
+    # Bounded file-local taint: an expression may still denote a native module
+    # namespace/mapping if it is vars()/__dict__/getattr(x, "__dict__"), a container
+    # holding one, a field/attribute path, or a helper return that carries one.
+    # Anything not proven to be a fresh plain data map stays "not plain" so a dynamic
+    # key or protected member write through it cannot be waved through by receiver name.
+    local_functions = {
+        node.name: node
+        for node in ast.walk(tree)
+        if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef))
+    }
     containers: set[str] = set()
-    for node in ast.walk(tree):
-        targets: list[ast.expr] = []
-        value: ast.expr | None = None
-        if isinstance(node, ast.Assign):
-            targets, value = node.targets, node.value
-        elif isinstance(node, ast.AnnAssign) and node.value is not None:
-            targets, value = [node.target], node.value
-        if value is None:
-            continue
-        native_value = _is_native_slot(value, names) or (
-            isinstance(value, ast.Name) and value.id in aliases
-        )
-        container_native = isinstance(value, (ast.List, ast.Tuple, ast.Dict, ast.Set)) and any(
-            _is_native_slot(element, names)
-            for element in ast.walk(value)
-            if isinstance(element, ast.expr)
-        )
-        for target in targets:
-            if native_value and isinstance(target, ast.Attribute):
-                extra_slots.add(ast.unparse(target))
-            if container_native and isinstance(target, ast.Name):
-                containers.add(target.id)
-    slots = aliases | source_slots | extra_slots
+    extra_slots: set[str] = set()
+    tainted: set[str] = set(aliases)
+    helper_returns: set[str] = set()
+
+    def _value_tainted(expr: ast.expr | None) -> bool:
+        if expr is None:
+            return False
+        if _is_native_slot(expr, names):
+            return True
+        if ast.unparse(expr) in tainted:
+            return True
+        if isinstance(expr, (ast.Subscript, ast.Attribute)):
+            return _value_tainted(expr.value)
+        if isinstance(expr, ast.Call):
+            if isinstance(expr.func, ast.Name) and expr.func.id in helper_returns:
+                return True
+            return any(_value_tainted(argument) for argument in expr.args)
+        if isinstance(expr, (ast.List, ast.Tuple, ast.Set)):
+            return any(_value_tainted(element) for element in expr.elts)
+        if isinstance(expr, ast.Dict):
+            return any(_value_tainted(value) for value in expr.values)
+        if isinstance(expr, ast.Starred):
+            return _value_tainted(expr.value)
+        if isinstance(expr, ast.IfExp):
+            return _value_tainted(expr.body) or _value_tainted(expr.orelse)
+        if isinstance(expr, ast.BoolOp):
+            return any(_value_tainted(value) for value in expr.values)
+        return False
+
+    changed = True
+    while changed:
+        changed = False
+        for node in ast.walk(tree):
+            targets: list[ast.expr] = []
+            value: ast.expr | None = None
+            if isinstance(node, ast.Assign):
+                targets, value = node.targets, node.value
+            elif isinstance(node, (ast.AnnAssign, ast.NamedExpr, ast.AugAssign)):
+                targets, value = [node.target], node.value
+            if value is not None and _value_tainted(value):
+                for target in targets:
+                    text = ast.unparse(target)
+                    if text not in tainted:
+                        tainted.add(text)
+                        if isinstance(target, ast.Name):
+                            containers.add(target.id)
+                        changed = True
+            if (
+                isinstance(node, ast.Call)
+                and isinstance(node.func, ast.Attribute)
+                and node.func.attr in _CONTAINER_MUTATORS
+                and any(_value_tainted(argument) for argument in node.args)
+            ):
+                text = ast.unparse(node.func.value)
+                if text not in tainted:
+                    tainted.add(text)
+                    if isinstance(node.func.value, ast.Name):
+                        containers.add(node.func.value.id)
+                    changed = True
+        for helper_name, helper in local_functions.items():
+            if helper_name in helper_returns:
+                continue
+            for item in ast.walk(helper):
+                if isinstance(item, ast.Return) and _value_tainted(item.value):
+                    helper_returns.add(helper_name)
+                    changed = True
+                    break
+    extra_slots.update(text for text in tainted if "." in text)
+    slots = aliases | source_slots | extra_slots | tainted
     for mutation in inventory.mutations():
         if mutation.base not in slots:
             continue
@@ -1280,26 +1335,38 @@ def _native_patched_tree(
             return True
 
     def plain_data_base(expr: ast.expr) -> bool:
+        if _value_tainted(expr):
+            return False
+        if isinstance(expr, (ast.Dict, ast.List, ast.Set, ast.Tuple, ast.DictComp, ast.ListComp, ast.SetComp)):
+            return True
+        if (
+            isinstance(expr, ast.Call)
+            and isinstance(expr.func, ast.Name)
+            and expr.func.id in {"dict", "list", "set"}
+        ):
+            return True
         text = ast.unparse(expr)
         if text in slots:
             return False
+        root = expr
+        while isinstance(root, (ast.Subscript, ast.Attribute)):
+            root = root.value
+        root_text = root.id if isinstance(root, ast.Name) else text
         assigned: list[ast.expr] = []
         for item in ast.walk(tree):
             if isinstance(item, (ast.Assign, ast.AnnAssign)):
                 item_targets = item.targets if isinstance(item, ast.Assign) else [item.target]
                 if (
-                    any(ast.unparse(target) == text for target in item_targets)
+                    any(ast.unparse(target) == root_text for target in item_targets)
                     and item.value is not None
                 ):
                     assigned.append(item.value)
         if not assigned:
-            return (
-                isinstance(expr, ast.Call)
-                and isinstance(expr.func, ast.Name)
-                and expr.func.id in {"dict", "list", "set"}
-            )
+            return False
         for value in assigned:
-            if isinstance(value, (ast.Dict, ast.List, ast.Set, ast.Tuple)):
+            if _value_tainted(value):
+                return False
+            if isinstance(value, (ast.Dict, ast.List, ast.Set, ast.Tuple, ast.DictComp, ast.ListComp, ast.SetComp)):
                 continue
             if (
                 isinstance(value, ast.Call)
@@ -1309,6 +1376,56 @@ def _native_patched_tree(
                 continue
             return False
         return True
+
+    # A local helper that writes a dynamic/protected key through one of its parameters
+    # owns whatever the call sites pass: unproven actuals default to unsupported.
+    for helper in local_functions.values():
+        params = {
+            argument.arg
+            for argument in helper.args.posonlyargs + helper.args.args + helper.args.kwonlyargs
+        }
+        for node in ast.walk(helper):
+            if not isinstance(node, (ast.Assign, ast.AugAssign, ast.AnnAssign)):
+                continue
+            targets = node.targets if isinstance(node, ast.Assign) else [node.target]
+            for target in targets:
+                base: ast.expr
+                key: ast.expr | None
+                if isinstance(target, ast.Subscript):
+                    base, key = target.value, target.slice
+                    dynamic_key = not (
+                        isinstance(key, ast.Constant) and isinstance(key.value, str)
+                    )
+                    protected = (
+                        isinstance(key, ast.Constant)
+                        and isinstance(key.value, str)
+                        and key.value in members
+                    )
+                    if not (dynamic_key or protected):
+                        continue
+                elif isinstance(target, ast.Attribute) and target.attr in members:
+                    base, key = target.value, None
+                else:
+                    continue
+                if not (isinstance(base, ast.Name) and base.id in params):
+                    continue
+                for call in ast.walk(tree):
+                    if not (
+                        isinstance(call, ast.Call)
+                        and isinstance(call.func, ast.Name)
+                        and call.func.id == helper.name
+                    ):
+                        continue
+                    if key is None:
+                        actuals = list(call.args)
+                    else:
+                        position = [
+                            argument.arg for argument in helper.args.args
+                        ].index(base.id)
+                        actuals = [call.args[position]] if position < len(call.args) else []
+                    for actual in actuals:
+                        if isinstance(actual, ast.Starred) or not plain_data_base(actual):
+                            return True
 
     for node in ast.walk(tree):
         if isinstance(node, (ast.Assign, ast.AugAssign, ast.AnnAssign)):
@@ -1329,6 +1446,7 @@ def _native_patched_tree(
                             and target.value.args[0].id in names
                         )
                         or ast.unparse(target.value) in slots
+                        or _value_tainted(target.value)
                     )
                     if not base_ok:
                         key = target.slice
@@ -4348,13 +4466,87 @@ def _audit_call_capabilities(
                         cap_names.add(target.id)
                         changed = True
 
+    # Bounded capability provenance: a sink method stored in a field/container or
+    # returned by a local helper is still the same capability, whatever the receiver
+    # name. Unproven callee shapes may not be silently skipped just because they pass
+    # a symbol rather than a literal SQL argument.
+    cap_paths: set[str] = set(cap_names)
+
+    def _cap_value(expr: ast.expr) -> bool:
+        text = ast.unparse(expr)
+        if text in cap_paths:
+            return True
+        if isinstance(expr, ast.Name):
+            return expr.id in bound_names or expr.id in cap_names
+        if isinstance(expr, ast.Attribute):
+            if expr.attr in _SQL_SINK_METHODS:
+                return True
+            return _cap_value(expr.value)
+        if isinstance(expr, ast.Subscript):
+            return _cap_value(expr.value)
+        if isinstance(expr, ast.Call) and isinstance(expr.func, ast.Name):
+            return expr.func.id in cap_returning
+        if isinstance(expr, (ast.List, ast.Tuple, ast.Set)):
+            return any(_cap_value(element) for element in expr.elts)
+        if isinstance(expr, ast.Dict):
+            return any(_cap_value(value) for value in expr.values)
+        return False
+
+    def _rooted_cap(expr: ast.expr) -> bool:
+        text = ast.unparse(expr)
+        if text in cap_paths:
+            return True
+        if isinstance(expr, (ast.Subscript, ast.Attribute)):
+            return _rooted_cap(expr.value)
+        if isinstance(expr, ast.Call) and isinstance(expr.func, ast.Name):
+            return expr.func.id in cap_returning
+        if isinstance(expr, (ast.List, ast.Tuple, ast.Set)):
+            return any(_rooted_cap(element) for element in expr.elts)
+        if isinstance(expr, ast.Dict):
+            return any(_rooted_cap(value) for value in expr.values)
+        return False
+
+    changed = True
+    while changed:
+        changed = False
+        for node in ast.walk(function):
+            targets: list[ast.expr] = []
+            value: ast.expr | None = None
+            if isinstance(node, ast.Assign):
+                targets, value = node.targets, node.value
+            elif isinstance(node, (ast.AnnAssign, ast.NamedExpr, ast.AugAssign)):
+                targets, value = [node.target], node.value
+            if value is None or not _cap_value(value):
+                continue
+            for target in targets:
+                text = ast.unparse(target)
+                if text not in cap_paths:
+                    cap_paths.add(text)
+                    changed = True
+        for helper_name, helper in scope.functions.items():
+            if helper_name in cap_returning:
+                continue
+            params = {
+                argument.arg
+                for argument in helper.args.posonlyargs + helper.args.args + helper.args.kwonlyargs
+            }
+            for item in ast.walk(helper):
+                if not isinstance(item, ast.Return) or item.value is None:
+                    continue
+                value = item.value
+                is_cap = (
+                    isinstance(value, ast.Attribute)
+                    and value.attr in _SQL_SINK_METHODS
+                    and isinstance(value.value, ast.Name)
+                    and value.value.id in params
+                ) or (isinstance(value, ast.Name) and value.id in params)
+                if is_cap:
+                    cap_returning.add(helper_name)
+                    changed = True
+                    break
+
     def is_cap_expr(expr: ast.expr) -> bool:
-        return (
-            isinstance(expr, ast.Attribute)
-            and expr.attr in _SQL_SINK_METHODS
-            and isinstance(expr.value, ast.Name)
-            and (expr.value.id in bound_names or expr.value.id in cap_names)
-        ) or (isinstance(expr, ast.Name) and (expr.id in cap_names or expr.id in bound_names))
+        return _rooted_cap(expr)
 
     def benign_helper(helper: ast.FunctionDef, seen: frozenset[str] = frozenset()) -> bool:
         if helper.name in seen:
@@ -4386,13 +4578,6 @@ def _audit_call_capabilities(
     for node in ast.walk(function):
         if not isinstance(node, ast.Call):
             continue
-        receiver_cap = is_cap_expr(node.func) if not isinstance(node.func, ast.Call) else False
-        if isinstance(node.func, ast.Name) and node.func.id in cap_names:
-            rejections.append(
-                f"line {node.lineno}: capability alias {node.func.id!r} invoked as "
-                "callable; not a collected SQL sink"
-            )
-            continue
         if isinstance(node.func, ast.Call):
             rejections.append(
                 f"line {node.lineno}: call of a call result is not a proven benign helper"
@@ -4401,23 +4586,35 @@ def _audit_call_capabilities(
         if isinstance(node.func, ast.Attribute) and node.func.attr in _SQL_SINK_METHODS:
             known_sink += 1
             continue
-        if isinstance(node.func, ast.Attribute) and is_cap_expr(node.func.value):
+        if isinstance(node.func, (ast.Attribute, ast.Subscript)) and _rooted_cap(node.func):
+            rejections.append(
+                f"line {node.lineno}: stored SQL method "
+                f"{ast.unparse(node.func)[:60]!r} invoked indirectly is not a collected sink"
+            )
+            continue
+        if isinstance(node.func, ast.Attribute) and _rooted_cap(node.func.value):
             rejections.append(
                 f"line {node.lineno}: SQL capability attribute call is an indirect sink"
             )
             continue
-        if receiver_cap:
-            rejections.append(f"line {node.lineno}: capability callable invoked indirectly")
+        if isinstance(node.func, ast.Name) and node.func.id in cap_names:
+            rejections.append(
+                f"line {node.lineno}: capability alias {node.func.id!r} invoked as "
+                "callable; not a collected SQL sink"
+            )
             continue
-        capability_args = [argument for argument in node.args if is_cap_expr(argument)] + [
-            keyword.value for keyword in node.keywords if is_cap_expr(keyword.value)
+        capability_args = [argument for argument in node.args if _rooted_cap(argument)] + [
+            keyword.value for keyword in node.keywords if _rooted_cap(keyword.value)
         ]
         sql_args = [
             argument
             for argument in node.args
-            if isinstance(argument, ast.Constant)
-            and isinstance(argument.value, str)
+            if not isinstance(argument, ast.Starred)
             and _sql_literal_patterns_for(argument, scope, function)
+        ] + [
+            keyword.value
+            for keyword in node.keywords
+            if _sql_literal_patterns_for(keyword.value, scope, function)
         ]
         is_store_call = isinstance(node.func, ast.Name) and any(
             isinstance(argument, ast.Name) and argument.id == store_param for argument in node.args

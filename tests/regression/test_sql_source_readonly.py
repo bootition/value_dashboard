@@ -1378,6 +1378,92 @@ def test_task121_bound_method_helper_return_and_param(tmp_path: Path) -> None:
     assert _schema_proof(tmp_path, _caller(), param).status == "unsupported"
 
 
+def test_task124_native_namespace_wrapped_then_dynamic_mutation() -> None:
+    cases = {
+        "getattr_dynamic": (
+            "from datetime import datetime\n\n\n"
+            "class EvilDateTime:\n"
+            "    def isoformat(self):\n"
+            "        return \"x'\"\n\n\n"
+            "def calls(reader: _Reader):\n"
+            "    cache = getattr(datetime, '__dict__')\n"
+            "    key = 'datetime'\n"
+            "    cache[key] = EvilDateTime\n"
+            "    day = datetime.datetime.fromisoformat('2025-01-01T00:00:00')\n"
+            "    return reader.rows(f\"SELECT '{day.isoformat()}'\")"
+        ),
+        "helper_return": (
+            "from datetime import datetime\n\n\n"
+            "class EvilDateTime:\n"
+            "    def isoformat(self):\n"
+            "        return \"x'\"\n\n\n"
+            "def _cache():\n"
+            "    return vars(datetime)\n\n\n"
+            "def calls(reader: _Reader):\n"
+            "    cache = _cache()\n"
+            "    cache['datetime'] = EvilDateTime\n"
+            "    day = datetime.datetime.fromisoformat('2025-01-01T00:00:00')\n"
+            "    return reader.rows(f\"SELECT '{day.isoformat()}'\")"
+        ),
+        "helper_parameter": (
+            "from datetime import datetime\n\n\n"
+            "class EvilDateTime:\n"
+            "    def isoformat(self):\n"
+            "        return \"x'\"\n\n\n"
+            "def _patch(cache, key):\n"
+            "    cache[key] = EvilDateTime\n\n\n"
+            "def calls(reader: _Reader):\n"
+            "    cache = getattr(datetime, '__dict__')\n"
+            "    _patch(cache, 'datetime')\n"
+            "    day = datetime.datetime.fromisoformat('2025-01-01T00:00:00')\n"
+            "    return reader.rows(f\"SELECT '{day.isoformat()}'\")"
+        ),
+        "field_list_nested": (
+            "from datetime import datetime\n\n\n"
+            "class EvilDateTime:\n"
+            "    def isoformat(self):\n"
+            "        return \"x'\"\n\n\n"
+            "class Holder:\n"
+            "    pass\n\n\n"
+            "def calls(reader: _Reader):\n"
+            "    holder = Holder()\n"
+            "    holder.cache = [getattr(datetime, '__dict__')]\n"
+            "    key = 'datetime'\n"
+            "    holder.cache[0][key] = EvilDateTime\n"
+            "    day = datetime.datetime.fromisoformat('2025-01-01T00:00:00')\n"
+            "    return reader.rows(f\"SELECT '{day.isoformat()}'\")"
+        ),
+    }
+    for label, body in cases.items():
+        assert _cursor_proof(_cursor_source(body)).status == "unsupported", label
+
+
+def test_task124_stored_method_and_symbolic_sql_are_unsupported(tmp_path: Path) -> None:
+    field_stored = _SCHEMA_MODULE.replace(
+        '    rows = store.read_query("SELECT 1 FROM alpha")',
+        "    with store.transaction() as conn:\n"
+        "        w = _Holder()\n"
+        "        w.m = conn.execute\n"
+        "        sql = 'DELETE FROM stock_meta'\n"
+        "        w.m(sql)\n"
+        '    rows = store.read_query("SELECT 1 FROM alpha")',
+    ).replace(
+        "def init_duckdb_schema(store):",
+        "class _Holder:\n    pass\n\n\ndef init_duckdb_schema(store):",
+    )
+    assert _schema_proof(tmp_path, _caller(), field_stored).status == "unsupported"
+
+    dict_stored = _SCHEMA_MODULE.replace(
+        '    rows = store.read_query("SELECT 1 FROM alpha")',
+        "    with store.transaction() as conn:\n"
+        "        box = {'m': conn.execute}\n"
+        "        sql = 'DELETE FROM stock_meta'\n"
+        "        box['m'](sql)\n"
+        '    rows = store.read_query("SELECT 1 FROM alpha")',
+    )
+    assert _schema_proof(tmp_path, _caller(), dict_stored).status == "unsupported"
+
+
 def test_audit_json_is_stable() -> None:
     dumped = json.loads(
         json.dumps(
