@@ -46,8 +46,9 @@
 
 因此**重复执行 --yes 的影响行数必然是 0**（脚本会把 0 行打印出来；``--report``
 可对最近一次备份做一次真实值审计）。备份（parquet + plan.json）落在
-``.planning/maintenance-backup-star-volume-<时间戳>/``，可用 ``--restore <目录>``
-回滚。
+``.planning/maintenance-backup-star-volume-<时间戳>-<attempt 唯一后缀>/``，
+每次 apply/restore 尝试独占一个目录（绝不覆盖上一次的 plan/guard），
+可用 ``--restore <目录>`` 回滚。
 
 用法
 ----
@@ -63,6 +64,49 @@
     # 4) 回滚（把备份里的原始 volume 写回）
     python scripts/repair_star_volume_x100.py --restore .planning/maintenance-backup-star-volume-20261117_101500 --yes
 
+``--since`` 接受 ``YYYY-MM-DD``，并兼容既有的紧凑 ``YYYYMMDD`` 写法：两者都会
+canonicalize 成 ``YYYY-MM-DD`` 再参与边界比较/写进 plan.json，日期次序语义不变
+（紧凑写法不再因为字符串序错位而静默 0 行）。它必须是字符串；``int``/``bool``/
+``None`` 一律参数错误（exit 2），不允许 ``str()`` 后"巧合"变成日期。
+
+恢复（--restore）的完整性保证
+------------------------------
+回滚必须与修复时的计划严格对账，任何一项不通过都**整体回滚、不写一行**：
+
+- 备份目录里必须有**同目录** ``plan.json``，且计划表集恰好是
+  ``price_daily_raw`` / ``price_daily_qfq`` 两张表；计划本身必须自洽：
+  ``stock_code`` 唯一、``boundary`` 是真实日期、逐股 ``rows`` 之和等于
+  ``row_count``、``items`` 数等于 ``stock_count``；
+- ``plan.json`` 的 ``boundary`` 与备份的 ``MIN(trade_date)`` 共用**同一个**
+  日期校验：只接受 ``YYYY-MM-DD`` 或紧凑 ``YYYYMMDD`` 字符串（内部统一
+  canonicalize 成 ``YYYY-MM-DD`` 再比较）；``NULL`` / ``int`` / ``bool`` /
+  ``datetime`` / 带时间的 timestamp 等一律 ``RestoreIntegrityError``（exit 4），
+  绝不先 ``str(value)`` 后靠字符串巧合通过；备份里存在 ``trade_date IS NULL``
+  的行同样直接拒绝；
+- **逐股 items 真正参与校验**（不能只比总行数）：备份每只股票的行数必须等于
+  plan.json 的 ``rows``（``rows == 0`` 的股票允许没有备份行），备份里的
+  ``stock_code`` 不得越出计划，且每行 ``trade_date`` 不早于该股票的
+  ``boundary``；
+- 逐表校验 parquet 的 schema、重复键、volume 有限性（NaN/±Inf 在 UPDATE 前
+  硬拒绝，零 volume 合法）、目标表键集与精确 JOIN 数，并核对计划总行数与
+  备份实际行数；
+- 校验、写前快照、更新、恢复后逐值/计数复查都在**同一把单写者锁 + 同一事务**
+  内完成；缺件不再 warning 跳过后报成功；
+- 修复路径同样在取锁后重验计划（逐股行数与备份内容），陈旧计划整体放弃；
+- 每次 apply/restore 的备份目录都带唯一后缀：同一秒内多次尝试也不会覆盖
+  ``plan.json`` / ``*.before-restore.parquet``，旧文件只增不删。
+
+作用域诚实声明：plan.json 是**操作者授权**的 ``(stock_code, boundary, rows)``
+范围（生成时 dry-run 的产物）。恢复只证明「备份 == 计划 == 当前库的键集」三者
+一致，并保证非法/越界/缺件输入整体回滚、旧值一行不动；它**不是**密码学意义上的
+防篡改——同时亲手改写 plan.json 与 parquet 的人可以构造彼此一致、但并非原始
+事实的备份；它也**不承诺**恢复"完整事实交易日集合"，只恢复计划内且备份中实际
+存在的行。不要把它宣传成 "fully guarded"。
+
+退出码：0 = 成功（含 dry-run）；2 = 参数/路径错误；3 = 有别的写者持库
+（``UpdateLockError`` 与 ``DuckDBWriteLockError`` 走同一条失败路径）；
+4 = 恢复完整性校验失败（已回滚）；5 = 修复计划在取锁后已陈旧（已回滚）。
+
 ``avg_volume`` 说明：``indicator_snapshot.avg_volume`` 是行情主链"最近 20 个
 连续交易日 raw volume 的均值"（``app/core/indicators/calculator.py``
 ``_calc_technical``）。2026-07-31 至今（≈71 个交易日）远多于 20 日，所以受影响
@@ -76,19 +120,25 @@ from __future__ import annotations
 import argparse
 import json
 import logging
+import math
+import re
 import statistics
 import sys
+import uuid
 from collections.abc import Sequence
 from dataclasses import dataclass, field
 from datetime import date, datetime, timedelta
 from pathlib import Path
-from typing import Any
+from typing import Any, NoReturn
 
 PROJECT_ROOT = Path(__file__).resolve().parents[1]
 if str(PROJECT_ROOT) not in sys.path:
     sys.path.insert(0, str(PROJECT_ROOT))
 
-from app.core.storage.duckdb_store import DuckDBStore  # noqa: E402
+from app.core.storage.duckdb_store import (  # noqa: E402
+    DuckDBStore,
+    DuckDBWriteLockError,
+)
 from app.core.storage.path_policy import (  # noqa: E402
     DatabasePathSet,
     PathIsolationError,
@@ -113,6 +163,117 @@ LOOKBACK_DAYS = 400
 
 #: 逐行成交额自洽区间：turnover/volume/close 落在此区间 → 该行单位正确
 VWAP_LOW, VWAP_HIGH = 0.5, 2.0
+
+#: 允许进入动态 SQL 的表（allowlist sink 的定义域，与修复范围同源）
+_DML_TABLES: tuple[str, ...] = TABLES
+
+#: 有别的写者持库时的退出码（UpdateLockError 与 DuckDBWriteLockError 共用）
+_WRITE_LOCK_EXIT_CODE = 3
+
+#: 备份目录名前缀（保持既有可识别约定；attempt 后缀保证每次尝试唯一）
+_BACKUP_PREFIX = "maintenance-backup-star-volume-"
+
+
+def _dml_table(table: str) -> str:
+    """动态 SQL 表名的**唯一**出口（allowlist sink）。
+
+    刻意写成「常量 return + 拒绝分支」：静态分析只需看这几行就能确认返回的
+    永远是两个字面量之一，调用方传入的任何字符串都不可能进入 SQL。所有拼接
+    表名/临时表名的语句都必须先经过本函数，别的写法一律视为违规。
+    """
+    if table == "price_daily_raw":
+        return "price_daily_raw"
+    if table == "price_daily_qfq":
+        return "price_daily_qfq"
+    raise ValueError(f"拒绝动态表名 {table!r}：DML 只允许 {_DML_TABLES}")
+
+
+def _require_positive_finite(name: str, value: float) -> float:
+    """参数必须有限且 > 0（NaN/Inf/0/负数一律拒绝，绝不带进 SQL 或窗口）。"""
+    if isinstance(value, bool) or not isinstance(value, (int, float)):
+        raise ValueError(f"{name} 必须是数值，实际 {value!r}")
+    number = float(value)
+    if not math.isfinite(number) or number <= 0:
+        raise ValueError(f"{name} 必须有限且 > 0，实际 {value!r}")
+    return number
+
+
+def _sql_literal(value: str) -> str:
+    """把路径转成 DuckDB 字符串字面量（单引号翻倍）。
+
+    ``COPY ... TO`` 的目标路径按字面量写入 SQL（不绑定参数），因此必须做完整
+    转义；含 NUL 的路径 DuckDB 无法表示，直接拒绝。
+    """
+    if "\x00" in value:
+        raise ValueError("路径不能包含 NUL 字符")
+    return "'" + value.replace("'", "''") + "'"
+
+
+class StalePlanError(RuntimeError):
+    """dry-run 计划在取锁后已不再成立（数据被别的写者改过），必须整体放弃。"""
+
+
+class RestoreIntegrityError(RuntimeError):
+    """备份/计划/库三者不一致；恢复必须整体回滚，禁止跳过或降级成 warning。"""
+
+
+class _InvalidRestoreDate(ValueError):
+    """日期字段不是合法的 ``YYYY-MM-DD`` / 紧凑 ``YYYYMMDD`` 字符串。"""
+
+
+_EXTENDED_OR_COMPACT_DATE = re.compile(r"\A(?:\d{4}-\d{2}-\d{2}|\d{8})\Z")
+
+
+def _parse_iso_date(value: object, *, label: str) -> date:
+    """全脚本唯一的日期解析出口（``Options.since`` / plan boundary / 备份 MIN）。
+
+    - 只接受 ``YYYY-MM-DD`` 或既有紧凑写法 ``YYYYMMDD``（后者的字符串序与日期序
+      不一致，所以必须 canonicalize 成 ``date`` 再比较）；week-date、带时间的
+      timestamp、``'None'`` 等一律拒绝；
+    - **不做** ``str(value)`` 兜底：``int``/``bool``/``None`` 不能因为字符串化
+      "巧合"变成合法日期（Python 3.11+ 的 ``date.fromisoformat('20260731')``
+      会接受，这正是旧实现的洞）；
+    - ``datetime`` 是 ``date`` 的子类，必须显式拒绝，避免 timestamp 混进交易日。
+    """
+    if isinstance(value, datetime):
+        raise _InvalidRestoreDate(
+            f"{label} 不是日期（不接受 timestamp 类型）：{value!r}"
+        )
+    if isinstance(value, date):
+        return value
+    if not isinstance(value, str):
+        raise _InvalidRestoreDate(
+            f"{label} 不是日期字符串（实际类型 {type(value).__name__}）：{value!r}"
+        )
+    if _EXTENDED_OR_COMPACT_DATE.fullmatch(value) is None:
+        raise _InvalidRestoreDate(f"{label} 不是合法 ISO 日期（YYYY-MM-DD）：{value!r}")
+    try:
+        return date.fromisoformat(value)
+    except ValueError as error:
+        raise _InvalidRestoreDate(
+            f"{label} 不是合法 ISO 日期（YYYY-MM-DD）：{value!r}"
+        ) from error
+
+
+def _restore_date(value: object, *, label: str) -> date:
+    """恢复侧日期入口：非法日期 = 备份/计划不一致（``RestoreIntegrityError``）。"""
+    try:
+        return _parse_iso_date(value, label=label)
+    except _InvalidRestoreDate as error:
+        raise RestoreIntegrityError(str(error)) from error
+
+
+def _raise_write_lock_exit(error: UpdateLockError | DuckDBWriteLockError) -> NoReturn:
+    """两种真实写锁异常的**唯一**出口：同一条日志形态 + 同一个退出码 3。
+
+    旧实现只捕捉 UpdateLockError；DuckDBStore 自己的写锁超时抛的是
+    DuckDBWriteLockError（app/core/storage/duckdb_store.py），于是 apply/restore
+    两条路径都会裸 traceback。这里把两类锁异常统一成"可观测失败 + exit 3"，
+    且只捕获锁异常（SQL/非法备份异常照旧向上抛）。
+    """
+    kind = "更新锁" if isinstance(error, UpdateLockError) else "DuckDB 写锁"
+    logger.error("有别的写者正在持库（%s），稍后重试：%s", kind, error)
+    raise SystemExit(_WRITE_LOCK_EXIT_CODE) from error
 
 
 # ─── 数据结构 ──────────────────────────────────────────────────────────
@@ -186,6 +347,34 @@ class Options:
     polluted_baseline_turnover: float = 0.2
     no_baseline_turnover: float = 3.0
 
+    def __post_init__(self) -> None:
+        try:
+            # 与恢复侧 plan boundary / 备份 MIN(trade_date) 共用同一个日期校验：
+            # 只接受字符串（YYYY-MM-DD / 紧凑 YYYYMMDD），拒绝 int/bool/None 靠
+            # str() 巧合"变成"日期；canonicalize 后参与边界比较并写进 plan.json。
+            self.since = _parse_iso_date(self.since, label="since").isoformat()
+        except _InvalidRestoreDate as error:
+            raise ValueError(f"since 必须是 YYYY-MM-DD：{self.since!r}") from error
+        self.row_jump = _require_positive_finite("row_jump", self.row_jump)
+        self.ratio_threshold = _require_positive_finite(
+            "ratio_threshold", self.ratio_threshold
+        )
+        self.clean_baseline_turnover = _require_positive_finite(
+            "clean_baseline_turnover", self.clean_baseline_turnover
+        )
+        self.polluted_baseline_turnover = _require_positive_finite(
+            "polluted_baseline_turnover", self.polluted_baseline_turnover
+        )
+        self.no_baseline_turnover = _require_positive_finite(
+            "no_baseline_turnover", self.no_baseline_turnover
+        )
+        if isinstance(self.baseline_window, bool) or not isinstance(
+            self.baseline_window, int
+        ):
+            raise ValueError(f"baseline_window 必须是整数，实际 {self.baseline_window!r}")
+        if self.baseline_window <= 0:
+            raise ValueError(f"baseline_window 必须 > 0，实际 {self.baseline_window!r}")
+
 
 # ─── 读数 ──────────────────────────────────────────────────────────────
 
@@ -201,15 +390,14 @@ def _load_circ_shares(duck: DuckDBStore) -> dict[str, float]:
 def _load_series(duck: DuckDBStore, table: str, since: str) -> dict[str, list[Bar]]:
     """读 688/689 的日线序列（含 ``since`` 之前一个基线窗口）。
 
-    只读 SELECT；表名来自模块常量白名单，不接受外部输入。
+    只读 SELECT；表名经 ``_dml_table`` 白名单出口，值全部参数绑定。
     """
-    if table not in TABLES:
-        raise ValueError(f"unknown table: {table}")
-    start = (date.fromisoformat(since) - timedelta(days=LOOKBACK_DAYS)).isoformat()
+    name = _dml_table(table)
+    start = (_parse_iso_date(since, label="since") - timedelta(days=LOOKBACK_DAYS)).isoformat()
     prefixes = " OR ".join(f"stock_code LIKE '{prefix}%'" for prefix in STAR_PREFIXES)
     rows = duck.read_query(
         f"""SELECT stock_code, trade_date, volume, turnover, close
-            FROM {table}
+            FROM {name}
             WHERE ({prefixes})
               AND trade_date >= CAST(? AS DATE)
               AND volume IS NOT NULL
@@ -366,65 +554,136 @@ def turnover_health(duck: DuckDBStore) -> list[dict[str, Any]]:
 
 
 def _backup_dir(root: Path) -> Path:
+    """为**一次** apply/restore attempt 建独占备份目录。
+
+    旧实现是秒级时间戳 + ``exist_ok=True``：同一秒内的两次尝试复用同一目录，
+    后一次直接覆盖前一次的 ``plan.json`` / ``*.before-restore.parquet``（旧件
+    丢失且无法回溯）。现在保留 ``maintenance-backup-star-volume-`` 前缀与默认根
+    目录约定，但追加随机后缀并用 ``exist_ok=False`` 原子创建；碰撞就换后缀重试，
+    绝不覆盖、不删旧文件、不 sleep。
+    """
+    root.mkdir(parents=True, exist_ok=True)
     stamp = datetime.now().strftime("%Y%m%d_%H%M%S")
-    path = root / f"maintenance-backup-star-volume-{stamp}"
-    path.mkdir(parents=True, exist_ok=True)
-    return path
+    for _attempt in range(64):
+        path = root / f"{_BACKUP_PREFIX}{stamp}-{uuid.uuid4().hex[:12]}"
+        try:
+            path.mkdir(exist_ok=False)
+        except FileExistsError:
+            continue
+        return path
+    raise RuntimeError(f"无法为 {root} 分配唯一备份目录（64 次尝试均碰撞）")
 
 
 def _create_keys_table(conn: Any, table: str, plan: TablePlan) -> None:
-    conn.execute(f"CREATE OR REPLACE TEMP TABLE _star_fix_{table}(stock_code VARCHAR, boundary VARCHAR)")
+    name = _dml_table(table)
+    conn.execute(
+        f"CREATE OR REPLACE TEMP TABLE _star_fix_{name}(stock_code VARCHAR, boundary VARCHAR)"
+    )
     if plan.items:
         conn.executemany(
-            f"INSERT INTO _star_fix_{table} VALUES (?, ?)",
+            f"INSERT INTO _star_fix_{name} VALUES (?, ?)",
             [(item.stock_code, item.boundary) for item in plan.items],
         )
 
 
 _VWAP_GUARD_SQL = (
     "NOT (t.turnover IS NOT NULL AND t.close IS NOT NULL AND t.close > 0 AND t.volume > 0 "
-    "AND (t.turnover / t.volume) / t.close BETWEEN {low} AND {high})"
+    "AND (t.turnover / t.volume) / t.close BETWEEN ? AND ?)"
+)
+
+#: 两条 UPDATE 都写成**字面量 SQL**：表名不进 f-string，静态扫描器能直接看到
+#: 常量表名；_dml_table 只负责白名单分派与拒绝，两者合起来才允许执行。
+_APPLY_SQL_RAW = (
+    "UPDATE price_daily_raw AS t SET volume = t.volume / ? "
+    "WHERE t.stock_code = ? AND t.trade_date >= CAST(? AS DATE) "
+    "AND t.volume IS NOT NULL AND " + _VWAP_GUARD_SQL
+)
+_APPLY_SQL_QFQ = (
+    "UPDATE price_daily_qfq AS t SET volume = t.volume / ? "
+    "WHERE t.stock_code = ? AND t.trade_date >= CAST(? AS DATE) "
+    "AND t.volume IS NOT NULL AND " + _VWAP_GUARD_SQL
+)
+_RESTORE_UPDATE_SQL_RAW = (
+    "UPDATE price_daily_raw AS t SET volume = r.volume "
+    "FROM read_parquet(?) r "
+    "WHERE t.stock_code = r.stock_code AND t.trade_date = r.trade_date"
+)
+_RESTORE_UPDATE_SQL_QFQ = (
+    "UPDATE price_daily_qfq AS t SET volume = r.volume "
+    "FROM read_parquet(?) r "
+    "WHERE t.stock_code = r.stock_code AND t.trade_date = r.trade_date"
 )
 
 
 def _backup_table(conn: Any, table: str, plan: TablePlan, target: Path) -> int:
     """``COPY`` 受影响行（与 UPDATE 完全同一谓词）到 parquet。"""
-    quoted = str(target).replace("'", "''")
-    guard = _VWAP_GUARD_SQL.format(low=VWAP_LOW, high=VWAP_HIGH)
+    name = _dml_table(table)
+    copy_target = _sql_literal(str(target))
     if not plan.items:
-        conn.execute(f"COPY (SELECT * FROM {table} WHERE FALSE) TO '{quoted}' (FORMAT PARQUET)")
+        conn.execute(
+            f"COPY (SELECT * FROM {name} WHERE FALSE) TO {copy_target} (FORMAT PARQUET)"
+        )
         return 0
     conn.execute(
         f"""COPY (
-                SELECT t.* FROM {table} t
-                JOIN _star_fix_{table} k
+                SELECT t.* FROM {name} t
+                JOIN _star_fix_{name} k
                   ON k.stock_code = t.stock_code AND t.trade_date >= CAST(k.boundary AS DATE)
-                WHERE t.volume IS NOT NULL AND {guard}
+                WHERE t.volume IS NOT NULL AND {_VWAP_GUARD_SQL}
                 ORDER BY t.stock_code, t.trade_date
-            ) TO '{quoted}' (FORMAT PARQUET, COMPRESSION ZSTD)"""
+            ) TO {copy_target} (FORMAT PARQUET, COMPRESSION ZSTD)""",
+        [VWAP_LOW, VWAP_HIGH],
     )
-    return conn.execute(
-        f"""SELECT COUNT(*) FROM {table} t
-            JOIN _star_fix_{table} k
-              ON k.stock_code = t.stock_code AND t.trade_date >= CAST(k.boundary AS DATE)
-            WHERE t.volume IS NOT NULL AND {guard}"""
-    ).fetchone()[0]
+    return int(
+        conn.execute(
+            f"""SELECT COUNT(*) FROM {name} t
+                JOIN _star_fix_{name} k
+                  ON k.stock_code = t.stock_code AND t.trade_date >= CAST(k.boundary AS DATE)
+                WHERE t.volume IS NOT NULL AND {_VWAP_GUARD_SQL}""",
+            [VWAP_LOW, VWAP_HIGH],
+        ).fetchone()[0]
+    )
 
 
-def _apply_table(conn: Any, table: str, plan: TablePlan) -> int:
-    """把受影响行的 volume 除以 100（同一事务内，逐股一次）。返回实际更新行数。"""
-    guard = _VWAP_GUARD_SQL.format(low=VWAP_LOW, high=VWAP_HIGH)
+def _assert_backup_matches_plan(conn: Any, table: str, plan: TablePlan, target: Path) -> None:
+    """取锁后重验：备份里的逐股行数必须与计划一一对应。
+
+    ``plan`` 是 dry-run 时算出来的；拿到写锁之前别的写者可能改过库。行数不等
+    就说明计划已陈旧，必须整体放弃，绝不能"照着旧计划改"。
+    """
+    name = _dml_table(table)
+    rows = conn.execute(
+        "SELECT stock_code, COUNT(*) FROM read_parquet(?) GROUP BY stock_code",
+        [str(target)],
+    ).fetchall()
+    actual = {str(row[0]): int(row[1]) for row in rows}
+    # 全被成交额自检保护（rows == 0）的股票不会出现在备份里，不能算作缺失。
+    expected = {item.stock_code: item.rows for item in plan.items if item.rows > 0}
+    if actual != expected:
+        raise StalePlanError(
+            f"{name}: 取锁后备份内容与计划不一致"
+            f"（计划 {len(expected)} 只 / {plan.row_count} 行；"
+            f"实际 {len(actual)} 只 / {sum(actual.values())} 行）"
+            " —— 计划已陈旧，本次未写入任何行"
+        )
+
+
+def _apply_table(conn: Any, table: str, plan: TablePlan, multiplier: float) -> int:
+    """把受影响行的 volume 除以倍率（同一事务内，逐股一次）。返回实际更新行数。"""
+    name = _dml_table(table)
+    if name == "price_daily_raw":
+        sql = _APPLY_SQL_RAW
+    elif name == "price_daily_qfq":
+        sql = _APPLY_SQL_QFQ
+    else:  # pragma: no cover - _dml_table 已经拒绝其它表名
+        raise ValueError(f"拒绝动态表名 {name!r}")
     total = 0
     for item in plan.items:
-        updated = conn.execute(
-            f"""UPDATE {table} AS t SET volume = t.volume / {INFLATION}
-                WHERE t.stock_code = ?
-                  AND t.trade_date >= CAST(? AS DATE)
-                  AND t.volume IS NOT NULL
-                  AND {guard}""",
-            [item.stock_code, item.boundary],
-        ).fetchall()[0][0]
-        total += int(updated)
+        changed = conn.execute(
+            sql,
+            [multiplier, item.stock_code, item.boundary, VWAP_LOW, VWAP_HIGH],
+        ).fetchall()
+        total += int(changed[0][0]) if changed else 0
     return total
 
 
@@ -445,6 +704,7 @@ def _recompute_avg_volume(
     """
     handled = 0
     needs_full: list[str] = []
+    multiplier = _require_positive_finite("INFLATION", INFLATION)
     for stock_code in stock_codes:
         row = conn.execute(
             """SELECT COUNT(*), COUNT(*) FILTER (WHERE turn > ?)
@@ -462,10 +722,12 @@ def _recompute_avg_volume(
         if total == 0 or abnormal > 0:
             needs_full.append(stock_code)
             continue
+        # 表名是字面量 indicator_snapshot（非动态标识符），不需要经过 _dml_table；
+        # 倍率与 stock_code 全部参数绑定。
         conn.execute(
             """UPDATE indicator_snapshot SET avg_volume = avg_volume / ?
                WHERE stock_code = ? AND avg_volume IS NOT NULL""",
-            [INFLATION, stock_code],
+            [multiplier, stock_code],
         )
         handled += 1
     return handled, needs_full
@@ -535,17 +797,32 @@ def apply_plan(
     recompute_avg_volume: bool,
 ) -> Path:
     directory = _backup_dir(backup_root)
+    multiplier = _require_positive_finite("INFLATION", INFLATION)
     try:
         with exclusive_update(paths.duckdb_path), duck.transaction() as conn:
             backed_up: dict[str, int] = {}
             for plan in plans:
                 _create_keys_table(conn, plan.table, plan)
-                backed_up[plan.table] = _backup_table(
-                    conn, plan.table, plan, directory / f"{plan.table}.parquet"
-                )
+            for plan in plans:
+                target = directory / f"{_dml_table(plan.table)}.parquet"
+                backed_up[plan.table] = _backup_table(conn, plan.table, plan, target)
+                # 取锁后重验：dry-run 计划可能与真实数据脱节（别的写者改过库）。
+                # 备份行数 ≠ 计划行数就整体放弃；备份逐股内容也必须对得上计划。
+                if backed_up[plan.table] != plan.row_count:
+                    raise StalePlanError(
+                        f"{_dml_table(plan.table)}: 计划 {plan.row_count} 行，"
+                        f"取锁后实际 {backed_up[plan.table]} 行 —— "
+                        "计划已陈旧，本次未写入任何行"
+                    )
+                _assert_backup_matches_plan(conn, plan.table, plan, target)
             _write_plan_file(directory, plans, options, paths.env.value)
             for plan in plans:
-                written = _apply_table(conn, plan.table, plan)
+                written = _apply_table(conn, plan.table, plan, multiplier)
+                if written != backed_up[plan.table]:
+                    raise StalePlanError(
+                        f"{_dml_table(plan.table)}: 更新 {written} 行，"
+                        f"备份 {backed_up[plan.table]} 行 —— 写入不完整，事务回滚"
+                    )
                 logger.info(
                     "[WRITE] %s：%d 行 volume / %g（备份 %d 行 → %s.parquet）",
                     plan.table, written, INFLATION, backed_up[plan.table], plan.table,
@@ -565,49 +842,455 @@ def apply_plan(
                 )
                 if needs_full:
                     logger.info("    需完整重算的股票：%s", ", ".join(needs_full[:20]))
-    except UpdateLockError as error:
-        logger.error("自动更新正在持库，稍后重试：%s", error)
-        raise SystemExit(3) from error
+    except (UpdateLockError, DuckDBWriteLockError) as error:
+        _raise_write_lock_exit(error)
     return directory
 
 
+# ─── 恢复完整性校验（备份 ↔ 计划 ↔ 库三方对账）────────────────────────
+
+_RESTORE_SCHEMA: dict[str, str] = {
+    "stock_code": "VARCHAR",
+    "trade_date": "DATE",
+    "volume": "DOUBLE",
+}
+
+
+@dataclass(frozen=True)
+class RestoreItem:
+    """plan.json 里一只股票的恢复边界。
+
+    备份里该股票必须**恰好**有 ``rows`` 行，且每行都不早于 ``boundary``。
+    ``rows == 0``（全部被成交额自检保护）的股票允许没有备份行。
+    """
+
+    stock_code: str
+    boundary: date
+    rows: int
+
+
+@dataclass(frozen=True)
+class RestoreTablePlan:
+    """一张表的恢复计划：由同目录 plan.json 的 items 逐项校验后得到。"""
+
+    table: str
+    stock_count: int
+    row_count: int
+    items: tuple[RestoreItem, ...]
+
+
+def _plan_int(entry: dict[str, Any], key: str, label: str) -> int:
+    value = entry.get(key)
+    if isinstance(value, bool) or not isinstance(value, int) or value < 0:
+        raise RestoreIntegrityError(
+            f"{label}: plan.json 的 {key} 必须是非负整数，实际 {value!r}"
+        )
+    return value
+
+
+def _load_backup_plan(directory: Path) -> dict[str, RestoreTablePlan]:
+    """读**同目录** plan.json 并做结构校验；缺失/多余/漂移一律硬失败。
+
+    返回值必须保留每只股票的 ``(stock_code, boundary, rows)``：旧实现只返回
+    ``dict[str, int]`` 并丢弃 items，于是恢复只能比总行数和"目标表里有这些键"，
+    无法发现"换了一只股票 / 某只股票行数被挪走 / 有行早于断点"的备份。
+    """
+    path = directory / "plan.json"
+    if not path.is_file():
+        raise RestoreIntegrityError(f"备份缺少同目录 plan.json：{path}")
+    try:
+        payload = json.loads(path.read_text(encoding="utf-8"))
+    except (OSError, ValueError) as error:
+        raise RestoreIntegrityError(f"plan.json 无法解析：{path}: {error}") from error
+    tables = payload.get("tables") if isinstance(payload, dict) else None
+    if not isinstance(tables, dict):
+        raise RestoreIntegrityError(f"plan.json 结构非法（缺少 tables 字典）：{path}")
+    expected_tables = set(TABLES)
+    actual_tables = set(tables)
+    if actual_tables != expected_tables:
+        raise RestoreIntegrityError(
+            f"计划表集不匹配：预期 {sorted(expected_tables)}，"
+            f"实际 {sorted(actual_tables)}"
+        )
+    plans: dict[str, RestoreTablePlan] = {}
+    for table in TABLES:
+        entry = tables[table]
+        if not isinstance(entry, dict):
+            raise RestoreIntegrityError(f"{table}: plan.json 的表项不是对象")
+        row_count = _plan_int(entry, "row_count", table)
+        stock_count = _plan_int(entry, "stock_count", table)
+        items = entry.get("items")
+        if not isinstance(items, list):
+            raise RestoreIntegrityError(f"{table}: plan.json 的 items 必须是列表")
+        if len(items) != stock_count:
+            raise RestoreIntegrityError(
+                f"{table}: stock_count={stock_count} 与 items 数 {len(items)} 不一致"
+            )
+        parsed: list[RestoreItem] = []
+        seen: set[str] = set()
+        total_rows = 0
+        for item in items:
+            if not isinstance(item, dict):
+                raise RestoreIntegrityError(f"{table}: plan.json 的 items 元素不是对象")
+            code = item.get("stock_code")
+            if not isinstance(code, str) or not code:
+                raise RestoreIntegrityError(
+                    f"{table}: plan.json 的 stock_code 非法：{code!r}"
+                )
+            if code in seen:
+                raise RestoreIntegrityError(
+                    f"{table}: plan.json 的 stock_code 重复（{code}），"
+                    "计划 codes 必须唯一"
+                )
+            seen.add(code)
+            # 与备份 MIN(trade_date) 共用同一个日期校验；不接受 str() 兜底。
+            boundary = _restore_date(
+                item.get("boundary"),
+                label=f"{table}:{code}: plan.json 的 boundary",
+            )
+            rows = _plan_int(item, "rows", f"{table}:{code}")
+            parsed.append(RestoreItem(stock_code=code, boundary=boundary, rows=rows))
+            total_rows += rows
+        if total_rows != row_count:
+            raise RestoreIntegrityError(
+                f"{table}: row_count={row_count} 与 items 行数和 {total_rows} 不一致"
+            )
+        plans[table] = RestoreTablePlan(
+            table=table,
+            stock_count=stock_count,
+            row_count=row_count,
+            items=tuple(parsed),
+        )
+    return plans
+
+
+def _parquet_schema(conn: Any, source: Path) -> dict[str, str]:
+    try:
+        rows = conn.execute(
+            "DESCRIBE SELECT * FROM read_parquet(?)", [str(source)]
+        ).fetchall()
+    except Exception as error:  # noqa: BLE001 - 备份损坏必须显式失败，不能放过
+        raise RestoreIntegrityError(f"备份 {source.name} 无法读取：{error}") from error
+    return {str(row[0]): str(row[1]).upper() for row in rows}
+
+
+def _require_restore_schema(conn: Any, source: Path) -> None:
+    schema = _parquet_schema(conn, source)
+    for column, expected_type in _RESTORE_SCHEMA.items():
+        actual_type = schema.get(column)
+        if actual_type is None:
+            raise RestoreIntegrityError(f"备份 {source.name} 缺少列 {column}")
+        if actual_type != expected_type:
+            raise RestoreIntegrityError(
+                f"备份 {source.name} 列 {column} 类型是 {actual_type}，"
+                f"预期 {expected_type}"
+            )
+
+
+def _parquet_row_count(conn: Any, source: Path) -> int:
+    return int(
+        conn.execute("SELECT COUNT(*) FROM read_parquet(?)", [str(source)]).fetchone()[0]
+    )
+
+
+def _duplicate_key_count(conn: Any, source: Path) -> int:
+    return int(
+        conn.execute(
+            """SELECT COUNT(*) FROM (
+                   SELECT stock_code, trade_date, COUNT(*) AS n
+                   FROM read_parquet(?)
+                   GROUP BY stock_code, trade_date
+                   HAVING n > 1
+               )""",
+            [str(source)],
+        ).fetchone()[0]
+    )
+
+
+def _null_volume_count(conn: Any, source: Path) -> int:
+    return int(
+        conn.execute(
+            "SELECT COUNT(*) FROM read_parquet(?) WHERE volume IS NULL",
+            [str(source)],
+        ).fetchone()[0]
+    )
+
+
+def _null_trade_date_count(conn: Any, source: Path) -> int:
+    """备份里 ``trade_date`` 为 NULL 的行数（真实 DuckDB SQL）。
+
+    计划里的 boundary 是真实交易日；NULL 既无法证明"不早于 boundary"，也无法
+    参与目标键精确 JOIN，必须在任何 UPDATE 之前硬拒绝（旧实现会在 MIN 上得到
+    ``'None'`` 后裸 ValueError 穿出 main，而不是 exit 4）。
+    """
+    return int(
+        conn.execute(
+            "SELECT COUNT(*) FROM read_parquet(?) WHERE trade_date IS NULL",
+            [str(source)],
+        ).fetchone()[0]
+    )
+
+
+def _non_finite_volume_count(conn: Any, source: Path) -> int:
+    """备份里 volume 为 NaN / +Inf / -Inf 的行数（必须在任何 UPDATE 之前硬拒绝）。
+
+    为什么不能只靠恢复后的逐值复查：DuckDB 里 ``NaN = NaN`` 为真、
+    ``IS DISTINCT FROM`` 也不会判成不一致（实测 1.5.5），写回 NaN/±Inf 后
+    行数、键集、JOIN 与逐值复查都能"通过"。这里用真实 DuckDB SQL
+    （``isnan`` / ``isinf``）在写前识别；零 volume 是合法数据，不在拒绝范围。
+    """
+    return int(
+        conn.execute(
+            """SELECT COUNT(*) FROM read_parquet(?)
+               WHERE volume IS NOT NULL AND (isnan(volume) OR isinf(volume))""",
+            [str(source)],
+        ).fetchone()[0]
+    )
+
+
+def _missing_target_key_count(conn: Any, table: str, source: Path) -> int:
+    name = _dml_table(table)
+    return int(
+        conn.execute(
+            f"""SELECT COUNT(*) FROM read_parquet(?) r
+                WHERE NOT EXISTS (
+                    SELECT 1 FROM {name} t
+                    WHERE t.stock_code = r.stock_code AND t.trade_date = r.trade_date
+                )""",
+            [str(source)],
+        ).fetchone()[0]
+    )
+
+
+def _target_join_count(conn: Any, table: str, source: Path) -> int:
+    name = _dml_table(table)
+    return int(
+        conn.execute(
+            f"""SELECT COUNT(*) FROM {name} t
+                JOIN read_parquet(?) r
+                  ON t.stock_code = r.stock_code AND t.trade_date = r.trade_date""",
+            [str(source)],
+        ).fetchone()[0]
+    )
+
+
+def _backup_code_stats(conn: Any, source: Path) -> dict[str, tuple[int, Any]]:
+    """备份的逐股事实：``{stock_code: (行数, 最早 trade_date 原值)}``。
+
+    最早日期**不在这里** ``str()``：``MIN(trade_date)`` 对全 NULL 的分组返回
+    NULL，旧实现 ``str(None) == 'None'`` 再交给 ``date.fromisoformat``，裸
+    ValueError 穿出 main（exit 1 而不是 4）。这里保留 ``date`` / ``None`` 原值，
+    由共享的 ``_restore_date`` 统一分类成 ``RestoreIntegrityError``。
+    """
+    rows = conn.execute(
+        """SELECT stock_code, COUNT(*) AS n_rows, MIN(trade_date) AS first_date
+           FROM read_parquet(?)
+           GROUP BY stock_code""",
+        [str(source)],
+    ).fetchall()
+    return {str(row[0]): (int(row[1]), row[2]) for row in rows}
+
+
+def _assert_backup_matches_restore_plan(
+    conn: Any, table: str, source: Path, plan: RestoreTablePlan
+) -> None:
+    """备份必须逐股对得上 plan.json 的 ``(stock_code, boundary, rows)``。
+
+    旧实现只比总行数 + "目标表里是否存在这些键"：只要总数一样，备份里换成别的
+    股票、把某只股票的行挪给另一只、或塞进早于断点的行，都会被当成合法备份写回
+    （目标表本来就有这些真实键，所以"目标表已有键"绝不等于"计划内键"）。
+    这里把计划的三项真正用起来；``rows == 0`` 的股票允许没有备份行。
+    """
+    name = _dml_table(table)
+    stats = _backup_code_stats(conn, source)
+    planned = {item.stock_code: item for item in plan.items}
+    outside = sorted(code for code in stats if code not in planned)
+    if outside:
+        raise RestoreIntegrityError(
+            f"{name}: 备份有 {len(outside)} 只 stock_code 不在 plan.json 的 items 里"
+            f"（计划 {len(planned)} 只/{plan.row_count} 行，越界示例 {outside[:5]}）"
+        )
+    row_drift = [
+        f"{code} 计划 {item.rows} 行/备份 {stats.get(code, (0, None))[0]} 行"
+        for code, item in planned.items()
+        if stats.get(code, (0, None))[0] != item.rows
+    ]
+    if row_drift:
+        raise RestoreIntegrityError(
+            f"{name}: 备份逐股行数与 plan.json 的 items 不一致"
+            f"（{len(row_drift)} 只）：" + "；".join(row_drift[:5])
+        )
+    early: list[str] = []
+    for code, (_n_rows, first_date) in stats.items():
+        item = planned[code]
+        # 两个日期来源共用 _restore_date：boundary 在 _load_backup_plan 已解析成
+        # date，这里再校验备份 MIN(trade_date)。NULL/int/bool/timestamp 都会变成
+        # RestoreIntegrityError（exit 4），不再是裸 ValueError。
+        first = _restore_date(first_date, label=f"{name}:{code}: 备份最早 trade_date")
+        if first < item.boundary:
+            early.append(
+                f"{code} 最早 {first.isoformat()} < boundary {item.boundary.isoformat()}"
+            )
+    if early:
+        raise RestoreIntegrityError(
+            f"{name}: 备份有 {len(early)} 只出现早于计划 boundary 的行："
+            + "；".join(early[:5])
+        )
+
+
+def _validate_restore_table(
+    conn: Any, table: str, source: Path, plan: RestoreTablePlan
+) -> None:
+    """恢复前逐项对账：schema / 行数 / 重复键 / trade_date+volume 空值 / 有限值 /
+    逐股计划 / 目标键集 / JOIN。"""
+    name = _dml_table(table)
+    if not source.is_file():
+        raise RestoreIntegrityError(f"{name}: 备份缺少 {source}（禁止跳过后报成功）")
+    _require_restore_schema(conn, source)
+    actual_rows = _parquet_row_count(conn, source)
+    if actual_rows != plan.row_count:
+        raise RestoreIntegrityError(
+            f"{name}: 计划行数 {plan.row_count} 与备份实际 {actual_rows} 行不一致"
+        )
+    duplicates = _duplicate_key_count(conn, source)
+    if duplicates:
+        raise RestoreIntegrityError(
+            f"{name}: 备份里有 {duplicates} 个重复的 (stock_code, trade_date) 键"
+        )
+    null_dates = _null_trade_date_count(conn, source)
+    if null_dates:
+        raise RestoreIntegrityError(
+            f"{name}: 备份里有 {null_dates} 行 trade_date 为空；"
+            "无法证明备份只覆盖计划内的交易日（旧值一行不动）"
+        )
+    nulls = _null_volume_count(conn, source)
+    if nulls:
+        raise RestoreIntegrityError(f"{name}: 备份里有 {nulls} 行 volume 为空")
+    non_finite = _non_finite_volume_count(conn, source)
+    if non_finite:
+        raise RestoreIntegrityError(
+            f"{name}: 备份里有 {non_finite} 行 volume 是 NaN/±Inf，"
+            "必须在 UPDATE 前拒绝（旧值一行不动）"
+        )
+    _assert_backup_matches_restore_plan(conn, table, source, plan)
+    missing = _missing_target_key_count(conn, table, source)
+    if missing:
+        raise RestoreIntegrityError(
+            f"{name}: 备份里有 {missing} 个键在目标表中不存在"
+        )
+    joined = _target_join_count(conn, table, source)
+    if joined != plan.row_count:
+        raise RestoreIntegrityError(
+            f"{name}: 目标表精确 JOIN 命中 {joined} 行，预期 {plan.row_count} 行"
+        )
+    logger.info(
+        "[RESTORE][CHECK] %s：schema/行数/日期与空值/逐股计划/键集/JOIN 全部通过"
+        "（%d 只 / %d 行）",
+        name, plan.stock_count, plan.row_count,
+    )
+
+
+def _copy_current_values(
+    conn: Any, table: str, source: Path, target: Path, expected_rows: int
+) -> None:
+    """把将被覆盖的当前值另存一份（同一事务内，写失败即随事务回滚）。"""
+    name = _dml_table(table)
+    conn.execute(
+        f"""COPY (
+                SELECT t.* FROM {name} t
+                JOIN read_parquet(?) r
+                  ON t.stock_code = r.stock_code AND t.trade_date = r.trade_date
+                ORDER BY t.stock_code, t.trade_date
+            ) TO {_sql_literal(str(target))} (FORMAT PARQUET, COMPRESSION ZSTD)""",
+        [str(source)],
+    )
+    copied = _parquet_row_count(conn, target)
+    if copied != expected_rows:
+        raise RestoreIntegrityError(
+            f"{name}: 回滚前当前值快照 {copied} 行，预期 {expected_rows} 行"
+        )
+
+
+def _apply_restore_table(
+    conn: Any, table: str, source: Path, expected_rows: int
+) -> int:
+    name = _dml_table(table)
+    if name == "price_daily_raw":
+        sql = _RESTORE_UPDATE_SQL_RAW
+    elif name == "price_daily_qfq":
+        sql = _RESTORE_UPDATE_SQL_QFQ
+    else:  # pragma: no cover - _dml_table 已经拒绝其它表名
+        raise ValueError(f"拒绝动态表名 {name!r}")
+    changed = int(
+        conn.execute(sql, [str(source)]).fetchall()[0][0]
+    )
+    if changed != expected_rows:
+        raise RestoreIntegrityError(
+            f"{name}: UPDATE 命中 {changed} 行，预期 {expected_rows} 行"
+        )
+    return changed
+
+
+def _verify_restore_table(
+    conn: Any, table: str, source: Path, expected_rows: int
+) -> None:
+    """恢复后逐值复查 + 精确 JOIN 数复查。"""
+    name = _dml_table(table)
+    mismatched = int(
+        conn.execute(
+            f"""SELECT COUNT(*) FROM {name} t
+                JOIN read_parquet(?) r
+                  ON t.stock_code = r.stock_code AND t.trade_date = r.trade_date
+                WHERE t.volume IS DISTINCT FROM r.volume""",
+            [str(source)],
+        ).fetchone()[0]
+    )
+    joined = _target_join_count(conn, table, source)
+    if mismatched or joined != expected_rows:
+        raise RestoreIntegrityError(
+            f"{name}: 恢复后复查失败（值不一致 {mismatched} 行，"
+            f"JOIN {joined} 行，预期 {expected_rows} 行）"
+        )
+
+
 def restore_backup(duck: DuckDBStore, paths: DatabasePathSet, directory: Path) -> None:
-    """用备份 parquet 把 volume 写回原值（写前先把当前值另存一份）。"""
-    guard_dir = _backup_dir(directory.parent)
+    """用同目录 plan.json + parquet 把 volume 逐值写回原值。
+
+    校验、写前快照、更新、恢复后复查都在**同一把单写者锁 + 同一事务**内；
+    任何一项不通过都抛 RestoreIntegrityError 并整体回滚，库里旧值一行不动。
+    绝不允许"缺件跳过 + warning + 报成功"；plan.json 的逐股
+    ``(stock_code, boundary, rows)`` 是恢复校验的一部分，不是注释。
+    """
+    guard_dir: Path | None = None
     try:
         with exclusive_update(paths.duckdb_path), duck.transaction() as conn:
+            plans = _load_backup_plan(directory)
+            sources: dict[str, Path] = {}
             for table in TABLES:
-                source = directory / f"{table}.parquet"
-                if not source.exists():
-                    logger.warning("备份缺少 %s，跳过", source)
-                    continue
-                quoted = str(source).replace("'", "''")
-                conn.execute(
-                    f"CREATE OR REPLACE TEMP TABLE _star_restore_{table} AS "
-                    f"SELECT stock_code, trade_date, volume FROM read_parquet('{quoted}')"
+                source = directory / f"{_dml_table(table)}.parquet"
+                _validate_restore_table(conn, table, source, plans[table])
+                sources[table] = source
+            guard_dir = _backup_dir(directory.parent)
+            for table in TABLES:
+                _copy_current_values(
+                    conn,
+                    table,
+                    sources[table],
+                    guard_dir / f"{_dml_table(table)}.before-restore.parquet",
+                    plans[table].row_count,
                 )
-                current = str(guard_dir / f"{table}.before-restore.parquet").replace("'", "''")
-                conn.execute(
-                    f"""COPY (
-                            SELECT t.* FROM {table} t
-                            JOIN _star_restore_{table} r
-                              ON t.stock_code = r.stock_code AND t.trade_date = r.trade_date
-                            ORDER BY t.stock_code, t.trade_date
-                        ) TO '{current}' (FORMAT PARQUET, COMPRESSION ZSTD)"""
+            for table in TABLES:
+                written = _apply_restore_table(
+                    conn, table, sources[table], plans[table].row_count
                 )
-                restored = int(
-                    conn.execute(
-                        f"""UPDATE {table} AS t SET volume = r.volume
-                            FROM _star_restore_{table} r
-                            WHERE t.stock_code = r.stock_code
-                              AND t.trade_date = r.trade_date"""
-                    ).fetchall()[0][0]
+                logger.info(
+                    "[RESTORE] %s：%d 行 volume 复原（回滚前当前值 → %s.before-restore.parquet）",
+                    table, written, table,
                 )
-                logger.info("[RESTORE] %s：%d 行 volume 复原（回滚前当前值 → %s）",
-                            table, restored, current)
-    except UpdateLockError as error:
-        logger.error("自动更新正在持库，稍后重试：%s", error)
-        raise SystemExit(3) from error
+            for table in TABLES:
+                _verify_restore_table(conn, table, sources[table], plans[table].row_count)
+    except (UpdateLockError, DuckDBWriteLockError) as error:
+        _raise_write_lock_exit(error)
     logger.info("回滚前当前值备份目录：%s", guard_dir)
     logger.warning(
         "注意：备份只含 price_daily_* 的 volume。若当初跑过 --recompute-avg-volume，"
@@ -654,9 +1337,17 @@ def main(argv: Sequence[str] | None = None) -> int:
         logger.error("档位路径校验失败：%s", error)
         return 2
     try:
-        date.fromisoformat(args.since)
-    except ValueError:
-        logger.error("--since 必须是 YYYY-MM-DD：%s", args.since)
+        options = Options(
+            since=args.since,
+            row_jump=args.row_jump,
+            ratio_threshold=args.ratio_threshold,
+            baseline_window=args.baseline_window,
+            clean_baseline_turnover=args.clean_baseline_turnover,
+            polluted_baseline_turnover=args.polluted_baseline_turnover,
+            no_baseline_turnover=args.no_baseline_turnover,
+        )
+    except ValueError as error:
+        logger.error("参数非法（必须有限正数）：%s", error)
         return 2
 
     duck = DuckDBStore(paths=paths)
@@ -670,19 +1361,17 @@ def main(argv: Sequence[str] | None = None) -> int:
         if not args.yes:
             logger.info("[DRY RUN] 将从 %s 回滚 volume；加 --yes 执行", directory)
             return 0
-        restore_backup(duck, paths, directory)
+        try:
+            restore_backup(duck, paths, directory)
+        except RestoreIntegrityError as error:
+            logger.error(
+                "[RESTORE][ABORT] 备份/计划/库不一致，已整体回滚、未写入任何行：%s",
+                error,
+            )
+            return 4
         _log_health(duck, "回滚后")
         return 0
 
-    options = Options(
-        since=args.since,
-        row_jump=args.row_jump,
-        ratio_threshold=args.ratio_threshold,
-        baseline_window=args.baseline_window,
-        clean_baseline_turnover=args.clean_baseline_turnover,
-        polluted_baseline_turnover=args.polluted_baseline_turnover,
-        no_baseline_turnover=args.no_baseline_turnover,
-    )
     _log_health(duck, "修复前")
     plans = build_plan(duck, options)
     _print_plan(plans)
@@ -706,14 +1395,20 @@ def main(argv: Sequence[str] | None = None) -> int:
         logger.info("[DRY RUN] 未写库；加 --yes 执行（写前会 COPY 备份受影响行到 %s/）", args.backup_root)
         return 0
 
-    directory = apply_plan(
-        duck,
-        paths,
-        plans,
-        options=options,
-        backup_root=Path(args.backup_root),
-        recompute_avg_volume=args.recompute_avg_volume,
-    )
+    try:
+        directory = apply_plan(
+            duck,
+            paths,
+            plans,
+            options=options,
+            backup_root=Path(args.backup_root),
+            recompute_avg_volume=args.recompute_avg_volume,
+        )
+    except StalePlanError as error:
+        logger.error(
+            "[WRITE][ABORT] 取锁后重验失败，未写入任何行（事务已回滚）：%s", error
+        )
+        return 5
     _log_health(duck, "修复后")
     logger.info("完成。备份与判定明细：%s", directory)
     return 0
