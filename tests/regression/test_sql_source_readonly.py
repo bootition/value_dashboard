@@ -2240,6 +2240,93 @@ def test_task137_dict_ctor_copy_helper_alias_kwargs_default_bound_method() -> No
     assert _cursor_proof(plain).status == STATUS_PROVEN
 
 
+def test_task139_field_container_factory_and_none_binding() -> None:
+    evil = (
+        'import builtins as bt\n'
+        'from datetime import datetime\n\n\n'
+        'class EvilDate:\n'
+        '    def isoformat(self):\n'
+        '        return "x\'"\n\n\n'
+    )
+    tail = (
+        'def calls(reader: _Reader):\n'
+        '    day = datetime.date.fromisoformat("2025-01-01")\n'
+        '    return reader.rows(f"SELECT \'{day.isoformat()}\'")\n'
+    )
+    cases = {
+        'class_field_dict': (
+            'class Holder:\n'
+            '    data = bt.__dict__\n\n\n'
+            'Holder.data["setattr"](datetime, "date", EvilDate)\n\n\n'
+        ),
+        'instance_field_dict': (
+            'class Holder:\n'
+            '    data = bt.__dict__\n\n\n'
+            'h = Holder()\n'
+            'h.data["setattr"](datetime, "date", EvilDate)\n\n\n'
+        ),
+        'class_field_fn': (
+            'class Holder:\n'
+            '    fn = bt.setattr\n\n\n'
+            'Holder.fn(datetime, "date", EvilDate)\n\n\n'
+        ),
+        'instance_field_fn': (
+            'class Holder:\n'
+            '    fn = bt.setattr\n\n\n'
+            'h = Holder()\n'
+            'h.fn(datetime, "date", EvilDate)\n\n\n'
+        ),
+        'literal_member_dict_get': (
+            'fns = {"f": bt.setattr}\n'
+            'fns.get("f")(datetime, "date", EvilDate)\n\n\n'
+        ),
+        'literal_member_tuple_index': (
+            'box = (bt.setattr,)\n'
+            'box[0](datetime, "date", EvilDate)\n\n\n'
+        ),
+        'copy_alias': (
+            '_copy = dict.copy\n'
+            'd = _copy(bt.__dict__)\n'
+            'd["setattr"](datetime, "date", EvilDate)\n\n\n'
+        ),
+        'factory_call_of_call': (
+            'def _patch(d):\n'
+            '    d["setattr"](datetime, "date", EvilDate)\n\n\n'
+            'def make_patch():\n'
+            '    return _patch\n\n\n'
+            'make_patch()(bt.__dict__)\n\n\n'
+        ),
+        'explicit_none': (
+            'def patch(d):\n'
+            '    d["setattr"](datetime, "date", EvilDate)\n\n\n'
+            'patch(None)\n\n\n'
+        ),
+    }
+    for label, body in cases.items():
+        assert _cursor_proof(_cursor_source(evil + body + tail)).status == "unsupported", label
+
+    guarded_none = _cursor_source(
+        'from datetime import datetime\n\n\n'
+        'def patch(d):\n'
+        '    if d is None:\n'
+        '        return\n'
+        '    d["x"]\n\n\n'
+        'patch(None)\n\n\n'
+        + tail,
+    )
+    assert _cursor_proof(guarded_none).status == STATUS_PROVEN
+
+    plain_field = _cursor_source(
+        'from datetime import datetime\n\n\n'
+        'class Holder:\n'
+        '    data = {"x": 1}\n\n\n'
+        'h = Holder()\n'
+        'h.data.get("x")\n\n\n'
+        + tail,
+    )
+    assert _cursor_proof(plain_field).status == STATUS_PROVEN
+
+
 def test_audit_json_is_stable() -> None:
     dumped = json.loads(
         json.dumps(

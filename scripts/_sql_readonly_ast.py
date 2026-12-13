@@ -2075,6 +2075,133 @@ def _native_patched_tree(
     # 容器元素、vars()/__dict__/getattr(dict) 派生 dict source；dict 的任意
     # subscript/member choice 与 .get 都产出未证 native member callable，提取值
     # 沿 Assign/AnnAssign/Name alias 链继续 taint。plain literal dict 不是 source。
+    local_class_defs = {
+        node.name: node for node in ast.walk(tree) if isinstance(node, ast.ClassDef)
+    }
+    instances_map: dict[str, str] = {}
+    ambiguous_instances: set[str] = set()
+    for item in ast.walk(tree):
+        if not isinstance(item, ast.Assign) or len(item.targets) != 1:
+            continue
+        target, value = item.targets[0], item.value
+        if not isinstance(target, ast.Name):
+            continue
+        if isinstance(value, ast.Call) and isinstance(value.func, ast.Name) and value.func.id in local_class_defs:
+            class_name = value.func.id
+            if target.id in instances_map and instances_map[target.id] != class_name:
+                ambiguous_instances.add(target.id)
+            instances_map[target.id] = class_name
+    for item in ast.walk(tree):
+        if isinstance(item, ast.Assign):
+            for target in item.targets:
+                if isinstance(target, ast.Name) and target.id in instances_map:
+                    pass
+
+    class_field_values_cache: dict[str, dict[str, list[ast.expr]]] = {}
+
+    def _class_field_values(class_name: str) -> dict[str, list[ast.expr]]:
+        if class_name in class_field_values_cache:
+            return class_field_values_cache[class_name]
+        klass = local_class_defs[class_name]
+        values: dict[str, list[ast.expr]] = {}
+        for statement in klass.body:
+            targets: list[ast.expr] = []
+            value: ast.expr | None = None
+            if isinstance(statement, ast.Assign):
+                targets, value = list(statement.targets), statement.value
+            elif isinstance(statement, ast.AnnAssign) and statement.value is not None:
+                targets, value = [statement.target], statement.value
+            if value is None:
+                continue
+            for target in targets:
+                if isinstance(target, ast.Name):
+                    values.setdefault(target.id, []).append(value)
+        for item in ast.walk(klass):
+            if not isinstance(item, ast.Assign) or len(item.targets) != 1:
+                continue
+            target = item.targets[0]
+            if (
+                isinstance(target, ast.Attribute)
+                and isinstance(target.value, ast.Name)
+                and target.value.id in {"self", "cls"}
+            ):
+                values.setdefault(target.attr, []).append(item.value)
+        class_field_values_cache[class_name] = values
+        return values
+
+    def _class_field_kind(class_name: str, field: str) -> str:
+        if class_name not in local_class_defs:
+            return ""
+        values = _class_field_values(class_name).get(field)
+        if not values:
+            return ""
+        kinds: set[str] = set()
+        for value in values:
+            if _is_module(value):
+                kinds.add("module")
+            elif _is_dict(value):
+                kinds.add("dict")
+            elif _is_member(value) or (
+                isinstance(value, ast.Attribute) and _is_module(value.value)
+            ) or (isinstance(value, ast.Name) and value.id in setattr_aliases):
+                kinds.add("member")
+            elif isinstance(
+                value, (ast.Dict, ast.List, ast.Set, ast.Tuple, ast.DictComp, ast.ListComp, ast.SetComp)
+            ) or (
+                isinstance(value, ast.Call)
+                and isinstance(value.func, ast.Name)
+                and value.func.id in {"dict", "list", "set"}
+            ):
+                kinds.add("plain")
+            else:
+                kinds.add("unknown")
+        if len(kinds) == 1 and "unknown" not in kinds:
+            return next(iter(kinds))
+        return "unknown"
+
+    def _expr_instance_class(expr: ast.expr) -> str:
+        if isinstance(expr, ast.Name):
+            if expr.id in ambiguous_instances:
+                return "<ambiguous>"
+            return instances_map.get(expr.id, "")
+        if isinstance(expr, ast.Name) and expr.id in local_class_defs:
+            return expr.id
+        return ""
+
+    def _field_kind_of(expr: ast.expr) -> str:
+        if not isinstance(expr, ast.Attribute):
+            return ""
+        if isinstance(expr.value, ast.Name) and expr.value.id in local_class_defs:
+            return _class_field_kind(expr.value.id, expr.attr)
+        class_name = _expr_instance_class(expr.value)
+        if class_name == "<ambiguous>":
+            return "unknown"
+        if class_name:
+            return _class_field_kind(class_name, expr.attr)
+        return ""
+
+    def _is_native_member_value(expr: ast.expr) -> bool:
+        return (
+            _is_member(expr)
+            or (isinstance(expr, ast.Attribute) and _is_module(expr.value))
+            or (isinstance(expr, ast.Name) and expr.id in setattr_aliases)
+        )
+
+    copy_aliases: set[str] = set()
+    for item in ast.walk(tree):
+        if not isinstance(item, ast.Assign) or len(item.targets) != 1:
+            continue
+        target, value = item.targets[0], item.value
+        if not isinstance(target, ast.Name):
+            continue
+        if (
+            isinstance(value, ast.Attribute)
+            and value.attr == "copy"
+            and isinstance(value.value, ast.Name)
+            and value.value.id in {"dict", "builtins"}
+        ):
+            copy_aliases.add(target.id)
+
     module_exprs: set[str] = set(native_ref_names)
     module_containers: set[str] = set()
     dict_exprs: set[str] = set()
@@ -2092,6 +2219,9 @@ def _native_patched_tree(
             return _is_module(expr.body) or _is_module(expr.orelse)
         if isinstance(expr, ast.BoolOp):
             return any(_is_module(value) for value in expr.values)
+        field_kind = _field_kind_of(expr)
+        if field_kind:
+            return field_kind in {"module", "unknown"}
         return False
 
     def _is_dict(expr: ast.expr) -> bool:
@@ -2149,6 +2279,16 @@ def _native_patched_tree(
             return _is_dict(expr.func.value) or any(
                 _is_dict(argument) for argument in expr.args if not isinstance(argument, ast.Starred)
             )
+        if (
+            isinstance(expr, ast.Call)
+            and isinstance(expr.func, ast.Name)
+            and expr.func.id in copy_aliases
+            and expr.args
+        ):
+            return _is_dict(expr.args[0])
+        field_kind = _field_kind_of(expr)
+        if field_kind:
+            return field_kind in {"dict", "unknown"}
         return False
 
     def _is_member(expr: ast.expr) -> bool:
@@ -2162,11 +2302,18 @@ def _native_patched_tree(
                 or _is_member(expr.value)
             )
         if isinstance(expr, ast.Attribute):
-            return _is_dict(expr.value) or _is_member(expr.value)
+            if _is_dict(expr.value) or _is_member(expr.value):
+                return True
+            field_kind = _field_kind_of(expr)
+            return bool(field_kind) and field_kind != "plain"
         if isinstance(expr, ast.Call):
             if isinstance(expr.func, ast.Attribute):
                 if expr.func.attr in {"get", "pop", "setdefault", "__getitem__"}:
-                    return _is_dict(expr.func.value) or _is_member(expr.func.value)
+                    return (
+                        _is_dict(expr.func.value)
+                        or _is_member(expr.func.value)
+                        or ast.unparse(expr.func.value) in member_containers
+                    )
                 return _is_member(expr.func.value)
             if (
                 isinstance(expr.func, ast.Name)
@@ -2178,7 +2325,8 @@ def _native_patched_tree(
                     or _is_member(expr.args[0])
                     or _is_module(expr.args[0])
                 )
-        return False
+        field_kind = _field_kind_of(expr)
+        return bool(field_kind) and field_kind != "plain"
 
     changed = True
     while changed:
@@ -2201,7 +2349,7 @@ def _native_patched_tree(
                     container_kind = "module"
                 elif any(_is_dict(element) for element in elements):
                     container_kind = "dict"
-                elif any(_is_member(element) for element in elements):
+                elif any(_is_native_member_value(element) for element in elements):
                     container_kind = "member"
                 if container_kind:
                     container_set = {
@@ -2362,6 +2510,38 @@ def _native_patched_tree(
             else ("", "")
         )
 
+    factory_returns: dict[str, str] = {}
+    for helper in local_functions.values():
+        return_values = [
+            item.value
+            for item in ast.walk(helper)
+            if isinstance(item, ast.Return) and item.value is not None
+        ]
+        if (
+            len(return_values) == 1
+            and isinstance(return_values[0], ast.Name)
+            and return_values[0].id in local_functions
+        ):
+            factory_returns[helper.name] = return_values[0].id
+
+    def _has_none_guard(function: ast.FunctionDef, parameter: str) -> bool:
+        for statement in function.body:
+            if not isinstance(statement, ast.If):
+                break
+            test = statement.test
+            if (
+                isinstance(test, ast.Compare)
+                and len(test.ops) == 1
+                and isinstance(test.ops[0], ast.Is)
+                and isinstance(test.left, ast.Name)
+                and test.left.id == parameter
+                and len(test.comparators) == 1
+                and isinstance(test.comparators[0], ast.Constant)
+                and test.comparators[0].value is None
+            ) and any(isinstance(node, ast.Return) for node in ast.walk(statement)):
+                return True
+        return False
+
     for helper_name, flows in native_flow_helpers.items():
         helper = local_functions[helper_name]
         is_method = bool(helper.args.posonlyargs or helper.args.args) and (
@@ -2397,6 +2577,15 @@ def _native_patched_tree(
                     call_first = True
                 else:
                     continue
+            elif isinstance(call.func, ast.Call):
+                inner = call.func
+                if isinstance(inner.func, ast.Name) and inner.func.id in factory_returns:
+                    if factory_returns[inner.func.id] != helper_name:
+                        continue
+                    call_first = False
+                else:
+                    # 无法证明 return type/factory owner 的 call-of-call wrapper。
+                    return True
             elif (
                 isinstance(call.func, ast.Attribute)
                 and call.func.attr == helper_name
@@ -2448,6 +2637,10 @@ def _native_patched_tree(
                     return True
                 if _is_module(actual) or _is_dict(actual) or _is_member(actual):
                     return True
+                if isinstance(actual, ast.Constant) and actual.value is None:
+                    if not _has_none_guard(helper, parameter):
+                        return True
+                    continue
                 if (
                     helper.args.kwarg is not None
                     and parameter == helper.args.kwarg.arg
