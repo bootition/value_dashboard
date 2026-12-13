@@ -7,8 +7,10 @@
 4. 没有 after=before-before_source+len(data) 与 fetch_batch 实数校验；
 5. 空表、空 report_date、重复主键都可能把 csmar 行删掉后写 0 行。
 
-本文件只用**隔离临时库**（schema 模板复制件）与真实 DuckDB 事务验证以上五点，
-不 mock 事务、不触碰正式库。每个用例的参数化覆盖三个脚本各自的目标表/字段配置。
+2026-12-13（task-54）：三份同构的备份/事务/对账逻辑已收敛到
+``app.core.storage.csmar_atomic`` 的唯一实现；本文件验证它真实行为（临时物理
+DuckDB 表、真实 Parquet 备份、真实事务回滚），并钉住三个脚本只保留数据准备与
+各自 dry-run summary 形状，不允许把同一份实现再复制回脚本。
 """
 
 from __future__ import annotations
@@ -16,12 +18,14 @@ from __future__ import annotations
 import ast
 import hashlib
 import importlib.util
+import sys
 from pathlib import Path
 from types import SimpleNamespace
 
 import pandas as pd
 import pytest
 
+from app.core.storage import csmar_atomic
 from app.core.storage.cold_archive_guard import ColdArchiveTableError
 
 PROJECT_ROOT = Path(__file__).resolve().parents[2]
@@ -32,6 +36,13 @@ MODULE_NAMES = (
     "import_csmar_statement_items",
     "import_csmar_tables_full",
 )
+
+#: 收敛后不允许再出现在脚本里的第二份原子写实现（R1：一个事实只能有一个实现）。
+DUPLICATED_HELPERS = frozenset({
+    "_validate_prepared", "_target_columns", "_validate_target_schema",
+    "_backup_table", "_delete_source_rows", "_build_rows", "_write_table",
+    "_execute_atomic_write",
+})
 
 
 def _load_module(name: str):
@@ -112,12 +123,26 @@ def _frame(fields: list[str], rows: list[dict]) -> pd.DataFrame:
     return pd.DataFrame(records)
 
 
-def _prepared(module, table: str, fields: list[str], frame: pd.DataFrame, digest: str):
-    return [(table, fields, frame, digest)]
+def _plan(table: str, fields: list[str], frame: pd.DataFrame, digest: str):
+    return csmar_atomic.TablePlan(
+        table=table, fields=tuple(fields), frame=frame, digest=digest
+    )
 
 
 def _digest(seed_text: str) -> str:
     return hashlib.sha256(seed_text.encode("utf-8")).hexdigest()
+
+
+def _execute(store, case: SimpleNamespace, plans, backup_dir: Path, batch_id: str) -> dict:
+    return csmar_atomic.execute_atomic_write(
+        store,
+        plans,
+        known_tables=case.module.KNOWN_TABLES,
+        backup_root=backup_dir,
+        fetched_at=pd.Timestamp("2026-12-13").to_pydatetime(),
+        batch_id=batch_id,
+        adapter_version=case.module.ADAPTER_VERSION,
+    )
 
 
 def _count(store, sql: str, params: list | None = None) -> int:
@@ -200,8 +225,36 @@ def test_dry_run_reads_files_without_touching_database(
     monkeypatch.setattr(case.module, "require_formal_maintenance_paths", forbidden)
     monkeypatch.setattr("sys.argv", ["import_csmar.py"])
 
+    captured: dict = {}
+    original = case.module._dry_run
+
+    def spy(plans):
+        captured["plans"] = list(plans)
+        captured["summary"] = original(plans)
+        return captured["summary"]
+
+    monkeypatch.setattr(case.module, "_dry_run", spy)
     case.module.main()  # dry-run 默认路径：只读源文件 + 计划，不写库
     assert not list(tmp_path.rglob("*.duckdb"))
+
+    # 计划范围/真实行数来自源文件，而不是调用方声明。
+    assert all(isinstance(plan, csmar_atomic.TablePlan) for plan in captured["plans"])
+    summary = captured["summary"]
+    assert set(summary) == set(case.module.KNOWN_TABLES)
+    plans = {plan.table: plan for plan in captured["plans"]}
+    for table, entry in summary.items():
+        assert entry["rows"] == 1
+        assert entry["columns"] == len(plans[table].fields)
+        assert entry["stocks"] == 1
+        assert entry["report_date_range"] == "2020-12-31~2020-12-31"
+        assert len(entry["digest"]) == 12
+    first = summary[case.table]
+    if case.name == "import_csmar_indicator_supplement":
+        # 该脚本的 dry-run summary 形状保留 non_null 覆盖率（其余脚本没有）。
+        assert set(first) == {"rows", "columns", "stocks", "report_date_range", "digest", "non_null"}
+        assert set(first["non_null"]) == set(plans[case.table].fields)
+    else:
+        assert set(first) == {"rows", "columns", "stocks", "report_date_range", "digest"}
 
 
 def _is_negative_yes_guard(test: ast.expr) -> bool:
@@ -227,7 +280,7 @@ def _call_name(node: ast.Call) -> str:
     return ".".join(reversed(parts))
 
 
-# ─── 2. 成功路径：备份先于 DELETE、source 范围、行数与 fetch_batch 对账 ────
+# ─── 2. 成功路径：备份先于 DELETE、source 范围、行数/计划范围/批次对账 ────
 
 
 def test_atomic_write_backs_up_first_and_keeps_other_sources(
@@ -244,30 +297,41 @@ def test_atomic_write_backs_up_first_and_keeps_other_sources(
         {"stock_code": "000001", "report_date": "2021-12-31", **{fields[0]: 10.0}},
         {"stock_code": "000009", "report_date": "2021-12-31", **{fields[0]: 90.0}},
     ])
-    prepared = _prepared(case.module, table, fields, frame, _digest("atomic"))
+    source_digest = _digest("atomic")
+    plan = _plan(table, fields, frame, source_digest)
     backup = tmp_path / "backup"
 
-    summary = case.module._execute_atomic_write(
-        store, prepared, backup, pd.Timestamp("2026-12-13").to_pydatetime(), "batch-test"
-    )
+    summary = _execute(store, case, [plan], backup, "batch-ok")
 
-    assert summary[table]["rows"] == 2
+    assert summary == {table: {"rows": 2, "columns": len(fields), "after_total": 3}}
     assert _count(store, f"SELECT count(*) AS n FROM {table}") == 3
     assert _count(store, f"SELECT count(*) AS n FROM {table} WHERE source = 'csmar'") == 2
     assert _count(store, f"SELECT count(*) AS n FROM {table} WHERE source = 'other'") == 1
     backup_file = backup / f"{table}.parquet"
     assert backup_file.is_file()
-    assert _count(store, "SELECT count(*) AS n FROM read_parquet(?)", [str(backup_file)]) == 3
-    batches = store.read_query(
-        "SELECT batch_id, data_type, source, row_count, confidence FROM fetch_batch "
-        "WHERE batch_id = ?", [f"batch-test-{table}"]
+    # 备份是写前全表（含非 csmar 旧行），行数必须等于写前总数。
+    backed_up = store.read_query(
+        "SELECT source, count(*) AS n FROM read_parquet(?) GROUP BY source ORDER BY source",
+        [str(backup_file)],
     )
-    assert [(row["data_type"], row["source"], row["row_count"], row["confidence"]) for row in batches] == [
-        (table, "csmar", 2, "strict")
-    ]
+    assert [(row["source"], row["n"]) for row in backed_up] == [("csmar", 2), ("other", 1)]
+    batches = store.read_query(
+        "SELECT data_type, source, adapter_version, row_count, raw_response_hash, "
+        "report_date_range, confidence FROM fetch_batch WHERE batch_id = ?",
+        [f"batch-ok-{table}"],
+    )
+    assert len(batches) == 1
+    batch = batches[0]
+    assert (batch["data_type"], batch["source"], batch["adapter_version"]) == (
+        table, "csmar", case.module.ADAPTER_VERSION
+    )
+    assert batch["row_count"] == 2
+    assert batch["raw_response_hash"] == source_digest[:32]
+    assert batch["report_date_range"] == "2021-12-31~2021-12-31"
+    assert batch["confidence"] == "strict"
 
 
-# ─── 3. 多表写入：后面的表失败，前面的表必须回滚 ──────────────────────────
+# ─── 3. 多表写入：后面的表失败，前面的表必须回滚到写前事实 ─────────────────
 
 
 def test_multi_table_failure_rolls_back_earlier_tables(
@@ -283,27 +347,31 @@ def test_multi_table_failure_rolls_back_earlier_tables(
         {"stock_code": "000002", "report_date": "2020-12-31",
          **{case.second_fields[0]: 2.0}, "source": "other"},
     ])
-    first = _prepared(case.module, case.table, case.fields, _frame(case.fields, [
+    first = _plan(case.table, case.fields, _frame(case.fields, [
         {"stock_code": "000001", "report_date": "2021-12-31", **{case.fields[0]: 10.0}},
     ]), _digest("first"))
-    second = _prepared(case.module, case.second_table, case.second_fields, _frame(case.second_fields, [
+    second = _plan(case.second_table, case.second_fields, _frame(case.second_fields, [
         # 与 other 来源已有行同主键 -> INSERT 触发主键冲突（真实 SQL 失败）
         {"stock_code": "000002", "report_date": "2020-12-31", **{case.second_fields[0]: 99.0}},
     ]), _digest("second"))
+    backup = tmp_path / "backup"
 
     with pytest.raises(Exception, match="PRIMARY KEY|Constraint|Duplicate"):
-        case.module._execute_atomic_write(
-            store, [*first, *second], tmp_path / "backup",
-            pd.Timestamp("2026-12-13").to_pydatetime(), "batch-fail",
-        )
+        _execute(store, case, [first, second], backup, "batch-fail")
 
+    # 前面的表已经被 DELETE/INSERT 过，事务回滚 + 回滚后复验必须让它回到写前值。
     assert _count(store, f"SELECT count(*) AS n FROM {case.table}") == 1
-    assert _count(store, f"SELECT count(*) AS n FROM {case.table} WHERE source = 'other'") == 0
+    assert _count(store, f"SELECT count(*) AS n FROM {case.table} WHERE source = 'csmar'") == 1
+    restored = store.read_query(
+        f"SELECT {case.fields[0]} AS value FROM {case.table} WHERE stock_code = '000001'"
+    )
+    assert [row["value"] for row in restored] == [1.0]
     assert _count(store, f"SELECT count(*) AS n FROM {case.second_table}") == 1
+    assert _count(store, f"SELECT count(*) AS n FROM {case.second_table} WHERE source = 'other'") == 1
     assert _count(store, "SELECT count(*) AS n FROM fetch_batch WHERE batch_id LIKE 'batch-fail-%'") == 0
     # 备份发生在 DELETE 之前：失败后两份备份都在，但表内容未被改。
-    assert (tmp_path / "backup" / f"{case.table}.parquet").is_file()
-    assert (tmp_path / "backup" / f"{case.second_table}.parquet").is_file()
+    assert (backup / f"{case.table}.parquet").is_file()
+    assert (backup / f"{case.second_table}.parquet").is_file()
 
 
 # ─── 4. 备份不可信时禁止 DELETE ─────────────────────────────────────────
@@ -317,22 +385,19 @@ def test_unverified_backup_blocks_delete(
     _seed(store, case.table, case.fields, [
         {"stock_code": "000001", "report_date": "2020-12-31", **{case.fields[0]: 1.0}, "source": "csmar"},
     ])
-    original_backup = case.module._backup_table
+    original_backup = csmar_atomic.backup_table
 
     def lying_backup(connection, table: str, destination: Path) -> int:
         original_backup(connection, table, destination)
         return 999  # 备份文件存在但回读行数与写前不一致
 
-    monkeypatch.setattr(case.module, "_backup_table", lying_backup)
-    prepared = _prepared(case.module, case.table, case.fields, _frame(case.fields, [
+    monkeypatch.setattr(csmar_atomic, "backup_table", lying_backup)
+    plan = _plan(case.table, case.fields, _frame(case.fields, [
         {"stock_code": "000009", "report_date": "2021-12-31", **{case.fields[0]: 90.0}},
     ]), _digest("backup"))
 
     with pytest.raises(RuntimeError, match="备份不可信"):
-        case.module._execute_atomic_write(
-            store, prepared, tmp_path / "backup",
-            pd.Timestamp("2026-12-13").to_pydatetime(), "batch-backup",
-        )
+        _execute(store, case, [plan], tmp_path / "backup", "batch-backup")
     assert _count(store, f"SELECT count(*) AS n FROM {case.table}") == 1
     assert _count(store, "SELECT count(*) AS n FROM fetch_batch WHERE batch_id LIKE 'batch-backup-%'") == 0
 
@@ -340,8 +405,8 @@ def test_unverified_backup_blocks_delete(
 # ─── 5. 空表 / 空 report_date / 重复主键 / 计划外表名在 DELETE 前拒绝 ─────
 
 
-@pytest.mark.parametrize("kind", ["empty", "null_date", "duplicate", "unknown_table"])
-def test_validate_prepared_rejects_bad_inputs(case: SimpleNamespace, kind: str) -> None:
+@pytest.mark.parametrize("kind", ["empty", "null_date", "duplicate", "unknown_table", "duplicate_table"])
+def test_validate_plans_rejects_bad_inputs(case: SimpleNamespace, kind: str) -> None:
     table, fields = case.table, case.fields
     if kind == "empty":
         frame = pd.DataFrame(columns=["stock_code", "report_date", *fields])
@@ -355,9 +420,15 @@ def test_validate_prepared_rejects_bad_inputs(case: SimpleNamespace, kind: str) 
         ])
     else:
         frame = _frame(fields, [{"stock_code": "000001", "report_date": "2020-12-31", **{fields[0]: 1.0}}])
-        table = "csmar_not_planned"
+    if kind == "unknown_table":
+        plans = [_plan("csmar_not_planned", fields, frame, _digest(kind))]
+    elif kind == "duplicate_table":
+        plan = _plan(table, fields, frame, _digest(kind))
+        plans = [plan, plan]
+    else:
+        plans = [_plan(table, fields, frame, _digest(kind))]
     with pytest.raises(ValueError):
-        case.module._validate_prepared([(table, fields, frame, _digest(kind))])
+        csmar_atomic.validate_plans(plans, case.module.KNOWN_TABLES)
 
 
 # ─── 6. 目标 schema 缺列时在备份前拒绝 ──────────────────────────────────
@@ -377,15 +448,13 @@ def test_target_schema_mismatch_rejected_before_backup(
          **{field: 9.0 for field in case.fields}},
     ])
     with pytest.raises(ValueError, match="schema 缺少列"):
-        case.module._execute_atomic_write(
-            store, _prepared(case.module, case.table, case.fields, frame, _digest("schema")),
-            tmp_path / "backup", pd.Timestamp("2026-12-13").to_pydatetime(), "batch-schema",
-        )
+        _execute(store, case, [_plan(case.table, case.fields, frame, _digest("schema"))],
+                 tmp_path / "backup", "batch-schema")
     assert _count(store, f"SELECT count(*) AS n FROM {case.table}") == 1
     assert not (tmp_path / "backup" / f"{case.table}.parquet").exists()
 
 
-# ─── 7. DELETE 分支覆盖全部计划内表；未知表拒绝 ──────────────────────────
+# ─── 7. DELETE 分支覆盖全部计划内表；未知表/非法标识符拒绝 ─────────────────
 
 
 def test_delete_branch_covers_every_planned_table(case: SimpleNamespace, duckdb_store) -> None:
@@ -393,15 +462,25 @@ def test_delete_branch_covers_every_planned_table(case: SimpleNamespace, duckdb_
     with store.write_connection() as connection:
         for table in sorted(case.module.KNOWN_TABLES):
             connection.execute(f"CREATE TABLE {table} (source VARCHAR)")
-            case.module._delete_source_rows(connection, table)
+            csmar_atomic.delete_source_rows(
+                connection, table, known_tables=case.module.KNOWN_TABLES
+            )
     with store.write_connection() as connection, pytest.raises(ValueError, match="未登记 DELETE"):
-        case.module._delete_source_rows(connection, "csmar_not_planned")
+        csmar_atomic.delete_source_rows(
+            connection, "csmar_not_planned", known_tables=case.module.KNOWN_TABLES
+        )
+    with store.write_connection() as connection, pytest.raises(ValueError, match="未登记 DELETE"):
+        csmar_atomic.delete_source_rows(
+            connection, "csmar_fi_t1; DROP TABLE x", known_tables=case.module.KNOWN_TABLES
+        )
 
 
 # ─── 8. 冷库视图目标必须在写入前被拒绝 ─────────────────────────────────
 
 
-def test_cold_archive_view_target_rejected(case: SimpleNamespace, duckdb_store, tmp_path: Path) -> None:
+def test_cold_archive_view_target_rejected(
+    case: SimpleNamespace, duckdb_store, tmp_path: Path
+) -> None:
     store = duckdb_store
     with store.write_connection() as connection:
         connection.execute(
@@ -412,8 +491,71 @@ def test_cold_archive_view_target_rejected(case: SimpleNamespace, duckdb_store, 
         {"stock_code": "000009", "report_date": "2021-12-31", **{field: 9.0 for field in case.fields}},
     ])
     with pytest.raises(ColdArchiveTableError):
-        case.module._execute_atomic_write(
-            store, _prepared(case.module, case.table, case.fields, frame, _digest("view")),
-            tmp_path / "backup", pd.Timestamp("2026-12-13").to_pydatetime(), "batch-view",
-        )
+        _execute(store, case, [_plan(case.table, case.fields, frame, _digest("view"))],
+                 tmp_path / "backup", "batch-view")
     assert not (tmp_path / "backup" / f"{case.table}.parquet").exists()
+
+
+# ─── 9. R1：三个脚本只保留数据准备，不再各带一份原子写实现 ────────────────
+
+
+@pytest.mark.parametrize("name", MODULE_NAMES)
+def test_scripts_delegate_to_single_shared_atomic_implementation(name: str) -> None:
+    module = _load_module(name)
+    tree = ast.parse(Path(module.__file__).read_text(encoding="utf-8"))
+    defined = {
+        node.name for node in tree.body if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef))
+    }
+    assert not (defined & DUPLICATED_HELPERS), (
+        f"{name}: 仍有第二份原子写实现 {sorted(defined & DUPLICATED_HELPERS)}"
+    )
+    assert {"_prepare", "_dry_run"} <= defined, f"{name}: 数据准备与 summary 形状应由脚本保留"
+    imported = {
+        alias.name
+        for node in ast.walk(tree)
+        if isinstance(node, ast.ImportFrom)
+        for alias in node.names
+    }
+    assert "csmar_atomic" in imported, f"{name}: 必须复用共享存储核心"
+    main = next(node for node in tree.body if isinstance(node, ast.FunctionDef) and node.name == "main")
+    called = {_call_name(node) for node in ast.walk(main) if isinstance(node, ast.Call)}
+    assert "csmar_atomic.execute_atomic_write" in called
+    assert not any(
+        _call_name(node).rsplit(".", 1)[-1] == "transaction"
+        for node in ast.walk(tree)
+        if isinstance(node, ast.Call)
+    ), f"{name}: 事务边界必须只在共享核心里"
+
+
+# ─── 10. 三脚本各自的 --only 参数语义不退化 ─────────────────────────────
+
+
+@pytest.mark.parametrize("name", ["import_csmar_indicator_supplement", "import_csmar_tables_full"])
+def test_only_parameter_narrows_plan_and_rejects_unknown(
+    name: str, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    case = _case_for(name)
+    _write_source_tree(case, tmp_path / "package")
+    monkeypatch.setattr(case.module, "PACKAGE_DIR", tmp_path / "package")
+
+    def forbidden(*_args, **_kwargs):
+        raise AssertionError("--only dry-run 不得构造 store / 初始化 schema")
+
+    monkeypatch.setattr(case.module, "DuckDBStore", forbidden)
+    monkeypatch.setattr(case.module, "init_duckdb_schema", forbidden)
+    monkeypatch.setattr(case.module, "require_formal_maintenance_paths", forbidden)
+    captured: dict = {}
+    monkeypatch.setattr(
+        case.module, "_dry_run",
+        lambda plans: captured.setdefault("tables", [plan.table for plan in plans]),
+    )
+
+    monkeypatch.setattr(sys, "argv", ["import_csmar.py", "--only", case.table])
+    case.module.main()
+    assert captured["tables"] == [case.table]
+
+    monkeypatch.setattr(sys, "argv", ["import_csmar.py", "--only", "csmar_not_planned"])
+    with pytest.raises(SystemExit) as excinfo:
+        case.module.main()
+    assert excinfo.value.code == 2
+

@@ -8,6 +8,19 @@
 配置驱动：新增一张表只需在 SPECS 里加一条（表名 / .dta 相对路径 / 字段映射），
 不需要改流程代码。
 
+写库纪律（2026-12-13，reports/211 I3c）
+------------------------------------
+- 默认 dry-run 只读源文件与计划：不构造 DuckDBStore、不执行 init_duckdb_schema，
+  dry-run 永远不产生任何 DDL/DML；
+- --yes 才写库：exclusive_update 内先做 schema 初始化与冷库视图护栏，然后交给
+  ``app/core/storage/csmar_atomic.execute_atomic_write``（唯一实现）：备份
+  （可读校验 + 行数 == 写前）与所有表的 DELETE/INSERT/fetch_batch 都在同一个
+  duck.transaction() 里 —— 多表时后面的表失败，前面的表一起回滚；
+- 写入前后按事实校验：after_total == before_total - before_source + len(data)，
+  fetch_batch 回读的 row_count/source 必须等于实际写入值；
+- 删除只删 source='csmar'，其他来源行必须原样保留；
+- 空表 / 空 report_date / 重复主键 / 目标表缺列 / 计划外表名一律在 DELETE 前拒绝。
+
 域纪律
 ------
 这些域**不进筛选界面**：数据截止 2025-03-31，且部分字段与自算指标语义重叠
@@ -38,12 +51,14 @@ if str(PROJECT_ROOT) not in sys.path:
 
 import pandas as pd  # noqa: E402
 
+from app.core.storage import csmar_atomic  # noqa: E402
 from app.core.storage.cold_archive_guard import guard_writable_or_exit  # noqa: E402
 from app.core.storage.duckdb_store import DuckDBStore  # noqa: E402
 from app.core.storage.path_policy import (  # noqa: E402
     PathIsolationError,
     require_formal_maintenance_paths,
 )
+from app.core.storage.schema import init_duckdb_schema  # noqa: E402
 from app.core.storage.update_lock import any_write_lock_active, exclusive_update  # noqa: E402
 
 logging.basicConfig(level=logging.INFO, format="%(asctime)s [%(levelname)s] %(message)s", datefmt="%H:%M:%S")
@@ -51,6 +66,7 @@ logger = logging.getLogger(__name__)
 
 PACKAGE_DIR = PROJECT_ROOT / "额外资料" / "C17 a股上市公司财务数据合集（90-25年）" / "原始数据（dta格式）"
 SOURCE = "csmar"
+ADAPTER_VERSION = "csmar-c17-supplement"
 
 # ─── 配置：新增表只需加一条 ────────────────────────────────────────
 SPECS: list[dict] = [
@@ -93,6 +109,9 @@ SPECS: list[dict] = [
     },
 ]
 
+#: 只允许写这些计划内的表名（--only 也只能收窄到这里）。
+KNOWN_TABLES = frozenset(spec["table"] for spec in SPECS)
+
 
 def _load(spec: dict) -> tuple[pd.DataFrame, str]:
     path = PACKAGE_DIR / spec["file"]
@@ -100,7 +119,7 @@ def _load(spec: dict) -> tuple[pd.DataFrame, str]:
         raise FileNotFoundError(f"找不到 CSMAR 源文件: {path}")
     cols = ["Stkcd", "Accper", *spec["map"]]
     df = pd.read_stata(path, columns=cols, convert_categoricals=False)
-    df["stock_code"] = df["Stkcd"].astype(str).str.strip().str.replace(r"\.0$", "", regex=True).str.zfill(6)
+    df["stock_code"] = df["Stkcd"].astype(str).str.strip().str.replace(r"[.]0$", "", regex=True).str.zfill(6)
     df["report_date"] = pd.to_datetime(df["Accper"], errors="coerce").dt.date
     df = df.dropna(subset=["report_date"])
     df = df.rename(columns=spec["map"])
@@ -115,11 +134,49 @@ def _load(spec: dict) -> tuple[pd.DataFrame, str]:
     return df, digest
 
 
+def _prepare(spec: dict) -> csmar_atomic.TablePlan:
+    """读源文件 → 共享核心认的唯一计划形状（表名 / 字段 / 数据 / digest）。"""
+    df, digest = _load(spec)
+    return csmar_atomic.TablePlan(
+        table=spec["table"], fields=tuple(spec["map"].values()), frame=df, digest=digest
+    )
+
+
+def _dry_run(plans: list[csmar_atomic.TablePlan]) -> dict:
+    planned = {}
+    for plan in plans:
+        entry = csmar_atomic.plan_preview(plan)
+        coverage = {column: int(plan.frame[column].notna().sum()) for column in plan.fields}
+        entry["non_null"] = coverage
+        planned[plan.table] = entry
+        logger.info("[DRY RUN] %s 计划写入 %d 行 / %d 列，各列非空: %s",
+                    plan.table, entry["rows"], entry["columns"],
+                    json.dumps(coverage, ensure_ascii=False))
+    logger.info("[DRY RUN] 共 %d 张表；未连接数据库、未执行任何 DDL/DML", len(planned))
+    return planned
+
+
 def main() -> None:
     ap = argparse.ArgumentParser(description="导入 CSMAR 指标补充域")
     ap.add_argument("--yes", action="store_true")
     ap.add_argument("--only", default="", help="只导入指定表名，逗号分隔")
     args = ap.parse_args()
+
+    wanted = {t.strip() for t in args.only.split(",") if t.strip()} or None
+    if wanted is not None:
+        unknown = sorted(wanted - KNOWN_TABLES)
+        if unknown:
+            logger.error("--only 含计划外表名（拒绝执行）: %s", unknown)
+            raise SystemExit(2)
+    specs = [s for s in SPECS if wanted is None or s["table"] in wanted]
+    if not specs:
+        logger.error("没有匹配的配置：%s", args.only)
+        raise SystemExit(2)
+
+    prepared = [_prepare(spec) for spec in specs]
+    if not args.yes:
+        _dry_run(prepared)
+        return
 
     try:
         paths = require_formal_maintenance_paths()
@@ -130,59 +187,23 @@ def main() -> None:
         raise SystemExit(3)
 
     duck = DuckDBStore(paths=paths)
-    from app.core.storage.schema import init_duckdb_schema
-    init_duckdb_schema(duck)
-
-    wanted = {t.strip() for t in args.only.split(",") if t.strip()} or None
-    specs = [s for s in SPECS if wanted is None or s["table"] in wanted]
-    if not specs:
-        logger.error("没有匹配的配置：%s", args.only)
-        raise SystemExit(2)
-
-    loaded = [(spec, *_load(spec)) for spec in specs]
-    if not args.yes:
-        for spec, df, _ in loaded:
-            cov = {c: int(df[c].notna().sum()) for c in spec["map"].values()}
-            logger.info("[DRY RUN] %s 各列非空: %s", spec["table"], json.dumps(cov, ensure_ascii=False))
-        return
-
-    guard_writable_or_exit(duck, [spec["table"] for spec, _, _ in loaded], logger=logger)
     backup = PROJECT_ROOT / ".planning" / f"maintenance-backup-csmar-ind-{datetime.now():%Y%m%d_%H%M%S}"
-    backup.mkdir(parents=True, exist_ok=True)
     fetched_at = datetime.now(UTC).replace(tzinfo=None)
     batch_id = uuid.uuid4().hex
 
-    with duck.write_connection() as conn:
-        for spec, _, _ in loaded:
-            target = str(backup / f"{spec['table']}.parquet").replace("'", "''")
-            conn.execute(f"COPY {spec['table']} TO '{target}' (FORMAT PARQUET)")
-    logger.info("[BACKUP] %s", backup)
-
-    summary = {}
-    with exclusive_update(paths.duckdb_path), duck.write_connection() as conn:
-        for spec, df, digest in loaded:
-            cols = ["stock_code", "report_date", *spec["map"].values()]
-            data = df[cols].copy()
-            data["report_date"] = pd.to_datetime(data["report_date"])
-            data["source"] = SOURCE
-            data["fetch_time"] = fetched_at
-            data["batch_id"] = batch_id
-            view = f"_sup_{spec['table'][:20]}"
-            conn.register(view, data)
-            try:
-                conn.execute(f"DELETE FROM {spec['table']} WHERE source = '{SOURCE}'")
-                conn.execute(f"INSERT INTO {spec['table']} BY NAME SELECT * FROM {view}")
-            finally:
-                conn.unregister(view)
-            summary[spec["table"]] = len(data)
-            conn.execute(
-                """INSERT INTO fetch_batch (batch_id, data_type, source, adapter_version, fetch_time,
-                   raw_response_hash, row_count, report_date_range, confidence)
-                   VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)""",
-                [f"{batch_id}-{spec['table'][:16]}", spec["table"], SOURCE, "csmar-c17-supplement",
-                 fetched_at, digest[:32], len(data),
-                 f"{data['report_date'].min().date()}~{data['report_date'].max().date()}", "strict"],
-            )
+    with exclusive_update(paths.duckdb_path):
+        init_duckdb_schema(duck)
+        guard_writable_or_exit(duck, [plan.table for plan in prepared], logger=logger)
+        summary = csmar_atomic.execute_atomic_write(
+            duck,
+            prepared,
+            known_tables=KNOWN_TABLES,
+            backup_root=backup,
+            fetched_at=fetched_at,
+            batch_id=batch_id,
+            adapter_version=ADAPTER_VERSION,
+            log=logger,
+        )
 
     evidence = {
         "task": "导入 CSMAR 指标补充域",
@@ -193,7 +214,7 @@ def main() -> None:
     ev_dir.mkdir(parents=True, exist_ok=True)
     ev_path = ev_dir / f"r12_csmar_supplement_{datetime.now():%Y%m%d_%H%M%S}.json"
     ev_path.write_text(json.dumps(evidence, ensure_ascii=False, indent=1), encoding="utf-8")
-    logger.info("写库完成 %s；证据: %s", summary, ev_path)
+    logger.info("写库完成 %s；备份: %s；证据: %s", summary, backup, ev_path)
 
 
 if __name__ == "__main__":
