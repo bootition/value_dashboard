@@ -37,9 +37,17 @@
 - **默认 dry-run**：只读、只算、只打印证据，不写库、不落备份；
 - **`--yes` 才写**：写前 `any_write_lock_active` 探锁（有写者 → 立即 `[ABORT]` 退出码 3，**不排队**），
   写窗用 `exclusive_update` 单写者串行（拿不到锁 → 跳过退出，绝不死等）；
-- **写前备份**：`stock_beta` 整表 `COPY ... (FORMAT PARQUET)` 到
-  `.planning/maintenance-backup-stock-beta-<ts>/`（`--backup-dir` 可覆盖）；
-- **批量写入**：pandas `register` + **单条** `INSERT ... SELECT ... ON CONFLICT`（D19/D36，禁 `executemany`）；
+- **写前备份 + 行数对账**：`stock_beta` 整表 `COPY ... (FORMAT PARQUET)` 到
+  `.planning/maintenance-backup-stock-beta-<ts>/`（`--backup-dir` 可覆盖）；备份文件
+  **读回 parquet 行数**与表内行数比对，写事务内再用该行数复核 before（不一致 → 中止）；
+- **单事务写入**：pandas `register` + **单条** `INSERT ... SELECT ... ON CONFLICT`（D19/D36，
+  禁 `executemany`）；清理与 upsert 在**同一个** `duck.transaction()` 里（先 register frame
+  再删；任一步失败连清理一起回滚），提交成功才算写完；
+- **清理范围＝本批键**：`--purge-other-benchmarks` 只删「本次 frame 的
+  (stock_code, report_date, window_days) 键内、benchmark 与本次不同」的旧行；
+  本批之外的任何行（别的股票 / 报告期 / 窗口 / 基准）一律不动，空 frame 不删任何行；
+- **计数即事实**：`inserted` / `updated` / `purged_other_benchmarks` 来自真实 SQL 计数，
+  不用 `after - before` 冒充 insert 数；事务内闭环 `before - purged + inserted == after`；
 - **逐股隔离（R6）**：单只算炸只跳过该只并计数，绝不整批失败、绝不把 NULL 伪造成 0；
 - **不建表/不改 schema**：`stock_beta` 由 `app/core/storage/schema.py`（v48）负责，本脚本只写行。
 
@@ -54,7 +62,7 @@
     # 3) 真写（显式确认；写锁被占则跳过退出）
     .venv/Scripts/python.exe scripts/compute_stock_beta.py --yes
 
-    # 4) 换基准重跑时清掉旧基准行（每(股,报告期,窗口)只留一行）
+    # 4) 换基准重跑时清掉本批键内的旧基准行（本批之外的哨兵行不动）
     .venv/Scripts/python.exe scripts/compute_stock_beta.py --yes --purge-other-benchmarks
 
     # 5) 写后交叉验证（独立重算 vs 表内值，误差 < 1e-6 才算过）
@@ -516,6 +524,35 @@ ON CONFLICT (stock_code, report_date, benchmark, window_days) DO UPDATE SET
     batch_id   = excluded.batch_id
 """
 
+KEY_COLUMNS = ("stock_code", "report_date", "benchmark", "window_days")
+
+# 清理范围 = 本次 frame 覆盖的 (stock_code, report_date, window_days) 键。
+# 旧实现 `DELETE FROM stock_beta WHERE benchmark <> ?` 是全表清场：本批之外的
+# 其它股票 / 报告期 / 窗口 / 基准行会被一起删掉（2026-12-13 独立 SQL 核查 task-40）。
+PURGE_OTHER_SQL = f"""
+DELETE FROM {TABLE}
+WHERE benchmark <> ?
+  AND EXISTS (
+      SELECT 1 FROM _beta_rows AS batch
+      WHERE batch.stock_code = {TABLE}.stock_code
+        AND batch.report_date = {TABLE}.report_date
+        AND batch.window_days = {TABLE}.window_days
+  )
+RETURNING 1
+"""
+
+# upsert 会命中的既有行（主键全匹配）→ 真实 update 数；inserted = len(frame) - updated。
+MATCHED_EXISTING_SQL = f"""
+SELECT COUNT(*) FROM {TABLE}
+WHERE EXISTS (
+    SELECT 1 FROM _beta_rows AS batch
+    WHERE batch.stock_code = {TABLE}.stock_code
+      AND batch.report_date = {TABLE}.report_date
+      AND batch.benchmark = {TABLE}.benchmark
+      AND batch.window_days = {TABLE}.window_days
+)
+"""
+
 
 def _to_frame(rows: list[dict[str, Any]]) -> pd.DataFrame:
     frame = pd.DataFrame(rows, columns=WRITE_COLUMNS)
@@ -526,37 +563,105 @@ def _to_frame(rows: list[dict[str, Any]]) -> pd.DataFrame:
     return frame
 
 
+def _validate_beta_frame(frame: pd.DataFrame, keep_benchmark: str | None) -> None:
+    """把必然失败的 frame 挡在 DELETE 之前（否则清理已执行、插入再报错）。"""
+    if frame.empty:
+        return
+    key = list(KEY_COLUMNS)
+    if bool(frame[key].isnull().any().any()):
+        raise ValueError("frame 主键含空值，拒绝写入（先修数据再写库）")
+    duplicated = int(frame.duplicated(subset=key).sum())
+    if duplicated:
+        raise ValueError(f"frame 主键重复 {duplicated} 行，拒绝写入（ON CONFLICT 语义不可靠）")
+    if keep_benchmark is not None:
+        stray = sorted(set(frame["benchmark"].astype(str)) - {keep_benchmark})
+        if stray:
+            raise ValueError(
+                f"frame 含非本次基准 {stray}，拒绝写入：清理与 upsert 只处理 {keep_benchmark}"
+            )
+
+
 def write_rows(
-    duck: DuckDBStore, rows: list[dict[str, Any]], *, purge_other: bool = False,
+    duck: DuckDBStore,
+    rows: list[dict[str, Any]],
+    *,
+    purge_other: bool = False,
     keep_benchmark: str | None = None,
+    backup_rows: int | None = None,
 ) -> dict[str, Any]:
-    """单事务：可选清掉别的 benchmark 旧行 → upsert 本次行（D19/D36 向量化范式）。"""
+    """单事务：清理本批键内异基准旧行 → upsert 本次行（D19/D36 向量化范式）。
+
+    清理范围严格限定在本次 frame 覆盖的 ``(stock_code, report_date, window_days)``
+    键内、且 ``benchmark`` 不是 ``keep_benchmark`` 的旧行；frame 之外的哨兵行不动。
+    写锁由调用方（main 的 ``exclusive_update``）负责；本函数只用
+    ``duck.transaction()`` 保证 DELETE 与 INSERT 同进同退。
+    """
+    if purge_other and not keep_benchmark:
+        raise ValueError("purge_other=True 必须同时给出 keep_benchmark")
     frame = _to_frame(rows)
-    with duck.write_connection() as conn:
+    _validate_beta_frame(frame, keep_benchmark)
+
+    with duck.transaction() as conn:
         before = int(conn.execute(f"SELECT COUNT(*) FROM {TABLE}").fetchone()[0])
+        if backup_rows is not None and int(backup_rows) != before:
+            # 备份与写入对账：写前表行数必须等于备份读回行数，否则整体中止（一行不删）。
+            raise RuntimeError(
+                f"备份/写入对账失败：备份 {int(backup_rows)} 行，写前 {before} 行；拒绝写入"
+            )
         purged = 0
-        if purge_other and keep_benchmark:
-            purged = int(conn.execute(
-                f"SELECT COUNT(*) FROM {TABLE} WHERE benchmark <> ?", [keep_benchmark],
-            ).fetchone()[0])
-            conn.execute(f"DELETE FROM {TABLE} WHERE benchmark <> ?", [keep_benchmark])
-        conn.register("_beta_rows", frame)
-        try:
-            conn.execute(UPSERT_SQL)
-        finally:
-            conn.unregister("_beta_rows")
+        updated = 0
+        inserted = 0
+        if frame.empty:
+            logger.info("[WRITE] 本次 frame 为空：不清理、不 upsert（避免把表删空）")
+        else:
+            conn.register("_beta_rows", frame)
+            try:
+                if purge_other:
+                    # RETURNING 1 的行数 = 真实删除行数（不是另写一条 COUNT 谓词）。
+                    purged = len(
+                        conn.execute(PURGE_OTHER_SQL, [keep_benchmark]).fetchall()
+                    )
+                updated = int(conn.execute(MATCHED_EXISTING_SQL).fetchone()[0])
+                conn.execute(UPSERT_SQL)
+            finally:
+                conn.unregister("_beta_rows")
+            inserted = len(frame) - updated
         after = int(conn.execute(f"SELECT COUNT(*) FROM {TABLE}").fetchone()[0])
-    return {"before": before, "after": after, "upserted": len(frame),
-            "inserted": after - before, "purged_other_benchmarks": purged}
+        if after != before - purged + inserted:
+            raise RuntimeError(
+                f"写入对账失败：before {before} - purged {purged} + inserted {inserted}"
+                f" != after {after}；已回滚"
+            )
+    return {
+        "before": before,
+        "after": after,
+        "upserted": int(len(frame)),
+        "inserted": inserted,
+        "updated": updated,
+        "purged_other_benchmarks": purged,
+        "backup_rows": None if backup_rows is None else int(backup_rows),
+    }
 
 
-def backup_table(duck: DuckDBStore, backup_dir: Path) -> Path:
+def backup_table(duck: DuckDBStore, backup_dir: Path) -> dict[str, Any]:
+    """整表备份到 parquet，并把备份读回与表行数对账（备份≠表即中止写入）。"""
     backup_dir.mkdir(parents=True, exist_ok=True)
-    target = str(backup_dir / f"{TABLE}.parquet").replace("'", "''")
-    with duck.write_connection() as conn:
-        conn.execute(f"COPY {TABLE} TO '{target}' (FORMAT PARQUET)")
-    logger.info("[BACKUP] %s → %s", TABLE, target)
-    return backup_dir / f"{TABLE}.parquet"
+    target_path = backup_dir / f"{TABLE}.parquet"
+    quoted = str(target_path).replace("'", "''")
+    with duck.transaction() as conn:
+        source_rows = int(conn.execute(f"SELECT COUNT(*) FROM {TABLE}").fetchone()[0])
+        conn.execute(f"COPY {TABLE} TO '{quoted}' (FORMAT PARQUET)")
+        parquet_rows = int(
+            conn.execute(
+                "SELECT COUNT(*) FROM read_parquet(?)", [str(target_path)]
+            ).fetchone()[0]
+        )
+        if parquet_rows != source_rows:
+            raise RuntimeError(
+                f"备份对账失败：表内 {source_rows} 行，parquet 读回 {parquet_rows} 行；中止写入"
+            )
+    logger.info("[BACKUP] %s → %s（%d 行，已读回对账）", TABLE, target_path, source_rows)
+    return {"path": str(target_path), "rows": source_rows, "parquet_rows": parquet_rows}
 
 
 # --------------------------------------------------------------------------- #
@@ -659,7 +764,8 @@ def _parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     parser.add_argument("--benchmark", default="auto", choices=["auto", "hs300", "capw", "ew"],
                         help="auto=有密集沪深300日线就用，否则市值加权代理，再否则全市场等权")
     parser.add_argument("--purge-other-benchmarks", action="store_true",
-                        help="写入时删除 benchmark 与本次不同的旧行（每(股,报告期,窗口)只留一行）")
+                        help="写入时只删本批 (股,报告期,窗口) 键内、benchmark 与本次不同的旧行；"
+                             "本批之外的哨兵行不动")
     parser.add_argument("--anchor", default="latest", choices=["latest", "report_date"],
                         help="窗口右端：latest=该股最后 N 个可比收益（默认）；report_date=钉在报告期")
     parser.add_argument("--verify", default="", help="写后交叉验证的股票代码（逗号分隔）")
@@ -706,7 +812,7 @@ def main(argv: list[str] | None = None) -> int:
     summary = summarize(rows, stats)
 
     write_report: dict[str, Any] | None = None
-    backup_path: Path | None = None
+    backup_info: dict[str, Any] | None = None
     if write and rows:
         backup_dir = (
             Path(args.backup_dir) if args.backup_dir
@@ -715,20 +821,25 @@ def main(argv: list[str] | None = None) -> int:
         try:
             with exclusive_update(paths.duckdb_path):
                 try:
-                    backup_path = backup_table(duck, backup_dir)
+                    backup_info = backup_table(duck, backup_dir)
                 except Exception as error:  # noqa: BLE001 - 备份失败必须中止写入
                     print(f"[ABORT] 写前备份失败，已中止：{error}", file=sys.stderr)
                     return 5
-                write_report = write_rows(
-                    duck, rows,
-                    purge_other=bool(args.purge_other_benchmarks),
-                    keep_benchmark=benchmark["code"],
-                )
+                try:
+                    write_report = write_rows(
+                        duck, rows,
+                        purge_other=bool(args.purge_other_benchmarks),
+                        keep_benchmark=benchmark["code"],
+                        backup_rows=backup_info["rows"],
+                    )
+                except Exception as error:  # noqa: BLE001 - 写事务失败=清理与 upsert 整体回滚
+                    print(f"[ABORT] 写库失败（清理与 upsert 已整体回滚）：{error}", file=sys.stderr)
+                    return 6
         except UpdateLockError:
             print("[SKIP] 写锁被其它进程持有，按要求跳过退出（不排队、不死等）。", file=sys.stderr)
             return 3
         summary["written"] = write_report
-        summary["backup_path"] = str(backup_path)
+        summary["backup_path"] = backup_info["path"]
 
     verification: dict[str, Any] | None = None
     if verify_list:
@@ -778,9 +889,11 @@ def main(argv: list[str] | None = None) -> int:
     if stats["skipped_short_codes"]:
         print(f"  n_obs 不足样本(≤20): {stats['skipped_short_codes']}")
     if write_report:
-        print(f"[WRITE] upsert {write_report['upserted']} 行  before {write_report['before']}"
-              f" → after {write_report['after']}（新增 {write_report['inserted']}，"
-              f"清理异基准旧行 {write_report['purged_other_benchmarks']}）  备份 {backup_path}")
+        print(f"[WRITE] upsert {write_report['upserted']} 行（更新 {write_report['updated']}，"
+              f"新增 {write_report['inserted']}）；清理本批键内异基准旧行 "
+              f"{write_report['purged_other_benchmarks']} 行；before {write_report['before']}"
+              f" → after {write_report['after']}；备份 {summary['backup_path']}"
+              f"（{write_report['backup_rows']} 行，已读回对账）")
     elif not write:
         print("[DRY RUN] 未写库；确认无误后加 --yes。")
     if verification:
