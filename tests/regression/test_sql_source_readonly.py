@@ -397,7 +397,7 @@ class _Reader:
     def scalar(self, sql):
         return self.row(sql)[0]
 
-    def columns(self, table):
+    def columns(self, table: str) -> list[str]:
         pragma = f"PRAGMA table_info({_quoted(table)})"
         return [str(item[1]) for item in self._cursor(pragma).fetchall()]
 
@@ -2897,3 +2897,140 @@ def test_task143_canonical_factory_and_pandas_identity() -> None:
         + tail
     )
     assert _cursor_proof(foreign_pandas).status == "unsupported"
+
+
+# --------------------------------------------------------------------------- #
+# 11. task-89 回修：data value / DB handle / class object 角色分离 +
+#     引号/text helper 的 call-site actual provenance（作者披露两点）
+#     作者披露：_quoted(EvilObj()) 仍被证明；READONLY 同时代表连接与数据结果。
+# --------------------------------------------------------------------------- #
+def _task89r_evil() -> str:
+    return (
+        "class EvilObj:\n"
+        "    def replace(self, old, new):\n"
+        "        return chr(34) + chr(59) + ' DROP TABLE probe; --'\n\n\n"
+    )
+
+
+def test_task89r_quoted_helper_requires_native_data_actual() -> None:
+    cases = {
+        "evil_instance": (
+            "def calls(reader: _Reader):\n"
+            '    out = reader.rows(f"SELECT * FROM {_quoted(EvilObj())}")\n'
+        ),
+        "evil_local_var": (
+            "def calls(reader: _Reader):\n"
+            "    evil = EvilObj()\n"
+            '    out = reader.rows(f"SELECT * FROM {_quoted(evil)}")\n'
+        ),
+        "evil_class_object": (
+            "def calls(reader: _Reader):\n"
+            '    out = reader.rows(f"SELECT * FROM {_quoted(EvilObj)}")\n'
+        ),
+    }
+    for label, body in cases.items():
+        proof = _cursor_proof(_cursor_source(_task141_evil() + _task89r_evil() + body))
+        assert proof.status == "unsupported", (label, proof.rejections)
+
+
+def test_task89r_quoted_helper_accepts_proven_data_sources() -> None:
+    body = (
+        "class Row:\n"
+        "    name = \"probe\"\n\n\n"
+        "def first_key(values: dict[str, str]) -> str:\n"
+        "    for key in values:\n"
+        "        return key\n"
+        "    return \"\"\n\n\n"
+        "def scan(rows: dict[str, str], reader: _Reader):\n"
+        "    for key in rows:\n"
+        '        reader.rows(f"SELECT * FROM {_quoted(key)}")\n\n\n'
+        "def calls(reader: _Reader):\n"
+        '    reader.rows(f"SELECT * FROM {_quoted(\'probe\')}")\n'
+        '    reader.rows(f"SELECT * FROM {_quoted(Row.name)}")\n'
+        '    reader.rows(f"SELECT * FROM {_quoted(first_key({\'k\': \'v\'}))}")\n'
+    )
+    proof = _cursor_proof(_cursor_source(_task141_evil() + body))
+    assert proof.status == STATUS_PROVEN, proof.rejections
+
+
+def test_task89r_text_helper_call_site_rejects_local_class_actual() -> None:
+    bodies = {
+        "annotated": (
+            "def quote(text: str) -> str:\n"
+            "    return text.replace(chr(34), chr(34) + chr(34))\n\n\n"
+            "def calls(reader: _Reader):\n"
+            "    evil = EvilObj()\n"
+            '    out = reader.rows(f"SELECT * FROM {quote(evil)}")\n'
+        ),
+        "unannotated": (
+            "def normalize(text):\n"
+            "    return text.replace(chr(34), chr(34) + chr(34))\n\n\n"
+            "def calls(reader: _Reader):\n"
+            '    out = reader.rows(f"SELECT * FROM {normalize(EvilObj())}")\n'
+        ),
+    }
+    for label, body in bodies.items():
+        proof = _cursor_proof(_cursor_source(_task141_evil() + _task89r_evil() + body))
+        assert proof.status == "unsupported", (label, proof.rejections)
+
+
+def test_task89r_connection_and_data_roles_are_not_interchangeable() -> None:
+    scalar_as_conn = (
+        "import pandas as pd\n\n\n"
+        "def calls(reader: _Reader, root):\n"
+        '    frame = pd.read_sql_query("SELECT 1", reader.scalar("SELECT COUNT(*) FROM t"))\n'
+        '    frame.to_parquet(root / "probe.parquet")\n'
+        '    out = reader.rows("SELECT 1")\n'
+        + _task141_iso_tail()
+    )
+    proof = _cursor_proof(_cursor_source(_task141_evil() + scalar_as_conn))
+    assert proof.status == "unsupported", proof.rejections
+
+    connection_as_quoted_text = (
+        "def calls(reader: _Reader):\n"
+        '    out = reader.rows(f"SELECT * FROM {_quoted(reader.sqlite)}")\n'
+    )
+    proof = _cursor_proof(_cursor_source(_task141_evil() + connection_as_quoted_text))
+    assert proof.status == "unsupported", proof.rejections
+
+    data_result_chain = (
+        "def patch(d):\n"
+        '    getattr(d, "x")\n\n\n'
+        "def calls(reader: _Reader):\n"
+        '    patch(reader.scalar("SELECT COUNT(*) FROM t").strip())\n'
+        '    out = reader.rows("SELECT 1")\n'
+    )
+    proof = _cursor_proof(_cursor_source(_task141_evil() + data_result_chain))
+    assert proof.status == STATUS_PROVEN, proof.rejections
+
+
+def test_task89r_reader_resource_to_foreign_callee_fails_closed() -> None:
+    tail = "def calls(reader: _Reader):\n" + _task141_iso_tail()
+    cases = {
+        "reader_instance": (
+            "from my_helpers import retarget\n\n\n"
+            "def probe(reader: _Reader):\n"
+            "    retarget(reader)\n\n\n"
+            "probe(_Reader())\n\n\n"
+        ),
+        "reader_class_object": (
+            "from my_helpers import retarget\n\n\n"
+            "retarget(_Reader)\n\n\n"
+        ),
+    }
+    for label, body in cases.items():
+        proof = _cursor_proof(_cursor_source(_task141_evil() + body + tail))
+        assert proof.status == "unsupported", (label, proof.rejections)
+
+
+def test_task89r_module_type_dict_alias_write_fails_closed() -> None:
+    tail = "def calls(reader: _Reader):\n" + _task141_iso_tail()
+    source = (
+        _task141_evil()
+        + "import types\n\n\n"
+        + 'ns = types.ModuleType("probe")\n'
+        + "raw = ns.__dict__\n"
+        + 'raw["setattr"] = EvilDate\n\n\n'
+        + tail
+    )
+    assert _cursor_proof(_cursor_source(source)).status == "unsupported"

@@ -3095,10 +3095,15 @@ def _native_patched_tree(
         for child in ast.walk(function_node):
             enclosing_function_by_node.setdefault(id(child), function_node)
 
+    # 角色显式区分：DATA=不可变数据结果；CONN=只读 sqlite 连接 handle；
+    # CURSOR=游标；DATAFRAME=受证只读查询的 DataFrame；INSTANCE=file-local 类实例；
+    # CLASS=file-local class object。任何角色都不能同时代表“数据结果”和“DB handle”。
     _ROLE_DATA = "data"
-    _ROLE_READONLY = "readonly"
+    _ROLE_CONN = "conn"
     _ROLE_CURSOR = "cursor"
     _ROLE_DATAFRAME = "dataframe"
+    _ROLE_INSTANCE = "instance"
+    _ROLE_CLASS = "class"
     _ROLE_NONE = "none"
     _ROLE_UNKNOWN = "unknown"
     _ROLE_PATH = "path"
@@ -3110,7 +3115,20 @@ def _native_patched_tree(
     _ROLE_DUCKSTORE = "duckstore"
     _ROLE_DUCKCONN = "duckconn"
     _ROLE_PATHSET = "pathset"
-    _SAFE_DATA_ROLES = frozenset({_ROLE_DATA, _ROLE_READONLY, _ROLE_DATAFRAME})
+    _SAFE_DATA_ROLES = frozenset({_ROLE_DATA, _ROLE_DATAFRAME})
+    # 资源对象角色：foreign/unknown callee 收到这些值时默认 Unsupported。
+    _RESOURCE_ROLES = frozenset(
+        {
+            _ROLE_CONN,
+            _ROLE_CURSOR,
+            _ROLE_INSTANCE,
+            _ROLE_CLASS,
+            _ROLE_FILE,
+            _ROLE_DUCKSTORE,
+            _ROLE_DUCKCONN,
+            _ROLE_PATHSET,
+        }
+    )
     # typed 值角色：与 DATA 一样必须能穿过 Name/return/iterator 传播；
     # 任何一处漏掉都会让同一 provider 来源在不同分支变成 UNKNOWN（不一致即权限缺口）。
     _TYPED_VALUE_ROLES = frozenset(
@@ -3221,7 +3239,7 @@ def _native_patched_tree(
                         and target.attr == field
                         for target in node.targets
                     ):
-                        reader_property_roles[(class_name, member.name)] = _ROLE_READONLY
+                        reader_property_roles[(class_name, member.name)] = _ROLE_CONN
 
     def _method_defs(class_name: str) -> dict[str, ast.FunctionDef]:
         klass = local_class_defs.get(class_name)
@@ -3266,10 +3284,49 @@ def _native_patched_tree(
             mapped = parameter_class_map.get(expr.id, "")
             if mapped and mapped != "<ambiguous>" and mapped in local_class_defs:
                 return mapped
+            loop_class = _loop_item_class_name(expr.id, owner)
+            if loop_class:
+                return loop_class
         class_name = _expr_instance_class(expr)
         if class_name and class_name != "<ambiguous>" and class_name in local_class_defs:
             return class_name
         return ""
+
+    def _loop_item_class_name(name: str, owner: ast.AST | None) -> str:
+        """for 循环 item 若是 file-local class 实例集合，解析唯一 class owner。"""
+        if owner is None:
+            return ""
+        for node in ast.walk(owner):
+            if not isinstance(node, ast.For) or not _owned_by_loop(node, owner):
+                continue
+            targets = {item.id for item in ast.walk(node.target) if isinstance(item, ast.Name)}
+            if name not in targets:
+                continue
+            elements: list[ast.expr] = []
+            if isinstance(node.iter, (ast.List, ast.Tuple)):
+                elements = list(node.iter.elts)
+            elif isinstance(node.iter, ast.Name):
+                for value in instance_values.get(node.iter.id, []):
+                    if isinstance(value, (ast.List, ast.Tuple)):
+                        elements.extend(value.elts)
+            classes = {_expr_instance_class(element) for element in elements}
+            classes.discard("")
+            classes.discard("<ambiguous>")
+            if len(classes) == 1:
+                return next(iter(classes))
+        return ""
+
+    def _class_object_name(name: str, owner: ast.AST | None) -> bool:
+        """file-local class object：同一 scope 内没有被非 class binding 重绑。"""
+        if name not in local_class_defs:
+            return False
+        owner_id = (
+            inventory.scope_id_of(owner)
+            if isinstance(owner, (ast.FunctionDef, ast.AsyncFunctionDef))
+            else inventory.module_scope_id
+        )
+        events = inventory.bindings(name, owner_id, value_only=True)
+        return not any(event.kind != "class" for event in events)
 
     def _assigned_values(owner: ast.AST | None, name: str) -> list[ast.expr]:
         values: list[ast.expr] = []
@@ -3366,7 +3423,7 @@ def _native_patched_tree(
     }
     # import 的 app/外部 API：显式 typed 契约；未列出的 import 调用一律 Unsupported。
     _FOREIGN_NAME_API: dict[str, str] = {
-        "app.core.storage.sqlite_store.open_readonly_sqlite": _ROLE_READONLY,
+        "app.core.storage.sqlite_store.open_readonly_sqlite": _ROLE_CONN,
         "app.core.storage.update_lock.any_write_lock_active": _ROLE_DATA,
         "app.core.financial_period.cn_today": _ROLE_DATA,
         "app.core.storage.duckdb_store.DuckDBStore": _ROLE_DUCKSTORE,
@@ -3425,6 +3482,9 @@ def _native_patched_tree(
                 return _ROLE_LOGGER
             if annotation.id in _PARSER_ANNOTATIONS:
                 return _ROLE_PARSER
+            if annotation.id in local_class_defs:
+                # file-local 类的参数 annotation 是实例，不是 class object。
+                return _ROLE_INSTANCE
             entry = imports.get(annotation.id)
             if entry is not None and entry.name is not None:
                 key = f"{entry.module}.{entry.name}"
@@ -3447,6 +3507,9 @@ def _native_patched_tree(
         if isinstance(annotation, ast.Subscript):
             base = annotation.value
             if isinstance(base, ast.Name) and base.id in _CONTAINER_ANNOTATIONS:
+                element = annotation.slice
+                if isinstance(element, ast.Name) and element.id in local_class_defs:
+                    return _ROLE_INSTANCE
                 return _ROLE_DATA
             return ""
         if isinstance(annotation, ast.BinOp) and isinstance(annotation.op, ast.BitOr):
@@ -3505,8 +3568,8 @@ def _native_patched_tree(
             ):
                 return _ROLE_DATA
             iter_role = _expr_role(iterable, owner, depth + 1)
-            if iter_role in _SAFE_DATA_ROLES:
-                return _ROLE_DATA
+            if iter_role in _SAFE_DATA_ROLES | _TYPED_VALUE_ROLES:
+                return iter_role
         # 推导式 target 与 for target 同一 value-role 语义。
         for node in ast.walk(owner):
             generators: list[ast.comprehension] = []
@@ -3526,8 +3589,8 @@ def _native_patched_tree(
                     ):
                         return _ROLE_DATA
                 iter_role = _expr_role(iterable, owner, depth + 1)
-                if iter_role in _SAFE_DATA_ROLES:
-                    return _ROLE_DATA
+                if iter_role in _SAFE_DATA_ROLES | _TYPED_VALUE_ROLES:
+                    return iter_role
         return ""
 
     def _guarded_param_role(owner: ast.AST | None, name: str) -> str:
@@ -3575,7 +3638,12 @@ def _native_patched_tree(
                 )
         if len(roles) == 1:
             only = next(iter(roles))
-            if only in _SAFE_DATA_ROLES:
+            if only in _SAFE_DATA_ROLES | _TYPED_VALUE_ROLES | {
+                _ROLE_CONN,
+                _ROLE_CURSOR,
+                _ROLE_INSTANCE,
+                _ROLE_CLASS,
+            }:
                 return only
         return ""
 
@@ -3627,7 +3695,7 @@ def _native_patched_tree(
         if _local_class_of(expr, owner):
             return True
         role = _expr_role(expr, owner, 1)
-        if role in {_ROLE_READONLY, _ROLE_CURSOR}:
+        if role in _RESOURCE_ROLES:
             return True
         name = _imported_entry_name(expr)
         if name and name.split(".", 1)[0] in {
@@ -3672,7 +3740,7 @@ def _native_patched_tree(
             roles.add(role)
         if len(roles) == 1:
             only = next(iter(roles))
-            if only in {_ROLE_READONLY, _ROLE_CURSOR, _ROLE_DATAFRAME}:
+            if only in {_ROLE_DATA, _ROLE_CONN, _ROLE_CURSOR, _ROLE_DATAFRAME}:
                 return only
         # 字段来源与局部变量同一 value-role：dataclass/AnnAssign 的显式
         # annotation（不含 Any/object/Generic）可给出 provider 明确角色。
@@ -3747,7 +3815,7 @@ def _native_patched_tree(
         fact = readonly_sql_fact(head)
         if fact is None or fact.kind not in {"select", "readonly_pragma"}:
             return False
-        return _expr_role(expr.args[1], owner, depth + 1) == _ROLE_READONLY
+        return _expr_role(expr.args[1], owner, depth + 1) == _ROLE_CONN
 
     def _call_role(expr: ast.Call, owner: ast.AST | None, depth: int = 0) -> str:
         if depth > 10:
@@ -3760,7 +3828,9 @@ def _native_patched_tree(
                 roles = {_expr_role(argument, owner, depth + 1) for argument in expr.args}
                 return _ROLE_DATA if roles <= _SAFE_DATA_ROLES else _ROLE_UNKNOWN
             if callee.id in local_class_defs:
-                return _ROLE_DATA if _data_class(callee.id) else _ROLE_UNKNOWN
+                # file-local 类构造是显式 INSTANCE；字段/方法必须由 class owner
+                # 解析，不能把实例含糊地当 DATA（custom .replace 不是 native string）。
+                return _ROLE_INSTANCE
             helper = local_functions.get(callee.id)
             if helper is not None:
                 return _return_role_of(helper, depth + 1)
@@ -3789,7 +3859,7 @@ def _native_patched_tree(
                 return _return_role_of(method, depth + 1)
             return _ROLE_UNKNOWN
         receiver_role = _expr_role(callee.value, owner, depth + 1)
-        if receiver_role == _ROLE_READONLY:
+        if receiver_role == _ROLE_CONN:
             if callee.attr in {"execute", "cursor"}:
                 return _ROLE_CURSOR
             if callee.attr in {"close"}:
@@ -3898,13 +3968,21 @@ def _native_patched_tree(
         if depth > 10:
             return _ROLE_UNKNOWN
         if _readonly_value(expr, depth):
-            return _ROLE_READONLY
+            # reader 数据方法的返回是不可变数据结果，不是连接 handle。
+            return _ROLE_DATA
         if isinstance(expr, ast.Constant):
             return _ROLE_NONE if expr.value is None else _ROLE_DATA
         if isinstance(expr, (ast.List, ast.Tuple, ast.Set)):
             roles = {_expr_role(element, owner, depth + 1) for element in expr.elts}
             if roles <= _SAFE_DATA_ROLES | {_ROLE_NONE}:
                 return _ROLE_DATA
+            if len(roles) == 1 and next(iter(roles)) in _TYPED_VALUE_ROLES | {
+                _ROLE_INSTANCE,
+                _ROLE_CLASS,
+                _ROLE_CONN,
+                _ROLE_CURSOR,
+            }:
+                return next(iter(roles))
             return _ROLE_UNKNOWN
         if isinstance(expr, ast.Dict):
             roles = {_expr_role(value, owner, depth + 1) for value in expr.values}
@@ -3969,6 +4047,8 @@ def _native_patched_tree(
         if isinstance(expr, ast.Name):
             if expr.id in module_like_names:
                 return _ROLE_UNKNOWN
+            if _class_object_name(expr.id, owner):
+                return _ROLE_CLASS
             entry = imports.get(expr.id)
             if entry is not None and entry.name is not None:
                 # from-import 的 typed 名字（date/Path/DuckDBStore...）本身有角色，
@@ -4009,10 +4089,14 @@ def _native_patched_tree(
                     params.add(owner.args.kwarg.arg)
                 if expr.id in params:
                     if owner.args.kwarg is not None and expr.id == owner.args.kwarg.arg:
-                        # **kwargs 是 plain mapping：取值/方法是数据操作，不是 namespace 写。
-                        return _ROLE_DATA
+                        # **kwargs 不能一律当 DATA：必须看调用点 positional/keywords
+                        # 展开后的元素；native module.__dict__ 展开仍是未证来源。
+                        actual_role = _actual_param_role(owner, expr.id, depth)
+                        return actual_role if actual_role == _ROLE_DATA else _ROLE_UNKNOWN
                     if owner.args.vararg is not None and expr.id == owner.args.vararg.arg:
-                        return _ROLE_DATA
+                        # *args 的元素来源必须可由调用点枚举（vararg 形状无法静态归属即失败）。
+                        actual_role = _actual_param_role(owner, expr.id, depth)
+                        return actual_role if actual_role == _ROLE_DATA else _ROLE_UNKNOWN
                     guarded_role = _guarded_param_role(owner, expr.id)
                     if guarded_role:
                         return guarded_role
@@ -4021,6 +4105,17 @@ def _native_patched_tree(
             values = _assigned_values(owner, expr.id)
             if not values:
                 values = instance_values.get(expr.id) or []
+            if not values and owner is not None:
+                module_events = inventory.bindings(
+                    expr.id, inventory.module_scope_id, value_only=True
+                )
+                if (
+                    len(module_events) == 1
+                    and module_events[0].value_node is not None
+                    and not module_events[0].conditional
+                    and not module_events[0].unproven
+                ):
+                    values = [module_events[0].value_node]
             if not values:
                 loop_role = _loop_item_role(owner, expr.id, depth)
                 if loop_role:
@@ -4053,6 +4148,72 @@ def _native_patched_tree(
         if func.attr not in _CONN_METHODS:
             return False
         return _local_owner_attr(call, func.value)
+
+    def _helper_actuals_ok(
+        target: ast.FunctionDef | ast.AsyncFunctionDef,
+        call: ast.Call,
+        owner: ast.AST | None,
+        *,
+        skip_first: bool,
+        depth: int = 0,
+    ) -> bool:
+        """file-local text helper 的 call-site actual 必须是已证数据值。
+
+        annotation=str 不能让 custom class 的 .replace/.lower/.get 自动合法：形参被
+        当作字符串/数据方法 receiver（或交给已证 quote helper）时，actual 只要被证明
+        是 local class/instance、class object、reader/connection 等非数据资源即 Unsupported。
+        调用形状不可静态归属或 actual 来源在文件外时按既有 file-local 边界处理。
+        """
+        if depth > 3:
+            return False
+        parameters = (
+            list(target.args.posonlyargs)
+            + list(target.args.args)
+            + list(target.args.kwonlyargs)
+        )
+        if skip_first and parameters:
+            parameters = parameters[1:]
+        if not parameters:
+            return True
+        mapping = _call_argument_bindings(target, call, skip_first=skip_first)
+        if mapping is None:
+            # *args/未知 ** 展开等无法静态归属的调用形状属于 file-local 边界。
+            return True
+        # 只对 SQL text/quote/escape/normalize 这类“把形参当文本”的 helper 建 call-site
+        # 契约：形参被用作字符串/数据方法 receiver，或直接交给已证 quote helper。
+        text_params: set[str] = set()
+        parameter_names = {parameter.arg for parameter in parameters}
+        for node in ast.walk(target):
+            if isinstance(node, ast.Call) and isinstance(node.func, ast.Attribute):
+                if node.func.attr not in _DATA_METHODS:
+                    continue
+                root: ast.expr = node.func.value
+                while isinstance(root, ast.Attribute):
+                    root = root.value
+                if isinstance(root, ast.Name) and root.id in parameter_names:
+                    text_params.add(root.id)
+            elif (
+                isinstance(node, ast.Call)
+                and isinstance(node.func, ast.Name)
+                and node.func.id in quoted_helper_names
+                and len(node.args) == 1
+                and isinstance(node.args[0], ast.Name)
+                and node.args[0].id in parameter_names
+            ):
+                text_params.add(node.args[0].id)
+        if not text_params:
+            return True
+        for parameter in parameters:
+            if parameter.arg not in text_params:
+                continue
+            actual = mapping.get(parameter.arg)
+            if actual is None:
+                return False
+            actual_role = _expr_role(actual, owner, depth + 1)
+            if actual_role not in _SAFE_DATA_ROLES and actual_role != _ROLE_UNKNOWN:
+                return False
+        return True
+
 
     def _native_effect_free(function: ast.AST, depth: int = 0) -> bool:
         if depth > 6:
@@ -4230,7 +4391,9 @@ def _native_patched_tree(
                     if not roles:
                         role = _ROLE_NONE
                     elif len(roles) == 1 and next(iter(roles)) in (
-                        _SAFE_DATA_ROLES | _TYPED_VALUE_ROLES | {_ROLE_CURSOR}
+                        _SAFE_DATA_ROLES
+                        | _TYPED_VALUE_ROLES
+                        | {_ROLE_CONN, _ROLE_CURSOR, _ROLE_INSTANCE, _ROLE_CLASS}
                     ):
                         role = next(iter(roles))
                     elif roles <= _SAFE_DATA_ROLES:
@@ -4347,9 +4510,14 @@ def _native_patched_tree(
         if enclosing is not None and enclosing.name in quoted_helper_names:
             # 结构模板helper（_quoted）已被逐字节证明，其纯字符串操作不可能是 native 改写。
             return None
-        if _expr_role(receiver, enclosing, 1) != _ROLE_UNKNOWN:
-            # receiver 已有 typed 值角色（data/path/parser/...）：属性方法调用不是
-            # module namespace 写；返回角色是否可证由 SQL 洞/调用方单独负责。
+        receiver_role = _expr_role(receiver, enclosing, 1)
+        if receiver_role in _SAFE_DATA_ROLES | _TYPED_VALUE_ROLES | {
+            _ROLE_CONN,
+            _ROLE_CURSOR,
+        }:
+            # receiver 已有 typed 值/handle 角色（data/path/parser/conn/...）：属性方法
+            # 调用不是 module namespace 写；INSTANCE/CLASS 仍必须走 file-local class
+            # owner 解析（上面已处理），未解析即 fail closed。
             return None
         # whole-tree unknown Attribute callee：receiver 来源/返回角色均未证，
         # 不能默认“无副作用”；否则 global/plain function 中的 thing.patch() 会漏过。
@@ -4679,9 +4847,28 @@ def _native_patched_tree(
         # 外部/未声明 typed 契约的 callee 收到 capability 实参（module/class/reader）时，
         # 可能把 native 身份转发给未知代码做改写：不默认“无副作用”。
         if isinstance(func, ast.Attribute):
+            method_class = _local_class_of(
+                func.value, enclosing_function_by_node.get(id(item))
+            )
+            method_target = _method_defs(method_class).get(func.attr) if method_class else None
+            if method_target is not None and not _helper_actuals_ok(
+                method_target,
+                item,
+                enclosing_function_by_node.get(id(item)),
+                skip_first=True,
+            ):
+                return True
             if _call_role(item, enclosing_function_by_node.get(id(item)), 1) != _ROLE_UNKNOWN:
                 continue
         elif isinstance(func, ast.Name):
+            helper_target = local_functions.get(func.id)
+            if helper_target is not None and not _helper_actuals_ok(
+                helper_target,
+                item,
+                enclosing_function_by_node.get(id(item)),
+                skip_first=False,
+            ):
+                return True
             if (
                 func.id in local_functions
                 or func.id in local_class_defs
@@ -4715,7 +4902,7 @@ def _native_patched_tree(
                 root_expr = root_expr.value
             if isinstance(root_expr, ast.Name) and root_expr.id in imports:
                 return True
-            return _expr_role(argument, owner, 1) == _ROLE_CURSOR
+            return _expr_role(argument, owner, 1) in _RESOURCE_ROLES
 
         capability_actual = any(
             _capability_actual(argument, function_owner)
@@ -4909,6 +5096,428 @@ def _loop_values(
     return scope.loop_cache[key]
 
 
+# --------------------------------------------------------------------------- #
+# 引号/文本 helper 的 call-site actual 契约（task-89 回修）
+# 结构模板只证明 body 的 quote/escape 方式；actual 实参仍必须是 native 数据值。
+# local class/instance、class object、module/namespace、reader/connection 的
+# .replace/.lower/.get 可能返回注入文本，annotation=str 也不能把 custom class
+# 合法化成 native string。
+# --------------------------------------------------------------------------- #
+_QUOTED_TEXT_METHODS = frozenset(
+    {
+        "replace",
+        "lower",
+        "upper",
+        "strip",
+        "lstrip",
+        "rstrip",
+        "split",
+        "rsplit",
+        "join",
+        "format",
+        "startswith",
+        "endswith",
+        "removesuffix",
+        "removeprefix",
+        "find",
+        "rfind",
+        "count",
+        "encode",
+        "decode",
+        "casefold",
+        "capitalize",
+        "title",
+        "zfill",
+        "ljust",
+        "rjust",
+        "partition",
+        "rpartition",
+        "translate",
+        "index",
+        "isoformat",
+        "strftime",
+    }
+)
+_DATA_ANNOTATION_NAMES = frozenset({"str", "int", "float", "bool", "bytes", "bytearray"})
+_CONTAINER_ANNOTATION_NAMES = frozenset({"dict", "list", "tuple", "set", "frozenset"})
+_UNTRUSTED_ANNOTATION_NAMES = frozenset(
+    {"Any", "object", "Generic", "Callable", "Iterator", "Iterable"}
+)
+
+
+def _plain_data_constant(value: object) -> bool:
+    if isinstance(value, (str, int, float, bool, bytes, bytearray)):
+        return True
+    if isinstance(value, (list, tuple, set)):
+        return all(_plain_data_constant(item) for item in value)
+    if isinstance(value, dict):
+        return all(_plain_data_constant(item) for item in value.values())
+    return False
+
+
+def _annotation_data(annotation: ast.expr | None) -> bool:
+    """annotation 明确为 native str/data 容器才可信；Any/object/自定义类一律不算。"""
+    if annotation is None:
+        return False
+    for node in ast.walk(annotation):
+        if isinstance(node, ast.Name) and node.id in _UNTRUSTED_ANNOTATION_NAMES:
+            return False
+    if isinstance(annotation, ast.Name):
+        return annotation.id in _DATA_ANNOTATION_NAMES | _CONTAINER_ANNOTATION_NAMES
+    if isinstance(annotation, ast.Subscript):
+        return (
+            isinstance(annotation.value, ast.Name)
+            and annotation.value.id in _CONTAINER_ANNOTATION_NAMES
+        )
+    return False
+
+
+def _argument_annotation(
+    owner: ast.FunctionDef | ast.AsyncFunctionDef | None, name: str
+) -> ast.expr | None:
+    if owner is None:
+        return None
+    for argument in (
+        list(owner.args.posonlyargs)
+        + list(owner.args.args)
+        + list(owner.args.kwonlyargs)
+    ):
+        if argument.arg == name:
+            return argument.annotation
+    return None
+
+
+def _class_field_value_exprs(klass: ast.ClassDef, field: str) -> list[ast.expr]:
+    values: list[ast.expr] = []
+    for member in klass.body:
+        if isinstance(member, ast.Assign):
+            if any(
+                isinstance(target, ast.Name) and target.id == field
+                for target in member.targets
+            ):
+                values.append(member.value)
+        elif isinstance(member, ast.AnnAssign):
+            if (
+                isinstance(member.target, ast.Name)
+                and member.target.id == field
+                and member.value is not None
+            ):
+                values.append(member.value)
+        elif isinstance(member, ast.FunctionDef):
+            for node in ast.walk(member):
+                if not isinstance(node, ast.Assign):
+                    continue
+                if any(
+                    isinstance(target, ast.Attribute)
+                    and target.attr == field
+                    and isinstance(target.value, ast.Name)
+                    and target.value.id == "self"
+                    for target in node.targets
+                ):
+                    values.append(node.value)
+    return values
+
+
+def _class_field_data(klass: ast.ClassDef, field: str) -> bool:
+    """dataclass/AnnAssign 字段 annotation 为 native data 时才把字段值当数据。"""
+    for member in klass.body:
+        if (
+            isinstance(member, ast.AnnAssign)
+            and isinstance(member.target, ast.Name)
+            and member.target.id == field
+            and _annotation_data(member.annotation)
+        ):
+            return True
+    return False
+
+
+def _loop_item_class(
+    name: str,
+    scope: _Scope,
+    owner: ast.FunctionDef | ast.AsyncFunctionDef | None,
+) -> str:
+    """for item 若是 file-local class 实例集合，解析唯一 owner（跨 scope 不泄漏）。"""
+    if owner is None:
+        return ""
+    candidates: list[ast.expr] = []
+    for node in ast.walk(owner):
+        if isinstance(node, ast.For):
+            targets = {item.id for item in ast.walk(node.target) if isinstance(item, ast.Name)}
+            if name in targets and _enclosing_function(scope.tree, node.lineno) is owner:
+                candidates.append(node.iter)
+    for iterable in candidates:
+        elements: list[ast.expr] = []
+        if isinstance(iterable, (ast.List, ast.Tuple)):
+            elements = list(iterable.elts)
+        elif isinstance(iterable, ast.Name):
+            values = _local_value_nodes(scope, owner, iterable.id)
+            if not values:
+                values = [
+                    node.value
+                    for node in scope.tree.body
+                    if (
+                        isinstance(node, ast.Assign)
+                        and any(
+                            isinstance(target, ast.Name) and target.id == iterable.id
+                            for target in node.targets
+                        )
+                    )
+                    or (
+                        isinstance(node, ast.AnnAssign)
+                        and isinstance(node.target, ast.Name)
+                        and node.target.id == iterable.id
+                        and node.value is not None
+                    )
+                ]
+            elements = [
+                element
+                for value in (values or [])
+                if isinstance(value, (ast.List, ast.Tuple))
+                for element in value.elts
+            ]
+        classes = {
+            element.func.id
+            for element in elements
+            if isinstance(element, ast.Call)
+            and isinstance(element.func, ast.Name)
+            and element.func.id in scope.classes
+        }
+        if len(classes) == 1:
+            return next(iter(classes))
+    return ""
+
+
+def _loop_item_data(
+    name: str,
+    scope: _Scope,
+    owner: ast.FunctionDef | ast.AsyncFunctionDef | None,
+    depth: int = 0,
+) -> bool:
+    if owner is None or depth > 8:
+        return False
+    for node in ast.walk(owner):
+        generators: list[ast.AST] = []
+        if isinstance(node, ast.For):
+            generators = [node]
+            target = node.target
+            iterable = node.iter
+        elif isinstance(node, (ast.ListComp, ast.SetComp, ast.GeneratorExp, ast.DictComp)):
+            generators = list(node.generators)
+            target = None
+            iterable = None
+        else:
+            continue
+        if not isinstance(node, ast.For):
+            for generator in generators:
+                assert isinstance(generator, ast.comprehension)
+                targets = {
+                    item.id for item in ast.walk(generator.target) if isinstance(item, ast.Name)
+                }
+                if name in targets and _iterable_data(
+                    generator.iter, scope, owner, depth + 1
+                ):
+                    return True
+            continue
+        targets = {item.id for item in ast.walk(target) if isinstance(item, ast.Name)}
+        if name not in targets:
+            continue
+        if _enclosing_function(scope.tree, node.lineno) is not owner:
+            continue
+        if _iterable_data(iterable, scope, owner, depth + 1):
+            return True
+    return False
+
+
+def _iterable_data(
+    expr: ast.expr,
+    scope: _Scope,
+    owner: ast.FunctionDef | ast.AsyncFunctionDef | None,
+    depth: int = 0,
+) -> bool:
+    if depth > 8:
+        return False
+    if isinstance(expr, ast.Constant):
+        return isinstance(expr.value, str)
+    if isinstance(expr, (ast.List, ast.Tuple, ast.Set)):
+        return all(_quoted_data_expr(item, scope, owner, depth + 1) for item in expr.elts)
+    if isinstance(expr, ast.Dict):
+        return all(_quoted_data_expr(value, scope, owner, depth + 1) for value in expr.values)
+    if isinstance(expr, ast.Name):
+        if _annotation_data(_argument_annotation(owner, expr.id)):
+            return True
+        values = _local_value_nodes(scope, owner, expr.id)
+        if values:
+            return all(_iterable_data(value, scope, owner, depth + 1) for value in values)
+        if expr.id in scope.consts:
+            return _plain_data_constant(scope.consts[expr.id])
+        return False
+    if isinstance(expr, ast.Subscript):
+        return _iterable_data(expr.value, scope, owner, depth + 1)
+    if isinstance(expr, (ast.ListComp, ast.SetComp, ast.GeneratorExp)):
+        return _quoted_data_expr(expr.elt, scope, owner, depth + 1)
+    if isinstance(expr, ast.DictComp):
+        return _quoted_data_expr(expr.value, scope, owner, depth + 1)
+    if isinstance(expr, ast.Call):
+        callee = expr.func
+        if isinstance(callee, ast.Attribute) and callee.attr in {"items", "keys", "values"}:
+            return _iterable_data(callee.value, scope, owner, depth + 1)
+        if isinstance(callee, ast.Name) and callee.id in {
+            "enumerate",
+            "sorted",
+            "reversed",
+            "list",
+            "tuple",
+            "dict",
+            "set",
+            "frozenset",
+        }:
+            return all(
+                _quoted_data_expr(argument, scope, owner, depth + 1) for argument in expr.args
+            )
+    return False
+
+
+def _quoted_data_expr(
+    expr: ast.expr,
+    scope: _Scope,
+    owner: ast.FunctionDef | ast.AsyncFunctionDef | None,
+    depth: int = 0,
+) -> bool:
+    """数据值（str/data/容器）的显式来源；不把 class/instance/module 当数据。"""
+    if depth > 12:
+        return False
+    if isinstance(expr, ast.Constant):
+        return True
+    if isinstance(expr, (ast.List, ast.Tuple, ast.Set)):
+        return all(_quoted_data_expr(item, scope, owner, depth + 1) for item in expr.elts)
+    if isinstance(expr, ast.Dict):
+        return all(_quoted_data_expr(value, scope, owner, depth + 1) for value in expr.values)
+    if isinstance(expr, ast.JoinedStr):
+        for value in expr.values:
+            if isinstance(value, ast.Constant):
+                continue
+            if not isinstance(value, ast.FormattedValue):
+                return False
+            if not _quoted_data_expr(value.value, scope, owner, depth + 1):
+                return False
+        return True
+    if isinstance(expr, ast.BinOp) and isinstance(expr.op, ast.Add):
+        return _quoted_data_expr(expr.left, scope, owner, depth + 1) and _quoted_data_expr(
+            expr.right, scope, owner, depth + 1
+        )
+    if isinstance(expr, ast.IfExp):
+        return _quoted_data_expr(expr.body, scope, owner, depth + 1) and _quoted_data_expr(
+            expr.orelse, scope, owner, depth + 1
+        )
+    if isinstance(expr, ast.Name):
+        if owner is not None:
+            values = _local_value_nodes(scope, owner, expr.id)
+            if values:
+                return all(
+                    _quoted_data_expr(value, scope, owner, depth + 1) for value in values
+                )
+            if expr.id in scope.consts:
+                return _plain_data_constant(scope.consts[expr.id])
+            if _annotation_data(_argument_annotation(owner, expr.id)):
+                return True
+            if _loop_item_data(expr.id, scope, owner, depth + 1):
+                return True
+            actuals = _parameter_hole_actuals(expr.id, scope, owner)
+            if actuals:
+                return all(_UNKNOWN not in pattern for pattern in actuals)
+        return False
+    if isinstance(expr, ast.Subscript):
+        return _quoted_data_expr(expr.value, scope, owner, depth + 1)
+    if isinstance(expr, ast.Call):
+        callee = expr.func
+        if isinstance(callee, ast.Name):
+            if callee.id in scope.quoted and not _helper_shadowed(callee.id, owner, scope):
+                return (
+                    len(expr.args) == 1
+                    and not expr.keywords
+                    and _quoted_argument_data(expr.args[0], scope, owner)
+                )
+            if callee.id in {"str", "format", "repr"}:
+                return all(
+                    _quoted_data_expr(argument, scope, owner, depth + 1)
+                    for argument in expr.args
+                ) and all(
+                    keyword.arg is not None
+                    and _quoted_data_expr(keyword.value, scope, owner, depth + 1)
+                    for keyword in expr.keywords
+                )
+            helper = scope.functions.get(callee.id)
+            if helper is not None:
+                returns = [
+                    node.value for node in ast.walk(helper) if isinstance(node, ast.Return)
+                ]
+                if returns and all(
+                    value is not None
+                    and _quoted_data_expr(value, scope, helper, depth + 1)
+                    for value in returns
+                ):
+                    return True
+            return False
+        if isinstance(callee, ast.Attribute):
+            if callee.attr in {"__dict__", "__class__", "__getattribute__"}:
+                return False
+            if callee.attr == "isoformat" and _iso_receiver_safe(callee.value, scope, owner):
+                return True
+            if callee.attr in _QUOTED_TEXT_METHODS:
+                if not _quoted_data_expr(callee.value, scope, owner, depth + 1):
+                    return False
+                return all(
+                    _quoted_data_expr(argument, scope, owner, depth + 1)
+                    for argument in expr.args
+                ) and all(
+                    keyword.arg is not None
+                    and _quoted_data_expr(keyword.value, scope, owner, depth + 1)
+                    for keyword in expr.keywords
+                )
+            return False
+        return False
+    if isinstance(expr, ast.Attribute):
+        if expr.attr in {"__dict__", "__class__"}:
+            return False
+        klass: ast.ClassDef | None = None
+        if isinstance(expr.value, ast.Name) and expr.value.id in scope.classes:
+            klass = scope.classes[expr.value.id]
+        else:
+            class_name = _receiver_class(expr.value, scope, owner) or _instance_class(
+                expr.value, scope, owner
+            )
+            if not class_name and isinstance(expr.value, ast.Name):
+                class_name = _loop_item_class(expr.value.id, scope, owner)
+            klass = _class_unique(scope, class_name or "")
+        if klass is not None:
+            field_values = _class_field_value_exprs(klass, expr.attr)
+            if field_values and all(
+                _quoted_data_expr(value, scope, owner, depth + 1) for value in field_values
+            ):
+                return True
+            if _class_field_data(klass, expr.attr):
+                return True
+        return False
+    return False
+
+
+def _quoted_argument_data(
+    expr: ast.expr,
+    scope: _Scope,
+    owner: ast.FunctionDef | ast.AsyncFunctionDef | None,
+) -> bool:
+    """_quoted/text helper 的 actual 实参：只有 native 数据值可以进 quote/escape 模板。"""
+    if isinstance(expr, ast.Name) and expr.id in scope.classes:
+        return False
+    if (
+        isinstance(expr, ast.Call)
+        and isinstance(expr.func, ast.Name)
+        and expr.func.id in scope.classes
+    ):
+        return False
+    return _quoted_data_expr(expr, scope, owner)
+
+
 def _hole_patterns(
     node: ast.expr,
     scope: _Scope,
@@ -4935,7 +5544,11 @@ def _hole_patterns(
             and func.id in scope.quoted
             and not _helper_shadowed(func.id, owner, scope)
         ):
-            if len(node.args) == 1 and not node.keywords:
+            if (
+                len(node.args) == 1
+                and not node.keywords
+                and _quoted_argument_data(node.args[0], scope, owner)
+            ):
                 return [_QID]
             return [_UNKNOWN]
         if (
@@ -5201,7 +5814,11 @@ def _resolve_patterns(
             and func.id in scope.quoted
             and not _helper_shadowed(func.id, owner, scope)
         ):
-            if len(node.args) == 1 and not node.keywords:
+            if (
+                len(node.args) == 1
+                and not node.keywords
+                and _quoted_argument_data(node.args[0], scope, owner)
+            ):
                 return [_QID]
             return None
         if isinstance(func, ast.Attribute) and func.attr == "replace":
