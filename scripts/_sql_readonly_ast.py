@@ -105,6 +105,10 @@ class SqlFact:
     text_preview: str = ""
     text_length: int = 0
     evidence: str = ""
+    operation: str = ""
+    targets: tuple[str, ...] = ()
+    has_where: bool = False
+    permissions: tuple[str, ...] = ()
 
     def to_dict(self) -> dict:
         return {
@@ -114,6 +118,10 @@ class SqlFact:
             "text_preview": self.text_preview,
             "text_length": self.text_length,
             "evidence": self.evidence,
+            "operation": self.operation,
+            "targets": list(self.targets),
+            "has_where": self.has_where,
+            "permissions": list(self.permissions),
         }
 
 
@@ -256,16 +264,17 @@ def _split_statements(tokens: list[_Token]) -> list[list[_Token]]:
 
 
 def _has_schema_qualifier(tokens: list[_Token]) -> bool:
-    """任何 word.ident 引用（main 除外）都可能指向 ATTACH 的其它库。"""
-    for index in range(len(tokens) - 2):
-        left, dot, right = tokens[index : index + 3]
-        if (
-            dot.kind == "punct"
-            and dot.value == "."
-            and left.kind in {"word", "ident"}
-            and right.kind in {"word", "ident"}
-            and left.value != "main"
-        ):
+    """FROM/JOIN/INTO/UPDATE/TABLE 后出现的 x.y 才可能是 ATTACH 的其它 schema。"""
+    anchors = {"from", "join", "into", "update", "table", "references", "using"}
+    for index in range(len(tokens) - 3):
+        head, name, dot, table = tokens[index : index + 4]
+        if head.kind != "word" or head.value not in anchors:
+            continue
+        if name.kind not in {"word", "ident"} or dot.kind != "punct" or dot.value != ".":
+            continue
+        if table.kind not in {"word", "ident"}:
+            continue
+        if name.value != "main":
             return True
     return False
 
@@ -278,7 +287,7 @@ def _ddl_allowed(words: list[str]) -> bool:
             body = body[1:]
         if not body or body[0] not in _DDL_OBJECTS:
             return False
-        return not ("as" in words and "select" in words)
+        return not (body[0] == "table" and "as" in words and "select" in words)
     if head == "alter":
         return len(words) > 1 and words[1] in _DDL_OBJECTS
     if head == "drop":
@@ -329,6 +338,35 @@ def _classify_statement(tokens: list[_Token]) -> tuple[str, bool, str]:
     return "unknown", main_only, f"first word {head}"
 
 
+def _statement_targets(tokens: list[_Token], head: str) -> tuple[str, ...]:
+    values = [token.value for token in tokens]
+
+    def after(keyword: str) -> str:
+        for index, value in enumerate(values):
+            if value == keyword and index + 1 < len(values):
+                next_value = values[index + 1]
+                if next_value == "." and index + 2 < len(values):
+                    next_value = values[index + 2]
+                return next_value
+        return ""
+
+    if head == "insert":
+        target = after("into")
+        return (target,) if target else ()
+    if head == "update":
+        return (values[1],) if len(values) > 1 else ()
+    if head == "delete":
+        target = after("from")
+        return (target,) if target else ()
+    if head in {"create", "alter", "drop"}:
+        target = after("table") or after("index") or after("view") or after("sequence")
+        return (target,) if target else ()
+    if head in {"select", "with"}:
+        target = after("from")
+        return (target,) if target else ()
+    return ()
+
+
 def _classify_pattern(pattern: str) -> SqlFact:
     if _UNKNOWN in pattern:
         return SqlFact("unknown", evidence="dynamic SQL hole not proven")
@@ -344,6 +382,8 @@ def _classify_pattern(pattern: str) -> SqlFact:
     preview = preview_source.replace("\n", " ")[:200]
     if len(statements) == 1:
         kind, main_only, evidence = classified[0]
+        words = [token.value for token in statements[0] if token.kind in {"word", "ident"}]
+        head = words[0] if words else ""
         return SqlFact(
             kind,
             statements=1,
@@ -351,6 +391,9 @@ def _classify_pattern(pattern: str) -> SqlFact:
             text_preview=preview,
             text_length=len(preview_source),
             evidence=evidence,
+            operation=head,
+            targets=_statement_targets(statements[0], head),
+            has_where="where" in words,
         )
     if all(kind == "ddl" for kind in kinds) and all(item[1] for item in classified):
         return SqlFact(
@@ -368,6 +411,24 @@ def _classify_pattern(pattern: str) -> SqlFact:
         text_length=len(preview_source),
         evidence=f"multi-statement kinds={sorted(set(kinds))}",
     )
+
+
+def readonly_sql_fact(text: str) -> SqlFact | None:
+    """公共 R1 API：只证明单条 main-only 的 SELECT / 只读 PRAGMA 语句形状。
+
+    不背书 connection 权限、任何外部 UDF/扩展副作用或运行期数据；调用方必须
+    自己证明连接只读。注释、字符串、identifier 不能冒充语句（lexer 先分类）；
+    ATTACH/COPY/write PRAGMA/journal_mode/WAL/writable_schema/query_only=OFF、
+    EXPLAIN ANALYZE DML、多语句与跨 schema 一律返回 None。
+    """
+    if not isinstance(text, str):
+        return None
+    fact = _classify_pattern(text)
+    if fact.kind not in {"select", "readonly_pragma"}:
+        return None
+    if fact.statements != 1 or not fact.main_only:
+        return None
+    return fact
 
 
 # --------------------------------------------------------------------------- #
@@ -454,6 +515,41 @@ def _local_assignments(
     return result
 
 
+def _loop_bindings(
+    owner: ast.FunctionDef | ast.AsyncFunctionDef | None,
+) -> dict[str, list[str]]:
+    """for 循环字面量迭代变量：把 for column in ("a", "b") 解析成候选值。"""
+    result: dict[str, list[str]] = {}
+    if owner is None:
+        return result
+    for node in ast.walk(owner):
+        if not isinstance(node, ast.For):
+            continue
+        targets = [target.id for target in ast.walk(node.target) if isinstance(target, ast.Name)]
+        if not targets or not isinstance(node.iter, (ast.Tuple, ast.List)):
+            continue
+        for target in targets:
+            values: list[str] = []
+            for element in node.iter.elts:
+                if (
+                    target == targets[0]
+                    and isinstance(element, ast.Constant)
+                    and isinstance(element.value, str)
+                ):
+                    values.append(element.value)
+                elif (
+                    len(targets) > 1
+                    and isinstance(element, (ast.Tuple, ast.List))
+                    and targets.index(target) < len(element.elts)
+                    and isinstance(element.elts[targets.index(target)], ast.Constant)
+                    and isinstance(element.elts[targets.index(target)].value, str)
+                ):
+                    values.append(element.elts[targets.index(target)].value)
+            if values:
+                result.setdefault(target, []).extend(values)
+    return result
+
+
 def _definition_nodes(tree: ast.Module) -> dict[str, ast.FunctionDef | ast.AsyncFunctionDef]:
     return {
         node.name: node
@@ -536,45 +632,77 @@ def _quote_literal(node: ast.expr) -> str | None:
     return None
 
 
-def _is_doubling_replace(node: ast.expr) -> bool:
+def _is_doubling_replace(node: ast.expr, quote: str) -> bool:
     if not isinstance(node, ast.Call) or not isinstance(node.func, ast.Attribute):
         return False
     if node.func.attr != "replace" or len(node.args) != 2 or node.keywords:
         return False
+    if not isinstance(node.func.value, ast.Name):
+        return False
     first, second = node.args
     if not (isinstance(first, ast.Constant) and isinstance(second, ast.Constant)):
         return False
-    quote, replacement = first.value, second.value
-    return (
-        isinstance(quote, str)
-        and quote in {'"', "'"}
-        and isinstance(replacement, str)
-        and replacement == quote * 2
-    )
+    return first.value == quote and second.value == quote * 2
 
 
-def _is_quote_body(node: ast.expr) -> bool:
+def _is_quote_body(node: ast.expr) -> str | None:
     parts = _flatten_add(node)
     if parts is None or len(parts) != 3:
-        return False
+        return None
     first = _quote_literal(parts[0])
     same = _quote_literal(parts[2])
-    return first is not None and first == same and _is_doubling_replace(parts[1])
+    if first is None or first != same or not _is_doubling_replace(parts[1], first):
+        return None
+    return first
 
 
 def _quoted_identifier_helpers(tree: ast.Module) -> dict[str, str]:
     """结构证明：return '"' + name.replace('"', '""') + '"'。"""
     helpers: dict[str, str] = {}
-    rebound = {name for name, values in _raw_assignments(tree).items() if len(values) > 1}
+    assigned = set(_raw_assignments(tree))
+    defs: dict[str, list[ast.FunctionDef]] = {}
     for node in tree.body:
-        if not isinstance(node, ast.FunctionDef) or node.name in rebound:
+        if isinstance(node, ast.FunctionDef):
+            defs.setdefault(node.name, []).append(node)
+    for name, functions in defs.items():
+        if len(functions) != 1 or name in assigned:
+            continue
+        node = functions[0]
+        if len(node.args.args) != 1 or node.args.vararg or node.args.kwarg:
             continue
         returns = [item for item in ast.walk(node) if isinstance(item, ast.Return)]
         if len(returns) != 1 or returns[0].value is None:
             continue
-        if _is_quote_body(returns[0].value):
-            helpers[node.name] = f"identifier_quoted:{node.name}:quote+replace(doubling)+quote"
+        quote = _is_quote_body(returns[0].value)
+        if quote is not None:
+            helpers[name] = f"identifier_quoted:{name}:wrap={quote}:replace(doubling same quote)"
     return helpers
+
+
+def _helper_shadowed(
+    name: str, owner: ast.FunctionDef | ast.AsyncFunctionDef | None, scope: _Scope
+) -> bool:
+    module_defs = [
+        node for node in scope.tree.body if isinstance(node, ast.FunctionDef) and node.name == name
+    ]
+    if len(module_defs) != 1:
+        return True
+    if name in _raw_assignments(scope.tree):
+        return True
+    if owner is not None:
+        parameters = {argument.arg for argument in owner.args.args + owner.args.kwonlyargs}
+        if name in parameters:
+            return True
+        if name in _local_assignments(owner):
+            return True
+        for node in ast.walk(owner):
+            if (
+                isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef))
+                and node is not owner
+                and node.name == name
+            ):
+                return True
+    return False
 
 
 def _iso_producers(tree: ast.Module) -> dict[str, str]:
@@ -649,6 +777,7 @@ def _function_iso_producer(
             ):
                 continue
             return False
+        return False
     scope.iso_cache[id(function)] = True
     return True
 
@@ -664,6 +793,7 @@ class _Scope:
     classes: dict[str, ast.ClassDef]
     imports: dict[str, _Import]
     iso_cache: dict[int, bool] = field(default_factory=dict)
+    loop_cache: dict[int, dict[str, list[str]]] = field(default_factory=dict)
 
     @classmethod
     def build(cls, tree: ast.Module, module: str) -> _Scope:
@@ -696,6 +826,17 @@ def _concat_candidates(left: list[str], right: list[str], limit: int) -> list[st
     return _dedupe([first + second for first in left for second in right])[:limit]
 
 
+def _loop_values(
+    owner: ast.FunctionDef | ast.AsyncFunctionDef | None, scope: _Scope
+) -> dict[str, list[str]]:
+    if owner is None:
+        return {}
+    key = id(owner)
+    if key not in scope.loop_cache:
+        scope.loop_cache[key] = _loop_bindings(owner)
+    return scope.loop_cache[key]
+
+
 def _hole_patterns(
     node: ast.expr,
     scope: _Scope,
@@ -717,11 +858,20 @@ def _hole_patterns(
         return [_UNKNOWN]
     if isinstance(node, ast.Call):
         func = node.func
-        if isinstance(func, ast.Name) and func.id in scope.quoted:
+        if (
+            isinstance(func, ast.Name)
+            and func.id in scope.quoted
+            and not _helper_shadowed(func.id, owner, scope)
+        ):
             if len(node.args) == 1 and not node.keywords:
                 return [_QID]
             return [_UNKNOWN]
-        if isinstance(func, ast.Attribute) and func.attr == "isoformat" and not node.args:
+        if (
+            isinstance(func, ast.Attribute)
+            and func.attr == "isoformat"
+            and not node.args
+            and _iso_receiver_safe(func.value, scope, owner)
+        ):
             return [_ISO]
         if isinstance(func, ast.Name) and func.id in scope.iso:
             return [_ISO]
@@ -757,6 +907,9 @@ def _hole_patterns(
                     )
                 )
             return _dedupe(result)
+        loop_values = _loop_values(owner, scope).get(node.id)
+        if loop_values:
+            return list(loop_values)
         if node.id in scope.consts and isinstance(scope.consts[node.id], str):
             return [scope.consts[node.id]]
         actuals = _parameter_hole_actuals(node.id, scope, owner)
@@ -865,8 +1018,8 @@ def _receiver_class(
             for argument in owner.args.args:
                 if argument.arg == node.id:
                     annotation = argument.annotation
-                    if isinstance(annotation, ast.Name) and annotation.id in scope.classes:
-                        return annotation.id
+                    if isinstance(annotation, ast.Name):
+                        return _class_unique_name(scope, annotation.id)
                     return None
     return _instance_class(node, scope, owner, bound)
 
@@ -881,12 +1034,8 @@ def _instance_class(
         left = _instance_class(node.body, scope, owner, bound)
         right = _instance_class(node.orelse, scope, owner, bound)
         return left if left == right else None
-    if (
-        isinstance(node, ast.Call)
-        and isinstance(node.func, ast.Name)
-        and node.func.id in scope.classes
-    ):
-        return node.func.id
+    if isinstance(node, ast.Call) and isinstance(node.func, ast.Name):
+        return _class_unique_name(scope, node.func.id)
     if isinstance(node, ast.Name) and node.id not in bound:
         local = _local_assignments(owner) if owner is not None else {}
         values = local.get(node.id)
@@ -898,7 +1047,7 @@ def _instance_class(
 
 
 def _find_method(scope: _Scope, class_name: str | None, name: str) -> ast.FunctionDef | None:
-    klass = scope.classes.get(class_name or "")
+    klass = _class_unique(scope, class_name or "")
     if klass is None:
         return None
     matches = [
@@ -936,6 +1085,9 @@ def _resolve_patterns(
                     return None
                 patterns.extend(resolved)
             return _dedupe(patterns)[:candidates_limit]
+        loop_values = _loop_values(owner, scope).get(node.id)
+        if loop_values:
+            return list(loop_values)
         if node.id in scope.consts and isinstance(scope.consts[node.id], str):
             return [scope.consts[node.id]]
         return None
@@ -969,7 +1121,11 @@ def _resolve_patterns(
         return _dedupe(left + right)[:candidates_limit]
     if isinstance(node, ast.Call):
         func = node.func
-        if isinstance(func, ast.Name) and func.id in scope.quoted:
+        if (
+            isinstance(func, ast.Name)
+            and func.id in scope.quoted
+            and not _helper_shadowed(func.id, owner, scope)
+        ):
             if len(node.args) == 1 and not node.keywords:
                 return [_QID]
             return None
@@ -1101,6 +1257,241 @@ def _uri_skeleton(
     return None
 
 
+def _class_unique(scope: _Scope, class_name: str) -> ast.ClassDef | None:
+    matches = [
+        node
+        for node in ast.walk(scope.tree)
+        if isinstance(node, ast.ClassDef) and node.name == class_name
+    ]
+    return matches[0] if len(matches) == 1 else None
+
+
+def _class_unique_name(scope: _Scope, class_name: str) -> str | None:
+    return class_name if _class_unique(scope, class_name) is not None else None
+
+
+def _datetime_call_name(node: ast.expr, scope: _Scope) -> str:
+    if isinstance(node, ast.Call):
+        return _call_name(node.func, scope.imports)
+    return ""
+
+
+def _date_like(node: ast.expr, scope: _Scope) -> bool:
+    name = _datetime_call_name(node, scope)
+    return name in {
+        "datetime.date",
+        "datetime.datetime",
+        "datetime.date.fromisoformat",
+        "datetime.datetime.fromisoformat",
+    }
+
+
+def _iso_receiver_safe(
+    node: ast.expr,
+    scope: _Scope,
+    owner: ast.FunctionDef | ast.AsyncFunctionDef | None,
+    depth: int = 0,
+) -> bool:
+    """只有真实 date/datetime 构建/转换（或可证 ISO 函数）的 isoformat 才安全。"""
+    if depth > 4:
+        return False
+    if _date_like(node, scope):
+        return True
+    if isinstance(node, ast.Call) and isinstance(node.func, ast.Attribute):
+        if node.func.attr == "isoformat":
+            return _iso_receiver_safe(node.func.value, scope, owner, depth + 1)
+        if node.func.attr == "date":
+            return _iso_receiver_safe(node.func.value, scope, owner, depth + 1)
+        klass = _receiver_class(node.func.value, scope, owner)
+        method = _find_method(scope, klass, node.func.attr) if klass else None
+        return method is not None and _function_iso_producer(method, scope)
+    if isinstance(node, ast.BinOp) and isinstance(node.op, (ast.Add, ast.Sub)):
+        left, right = node.left, node.right
+        return (
+            _date_like(left, scope) and _datetime_call_name(right, scope) == "datetime.timedelta"
+        ) or (_date_like(right, scope) and _datetime_call_name(left, scope) == "datetime.timedelta")
+    if isinstance(node, ast.Name) and owner is not None:
+        values = _local_assignments(owner).get(node.id)
+        if values:
+            return all(_iso_receiver_safe(value, scope, owner, depth + 1) for value in values)
+    return False
+
+
+def _module_source(project_root: Path, module_name: str) -> Path | None:
+    base = project_root.joinpath(*module_name.split("."))
+    if base.with_suffix(".py").is_file():
+        return base.with_suffix(".py")
+    if (base / "__init__.py").is_file():
+        return base / "__init__.py"
+    return None
+
+
+def _audit_readonly_factory(
+    function: ast.FunctionDef, module_name: str, module_scope: _Scope
+) -> tuple[bool, list[str], str]:
+    """审计工厂真实 body：as_uri + 唯一 mode=ro + uri=True + query_only。"""
+    problems: list[str] = []
+    parameters = list(function.args.posonlyargs) + list(function.args.args)
+    if len(parameters) != 1 or function.args.vararg or function.args.kwarg:
+        return False, ["factory must take exactly one path parameter"], ""
+    if any(argument.arg != "timeout" for argument in function.args.kwonlyargs):
+        return False, ["factory has unexpected keyword-only parameters"], ""
+    parameter = parameters[0]
+    annotation = parameter.annotation
+    annotation_name = ""
+    if isinstance(annotation, ast.Name):
+        entry = module_scope.imports.get(annotation.id)
+        if entry is not None:
+            annotation_name = f"{entry.module}.{entry.name or ''}".rstrip(".")
+    if annotation_name != "pathlib.Path":
+        problems.append("factory path parameter is not annotated as pathlib.Path")
+    statements = [
+        statement
+        for statement in function.body
+        if not (isinstance(statement, ast.Expr) and isinstance(statement.value, ast.Constant))
+    ]
+    connect: ast.Call | None = None
+    returned: ast.Name | None = None
+    pragma_query_only = False
+    for statement in statements:
+        if (
+            isinstance(statement, ast.Assign)
+            and len(statement.targets) == 1
+            and isinstance(statement.targets[0], ast.Name)
+        ):
+            value = statement.value
+            if (
+                isinstance(value, ast.Call)
+                and _call_name(value.func, module_scope.imports) == "sqlite3.connect"
+            ):
+                connect = value
+        elif isinstance(statement, ast.Return) and isinstance(statement.value, ast.Name):
+            returned = statement.value
+        elif isinstance(statement, ast.Expr) and isinstance(statement.value, ast.Call):
+            call = statement.value
+            if not (isinstance(call.func, ast.Attribute) and call.func.attr == "execute"):
+                problems.append(f"line {call.lineno}: factory has a non-execute statement")
+                continue
+            argument = call.args[0] if call.args else None
+            if isinstance(argument, ast.Constant) and isinstance(argument.value, str):
+                normalized = argument.value.strip().upper().replace(" ", "")
+                if normalized == "PRAGMAQUERY_ONLY=ON":
+                    pragma_query_only = True
+            else:
+                problems.append(f"line {call.lineno}: factory PRAGMA is not a literal")
+        else:
+            problems.append(f"line {getattr(statement, 'lineno', 0)}: unexpected factory statement")
+    if connect is None:
+        return False, problems + ["factory has no sqlite3.connect assignment"], ""
+    if not pragma_query_only:
+        problems.append("factory does not execute literal PRAGMA query_only=ON")
+    if returned is None or not any(
+        isinstance(statement, ast.Assign)
+        and isinstance(statement.targets[0], ast.Name)
+        and statement.targets[0].id == returned.id
+        and isinstance(statement.value, ast.Call)
+        for statement in statements
+    ):
+        problems.append("factory does not return the connection it opened")
+    if not connect.args or len(connect.args) != 1:
+        return False, problems + ["factory connect is not a single positional URI"], ""
+    uri = connect.args[0]
+    if isinstance(uri, ast.Name):
+        resolved: ast.expr | None = None
+        for statement in statements:
+            if (
+                isinstance(statement, ast.Assign)
+                and len(statement.targets) == 1
+                and isinstance(statement.targets[0], ast.Name)
+                and statement.targets[0].id == uri.id
+            ):
+                resolved = statement.value
+        uri = resolved if resolved is not None else uri
+    as_uri_call: ast.expr | None = None
+    if isinstance(uri, ast.JoinedStr):
+        for value in uri.values:
+            if isinstance(value, ast.Constant) and isinstance(value.value, str):
+                if value.value not in {"?mode=ro"}:
+                    problems.append(f"factory URI literal part {value.value!r} is not '?mode=ro'")
+            elif isinstance(value, ast.FormattedValue) and isinstance(value.value, ast.Call):
+                if (
+                    isinstance(value.value.func, ast.Attribute)
+                    and value.value.func.attr == "as_uri"
+                ):
+                    as_uri_call = value.value
+                else:
+                    problems.append("factory URI hole is not Path.as_uri()")
+            else:
+                problems.append("factory URI has a non-as_uri dynamic part")
+    else:
+        problems.append("factory URI is not f-string(as_uri() + '?mode=ro')")
+    if as_uri_call is not None:
+        receiver = as_uri_call.func.value if isinstance(as_uri_call.func, ast.Attribute) else None
+        resolve_call = (
+            receiver
+            if isinstance(receiver, ast.Call)
+            and isinstance(receiver.func, ast.Attribute)
+            and receiver.func.attr == "resolve"
+            else None
+        )
+        base = resolve_call.func.value if resolve_call is not None else None
+        if isinstance(base, ast.Call) and isinstance(base.func, ast.Name):
+            # Path(<path>).resolve().as_uri()
+            base = base.args[0] if base.args else None
+        if not (isinstance(base, ast.Name) and base.id == parameter.arg):
+            problems.append("factory as_uri() is not called on the path parameter")
+    uri_keyword = next((keyword for keyword in connect.keywords if keyword.arg == "uri"), None)
+    if not (
+        uri_keyword is not None
+        and isinstance(uri_keyword.value, ast.Constant)
+        and uri_keyword.value.value is True
+    ):
+        problems.append("factory connect is not uri=True")
+    for keyword in connect.keywords:
+        if keyword.arg not in {"uri", "timeout"}:
+            problems.append(f"factory connect has unexpected keyword {keyword.arg!r}")
+    evidence = (
+        f"factory:{module_name}::{function.name}: Path.resolve().as_uri() escapes URI chars, "
+        "one literal mode=ro, uri=True, literal PRAGMA query_only=ON"
+    )
+    return (not problems), problems, evidence
+
+
+def _factory_connection_kind(
+    node: ast.expr, scope: _Scope, project_root: Path | None
+) -> tuple[str, str, str, int, str] | None:
+    """解析 imported factory 调用并审计真实模块 body；名字本身不是证据。"""
+    if project_root is None or not isinstance(node, ast.Call):
+        return None
+    qualified = _call_name(node.func, scope.imports)
+    if "." not in qualified:
+        return None
+    module_name, function_name = qualified.rsplit(".", 1)
+    if module_name not in {entry.module for entry in scope.imports.values()}:
+        return None
+    path = _module_source(project_root, module_name)
+    if path is None:
+        return None
+    try:
+        target_tree = ast.parse(path.read_text(encoding="utf-8"))
+    except (OSError, SyntaxError):
+        return None
+    target_scope = _Scope.build(target_tree, module_name)
+    function = target_scope.functions.get(function_name)
+    if function is None:
+        return None
+    ok, problems, evidence = _audit_readonly_factory(function, module_name, target_scope)
+    if not ok:
+        return None
+    return (
+        "sqlite_factory_readonly",
+        evidence,
+        f"{module_name}::{function_name}",
+        function.lineno,
+        evidence,
+    )
+
+
 def _sqlite_readonly_connect_kind(
     node: ast.expr,
     scope: _Scope,
@@ -1113,6 +1504,11 @@ def _sqlite_readonly_connect_kind(
         return None
     if not node.args or len(node.args) != 1:
         return None
+    for keyword in node.keywords:
+        if keyword.arg is None:
+            return None
+        if keyword.arg not in {"uri", "timeout"}:
+            return None
     uri_keyword = None
     for keyword in node.keywords:
         if keyword.arg is None:
@@ -1125,6 +1521,14 @@ def _sqlite_readonly_connect_kind(
         return None
     skeleton = _uri_skeleton(node.args[0], scope, owner)
     if skeleton is None or not skeleton.startswith("file:"):
+        return None
+    if _UNKNOWN in skeleton:
+        # 动态 f"file:{path}?mode=ro" 可被 path 里的 ?/# 改成 mode=rw；
+        # 没有真实 URI builder 时一律不证明。
+        return None
+    if _UNKNOWN in skeleton:
+        # 动态 f"file:{path}?mode=ro" 可被 path 里的 ?/# 改成 mode=rw；
+        # 没有真实 URI builder 时一律不证明。
         return None
     question = skeleton.find("?")
     if question < 0:
@@ -1189,6 +1593,7 @@ def prove_sqlite_lazy_readonly(
     module: str,
     class_name: str,
     property_name: str,
+    project_root: Path | None = None,
 ) -> Proof:
     """证明惰性属性实际返回的连接是 mode=ro 主库连接；任何 fallback/重绑失败。"""
     scope = _Scope.build(tree, module)
@@ -1199,9 +1604,9 @@ def prove_sqlite_lazy_readonly(
         "scope=primary_database_only：mode=ro 只保护主库，ATTACH/跨 schema 查询不在覆盖内",
     ]
     bindings: list[Binding] = []
-    klass = scope.classes.get(class_name)
+    klass = _class_unique(scope, class_name)
     if klass is None:
-        rejections.append(f"class {class_name} not found in {module}")
+        rejections.append(f"class {class_name} not found or not unique in {module}")
         return Proof(
             "sqlite_lazy_readonly",
             STATUS_UNSUPPORTED,
@@ -1264,16 +1669,23 @@ def prove_sqlite_lazy_readonly(
                             continue
                         if isinstance(value, ast.Constant) and value.value is None:
                             continue
-                        kind = _readonly_connect_kind(value, scope, function)
-                        if kind is None:
+                        kind = _sqlite_readonly_connect_kind(value, scope, function)
+                        factory = (
+                            _factory_connection_kind(value, scope, project_root)
+                            if kind is None
+                            else None
+                        )
+                        if kind is None and factory is None:
                             rejections.append(
                                 f"line {node.lineno}: non-None assignment to self.{field_name} "
-                                "is not a proven readonly connection"
+                                "is not a proven readonly connection/factory"
                             )
                         else:
-                            evidence.append(f"line {node.lineno}: {kind[1]}")
+                            evidence.append(
+                                f"line {node.lineno}: {kind[1] if kind else factory[4]}"
+                            )
                             if function is getter:
-                                connect_calls.append(value)  # type: ignore[arg-type]
+                                connect_calls.append((value, kind, factory))
                 elif isinstance(node, ast.AugAssign) and isinstance(node.target, ast.Attribute):
                     if isinstance(node.target.value, ast.Name) and node.target.attr == field_name:
                         rejections.append(f"line {node.lineno}: AugAssign to self.{field_name}")
@@ -1297,12 +1709,9 @@ def prove_sqlite_lazy_readonly(
                 rejections.append(f"line {node.lineno}: setattr rebinding {field_name}")
     if not connect_calls:
         rejections.append("no proven readonly connect in getter")
-    for call in connect_calls:
-        kind = _sqlite_readonly_connect_kind(call, scope, getter)
-        if kind is None:
-            continue
-        bindings.append(
-            Binding(
+    for call, direct_kind, factory in connect_calls:
+        if direct_kind is not None:
+            binding = Binding(
                 callee="sqlite3.connect",
                 callee_line=call.lineno,
                 parameter="uri",
@@ -1310,14 +1719,33 @@ def prove_sqlite_lazy_readonly(
                 caller_line=getter.lineno,
                 via=(owner_name,),
                 sql=SqlFact(
-                    kind=kind[0],
+                    kind=direct_kind[0],
                     statements=1,
                     main_only=True,
-                    text_preview=kind[1],
-                    evidence=kind[1],
+                    text_preview=direct_kind[1],
+                    evidence=direct_kind[1],
                 ),
             )
-        )
+        elif factory is not None:
+            binding = Binding(
+                callee=factory[2],
+                callee_line=factory[3],
+                parameter="db_path",
+                parameter_owner=f"{owner_name}",
+                caller_line=getter.lineno,
+                via=(owner_name, factory[2]),
+                sql=SqlFact(
+                    kind=factory[0],
+                    statements=1,
+                    main_only=True,
+                    text_preview=factory[4],
+                    evidence=factory[4],
+                    permissions=("primary_database_only", "query_only_on"),
+                ),
+            )
+        else:
+            continue
+        bindings.append(binding)
     status = STATUS_UNSUPPORTED if rejections else STATUS_PROVEN
     return Proof(
         "sqlite_lazy_readonly",
@@ -1328,8 +1756,7 @@ def prove_sqlite_lazy_readonly(
         tuple(rejections),
         _PROOF_BOUNDARIES_COMMON
         + (
-            "dynamic path 段被当作文件路径：若它含 URI 查询分隔符，mode 事实失效；"
-            "本证明只接受唯一一个 '?' 且 query 恰为 mode=ro",
+            "只接受字面 file: URI 或真实审计过 body 的工厂（as_uri + 唯一 mode=ro + uri=True + query_only）；动态 f-string 路径不证明",
             "未证明该属性只被本模块使用；外部赋值/反射 setattr 只按字面与 setattr 检查",
         ),
     )
@@ -1455,6 +1882,7 @@ def prove_strict_select_cursor(
     class_name: str,
     method_name: str = "_cursor",
     connection_property: str = "sqlite",
+    project_root: Path | None = None,
 ) -> Proof:
     """沿真实类内转发链收集 _cursor 的实际 SQL 参数并分类。"""
     scope = _Scope.build(tree, module)
@@ -1465,9 +1893,9 @@ def prove_strict_select_cursor(
         "每个实际参数必须解析为单条 SELECT 或只读 PRAGMA，且只引用主 schema；未知/多值/ATTACH 全拒绝",
     ]
     bindings: list[Binding] = []
-    klass = scope.classes.get(class_name)
+    klass = _class_unique(scope, class_name)
     if klass is None:
-        rejections.append(f"class {class_name} not found in {module}")
+        rejections.append(f"class {class_name} not found or not unique in {module}")
         return Proof(
             "cursor_strict_select",
             STATUS_UNSUPPORTED,
@@ -1493,10 +1921,12 @@ def prove_strict_select_cursor(
         receiver_class = _receiver_class(
             node.func.value, scope, _enclosing_function(tree, node.lineno)
         )
-        if receiver_class != class_name:
+        if receiver_class is not None and receiver_class != class_name:
+            # 兄弟类同名方法不是目标类的 SELECT，不能混入事实；直接忽略。
+            continue
+        if receiver_class is None:
             rejections.append(
-                f"line {node.lineno}: {name}() receiver not proven to be {class_name} "
-                f"(got {receiver_class or 'unknown'})"
+                f"line {node.lineno}: {name}() receiver identity unknown (not {class_name})"
             )
             continue
         if len(node.args) != 1 or node.keywords or isinstance(node.args[0], ast.Starred):
@@ -1603,7 +2033,11 @@ def prove_strict_select_cursor(
                 f"line {node.lineno}: {connection_property} property/attribute rebound"
             )
     lazy = prove_sqlite_lazy_readonly(
-        tree, module=module, class_name=class_name, property_name=connection_property
+        tree,
+        module=module,
+        class_name=class_name,
+        property_name=connection_property,
+        project_root=project_root,
     )
     if lazy.ok:
         evidence.extend(lazy.evidence)
@@ -1627,7 +2061,7 @@ def prove_strict_select_cursor(
         )
     duck_owner = f"{module}::{class_name}.__init__.duck"
     evidence.append(
-        f"duck 连接 owner {duck_owner} 由调用方提供；duckdb.read_connection 的"
+        f"duck 连接 owner {duck_owner} 由调用方提供（只读未证明）；duckdb.read_connection 的"
         "定义审计单独给出（见 duckdb_read_connection proof，含 RW fallback）"
     )
     status = STATUS_UNSUPPORTED if rejections else STATUS_PROVEN
@@ -2177,14 +2611,24 @@ def _resolve_write_connect(
         test = statement.test
         if not (
             isinstance(test, ast.Call)
+            and not test.args
+            and not test.keywords
             and isinstance(test.func, ast.Attribute)
             and test.func.attr == "exists"
             and isinstance(test.func.value, ast.Name)
             and test.func.value.id == dest_node.id
         ):
             continue
-        if statement.lineno < connect_line and any(
-            isinstance(node, ast.Raise) for node in ast.walk(statement)
+        body = [
+            item
+            for item in statement.body
+            if not (isinstance(item, ast.Expr) and isinstance(item.value, ast.Constant))
+        ]
+        if (
+            statement.lineno < connect_line
+            and not statement.orelse
+            and len(body) == 1
+            and isinstance(body[0], ast.Raise)
         ):
             guarded = True
             guard_line = statement.lineno
@@ -2192,19 +2636,28 @@ def _resolve_write_connect(
         rejections.append(
             f"no 'if {dest_node.id}.exists(): raise' before connect; destination may already exist"
         )
-    rebindings = [
+    stores = [
         node.lineno
         for node in ast.walk(function)
-        if isinstance(node, ast.Assign)
+        if isinstance(node, ast.Name)
+        and node.id == dest_node.id
+        and isinstance(node.ctx, ast.Store)
+        and node.lineno < connect_line
+    ]
+    if len(stores) != 1 or stores[0] >= guard_line:
+        rejections.append(
+            f"destination {dest_node.id} identity is not one assignment before guard: {stores}"
+        )
+    deletes = [
+        node.lineno
+        for node in ast.walk(function)
+        if isinstance(node, ast.Delete)
         and any(
             isinstance(target, ast.Name) and target.id == dest_node.id for target in node.targets
         )
-        and guard_line < node.lineno < connect_line
     ]
-    if rebindings:
-        rejections.append(
-            f"destination {dest_node.id} rebound between guard and connect: {rebindings}"
-        )
+    if deletes:
+        rejections.append(f"destination {dest_node.id} deleted before connect: {deletes}")
     if not rejections:
         evidence.append(
             f"fresh_destination: line {guard_line} 'if {dest_node.id}.exists(): raise' dominates "
@@ -2343,45 +2796,29 @@ def _audit_schema_function(
                         f"line {node.lineno}: {method}() context value not bound to a Name"
                     )
                     continue
-                dynamic = 0
-                for child in ast.walk(with_node):
-                    if not (
-                        isinstance(child, ast.Call)
-                        and isinstance(child.func, ast.Attribute)
-                        and isinstance(child.func.value, ast.Name)
-                        and child.func.value.id == conn_name
-                        and child.func.attr in {"execute", "executescript", "executemany"}
-                    ):
-                        continue
-                    if child.func.attr != "execute":
-                        rejections.append(
-                            f"line {child.lineno}: raw {conn_name}.{child.func.attr} is not audited"
-                        )
-                        continue
-                    raw_argument = child.args[0] if child.args else None
-                    patterns = (
-                        _resolve_patterns(raw_argument, schema_scope, function)
-                        if raw_argument is not None
-                        else None
+                if _missing_method_before(
+                    schema_scope, function, store_param, class_spec, node.lineno
+                ):
+                    evidence.append(
+                        f"{schema_owner}: line {node.lineno} {method}() unreachable because a "
+                        "preceding store method is absent on the real class (raises AttributeError)"
                     )
-                    if not patterns or len(patterns) != 1:
-                        dynamic += 1
-                        continue
-                    raw_fact = _classify_pattern(patterns[0])
-                    if _UNKNOWN in patterns[0]:
-                        dynamic += 1
-                    elif raw_fact.kind in {"attach", "file_write", "unknown"}:
-                        rejections.append(
-                            f"line {child.lineno}: raw bootstrap write kind={raw_fact.kind} is refused"
-                        )
-                if dynamic:
-                    boundaries.append(
-                        f"{schema_owner}: {dynamic} dynamic/f-string raw bootstrap statements on "
-                        f"{conn_name} not individually audited（fresh-only 限定其风险）"
-                    )
-                evidence.append(
-                    f"{schema_owner}: store.{method}() raw connection writes bounded by fresh-only destination"
+                    continue
+                (
+                    conn_bindings,
+                    conn_rejections,
+                    conn_evidence,
+                ) = _audit_connection_body(
+                    schema_scope,
+                    function,
+                    with_node,
+                    conn_name,
+                    f"{schema_owner}.{conn_name}",
+                    "fresh_destination",
                 )
+                bindings.extend(conn_bindings)
+                rejections.extend(conn_rejections)
+                evidence.extend(conn_evidence)
                 continue
             if method == "_assert_simple_identifier":
                 if method in class_spec.methods:
@@ -2489,6 +2926,44 @@ def prove_schema_init_fresh_store(
             (f"no literal import of {schema_module}.{function_name}",),
             tuple(boundaries),
         )
+    import_locals = [
+        local
+        for local, entry in caller_scope.imports.items()
+        if entry.module == schema_module and entry.name == function_name
+    ]
+    if len(import_locals) != 1:
+        return Proof(
+            "fresh_only_schema_init",
+            STATUS_UNSUPPORTED,
+            owners,
+            (),
+            (),
+            (f"schema function import is not a single literal alias: {import_locals}",),
+            tuple(boundaries),
+        )
+    if any(name in _raw_assignments(caller_tree) for name in import_locals):
+        return Proof(
+            "fresh_only_schema_init",
+            STATUS_UNSUPPORTED,
+            owners,
+            (),
+            (),
+            ("caller rebinds the imported schema function name",),
+            tuple(boundaries),
+        )
+    if any(
+        isinstance(node, ast.FunctionDef) and node.name in import_locals
+        for node in ast.walk(caller_tree)
+    ):
+        return Proof(
+            "fresh_only_schema_init",
+            STATUS_UNSUPPORTED,
+            owners,
+            (),
+            (),
+            ("caller locally shadows the imported schema function name",),
+            tuple(boundaries),
+        )
     call_sites = [
         node
         for node in ast.walk(caller_tree)
@@ -2542,8 +3017,14 @@ def prove_schema_init_fresh_store(
     parameters = [
         argument.arg for argument in schema_function.args.posonlyargs + schema_function.args.args
     ]
-    if not parameters or schema_function.args.vararg or schema_function.args.kwarg:
-        rejections.append(f"{function_name} does not take a single store parameter")
+    if (
+        len(parameters) != 1
+        or schema_function.args.vararg
+        or schema_function.args.kwarg
+        or schema_function.args.kwonlyargs
+        or any(default is not None for default in schema_function.args.defaults)
+    ):
+        rejections.append(f"{function_name} must take exactly one plain store parameter")
     else:
         store_param = parameters[0]
         for call in call_sites:
@@ -2626,6 +3107,170 @@ def prove_schema_init_fresh_store(
     )
 
 
+def _missing_method_before(
+    schema_scope: _Scope,
+    function: ast.FunctionDef,
+    store_param: str,
+    class_spec: _StoreClassSpec,
+    before_line: int,
+) -> bool:
+    """真实类上不存在的方法调用会先抛 AttributeError；其后同一 try 内语句不可达。"""
+    for node in ast.walk(function):
+        if not isinstance(node, ast.Try) or not (
+            node.lineno <= before_line <= (node.end_lineno or 0)
+        ):
+            continue
+        for inner in ast.walk(node):
+            if not (isinstance(inner, ast.Call) and isinstance(inner.func, ast.Attribute)):
+                continue
+            if not (
+                isinstance(inner.func.value, ast.Name)
+                and inner.func.value.id == store_param
+                and inner.lineno < before_line
+            ):
+                continue
+            method = inner.func.attr
+            if method in class_spec.methods:
+                continue
+            if method in {"read_query", "execute_script", "transaction", "write_connection"}:
+                continue
+            # 实际 _RawStore 没有该方法且无 __getattr__：调用必然 AttributeError。
+            if method in {"_assert_simple_identifier"}:
+                return True
+    return False
+
+
+def _audit_connection_body(
+    schema_scope: _Scope,
+    function: ast.FunctionDef,
+    with_node: ast.With,
+    conn_name: str,
+    parameter_owner: str,
+    permission: str,
+) -> tuple[list[Binding], list[str], list[str]]:
+    """穷尽一个 transaction/write_connection 体内可达 conn 的 execute 与 conn helper。"""
+    bindings: list[Binding] = []
+    rejections: list[str] = []
+    evidence: list[str] = []
+    seen: set[int] = set()
+
+    def scan(nodes: list[ast.stmt], param: str, owner_name: str, depth: int) -> None:
+        if depth > 3:
+            rejections.append(f"{parameter_owner}: conn helper recursion exceeded")
+            return
+        for statement in nodes:
+            for node in ast.walk(statement):
+                if not isinstance(node, ast.Call):
+                    continue
+                func = node.func
+                if (
+                    isinstance(func, ast.Attribute)
+                    and isinstance(func.value, ast.Name)
+                    and func.value.id == param
+                ):
+                    if func.attr != "execute":
+                        rejections.append(
+                            f"line {node.lineno}: raw {param}.{func.attr} is not audited"
+                        )
+                        continue
+                    if id(node) in seen:
+                        continue
+                    seen.add(id(node))
+                    argument = node.args[0] if node.args else None
+                    if argument is None:
+                        rejections.append(f"line {node.lineno}: conn.execute without SQL argument")
+                        continue
+                    patterns = _resolve_patterns(argument, schema_scope, function)
+                    if not patterns:
+                        rejections.append(
+                            f"line {node.lineno}: conn.execute SQL is not statically resolvable"
+                        )
+                        continue
+                    for pattern in patterns:
+                        if _UNKNOWN in pattern:
+                            rejections.append(
+                                f"line {node.lineno}: conn.execute has a dynamic/unknown SQL hole"
+                            )
+                            continue
+                        fact = _classify_pattern(pattern)
+                        if fact.kind in {
+                            "attach",
+                            "file_write",
+                            "unknown",
+                            "multi_statement",
+                            "write",
+                        }:
+                            rejections.append(
+                                f"line {node.lineno}: conn.execute kind={fact.kind} is refused"
+                            )
+                            continue
+                        if fact.kind == "dml":
+                            if not fact.main_only or not fact.targets:
+                                rejections.append(
+                                    f"line {node.lineno}: DML target/schema not proven "
+                                    f"({fact.targets or '<none>'})"
+                                )
+                                continue
+                            if fact.operation not in {"insert"} and not fact.has_where:
+                                rejections.append(
+                                    f"line {node.lineno}: {fact.operation} on {fact.targets} "
+                                    "has no bounded WHERE"
+                                )
+                                continue
+                        if fact.kind == "ddl" and (not fact.main_only or not fact.targets):
+                            rejections.append(f"line {node.lineno}: DDL target/schema not proven")
+                            continue
+                        bindings.append(
+                            Binding(
+                                callee=f"{schema_scope.module}::{owner_name} -> {param}.execute",
+                                callee_line=node.lineno,
+                                parameter="sql",
+                                parameter_owner=parameter_owner,
+                                caller_line=node.lineno,
+                                via=(f"{schema_scope.module}::{owner_name}",),
+                                sql=SqlFact(
+                                    kind=fact.kind,
+                                    statements=fact.statements,
+                                    main_only=fact.main_only,
+                                    text_preview=fact.text_preview,
+                                    text_length=fact.text_length,
+                                    evidence=fact.evidence,
+                                    operation=fact.operation,
+                                    targets=fact.targets,
+                                    has_where=fact.has_where,
+                                    permissions=(permission,),
+                                ),
+                            )
+                        )
+                elif (
+                    isinstance(func, ast.Name)
+                    and func.id in schema_scope.functions
+                    and node.args
+                    and isinstance(node.args[0], ast.Name)
+                    and node.args[0].id == param
+                ):
+                    helper = schema_scope.functions[func.id]
+                    helper_params = [
+                        argument.arg for argument in helper.args.posonlyargs + helper.args.args
+                    ]
+                    if len(helper_params) != 1 or helper.args.vararg or helper.args.kwarg:
+                        rejections.append(
+                            f"line {node.lineno}: conn helper {func.id} signature not audited"
+                        )
+                        continue
+                    scan(helper.body, helper_params[0], f"{owner_name}->{helper.name}", depth + 1)
+
+    scan(with_node.body, conn_name, function.name, 0)
+    dml = sum(1 for binding in bindings if binding.sql.kind == "dml")
+    ddl = sum(1 for binding in bindings if binding.sql.kind == "ddl")
+    if bindings:
+        evidence.append(
+            f"{parameter_owner}: audited {len(bindings)} literal conn statements "
+            f"(dml={dml}, ddl={ddl}); every target/schema/bounded-WHERE fact recorded"
+        )
+    return bindings, rejections, evidence
+
+
 # --------------------------------------------------------------------------- #
 # 仓库内三个真实目标的便捷入口（主扫描器可 import 后用 fact/evidence 判分）
 # --------------------------------------------------------------------------- #
@@ -2645,12 +3290,14 @@ def audit_repository(project_root: Path) -> tuple[Proof, ...]:
             module="scripts/export_data_package.py",
             class_name="_Reader",
             property_name="sqlite",
+            project_root=project_root,
         ),
         prove_strict_select_cursor(
             export_tree,
             module="scripts/export_data_package.py",
             class_name="_Reader",
             method_name="_cursor",
+            project_root=project_root,
         ),
         prove_duckdb_read_connection(
             export_tree,

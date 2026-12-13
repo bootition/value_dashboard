@@ -16,6 +16,20 @@ from app.core.storage.maintenance import assert_writes_allowed
 from app.core.storage.path_policy import DatabasePathSet, PathIsolationError
 
 
+def open_readonly_sqlite(db_path: Path, *, timeout: float = 5.0) -> sqlite3.Connection:
+    """唯一只读 SQLite 连接工厂：引擎级 mode=ro + query_only 双保险。
+
+    为什么必须先 as_uri() 再拼 mode=ro：直接 f"file:{path}?mode=ro" 时，path
+    里的 ? / # 会变成 URI 分隔符，注入的 mode=rw 可以把连接变读写（review 已用
+    临时库真实写入复现）。Path.as_uri() 会 percent-encode 这些字符，路径只能
+    作为文件路径；query 部分固定只有 mode=ro。
+    """
+    uri = f"{Path(db_path).resolve().as_uri()}?mode=ro"
+    conn = sqlite3.connect(uri, uri=True, timeout=timeout)
+    conn.execute("PRAGMA query_only=ON")
+    return conn
+
+
 class SQLiteStore:
     """SQLite 操作库连接管理器"""
 
@@ -45,11 +59,9 @@ class SQLiteStore:
     def _read_only_connect(self) -> sqlite3.Connection:
         """Open a consistent SQLite read connection that cannot execute writes."""
         self._revalidate()
-        uri = f"{self._db_path.resolve().as_uri()}?mode=ro"
-        conn = sqlite3.connect(uri, uri=True, timeout=5.0)
+        conn = open_readonly_sqlite(self._db_path)
         conn.row_factory = sqlite3.Row
         conn.execute("PRAGMA busy_timeout=5000")
-        conn.execute("PRAGMA query_only=ON")
         return conn
 
     @contextmanager

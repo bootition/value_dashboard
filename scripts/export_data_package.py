@@ -69,6 +69,7 @@ from app.core.storage.path_policy import (  # noqa: E402
     PathIsolationError,
     require_formal_maintenance_paths,
 )
+from app.core.storage.sqlite_store import open_readonly_sqlite  # noqa: E402
 from app.core.storage.update_lock import any_write_lock_active  # noqa: E402
 
 logger = logging.getLogger(__name__)
@@ -429,11 +430,11 @@ class _Reader:
 
     @property
     def sqlite(self) -> sqlite3.Connection:
-        """按需打开只读 SQLite 连接（mode=ro，连 WAL 都不会触发写入）。"""
+        """按需打开只读 SQLite 连接（复用唯一工厂：as_uri + mode=ro + query_only）。"""
         if self._sqlite is None:
             if self._sqlite_path is None:
                 raise RuntimeError("SQLite 后端缺少 sqlite_path")
-            self._sqlite = sqlite3.connect(f"file:{self._sqlite_path}?mode=ro", uri=True)
+            self._sqlite = open_readonly_sqlite(self._sqlite_path)
         return self._sqlite
 
     def _cursor(self, sql: str) -> Any:
