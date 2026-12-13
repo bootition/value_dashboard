@@ -44,6 +44,7 @@ SQL is safe, and it must not be converted into a permission.
 from __future__ import annotations
 
 import ast
+import contextlib
 import re
 from collections.abc import Mapping
 from dataclasses import dataclass
@@ -1606,20 +1607,6 @@ def parse_insert_target(sql: str) -> InsertTarget | Unsupported:
         return Unsupported(str(error))
 
 
-def _strip_string_methods(node: ast.expr, methods: set[str]) -> ast.expr:
-    while (
-        isinstance(node, ast.Call)
-        and isinstance(node.func, ast.Attribute)
-        and node.func.attr in methods
-        and len(node.args) <= 1
-        and not node.keywords
-    ):
-        if node.args and not isinstance(node.args[0], ast.Constant):
-            _refuse("string strip argument is not a literal")
-        node = node.func.value
-    return node
-
-
 _IN_PREFIX = re.compile(
     r"^\s*and\s+(?P<column>[A-Za-z_]\w*(?:\.[A-Za-z_]\w*)*)\s+in\s*\(\s*$",
     re.IGNORECASE | re.DOTALL,
@@ -2312,9 +2299,10 @@ def _validate_where_predicate(tokens: list[_Token], where_index: int) -> bool:
                     previous_operand = False
                 continue
             if token.kind in {"string", "number"}:
-                if previous_operand:
+                if inner == 0 and previous_operand:
                     return False
-                previous_operand = True
+                if inner == 0:
+                    previous_operand = True
                 if seen_relation:
                     operand_after = True
                 else:
@@ -2339,9 +2327,10 @@ def _validate_where_predicate(tokens: list[_Token], where_index: int) -> bool:
             if fold in {"not", "date", "timestamp", "interval"}:
                 previous_operand = False
                 continue
-            if previous_operand:
+            if inner == 0 and previous_operand:
                 return False
-            previous_operand = True
+            if inner == 0:
+                previous_operand = True
             if fold in _PREDICATE_VALUE_WORDS or fold in _TOP_LEVEL_KEYWORDS:
                 if seen_relation:
                     operand_after = True
@@ -2508,33 +2497,79 @@ def _parse_update_base_sql(
     )
 
 
-def _bounded_semicolon_strip(expression: ast.expr) -> bool:
-    """True only for a real ``.rstrip(';')`` in the base expression chain."""
-    node = expression
-    while isinstance(node, ast.Call) and isinstance(node.func, ast.Attribute):
-        if (
-            node.func.attr in {"rstrip", "strip"}
-            and len(node.args) == 1
-            and isinstance(node.args[0], ast.Constant)
-            and node.args[0].value == ";"
-        ):
-            return True
-        node = node.func.value
-    return False
+def native_sql_syntax_ok(sql: str) -> bool | Unsupported:
+    """Parse-only syntax oracle on a private lazy ``:memory:`` DuckDB connection.
+
+    Only ``extract_statements`` is used; the connection is closed immediately and
+    no SQL is ever executed.  A syntax error yields ``False``; an unavailable
+    duckdb/connection/probe failure yields ``Unsupported``.  This oracle proves
+    syntax only: it never authorizes tables, rows, filters or writes.
+    """
+    try:
+        import duckdb
+    except Exception as error:  # pragma: no cover - dependency availability
+        return Unsupported(f"native parser unavailable: {error!r}")
+    connection = None
+    try:
+        try:
+            connection = duckdb.connect(":memory:")
+        except Exception as error:
+            return Unsupported(f"native :memory: connection failed: {error!r}")
+        try:
+            statements = connection.extract_statements(sql)
+        except duckdb.Error:
+            return False
+        except Exception as error:
+            return Unsupported(f"native parser probe failed: {error!r}")
+        return len(statements) == 1
+    finally:
+        if connection is not None:
+            with contextlib.suppress(Exception):
+                connection.close()
 
 
-def _prove_update_base_constant(
-    evaluator: _LiteralEvaluator, name: str, *, allow_terminal_semicolon: bool = False,
-) -> _ParsedUpdateTarget | None:
-    statement = _safe_module_constant_statement(evaluator, name)
-    if statement is None or statement.value is None:
-        return None
-    rendered = _render_symbolic_sql(evaluator, statement.value, frozenset({name}))
-    if rendered is None:
-        return None
-    return _parse_update_base_sql(
-        rendered, allow_terminal_semicolon=allow_terminal_semicolon
-    )
+def _simulate_base_sql(
+    evaluator: _LiteralEvaluator,
+    expression: ast.expr,
+    seen: frozenset[str] = frozenset(),
+) -> tuple[str, str] | None:
+    """Simulate the real literal/base call chain on the rendered base string."""
+    if isinstance(expression, ast.Name):
+        if expression.id in seen:
+            return None
+        statement = _safe_module_constant_statement(evaluator, expression.id)
+        if statement is None or statement.value is None:
+            return None
+        rendered = _render_symbolic_sql(
+            evaluator, statement.value, seen | {expression.id}
+        )
+        if rendered is None:
+            return None
+        return expression.id, rendered
+    if (
+        isinstance(expression, ast.Call)
+        and isinstance(expression.func, ast.Attribute)
+        and expression.func.attr in {"rstrip", "strip", "lstrip"}
+        and not expression.keywords
+        and len(expression.args) <= 1
+    ):
+        argument: str | None = None
+        if expression.args:
+            node = expression.args[0]
+            if not (isinstance(node, ast.Constant) and isinstance(node.value, str)):
+                return None
+            argument = node.value
+        inner = _simulate_base_sql(evaluator, expression.func.value, seen)
+        if inner is None:
+            return None
+        root, text = inner
+        try:
+            method = getattr(text, expression.func.attr)
+            simulated = method() if argument is None else method(argument)
+        except Exception:
+            return None
+        return root, simulated
+    return None
 
 
 def _validator_binding(
@@ -2648,17 +2683,25 @@ def _find_and_suffix(
         column = matched.group("column")
         if column.casefold() != "stock_code" and not column.casefold().endswith(".stock_code"):
             return None
-        base_root = _strip_string_methods(base, {"strip", "lstrip", "rstrip"})
-        if not (isinstance(base_root, ast.Name) and base_root.id in evaluator.constants):
+        simulated = _simulate_base_sql(evaluator, base)
+        if simulated is None:
             return None
-        target = _prove_update_base_constant(
-            evaluator,
-            base_root.id,
-            allow_terminal_semicolon=_bounded_semicolon_strip(base),
-        )
+        base_constant, base_sql = simulated
+        target = _parse_update_base_sql(base_sql)
         if target is None:
             return None
-        return base_root.id, column, f"{prefix}{{{join_target}}}{closing}", target
+        if native_sql_syntax_ok(base_sql) is not True:
+            return None
+        formed_sql = f"{base_sql}\n   AND {column} IN ('601318', '601628')"
+        formed_target = _parse_update_base_sql(formed_sql)
+        if formed_target is None or (
+            formed_target.table,
+            formed_target.schema,
+        ) != (target.table, target.schema):
+            return None
+        if native_sql_syntax_ok(formed_sql) is not True:
+            return None
+        return base_constant, column, f"{prefix}{{{join_target}}}{closing}", target
     return None
 
 
@@ -2824,7 +2867,12 @@ def prove_stock_code_in_list(
                 narrowing="and_suffix",
                 target_table=base_target.table,
                 target_schema=base_target.schema,
-                evidence=tuple(evidence) + base_target.evidence,
+                evidence=tuple(evidence)
+                + base_target.evidence
+                + (
+                    "native syntax oracle: base and formed base+AND-IN SQL parse "
+                    "as one :memory: statement",
+                ),
             )
         _refuse(f"function {function_name!r} has no join-built IN list")
     except _Refused as error:

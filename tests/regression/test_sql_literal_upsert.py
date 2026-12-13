@@ -23,6 +23,7 @@ from scripts._sql_literal_ast import (
     _parse_update_base_sql,
     evaluate_call_site_sql,
     evaluate_literal_sql,
+    native_sql_syntax_ok,
     parse_insert_target,
     prove_stock_code_in_list,
 )
@@ -1038,11 +1039,12 @@ def test_isolated_builder_static_target_matches_actual_built_table() -> None:
     exec(compile(_ISOLATED_BUILDER_SOURCE, "<isolated-builder>", "exec"), namespace)
     builder = namespace["build_update_sql"]
     assert callable(builder)
-    actual_sql = builder(["601318"])
+    actual_sql = builder(["601318", "601628"])
     assert isinstance(actual_sql, str)
     actual_target = _parse_update_base_sql(actual_sql)
     assert actual_target is not None, actual_sql
     assert "WHERE b.stock_code = ?" in actual_sql
+    assert "'601318'" in actual_sql and "'601628'" in actual_sql
     assert actual_target.table == proof.target_table == "balance_sheet"
     assert actual_target.schema == proof.target_schema == "main"
     built_table = "main" + "." + "balance_sheet"
@@ -1060,6 +1062,112 @@ def test_isolated_builder_static_target_matches_actual_built_table() -> None:
 )
 def test_nested_symbol_rebind_or_native_mutation_is_unsupported(extra: str) -> None:
     tree = ast.parse(_ISOLATED_BUILDER_SOURCE + extra)
+    proof = prove_stock_code_in_list(tree, "build_update_sql")
+    assert isinstance(proof, Unsupported), proof
+
+
+def test_native_syntax_oracle_is_parse_only_memory(monkeypatch: pytest.MonkeyPatch) -> None:
+    import duckdb
+
+    calls: dict[str, object] = {}
+
+    class _FakeConnection:
+        def extract_statements(self, sql: str) -> list[object]:
+            calls["sql"] = sql
+            return [object()]
+
+        def execute(self, *args: object, **kwargs: object) -> None:
+            raise AssertionError("native oracle must not execute SQL")
+
+        def close(self) -> None:
+            calls["closed"] = True
+
+    def fake_connect(path: str, *args: object, **kwargs: object) -> _FakeConnection:
+        calls["path"] = path
+        return _FakeConnection()
+
+    monkeypatch.setattr(duckdb, "connect", fake_connect)
+    assert native_sql_syntax_ok("UPDATE balance_sheet SET x = 1") is True
+    assert calls["path"] == ":memory:"
+    assert calls["sql"] == "UPDATE balance_sheet SET x = 1"
+    assert calls.get("closed") is True
+
+
+@pytest.mark.parametrize(
+    ("sql", "expected"),
+    [
+        ("UPDATE balance_sheet SET x = ? WHERE stock_code IN (?, ?)", True),
+        ("UPDATE balance_sheet SET x = ? WHERE COALESCE(x, y) = ?", True),
+        ("UPDATE balance_sheet SET x = ? WHERE stock_code = ? DATE y = ?", False),
+        ("UPDATE balance_sheet SET x = ?; /* keep */ AND y = ?", False),
+        ("UPDATE balance_sheet SET x = ?", True),
+        (
+            "UPDATE balance_sheet SET x = 1; UPDATE balance_sheet SET y = 2",
+            False,
+        ),
+    ],
+)
+def test_native_syntax_oracle_positive_and_negative(
+    sql: str, expected: bool,
+) -> None:
+    assert native_sql_syntax_ok(sql) is expected
+
+
+def test_native_oracle_unavailable_is_unsupported(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    import duckdb
+
+    def broken_connect(path: str, *args: object, **kwargs: object) -> None:
+        raise RuntimeError("parser unavailable")
+
+    monkeypatch.setattr(duckdb, "connect", broken_connect)
+    result = native_sql_syntax_ok("UPDATE balance_sheet SET x = 1")
+    assert isinstance(result, Unsupported), result
+
+
+def test_coalesce_and_multi_value_in_predicate_still_prove() -> None:
+    tree = _base_sql_variant(
+        "UPDATE balance_sheet SET x = 1 "
+        "WHERE COALESCE(x, y) = ? AND stock_code IN ('601318', '601628')"
+    )
+    proof = prove_stock_code_in_list(tree, "build_update_sql")
+    assert isinstance(proof, StockCodeInListProof), proof
+    assert proof.target_table == "balance_sheet"
+    assert any("native" in item for item in proof.evidence)
+
+
+@pytest.mark.parametrize(
+    "sql",
+    [
+        "UPDATE balance_sheet SET x = 1 WHERE stock_code = ?; -- keep",
+        "UPDATE balance_sheet SET x = 1 WHERE stock_code = ?;\n  /* keep */",
+        "UPDATE balance_sheet SET x = 1 WHERE stock_code = ? ;   /* keep */",
+    ],
+)
+def test_comment_after_semicolon_cannot_be_fake_stripped(sql: str) -> None:
+    tree = _base_sql_variant(sql)
+    proof = prove_stock_code_in_list(tree, "build_update_sql")
+    assert isinstance(proof, Unsupported), proof
+
+
+def test_strip_chain_only_removes_real_trailing_characters() -> None:
+    tree = _base_sql_variant(
+        "UPDATE balance_sheet SET x = 1 WHERE stock_code = ?; -- keep"
+    )
+    builder = _function(tree, "build_update_sql")
+    final_return = builder.body[-1]
+    assert isinstance(final_return, ast.Return)
+    assert isinstance(final_return.value, ast.BinOp)
+    final_return.value.left = ast.Call(
+        func=ast.Attribute(
+            value=ast.Name(id="UPDATE_REPAIR_SQL", ctx=ast.Load()),
+            attr="strip",
+            ctx=ast.Load(),
+        ),
+        args=[ast.Constant(value=";")],
+        keywords=[],
+    )
     proof = prove_stock_code_in_list(tree, "build_update_sql")
     assert isinstance(proof, Unsupported), proof
 
