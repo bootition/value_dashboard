@@ -17,16 +17,16 @@
 import { computed, ref, watch } from 'vue'
 import type { Ref } from 'vue'
 import axios from 'axios'
-import type { ScreeningRuleNode } from '../types/screening.ts'
+import type { ResultColumn, ScreeningRuleNode } from '../types/screening.ts'
 import { cloneScreeningRule } from '../types/screening.ts'
-import { shouldMigrateResultColumns } from './useScreeningColumns.ts'
+import { encodeResultColumn, shouldMigrateResultColumns } from './useScreeningColumns.ts'
 import { apiErrorText, friendlyErrorMessage } from '../helpers/api-error.ts'
 
 export interface SavedRule {
   id: number
   name: string
   version: number
-  rule_json: { conditions: ScreeningRuleNode; columns?: string[] }
+  rule_json: { conditions: ScreeningRuleNode; columns?: ResultColumn[] }
   locked_indicators: Record<string, unknown>
   status: string
   created_at: string
@@ -55,7 +55,7 @@ export interface ScreeningRulesDeps {
   ruleTree: ScreeningRuleNode
   selectedResultColumns: Ref<string[]>
   defaultResultColumns: readonly string[]
-  selectedColumnsForRequest: () => unknown[]
+  selectedColumnsForRequest: () => ResultColumn[]
   /** 草稿：保存/装载后刷新"上次已同步快照"。 */
   syncEditorSnapshot: () => void
   /** 草稿：是否相对上次同步快照有未保存修改。 */
@@ -173,6 +173,7 @@ export function useScreeningRules(deps: ScreeningRulesDeps) {
           rule_json: {
             ...savedRules.value[index].rule_json,
             conditions: cloneScreeningRule(ruleTree),
+            columns: selectedColumnsForRequest(),
           },
         }
       }
@@ -240,9 +241,9 @@ export function useScreeningRules(deps: ScreeningRulesDeps) {
     // 永远看不到 PE/PB/ROE）。命中历史残留判据 → 用新默认列；规则自带**真自定义**
     // 列（含任一指标列）则照旧用它的。⚠️ 只改内存状态，不回写数据库。
     const ruleColumns = rule.rule_json.columns
-    selectedResultColumns.value = (ruleColumns && ruleColumns.length > 0
-      && !shouldMigrateResultColumns(ruleColumns))
-      ? [...ruleColumns]
+    const encoded = ruleColumns?.map(encodeResultColumn) ?? []
+    selectedResultColumns.value = (encoded.length > 0 && !shouldMigrateResultColumns(encoded))
+      ? encoded
       : [...defaultResultColumns]
 
     notify.success(`已加载规则: ${rule.name} v${rule.version}`)

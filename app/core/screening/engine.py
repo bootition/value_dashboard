@@ -703,6 +703,8 @@ def expand_rank_modes(node: object) -> object:
                 )
 
     mode = out.pop("rank_mode", None)
+    if "rank_mode" in node and (not isinstance(mode, str) or not mode):
+        raise ValueError("rank_mode 必须是非空字符串")
     if isinstance(mode, str) and mode:
         if mode not in RANK_MODES:
             raise ValueError(f"未知排名口径：{mode}")
@@ -2641,7 +2643,10 @@ def validate_rule_fields(rule: dict, custom_fields: set[str] = frozenset()) -> N
     # 方案 C（2026-11-16）：保存期也要先展开 `rank_mode`，否则
     # `{"field": "pe_ttm", "rank_mode": "market_rank"}` 校验时看到基名、
     # 运行期却是 `pe_ttm_market_rank`，又会变成「能跑不能存」。
-    rule = expand_rank_modes(dict(rule))
+    columns = rule.get("columns", [])
+    # 条件/排序走递归展开；结果列交给 normalize_columns 一次完成校验与展开，
+    # 避免缺 field 的对象先被通用条件错误遮蔽，也避免重复展开。
+    rule = expand_rank_modes({key: value for key, value in rule.items() if key != "columns"})
 
     def _known(field: str) -> bool:
         if not isinstance(field, str) or not field:
@@ -2680,6 +2685,6 @@ def validate_rule_fields(rule: dict, custom_fields: set[str] = frozenset()) -> N
             raise ValueError(f"未知排序字段: {field}")
     # 结果列支持 `{field, rank_mode}` 对象（方案 C 第三块）：
     # 先归一化成字段名再校验，避免"能跑不能存"（CB-09）。
-    for column in normalize_columns(rule.get("columns", [])):
+    for column in normalize_columns(columns):
         if not _known(column):
             raise ValueError(f"未知结果字段: {column}")
