@@ -31,6 +31,7 @@
 from __future__ import annotations
 
 import ast
+import builtins as _builtins
 from collections.abc import Iterable
 from dataclasses import dataclass, field
 from pathlib import Path
@@ -1986,6 +1987,55 @@ def _native_patched_tree(
                 bound_callables[target.id] = bound_callables[value.id]
                 changed = True
 
+    # plain data map 的 bound method（data.update/get/...）不是 native callable；
+    # 允许其 alias 作为 callee，仍由 plain_data_base 约束 receiver 是 fresh data。
+    plain_bound_aliases: set[str] = set()
+    for item in ast.walk(tree):
+        if not isinstance(item, ast.Assign) or len(item.targets) != 1:
+            continue
+        target, value = item.targets[0], item.value
+        if not isinstance(target, ast.Name):
+            continue
+        if isinstance(value, ast.Attribute) and value.attr in {
+            "update",
+            "setdefault",
+            "get",
+            "pop",
+            "popitem",
+            "append",
+            "add",
+            "discard",
+            "remove",
+            "extend",
+            "insert",
+            "clear",
+            "copy",
+            "sort",
+            "reverse",
+            "keys",
+            "values",
+            "items",
+            "__setitem__",
+            "__setattr__",
+            "__getitem__",
+        } and plain_data_base(value.value):
+            plain_bound_aliases.add(target.id)
+    changed = True
+    while changed:
+        changed = False
+        for item in ast.walk(tree):
+            if not isinstance(item, ast.Assign) or len(item.targets) != 1:
+                continue
+            target, value = item.targets[0], item.value
+            if (
+                isinstance(target, ast.Name)
+                and isinstance(value, ast.Name)
+                and value.id in plain_bound_aliases
+                and target.id not in plain_bound_aliases
+            ):
+                plain_bound_aliases.add(target.id)
+                changed = True
+
     def _literal_keys(expr: ast.expr) -> list[str] | None:
         if isinstance(expr, ast.Constant) and isinstance(expr.value, str):
             return [expr.value]
@@ -2078,24 +2128,127 @@ def _native_patched_tree(
     local_class_defs = {
         node.name: node for node in ast.walk(tree) if isinstance(node, ast.ClassDef)
     }
-    instances_map: dict[str, str] = {}
-    ambiguous_instances: set[str] = set()
+    # 实例来源：Assign/AnnAssign/NamedExpr 全形式；同一名字既有本地类实例又有
+    # 其它来源即 ambiguous（字段类型 unknown，后续 fail-closed 处理）。
+    instance_values: dict[str, list[ast.expr]] = {}
     for item in ast.walk(tree):
-        if not isinstance(item, ast.Assign) or len(item.targets) != 1:
-            continue
-        target, value = item.targets[0], item.value
-        if not isinstance(target, ast.Name):
-            continue
-        if isinstance(value, ast.Call) and isinstance(value.func, ast.Name) and value.func.id in local_class_defs:
-            class_name = value.func.id
-            if target.id in instances_map and instances_map[target.id] != class_name:
-                ambiguous_instances.add(target.id)
-            instances_map[target.id] = class_name
-    for item in ast.walk(tree):
+        targets_list: list[ast.expr] = []
+        value: ast.expr | None = None
         if isinstance(item, ast.Assign):
-            for target in item.targets:
-                if isinstance(target, ast.Name) and target.id in instances_map:
-                    pass
+            targets_list, value = list(item.targets), item.value
+        elif isinstance(item, (ast.AnnAssign, ast.NamedExpr)) and item.value is not None:
+            targets_list, value = [item.target], item.value
+        else:
+            continue
+        for target in targets_list:
+            if isinstance(target, ast.Name):
+                instance_values.setdefault(target.id, []).append(value)
+
+    def _instance_class(expr: ast.expr, depth: int = 0) -> str:
+        if depth > 4:
+            return ""
+        if (
+            isinstance(expr, ast.Call)
+            and isinstance(expr.func, ast.Name)
+            and expr.func.id in local_class_defs
+        ):
+            return expr.func.id
+        if isinstance(expr, ast.Name):
+            if expr.id in local_class_defs:
+                return expr.id
+            values = instance_values.get(expr.id)
+            if not values:
+                return ""
+            classes = {_instance_class(value, depth + 1) for value in values}
+            resolved = {name for name in classes if name}
+            if not resolved:
+                return ""
+            if "" in classes or len(resolved) > 1:
+                return "<ambiguous>"
+            return next(iter(resolved))
+        return ""
+
+    parameter_class_map: dict[str, str] = {}
+    parameter_classes: dict[str, set[str]] = {}
+    for helper in local_functions.values():
+        for argument in helper.args.posonlyargs + helper.args.args + helper.args.kwonlyargs:
+            annotation = argument.annotation
+            if isinstance(annotation, ast.Name) and annotation.id in local_class_defs:
+                parameter_classes.setdefault(argument.arg, set()).add(annotation.id)
+    for node in ast.walk(tree):
+        if not isinstance(node, ast.Call) or not isinstance(node.func, ast.Name):
+            continue
+        helper = local_functions.get(node.func.id)
+        if helper is None or helper.args.vararg or helper.args.kwarg or node.keywords:
+            continue
+        positional = helper.args.posonlyargs + helper.args.args
+        skip = 1 if positional and positional[0].arg in {"self", "cls"} else 0
+        if any(isinstance(argument, ast.Starred) for argument in node.args):
+            continue
+        for index, argument in enumerate(positional[skip:], start=skip):
+            if index >= len(node.args):
+                continue
+            class_name = _instance_class(node.args[index])
+            if class_name and class_name != "<ambiguous>":
+                parameter_classes.setdefault(argument.arg, set()).add(class_name)
+    for name, classes in parameter_classes.items():
+        parameter_class_map[name] = next(iter(classes)) if len(classes) == 1 else "<ambiguous>"
+
+    # trusted readonly chain 值类型：file-local 类唯一的 @property getter 返回
+    # self.<field>，该 field 只在类内由已核验只读工厂 open_readonly_sqlite(...)
+    # 赋 non-None 值，且类没有 settter：只有这类 receiver 的方法调用才可派生数据。
+    verified_readers: set[str] = set()
+    for class_name, klass in local_class_defs.items():
+        if any(
+            isinstance(member, ast.FunctionDef)
+            and any(
+                isinstance(decorator, ast.Attribute) and decorator.attr == "setter"
+                for decorator in member.decorator_list
+            )
+            for member in klass.body
+        ):
+            continue
+        for getter in klass.body:
+            if not (
+                isinstance(getter, ast.FunctionDef)
+                and any(
+                    isinstance(decorator, ast.Name) and decorator.id == "property"
+                    for decorator in getter.decorator_list
+                )
+            ):
+                continue
+            returns = [node.value for node in ast.walk(getter) if isinstance(node, ast.Return)]
+            if (
+                len(returns) != 1
+                or not isinstance(returns[0], ast.Attribute)
+                or not isinstance(returns[0].value, ast.Name)
+                or returns[0].value.id != "self"
+            ):
+                continue
+            field = returns[0].attr
+            factory_ok = False
+            for member in klass.body:
+                if not isinstance(member, ast.FunctionDef):
+                    continue
+                for node in ast.walk(member):
+                    if not isinstance(node, (ast.Assign, ast.AnnAssign)):
+                        continue
+                    targets_list = node.targets if isinstance(node, ast.Assign) else [node.target]
+                    value = node.value
+                    if value is None or not isinstance(value, ast.Call):
+                        continue
+                    if not _call_name(value.func, imports).endswith("open_readonly_sqlite"):
+                        continue
+                    for target in targets_list:
+                        if (
+                            isinstance(target, ast.Attribute)
+                            and isinstance(target.value, ast.Name)
+                            and target.value.id == "self"
+                            and target.attr == field
+                        ):
+                            factory_ok = True
+            if factory_ok:
+                verified_readers.add(class_name)
 
     class_field_values_cache: dict[str, dict[str, list[ast.expr]]] = {}
 
@@ -2160,19 +2313,19 @@ def _native_patched_tree(
         return "unknown"
 
     def _expr_instance_class(expr: ast.expr) -> str:
-        if isinstance(expr, ast.Name):
-            if expr.id in ambiguous_instances:
-                return "<ambiguous>"
-            return instances_map.get(expr.id, "")
-        if isinstance(expr, ast.Name) and expr.id in local_class_defs:
-            return expr.id
-        return ""
+        return _instance_class(expr)
 
     def _field_kind_of(expr: ast.expr) -> str:
         if not isinstance(expr, ast.Attribute):
             return ""
         if isinstance(expr.value, ast.Name) and expr.value.id in local_class_defs:
             return _class_field_kind(expr.value.id, expr.attr)
+        if isinstance(expr.value, ast.Name):
+            mapped = parameter_class_map.get(expr.value.id, "")
+            if mapped == "<ambiguous>":
+                return "unknown"
+            if mapped:
+                return _class_field_kind(mapped, expr.attr)
         class_name = _expr_instance_class(expr.value)
         if class_name == "<ambiguous>":
             return "unknown"
@@ -2213,6 +2366,8 @@ def _native_patched_tree(
         text = ast.unparse(expr)
         if text in module_exprs:
             return True
+        if isinstance(expr, ast.Name) and expr.id in module_containers:
+            return True
         if isinstance(expr, ast.Subscript):
             return ast.unparse(expr.value) in module_containers
         if isinstance(expr, ast.IfExp):
@@ -2227,6 +2382,8 @@ def _native_patched_tree(
     def _is_dict(expr: ast.expr) -> bool:
         text = ast.unparse(expr)
         if text in dict_exprs:
+            return True
+        if isinstance(expr, ast.Name) and expr.id in dict_containers:
             return True
         if isinstance(expr, ast.Attribute) and expr.attr == "__dict__" and _is_module(expr.value):
             return True
@@ -2294,6 +2451,8 @@ def _native_patched_tree(
     def _is_member(expr: ast.expr) -> bool:
         text = ast.unparse(expr)
         if text in member_exprs:
+            return True
+        if isinstance(expr, ast.Name) and expr.id in member_containers:
             return True
         if isinstance(expr, ast.Subscript):
             return (
@@ -2479,18 +2638,6 @@ def _native_patched_tree(
     for class_name, method_names in class_method_names.items():
         for method_name in method_names:
             method_owner.setdefault(method_name, class_name)
-    instances_map: dict[str, str] = {}
-    for item in ast.walk(tree):
-        if not isinstance(item, ast.Assign) or len(item.targets) != 1:
-            continue
-        target, value = item.targets[0], item.value
-        if (
-            isinstance(target, ast.Name)
-            and isinstance(value, ast.Call)
-            and isinstance(value.func, ast.Name)
-            and value.func.id in local_class_defs
-        ):
-            instances_map[target.id] = value.func.id
     bound_method_aliases: dict[str, tuple[str, str]] = {}
     for item in ast.walk(tree):
         if not isinstance(item, ast.Assign) or len(item.targets) != 1:
@@ -2500,10 +2647,10 @@ def _native_patched_tree(
             isinstance(target, ast.Name)
             and isinstance(value, ast.Attribute)
             and isinstance(value.value, ast.Name)
-            and value.value.id in instances_map
+            and _expr_instance_class(value.value) not in {"", "<ambiguous>"}
         ):
             continue
-        class_name = instances_map[value.value.id]
+        class_name = _expr_instance_class(value.value)
         bound_method_aliases[target.id] = (
             (class_name, value.attr)
             if value.attr in class_method_names.get(class_name, set())
@@ -2542,6 +2689,860 @@ def _native_patched_tree(
                 return True
         return False
 
+    def _literal_data_value(expr: ast.expr, depth: int = 0) -> bool:
+        if depth > 3:
+            return False
+        if isinstance(expr, ast.Constant):
+            return True
+        if isinstance(expr, (ast.List, ast.Tuple, ast.Set)):
+            return all(_literal_data_value(element, depth + 1) for element in expr.elts)
+        if isinstance(expr, ast.Dict):
+            return all(_literal_data_value(value, depth + 1) for value in expr.values)
+        if isinstance(expr, ast.Name):
+            values = [
+                statement.value
+                for statement in ast.walk(tree)
+                if isinstance(statement, (ast.Assign, ast.AnnAssign))
+                and statement.value is not None
+                and any(
+                    isinstance(target, ast.Name) and target.id == expr.id
+                    for target in (
+                        statement.targets
+                        if isinstance(statement, ast.Assign)
+                        else [statement.target]
+                    )
+                )
+            ]
+            return bool(values) and all(
+                _literal_data_value(value, depth + 1) for value in values
+            )
+        return False
+
+    # 公共 value/source 契约：native source（module/dict/member）> trusted
+    # readonly data > plain data > unknown。unknown 永远不是安全值。
+    def _sql_text_head(expr: ast.expr) -> str | None:
+        if isinstance(expr, ast.Constant) and isinstance(expr.value, str):
+            return expr.value
+        if isinstance(expr, ast.JoinedStr):
+            parts: list[str] = []
+            for value in expr.values:
+                if isinstance(value, ast.Constant) and isinstance(value.value, str):
+                    parts.append(value.value)
+                else:
+                    parts.append(" 1 ")
+            return "".join(parts)
+        return None
+
+    def _reader_sql_only(
+        method: ast.FunctionDef,
+        methods: dict[str, ast.FunctionDef],
+        safe: set[str],
+    ) -> bool:
+        for node in ast.walk(method):
+            if isinstance(node, (ast.Assign, ast.AnnAssign, ast.AugAssign, ast.Delete)):
+                targets_list = node.targets if isinstance(node, ast.Assign) else [node.target]
+                for target in targets_list:
+                    if (
+                        isinstance(target, ast.Attribute)
+                        and isinstance(target.value, ast.Name)
+                        and target.value.id == "self"
+                    ):
+                        return False
+            if isinstance(node, ast.Attribute) and node.attr == "__dict__":
+                return False
+        for node in ast.walk(method):
+            if not (isinstance(node, ast.Call) and isinstance(node.func, ast.Attribute)):
+                continue
+            attr = node.func.attr
+            if attr in {"executemany", "executescript"}:
+                return False
+            if attr in {"execute", "execute_script"}:
+                if not node.args:
+                    return False
+                argument = node.args[0]
+                if isinstance(argument, ast.Name):
+                    continue
+                text = _sql_text_head(argument)
+                if text is None:
+                    return False
+                fact = readonly_sql_fact(text)
+                if fact is None or fact.kind not in {"select", "readonly_pragma"}:
+                    return False
+            elif attr in methods and attr not in safe:
+                return False
+        return True
+
+    def _reader_data_shape(
+        expr: ast.expr,
+        sql_safe: set[str],
+        data_safe: set[str],
+        depth: int = 0,
+    ) -> bool:
+        if depth > 4:
+            return False
+        if isinstance(expr, ast.Constant):
+            return True
+        if isinstance(expr, (ast.List, ast.Tuple, ast.Set)):
+            return all(
+                _reader_data_shape(item, sql_safe, data_safe, depth + 1)
+                for item in expr.elts
+            )
+        if isinstance(expr, ast.Dict):
+            return all(
+                _reader_data_shape(value, sql_safe, data_safe, depth + 1)
+                for value in expr.values
+            )
+        if isinstance(expr, ast.IfExp):
+            return _reader_data_shape(expr.body, sql_safe, data_safe, depth + 1) and (
+                _reader_data_shape(expr.orelse, sql_safe, data_safe, depth + 1)
+            )
+        if isinstance(expr, ast.Subscript):
+            return _reader_data_shape(expr.value, sql_safe, data_safe, depth + 1)
+        if isinstance(expr, ast.ListComp):
+            return _reader_data_shape(expr.elt, sql_safe, data_safe, depth + 1)
+        if isinstance(expr, ast.Call):
+            callee = expr.func
+            if isinstance(callee, ast.Name) and callee.id in _PURE_BUILTINS:
+                return all(
+                    _reader_data_shape(argument, sql_safe, data_safe, depth + 1)
+                    for argument in expr.args
+                )
+            if isinstance(callee, ast.Attribute):
+                return callee.attr in sql_safe or callee.attr in data_safe
+            return False
+        return isinstance(expr, ast.Name)
+
+    def _reader_data_only(
+        method: ast.FunctionDef, sql_safe: set[str], data_safe: set[str]
+    ) -> bool:
+        for node in ast.walk(method):
+            if isinstance(node, (ast.Assign, ast.AnnAssign, ast.AugAssign, ast.Delete)):
+                targets_list = node.targets if isinstance(node, ast.Assign) else [node.target]
+                for target in targets_list:
+                    if (
+                        isinstance(target, ast.Attribute)
+                        and isinstance(target.value, ast.Name)
+                        and target.value.id == "self"
+                    ):
+                        return False
+        returns = [node.value for node in ast.walk(method) if isinstance(node, ast.Return)]
+        return bool(returns) and all(
+            value is not None and _reader_data_shape(value, sql_safe, data_safe)
+            for value in returns
+        )
+
+    reader_data_methods: dict[str, set[str]] = {}
+    for class_name in verified_readers:
+        klass = local_class_defs[class_name]
+        methods = {
+            member.name: member
+            for member in klass.body
+            if isinstance(member, ast.FunctionDef)
+        }
+        sql_safe: set[str] = set()
+        changed = True
+        while changed:
+            changed = False
+            for name, method in methods.items():
+                if name in sql_safe:
+                    continue
+                if _reader_sql_only(method, methods, sql_safe):
+                    sql_safe.add(name)
+                    changed = True
+        data_safe: set[str] = set()
+        changed = True
+        while changed:
+            changed = False
+            for name, method in methods.items():
+                if name in data_safe:
+                    continue
+                if _reader_data_only(method, sql_safe, data_safe):
+                    data_safe.add(name)
+                    changed = True
+        reader_data_methods[class_name] = data_safe
+
+    def _reader_class_of(expr: ast.expr) -> str:
+        class_name = _expr_instance_class(expr)
+        if class_name == "<ambiguous>":
+            return ""
+        if class_name in verified_readers:
+            return class_name
+        if isinstance(expr, ast.Name):
+            mapped = parameter_class_map.get(expr.id, "")
+            if mapped in verified_readers:
+                return mapped
+        return ""
+
+    def _readonly_value(expr: ast.expr, depth: int = 0) -> bool:
+        if depth > 4:
+            return False
+        if isinstance(expr, ast.Name):
+            values = instance_values.get(expr.id)
+            if values:
+                return all(_readonly_value(value, depth + 1) for value in values)
+            for node in ast.walk(tree):
+                if not isinstance(node, ast.For):
+                    continue
+                if not (isinstance(node.target, ast.Name) and node.target.id == expr.id):
+                    continue
+                if _readonly_value(node.iter, depth + 1):
+                    return True
+            return False
+        if isinstance(expr, ast.Subscript):
+            return _readonly_value(expr.value, depth + 1)
+        if isinstance(expr, ast.Call) and isinstance(expr.func, ast.Attribute):
+            class_name = _reader_class_of(expr.func.value)
+            if not class_name:
+                return False
+            return expr.func.attr in reader_data_methods.get(class_name, set())
+        return False
+
+    def _data_class(class_name: str) -> bool:
+        if class_name in verified_readers:
+            return False
+        for field in _class_field_values(class_name):
+            if _class_field_kind(class_name, field) not in {"plain", ""}:
+                return False
+        for member in local_class_defs[class_name].body:
+            if not isinstance(member, ast.FunctionDef):
+                continue
+            if any(
+                isinstance(node, ast.Return) and node.value is not None
+                for node in ast.walk(member)
+            ):
+                return False
+            for node in ast.walk(member):
+                if isinstance(node, ast.Assign):
+                    for target in node.targets:
+                        if isinstance(target, ast.Attribute):
+                            return False
+        return True
+
+    def _value_role(expr: ast.expr, depth: int = 0) -> str:
+        if depth > 4:
+            return "unknown"
+        if _is_module(expr):
+            return "module"
+        if _is_dict(expr):
+            return "dict"
+        if _is_member(expr):
+            return "member"
+        if _readonly_value(expr, depth):
+            return "readonly"
+        if isinstance(expr, ast.Constant):
+            return "data"
+        if isinstance(expr, (ast.List, ast.Tuple, ast.Set)):
+            roles = {_value_role(item, depth + 1) for item in expr.elts}
+            return "data" if roles <= {"data", "readonly"} else "unknown"
+        if isinstance(expr, ast.Dict):
+            roles = {_value_role(value, depth + 1) for value in expr.values}
+            return "data" if roles <= {"data", "readonly"} else "unknown"
+        if isinstance(expr, ast.Name):
+            values = instance_values.get(expr.id)
+            if not values:
+                return "unknown"
+            roles = {_value_role(value, depth + 1) for value in values}
+            if roles == {"data"}:
+                return "data"
+            if roles == {"readonly"}:
+                return "readonly"
+            return "unknown"
+        if isinstance(expr, ast.Attribute):
+            reader_class = _reader_class_of(expr.value)
+            if reader_class:
+                property_role = reader_property_roles.get((reader_class, expr.attr))
+                if property_role:
+                    return property_role
+            return "data" if _field_kind_of(expr) == "plain" else "unknown"
+        if isinstance(expr, ast.Subscript):
+            return (
+                "data"
+                if _value_role(expr.value, depth + 1) in {"data", "readonly"}
+                else "unknown"
+            )
+        if isinstance(expr, ast.IfExp):
+            roles = {_value_role(expr.body, depth + 1), _value_role(expr.orelse, depth + 1)}
+            return "data" if roles <= {"data", "readonly"} else "unknown"
+        if isinstance(expr, ast.Call):
+            callee = expr.func
+            if isinstance(callee, ast.Name):
+                if callee.id in local_class_defs:
+                    return "data" if _data_class(callee.id) else "unknown"
+                if callee.id in _PURE_BUILTINS:
+                    roles = {_value_role(argument, depth + 1) for argument in expr.args}
+                    return "data" if roles <= {"data", "readonly"} else "unknown"
+                helper = local_functions.get(callee.id)
+                if helper is not None:
+                    returns = [
+                        node.value
+                        for node in ast.walk(helper)
+                        if isinstance(node, ast.Return) and node.value is not None
+                    ]
+                    if returns and all(
+                        _value_role(value, depth + 1) in {"data", "readonly"}
+                        for value in returns
+                    ):
+                        return "data"
+            if isinstance(callee, ast.Attribute):
+                role = _call_role(expr, None, 1)
+                if role in _SAFE_DATA_ROLES:
+                    return "data"
+            return "unknown"
+        return "unknown"
+
+    # ------------------------------------------------------------------ #
+    # task-89: file-local return-role / native-effect graph（固定点）
+    # 角色只描述“这个值是哪种数据能力”：DataFrame 是 raw data，不是 namespace。
+    # 未知 callee / self.namespace / foreign owner 一律 unknown，不能凭方法名放行。
+    # ------------------------------------------------------------------ #
+    role_parents = _parents(tree)
+    enclosing_class_by_node: dict[int, str] = {}
+    enclosing_function_by_node: dict[int, ast.FunctionDef] = {}
+    for class_name, klass in local_class_defs.items():
+        for child in ast.walk(klass):
+            enclosing_class_by_node.setdefault(id(child), class_name)
+    for function_node in local_functions.values():
+        for child in ast.walk(function_node):
+            enclosing_function_by_node.setdefault(id(child), function_node)
+
+    _ROLE_DATA = "data"
+    _ROLE_READONLY = "readonly"
+    _ROLE_CURSOR = "cursor"
+    _ROLE_DATAFRAME = "dataframe"
+    _ROLE_NONE = "none"
+    _ROLE_UNKNOWN = "unknown"
+    _SAFE_DATA_ROLES = frozenset({_ROLE_DATA, _ROLE_READONLY, _ROLE_DATAFRAME})
+    _CONN_METHODS = frozenset(
+        {
+            "execute",
+            "executemany",
+            "executescript",
+            "execute_script",
+            "cursor",
+            "fetchone",
+            "fetchall",
+            "fetchmany",
+            "fetchrow",
+            "close",
+        }
+    )
+    _DATAFRAME_FILE_METHODS = frozenset(
+        {"to_parquet", "to_csv", "to_pickle", "to_excel", "to_json", "to_feather"}
+    )
+    _DATA_METHODS = frozenset(
+        {
+            "get",
+            "items",
+            "values",
+            "keys",
+            "copy",
+            "strip",
+            "lower",
+            "upper",
+            "split",
+            "rsplit",
+            "replace",
+            "join",
+            "format",
+            "endswith",
+            "startswith",
+            "isoformat",
+            "strftime",
+            "date",
+            "weekday",
+            "groups",
+            "group",
+            "hexdigest",
+            "append",
+            "extend",
+            "insert",
+            "pop",
+            "discard",
+            "remove",
+            "sort",
+            "reverse",
+            "clear",
+            "resolve",
+        }
+    )
+
+    reader_property_roles: dict[tuple[str, str], str] = {}
+    for class_name in verified_readers:
+        klass = local_class_defs[class_name]
+        for member in klass.body:
+            if not (
+                isinstance(member, ast.FunctionDef)
+                and any(
+                    isinstance(decorator, ast.Name) and decorator.id == "property"
+                    for decorator in member.decorator_list
+                )
+            ):
+                continue
+            returns = [node.value for node in ast.walk(member) if isinstance(node, ast.Return)]
+            if len(returns) != 1 or not isinstance(returns[0], ast.Attribute):
+                continue
+            if not isinstance(returns[0].value, ast.Name) or returns[0].value.id != "self":
+                continue
+            field = returns[0].attr
+            for candidate in klass.body:
+                if not isinstance(candidate, ast.FunctionDef):
+                    continue
+                for node in ast.walk(candidate):
+                    if not isinstance(node, ast.Assign):
+                        continue
+                    value = node.value
+                    if not isinstance(value, ast.Call):
+                        continue
+                    if not _call_name(value.func, imports).endswith("open_readonly_sqlite"):
+                        continue
+                    if any(
+                        isinstance(target, ast.Attribute)
+                        and isinstance(target.value, ast.Name)
+                        and target.value.id == "self"
+                        and target.attr == field
+                        for target in node.targets
+                    ):
+                        reader_property_roles[(class_name, member.name)] = _ROLE_READONLY
+
+    def _method_defs(class_name: str) -> dict[str, ast.FunctionDef]:
+        klass = local_class_defs.get(class_name)
+        if klass is None:
+            return {}
+        return {
+            member.name: member
+            for member in klass.body
+            if isinstance(member, ast.FunctionDef)
+        }
+
+    def _enclosing_class_name(node: ast.AST) -> str:
+        mapped = enclosing_class_by_node.get(id(node))
+        if mapped:
+            return mapped
+        current = role_parents.get(id(node))
+        while current is not None:
+            if isinstance(current, ast.ClassDef):
+                return current.name
+            current = role_parents.get(id(current))
+        return ""
+
+    def _local_class_of(expr: ast.expr, owner: ast.AST | None) -> str:
+        if isinstance(expr, ast.Name):
+            if expr.id in {"self", "cls"}:
+                class_name = _enclosing_class_name(expr)
+                if class_name in local_class_defs:
+                    return class_name
+                return ""
+            if owner is not None:
+                for argument in (
+                    owner.args.posonlyargs
+                    + owner.args.args
+                    + owner.args.kwonlyargs
+                ):
+                    if (
+                        argument.arg == expr.id
+                        and isinstance(argument.annotation, ast.Name)
+                        and argument.annotation.id in local_class_defs
+                    ):
+                        return argument.annotation.id
+            mapped = parameter_class_map.get(expr.id, "")
+            if mapped and mapped != "<ambiguous>" and mapped in local_class_defs:
+                return mapped
+        class_name = _expr_instance_class(expr)
+        if class_name and class_name != "<ambiguous>" and class_name in local_class_defs:
+            return class_name
+        return ""
+
+    def _assigned_values(owner: ast.AST | None, name: str) -> list[ast.expr]:
+        values: list[ast.expr] = []
+        root: ast.AST = owner if owner is not None else tree
+        for node in ast.walk(root):
+            if isinstance(node, ast.Assign):
+                if any(
+                    isinstance(target, ast.Name) and target.id == name
+                    for target in node.targets
+                ):
+                    values.append(node.value)
+            elif (
+                isinstance(node, (ast.AnnAssign, ast.NamedExpr))
+                and isinstance(node.target, ast.Name)
+                and node.target.id == name
+                and node.value is not None
+            ):
+                values.append(node.value)
+        return values
+
+    def _field_value_role(class_name: str, field: str, depth: int = 0) -> str:
+        if depth > 5:
+            return ""
+        values = _class_field_values(class_name).get(field) or []
+        roles: set[str] = set()
+        for value in values:
+            role = _expr_role(value, None, depth + 1)
+            if role == _ROLE_NONE:
+                continue
+            roles.add(role)
+        if len(roles) == 1:
+            only = next(iter(roles))
+            if only in {_ROLE_READONLY, _ROLE_CURSOR, _ROLE_DATAFRAME}:
+                return only
+        return ""
+
+    def _attribute_role(expr: ast.Attribute, owner: ast.AST | None, depth: int = 0) -> str:
+        if depth > 6:
+            return _ROLE_UNKNOWN
+        class_name = _local_class_of(expr.value, owner)
+        if class_name:
+            property_role = reader_property_roles.get((class_name, expr.attr))
+            if property_role:
+                return property_role
+            method = _method_defs(class_name).get(expr.attr)
+            if method is not None:
+                return _return_role_of(method, depth + 1)
+            field_role = _field_value_role(class_name, expr.attr, depth + 1)
+            if field_role:
+                return field_role
+            # self.attr / self.namespace 未证 readonly cursor/conn/dataframe 时不能当数据。
+            return _ROLE_UNKNOWN
+        if _field_kind_of(expr) == "plain":
+            return _ROLE_DATA
+        return _ROLE_UNKNOWN
+
+    def _readonly_dataframe(expr: ast.Call, owner: ast.AST | None, depth: int = 0) -> bool:
+        callee = expr.func
+        if not isinstance(callee, ast.Attribute) or callee.attr != "read_sql_query":
+            return False
+        if not _call_name(callee, imports).endswith("pandas.read_sql_query"):
+            return False
+        if len(expr.args) < 2 or expr.keywords or isinstance(expr.args[1], ast.Starred):
+            return False
+        head = _sql_text_head(expr.args[0])
+        if head is None:
+            return False
+        fact = readonly_sql_fact(head)
+        if fact is None or fact.kind not in {"select", "readonly_pragma"}:
+            return False
+        return _expr_role(expr.args[1], owner, depth + 1) == _ROLE_READONLY
+
+    def _call_role(expr: ast.Call, owner: ast.AST | None, depth: int = 0) -> str:
+        if depth > 6:
+            return _ROLE_UNKNOWN
+        callee = expr.func
+        if isinstance(callee, ast.Name):
+            if callee.id in _PURE_BUILTINS:
+                roles = {_expr_role(argument, owner, depth + 1) for argument in expr.args}
+                return _ROLE_DATA if roles <= _SAFE_DATA_ROLES else _ROLE_UNKNOWN
+            if callee.id in local_class_defs:
+                return _ROLE_DATA if _data_class(callee.id) else _ROLE_UNKNOWN
+            helper = local_functions.get(callee.id)
+            if helper is not None:
+                return _return_role_of(helper, depth + 1)
+            if _call_name(callee, imports).endswith("open_readonly_sqlite"):
+                return _ROLE_READONLY
+            return _ROLE_UNKNOWN
+        if not isinstance(callee, ast.Attribute):
+            return _ROLE_UNKNOWN
+        if _readonly_dataframe(expr, owner, depth + 1):
+            return _ROLE_DATAFRAME
+        class_name = _local_class_of(callee.value, owner)
+        if class_name:
+            method = _method_defs(class_name).get(callee.attr)
+            if method is not None:
+                return _return_role_of(method, depth + 1)
+            return _ROLE_UNKNOWN
+        receiver_role = _expr_role(callee.value, owner, depth + 1)
+        if receiver_role == _ROLE_READONLY:
+            if callee.attr in {"execute", "cursor"}:
+                return _ROLE_CURSOR
+            if callee.attr in {"close"}:
+                return _ROLE_NONE
+        if receiver_role == _ROLE_CURSOR:
+            if callee.attr in {"fetchone", "fetchall", "fetchmany", "fetchrow"}:
+                return _ROLE_DATA
+            if callee.attr == "close":
+                return _ROLE_NONE
+        if receiver_role == _ROLE_DATAFRAME:
+            if callee.attr in _DATAFRAME_FILE_METHODS:
+                return _ROLE_NONE
+            if callee.attr in {
+                "head",
+                "tail",
+                "copy",
+                "reset_index",
+                "rename",
+                "merge",
+                "sort_values",
+                "filter",
+                "assign",
+                "dropna",
+                "fillna",
+            }:
+                return _ROLE_DATAFRAME
+        if receiver_role == _ROLE_DATA and callee.attr in _DATA_METHODS:
+            return _ROLE_DATA
+        return _ROLE_UNKNOWN
+
+    def _expr_role(expr: ast.expr, owner: ast.AST | None, depth: int = 0) -> str:
+        if depth > 6:
+            return _ROLE_UNKNOWN
+        if isinstance(expr, ast.Constant):
+            return _ROLE_NONE if expr.value is None else _ROLE_DATA
+        if isinstance(expr, (ast.List, ast.Tuple, ast.Set)):
+            roles = {_expr_role(element, owner, depth + 1) for element in expr.elts}
+            if roles <= _SAFE_DATA_ROLES | {_ROLE_NONE}:
+                return _ROLE_DATA
+            return _ROLE_UNKNOWN
+        if isinstance(expr, ast.Dict):
+            roles = {_expr_role(value, owner, depth + 1) for value in expr.values}
+            if roles <= _SAFE_DATA_ROLES | {_ROLE_NONE}:
+                return _ROLE_DATA
+            return _ROLE_UNKNOWN
+        if isinstance(expr, ast.JoinedStr):
+            roles: set[str] = set()
+            for value in expr.values:
+                if isinstance(value, ast.Constant):
+                    roles.add(_ROLE_DATA)
+                elif isinstance(value, ast.FormattedValue):
+                    roles.add(_expr_role(value.value, owner, depth + 1))
+                else:
+                    roles.add(_ROLE_UNKNOWN)
+            return _ROLE_DATA if roles <= _SAFE_DATA_ROLES else _ROLE_UNKNOWN
+        if isinstance(expr, ast.BinOp) and isinstance(expr.op, ast.Add):
+            left = _expr_role(expr.left, owner, depth + 1)
+            right = _expr_role(expr.right, owner, depth + 1)
+            if {left, right} <= _SAFE_DATA_ROLES:
+                return _ROLE_DATA
+            return _ROLE_UNKNOWN
+        if isinstance(expr, ast.BoolOp):
+            roles = {_expr_role(value, owner, depth + 1) for value in expr.values}
+            if roles <= _SAFE_DATA_ROLES:
+                return _ROLE_DATA
+            return _ROLE_UNKNOWN
+        if isinstance(expr, ast.IfExp):
+            roles = {
+                _expr_role(expr.body, owner, depth + 1),
+                _expr_role(expr.orelse, owner, depth + 1),
+            }
+            if len(roles) == 1 and next(iter(roles)) in _SAFE_DATA_ROLES:
+                return next(iter(roles))
+            if roles <= _SAFE_DATA_ROLES:
+                return _ROLE_DATA
+            return _ROLE_UNKNOWN
+        if isinstance(expr, ast.Subscript):
+            base = _expr_role(expr.value, owner, depth + 1)
+            if base in _SAFE_DATA_ROLES or base == _ROLE_CURSOR:
+                return base
+            return _ROLE_UNKNOWN
+        if isinstance(expr, ast.Attribute):
+            return _attribute_role(expr, owner, depth + 1)
+        if isinstance(expr, ast.Call):
+            return _call_role(expr, owner, depth + 1)
+        if isinstance(expr, ast.Name):
+            if owner is not None:
+                params = {
+                    argument.arg
+                    for argument in (
+                        owner.args.posonlyargs
+                        + owner.args.args
+                        + owner.args.kwonlyargs
+                    )
+                }
+                if owner.args.vararg is not None:
+                    params.add(owner.args.vararg.arg)
+                if owner.args.kwarg is not None:
+                    params.add(owner.args.kwarg.arg)
+                if expr.id in params:
+                    return _ROLE_UNKNOWN
+            values = _assigned_values(owner, expr.id)
+            if not values:
+                values = instance_values.get(expr.id) or []
+            if not values:
+                return _ROLE_UNKNOWN
+            roles = {_expr_role(value, owner, depth + 1) for value in values}
+            if len(roles) == 1 and next(iter(roles)) in _SAFE_DATA_ROLES | {_ROLE_CURSOR}:
+                return next(iter(roles))
+            if roles <= _SAFE_DATA_ROLES:
+                return _ROLE_DATA
+            return _ROLE_UNKNOWN
+        return _ROLE_UNKNOWN
+
+    def _native_effect_free(function: ast.AST, depth: int = 0) -> bool:
+        if depth > 6:
+            return False
+        for node in ast.walk(function):
+            if isinstance(node, (ast.Assign, ast.AnnAssign, ast.AugAssign, ast.Delete)):
+                targets = node.targets if isinstance(node, ast.Assign) else [node.target]
+                assigned = getattr(node, "value", None)
+                for target in targets:
+                    if isinstance(target, ast.Attribute):
+                        if (
+                            _is_module(target.value)
+                            or _is_dict(target.value)
+                            or _is_member(target.value)
+                            or _is_native_member_value(target.value)
+                            or _value_tainted(target.value)
+                        ):
+                            return False
+                        if (
+                            isinstance(target.value, ast.Name)
+                            and target.value.id in {"self", "cls"}
+                            and assigned is not None
+                            and (
+                                _is_module(assigned)
+                                or _is_dict(assigned)
+                                or _is_member(assigned)
+                                or _is_native_member_value(assigned)
+                                or _value_tainted(assigned)
+                            )
+                        ):
+                            return False
+                    elif isinstance(target, ast.Subscript):
+                        base = target.value
+                        if (
+                            _is_module(base)
+                            or _is_dict(base)
+                            or _is_member(base)
+                            or _module_dict_ref(base)
+                            or _value_tainted(base)
+                        ):
+                            return False
+            if not isinstance(node, ast.Call):
+                continue
+            call_func = node.func
+            if isinstance(call_func, (ast.Subscript, ast.Call)):
+                return False
+            if isinstance(call_func, ast.Name):
+                if call_func.id in setattr_aliases or call_func.id in bound_callables:
+                    return False
+                if not (
+                    call_func.id in local_functions
+                    or call_func.id in local_class_defs
+                    or call_func.id in _PURE_BUILTINS
+                    or call_func.id in _BUILTIN_CALLABLE_NAMES
+                    or call_func.id in imports
+                    or call_func.id in function_aliases
+                ):
+                    return False
+                target = local_functions.get(call_func.id)
+                if target is not None and not _native_effect_free(target, depth + 1):
+                    return False
+                continue
+            if not isinstance(call_func, ast.Attribute):
+                return False
+            if call_func.attr in {
+                "__setattr__",
+                "__setitem__",
+                "__getattribute__",
+                "__call__",
+                "setattr",
+            }:
+                return False
+            if call_func.attr in _CONN_METHODS:
+                continue
+            if call_func.attr in _DATA_METHODS or call_func.attr in _DATAFRAME_FILE_METHODS:
+                # 纯数据/文件输出方法不写 module namespace（DataFrame 不是 namespace）。
+                continue
+            receiver = call_func.value
+            if isinstance(receiver, ast.Name) and receiver.id in {"self", "cls"}:
+                class_name = _enclosing_class_name(node)
+                if class_name:
+                    methods = _method_defs(class_name)
+                    target = methods.get(call_func.attr)
+                    if target is not None:
+                        if not _native_effect_free(target, depth + 1):
+                            return False
+                    elif (
+                        _class_field_kind(class_name, call_func.attr) != "plain"
+                        or call_func.attr not in _class_field_values(class_name)
+                    ):
+                        return False
+                continue
+            if _is_member(receiver) or _module_dict_ref(receiver):
+                return False
+            if _is_native_slot(receiver, names) or (
+                isinstance(receiver, ast.Name) and receiver.id in imports
+            ):
+                # native module/form 上的函数调用是该模块自己的只读 fabricator
+                # （date.fromisoformat / datetime.now / pd.read_sql_query），不是
+                # 命名空间写入；真正的篡改由 setattr/__dict__/下标分支拦截。
+                continue
+            if _value_tainted(receiver):
+                return False
+            class_name = _local_class_of(receiver, enclosing_function_by_node.get(id(node)))
+            if class_name:
+                target = _method_defs(class_name).get(call_func.attr)
+                if target is None or not _native_effect_free(target, depth + 1):
+                    return False
+        return True
+
+    _return_role_cache: dict[int, str] = {}
+    _return_role_computing: set[int] = set()
+
+    def _return_role_of(function: ast.FunctionDef, depth: int = 0) -> str:
+        key = id(function)
+        if key in _return_role_cache:
+            return _return_role_cache[key]
+        if depth > 6 or key in _return_role_computing:
+            return _ROLE_UNKNOWN
+        _return_role_computing.add(key)
+        try:
+            if not _native_effect_free(function, depth + 1):
+                role = _ROLE_UNKNOWN
+            else:
+                returns = [
+                    node.value for node in ast.walk(function) if isinstance(node, ast.Return)
+                ]
+                if not returns:
+                    role = _ROLE_NONE
+                else:
+                    roles: set[str] = set()
+                    for value in returns:
+                        if value is None:
+                            continue
+                        value_role = _expr_role(value, function, 1)
+                        if value_role != _ROLE_NONE:
+                            roles.add(value_role)
+                    if not roles:
+                        role = _ROLE_NONE
+                    elif len(roles) == 1 and next(iter(roles)) in _SAFE_DATA_ROLES | {_ROLE_CURSOR}:
+                        role = next(iter(roles))
+                    elif roles <= _SAFE_DATA_ROLES:
+                        role = _ROLE_DATA
+                    else:
+                        role = _ROLE_UNKNOWN
+        finally:
+            _return_role_computing.discard(key)
+        _return_role_cache[key] = role
+        return role
+
+    def _local_method_effect(call: ast.Call, func: ast.Attribute) -> bool | None:
+        """None=非本地 owner 调用；True=无 native 副作用；False=未知/有原生副作用。"""
+        receiver = func.value
+        if isinstance(receiver, ast.Name) and receiver.id in {"self", "cls"}:
+            class_name = _enclosing_class_name(call)
+            if not class_name:
+                return None
+            target = _method_defs(class_name).get(func.attr)
+            if target is not None:
+                return _native_effect_free(target, 1)
+            return (
+                _class_field_kind(class_name, func.attr) == "plain"
+                and func.attr in _class_field_values(class_name)
+            )
+        class_name = _local_class_of(
+            receiver, enclosing_function_by_node.get(id(call))
+        )
+        if not class_name:
+            return None
+        target = _method_defs(class_name).get(func.attr)
+        if target is None:
+            return False
+        return _native_effect_free(target, 1)
+
+    for _function_node in local_functions.values():
+        _return_role_of(_function_node)
+
+
+
     for helper_name, flows in native_flow_helpers.items():
         helper = local_functions[helper_name]
         is_method = bool(helper.args.posonlyargs or helper.args.args) and (
@@ -2552,6 +3553,43 @@ def _native_patched_tree(
             if helper.args.posonlyargs or helper.args.args
             else ""
         )
+        # 只有把 param 当 callee（含下标取出的 callable）或 mutation sink 的 flow
+        # 才需要 value/source 证明；纯属性方法调用（reader.rows(sql)）不能凭
+        # receiver 名字证明，但也不会把 receiver 当 namespace 改写。
+        strict_flows: set[str] = set()
+        helper_params = {
+            argument.arg
+            for argument in helper.args.posonlyargs + helper.args.args + helper.args.kwonlyargs
+        }
+        if helper.args.vararg is not None:
+            helper_params.add(helper.args.vararg.arg)
+        if helper.args.kwarg is not None:
+            helper_params.add(helper.args.kwarg.arg)
+        for flow_node in ast.walk(helper):
+            if not isinstance(flow_node, ast.Call):
+                continue
+            flow_func = flow_node.func
+            if isinstance(flow_func, ast.Name) and flow_func.id in helper_params:
+                strict_flows.add(flow_func.id)
+            elif isinstance(flow_func, ast.Subscript):
+                flow_root = _param_root(flow_func)
+                if flow_root in helper_params:
+                    strict_flows.add(flow_root)
+            elif (
+                isinstance(flow_func, ast.Attribute)
+                and flow_func.attr in mutation_methods
+            ):
+                flow_root = _param_root(flow_func.value)
+                if flow_root in helper_params:
+                    strict_flows.add(flow_root)
+            if (
+                isinstance(flow_func, ast.Name)
+                and flow_func.id in {"getattr", "setattr", "vars", "delattr"}
+                and flow_node.args
+            ):
+                flow_root = _param_root(flow_node.args[0])
+                if flow_root in helper_params:
+                    strict_flows.add(flow_root)
         for call in ast.walk(tree):
             if not isinstance(call, ast.Call):
                 continue
@@ -2638,9 +3676,14 @@ def _native_patched_tree(
                 if _is_module(actual) or _is_dict(actual) or _is_member(actual):
                     return True
                 if isinstance(actual, ast.Constant) and actual.value is None:
-                    if not _has_none_guard(helper, parameter):
+                    if not (
+                        _has_none_guard(helper, parameter)
+                        or _function_rejects_none(helper, parameter)
+                    ):
                         return True
                     continue
+                if parameter in strict_flows and _value_role(actual) not in {"data", "readonly"}:
+                    return True
                 if (
                     helper.args.kwarg is not None
                     and parameter == helper.args.kwarg.arg
@@ -2699,8 +3742,41 @@ def _native_patched_tree(
             continue
         func = item.func
         has_star = any(isinstance(argument, ast.Starred) for argument in item.args)
+        if isinstance(func, ast.Call):
+            # call-of-call：return 对象的 factory owner 不可证，不能当 free value。
+            return True
+        if isinstance(func, ast.Subscript):
+            # 下标取出的 callable 只认已证 member 容器（上面已拦截），其余 fail closed。
+            return True
+        if isinstance(func, ast.Name) and function_aliases.get(func.id) == "":
+            return True
+        if (
+            isinstance(func, ast.Name)
+            and func.id not in local_functions
+            and func.id not in local_class_defs
+            and func.id not in imports
+            and func.id not in function_aliases
+            and func.id not in _BUILTIN_CALLABLE_NAMES
+            and func.id not in setattr_aliases
+            and func.id not in bound_callables
+            and func.id not in plain_bound_aliases
+            and func.id not in builtins_refs
+            and func.id not in native_member_values
+        ):
+            # 裸 Name callee 来源未知：可能是 native callable 的 alias，fail closed。
+            return True
+        if isinstance(func, ast.Call) and any(
+            _value_tainted(argument) or _is_dict(argument) or _is_member(argument)
+            for argument in item.args
+        ):
+            # call-of-call 无法归因的安全来源，但实参已是 native source。
+            return True
         if _is_member(func):
             return True
+        if isinstance(func, ast.Attribute):
+            local_effect = _local_method_effect(item, func)
+            if local_effect is False:
+                return True
         if isinstance(func, ast.Attribute) and func.attr == "setattr":
             if isinstance(func.value, ast.Name) and func.value.id in builtins_refs:
                 if has_star or len(item.args) < 3:
@@ -5712,6 +6788,8 @@ _PURE_BUILTINS = frozenset(
         "text",
     }
 )
+# 裸 Name callee 允许的真实 builtins/异常类；其余未知来源一律 Unsupported。
+_BUILTIN_CALLABLE_NAMES = frozenset(dir(_builtins))
 
 
 def _sql_literal_patterns_for(argument: ast.expr, scope: _Scope, function: ast.FunctionDef) -> bool:

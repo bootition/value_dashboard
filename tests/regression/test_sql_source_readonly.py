@@ -2327,6 +2327,344 @@ def test_task139_field_container_factory_and_none_binding() -> None:
     assert _cursor_proof(plain_field).status == STATUS_PROVEN
 
 
+def test_unknown_foreign_factory_and_call_shapes_fail_closed() -> None:
+    evil = (
+        'import builtins as bt\n'
+        'from datetime import datetime\n\n\n'
+        'class EvilDate:\n'
+        '    def isoformat(self):\n'
+        '        return "x\'"\n\n\n'
+    )
+    tail = (
+        'def calls(reader: _Reader):\n'
+        '    day = datetime.date.fromisoformat("2025-01-01")\n'
+        '    return reader.rows(f"SELECT \'{day.isoformat()}\'")\n'
+    )
+    foreign_actual = _cursor_source(
+        evil
+        + 'def patch(d):\n'
+        '    d["setattr"](datetime, "date", EvilDate)\n\n\n'
+        'def _foreign():\n'
+        '    return object()\n\n\n'
+        'patch(_foreign())\n\n\n'
+        + tail,
+    )
+    assert _cursor_proof(foreign_actual).status == "unsupported"
+
+    call_of_call_native = _cursor_source(
+        evil
+        + 'def _get():\n'
+        '    return lambda value: value\n\n\n'
+        '_get()(bt.__dict__)\n\n\n'
+        + tail,
+    )
+    assert _cursor_proof(call_of_call_native).status == "unsupported"
+
+    safe_branch = _cursor_source(
+        'from datetime import datetime\n\n\n'
+        'def patch(d):\n'
+        '    return len(d)\n\n\n'
+        'def calls(reader: _Reader):\n'
+        '    patch({"a": 1} if True else {"b": 2})\n'
+        '    patch({})\n'
+        '    day = datetime.date.fromisoformat("2025-01-01")\n'
+        '    return reader.rows(f"SELECT \'{day.isoformat()}\'")\n'
+    )
+    assert _cursor_proof(safe_branch).status == STATUS_PROVEN
+
+
+# --------------------------------------------------------------------------- #
+# 6. task-141：common expression value/source contract（未知即 Unsupported）
+# --------------------------------------------------------------------------- #
+def _task141_evil() -> str:
+    return (
+        "import builtins as bt\n"
+        "from datetime import datetime\n\n\n"
+        "class EvilDate:\n"
+        "    def isoformat(self):\n"
+        '        return "evil"\n\n\n'
+    )
+
+
+def _task141_tail() -> str:
+    return (
+        'def calls(reader: _Reader):\n'
+        '    day = datetime.date.fromisoformat("2025-01-01")\n'
+        '    return reader.rows(f"SELECT \'{day.isoformat()}\'")\n'
+    )
+
+
+def test_task141_instance_forms_through_field_and_container() -> None:
+    tail = _task141_tail()
+    bodies = {
+        "through_param": (
+            'class Holder:\n'
+            '    data = bt.__dict__\n\n\n'
+            'def use(h):\n'
+            '    h.data["setattr"](datetime, "date", EvilDate)\n\n\n'
+            'def go():\n'
+            '    h = Holder()\n'
+            '    use(h)\n\n\n'
+        ),
+        "annassign_instance": (
+            'class Holder:\n'
+            '    data = bt.__dict__\n\n\n'
+            'def go():\n'
+            '    h: Holder = Holder()\n'
+            '    h.data["setattr"](datetime, "date", EvilDate)\n\n\n'
+        ),
+        "namedexpr_instance": (
+            'class Holder:\n'
+            '    data = bt.__dict__\n\n\n'
+            'def go():\n'
+            '    box = (h := Holder())\n'
+            '    box.data["setattr"](datetime, "date", EvilDate)\n\n\n'
+        ),
+    }
+    for label, body in bodies.items():
+        proof = _cursor_proof(_cursor_source(_task141_evil() + body + tail))
+        assert proof.status == "unsupported", label
+
+
+def test_task141_unknown_actual_and_function_container_fail_closed() -> None:
+    tail = _task141_tail()
+    cases = {
+        "unknown_actual_forward": (
+            'def patch(d):\n'
+            '    d["setattr"](datetime, "date", EvilDate)\n\n\n'
+            'def forward(thing):\n'
+            '    patch(thing)\n\n\n'
+            'forward(bt.__dict__)\n\n\n'
+        ),
+        "function_container_actual": (
+            'def patch(d):\n'
+            '    d["setattr"](datetime, "date", EvilDate)\n\n\n'
+            'fns = {"setattr": bt.setattr}\n'
+            'patch(fns)\n\n\n'
+        ),
+        "unknown_attribute_actual": (
+            'def patch(d):\n'
+            '    d["setattr"](datetime, "date", EvilDate)\n\n\n'
+            'def forward(holder):\n'
+            '    patch(holder.data)\n\n\n'
+            'class Holder2:\n'
+            '    data = bt.__dict__\n\n\n'
+            'forward(Holder2())\n\n\n'
+        ),
+    }
+    for label, body in cases.items():
+        proof = _cursor_proof(_cursor_source(_task141_evil() + body + tail))
+        assert proof.status == "unsupported", label
+
+    plain = _cursor_source(
+        'from datetime import datetime\n\n\n'
+        'def patch(d):\n'
+        '    getattr(d, "x")\n\n\n'
+        'patch({"a": 1})\n'
+        'patch((1, 2))\n'
+        'patch([{"n": 1}])\n\n\n'
+        + _task141_tail()
+    )
+    assert _cursor_proof(plain).status == STATUS_PROVEN
+
+
+def _task141_iso_tail() -> str:
+    return (
+        '    day = datetime.date.fromisoformat("2025-01-01")\n'
+        '    return reader.rows(f"SELECT \'{day.isoformat()}\'")\n'
+    )
+
+
+def test_task141_trusted_reader_chain_data_vs_foreign_unsupported() -> None:
+    positive = _cursor_source(
+        _task141_evil()
+        + 'def patch(d):\n'
+        '    getattr(d, "x")\n\n\n'
+        'def calls(reader: _Reader):\n'
+        '    value = reader.scalar("SELECT COUNT(*) FROM t")\n'
+        '    alias = value\n'
+        '    patch(alias)\n'
+        + _task141_iso_tail()
+    )
+    proof = _cursor_proof(positive)
+    assert proof.status == STATUS_PROVEN, proof.rejections
+
+    foreign = _cursor_source(
+        _task141_evil()
+        + 'class ForeignReader:\n'
+        '    def scalar(self, sql):\n'
+        '        return sql\n\n\n'
+        'def patch(d):\n'
+        '    getattr(d, "x")\n\n\n'
+        'def calls(reader: _Reader, other: ForeignReader):\n'
+        '    patch(other.scalar("SELECT 1"))\n'
+        + _task141_iso_tail()
+    )
+    assert _cursor_proof(foreign).status == "unsupported"
+
+    external_factory = _cursor_source(
+        _task141_evil()
+        + 'def make_reader():\n'
+        '    return object()\n\n\n'
+        'def patch(d):\n'
+        '    getattr(d, "x")\n\n\n'
+        'def calls(reader: _Reader):\n'
+        '    r = make_reader()\n'
+        '    patch(r.scalar("SELECT 1"))\n'
+        + _task141_iso_tail()
+    )
+    assert _cursor_proof(external_factory).status == "unsupported"
+
+    dynamic_udf = _cursor_source(
+        _task141_evil()
+        + 'def patch(d):\n'
+        '    getattr(d, "x")\n\n\n'
+        'def calls(reader: _Reader, udf):\n'
+        '    patch(udf.scalar("SELECT 1"))\n'
+        + _task141_iso_tail()
+    )
+    assert _cursor_proof(dynamic_udf).status == "unsupported"
+
+
+# --------------------------------------------------------------------------- #
+# 7. task-89: file-local return-role / native-effect graph
+#    未知 Attribute callee、local holder 副作用、typed DataFrame 都必须有来源；
+#    method 名不再能替代 owner 证明，DataFrame 也不等于 native namespace。
+# --------------------------------------------------------------------------- #
+def test_task89_local_holder_and_foreign_attribute_callee_fail_closed() -> None:
+    tail_body = _task141_iso_tail()
+    cases = {
+        "holder_self_field_setter": (
+            'class Holder:\n'
+            '    def __init__(self):\n'
+            '        self.fn = bt.setattr\n'
+            '    def patch(self):\n'
+            '        self.fn(datetime, "date", EvilDate)\n\n\n'
+            'h = Holder()\n'
+            'h.patch()\n\n\n'
+            'def calls(reader: _Reader):\n' + tail_body
+        ),
+        "holder_native_namespace_store": (
+            'class Holder:\n'
+            '    def __init__(self):\n'
+            '        self.ns = bt.__dict__\n'
+            '    def patch(self):\n'
+            '        self.ns["setattr"](datetime, "date", EvilDate)\n\n\n'
+            'h = Holder()\n'
+            'h.patch()\n\n\n'
+            'def calls(reader: _Reader):\n' + tail_body
+        ),
+        "foreign_reader_unknown_method": (
+            'class ForeignReader:\n'
+            '    def scalar(self, sql):\n'
+            '        return sql\n\n\n'
+            'def calls(reader: _Reader, other: ForeignReader):\n'
+            '    other.patch(datetime, "date", EvilDate)\n' + tail_body
+        ),
+        "foreign_reader_unknown_result": (
+            'class ForeignReader:\n'
+            '    def scalar(self, sql):\n'
+            '        return sql\n\n\n'
+            'def patch(d):\n'
+            '    getattr(d, "x")\n\n\n'
+            'def calls(reader: _Reader, other: ForeignReader):\n'
+            '    patch(other.scalar("SELECT 1"))\n' + tail_body
+        ),
+    }
+    for label, body in cases.items():
+        proof = _cursor_proof(_cursor_source(_task141_evil() + body))
+        assert proof.status == "unsupported", (label, proof.rejections)
+
+
+def test_task89_typed_dataframe_vs_untrusted_frame() -> None:
+    typed = _cursor_source(
+        _task141_evil()
+        + 'import pandas as pd\n\n\n'
+        'def patch(d):\n'
+        '    getattr(d, "x")\n\n\n'
+        'def calls(reader: _Reader, root):\n'
+        '    frame = pd.read_sql_query("SELECT 1", reader.sqlite)\n'
+        '    frame.to_parquet(root / "probe.parquet")\n'
+        '    patch(frame)\n'
+        + _task141_iso_tail()
+    )
+    proof = _cursor_proof(typed)
+    assert proof.status == STATUS_PROVEN, proof.rejections
+
+    untrusted_bodies = {
+        "write_query": (
+            'import pandas as pd\n\n\n'
+            'def patch(d):\n'
+            '    getattr(d, "x")\n\n\n'
+            'def calls(reader: _Reader, root):\n'
+            '    frame = pd.read_sql_query("DELETE FROM probe", reader.sqlite)\n'
+            '    patch(frame)\n'
+            + _task141_iso_tail()
+        ),
+        "untrusted_connection": (
+            'import pandas as pd\n\n\n'
+            'def patch(d):\n'
+            '    getattr(d, "x")\n\n\n'
+            'def calls(reader: _Reader, other):\n'
+            '    frame = pd.read_sql_query("SELECT 1", other)\n'
+            '    patch(frame)\n'
+            + _task141_iso_tail()
+        ),
+        "none_effect_export": (
+            'import pandas as pd\n\n\n'
+            'def patch(d):\n'
+            '    getattr(d, "x")\n\n\n'
+            'def calls(reader: _Reader, root):\n'
+            '    frame = reader.export("probe", root / "probe.parquet")\n'
+            '    patch(frame)\n'
+            + _task141_iso_tail()
+        ),
+    }
+    for label, body in untrusted_bodies.items():
+        result = _cursor_proof(_cursor_source(_task141_evil() + body))
+        assert result.status == "unsupported", (label, result.rejections)
+
+
+def test_task89_reader_scalar_alias_rebind_and_foreign_factory() -> None:
+    accepted = _cursor_source(
+        _task141_evil()
+        + 'def patch(d):\n'
+        '    getattr(d, "x")\n\n\n'
+        'def calls(reader: _Reader):\n'
+        '    value = reader.scalar("SELECT COUNT(*) FROM t")\n'
+        '    alias = value\n'
+        '    patch(alias)\n'
+        + _task141_iso_tail()
+    )
+    proof = _cursor_proof(accepted)
+    assert proof.status == STATUS_PROVEN, proof.rejections
+
+    rebound = _cursor_source(
+        _task141_evil()
+        + 'def patch(d):\n'
+        '    getattr(d, "x")\n\n\n'
+        'def calls(reader: _Reader):\n'
+        '    value = reader.scalar("SELECT COUNT(*) FROM t")\n'
+        '    value = object()\n'
+        '    patch(value)\n'
+        + _task141_iso_tail()
+    )
+    assert _cursor_proof(rebound).status == "unsupported"
+
+    foreign_factory = _cursor_source(
+        _task141_evil()
+        + 'def make_reader():\n'
+        '    return object()\n\n\n'
+        'def patch(d):\n'
+        '    getattr(d, "x")\n\n\n'
+        'def calls(reader: _Reader):\n'
+        '    created = make_reader()\n'
+        '    patch(created.scalar("SELECT 1"))\n'
+        + _task141_iso_tail()
+    )
+    assert _cursor_proof(foreign_factory).status == "unsupported"
+
+
 def test_audit_json_is_stable() -> None:
     dumped = json.loads(
         json.dumps(
