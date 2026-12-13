@@ -839,7 +839,12 @@ def test_execute_bound_method_alias_is_a_sink_not_a_name_shortcut(tmp_path: Path
             ),
         ),
     )
-    _assert_unsupported_any(capability_alias, "alias_execute_sink_unproven", "opaque_sql_escape")
+    _assert_unsupported_any(
+        capability_alias,
+        "alias_execute_sink_unproven",
+        "opaque_sql_escape",
+        "opaque_capability_escape",
+    )
 
     unknown_receiver = _mutated_proof(
         tmp_path / "alias-unknown",
@@ -927,32 +932,155 @@ def test_local_helper_sql_parameter_taint_reaches_opaque_calls(tmp_path: Path) -
     _assert_unsupported(proof, "opaque_sql_escape")
 
 
-def test_loader_proof_rejects_unchecked_accepted_return(tmp_path: Path) -> None:
-    accepted = '        return getattr(module, "_cold_archive_split_mtime", None) == SPLIT_SCRIPT.stat().st_mtime_ns'
-    unchecked = _mutated_proof(
-        tmp_path / "unchecked",
-        switch_mutations=((accepted, "        return True"),),
-    )
-    _assert_unsupported(unchecked, "loader_extra_return")
+_CACHE_GUARD = (
+    "    if _is_current_split_module(existing):\n"
+    "        return existing"
+)
+_PRIMITIVE_IMPORT = (
+    "from app.core.storage.module_identity import cached_module_matches_source"
+)
+_PRIMITIVE_BODY = (
+    "    return cached_module_matches_source(\n"
+    "        module,\n"
+    "        source_path=SPLIT_SCRIPT,\n"
+    '        marker_attr="_cold_archive_split_mtime",\n'
+    "    )"
+)
 
-    reversed_origin = _mutated_proof(
-        tmp_path / "reversed",
-        switch_mutations=(
-            ("if Path(origin).resolve() != SPLIT_SCRIPT.resolve():", "if Path(origin).resolve() == SPLIT_SCRIPT.resolve():"),
+
+def test_cache_guard_selector_marker_and_import_identity_fail(tmp_path: Path) -> None:
+    cases = {
+        "source-selector": (
+            "source_path=SPLIT_SCRIPT",
+            'source_path=SPLIT_SCRIPT.parent / "evil.py"',
         ),
-    )
-    _assert_unsupported(reversed_origin, "loader_extra_return")
+        "marker-selector": (
+            'marker_attr="_cold_archive_split_mtime"',
+            'marker_attr="_other_mtime"',
+        ),
+        "marker-not-literal": (
+            'marker_attr="_cold_archive_split_mtime"',
+            "marker_attr=MARKER",
+        ),
+        "import-other-module": (
+            _PRIMITIVE_IMPORT,
+            "from app.core.storage.path_policy import cached_module_matches_source",
+        ),
+        "import-name-rebound": (
+            _PRIMITIVE_IMPORT,
+            _PRIMITIVE_IMPORT
+            + "\ncached_module_matches_source = lambda *a, **k: True",
+        ),
+        "helper-return-true": (_PRIMITIVE_BODY, "    return True"),
+        "helper-inverted": (
+            "    return cached_module_matches_source(",
+            "    return not cached_module_matches_source(",
+        ),
+        "loader-marker-attribute": (
+            "module._cold_archive_split_mtime =",
+            "module._other_split_mtime =",
+        ),
+    }
+    for name, (old, new) in cases.items():
+        proof = _mutated_proof(
+            tmp_path / name,
+            switch_mutations=((old, new),),
+        )
+        _assert_unsupported(proof, "loader_extra_return")
 
-    bypassed_origin = _mutated_proof(
-        tmp_path / "bypass",
+
+def test_cache_guard_branch_dominance_and_direct_return_fail(tmp_path: Path) -> None:
+    cases = {
+        "guard-true": (
+            _CACHE_GUARD,
+            "    if True:\n        return existing",
+        ),
+        "guard-inverted": (
+            _CACHE_GUARD,
+            "    if not _is_current_split_module(existing):\n        return existing",
+        ),
+        "guard-dead-if": (
+            _CACHE_GUARD,
+            "    if False:\n        if _is_current_split_module(existing):\n"
+            "            return existing",
+        ),
+        "guard-not-direct-return": (
+            _CACHE_GUARD,
+            "    if _is_current_split_module(existing):\n        pass\n    return existing",
+        ),
+    }
+    for name, (old, new) in cases.items():
+        proof = _mutated_proof(
+            tmp_path / name,
+            switch_mutations=((old, new),),
+        )
+        _assert_unsupported(proof, "loader_extra_return")
+
+
+def test_writer_alias_comprehension_and_keyword_sql_taint_fail(tmp_path: Path) -> None:
+    guard = "    if authorized is None:\n        return EXIT_REFUSED"
+    writer_alias = _mutated_proof(
+        tmp_path / "writer-alias",
         switch_mutations=(
             (
-                "        if Path(origin).resolve() != SPLIT_SCRIPT.resolve():\n            return False",
-                "        pass",
+                guard,
+                guard
+                + "\n    w = target.writer\n"
+                + "    external_runner.purge(w())",
             ),
         ),
     )
-    _assert_unsupported(bypassed_origin, "loader_extra_return")
+    _assert_unsupported(writer_alias, "opaque_capability_escape")
+
+    comprehension = _mutated_proof(
+        tmp_path / "comprehension",
+        switch_mutations=(
+            (
+                guard,
+                guard
+                + "\n    external_runner.purge(list(x for x in authorized))",
+            ),
+        ),
+    )
+    _assert_unsupported(comprehension, "opaque_capability_escape")
+
+    helper = (
+        "def _purge_value(v):\n"
+        "    external_runner.purge(v)\n"
+        "\n\n"
+    )
+    keyword_taint = _mutated_proof(
+        tmp_path / "keyword-taint",
+        switch_mutations=(
+            (
+                "def _load_split_module() -> Any:",
+                helper + "def _load_split_module() -> Any:",
+            ),
+            (
+                guard,
+                guard
+                + "\n    _purge_value(v=\"DELETE FROM stock_beta\")",
+            ),
+        ),
+    )
+    _assert_unsupported(keyword_taint, "opaque_sql_escape")
+
+
+def test_safe_logging_join_and_subscript_projections_stay_proved(tmp_path: Path) -> None:
+    guard = "    if authorized is None:\n        return EXIT_REFUSED"
+    proof = _mutated_proof(
+        tmp_path / "safe-logging",
+        switch_mutations=(
+            (
+                guard,
+                guard
+                + '\n    logger.info("%s", "/".join(authorized))'
+                + '\n    logger.info("%s", authorized[0])',
+            ),
+        ),
+    )
+    assert proof.proved
+    assert len(proof.descriptors) == 4
 
 
 def test_loader_runtime_state_semantics(tmp_path: Path) -> None:

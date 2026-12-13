@@ -115,7 +115,6 @@ import logging
 import os
 import re
 import sys
-import types
 from collections.abc import Sequence
 from dataclasses import dataclass
 from pathlib import Path
@@ -127,6 +126,7 @@ PROJECT_ROOT = Path(__file__).resolve().parents[1]
 if str(PROJECT_ROOT) not in sys.path:
     sys.path.insert(0, str(PROJECT_ROOT))
 
+from app.core.storage.module_identity import cached_module_matches_source  # noqa: E402
 from app.core.storage.path_policy import PathIsolationError  # noqa: E402
 from app.core.storage.update_lock import any_write_lock_active  # noqa: E402
 
@@ -209,22 +209,18 @@ def _load_split_module() -> Any:
 
 
 def _is_current_split_module(module: Any) -> bool:
-    """Whether a cached sys.modules entry is provably the literal sibling file."""
-    if module is None or not isinstance(module, types.ModuleType):
-        return False
-    spec = getattr(module, "__spec__", None)
-    origin = getattr(spec, "origin", None)
-    if not isinstance(origin, str) or not origin:
-        return False
-    try:
-        if Path(origin).resolve() != SPLIT_SCRIPT.resolve():
-            return False
-        file_value = getattr(module, "__file__", None)
-        if not isinstance(file_value, str) or Path(file_value).resolve() != SPLIT_SCRIPT.resolve():
-            return False
-        return getattr(module, "_cold_archive_split_mtime", None) == SPLIT_SCRIPT.stat().st_mtime_ns
-    except OSError:
-        return False
+    """Delegate cached-module identity to the independently committed primitive.
+
+    This wrapper intentionally contains nothing but the exact same module
+    argument, the literal SPLIT_SCRIPT source path and the literal marker
+    attribute name. All type/spec/origin/file/mtime contract logic lives in
+    app.core.storage.module_identity and is reviewed/tested there.
+    """
+    return cached_module_matches_source(
+        module,
+        source_path=SPLIT_SCRIPT,
+        marker_attr="_cold_archive_split_mtime",
+    )
 
 
 def _is_inside(child: Path, parent: Path) -> bool:

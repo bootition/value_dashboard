@@ -456,11 +456,15 @@ def _verify_cache_guard(
     lookup: Any,
     functions: dict[str, ast.FunctionDef],
 ) -> bool:
-    """A cached module may be returned only after a guard that re-checks it.
+    """Verify the single call-shape that may reuse a cached module.
 
-    The guard helper must compare the cached module's __spec__.origin / __file__
-    against the same literal SPLIT_SCRIPT path and its mtime. A bare
-    ``if name in sys.modules: return sys.modules[name]`` never qualifies.
+    The loader may return a cached object only through a direct positive branch
+    of _is_current_split_module(existing) whose helper body is nothing but a
+    return of the independently committed primitive imported by its real
+    module/name identity, called with the exact module argument, the literal
+    SPLIT_SCRIPT source path and the literal marker attribute that the loader
+    itself wrote after exec. Origin/file/mtime heuristics are not interpreted
+    here; that contract belongs to the reviewed primitive.
     """
     value = return_node.value
     if not isinstance(value, ast.Name):
@@ -487,130 +491,122 @@ def _verify_cache_guard(
         if isinstance(current, ast.If) and return_node in current.body:
             guard = current
         current = parents.get(current)
-    if guard is None or not (guard.body and isinstance(guard.body[-1], ast.Return)):
+    if guard is None:
         return False
-    if guard.body[-1] is not return_node:
+    if not any(statement is guard for statement in loader.body):
+        return False
+    ancestor = parents.get(guard)
+    while ancestor is not None and not isinstance(ancestor, ast.FunctionDef):
+        if isinstance(ancestor, ast.If) and _const_truth(ancestor.test) is False:
+            return False
+        ancestor = parents.get(ancestor)
+    if len(guard.body) != 1 or guard.body[0] is not return_node:
+        return False
+    if guard.lineno <= assigned.lineno:
         return False
     test = guard.test
-    if not (isinstance(test, ast.Call) and isinstance(test.func, ast.Name)):
+    if not (
+        isinstance(test, ast.Call)
+        and isinstance(test.func, ast.Name)
+        and len(test.args) == 1
+        and isinstance(test.args[0], ast.Name)
+        and test.args[0].id == cached_name
+        and not test.keywords
+    ):
         return False
-    helper = functions.get(test.func.id)
+    helper_name = test.func.id
+    helper = functions.get(helper_name)
     if helper is None:
         return False
-    if not any(isinstance(argument, ast.Name) and argument.id == cached_name for argument in test.args):
+    if _binding_nodes(loader, helper_name):
         return False
-    attributes = {
-        node.attr for node in ast.walk(helper) if isinstance(node, ast.Attribute)
-    }
-    if not {"resolve", "stat", "st_mtime_ns"} <= attributes:
+    helper_params = _positional_params(helper)
+    if len(helper_params) != 1:
         return False
-    constants = {
-        node.value
-        for node in ast.walk(helper)
-        if isinstance(node, ast.Constant) and isinstance(node.value, str)
-    }
-    if not {"__spec__", "origin", "__file__", "_cold_archive_split_mtime"} <= constants:
-        return False
-    helper_returns = _returns(helper)
-    if len(helper_returns) < 2:
-        return False
-    accepted_returns = [
-        item
-        for item in helper_returns
-        if isinstance(item.value, ast.Compare)
-        and len(item.value.ops) == 1
-        and isinstance(item.value.ops[0], ast.Eq)
-        and "st_mtime_ns"
-        in {node.attr for node in ast.walk(item.value) if isinstance(node, ast.Attribute)}
-    ]
-    if len(accepted_returns) != 1:
-        return False
-    final_return = accepted_returns[0]
-    final_value = final_return.value
-    final_constants = {
-        node.value
-        for node in ast.walk(final_value)
-        if isinstance(node, ast.Constant) and isinstance(node.value, str)
-    }
-    if "_cold_archive_split_mtime" not in final_constants:
-        return False
-    if "st_mtime_ns" not in {
-        node.attr for node in ast.walk(final_value) if isinstance(node, ast.Attribute)
-    }:
-        return False
-    for other in helper_returns:
-        if other is final_return:
-            continue
+    helper_body = [
+        statement
+        for statement in helper.body
         if not (
-            isinstance(other.value, ast.Constant) and other.value.value is False
+            isinstance(statement, ast.Expr)
+            and isinstance(statement.value, ast.Constant)
+            and isinstance(statement.value.value, str)
+        )
+    ]
+    if (
+        len(helper_body) != 1
+        or not isinstance(helper_body[0], ast.Return)
+        or helper_body[0].value is None
+    ):
+        return False
+    primitive_call = helper_body[0].value
+    if not (
+        isinstance(primitive_call, ast.Call)
+        and isinstance(primitive_call.func, ast.Name)
+        and len(primitive_call.args) == 1
+        and isinstance(primitive_call.args[0], ast.Name)
+        and primitive_call.args[0].id == helper_params[0]
+    ):
+        return False
+    keywords = {
+        keyword.arg: keyword.value for keyword in primitive_call.keywords if keyword.arg
+    }
+    if set(keywords) != {"source_path", "marker_attr"}:
+        return False
+    marker_value = keywords["marker_attr"]
+    if not (
+        isinstance(marker_value, ast.Constant) and isinstance(marker_value.value, str)
+    ):
+        return False
+    try:
+        source_value = _resolve_path(keywords["source_path"], switch_file, lookup)
+    except _Unsupported:
+        return False
+    if not source_value.is_absolute() or source_value.resolve() != split_path.resolve():
+        return False
+    imported_name = primitive_call.func.id
+    switch_tree = _parse(switch_file)
+    import_nodes = [
+        node
+        for node in switch_tree.body
+        if isinstance(node, ast.ImportFrom)
+        and node.module == "app.core.storage.module_identity"
+        and any(alias.name == "cached_module_matches_source" for alias in node.names)
+    ]
+    if len(import_nodes) != 1:
+        return False
+    import_node = import_nodes[0]
+    local_imports = [
+        alias.asname or alias.name
+        for alias in import_node.names
+        if alias.name == "cached_module_matches_source"
+    ]
+    if local_imports != [imported_name]:
+        return False
+    for node in ast.walk(switch_tree):
+        if isinstance(node, (ast.FunctionDef, ast.ClassDef)) and node.name == imported_name:
+            return False
+        if isinstance(node, ast.Assign):
+            for target in node.targets:
+                if _target_contains(target, imported_name):
+                    return False
+        if isinstance(node, (ast.AnnAssign, ast.AugAssign)) and _target_contains(
+            node.target, imported_name
         ):
             return False
-    local = _local_values(helper)
-
-    def guarded_path_check(keyword: str) -> bool:
-        parents = _parents(helper)
-        for node in ast.walk(helper):
-            if not isinstance(node, ast.If) or not node.body:
-                continue
-            last = node.body[-1]
-            if not (
-                isinstance(last, ast.Return)
-                and isinstance(last.value, ast.Constant)
-                and last.value.value is False
-            ):
-                continue
-            if node.lineno >= final_return.lineno:
-                continue
-            test = node.test
-            ancestor = parents.get(node)
-            dead = False
-            while ancestor is not None and ancestor is not helper:
-                if isinstance(ancestor, ast.If) and _const_truth(ancestor.test) is False:
-                    dead = True
-                    break
-                ancestor = parents.get(ancestor)
-            if dead:
-                continue
-            if not any(
-                isinstance(item, ast.Compare)
-                and any(isinstance(op, ast.NotEq) for op in item.ops)
-                for item in ast.walk(test)
-            ):
-                continue
-            for name in {item.id for item in ast.walk(test) if isinstance(item, ast.Name)}:
-                for expression in local.get(name, ()):
-                    if any(
-                        isinstance(item, ast.Constant) and item.value == keyword
-                        for item in ast.walk(expression)
-                    ):
-                        return True
-        return False
-
-    if not guarded_path_check("origin") or not guarded_path_check("__file__"):
-        return False
-    split_in_final = False
-    for node in ast.walk(final_value):
-        if not isinstance(node, ast.Name):
-            continue
-        try:
-            candidate = _resolve_path(node, switch_file, lookup)
-        except _Unsupported:
-            continue
-        if candidate.is_absolute() and candidate.resolve() == split_path.resolve():
-            split_in_final = True
-    if not split_in_final:
-        return False
-    uses_split_literal = False
-    for node in ast.walk(helper):
-        if not isinstance(node, ast.Name):
-            continue
-        try:
-            candidate = _resolve_path(node, switch_file, lookup)
-        except _Unsupported:
-            continue
-        if candidate.is_absolute() and candidate.resolve() == split_path.resolve():
-            uses_split_literal = True
-    return uses_split_literal
+        if isinstance(node, (ast.Import, ast.ImportFrom)) and node is not import_node:
+            for alias in node.names:
+                if (alias.asname or alias.name.split(".")[0]) == imported_name:
+                    return False
+    marker_attribute = marker_value.value
+    marker_assignments = [
+        node
+        for node in ast.walk(loader)
+        if isinstance(node, ast.Assign)
+        and len(node.targets) == 1
+        and isinstance(node.targets[0], ast.Attribute)
+        and node.targets[0].attr == marker_attribute
+    ]
+    return len(marker_assignments) == 1
 
 
 def _namespace_name(tree: ast.Module) -> str:
@@ -2569,7 +2565,9 @@ def _expr_carries_capability(
             expr.orelse, capabilities, field_pairs
         )
     if isinstance(expr, ast.Subscript):
-        return _expr_carries_capability(expr.value, capabilities, field_pairs)
+        if isinstance(expr.value, (ast.List, ast.Tuple, ast.Set)):
+            return _expr_carries_capability(expr.value, capabilities, field_pairs)
+        return False
     if isinstance(expr, ast.Attribute):
         if isinstance(expr.value, ast.Name) and (expr.value.id, expr.attr) in field_pairs:
             return True
@@ -2581,6 +2579,8 @@ def _expr_carries_capability(
         return False
     if isinstance(expr, ast.Call):
         func = expr.func
+        if isinstance(func, ast.Name) and func.id in capabilities:
+            return True
         if isinstance(func, ast.Name) and func.id in _CAPABILITY_CONTAINER_BUILTINS:
             arguments = [*expr.args, *(keyword.value for keyword in expr.keywords if keyword.arg)]
             return any(
@@ -2592,6 +2592,149 @@ def _expr_carries_capability(
         if isinstance(func, ast.Attribute) and func.attr in _CAPABILITY_PRESERVING_ATTRS:
             return _expr_carries_capability(func.value, capabilities, field_pairs)
         return False
+    if isinstance(expr, (ast.GeneratorExp, ast.ListComp, ast.SetComp)):
+        if _expr_carries_capability(expr.elt, capabilities, field_pairs):
+            return True
+        return any(
+            _expr_carries_capability(item.iter, capabilities, field_pairs)
+            for item in expr.generators
+        )
+    if isinstance(expr, ast.DictComp):
+        return _expr_carries_capability(
+            expr.key, capabilities, field_pairs
+        ) or _expr_carries_capability(expr.value, capabilities, field_pairs) or any(
+            _expr_carries_capability(item.iter, capabilities, field_pairs)
+            for item in expr.generators
+        )
+    return False
+
+
+def _expr_weak_capability(
+    expr: ast.expr,
+    capabilities: set[str],
+    field_pairs: set[tuple[str, str]],
+) -> bool:
+    if isinstance(expr, ast.Name):
+        return expr.id in capabilities
+    if isinstance(expr, ast.Subscript):
+        return _expr_carries_capability(
+            expr.value, capabilities, field_pairs
+        ) or _expr_weak_capability(expr.value, capabilities, field_pairs)
+    if isinstance(expr, ast.Attribute):
+        base = _expr_carries_capability(
+            expr.value, capabilities, field_pairs
+        ) or _expr_weak_capability(expr.value, capabilities, field_pairs)
+        return bool(base and expr.attr in (_SAFE_CAPABILITY_ATTRS | _DATA_ACCESS_ATTRS))
+    if isinstance(expr, ast.Call):
+        func = expr.func
+        arguments = [*expr.args, *(keyword.value for keyword in expr.keywords if keyword.arg)]
+        if isinstance(func, ast.Name) and func.id in _PURE_TEXT_BUILTINS:
+            return any(
+                _expr_carries_capability(item, capabilities, field_pairs)
+                or _expr_weak_capability(item, capabilities, field_pairs)
+                for item in arguments
+            )
+        if (
+            isinstance(func, ast.Attribute)
+            and func.attr == "join"
+            and isinstance(func.value, ast.Constant)
+            and isinstance(func.value.value, str)
+        ):
+            return any(
+                _expr_carries_capability(item, capabilities, field_pairs)
+                or _expr_weak_capability(item, capabilities, field_pairs)
+                for item in arguments
+            )
+        return False
+    if isinstance(expr, (ast.BinOp, ast.JoinedStr, ast.FormattedValue)):
+        return any(
+            _expr_carries_capability(child, capabilities, field_pairs)
+            or _expr_weak_capability(child, capabilities, field_pairs)
+            for child in ast.iter_child_nodes(expr)
+        )
+    if isinstance(expr, (ast.List, ast.Tuple, ast.Set)):
+        return any(
+            _expr_weak_capability(item, capabilities, field_pairs) for item in expr.elts
+        )
+    if isinstance(expr, ast.Dict):
+        return any(
+            _expr_weak_capability(item, capabilities, field_pairs)
+            for item in [*expr.keys, *expr.values]
+            if item is not None
+        )
+    if isinstance(expr, (ast.GeneratorExp, ast.ListComp, ast.SetComp)):
+        return any(
+            _expr_weak_capability(item.iter, capabilities, field_pairs)
+            for item in expr.generators
+        )
+    return False
+
+
+def _is_text_projection_call(call: ast.Call) -> bool:
+    return (
+        isinstance(call.func, ast.Attribute)
+        and call.func.attr == "join"
+        and isinstance(call.func.value, ast.Constant)
+        and isinstance(call.func.value.value, str)
+    )
+
+
+_SAFE_IMPORT_PREFIXES = (
+    "logging",
+    "json",
+    "os",
+    "sys",
+    "pathlib",
+    "time",
+    "re",
+    "math",
+    "hashlib",
+    "uuid",
+    "stat",
+    "types",
+    "importlib",
+    "collections",
+    "dataclasses",
+    "typing",
+    "argparse",
+    "shutil",
+    "tempfile",
+    "app.core.storage.path_policy",
+    "app.core.storage.update_lock",
+)
+
+
+def _import_origins(tree: ast.Module) -> dict[str, str]:
+    origins: dict[str, str] = {}
+    for node in ast.walk(tree):
+        if isinstance(node, ast.Import):
+            for alias in node.names:
+                origins[alias.asname or alias.name.split(".")[0]] = alias.name
+        elif isinstance(node, ast.ImportFrom) and node.module:
+            for alias in node.names:
+                origins[alias.asname or alias.name] = node.module
+    return origins
+
+
+def _import_is_safe(module: str) -> bool:
+    return any(
+        module == prefix or module.startswith(prefix + ".")
+        for prefix in _SAFE_IMPORT_PREFIXES
+    )
+
+
+def _is_safe_data_consumer(call: ast.Call, imported: dict[str, str]) -> bool:
+    func = call.func
+    if isinstance(func, ast.Name) and func.id == "print":
+        return True
+    if isinstance(func, ast.Name) and _import_is_safe(imported.get(func.id, "")):
+        return True
+    if isinstance(func, ast.Attribute):
+        root = _root_name(func.value)
+        if root in {"logger", "logging"}:
+            return True
+        if root is not None and _import_is_safe(imported.get(root, "")):
+            return True
     return False
 
 
@@ -2653,6 +2796,20 @@ def _sql_tainted_parameters(
                     tainted_arg = isinstance(argument, ast.Name) and _name_tainted(argument.id, taint[caller_name], local)
                     if sql_arg or tainted_arg:
                         taint[callee].add(params[index])
+                        changed = True
+                for keyword in node.keywords:
+                    if not keyword.arg or keyword.arg not in params:
+                        continue
+                    if keyword.arg in taint[callee]:
+                        continue
+                    text = _static_sql_text(keyword.value, local, constants)
+                    words = text.strip().split() if text else []
+                    sql_arg = len(words) >= 2 and _sql_head(words[0].upper())
+                    tainted_arg = isinstance(keyword.value, ast.Name) and _name_tainted(
+                        keyword.value.id, taint[caller_name], local
+                    )
+                    if sql_arg or tainted_arg:
+                        taint[callee].add(keyword.arg)
                         changed = True
     return taint
 
@@ -2784,6 +2941,10 @@ def _audit_opaque_escapes(
     sql_taint: dict[str, set[str]] | None = None,
 ) -> int:
     field_pairs = _field_capability_pairs(functions, capabilities)
+    local_classes = {
+        node.name for node in tree.body if isinstance(node, ast.ClassDef)
+    }
+    imported = _import_origins(tree)
     audited = 0
     for function in functions.values():
         local = _local_values(function)
@@ -2794,7 +2955,11 @@ def _audit_opaque_escapes(
             func = node.func
             if isinstance(func, ast.Name) and func.id in functions:
                 continue
+            if isinstance(func, ast.Name) and func.id in local_classes:
+                continue
             if isinstance(func, ast.Name) and func.id in _PURE_BUILTINS:
+                continue
+            if _is_text_projection_call(node):
                 continue
             if (
                 isinstance(func, ast.Attribute)
@@ -2805,6 +2970,10 @@ def _audit_opaque_escapes(
                 continue
             if _sink_sql_argument(node, frozenset()) is not None:
                 continue
+            if isinstance(func, ast.Name) and func.id in capabilities:
+                raise _Unsupported(
+                    f"opaque_capability_escape:callable:{func.id}:line:{node.lineno}"
+                )
             if (
                 isinstance(func, ast.Attribute)
                 and isinstance(func.value, ast.Name)
@@ -2819,9 +2988,12 @@ def _audit_opaque_escapes(
             ):
                 raise _Unsupported(f"opaque_capability_escape:receiver:{func.attr}:line:{node.lineno}")
             arguments = [*node.args, *(keyword.value for keyword in node.keywords if keyword.arg)]
+            safe_consumer = _is_safe_data_consumer(node, imported)
             for argument in arguments:
                 if _expr_carries_capability(argument, capabilities, field_pairs):
                     raise _Unsupported(f"opaque_capability_escape:line:{node.lineno}")
+                if _expr_weak_capability(argument, capabilities, field_pairs) and not safe_consumer:
+                    raise _Unsupported(f"opaque_data_escape:line:{node.lineno}")
                 if isinstance(argument, ast.Name) and _name_tainted(
                     argument.id, tainted_params, local
                 ):
