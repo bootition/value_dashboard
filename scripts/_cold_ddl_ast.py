@@ -511,6 +511,95 @@ def _verify_cache_guard(
     }
     if not {"__spec__", "origin", "__file__", "_cold_archive_split_mtime"} <= constants:
         return False
+    helper_returns = _returns(helper)
+    if len(helper_returns) < 2:
+        return False
+    accepted_returns = [
+        item
+        for item in helper_returns
+        if isinstance(item.value, ast.Compare)
+        and len(item.value.ops) == 1
+        and isinstance(item.value.ops[0], ast.Eq)
+        and "st_mtime_ns"
+        in {node.attr for node in ast.walk(item.value) if isinstance(node, ast.Attribute)}
+    ]
+    if len(accepted_returns) != 1:
+        return False
+    final_return = accepted_returns[0]
+    final_value = final_return.value
+    final_constants = {
+        node.value
+        for node in ast.walk(final_value)
+        if isinstance(node, ast.Constant) and isinstance(node.value, str)
+    }
+    if "_cold_archive_split_mtime" not in final_constants:
+        return False
+    if "st_mtime_ns" not in {
+        node.attr for node in ast.walk(final_value) if isinstance(node, ast.Attribute)
+    }:
+        return False
+    for other in helper_returns:
+        if other is final_return:
+            continue
+        if not (
+            isinstance(other.value, ast.Constant) and other.value.value is False
+        ):
+            return False
+    local = _local_values(helper)
+
+    def guarded_path_check(keyword: str) -> bool:
+        parents = _parents(helper)
+        for node in ast.walk(helper):
+            if not isinstance(node, ast.If) or not node.body:
+                continue
+            last = node.body[-1]
+            if not (
+                isinstance(last, ast.Return)
+                and isinstance(last.value, ast.Constant)
+                and last.value.value is False
+            ):
+                continue
+            if node.lineno >= final_return.lineno:
+                continue
+            test = node.test
+            ancestor = parents.get(node)
+            dead = False
+            while ancestor is not None and ancestor is not helper:
+                if isinstance(ancestor, ast.If) and _const_truth(ancestor.test) is False:
+                    dead = True
+                    break
+                ancestor = parents.get(ancestor)
+            if dead:
+                continue
+            if not any(
+                isinstance(item, ast.Compare)
+                and any(isinstance(op, ast.NotEq) for op in item.ops)
+                for item in ast.walk(test)
+            ):
+                continue
+            for name in {item.id for item in ast.walk(test) if isinstance(item, ast.Name)}:
+                for expression in local.get(name, ()):
+                    if any(
+                        isinstance(item, ast.Constant) and item.value == keyword
+                        for item in ast.walk(expression)
+                    ):
+                        return True
+        return False
+
+    if not guarded_path_check("origin") or not guarded_path_check("__file__"):
+        return False
+    split_in_final = False
+    for node in ast.walk(final_value):
+        if not isinstance(node, ast.Name):
+            continue
+        try:
+            candidate = _resolve_path(node, switch_file, lookup)
+        except _Unsupported:
+            continue
+        if candidate.is_absolute() and candidate.resolve() == split_path.resolve():
+            split_in_final = True
+    if not split_in_final:
+        return False
     uses_split_literal = False
     for node in ast.walk(helper):
         if not isinstance(node, ast.Name):
@@ -1284,6 +1373,10 @@ def _const_truth(test: ast.expr) -> bool | None:
         return None if inner is None else not inner
     if isinstance(test, ast.BoolOp):
         values = [_const_truth(value) for value in test.values]
+        if isinstance(test.op, ast.And) and any(value is False for value in values):
+            return False
+        if isinstance(test.op, ast.Or) and any(value is True for value in values):
+            return True
         if any(value is None for value in values):
             return None
         return all(values) if isinstance(test.op, ast.And) else any(values)
@@ -1692,6 +1785,8 @@ def _analyze_entrypoint(
             if not (node.body and isinstance(node.body[-1], ast.Return)):
                 continue
             test = node.test
+            if _const_truth(test) is False:
+                continue
             if (
                 isinstance(test, ast.UnaryOp)
                 and isinstance(test.op, ast.Not)
@@ -2135,11 +2230,19 @@ def _audit_sql_fact(
     functions: dict[str, ast.FunctionDef],
     constants: dict[str, str],
     cache: dict[int, tuple[str, str]],
+    local: dict[str, list[ast.expr]] | None = None,
+    depth: int = 0,
 ) -> SqlFact | None:
+    if depth > 6:
+        return None
     if isinstance(expr, ast.Constant) and isinstance(expr.value, str):
         text = expr.value
     elif isinstance(expr, ast.Name) and expr.id in constants:
         text = constants[expr.id]
+    elif isinstance(expr, ast.Name) and local and len(local.get(expr.id, ())) == 1:
+        return _audit_sql_fact(
+            local[expr.id][0], functions, constants, cache, local, depth + 1
+        )
     elif isinstance(expr, ast.JoinedStr):
         pieces: list[str] = []
         for value in expr.values:
@@ -2397,13 +2500,32 @@ _FACTORY_ATTRS = frozenset(
 )
 _SAFE_CAPABILITY_ATTRS = frozenset(
     {
-        "reader", "writer", "db_path", "label", "rows", "parquet_path",
-        "entries", "manifest", "tables", "by_name", "switched_tables",
-        "pending_tables", "version", "source_cutoff", "cursor", "close",
-        "commit", "rollback", "begin", "fetchone", "fetchall", "fetchmany",
-        "register", "unregister", "description", "rowcount", "transaction",
-        "read_connection", "write_connection", "path", "pkg_dir", "db",
+        "db_path", "label", "rows", "parquet_path", "entries", "tables",
+        "by_name", "switched_tables", "pending_tables", "version",
+        "source_cutoff", "path", "pkg_dir", "db", "description", "rowcount",
     }
+)
+_CAPABILITY_PRESERVING_ATTRS = frozenset(
+    {"reader", "writer", "transaction", "read_connection", "write_connection", "cursor"}
+)
+_DATA_ACCESS_ATTRS = frozenset(
+    {
+        "get", "keys", "values", "items", "copy", "lower", "upper", "strip",
+        "split", "rsplit", "format", "startswith", "endswith", "replace",
+        "append", "extend", "add", "update", "discard", "pop", "sort", "join",
+        "encode", "decode", "read_text", "read_bytes", "resolve", "exists",
+        "is_file", "is_dir", "as_posix", "stat", "iterdir", "glob", "group",
+        "finditer", "search", "match",
+    }
+)
+_CAPABILITY_TERMINAL_ATTRS = frozenset(
+    {"close", "commit", "rollback", "begin", "fetchone", "fetchall", "fetchmany", "register", "unregister"}
+)
+_CAPABILITY_CONTAINER_BUILTINS = frozenset(
+    {"list", "tuple", "sorted", "set", "frozenset", "reversed", "iter", "enumerate", "zip", "dict"}
+)
+_PURE_TEXT_BUILTINS = frozenset(
+    {"str", "len", "int", "float", "bool", "repr", "format", "print", "isinstance", "hasattr", "range", "sum", "min", "max", "any", "all"}
 )
 
 
@@ -2451,8 +2573,24 @@ def _expr_carries_capability(
     if isinstance(expr, ast.Attribute):
         if isinstance(expr.value, ast.Name) and (expr.value.id, expr.attr) in field_pairs:
             return True
-        if isinstance(expr.value, ast.Name) and expr.value.id in capabilities:
+        if isinstance(expr.value, ast.Name) and ("*", expr.attr) in field_pairs:
+            return True
+        base_carries = _expr_carries_capability(expr.value, capabilities, field_pairs)
+        if base_carries:
             return expr.attr not in _SAFE_CAPABILITY_ATTRS
+        return False
+    if isinstance(expr, ast.Call):
+        func = expr.func
+        if isinstance(func, ast.Name) and func.id in _CAPABILITY_CONTAINER_BUILTINS:
+            arguments = [*expr.args, *(keyword.value for keyword in expr.keywords if keyword.arg)]
+            return any(
+                _expr_carries_capability(item, capabilities, field_pairs)
+                for item in arguments
+            )
+        if isinstance(func, ast.Name) and func.id in _PURE_TEXT_BUILTINS:
+            return False
+        if isinstance(func, ast.Attribute) and func.attr in _CAPABILITY_PRESERVING_ATTRS:
+            return _expr_carries_capability(func.value, capabilities, field_pairs)
         return False
     return False
 
@@ -2475,6 +2613,48 @@ def _field_capability_pairs(
                     if root is not None:
                         pairs.add((root, "[]"))
     return pairs
+
+
+def _name_tainted(name: str, tainted: set[str], local: dict[str, list[ast.expr]]) -> bool:
+    if name in tainted:
+        return True
+    exprs = local.get(name)
+    if exprs and len(exprs) == 1 and isinstance(exprs[0], ast.Name):
+        return _name_tainted(exprs[0].id, tainted, local)
+    return False
+
+
+def _sql_head(prefix: str | None) -> bool:
+    return prefix in (_WRITE_SQL_PREFIXES | _READONLY_SQL_HEADS)
+
+
+def _sql_tainted_parameters(
+    functions: dict[str, ast.FunctionDef],
+    constants: dict[str, str],
+    initial: dict[str, set[str]] | None = None,
+) -> dict[str, set[str]]:
+    taint = {name: set((initial or {}).get(name, ())) for name in functions}
+    changed = True
+    while changed:
+        changed = False
+        for caller_name, function in functions.items():
+            local = _local_values(function)
+            for node in ast.walk(function):
+                if not (isinstance(node, ast.Call) and isinstance(node.func, ast.Name) and node.func.id in functions):
+                    continue
+                callee = node.func.id
+                params = _positional_params(functions[callee]) + [arg.arg for arg in functions[callee].args.kwonlyargs]
+                for index, argument in enumerate(node.args):
+                    if index >= len(params) or params[index] in taint[callee]:
+                        continue
+                    text = _static_sql_text(argument, local, constants)
+                    words = text.strip().split() if text else []
+                    sql_arg = len(words) >= 2 and _sql_head(words[0].upper())
+                    tainted_arg = isinstance(argument, ast.Name) and _name_tainted(argument.id, taint[caller_name], local)
+                    if sql_arg or tainted_arg:
+                        taint[callee].add(params[index])
+                        changed = True
+    return taint
 
 
 def _static_sql_text(
@@ -2601,11 +2781,13 @@ def _audit_opaque_escapes(
     namespace: str,
     capabilities: set[str],
     constants: dict[str, str],
+    sql_taint: dict[str, set[str]] | None = None,
 ) -> int:
     field_pairs = _field_capability_pairs(functions, capabilities)
     audited = 0
     for function in functions.values():
         local = _local_values(function)
+        tainted_params = (sql_taint or {}).get(function.name, set())
         for node in ast.walk(function):
             if not isinstance(node, ast.Call):
                 continue
@@ -2627,13 +2809,23 @@ def _audit_opaque_escapes(
                 isinstance(func, ast.Attribute)
                 and isinstance(func.value, ast.Name)
                 and func.value.id in capabilities
-                and func.attr not in _SAFE_CAPABILITY_ATTRS
+                and func.attr
+                not in (
+                    _SAFE_CAPABILITY_ATTRS
+                    | _CAPABILITY_PRESERVING_ATTRS
+                    | _DATA_ACCESS_ATTRS
+                    | _CAPABILITY_TERMINAL_ATTRS
+                )
             ):
                 raise _Unsupported(f"opaque_capability_escape:receiver:{func.attr}:line:{node.lineno}")
             arguments = [*node.args, *(keyword.value for keyword in node.keywords if keyword.arg)]
             for argument in arguments:
                 if _expr_carries_capability(argument, capabilities, field_pairs):
                     raise _Unsupported(f"opaque_capability_escape:line:{node.lineno}")
+                if isinstance(argument, ast.Name) and _name_tainted(
+                    argument.id, tainted_params, local
+                ):
+                    raise _Unsupported(f"opaque_sql_escape:line:{node.lineno}")
                 text = _static_sql_text(argument, local, constants)
                 if text:
                     words = text.strip().split()
@@ -2653,6 +2845,7 @@ def _audit_alias_execute_sinks(
     audited = 0
     cache: dict[int, tuple[str, str]] = {}
     for function in functions.values():
+        local = _local_values(function)
         aliases: dict[str, str] = {}
         containers: dict[str, str] = {}
         field_aliases: set[tuple[str, str]] = set()
@@ -2670,21 +2863,26 @@ def _audit_alias_execute_sinks(
                 and isinstance(value.args[1], ast.Constant)
                 and value.args[1].value in _SINK_ATTRIBUTES
             )
-            if isinstance(value, (ast.List, ast.Tuple, ast.Set)) and any(
-                isinstance(item, ast.Attribute) and item.attr in _SINK_ATTRIBUTES
-                for item in value.elts
-            ):
-                containers["[]"] = "list"
-            if isinstance(value, ast.Dict) and any(
-                isinstance(item, ast.Attribute) and item.attr in _SINK_ATTRIBUTES
-                for item in value.values
-                if item is not None
-            ):
-                containers["{}"] = "dict"
+            container_value = (
+                isinstance(value, (ast.List, ast.Tuple, ast.Set))
+                and any(
+                    isinstance(item, ast.Attribute) and item.attr in _SINK_ATTRIBUTES
+                    for item in value.elts
+                )
+            ) or (
+                isinstance(value, ast.Dict)
+                and any(
+                    isinstance(item, ast.Attribute) and item.attr in _SINK_ATTRIBUTES
+                    for item in value.values
+                    if item is not None
+                )
+            )
             for target in node.targets:
                 if isinstance(target, ast.Name):
                     if is_sink:
                         aliases[target.id] = "sink"
+                    elif container_value:
+                        containers[target.id] = "container"
                     elif isinstance(value, ast.Name) and value.id in aliases:
                         aliases[target.id] = aliases[value.id]
                     elif isinstance(value, ast.Subscript) and isinstance(value.value, ast.Name) and value.value.id in containers:
@@ -2731,6 +2929,8 @@ def _audit_alias_execute_sinks(
             if not node.args:
                 raise _Unsupported(f"alias_execute_sink_no_sql:line:{node.lineno}")
             fact = _audit_sql_fact(node.args[0], functions, constants, cache)
+            if fact is None:
+                fact = _audit_sql_fact(node.args[0], functions, constants, cache, local)
             if fact is None:
                 raise _Unsupported(f"alias_execute_sink_unproven:line:{node.lineno}")
             audited += 1
@@ -2945,19 +3145,41 @@ def _prove(switch_file: Path) -> tuple[list[dict[str, Any]], Path]:
         f"main-reachable sibling ({len(reachable_sibling)} helper) definitions; only "
         "proven DDL loops or readonly_sql_fact SELECT/readonly PRAGMA"
     )
-    capabilities = _cross_capabilities(
-        switch_tree, functions, split_functions, namespace
-    )
     reachable_sibling_functions = {
         name: split_functions[name] for name in reachable_sibling
     }
+    switch_capabilities = _capability_names(functions, set())
+    capabilities = _cross_capabilities(
+        switch_tree, functions, reachable_sibling_functions, namespace
+    )
+    switch_taint = _sql_tainted_parameters(functions, switch_constants)
+    split_taint = _sql_tainted_parameters(reachable_sibling_functions, split_constants)
+    for node in ast.walk(switch_tree):
+        if not (
+            isinstance(node, ast.Call)
+            and isinstance(node.func, ast.Attribute)
+            and isinstance(node.func.value, ast.Name)
+            and node.func.value.id == namespace
+            and node.func.attr in reachable_sibling_functions
+        ):
+            continue
+        callee_params = _positional_params(reachable_sibling_functions[node.func.attr])
+        local = _local_values(main_info["main"])
+        for index, argument in enumerate(node.args):
+            if index >= len(callee_params):
+                continue
+            text = _static_sql_text(argument, local, switch_constants)
+            words = text.strip().split() if text else []
+            if len(words) >= 2 and _sql_head(words[0].upper()):
+                split_taint[node.func.attr].add(callee_params[index])
     escape_checks = _audit_opaque_escapes(
         switch_tree,
         functions,
         split_functions,
         namespace,
-        capabilities,
+        switch_capabilities,
         switch_constants,
+        switch_taint,
     )
     escape_checks += _audit_opaque_escapes(
         split_tree,
@@ -2966,9 +3188,10 @@ def _prove(switch_file: Path) -> tuple[list[dict[str, Any]], Path]:
         namespace,
         capabilities,
         split_constants,
+        split_taint,
     )
     alias_checks = _audit_alias_execute_sinks(
-        switch_tree, functions, capabilities, switch_constants, switch_duckdb
+        switch_tree, functions, switch_capabilities, switch_constants, switch_duckdb
     )
     alias_checks += _audit_alias_execute_sinks(
         split_tree, reachable_sibling_functions, capabilities, split_constants, split_duckdb

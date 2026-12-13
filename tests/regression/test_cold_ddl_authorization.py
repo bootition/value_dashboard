@@ -19,8 +19,11 @@
 from __future__ import annotations
 
 import json
+import os
 import sys
 from pathlib import Path
+
+import pytest
 
 PROJECT_ROOT = Path(__file__).resolve().parents[2]
 SCRIPTS_DIR = PROJECT_ROOT / "scripts"
@@ -865,6 +868,142 @@ def test_pure_logging_with_derived_capability_arguments_stays_proved(tmp_path: P
     )
     assert proof.proved
     assert len(proof.descriptors) == 4
+
+
+def test_container_builtins_and_receiver_paths_preserve_capability(tmp_path: Path) -> None:
+    guard = "    if authorized is None:\n        return EXIT_REFUSED"
+    for name, statement in {
+        "list": "external_runner.purge(list(authorized))",
+        "tuple": "external_runner.purge(tuple([authorized]))",
+        "dict": "external_runner.purge(dict(c=connection))",
+    }.items():
+        proof = _mutated_proof(
+            tmp_path / f"builtin-{name}",
+            switch_mutations=((guard, guard + "\n    " + statement),),
+        )
+        _assert_unsupported(proof, "opaque_capability_escape")
+
+    field_path = _mutated_proof(
+        tmp_path / "field-path",
+        switch_mutations=(
+            (
+                guard,
+                guard
+                + "\n    holder = types.SimpleNamespace()\n"
+                + "    holder.conn = target\n"
+                + "    external_runner.purge(holder.conn.writer())",
+            ),
+        ),
+    )
+    _assert_unsupported(field_path, "opaque_capability_escape")
+
+    method_path = _mutated_proof(
+        tmp_path / "method-path",
+        switch_mutations=((guard, guard + "\n    external_runner.purge(target.writer)"),),
+    )
+    _assert_unsupported(method_path, "opaque_capability_escape")
+
+
+def test_local_helper_sql_parameter_taint_reaches_opaque_calls(tmp_path: Path) -> None:
+    helper = (
+        "def _purge_value(v):\n"
+        "    external_runner.purge(v)\n"
+        "\n\n"
+    )
+    proof = _mutated_proof(
+        tmp_path / "sql-taint",
+        switch_mutations=(
+            (
+                "def _load_split_module() -> Any:",
+                helper + "def _load_split_module() -> Any:",
+            ),
+            (
+                "    if authorized is None:\n        return EXIT_REFUSED",
+                "    if authorized is None:\n        return EXIT_REFUSED\n"
+                '    _purge_value("DELETE FROM stock_beta")',
+            ),
+        ),
+    )
+    _assert_unsupported(proof, "opaque_sql_escape")
+
+
+def test_loader_proof_rejects_unchecked_accepted_return(tmp_path: Path) -> None:
+    accepted = '        return getattr(module, "_cold_archive_split_mtime", None) == SPLIT_SCRIPT.stat().st_mtime_ns'
+    unchecked = _mutated_proof(
+        tmp_path / "unchecked",
+        switch_mutations=((accepted, "        return True"),),
+    )
+    _assert_unsupported(unchecked, "loader_extra_return")
+
+    reversed_origin = _mutated_proof(
+        tmp_path / "reversed",
+        switch_mutations=(
+            ("if Path(origin).resolve() != SPLIT_SCRIPT.resolve():", "if Path(origin).resolve() == SPLIT_SCRIPT.resolve():"),
+        ),
+    )
+    _assert_unsupported(reversed_origin, "loader_extra_return")
+
+    bypassed_origin = _mutated_proof(
+        tmp_path / "bypass",
+        switch_mutations=(
+            (
+                "        if Path(origin).resolve() != SPLIT_SCRIPT.resolve():\n            return False",
+                "        pass",
+            ),
+        ),
+    )
+    _assert_unsupported(bypassed_origin, "loader_extra_return")
+
+
+def test_loader_runtime_state_semantics(tmp_path: Path) -> None:
+    import importlib.util
+
+    module_name = "vd_cold_archive_switch_loader_runtime"
+    spec = importlib.util.spec_from_file_location(module_name, SWITCH_SCRIPT)
+    assert spec is not None and spec.loader is not None
+    switch_module = importlib.util.module_from_spec(spec)
+    sys.modules[module_name] = switch_module
+    saved_split = sys.modules.get("vd_cold_archive_split")
+    split_source = SPLIT_SCRIPT.read_text(encoding="utf-8")
+    target = tmp_path / "cold_archive_split.py"
+    try:
+        spec.loader.exec_module(switch_module)
+        switch_module.SPLIT_SCRIPT = target
+        one = split_source.replace('PARKED_SUFFIX = "__cold_parked"', 'PARKED_SUFFIX = "__modified_parked"', 1)
+        target.write_text(one, encoding="utf-8")
+        first = switch_module._load_split_module()
+        assert first.PARKED_SUFFIX == "__modified_parked"
+        stamp = target.stat().st_mtime_ns
+
+        two = one.replace("__modified_parked", "__modified_two")
+        target.write_text(two, encoding="utf-8")
+        os.utime(target, ns=(stamp + 10_000_000, stamp + 10_000_000))
+        second = switch_module._load_split_module()
+        assert second.PARKED_SUFFIX == "__modified_two"
+        assert second is not first
+
+        second.schema_ddl_hints = lambda names: ["mock"]
+        assert switch_module._load_split_module() is second
+        assert second.schema_ddl_hints([]) == ["mock"]
+
+        target.unlink()
+        with pytest.raises(FileNotFoundError):
+            switch_module._load_split_module()
+
+        target.write_text("def broken(:\n", encoding="utf-8")
+        with pytest.raises(SyntaxError):
+            switch_module._load_split_module()
+
+        target.write_text(two, encoding="utf-8")
+        os.utime(target, ns=(stamp + 20_000_000, stamp + 20_000_000))
+        recovered = switch_module._load_split_module()
+        assert recovered.PARKED_SUFFIX == "__modified_two"
+    finally:
+        sys.modules.pop(module_name, None)
+        if saved_split is None:
+            sys.modules.pop("vd_cold_archive_split", None)
+        else:
+            sys.modules["vd_cold_archive_split"] = saved_split
 
 
 def test_proof_module_does_not_import_main_scanner_or_runtime_deps() -> None:
