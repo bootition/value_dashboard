@@ -656,6 +656,151 @@ def test_line_shifts_do_not_change_the_proof(tmp_path: Path) -> None:
     assert len(proof.descriptors) == 4
 
 
+def test_container_and_field_capability_escapes_fail(tmp_path: Path) -> None:
+    guard = "    if authorized is None:\n        return EXIT_REFUSED"
+    list_escape = _mutated_proof(
+        tmp_path / "list-escape",
+        switch_mutations=(
+            (
+                guard,
+                guard
+                + '\n    external_runner.purge([target], len(authorized))',
+            ),
+        ),
+    )
+    _assert_unsupported(list_escape, "opaque_capability_escape")
+
+    dict_escape = _mutated_proof(
+        tmp_path / "dict-escape",
+        switch_mutations=(
+            (
+                guard,
+                guard
+                + '\n    external_writer.apply({"t": target, "a": authorized})',
+            ),
+        ),
+    )
+    _assert_unsupported(dict_escape, "opaque_capability_escape")
+
+    field_escape = _mutated_proof(
+        tmp_path / "field-escape",
+        switch_mutations=(
+            (
+                guard,
+                guard
+                + "\n    holder = types.SimpleNamespace()\n"
+                + "    holder.conn = target\n"
+                + "    external_runner.purge(holder)",
+            ),
+        ),
+    )
+    _assert_unsupported(field_escape, "opaque_capability_escape")
+
+
+def test_keyed_and_local_sql_execute_alias_sinks(tmp_path: Path) -> None:
+    guard = "    if authorized is None:\n        return EXIT_REFUSED"
+    local_sql = _mutated_proof(
+        tmp_path / "local-sql-alias",
+        switch_mutations=(
+            (
+                "    return offenders",
+                '    sql = "DELETE FROM stock_beta"\n'
+                "    handlers = [connection.execute]\n"
+                "    handlers[0](sql)\n"
+                "    return offenders",
+            ),
+        ),
+    )
+    _assert_unsupported_any(
+        local_sql, "alias_execute_sink_unproven", "opaque_sql_escape"
+    )
+
+    keyed = _mutated_proof(
+        tmp_path / "keyed-alias",
+        switch_mutations=(
+            (
+                guard,
+                guard
+                + '\n    mapping = {"execute": target.execute}\n'
+                + '    mapping["execute"]("DELETE FROM stock_beta")',
+            ),
+        ),
+    )
+    _assert_unsupported_any(keyed, "alias_execute_sink_unproven", "opaque_sql_escape")
+
+    field = _mutated_proof(
+        tmp_path / "field-alias",
+        switch_mutations=(
+            (
+                guard,
+                guard
+                + "\n    holder = types.SimpleNamespace()\n"
+                + "    holder.run = target.execute\n"
+                + '    holder.run("DELETE FROM stock_beta")',
+            ),
+        ),
+    )
+    _assert_unsupported_any(
+        field,
+        "alias_execute_sink_unproven",
+        "opaque_sql_escape",
+        "opaque_capability_escape",
+    )
+
+
+def test_loader_cache_validation_matrix_and_identity() -> None:
+    import importlib.util
+    import types
+
+    module_name = "vd_cold_archive_switch_loader_matrix"
+    spec = importlib.util.spec_from_file_location(module_name, SWITCH_SCRIPT)
+    assert spec is not None and spec.loader is not None
+    switch_module = importlib.util.module_from_spec(spec)
+    sys.modules[module_name] = switch_module
+    saved = sys.modules.get("vd_cold_archive_split")
+    try:
+        spec.loader.exec_module(switch_module)
+        split_module = switch_module._load_split_module()
+        assert switch_module._load_split_module() is split_module
+        validate = switch_module._is_current_split_module
+        assert validate(split_module) is True
+        marker = split_module._cold_archive_split_mtime
+
+        assert validate(types.SimpleNamespace()) is False
+        bare = types.ModuleType("vd_cold_archive_split")
+        assert validate(bare) is False
+        wrong_origin = types.ModuleType("vd_cold_archive_split")
+        wrong_origin.__spec__ = types.SimpleNamespace(origin="/tmp/evil_split.py")
+        wrong_origin.__file__ = str(SPLIT_SCRIPT)
+        wrong_origin._cold_archive_split_mtime = marker
+        assert validate(wrong_origin) is False
+        wrong_file = types.ModuleType("vd_cold_archive_split")
+        wrong_file.__spec__ = types.SimpleNamespace(origin=str(SPLIT_SCRIPT))
+        wrong_file.__file__ = "/tmp/evil_split.py"
+        wrong_file._cold_archive_split_mtime = marker
+        assert validate(wrong_file) is False
+        missing_marker = types.ModuleType("vd_cold_archive_split")
+        missing_marker.__spec__ = types.SimpleNamespace(origin=str(SPLIT_SCRIPT))
+        missing_marker.__file__ = str(SPLIT_SCRIPT)
+        assert validate(missing_marker) is False
+        stale_marker = types.ModuleType("vd_cold_archive_split")
+        stale_marker.__spec__ = types.SimpleNamespace(origin=str(SPLIT_SCRIPT))
+        stale_marker.__file__ = str(SPLIT_SCRIPT)
+        stale_marker._cold_archive_split_mtime = marker + 1
+        assert validate(stale_marker) is False
+        invalid_marker = types.ModuleType("vd_cold_archive_split")
+        invalid_marker.__spec__ = types.SimpleNamespace(origin=str(SPLIT_SCRIPT))
+        invalid_marker.__file__ = str(SPLIT_SCRIPT)
+        invalid_marker._cold_archive_split_mtime = "not-a-marker"
+        assert validate(invalid_marker) is False
+    finally:
+        sys.modules.pop(module_name, None)
+        if saved is None:
+            sys.modules.pop("vd_cold_archive_split", None)
+        else:
+            sys.modules["vd_cold_archive_split"] = saved
+
+
 def test_opaque_external_capability_and_sql_escapes_fail(tmp_path: Path) -> None:
     guard = "    if authorized is None:\n        return EXIT_REFUSED"
     registry_escape = _mutated_proof(

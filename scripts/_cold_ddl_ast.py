@@ -2379,87 +2379,126 @@ def _verify_parser_and_args(
 _WRITE_SQL_PREFIXES = frozenset(
     {"CREATE", "ALTER", "DROP", "DELETE", "INSERT", "UPDATE", "TRUNCATE", "COPY", "ATTACH", "DETACH"}
 )
+_READONLY_SQL_HEADS = frozenset({"SELECT", "WITH", "PRAGMA", "EXPLAIN", "SHOW", "VALUES"})
 _PURE_BUILTINS = frozenset(
     {
-        "len",
-        "str",
-        "int",
-        "float",
-        "bool",
-        "tuple",
-        "list",
-        "dict",
-        "set",
-        "frozenset",
-        "sorted",
-        "min",
-        "max",
-        "sum",
-        "isinstance",
-        "repr",
-        "format",
-        "print",
-        "enumerate",
-        "zip",
-        "range",
-        "any",
-        "all",
-        "hasattr",
+        "len", "str", "int", "float", "bool", "tuple", "list", "dict", "set",
+        "frozenset", "sorted", "min", "max", "sum", "isinstance", "repr",
+        "format", "print", "enumerate", "zip", "range", "any", "all", "hasattr",
     }
 )
-_READONLY_SQL_HEADS = frozenset({"SELECT", "WITH", "PRAGMA", "EXPLAIN", "SHOW", "VALUES"})
 _FACTORY_ATTRS = frozenset(
     {
-        "connect",
-        "reader",
-        "writer",
-        "transaction",
-        "read_connection",
-        "write_connection",
-        "resolve_target_database",
-        "load_config",
-        "authorized_write_tables",
-        "verified_package",
-        "load_package",
+        "connect", "reader", "writer", "transaction", "read_connection",
+        "write_connection", "resolve_target_database", "load_config",
+        "authorized_write_tables", "verified_package", "load_package",
         "_require_valid_package",
     }
 )
 _SAFE_CAPABILITY_ATTRS = frozenset(
     {
-        "reader",
-        "writer",
-        "db_path",
-        "label",
-        "rows",
-        "parquet_path",
-        "entries",
-        "manifest",
-        "tables",
-        "by_name",
-        "switched_tables",
-        "pending_tables",
-        "version",
-        "source_cutoff",
-        "cursor",
-        "close",
-        "commit",
-        "rollback",
-        "begin",
-        "fetchone",
-        "fetchall",
-        "fetchmany",
-        "register",
-        "unregister",
-        "description",
-        "rowcount",
-        "transaction",
-        "read_connection",
-        "write_connection",
-        "path",
-        "pkg_dir",
-        "db",
+        "reader", "writer", "db_path", "label", "rows", "parquet_path",
+        "entries", "manifest", "tables", "by_name", "switched_tables",
+        "pending_tables", "version", "source_cutoff", "cursor", "close",
+        "commit", "rollback", "begin", "fetchone", "fetchall", "fetchmany",
+        "register", "unregister", "description", "rowcount", "transaction",
+        "read_connection", "write_connection", "path", "pkg_dir", "db",
     }
 )
+
+
+def _root_name(expr: ast.expr) -> str | None:
+    node: ast.expr = expr
+    for _ in range(8):
+        if isinstance(node, ast.Name):
+            return node.id
+        if isinstance(node, ast.Attribute):
+            node = node.value
+            continue
+        if isinstance(node, ast.Subscript):
+            node = node.value
+            continue
+        if isinstance(node, ast.Call):
+            node = node.func
+            continue
+        return None
+    return None
+
+
+def _expr_carries_capability(
+    expr: ast.expr,
+    capabilities: set[str],
+    field_pairs: set[tuple[str, str]],
+) -> bool:
+    if isinstance(expr, ast.Name):
+        return expr.id in capabilities
+    if isinstance(expr, ast.Starred):
+        return _expr_carries_capability(expr.value, capabilities, field_pairs)
+    if isinstance(expr, (ast.List, ast.Tuple, ast.Set)):
+        return any(_expr_carries_capability(item, capabilities, field_pairs) for item in expr.elts)
+    if isinstance(expr, ast.Dict):
+        return any(
+            _expr_carries_capability(item, capabilities, field_pairs)
+            for item in [*expr.keys, *expr.values]
+            if item is not None
+        )
+    if isinstance(expr, ast.IfExp):
+        return _expr_carries_capability(expr.body, capabilities, field_pairs) or _expr_carries_capability(
+            expr.orelse, capabilities, field_pairs
+        )
+    if isinstance(expr, ast.Subscript):
+        return _expr_carries_capability(expr.value, capabilities, field_pairs)
+    if isinstance(expr, ast.Attribute):
+        if isinstance(expr.value, ast.Name) and (expr.value.id, expr.attr) in field_pairs:
+            return True
+        if isinstance(expr.value, ast.Name) and expr.value.id in capabilities:
+            return expr.attr not in _SAFE_CAPABILITY_ATTRS
+        return False
+    return False
+
+
+def _field_capability_pairs(
+    functions: dict[str, ast.FunctionDef], capabilities: set[str]
+) -> set[tuple[str, str]]:
+    pairs: set[tuple[str, str]] = set()
+    for function in functions.values():
+        for node in ast.walk(function):
+            if not isinstance(node, ast.Assign):
+                continue
+            if not _expr_carries_capability(node.value, capabilities, pairs):
+                continue
+            for target in node.targets:
+                if isinstance(target, ast.Attribute) and isinstance(target.value, ast.Name):
+                    pairs.add((target.value.id, target.attr))
+                elif isinstance(target, ast.Subscript):
+                    root = _root_name(target.value)
+                    if root is not None:
+                        pairs.add((root, "[]"))
+    return pairs
+
+
+def _static_sql_text(
+    expr: ast.expr,
+    local: dict[str, list[ast.expr]],
+    constants: dict[str, str],
+    depth: int = 0,
+) -> str | None:
+    if depth > 6:
+        return None
+    if isinstance(expr, ast.Constant) and isinstance(expr.value, str):
+        return expr.value
+    if isinstance(expr, ast.JoinedStr) and all(
+        isinstance(value, ast.Constant) and isinstance(value.value, str)
+        for value in expr.values
+    ):
+        return "".join(value.value for value in expr.values)
+    if isinstance(expr, ast.Name):
+        if expr.id in constants:
+            return constants[expr.id]
+        exprs = local.get(expr.id)
+        if exprs and len(exprs) == 1:
+            return _static_sql_text(exprs[0], local, constants, depth + 1)
+    return None
 
 
 def _capability_names(functions: dict[str, ast.FunctionDef], initial: set[str]) -> set[str]:
@@ -2467,6 +2506,7 @@ def _capability_names(functions: dict[str, ast.FunctionDef], initial: set[str]) 
     changed = True
     while changed:
         changed = False
+        field_pairs = _field_capability_pairs(functions, capabilities)
         for function in functions.values():
             for node in ast.walk(function):
                 if isinstance(node, (ast.With, ast.AsyncWith)):
@@ -2484,40 +2524,47 @@ def _capability_names(functions: dict[str, ast.FunctionDef], initial: set[str]) 
                         if name in _FACTORY_ATTRS and item.optional_vars.id not in capabilities:
                             capabilities.add(item.optional_vars.id)
                             changed = True
-                if not (
-                    isinstance(node, ast.Assign)
-                    and len(node.targets) == 1
-                    and isinstance(node.targets[0], ast.Name)
-                ):
+                if not isinstance(node, ast.Assign):
                     continue
-                target = node.targets[0].id
-                value = node.value
-                if isinstance(value, ast.Name) and value.id in capabilities and target not in capabilities:
-                    capabilities.add(target)
-                    changed = True
-                if isinstance(value, ast.Call):
-                    func = value.func
-                    name = (
+                carries = _expr_carries_capability(node.value, capabilities, field_pairs)
+                for target in node.targets:
+                    if isinstance(target, ast.Name):
+                        name = target.id
+                    elif isinstance(target, (ast.Attribute, ast.Subscript)):
+                        name = _root_name(target)
+                    else:
+                        name = None
+                    if name is not None and name not in capabilities and carries:
+                        capabilities.add(name)
+                        changed = True
+                if isinstance(node.value, ast.Call):
+                    func = node.value.func
+                    factory = (
                         func.attr
                         if isinstance(func, ast.Attribute)
                         else func.id
                         if isinstance(func, ast.Name)
                         else ""
                     )
-                    if name in _FACTORY_ATTRS and target not in capabilities:
-                        capabilities.add(target)
-                        changed = True
+                    for target in node.targets:
+                        if (
+                            isinstance(target, ast.Name)
+                            and factory in _FACTORY_ATTRS
+                            and target.id not in capabilities
+                        ):
+                            capabilities.add(target.id)
+                            changed = True
             for node in ast.walk(function):
                 if not (isinstance(node, ast.Call) and isinstance(node.func, ast.Name) and node.func.id in functions):
                     continue
                 callee = functions[node.func.id]
                 params = _positional_params(callee) + [arg.arg for arg in callee.args.kwonlyargs]
                 for index, argument in enumerate(node.args):
-                    if index < len(params) and isinstance(argument, ast.Name) and argument.id in capabilities and params[index] not in capabilities:
+                    if index < len(params) and _expr_carries_capability(argument, capabilities, field_pairs) and params[index] not in capabilities:
                         capabilities.add(params[index])
                         changed = True
                 for keyword in node.keywords:
-                    if keyword.arg and isinstance(keyword.value, ast.Name) and keyword.value.id in capabilities and keyword.arg not in capabilities:
+                    if keyword.arg and _expr_carries_capability(keyword.value, capabilities, field_pairs) and keyword.arg not in capabilities:
                         capabilities.add(keyword.arg)
                         changed = True
     return capabilities
@@ -2530,6 +2577,7 @@ def _cross_capabilities(
     namespace: str,
 ) -> set[str]:
     capabilities = _capability_names(switch_functions, set())
+    field_pairs = _field_capability_pairs(switch_functions, capabilities)
     for node in ast.walk(switch_tree):
         if (
             isinstance(node, ast.Call)
@@ -2541,7 +2589,7 @@ def _cross_capabilities(
             callee = split_functions[node.func.attr]
             params = _positional_params(callee) + [arg.arg for arg in callee.args.kwonlyargs]
             for index, argument in enumerate(node.args):
-                if index < len(params) and isinstance(argument, ast.Name) and argument.id in capabilities:
+                if index < len(params) and _expr_carries_capability(argument, capabilities, field_pairs):
                     capabilities.add(params[index])
     return _capability_names(split_functions, capabilities)
 
@@ -2554,8 +2602,10 @@ def _audit_opaque_escapes(
     capabilities: set[str],
     constants: dict[str, str],
 ) -> int:
+    field_pairs = _field_capability_pairs(functions, capabilities)
     audited = 0
     for function in functions.values():
+        local = _local_values(function)
         for node in ast.walk(function):
             if not isinstance(node, ast.Call):
                 continue
@@ -2582,21 +2632,13 @@ def _audit_opaque_escapes(
                 raise _Unsupported(f"opaque_capability_escape:receiver:{func.attr}:line:{node.lineno}")
             arguments = [*node.args, *(keyword.value for keyword in node.keywords if keyword.arg)]
             for argument in arguments:
-                if isinstance(argument, ast.Name) and argument.id in capabilities:
-                    raise _Unsupported(f"opaque_capability_escape:arg:{argument.id}:line:{node.lineno}")
-                if isinstance(argument, ast.Constant) and isinstance(argument.value, str):
-                    text = argument.value
-                elif isinstance(argument, ast.Name) and argument.id in constants:
-                    text = constants[argument.id]
-                else:
-                    text = ""
-                words = text.strip().split()
-                if (
-                    len(words) >= 2
-                    and words[0].upper()
-                    in (_WRITE_SQL_PREFIXES | _READONLY_SQL_HEADS)
-                ):
-                    raise _Unsupported(f"opaque_sql_escape:line:{node.lineno}")
+                if _expr_carries_capability(argument, capabilities, field_pairs):
+                    raise _Unsupported(f"opaque_capability_escape:line:{node.lineno}")
+                text = _static_sql_text(argument, local, constants)
+                if text:
+                    words = text.strip().split()
+                    if len(words) >= 2 and words[0].upper() in (_WRITE_SQL_PREFIXES | _READONLY_SQL_HEADS):
+                        raise _Unsupported(f"opaque_sql_escape:line:{node.lineno}")
             audited += 1
     return audited
 
@@ -2612,36 +2654,79 @@ def _audit_alias_execute_sinks(
     cache: dict[int, tuple[str, str]] = {}
     for function in functions.values():
         aliases: dict[str, str] = {}
+        containers: dict[str, str] = {}
+        field_aliases: set[tuple[str, str]] = set()
         for node in ast.walk(function):
-            if not (
-                isinstance(node, ast.Assign)
-                and len(node.targets) == 1
-                and isinstance(node.targets[0], ast.Name)
-            ):
+            if not isinstance(node, ast.Assign):
                 continue
-            target = node.targets[0].id
             value = node.value
-            if (
-                isinstance(value, ast.Attribute)
-                and value.attr in _SINK_ATTRIBUTES
-            ):
-                aliases[target] = value.attr
-            elif isinstance(value, ast.Name) and value.id in aliases:
-                aliases[target] = aliases[value.id]
-            elif (
+            is_sink = (
+                isinstance(value, ast.Attribute) and value.attr in _SINK_ATTRIBUTES
+            ) or (
                 isinstance(value, ast.Call)
                 and isinstance(value.func, ast.Name)
                 and value.func.id == "getattr"
                 and len(value.args) == 2
-                and isinstance(value.args[0], ast.Name)
                 and isinstance(value.args[1], ast.Constant)
                 and value.args[1].value in _SINK_ATTRIBUTES
+            )
+            if isinstance(value, (ast.List, ast.Tuple, ast.Set)) and any(
+                isinstance(item, ast.Attribute) and item.attr in _SINK_ATTRIBUTES
+                for item in value.elts
             ):
-                aliases[target] = value.args[1].value
+                containers["[]"] = "list"
+            if isinstance(value, ast.Dict) and any(
+                isinstance(item, ast.Attribute) and item.attr in _SINK_ATTRIBUTES
+                for item in value.values
+                if item is not None
+            ):
+                containers["{}"] = "dict"
+            for target in node.targets:
+                if isinstance(target, ast.Name):
+                    if is_sink:
+                        aliases[target.id] = "sink"
+                    elif isinstance(value, ast.Name) and value.id in aliases:
+                        aliases[target.id] = aliases[value.id]
+                    elif isinstance(value, ast.Subscript) and isinstance(value.value, ast.Name) and value.value.id in containers:
+                        aliases[target.id] = "sink"
+                elif isinstance(target, ast.Attribute) and isinstance(target.value, ast.Name):
+                    if is_sink:
+                        field_aliases.add((target.value.id, target.attr))
+                        field_aliases.add(("*", target.attr))
+                elif isinstance(target, ast.Subscript):
+                    root = _root_name(target.value)
+                    if is_sink and root is not None:
+                        containers.setdefault(root, "[]")
         for node in ast.walk(function):
-            if not (isinstance(node, ast.Call) and isinstance(node.func, ast.Name)):
+            if not isinstance(node, ast.Call):
                 continue
-            if node.func.id not in aliases:
+            func = node.func
+            is_alias_sink = False
+            if isinstance(func, ast.Name) and func.id in aliases:
+                is_alias_sink = True
+            elif isinstance(func, ast.Subscript):
+                value = func.value
+                is_alias_sink = (
+                    isinstance(value, ast.Name) and value.id in containers
+                ) or (
+                    isinstance(value, ast.Attribute)
+                    and (
+                        ("*", value.attr) in field_aliases
+                        or (
+                            isinstance(value.value, ast.Name)
+                            and (value.value.id, value.attr) in field_aliases
+                        )
+                    )
+                )
+            elif isinstance(func, ast.Attribute) and (
+                ("*", func.attr) in field_aliases
+                or (
+                    isinstance(func.value, ast.Name)
+                    and (func.value.id, func.attr) in field_aliases
+                )
+            ):
+                is_alias_sink = True
+            if not is_alias_sink:
                 continue
             if not node.args:
                 raise _Unsupported(f"alias_execute_sink_no_sql:line:{node.lineno}")
