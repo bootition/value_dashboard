@@ -19,6 +19,7 @@ import importlib.util
 import json
 import os
 import sys
+from copy import deepcopy
 from dataclasses import replace
 from pathlib import Path
 from types import SimpleNamespace
@@ -592,3 +593,292 @@ def test_mandated_import_scripts_have_guard() -> None:
         source = (_REPO / "scripts" / name).read_text(encoding="utf-8")
         assert "cold_archive_guard" in source, f"{name} 未 import 冷库护栏"
         assert "guard_writable_or_exit" in source, f"{name} 未调用冷库护栏"
+
+# ─────────────── F1：manifest 条目身份 swap 必须在任何 DDL 前被拒 ───────────────
+
+
+def test_switch_rejects_swapped_manifest_entry_before_any_ddl(
+    cold_switch: SimpleNamespace, caplog: pytest.LogCaptureFixture
+) -> None:
+    """F1 真实反例（切换器路线）：A 的条目换成 B 的合法条目。
+
+    verify-cold / create-views / drop-tables 三条路线都必须以校验失败退出，
+    主库对象、行数、停车表一字不动 —— 不能只是 warning 后继续执行 SQL。
+    """
+    cold = cold_switch
+    manifest_path = cold.pkg_dir / "manifest.json"
+    original = manifest_path.read_text(encoding="utf-8")
+    manifest = json.loads(original)
+    manifest["tables"]["csmar_fi_t1"] = deepcopy(manifest["tables"]["csmar_fi_t3"])
+    swapped = json.dumps(manifest, ensure_ascii=False)
+    manifest_path.write_text(swapped, encoding="utf-8")
+    names = [item.table for item in cold.config.tables]
+    parked = _parked_names(cold.config)
+
+    assert _run(cold, "--verify-cold") == cold.switch.EXIT_VERIFY_FAILED
+    assert _run(cold, "--create-views") == cold.switch.EXIT_VERIFY_FAILED
+    assert "身份" in caplog.text
+    assert all(
+        kind == "BASE TABLE" for kind in _object_kinds(cold.db_path, names).values()
+    )
+    assert _object_kinds(cold.db_path, parked) == {}
+
+    # 正常对照：恢复原包后 --create-views 必须照常成功（identity 绑定不误伤精确包）。
+    manifest_path.write_text(original, encoding="utf-8")
+    assert _run(cold, "--create-views") == cold.switch.EXIT_OK
+    assert all(kind == "VIEW" for kind in _object_kinds(cold.db_path, names).values())
+
+    # drop 路线同样在校验阶段拒绝，停车表必须原样保留。
+    manifest_path.write_text(swapped, encoding="utf-8")
+    assert _run(cold, "--drop-tables", "--yes") == cold.switch.EXIT_VERIFY_FAILED
+    assert all(
+        kind == "BASE TABLE" for kind in _object_kinds(cold.db_path, parked).values()
+    )
+    assert _query(cold.db_path, "SELECT COUNT(*) FROM csmar_fi_t1") == [(2,)]
+
+
+# ───────── pending 协议：照常导出/校验，但写循环只对 switched 动手 ─────────
+
+_PENDING_SWITCHED = ("switched_alpha", "switched_beta")
+_PENDING_ONLY = "pending_gamma"
+_UNLISTED_EXTRA = "unlisted_extra"
+
+
+@pytest.fixture
+def cold_switch_with_pending(tmp_path: Path) -> SimpleNamespace:
+    """临时库/包：2 张 switched + 1 张 pending + 1 张清单外表（合法条目备用）。
+
+    来源：cold_archive_split.py ``switched_tables()`` / ``pending_tables()`` 的
+    docstring 与 config/cold_archive.yaml 的 ``physical_switch`` 字段口径 ——
+    pending = 已登记（照常导出、算进清单总数），但主库仍是物理表、schema.py 里
+    DDL 还在，物理切换由主控按顺序执行。所以冷库包**照常包含 pending 条目**，
+    这是正常形态，不是"多了一张表"。
+    """
+    switch = _load_switch()
+    split = _load_split()
+    config_path = tmp_path / "cold_archive_pending.yaml"
+    config_path.write_text(
+        yaml.safe_dump(
+            {
+                "version": 1,
+                "source_cutoff": "2025-03-31",
+                "tables": [
+                    {
+                        "table": name,
+                        "reason": "切换器 pending 协议测试",
+                        "source_cutoff": "2025-03-31",
+                        "physical_switch": (
+                            "pending" if name == _PENDING_ONLY else "switched"
+                        ),
+                    }
+                    for name in (*_PENDING_SWITCHED, _PENDING_ONLY)
+                ],
+            },
+            allow_unicode=True,
+            sort_keys=False,
+        ),
+        encoding="utf-8",
+    )
+    db_path = tmp_path / "valuedashboard-pending.duckdb"
+    connection = duckdb.connect(str(db_path))
+    try:
+        for index, name in enumerate(
+            (*_PENDING_SWITCHED, _PENDING_ONLY, _UNLISTED_EXTRA)
+        ):
+            connection.execute(
+                f"CREATE TABLE {name} ("
+                "stock_code VARCHAR NOT NULL, report_date DATE NOT NULL, value DOUBLE)"
+            )
+            connection.execute(
+                f"INSERT INTO {name} VALUES "
+                f"('000001', DATE '2020-12-31', {index + 0.5}), "
+                f"('600519', DATE '2021-12-31', {index + 1.5})"
+            )
+    finally:
+        connection.close()
+    config = split.load_config(config_path)
+    pkg_dir = tmp_path / "cold-pkg-pending"
+    extra = split.ColdTable(
+        table=_UNLISTED_EXTRA,
+        reason="先合法导出，再从 manifest 摘掉，用于构造'合法但越界'的条目",
+        source_cutoff="2025-03-31",
+    )
+    split.export_package(
+        split.TargetDatabase(db_path), [*config.tables, extra], pkg_dir
+    )
+    manifest_path = pkg_dir / "manifest.json"
+    manifest = json.loads(manifest_path.read_text(encoding="utf-8"))
+    unlisted_entry = manifest["tables"].pop(_UNLISTED_EXTRA)
+    manifest_path.write_text(
+        json.dumps(manifest, ensure_ascii=False), encoding="utf-8"
+    )
+    report = split.verify_package(pkg_dir)
+    assert report.ok, report.error_text()
+    return SimpleNamespace(
+        switch=switch,
+        split=split,
+        config=config,
+        config_path=config_path,
+        db_path=db_path,
+        pkg_dir=pkg_dir,
+        unlisted_entry=unlisted_entry,
+    )
+
+
+def test_pending_in_package_verifies_but_write_loops_only_touch_switched(
+    cold_switch_with_pending: SimpleNamespace,
+) -> None:
+    """正向协议：含 pending 的导出包能验证；views/drop 只动 switched，pending 原样保留。
+
+    旧实现用 config.tables 做写循环，会把 pending 物理表也停车/建视图；这里钉住
+    "pending 在包里合法、但绝不被写操作点名"。
+    """
+    cold = cold_switch_with_pending
+    assert _run(cold, "--verify-cold") == cold.switch.EXIT_OK, (
+        "照常导出的包（含 pending 条目）必须能通过冷库校验"
+    )
+
+    assert _run(cold, "--create-views") == cold.switch.EXIT_OK
+
+    kinds = _object_kinds(
+        cold.db_path,
+        [
+            *_PENDING_SWITCHED,
+            _PENDING_ONLY,
+            *[f"{name}__cold_parked" for name in _PENDING_SWITCHED],
+            f"{_PENDING_ONLY}__cold_parked",
+        ],
+    )
+    for name in _PENDING_SWITCHED:
+        assert kinds[name] == "VIEW"
+        assert kinds[f"{name}__cold_parked"] == "BASE TABLE"
+    assert kinds[_PENDING_ONLY] == "BASE TABLE", "pending 表不得被转成视图"
+    assert f"{_PENDING_ONLY}__cold_parked" not in kinds, "pending 表不得被改名停车"
+    assert _query(cold.db_path, f"SELECT COUNT(*) FROM {_PENDING_ONLY}") == [(2,)]
+
+    assert _run(cold, "--drop-tables", "--yes") == cold.switch.EXIT_OK
+    assert all(
+        _object_kinds(cold.db_path, [f"{name}__cold_parked"]) == {}
+        for name in _PENDING_SWITCHED
+    )
+    assert _object_kinds(cold.db_path, [_PENDING_ONLY]) == {
+        _PENDING_ONLY: "BASE TABLE"
+    }
+    assert _query(cold.db_path, f"SELECT COUNT(*) FROM {_PENDING_ONLY}") == [(2,)]
+
+
+def test_switch_refuses_missing_switched_table_with_shared_helper_message(
+    cold_switch_with_pending: SimpleNamespace, caplog: pytest.LogCaptureFixture
+) -> None:
+    """负向协议：包缺一张 switched 表必须拒绝，且措辞来自共享 helper（同一实现）。"""
+    cold = cold_switch_with_pending
+    manifest_path = cold.pkg_dir / "manifest.json"
+    manifest = json.loads(manifest_path.read_text(encoding="utf-8"))
+    manifest["tables"].pop(_PENDING_SWITCHED[0])
+    manifest_path.write_text(
+        json.dumps(manifest, ensure_ascii=False), encoding="utf-8"
+    )
+
+    code = _run(cold, "--create-views")
+
+    assert code == cold.switch.EXIT_VERIFY_FAILED
+    assert f"缺 ['{_PENDING_SWITCHED[0]}']" in caplog.text
+    assert "多 []" in caplog.text
+    assert all(
+        kind == "BASE TABLE"
+        for kind in _object_kinds(
+            cold.db_path, [*_PENDING_SWITCHED, _PENDING_ONLY]
+        ).values()
+    )
+
+
+def test_switch_refuses_unlisted_entry_even_when_pending_is_exported(
+    cold_switch_with_pending: SimpleNamespace, caplog: pytest.LogCaptureFixture
+) -> None:
+    """负向协议：pending 条目允许在包里，但清单外表（哪怕条目完全合法）必须拒绝。"""
+    cold = cold_switch_with_pending
+    manifest_path = cold.pkg_dir / "manifest.json"
+    manifest = json.loads(manifest_path.read_text(encoding="utf-8"))
+    manifest["tables"][_UNLISTED_EXTRA] = cold.unlisted_entry
+    manifest_path.write_text(
+        json.dumps(manifest, ensure_ascii=False), encoding="utf-8"
+    )
+    assert cold.split.verify_package(cold.pkg_dir).ok, "该条目自身是合法导出"
+
+    code = _run(cold, "--create-views")
+
+    assert code == cold.switch.EXIT_VERIFY_FAILED
+    assert f"多 ['{_UNLISTED_EXTRA}']" in caplog.text
+    assert all(
+        kind == "BASE TABLE"
+        for kind in _object_kinds(
+            cold.db_path, [*_PENDING_SWITCHED, _PENDING_ONLY, _UNLISTED_EXTRA]
+        ).values()
+    )
+
+
+def test_residual_ddl_blocks_whole_plan_when_pending_still_has_ddl(
+    cold_switch_with_pending: SimpleNamespace,
+    monkeypatch: pytest.MonkeyPatch,
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    """无 DDL 前置按清单**全量**：pending 的 DDL 还在时整体拒绝（reports/123 §4.4）。
+
+    这是 config/cold_archive.yaml 记录的有意安全门：pending 的 DDL 按契约仍在
+    schema.py 时，必须先走"删 DDL → 把清单改成 switched"的迁移顺序，不允许部分切换。
+    """
+    cold = cold_switch_with_pending
+    pending_hint = cold.split.DdlHint(
+        table=_PENDING_ONLY,
+        kind="index",
+        line=1,
+        end_line=None,
+        text=f"CREATE INDEX ... ON {_PENDING_ONLY}",
+    )
+    seen: list[list[str]] = []
+
+    def fake_hints(names):
+        seen.append(list(names))
+        return [pending_hint] if _PENDING_ONLY in list(names) else []
+
+    monkeypatch.setattr(cold.split, "schema_ddl_hints", fake_hints)
+
+    assert _run(cold, "--create-views") == cold.switch.EXIT_REFUSED
+    assert seen, "residual_ddl() 必须扫描 schema.py"
+    assert any(_PENDING_ONLY in names for names in seen), (
+        f"DDL 门禁必须按清单全量扫描（含 pending），实际只扫了 {seen}"
+    )
+    assert "schema.py 仍有" in caplog.text
+    assert all(
+        kind == "BASE TABLE"
+        for kind in _object_kinds(
+            cold.db_path, [*_PENDING_SWITCHED, _PENDING_ONLY]
+        ).values()
+    ), "DDL 门禁拒绝后不得留下任何 VIEW 或停车表"
+
+
+def test_residual_ddl_refuses_when_switched_table_still_has_ddl(
+    cold_switch_with_pending: SimpleNamespace, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """反向：已切换表残留 DDL 必须拒绝，主库不得出现任何 DDL 改动。"""
+    cold = cold_switch_with_pending
+    switched_hint = cold.split.DdlHint(
+        table=_PENDING_SWITCHED[0],
+        kind="index",
+        line=1,
+        end_line=None,
+        text=f"CREATE INDEX ... ON {_PENDING_SWITCHED[0]}",
+    )
+    monkeypatch.setattr(
+        cold.split,
+        "schema_ddl_hints",
+        lambda names: [switched_hint] if _PENDING_SWITCHED[0] in list(names) else [],
+    )
+
+    assert _run(cold, "--create-views") == cold.switch.EXIT_REFUSED
+    assert all(
+        kind == "BASE TABLE"
+        for kind in _object_kinds(
+            cold.db_path, [*_PENDING_SWITCHED, _PENDING_ONLY]
+        ).values()
+    )

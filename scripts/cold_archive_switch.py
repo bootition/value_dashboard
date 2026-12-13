@@ -23,8 +23,28 @@
 - ``CREATE INDEX ... ON <view>`` 直接 Binder Error；
 - ``ALTER TABLE <view>`` 直接 Catalog Error。
 所以 ``--create-views`` / ``--drop-tables`` 在动手前会扫 ``schema.py``：只要还残留
-任何一处这 16 张表的 DDL，就拒绝并打印 ``cold_archive_split.py --print-ddl``
-风格的清单。**schema.py 必须先合并，再跑本脚本**。
+任何一处**清单内冷表**的 DDL，就整体拒绝并打印 ``cold_archive_split.py
+--print-ddl`` 风格的清单。**schema.py 必须先合并，再跑本脚本**。
+
+冷库清单的 physical_switch 口径（config/cold_archive.yaml 有完整注释）
+----------------------------------------------------------------------
+- ``switched``（默认）= 已完成 export/create-views/drop，主库只剩 read_parquet 视图；
+- ``pending`` = 已登记（**照常导出、算进清单总数**），但 schema.py 里 DDL 还在、
+  主库仍是物理表，物理切换由主控按顺序执行。
+
+因此本脚本把"包集合协议"与"写授权"分开，且两处都复用
+``cold_archive_split`` 的同一实现：
+- ``verified_package`` 要求包集合等于 **config.tables 全量**（导出口径，pending 表
+  也在包里）；
+- 所有写循环只使用 ``authorized_write_tables()`` 返回的 ``switched_tables()`` 集合：
+  pending 条目允许留在包里，但**绝不参与 DDL**（这是动作边界，不依赖 DDL 门禁兜底）；
+- schema.py 残留 DDL 检查仍按清单**全量**（= 完成切换后的清单）：pending 的 DDL
+  按契约还在时，``--create-views`` 整体拒绝（``reports/123`` §4.4 记录的"有意
+  安全门"）；先删 DDL、把清单改成 switched 再重跑，见下方迁移顺序。
+
+切换某张 pending 表时的操作顺序（有意的 staged migration，不要跳步）：先删它在
+``schema.py`` 里的 DDL，再把清单里该条改成 ``physical_switch: switched``，然后重跑
+本脚本的 ``--create-views``。本脚本没有、也不需要"忽略 pending/忽略 DDL"的开关。
 
 用法（严格按顺序，每一步都有验收判据）
 --------------------------------------
@@ -203,6 +223,13 @@ def load_package(pkg_dir: Path, config: Any) -> Package:
 
     为什么要严格相等：少一张表 → 切完主库少一个域；多一张表 → 容器里出现
     清单外的视图。宁可启动即失败，也不要静默部分切换。
+
+    口径说明：这里的"清单"是 **config.tables 全量**（导出口径）——``pending`` 表
+    按清单契约"照常导出、算进清单总数"，所以它必须在包里；真正的写授权由
+    ``authorized_write_tables()`` 另行收敛到 ``switched_tables()``。
+    集合判定复用 ``cold_archive_split.manifest_scope_violations()``（与 split 的
+    ``--views``/``--drop`` 同一处实现），本脚本不再手写第二套 expected/actual 比较
+    （AGENTS R1：一个事实只能有一个实现）。
     """
     split = _load_split_module()
     pkg_dir = pkg_dir.expanduser().resolve()
@@ -222,11 +249,18 @@ def load_package(pkg_dir: Path, config: Any) -> Package:
     entries = manifest.get("tables")
     if not isinstance(entries, dict) or not entries:
         raise SwitchError("manifest 未登记任何表")
-    expected = set(_expected_names(config))
-    actual = set(entries)
-    if actual != expected:
-        missing = sorted(expected - actual)
-        extra = sorted(actual - expected)
+    expected = tuple(_expected_names(config))
+    missing, extra = split.manifest_scope_violations(
+        manifest, required=expected, allowed=expected
+    )
+    if missing or extra:
+        split.log_manifest_scope_refusal(
+            missing,
+            extra,
+            mode="verify-cold",
+            action="使用该冷库包",
+            source="config/cold_archive.yaml 的清单集合",
+        )
         raise SwitchError(
             f"冷库包与 config/cold_archive.yaml 不一致（缺 {missing} / 多 {extra}）"
         )
@@ -260,9 +294,18 @@ def verified_package(pkg_dir: Path, config: Any) -> Package:
 
 
 def residual_ddl(config: Any) -> int:
-    """schema.py 仍声明冷库表 DDL 时打印清单并返回非 0。
+    """schema.py 仍声明清单内冷表 DDL 时打印清单并返回非 0（**整体拒绝**）。
 
     这不是提醒：CREATE INDEX / ALTER TABLE 打在视图上会让每次启动直接报错。
+
+    口径来自 config/cold_archive.yaml 的字段说明与 reports/123 §4.4：``pending``
+    表的 DDL 按契约仍在 schema.py，此时 ``--create-views`` 必须**整体拒绝**
+    （"有意的安全门"）—— 合法迁移路径是先删它的 DDL、再把清单改成
+    ``physical_switch: switched``，然后重跑本脚本；不允许"先切一部分、DDL 清单
+    还按旧口径挂着"。所以这里查的是 ``config.tables`` 全量（= 完成切换后的清单），
+    不是只查 switched。**写授权**仍只取 switched（见 main 的 authorized），两者
+    职责不同：前者是"清单与 DDL 必须同步"的发布前门禁，后者是"只准对 switched
+    表做 DDL"的动作边界。
     """
     split = _load_split_module()
     names = _expected_names(config)
@@ -285,7 +328,7 @@ def residual_ddl(config: Any) -> int:
 def find_nonstatic_objects(
     connection: duckdb.DuckDBPyConnection, config: Any
 ) -> list[dict[str, Any]]:
-    """找出「日期列上仍有 source_cutoff 之后新行」的冷库对象（含停车表）。
+    """找出冷库清单对象（含停车表）里「日期列上仍有 source_cutoff 之后新行」的。
 
     冷库成立的唯一前提是**写路径永久关闭**。只要某张表在 cutoff 之后还有行，
     转成只读 Parquet 视图就会让这些行：
@@ -718,7 +761,20 @@ def main(argv: Sequence[str] | None = None) -> int:
         logger.error("%s", error)
         return EXIT_VERIFY_FAILED
 
-    # 3) schema.py 必须已经删掉这些表的 DDL，否则重启会被建回来/启动即报错。
+    # 2.5) 写授权唯一来源：包必须覆盖全部 switched 表，且不越出当前清单。
+    #   pending 条目允许留在包里（照常导出），但下面所有写循环**只**使用这里
+    #   返回的集合，绝不再回到 config.tables（否则 pending 会被顺手切掉）。
+    write_mode = "create-views" if args.create_views else "drop-tables"
+    write_action = "建视图" if args.create_views else "删除停车表"
+    authorized = split.authorized_write_tables(
+        config, package.manifest, mode=write_mode, action=write_action
+    )
+    if authorized is None:
+        return EXIT_REFUSED
+
+    # 3) schema.py 必须已经删掉清单内冷表的 DDL，否则重启会被建回来/启动即报错。
+    #   这是按清单**全量**的发布前门禁（reports/123 §4.4 的"有意安全门"）：pending
+    #   的 DDL 按契约还在时整体拒绝，先走"删 DDL → 改 switched"的迁移顺序。
     residual = residual_ddl(config)
     if residual != EXIT_OK:
         return residual
@@ -737,7 +793,7 @@ def main(argv: Sequence[str] | None = None) -> int:
     if args.create_views:
         if args.dry_run:
             with target.reader() as connection:
-                statements, actions = plan_create_views(connection, package, names)
+                statements, actions = plan_create_views(connection, package, authorized)
             _print_sql(statements, title="干跑：将执行 SQL（去掉 --dry-run 才真正执行）")
             for action in actions:
                 logger.info(
@@ -748,18 +804,18 @@ def main(argv: Sequence[str] | None = None) -> int:
                 )
             return EXIT_OK
         try:
-            code = create_views(target, package, names)
+            code = create_views(target, package, authorized)
         except (OSError, RuntimeError, duckdb.Error) as error:
             logger.error("[views] 失败（事务已回滚，主库未变）：%s", error)
             return EXIT_ERROR
-        logger.info("[views] 完成：%d 张表已转为视图", len(names))
+        logger.info("[views] 完成：%d 张表已转为视图", len(authorized))
         logger.info("[views] 下一步：重启服务确认可正常启动，再跑 --drop-tables 预演")
         return code
 
     # 4) 删表：默认 dry-run；--yes 才执行。
     execute = bool(args.yes)
     try:
-        code = drop_tables(target, package, names, execute=execute)
+        code = drop_tables(target, package, authorized, execute=execute)
     except (RuntimeError, duckdb.Error) as error:
         logger.error("[drop] 失败（事务已回滚，物理表未删）：%s", error)
         return EXIT_ERROR

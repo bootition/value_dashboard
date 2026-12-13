@@ -28,6 +28,7 @@ import json
 import os
 import re
 import sys
+from copy import deepcopy
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
 
@@ -457,6 +458,157 @@ def test_verify_fails_on_column_drift(cold, tmp_path: Path) -> None:
     report = module.verify_package(pkg)
     assert not report.ok
     assert any("列不一致" in error for error in report.errors)
+
+
+def test_export_binds_each_entry_to_its_table_identity(cold, tmp_path: Path) -> None:
+    """F1：新导出必须显式记下条目属于哪张表，且文件名与该表同名。
+
+    没有这层绑定，manifest 里 A 的整条条目可以被换成 B 的合法条目（真 hash/
+    rows/columns）而全项校验通过，随后 --views 会让 A 的视图读 B.parquet。
+    """
+    module, _target, _db = cold
+    pkg = _export(cold, tmp_path)
+    manifest = json.loads((pkg / "manifest.json").read_text(encoding="utf-8"))
+    for name, entry in manifest["tables"].items():
+        assert entry["table"] == name, f"{name}: 新导出条目必须显式声明 table"
+        assert Path(entry["file"]).name == f"{name}.parquet", (
+            f"{name}: file basename 必须与表名绑定（当前 {entry['file']}）"
+        )
+
+
+def test_verify_accepts_legacy_package_without_table_field(cold, tmp_path: Path) -> None:
+    """F1 向后兼容：旧包没有 table 字段，靠 <key>.parquet 命名绑定，必须照常通过。
+
+    加 identity 绑定不能让已导出的常规旧包全部失效（它们本来就用
+    <table>.parquet 命名）。
+    """
+    module, _target, _db = cold
+    pkg = _export(cold, tmp_path)
+    manifest_path = pkg / "manifest.json"
+    manifest = json.loads(manifest_path.read_text(encoding="utf-8"))
+    for entry in manifest["tables"].values():
+        entry.pop("table")
+    manifest_path.write_text(json.dumps(manifest, ensure_ascii=False), encoding="utf-8")
+    report = module.verify_package(pkg)
+    assert report.ok, report.error_text()
+
+
+def test_verify_accepts_moved_package_with_nested_file_path(cold, tmp_path: Path) -> None:
+    """F1 身份只绑 basename：整包搬目录 + 条目带子目录前缀仍应通过。
+
+    视图里存的是绝对路径，所以"搬冷库目录后重跑 --views"不能受身份绑定影响；
+    绑定的是"哪个文件属于哪张表"，不是"文件在哪个目录"。
+    """
+    module, _target, _db = cold
+    pkg = _export(cold, tmp_path)
+    moved = tmp_path / "moved-pkg"
+    pkg.rename(moved)
+    payload = moved / "payload"
+    payload.mkdir()
+    manifest_path = moved / "manifest.json"
+    manifest = json.loads(manifest_path.read_text(encoding="utf-8"))
+    for name, entry in manifest["tables"].items():
+        (moved / entry["file"]).rename(payload / f"{name}.parquet")
+        entry["file"] = f"payload/{name}.parquet"
+    manifest_path.write_text(json.dumps(manifest, ensure_ascii=False), encoding="utf-8")
+
+    report = module.verify_package(moved)
+
+    assert report.ok, report.error_text()
+
+
+def test_verify_rejects_entry_swapped_between_tables(cold, tmp_path: Path) -> None:
+    """F1 真实反例：A 的条目整体替换成 B 的合法条目，必须在校验阶段失败。
+
+    构造的是"诚实数据 + 错位元数据"：B 条目里的 file/sha256/rows/columns/table
+    全是真的，唯一的问题是它被挂到 A 的 key 下 —— 只核行数/哈希/列的旧实现会
+    全项通过，然后 --views 让 A 的视图读 B.parquet。先断言改动前的精确包正常
+    （正常对照），再断言替换后失败。
+    """
+    module, _target, _db = cold
+    pkg = _export(cold, tmp_path)
+    assert module.verify_package(pkg).ok, "精确包必须正常通过（正常对照）"
+    manifest_path = pkg / "manifest.json"
+    manifest = json.loads(manifest_path.read_text(encoding="utf-8"))
+    manifest["tables"]["csmar_fi_t1"] = deepcopy(
+        manifest["tables"]["csmar_disclosure_metrics"]
+    )
+    manifest_path.write_text(json.dumps(manifest, ensure_ascii=False), encoding="utf-8")
+
+    report = module.verify_package(pkg)
+
+    assert not report.ok
+    assert any("身份" in error for error in report.errors), report.errors
+    assert "csmar_fi_t1" in report.error_text()
+
+
+def test_verify_rejects_explicit_table_field_mismatch(cold, tmp_path: Path) -> None:
+    """F1：显式 table 字段与 key 不一致时必须失败（file basename 正确也不行）。"""
+    module, _target, _db = cold
+    pkg = _export(cold, tmp_path)
+    manifest_path = pkg / "manifest.json"
+    manifest = json.loads(manifest_path.read_text(encoding="utf-8"))
+    manifest["tables"]["csmar_fi_t1"]["table"] = "csmar_disclosure_metrics"
+    manifest_path.write_text(json.dumps(manifest, ensure_ascii=False), encoding="utf-8")
+
+    report = module.verify_package(pkg)
+
+    assert not report.ok
+    assert any("身份" in error for error in report.errors), report.errors
+
+
+def test_views_refuses_swapped_entry_and_leaves_database_untouched(
+    cold, tmp_path: Path
+) -> None:
+    """F1 写操作路线：条目 swap 必须在任何 DDL 前被拒，主库表/行/视图一字不改。"""
+    module, _target, db_path = cold
+    pkg = _export(cold, tmp_path)
+    manifest_path = pkg / "manifest.json"
+    manifest = json.loads(manifest_path.read_text(encoding="utf-8"))
+    manifest["tables"]["csmar_fi_t1"] = deepcopy(
+        manifest["tables"]["csmar_disclosure_metrics"]
+    )
+    manifest_path.write_text(json.dumps(manifest, ensure_ascii=False), encoding="utf-8")
+
+    code = _run_write_mode(module, tmp_path, "--views", pkg, db_path)
+
+    assert code == module.EXIT_VERIFY_FAILED
+    kinds = dict(
+        _query(db_path, "SELECT table_name, table_type FROM information_schema.tables")
+    )
+    assert kinds == {
+        "csmar_fi_t1": "BASE TABLE",
+        "csmar_disclosure_metrics": "BASE TABLE",
+    }, "校验失败后不得留下任何 VIEW 或停车表"
+    assert "csmar_fi_t1__cold_parked" not in kinds
+    assert _query(db_path, "SELECT COUNT(*) FROM csmar_fi_t1") == [(3,)]
+    assert _query(db_path, "SELECT COUNT(*) FROM csmar_disclosure_metrics") == [(2,)]
+
+
+def test_drop_refuses_swapped_entry_and_keeps_parked_tables(
+    cold, tmp_path: Path
+) -> None:
+    """F1 写操作路线（--drop）：条目 swap 必须在删任何物理表之前被拒。"""
+    module, _target, db_path = cold
+    pkg = _export(cold, tmp_path)
+    assert _run_write_mode(module, tmp_path, "--views", pkg, db_path) == module.EXIT_OK
+    manifest_path = pkg / "manifest.json"
+    manifest = json.loads(manifest_path.read_text(encoding="utf-8"))
+    manifest["tables"]["csmar_fi_t1"] = deepcopy(
+        manifest["tables"]["csmar_disclosure_metrics"]
+    )
+    manifest_path.write_text(json.dumps(manifest, ensure_ascii=False), encoding="utf-8")
+
+    code = _run_write_mode(module, tmp_path, "--drop", pkg, db_path)
+
+    assert code == module.EXIT_VERIFY_FAILED
+    kinds = dict(
+        _query(db_path, "SELECT table_name, table_type FROM information_schema.tables")
+    )
+    assert kinds["csmar_fi_t1"] == "VIEW"
+    assert kinds["csmar_fi_t1__cold_parked"] == "BASE TABLE", "拒绝后停车表必须原样保留"
+    assert kinds["csmar_disclosure_metrics__cold_parked"] == "BASE TABLE"
+    assert _query(db_path, "SELECT COUNT(*) FROM csmar_fi_t1__cold_parked") == [(3,)]
 
 
 # ───────────────────────── 门禁（--yes / 写锁 / 正式路径）─────────────────────────

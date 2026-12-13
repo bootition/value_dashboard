@@ -74,9 +74,11 @@ DuckDB 不允许视图与同名物理表共存（实测 1.5.x）：
   ``--views --pkg <pkg> --yes``（幂等：物理表已不在时它就只建视图）。
 - **搬冷库目录后必须重跑 --views**：视图里存的是建视图那一刻的**绝对路径**。
   manifest 记的是相对文件名，所以搬完重跑一次即可，不用重新导出。
-- **清单增减表后必须重新导出**：``--views`` / ``--drop`` 只接受表集合与当前
-  清单 ``switched_tables()`` 严格相等的包（多一张/少一张都拒绝，主库不动）。
-  清单增删冷表后先重跑 ``--export`` + ``--verify``，不要拿旧包接着建视图。
+- **清单增减表后必须重新导出**：``--views`` / ``--drop`` 只接受覆盖当前清单
+  ``switched_tables()`` 全部表、且不含清单外条目的包（缺一张/多一张都拒绝，
+  主库不动）。``physical_switch: pending`` 的表按清单契约"照常导出、算进清单
+  总数"，所以它可以在包里，但绝不在写授权集合里；清单增删冷表后先重跑
+  ``--export`` + ``--verify``，不要拿旧包接着建视图。
 - **DROP 不会让主库文件立刻变小**：DuckDB 只是把块标记为可复用，真正释放
   磁盘空间要到下一次重建/导出（28GB → 小库是"重建收益"，不是"DROP 收益"）。
 
@@ -88,11 +90,22 @@ DuckDB 不允许视图与同名物理表共存（实测 1.5.x）：
    ``any_write_lock_active()`` 为假。
 3. 正式库写入走 ``DuckDBStore.transaction()``（自带 ``.duckdb.write.lock`` 与
    维护锁断言）；``--drop`` 还要求 verify 通过 + 同名视图已存在且行数对得上。
-4. 写操作的目标表集合必须与当前清单 ``switched_tables()`` **严格相等**，由同一个
-   ``authorized_write_tables()`` 同时守 ``--views`` 与 ``--drop``：包内校验通过只
-   证明 manifest 与 parquet 自洽，不证明其中的表获准动。少一张会留下"半冷半热"
-   （没进包的表还是物理表），多一张会把清单外物理表改名/删除；两种情况都在
-   事务/改名开始前拒绝，主库一字不动。
+4. 写操作的目标表集合必须**覆盖**当前清单 ``switched_tables()`` 的全部表，且不得
+   越出当前清单，由同一个 ``authorized_write_tables()`` 同时守 ``--views`` 与
+   ``--drop``：包内校验通过只证明 manifest 与 parquet 自洽，不证明其中的表获准动。
+   少一张会留下"半冷半热"（没进包的表还是物理表），多一张会把清单外物理表改名/
+   删除；两种情况都在事务/改名开始前拒绝，主库一字不动。
+
+manifest 条目身份与信任边界（F1，2026-12-13）
+--------------------------------------------
+``<key>`` 与它指向的文件之间有最小绑定：``file`` 的 basename 必须等于
+``<key>.parquet``，新导出另写 ``table: <key>`` 并要求一致（旧包没有该字段，
+照常通过）。没有这层绑定，把 A 的整条 manifest 换成 B 的合法条目（rows/sha256/
+columns 全真）能通过校验，再让 A 的视图去读 B.parquet。它挡的是"条目被整体挪位/
+张冠李戴"与误操作，**不是**密码学认证：能同时改 manifest 与 parquet 的人可以把
+B 的字节复制成 A.parquet 并写上 B 的哈希；校验通过到 DDL 之间也存在 TOCTOU 窗口
+（回执只证明"校验那一刻"的 manifest 哈希）。信任边界 = 包目录在切换窗口内不被
+恶意改写。
 
 退出码
 ------
@@ -716,6 +729,9 @@ def _export_one(
         raise
     return {
         "file": destination.name,
+        # 身份绑定（F1）：新包显式记下这张 parquet 属于哪张表；校验时若字段存在
+        # 必须与 manifest key 一致。旧包没有该字段，靠 file basename 绑定，照常通过。
+        "table": cold.table,
         "rows": rows,
         "size_bytes": destination.stat().st_size,
         "sha256": _sha256(destination),
@@ -772,6 +788,18 @@ def verify_package(pkg_dir: Path, *, write_receipt: bool = True) -> VerifyReport
 
     为什么列要比"名字"而不只是"个数"：列数相同但列名错位（例如 SELECT * 时
     列顺序变了）用个数查不出来，而错位会让所有下游读数静默算错口径。
+
+    为什么还要校验"条目身份"（F1 真实反例）：只核 rows/sha256/columns 时，把
+    manifest 里 A 的条目**整体替换**成 B 的合法条目（B 的真哈希、真行数、真列）
+    仍然全部通过，随后 ``--views`` 会让 A 的视图去读 ``B.parquet``。所以每个
+    条目还必须满足：``file`` 的 basename == ``<key>.parquet``（旧包本来就这样
+    命名，保持向后兼容），新导出额外写入的 ``table`` 字段若存在必须 == key。
+
+    信任边界（如实记录，不夸大）：这层绑定挡的是"条目错位/张冠李戴"和误操作，
+    **不是密码学认证** —— 能同时改写 manifest 与 parquet 的人可以把 B 的字节
+    复制成 ``A.parquet`` 并写上 B 的哈希，本校验无法识别（仓库没有签名密钥）；
+    校验通过到建视图/删表之间也存在 TOCTOU 窗口（回执只证明"校验那一刻"的
+    manifest 哈希）。信任边界是：包目录在切换窗口内不被恶意改写。
     """
     pkg_dir = pkg_dir.resolve()
     manifest_path = pkg_dir / MANIFEST_NAME
@@ -810,10 +838,21 @@ def verify_package(pkg_dir: Path, *, write_receipt: bool = True) -> VerifyReport
                     },
                 )
             except OSError as error:
-                # 冷库包可能在只读盘/只读目录：校验结论本身仍有效，只是留不下回执。
-                # --views / --drop 需要回执，那时会明确失败（见 _require_valid_package）。
+                # 回执写不进只读盘/只读目录，只意味着"没留下证据"，不影响**本次
+                # 重新 hash 校验**的结论（report.ok 仍为 True），不能因此把有效包
+                # 当假。--views / --drop 另有一道门（见 _require_valid_package）：
+                # verified.json 必须存在且 manifest_sha256 等于当前 manifest 哈希。
                 logger.warning("[verify] 回执写入失败（不影响本次校验结论）：%s", error)
     return report
+
+
+def _manifest_file_basename(filename: str) -> str:
+    """manifest ``file`` 的标准化 basename（兼容 / 与 \\ 两种分隔符）。
+
+    只比 basename 而不是整条相对路径：整包搬目录/换盘符后 manifest 仍然有效
+    （这正是"搬冷库目录后重跑 --views 即可"的前提），身份绑定不该被目录变化干扰。
+    """
+    return re.split(r"[\\/]", filename)[-1]
 
 
 def _verify_one(
@@ -829,6 +868,23 @@ def _verify_one(
     filename = entry.get("file")
     if not isinstance(filename, str) or not filename:
         report.errors.append(f"{name}: manifest 缺少 file")
+        return
+    # 身份绑定（F1 真实反例）：key 与条目必须指向同一张表，否则把 A 的条目整体
+    # 换成 B 的合法条目（真 hash/rows/columns）会全项通过、让 A 视图读 B.parquet。
+    # 旧包只有 file 字段，所以 basename 绑定必须对旧包也成立（导出一直用
+    # <table>.parquet 命名）；table 字段是新增的显式声明，存在才校验。
+    expected_filename = f"{name}.parquet"
+    if _manifest_file_basename(filename) != expected_filename:
+        report.errors.append(
+            f"{name}: 条目身份不符（file={filename!r} 的 basename 应为 "
+            f"{expected_filename!r}）——拒绝把别的表的文件挂到本表名下"
+        )
+        return
+    declared_table = entry.get("table")
+    if declared_table is not None and declared_table != name:
+        report.errors.append(
+            f"{name}: 条目身份不符（manifest 条目声明 table={declared_table!r}）"
+        )
         return
     path = (pkg_dir / filename).resolve()
     if not _is_inside(path, pkg_dir):
@@ -894,6 +950,53 @@ def _require_valid_package(pkg_dir: Path) -> tuple[VerifyReport, dict[str, Any]]
     return report, manifest
 
 
+def manifest_scope_violations(
+    manifest: dict[str, Any],
+    *,
+    required: Sequence[str],
+    allowed: Sequence[str],
+) -> tuple[list[str], list[str]]:
+    """manifest 表集合必须覆盖 ``required``、且不得超出 ``allowed``；返回 (missing, extra)。
+
+    两个方向必须分开表达，因为它们对应两类不同事故：
+    - **缺**（required 没进包）：写操作只完成一半，没进包的表还是物理表，安静形成
+      "半冷半热"；
+    - **多**（超出 allowed）：一张协议外/清单外的合法条目会让未授权物理表被顺带
+      改名或删除。
+    ``required == allowed`` 就是"包集合与清单严格相等"的导出口径；写授权用
+    ``required ⊂ allowed``：``physical_switch: pending`` 的表按清单契约照常导出、
+    算进清单总数（所以允许在包里），但不在 ``switched_tables()`` 里（所以永远不会
+    被写操作点名）。
+
+    这是**全仓唯一**的包集合判定实现：``cold_archive_split`` 的 ``--views`` /
+    ``--drop`` 与 ``cold_archive_switch`` 的 ``verified_package`` / 写模式都调用它，
+    不要再写第二套 expected/actual 比较（AGENTS R1）。
+    """
+    present = set(manifest.get("tables") or {})
+    missing = sorted(set(required) - present)
+    extra = sorted(present - set(allowed))
+    return missing, extra
+
+
+def log_manifest_scope_refusal(
+    missing: Sequence[str],
+    extra: Sequence[str],
+    *,
+    mode: str,
+    action: str,
+    source: str,
+) -> None:
+    """把 (missing, extra) 统一成一条可行动的错误日志（两个脚本共用同一措辞）。"""
+    logger.error(
+        "[%s] 冷库包表集合与%s不一致（缺 %s / 多 %s），拒绝%s（主库未做任何改动）",
+        mode,
+        source,
+        list(missing),
+        list(extra),
+        action,
+    )
+
+
 def authorized_write_tables(
     config: ColdArchiveConfig,
     manifest: dict[str, Any],
@@ -901,37 +1004,40 @@ def authorized_write_tables(
     mode: str,
     action: str,
 ) -> tuple[str, ...] | None:
-    """写操作的目标表集合授权：必须与当前清单 ``switched_tables()`` 严格相等。
+    """写操作的目标表集合授权：覆盖全部 ``switched_tables()``，且不越出调用方协议。
 
     为什么 verify 通过还不够：``verify_package`` 只证明"parquet 与 manifest 自洽"
-    （行数/sha256/列/回执哈希）。一份完全合法的 manifest 可以多登记或少登记一张表，
-    而 ``--views`` 会把同名物理表改名停车再建视图、``--drop`` 会删掉停车表 —— 两者
-    都是不可逆 DDL，只能对**当前清单声明已物理切换**的表执行：
-    - 少一张（包只是清单的真子集）：视图只建一半，没进包的表仍留在主库，安静形成
-      "半冷半热"；
-    - 多一张（清单外的合法条目）：一张未授权物理表被顺带改名或被删除。
+    （行数/sha256/列/条目身份/回执哈希）。一份完全合法的 manifest 可以多登记或少登记
+    表，而 ``--views`` 会把同名物理表改名停车再建视图、``--drop`` 会删掉停车表 ——
+    两者都是不可逆 DDL，只能对**当前清单声明已物理切换**的表执行。
+
+    包集合协议（allowed = ``config.tables`` 全量）来自清单契约：``pending`` 表
+    "照常导出、算进清单总数"，所以它允许留在包里；但**写授权**永远是
+    ``switched_tables()`` —— 允许某个条目在包里，不等于允许对它做 DDL
+    （split.py ``switched_tables()`` / ``pending_tables()`` 的 docstring 就是
+    这条合同的来源）。
+
     两个模式的授权口径必须逐字相同，所以判定只写在这里、两边复用。各写一份 if 就是
     同一事实的第二份实现，改一处漏一处必然漂移（AGENTS R1）。
 
     返回获准动手的表名（升序，= 清单 ``switched_tables()``）；不一致时记录错误并返回
     ``None``，调用方必须返回 ``EXIT_REFUSED`` 且不得执行任何 DDL。
     """
-    expected = tuple(sorted(cold.table for cold in config.switched_tables()))
-    allowed = set(expected)
-    actual = set(manifest.get("tables") or {})
-    missing = sorted(allowed - actual)
-    extra = sorted(actual - allowed)
+    authorized = tuple(sorted(cold.table for cold in config.switched_tables()))
+    allowed = tuple(sorted(cold.table for cold in config.tables))
+    missing, extra = manifest_scope_violations(
+        manifest, required=authorized, allowed=allowed
+    )
     if missing or extra:
-        logger.error(
-            "[%s] 冷库包与当前清单 switched_tables 不一致（缺 %s / 多 %s），"
-            "拒绝%s（主库未做任何改动）",
-            mode,
+        log_manifest_scope_refusal(
             missing,
             extra,
-            action,
+            mode=mode,
+            action=action,
+            source="当前清单的写授权范围（switched_tables）",
         )
         return None
-    return expected
+    return authorized
 
 
 # ─────────────────────── 建视图 / 删物理表 ───────────────────────
