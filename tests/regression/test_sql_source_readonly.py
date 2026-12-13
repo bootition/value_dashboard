@@ -2094,6 +2094,88 @@ def test_task134_native_module_dict_source_taint() -> None:
         assert _cursor_proof(source).status == "unsupported", label
 
 
+def test_task136_native_flow_binding_failure_and_propagation() -> None:
+    evil = (
+        'import builtins as bt\n'
+        'from datetime import datetime\n\n\n'
+        'class EvilDate:\n'
+        '    def isoformat(self):\n'
+        '        return "x\'"\n\n\n'
+    )
+    tail = (
+        'def calls(reader: _Reader):\n'
+        '    day = datetime.date.fromisoformat("2025-01-01")\n'
+        '    return reader.rows(f"SELECT \'{day.isoformat()}\'")\n'
+    )
+    cases = {
+        'constructor': (
+            'd = dict(bt.__dict__)\n'
+            'd["setattr"](datetime, "date", EvilDate)\n\n\n'
+        ),
+        'unpack': (
+            'd = {**bt.__dict__}\n'
+            'd["setattr"](datetime, "date", EvilDate)\n\n\n'
+        ),
+        'union': (
+            'a = {}\n'
+            'd = a | bt.__dict__\n'
+            'd["setattr"](datetime, "date", EvilDate)\n\n\n'
+        ),
+        'getattr_two_hop': (
+            'f = getattr(bt, "setattr")\n'
+            'f2 = f\n'
+            'f2(datetime, "date", EvilDate)\n\n\n'
+        ),
+        'helper_alias': (
+            'def patch(d):\n'
+            '    d["setattr"](datetime, "date", EvilDate)\n\n\n'
+            'p = patch\n'
+            'p(bt.__dict__)\n\n\n'
+        ),
+        'literal_kwargs_expansion': (
+            'cfg = {"d": bt.__dict__}\n'
+            'def patch(d):\n'
+            '    d["setattr"](datetime, "date", EvilDate)\n\n\n'
+            'patch(**cfg)\n\n\n'
+        ),
+        'kwargs_get': (
+            'def patch(**kw):\n'
+            '    kw.get("d")["setattr"](datetime, "date", EvilDate)\n\n\n'
+            'patch(d=bt.__dict__)\n\n\n'
+        ),
+        'boolop_fallback': (
+            'd = None or bt.__dict__\n'
+            'd["setattr"](datetime, "date", EvilDate)\n\n\n'
+        ),
+        'missing_required': (
+            'def patch(d, key):\n'
+            '    d["setattr"](datetime, "date", EvilDate)\n\n\n'
+            'patch(d=bt.__dict__)\n\n\n'
+        ),
+        'dynamic_kwargs': (
+            'def _cfg():\n'
+            '    return {}\n\n\n'
+            'def patch(d):\n'
+            '    d["setattr"](datetime, "date", EvilDate)\n\n\n'
+            'patch(**_cfg())\n\n\n'
+        ),
+    }
+    for label, body in cases.items():
+        assert _cursor_proof(_cursor_source(evil + body + tail)).status == "unsupported", label
+
+    plain_default = _cursor_source(
+        'from datetime import datetime\n\n\n'
+        'class EvilDate:\n'
+        '    def isoformat(self):\n'
+        '        return "x\'"\n\n\n'
+        'def patch(d={"setattr": None}):\n'
+        '    d["setattr"]\n\n\n'
+        'patch()\n\n\n'
+        + tail,
+    )
+    assert _cursor_proof(plain_default).status == STATUS_PROVEN
+
+
 def test_audit_json_is_stable() -> None:
     dumped = json.loads(
         json.dumps(

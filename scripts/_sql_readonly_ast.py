@@ -1637,6 +1637,23 @@ def _native_patched_tree(
             function_aliases[target.id] = resolved
         else:
             function_aliases[target.id] = ""
+    changed = True
+    while changed:
+        changed = False
+        for item in ast.walk(tree):
+            if not isinstance(item, ast.Assign) or len(item.targets) != 1:
+                continue
+            target = item.targets[0]
+            value = item.value
+            if (
+                isinstance(target, ast.Name)
+                and isinstance(value, ast.Name)
+                and value.id in function_aliases
+                and function_aliases[value.id]
+                and target.id not in function_aliases
+            ):
+                function_aliases[target.id] = function_aliases[value.id]
+                changed = True
 
     mutation_methods = {
         "update",
@@ -2069,7 +2086,13 @@ def _native_patched_tree(
         text = ast.unparse(expr)
         if text in module_exprs:
             return True
-        return isinstance(expr, ast.Subscript) and ast.unparse(expr.value) in module_containers
+        if isinstance(expr, ast.Subscript):
+            return ast.unparse(expr.value) in module_containers
+        if isinstance(expr, ast.IfExp):
+            return _is_module(expr.body) or _is_module(expr.orelse)
+        if isinstance(expr, ast.BoolOp):
+            return any(_is_module(value) for value in expr.values)
+        return False
 
     def _is_dict(expr: ast.expr) -> bool:
         text = ast.unparse(expr)
@@ -2095,7 +2118,33 @@ def _native_patched_tree(
             and _is_module(expr.args[0])
         ):
             return True
-        return isinstance(expr, ast.Subscript) and ast.unparse(expr.value) in dict_containers
+        if isinstance(expr, ast.Subscript):
+            return ast.unparse(expr.value) in dict_containers
+        if isinstance(expr, ast.Dict):
+            return any(
+                _is_dict(value) for key, value in zip(expr.keys, expr.values, strict=False)
+                if value is not None and (key is None or _is_dict(value))
+            ) or any(_is_dict(value) for value in expr.values)
+        if (
+            isinstance(expr, ast.Call)
+            and isinstance(expr.func, ast.Name)
+            and expr.func.id == "dict"
+            and len(expr.args) == 1
+        ):
+            return _is_dict(expr.args[0])
+        if isinstance(expr, ast.IfExp):
+            return _is_dict(expr.body) or _is_dict(expr.orelse)
+        if isinstance(expr, ast.BoolOp):
+            return any(_is_dict(value) for value in expr.values)
+        if isinstance(expr, ast.BinOp) and isinstance(expr.op, ast.BitOr):
+            return _is_dict(expr.left) or _is_dict(expr.right)
+        if (
+            isinstance(expr, ast.Call)
+            and isinstance(expr.func, ast.Attribute)
+            and expr.func.attr == "copy"
+        ):
+            return _is_dict(expr.func.value)
+        return False
 
     def _is_member(expr: ast.expr) -> bool:
         text = ast.unparse(expr)
@@ -2119,7 +2168,11 @@ def _native_patched_tree(
                 and expr.func.id == "getattr"
                 and expr.args
             ):
-                return _is_dict(expr.args[0]) or _is_member(expr.args[0])
+                return (
+                    _is_dict(expr.args[0])
+                    or _is_member(expr.args[0])
+                    or _is_module(expr.args[0])
+                )
         return False
 
     changed = True
@@ -2181,6 +2234,9 @@ def _native_patched_tree(
             if isinstance(current, (ast.Subscript, ast.Attribute)):
                 current = current.value
                 continue
+            if isinstance(current, ast.Call) and isinstance(current.func, ast.Attribute):
+                current = current.func.value
+                continue
             if (
                 isinstance(current, ast.Call)
                 and isinstance(current.func, ast.Name)
@@ -2222,11 +2278,26 @@ def _native_patched_tree(
         is_method = bool(helper.args.posonlyargs or helper.args.args) and (
             helper.args.posonlyargs + helper.args.args
         )[0].arg in {"self", "cls"}
+        first_param = (
+            (helper.args.posonlyargs + helper.args.args)[0].arg
+            if helper.args.posonlyargs or helper.args.args
+            else ""
+        )
         for call in ast.walk(tree):
             if not isinstance(call, ast.Call):
                 continue
-            if isinstance(call.func, ast.Name) and call.func.id == helper_name:
-                call_first = False
+            if isinstance(call.func, ast.Name):
+                if call.func.id == helper_name:
+                    call_first = False
+                elif call.func.id in function_aliases:
+                    mapped = function_aliases[call.func.id]
+                    if mapped == "":
+                        return True
+                    if mapped != helper_name:
+                        continue
+                    call_first = False
+                else:
+                    continue
             elif (
                 isinstance(call.func, ast.Attribute)
                 and call.func.attr == helper_name
@@ -2235,13 +2306,47 @@ def _native_patched_tree(
                 call_first = True
             else:
                 continue
-            mapping = _call_argument_bindings(helper, call, skip_first=call_first)
+            expanded: ast.Call | None = None
+            if any(keyword.arg is None for keyword in call.keywords):
+                keywords: list[ast.keyword] = []
+                for keyword in call.keywords:
+                    if keyword.arg is not None:
+                        keywords.append(keyword)
+                        continue
+                    value = keyword.value
+                    entries: list[tuple[ast.expr | None, ast.expr]] | None = None
+                    if isinstance(value, ast.Dict):
+                        entries = list(zip(value.keys, value.values, strict=False))
+                    elif isinstance(value, ast.Name):
+                        candidates = [
+                            statement.value
+                            for statement in ast.walk(tree)
+                            if isinstance(statement, ast.Assign)
+                            and len(statement.targets) == 1
+                            and isinstance(statement.targets[0], ast.Name)
+                            and statement.targets[0].id == value.id
+                        ]
+                        if len(candidates) == 1 and isinstance(candidates[0], ast.Dict):
+                            entries = list(
+                                zip(candidates[0].keys, candidates[0].values, strict=False)
+                            )
+                    if entries is None or any(
+                        not (isinstance(key, ast.Constant) and isinstance(key.value, str))
+                        for key, _ in entries
+                    ):
+                        return True
+                    for key, entry_value in entries:
+                        keywords.append(ast.keyword(arg=key.value, value=entry_value))
+                expanded = ast.Call(func=call.func, args=list(call.args), keywords=keywords)
+            mapping = _call_argument_bindings(helper, expanded or call, skip_first=call_first)
             if mapping is None:
-                continue
+                return True
             for parameter in flows:
                 actual = mapping.get(parameter)
                 if actual is None:
-                    continue
+                    if call_first and parameter == first_param:
+                        continue
+                    return True
                 if _is_module(actual) or _is_dict(actual) or _is_member(actual):
                     return True
 
