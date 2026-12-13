@@ -72,12 +72,17 @@ the outer conditional provenance and each inner BoolOp follows the same rule.
 
 Alias RHS limits
 ================
-A name alias keeps a module/namespace identity only for an ``import`` module
-object or a proven ``globals()/locals()/vars()`` call.  ``Subscript`` RHS,
-unknown ``Call`` RHS and unproven objects become dynamic/native=False with
-``unproven_alias_expression``/``unproven_alias_object``.  A conditionally bound
-alias propagates conditional provenance to later mutations (``conditional``
-and ``conditional_binding_unresolved``).
+Conditional provenance is decided before value-node typing: a conditionally
+bound alias and any BoolOp/IfExp RHS are dynamic/native=False and uncertain
+even when one branch looks like an import module.  A name alias keeps a
+module/namespace identity only for an ``import`` module object (including
+``sys``) or a proven ``globals()/locals()/vars()`` call.  ``Subscript`` RHS,
+unknown ``Call`` RHS, constants and other wrapped expressions become
+dynamic/native=False with ``unproven_alias_expression``/
+``unproven_alias_object``; literal dict/list/set/tuple collections keep their
+existing mapping object semantics and are never reported as an import module.
+The resulting conditional provenance propagates to later mutations
+(``conditional`` and ``conditional_binding_unresolved``).
 '''
 
 from __future__ import annotations
@@ -276,6 +281,11 @@ def _literal_truth(expr: ast.AST) -> bool | None:
             return len(expr.keys) == 0
         return len(elements) > 0
     return None
+
+
+def _rhs_conditional(expr: ast.AST) -> bool:
+    '''BoolOp/IfExp RHS may evaluate to more than one holder/value.'''
+    return isinstance(expr, (ast.BoolOp, ast.IfExp))
 
 
 def _node_line(node: ast.AST) -> int:
@@ -1501,27 +1511,29 @@ class BindingInventory:
             value_node = event.value_node
             if (
                 not is_import
-                and isinstance(value_node, (ast.Name, ast.Attribute, ast.Call, ast.Subscript))
+                and value_node is not None
                 and not (isinstance(value_node, ast.Name) and value_node.id == name)
             ):
+                # Conditional provenance is decided BEFORE value-node typing.
                 if event.conditional:
                     return _Receiver(
                         'dynamic', name, False, True, False,
                         'conditional_binding_unresolved', True,
+                    )
+                if _rhs_conditional(value_node):
+                    return _Receiver(
+                        'dynamic', name, False, True, False,
+                        'unproven_alias_expression', True,
                     )
                 if isinstance(value_node, ast.Subscript):
                     return _Receiver(
                         'dynamic', name, False, True, False,
                         'unproven_alias_expression',
                     )
-                alias = self._describe(
-                    value_node, event.scope_id, depth + 1, event.order,
-                )
-                strong = {
-                    'globals', 'locals', 'vars', 'sys.modules', 'builtins',
-                    'module', 'module_dict', 'builtins_dict',
-                }
                 if isinstance(value_node, ast.Call):
+                    alias = self._describe(
+                        value_node, event.scope_id, depth + 1, event.order,
+                    )
                     if alias.namespace in ('globals', 'locals', 'vars', 'sys.modules'):
                         return _Receiver(
                             alias.namespace, name, alias.native, alias.dynamic,
@@ -1531,14 +1543,31 @@ class BindingInventory:
                         'dynamic', name, False, True, False,
                         'unproven_alias_expression',
                     )
-                if alias.namespace in strong:
-                    return _Receiver(
-                        alias.namespace, name, alias.native, alias.dynamic,
-                        alias.via_getattr, alias.unproven,
+                if isinstance(value_node, (ast.Name, ast.Attribute)):
+                    alias = self._describe(
+                        value_node, event.scope_id, depth + 1, event.order,
                     )
-                return _Receiver(
-                    'dynamic', name, False, True, False, 'unproven_alias_object',
-                )
+                    strong = {
+                        'globals', 'locals', 'vars', 'sys.modules', 'builtins',
+                        'sys', 'module', 'module_dict', 'builtins_dict',
+                    }
+                    if alias.namespace in strong:
+                        return _Receiver(
+                            alias.namespace, name, alias.native, alias.dynamic,
+                            alias.via_getattr, alias.unproven,
+                        )
+                    return _Receiver(
+                        'dynamic', name, False, True, False, 'unproven_alias_object',
+                    )
+                if isinstance(value_node, ast.Constant):
+                    return _Receiver(
+                        'dynamic', name, False, True, False, 'unproven_alias_object',
+                    )
+                if not isinstance(value_node, (ast.Dict, ast.List, ast.Tuple, ast.Set)):
+                    return _Receiver(
+                        'dynamic', name, False, True, False,
+                        'unproven_alias_expression',
+                    )
             owner_kind = self._scopes[event.scope_id].kind
             if is_import:
                 namespace = 'module' if owner_kind == 'module' else 'local'

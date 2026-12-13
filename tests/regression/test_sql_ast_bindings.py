@@ -959,3 +959,111 @@ value = 2
     name_target = tree.body[1].targets[0]
     assert inventory.bindings('value', before=name_target) == ()
     assert len(inventory.bindings('value', before=tree.body[1])) == 0
+
+def test_conditional_expression_alias_is_never_native() -> None:
+    _tree, inventory = _analyze('''
+import builtins
+def use(flag, other):
+    first = flag and builtins
+    first.exec = ghost
+    second = builtins if flag else 0
+    second['len'] = 1
+    third = builtins or other
+    third.attr = 2
+    if flag:
+        zero = 0
+    zero.via_conditional = 3
+''')
+    events = {mutation.name: mutation for mutation in inventory.mutations() if mutation.name}
+    for name in ('exec', 'len', 'attr'):
+        assert events[name].namespace == 'dynamic'
+        assert events[name].dynamic is True
+        assert events[name].native is False
+        assert events[name].conditional is True
+        assert events[name].unproven == 'unproven_alias_expression'
+    conditional = events['via_conditional']
+    assert conditional.namespace == 'dynamic'
+    assert conditional.native is False
+    assert conditional.conditional is True
+    assert conditional.unproven == 'conditional_binding_unresolved'
+
+
+def test_unknown_wrapped_alias_rhs_stays_dynamic() -> None:
+    _tree, inventory = _analyze('''
+def use(holder, flag):
+    alias = holder['builtins'] if flag else get_module()
+    alias['len'] = 1
+    other = get_module()
+    other.exec = ghost
+''')
+    alias = inventory.mutations(name='len')[0]
+    assert alias.namespace == 'dynamic'
+    assert alias.dynamic is True
+    assert alias.native is False
+    assert alias.conditional is True
+    assert alias.unproven == 'unproven_alias_expression'
+    other = inventory.mutations(name='exec')[0]
+    assert other.namespace == 'dynamic'
+    assert other.native is False
+    assert other.conditional is False
+    assert other.unproven == 'unproven_alias_expression'
+
+
+def test_literal_collection_alias_is_not_fake_module() -> None:
+    _tree, inventory = _analyze('''
+registry_alias = {}
+registry_alias['x'] = 1
+scalar = 0
+scalar.attr = 2
+''')
+    collection = inventory.mutations(name='x')[0]
+    assert collection.namespace == 'module_mapping'
+    assert collection.native is True
+    assert collection.namespace != 'module_attribute'
+    scalar = inventory.mutations(name='attr')[0]
+    assert scalar.namespace == 'dynamic'
+    assert scalar.native is False
+    assert scalar.unproven == 'unproven_alias_object'
+
+
+def test_boolop_literal_truth_skips_unreached_rhs() -> None:
+    _tree, inventory = _analyze('''
+False and (skipped := 1)
+True or (also_skipped := 2)
+True and (taken := 3)
+False or (also_taken := 4)
+builtin_alias = True and builtins
+builtin_alias.exec = ghost
+''')
+    assert inventory.bindings('skipped') == ()
+    assert inventory.bindings('also_skipped') == ()
+    assert inventory.bindings('taken')[0].conditional is False
+    assert inventory.bindings('also_taken')[0].conditional is False
+    alias_event = inventory.mutations(name='exec')[0]
+    assert alias_event.namespace == 'dynamic'
+    assert alias_event.native is False
+    assert alias_event.conditional is True
+    assert alias_event.unproven == 'unproven_alias_expression'
+
+
+def test_sys_alias_identity_matches_direct_sys() -> None:
+    _tree, inventory = _analyze('''
+import sys
+sys.direct = 1
+alias = sys
+alias.via_alias = 2
+sys.modules['os'] = None
+alias.modules['re'] = None
+m = sys.modules
+m['json'] = None
+''')
+    events = {mutation.name: mutation for mutation in inventory.mutations() if mutation.name}
+    direct = events['direct']
+    via_alias = events['via_alias']
+    assert direct.namespace == via_alias.namespace == 'module_attribute'
+    assert direct.native is True and via_alias.native is True
+    assert events['os'].namespace == 'sys.modules'
+    assert events['re'].namespace == 'sys.modules'
+    assert events['json'].namespace == 'sys.modules'
+    assert events['re'].native is True
+    assert events['re'].unproven is None
