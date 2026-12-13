@@ -61,6 +61,23 @@ reachability proof.  Literal ``if True``/``if False`` bodies use the bounded
 rule and only the taken branch is visited.  Conditional native import/rebind
 makes later call resolution uncertain and yields
 ``Unproven(conditional_binding_unresolved)`` instead of a native proof.
+
+BoolOp short-circuit
+====================
+For ``and``/``or`` only the first operand is unconditional; later operands
+carry conditional provenance except when the first literal bounds the result
+(``True and ...`` evaluates later operands, ``False and ...`` skips them;
+``False or ...`` evaluates, ``True or ...`` skips).  Nested operands inherit
+the outer conditional provenance and each inner BoolOp follows the same rule.
+
+Alias RHS limits
+================
+A name alias keeps a module/namespace identity only for an ``import`` module
+object or a proven ``globals()/locals()/vars()`` call.  ``Subscript`` RHS,
+unknown ``Call`` RHS and unproven objects become dynamic/native=False with
+``unproven_alias_expression``/``unproven_alias_object``.  A conditionally bound
+alias propagates conditional provenance to later mutations (``conditional``
+and ``conditional_binding_unresolved``).
 '''
 
 from __future__ import annotations
@@ -246,6 +263,19 @@ class _Receiver:
     dynamic: bool
     via_getattr: bool
     unproven: str | None
+    conditional: bool = False
+
+
+def _literal_truth(expr: ast.AST) -> bool | None:
+    '''Bounded truthiness for plain literals; unknown stays None.'''
+    if isinstance(expr, ast.Constant):
+        return bool(expr.value)
+    if isinstance(expr, (ast.Tuple, ast.List, ast.Set, ast.Dict)):
+        elements = getattr(expr, 'elts', None)
+        if elements is None:
+            return len(expr.keys) == 0
+        return len(elements) > 0
+    return None
 
 
 def _node_line(node: ast.AST) -> int:
@@ -464,6 +494,7 @@ class _Collector:
         operation: str = 'store',
     ) -> None:
         if isinstance(target, ast.Name):
+            self._touch(target)
             self._add_binding(
                 target.id, kind, site, target, value_binding=value_binding,
                 value_node=value_node, scope_id=scope_id,
@@ -854,6 +885,25 @@ class _Collector:
 
     def _visit_expr(self, node: ast.expr) -> None:
         self._touch(node)
+        if isinstance(node, ast.BoolOp):
+            first = node.values[0]
+            self._visit_expr(first)
+            truth = _literal_truth(first)
+            is_and = isinstance(node.op, ast.And)
+            if (is_and and truth is False) or (not is_and and truth is True):
+                return
+            decided = (is_and and truth is True) or (not is_and and truth is False)
+            if decided:
+                for value in node.values[1:]:
+                    self._visit_expr(value)
+                return
+            self.conditional_depth += 1
+            try:
+                for value in node.values[1:]:
+                    self._visit_expr(value)
+            finally:
+                self.conditional_depth -= 1
+            return
         if isinstance(node, ast.IfExp):
             self._visit_expr(node.test)
             self.conditional_depth += 1
@@ -1409,6 +1459,7 @@ class BindingInventory:
                 return _Receiver(
                     'dynamic', name, False, True, False,
                     'conditional_binding_unresolved' if event.conditional else f'unproven_{name}_shadowed',
+                    event.conditional,
                 )
             return _Receiver(
                 'dynamic', name, False, True, False, f'unproven_{name}_shadowed',
@@ -1429,7 +1480,7 @@ class BindingInventory:
             if event.conditional:
                 return _Receiver(
                     'dynamic', name, False, True, False,
-                    'conditional_binding_unresolved',
+                    'conditional_binding_unresolved', True,
                 )
             if event.kind == 'import_from':
                 if event.import_source == 'sys' and event.imported_name == 'modules':
@@ -1453,17 +1504,41 @@ class BindingInventory:
                 and isinstance(value_node, (ast.Name, ast.Attribute, ast.Call, ast.Subscript))
                 and not (isinstance(value_node, ast.Name) and value_node.id == name)
             ):
+                if event.conditional:
+                    return _Receiver(
+                        'dynamic', name, False, True, False,
+                        'conditional_binding_unresolved', True,
+                    )
+                if isinstance(value_node, ast.Subscript):
+                    return _Receiver(
+                        'dynamic', name, False, True, False,
+                        'unproven_alias_expression',
+                    )
                 alias = self._describe(
                     value_node, event.scope_id, depth + 1, event.order,
                 )
-                if alias.namespace in (
+                strong = {
                     'globals', 'locals', 'vars', 'sys.modules', 'builtins',
-                    'module', 'module_value', 'module_dict', 'local',
-                ):
+                    'module', 'module_dict', 'builtins_dict',
+                }
+                if isinstance(value_node, ast.Call):
+                    if alias.namespace in ('globals', 'locals', 'vars', 'sys.modules'):
+                        return _Receiver(
+                            alias.namespace, name, alias.native, alias.dynamic,
+                            alias.via_getattr, alias.unproven,
+                        )
+                    return _Receiver(
+                        'dynamic', name, False, True, False,
+                        'unproven_alias_expression',
+                    )
+                if alias.namespace in strong:
                     return _Receiver(
                         alias.namespace, name, alias.native, alias.dynamic,
                         alias.via_getattr, alias.unproven,
                     )
+                return _Receiver(
+                    'dynamic', name, False, True, False, 'unproven_alias_object',
+                )
             owner_kind = self._scopes[event.scope_id].kind
             if is_import:
                 namespace = 'module' if owner_kind == 'module' else 'local'
@@ -1609,12 +1684,13 @@ class BindingInventory:
         *,
         unproven: str | None = None,
         via_getattr: bool = False,
+        conditional: bool = False,
     ) -> NamespaceMutation:
         return NamespaceMutation(
             operation, namespace, target, base, name, dynamic, native,
             raw.scope_id, self._affected_scope(raw.scope_id, namespace),
             raw.line, raw.column, raw.order, raw.target, via_getattr, unproven,
-            raw.conditional,
+            raw.conditional or conditional,
         )
 
     def _resolve_mutations(
@@ -1649,6 +1725,7 @@ class BindingInventory:
             name, dynamic, native,
             unproven=unproven,
             via_getattr=receiver.via_getattr,
+            conditional=receiver.conditional,
         )
 
     def _mutate_mapping(self, raw: _RawMutation) -> list[NamespaceMutation]:
@@ -1677,6 +1754,7 @@ class BindingInventory:
                 raw, raw.operation, namespace, text, receiver.base, name,
                 dynamic, native, unproven=unproven,
                 via_getattr=receiver.via_getattr,
+                conditional=receiver.conditional,
             )
         ]
 
@@ -1714,6 +1792,7 @@ class BindingInventory:
         return self._make_mutation(
             raw, 'setattr', namespace, text, receiver.base, name, dynamic,
             native, unproven=unproven,
+            conditional=receiver.conditional,
         )
 
     def _mutate_mapping_call(self, raw: _RawMutation) -> list[NamespaceMutation]:
@@ -1813,7 +1892,8 @@ class BindingInventory:
             if order is None:
                 raise BeforeUnsupported(
                     'before node was not visited by this inventory; pass a '
-                    'node from the analysed tree, not a foreign/raw target node',
+                    'node from the analysed tree (stored Name/Attribute/'
+                    'Subscript targets are registered), not a foreign node',
                 )
             return order, None
         if isinstance(before, tuple):
@@ -1849,9 +1929,11 @@ class BindingInventory:
 
         ``before`` is the stable AST traversal order of this inventory, never
         runtime order or branch dominance; combine with control-flow proof.
-        It must be a node visited by this inventory (foreign/raw nodes raise
-        ``BeforeUnsupported``).  A NamedExpr's own binding is allocated after
-        the NamedExpr node order, so ``before`` the NamedExpr excludes it.
+        It must be a node visited by this inventory; stored Name, Attribute
+        and Subscript target nodes are registered, while foreign/unregistered
+        nodes and position tuples raise ``BeforeUnsupported``.  A NamedExpr's
+        own binding and a target's own binding are allocated after the node
+        order, so ``before`` that node excludes its own binding.
         '''
         owner_id = self._owner_id(owner)
         cutoff_order, cutoff_position = self._cutoff(before)

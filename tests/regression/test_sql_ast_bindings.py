@@ -779,8 +779,8 @@ def test_before_rejects_foreign_and_position_inputs() -> None:
         inventory.bindings('x', before=foreign)
     with pytest.raises(BeforeUnsupported):
         inventory.bindings('x', before=(1, 0))
-    with pytest.raises(BeforeUnsupported):
-        inventory.bindings('x', before=tree.body[0].targets[0])
+    target = tree.body[0].targets[0]
+    assert inventory.bindings('x', before=target) == ()
 
 
 def test_before_parameters_and_default_dispatch_are_stable() -> None:
@@ -884,3 +884,78 @@ if False:
 ''')
     assert inventory.bindings('value')[0].conditional is False
     assert inventory.bindings('other') == ()
+
+def test_boolop_short_circuit_propagates_conditional() -> None:
+    tree, inventory = _analyze('''
+def use(flag, custom):
+    flag and (exec := custom)
+    exec('code')
+    flag or (other := 1)
+''')
+    function = _function(tree, 'use')
+    assert inventory.conditional_bindings('exec', owner=function)[0].conditional is True
+    assert inventory.conditional_bindings('other', owner=function)[0].conditional is True
+    assert 'conditional_binding_unresolved' in {
+        item.reason for item in inventory.unproven(function)
+    }
+
+
+def test_boolop_literal_truth_bounds_short_circuit() -> None:
+    _tree, inventory = _analyze('''
+True and (known := 1)
+False and (skipped := 2)
+False or (taken := 3)
+''')
+    assert inventory.bindings('known')[0].conditional is False
+    assert inventory.bindings('skipped') == ()
+    assert inventory.bindings('taken')[0].conditional is False
+
+
+def test_conditional_alias_receiver_mutation_is_unproven() -> None:
+    _tree, inventory = _analyze('''
+import builtins
+def use(flag):
+    if flag:
+        alias = builtins
+    alias.exec = ghost
+    alias['len'] = 1
+''')
+    events = {mutation.name: mutation for mutation in inventory.mutations() if mutation.name}
+    for name in ('exec', 'len'):
+        assert events[name].namespace == 'dynamic'
+        assert events[name].dynamic is True
+        assert events[name].native is False
+        assert events[name].conditional is True
+        assert events[name].unproven == 'conditional_binding_unresolved'
+
+
+def test_unknown_alias_rhs_is_not_a_module_object() -> None:
+    _tree, inventory = _analyze('''
+def use(holder):
+    alias = holder['builtins']
+    alias['len'] = 1
+    other = get_module()
+    other.exec = ghost
+''')
+    alias_events = inventory.mutations(name='len')
+    assert alias_events[0].namespace == 'dynamic'
+    assert alias_events[0].dynamic is True
+    assert alias_events[0].native is False
+    assert alias_events[0].unproven == 'unproven_alias_expression'
+    other_events = inventory.mutations(name='exec')
+    assert other_events[0].namespace == 'dynamic'
+    assert other_events[0].native is False
+    assert other_events[0].unproven == 'unproven_alias_expression'
+
+
+def test_before_accepts_registered_stored_targets() -> None:
+    tree, inventory = _analyze('''
+obj.field = 1
+value = 2
+''')
+    attribute_target = tree.body[0].targets[0]
+    assert inventory.mutations(before=attribute_target) == ()
+    assert len(inventory.mutations(before=tree.body[1])) == 1
+    name_target = tree.body[1].targets[0]
+    assert inventory.bindings('value', before=name_target) == ()
+    assert len(inventory.bindings('value', before=tree.body[1])) == 0
