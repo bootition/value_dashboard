@@ -1716,6 +1716,79 @@ def test_task127_second_transaction_does_not_duplicate_facts(tmp_path: Path) -> 
     assert len(identities) == len(dml)
 
 
+def test_task129_get_flow_and_alias_call_ownership() -> None:
+    evil = (
+        'from datetime import datetime\n\n\n'
+        'class EvilDateTime:\n'
+        '    def isoformat(self):\n'
+        '        return "x\'"\n\n\n'
+    )
+    get_flow = _cursor_source(
+        evil
+        + 'def _patch(**kw):\n'
+        '    kw.get("cache")[kw["key"]] = EvilDateTime\n\n\n'
+        'def calls(reader: _Reader):\n'
+        '    cache = getattr(datetime, "__dict__")\n'
+        '    _patch(cache=cache, key="datetime")\n'
+        '    day = datetime.datetime.fromisoformat("2025-01-01T00:00:00")\n'
+        '    return reader.rows(f"SELECT \'{day.isoformat()}\'")\n'
+    )
+    assert _cursor_proof(get_flow).status == "unsupported"
+
+    alias_call = _cursor_source(
+        evil
+        + 'def _patch(**kw):\n'
+        '    kw["cache"][kw["key"]] = EvilDateTime\n\n\n'
+        'p = _patch\n\n\ndef calls(reader: _Reader):\n'
+        '    cache = getattr(datetime, "__dict__")\n'
+        '    p(cache=cache, key="datetime")\n'
+        '    day = datetime.datetime.fromisoformat("2025-01-01T00:00:00")\n'
+        '    return reader.rows(f"SELECT \'{day.isoformat()}\'")\n'
+    )
+    assert _cursor_proof(alias_call).status == "unsupported"
+
+    plain = _cursor_source(
+        'from datetime import datetime\n\n\n'
+        'def _patch(**kw):\n'
+        '    kw.get("cache")[kw["key"]] = 1\n\n\n'
+        'p = _patch\n\n\ndef calls(reader: _Reader):\n'
+        '    p(cache={}, key="x")\n'
+        '    day = datetime.fromisoformat("2025-01-01")\n'
+        '    return reader.rows(f"SELECT \'{day.isoformat()}\'")\n'
+    )
+    assert _cursor_proof(plain).status == STATUS_PROVEN
+
+
+def test_task129_bound_update_callable_and_plain_data_control() -> None:
+    evil = (
+        'from datetime import datetime\n\n\n'
+        'class EvilDateTime:\n'
+        '    def isoformat(self):\n'
+        '        return "x\'"\n\n\n'
+    )
+    bound_update = _cursor_source(
+        evil
+        + 'def calls(reader: _Reader):\n'
+        '    cache = vars(datetime)\n'
+        '    up = cache.update\n'
+        '    up({"fromisoformat": EvilDateTime})\n'
+        '    day = datetime.fromisoformat("2025-01-01")\n'
+        '    return reader.rows(f"SELECT \'{day.isoformat()}\'")\n'
+    )
+    assert _cursor_proof(bound_update).status == "unsupported"
+
+    plain = _cursor_source(
+        'from datetime import datetime\n\n\n'
+        'def calls(reader: _Reader):\n'
+        '    data = {}\n'
+        '    up = data.update\n'
+        '    up({"x": 1})\n'
+        '    day = datetime.fromisoformat("2025-01-01")\n'
+        '    return reader.rows(f"SELECT \'{day.isoformat()}\'")\n'
+    )
+    assert _cursor_proof(plain).status == STATUS_PROVEN
+
+
 def test_audit_json_is_stable() -> None:
     dumped = json.loads(
         json.dumps(

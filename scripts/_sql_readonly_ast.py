@@ -1343,6 +1343,34 @@ def _bound_source_exprs(
     if isinstance(expr, ast.Name):
         actual = mapping.get(expr.id)
         return [actual] if actual is not None else None
+    if (
+        isinstance(expr, ast.Call)
+        and isinstance(expr.func, ast.Attribute)
+        and expr.func.attr == "get"
+        and expr.args
+    ):
+        # dict.get(literal_key[, default])：同 literal key 读取 + 真实 default source。
+        bases = _bound_source_exprs(expr.func.value, mapping, tree)
+        keys = _bound_literal_sources(expr.args[0], mapping, tree)
+        if bases is None or keys is None:
+            return None
+        default_expr = expr.args[1] if len(expr.args) > 1 else None
+        result: list[ast.expr] = []
+        for base in bases:
+            if not isinstance(base, ast.Dict):
+                return None
+            matched = False
+            for key, value in zip(base.keys, base.values, strict=False):
+                if not (isinstance(key, ast.Constant) and isinstance(key.value, str)):
+                    return None
+                if key.value in keys:
+                    result.append(value)
+                    matched = True
+            if not matched:
+                if default_expr is None:
+                    return None
+                result.append(default_expr)
+        return result or None
     if isinstance(expr, ast.Subscript):
         bases = _bound_source_exprs(expr.value, mapping, tree)
         if bases is None:
@@ -1557,9 +1585,58 @@ def _native_patched_tree(
         return True
 
     def _root_param(expr: ast.expr) -> str | None:
-        while isinstance(expr, (ast.Subscript, ast.Attribute)):
-            expr = expr.value
+        while True:
+            if isinstance(expr, (ast.Subscript, ast.Attribute)):
+                expr = expr.value
+                continue
+            if (
+                isinstance(expr, ast.Call)
+                and isinstance(expr.func, ast.Attribute)
+                and expr.func.attr == "get"
+                and expr.args
+            ):
+                expr = expr.func.value
+                continue
+            break
         return expr.id if isinstance(expr, ast.Name) else None
+
+    def _mentions_param(expr: ast.expr, param_names: set[str]) -> bool:
+        return any(
+            isinstance(node, ast.Name) and node.id in param_names for node in ast.walk(expr)
+        )
+
+    # 本地函数对象 alias：唯一真实 FunctionDef binding 才可用于实参归属；
+    # 条件/重绑/未知函数值/factory 视为不可证明，对相关调用 fail closed。
+    function_aliases: dict[str, str] = {}
+    top_level_assigns: set[int] = set()
+    for container in [tree, *local_functions.values()]:
+        for statement in getattr(container, "body", []):
+            if isinstance(statement, ast.Assign):
+                top_level_assigns.add(id(statement))
+    for item in ast.walk(tree):
+        if not isinstance(item, ast.Assign) or len(item.targets) != 1:
+            continue
+        target = item.targets[0]
+        value = item.value
+        if not isinstance(target, ast.Name) or not isinstance(value, ast.Name):
+            continue
+        resolved = None
+        if value.id in local_functions:
+            resolved = value.id
+        elif value.id in function_aliases:
+            resolved = function_aliases[value.id]
+        if resolved is None:
+            continue
+        occurrences = [
+            node
+            for node in ast.walk(tree)
+            if isinstance(node, ast.Assign)
+            and any(isinstance(candidate, ast.Name) and candidate.id == target.id for candidate in node.targets)
+        ]
+        if len(occurrences) == 1 and id(item) in top_level_assigns:
+            function_aliases[target.id] = resolved
+        else:
+            function_aliases[target.id] = ""
 
     mutation_methods = {
         "update",
@@ -1585,19 +1662,21 @@ def _native_patched_tree(
             if isinstance(node, (ast.Assign, ast.AugAssign, ast.AnnAssign)):
                 targets = node.targets if isinstance(node, ast.Assign) else [node.target]
                 for target in targets:
-                    if isinstance(target, ast.Subscript) and _root_param(target.value) in params:
+                    if isinstance(target, ast.Subscript) and _mentions_param(
+                        target.value, params
+                    ):
                         sites.append(("subscript", target.value, target.slice, None))
                     elif (
                         isinstance(target, ast.Attribute)
                         and target.attr in members
-                        and _root_param(target.value) in params
+                        and _mentions_param(target.value, params)
                     ):
                         sites.append(("member", target.value, None, target.attr))
             if (
                 isinstance(node, ast.Call)
                 and isinstance(node.func, ast.Attribute)
                 and node.func.attr in mutation_methods
-                and _root_param(node.func.value) in params
+                and _mentions_param(node.func.value, params)
             ):
                 sites.append(("mutate", node.func.value, None, node.func.attr))
         if not sites:
@@ -1608,7 +1687,15 @@ def _native_patched_tree(
         for call in ast.walk(tree):
             if not isinstance(call, ast.Call):
                 continue
-            if isinstance(call.func, ast.Name) and call.func.id == helper.name:
+            if isinstance(call.func, ast.Name) and call.func.id in function_aliases:
+                mapped = function_aliases[call.func.id]
+                if mapped == "":
+                    # alias 条件/重绑/未知函数值：不能证明是否到达该 helper。
+                    return True
+                if mapped != helper.name:
+                    continue
+                call_first = False
+            elif isinstance(call.func, ast.Name) and call.func.id == helper.name:
                 call_first = False
             elif (
                 isinstance(call.func, ast.Attribute)
@@ -1714,10 +1801,11 @@ def _native_patched_tree(
                 if isinstance(argument, ast.Name) and argument.id in aliases:
                     return True
 
-    # native module/source 身份失效：setattr / __setattr__ / __setitem__ / 容器
-    # update 按 native builtin 身份处理；receiver 非真正 plain-data map 即拒绝，
-    # 不能只依赖 class mappingproxy 的运行期 TypeError。
-    setattr_names = {"setattr"}
+    # native module/source 身份失效：按 call 型处理 setattr / bound __setattr__ /
+    # __setitem__ / update。receiver 必须是真正 plain-data map 才放行；update 的
+    # 参数票据按 literal/proven key 分析，未知 key 立即 Unsupported；不能把
+    # len(args)>=2 当成所有 setter 的统一判据。
+    setattr_aliases = {"setattr"}
     changed = True
     while changed:
         changed = False
@@ -1725,50 +1813,126 @@ def _native_patched_tree(
             if not isinstance(item, ast.Assign):
                 continue
             value = item.value
-            is_setattr = (isinstance(value, ast.Name) and value.id in setattr_names) or (
-                isinstance(value, ast.Attribute)
-                and value.attr in {"setattr", "__setattr__", "__setitem__"}
+            is_setattr = (isinstance(value, ast.Name) and value.id in setattr_aliases) or (
+                isinstance(value, ast.Attribute) and value.attr == "setattr"
             )
             if not is_setattr:
                 continue
             for target in item.targets:
-                if isinstance(target, ast.Name) and target.id not in setattr_names:
-                    setattr_names.add(target.id)
+                if isinstance(target, ast.Name) and target.id not in setattr_aliases:
+                    setattr_aliases.add(target.id)
                     changed = True
-    tainted_callables: set[str] = set()
+
+    bound_callables: dict[str, tuple[str, ast.expr]] = {}
     for item in ast.walk(tree):
         if not isinstance(item, ast.Assign):
             continue
-        if not isinstance(item.value, (ast.Attribute, ast.Name, ast.Subscript)):
+        value = item.value
+        if not (isinstance(value, ast.Attribute) and _value_tainted(value.value)):
             continue
-        if not _value_tainted(item.value):
+        kind = {
+            "__setattr__": "setattr",
+            "__setitem__": "setitem",
+            "update": "update",
+            "setdefault": "setdefault",
+        }.get(value.attr, "")
+        if not kind:
             continue
         for target in item.targets:
             if isinstance(target, ast.Name):
-                tainted_callables.add(target.id)
+                bound_callables[target.id] = (kind, value.value)
+
+    def _literal_keys(expr: ast.expr) -> list[str] | None:
+        if isinstance(expr, ast.Constant) and isinstance(expr.value, str):
+            return [expr.value]
+        if isinstance(expr, ast.Name):
+            keys: list[str] = []
+            found = False
+            for candidate in ast.walk(tree):
+                if not isinstance(candidate, (ast.Assign, ast.AnnAssign)):
+                    continue
+                targets = (
+                    candidate.targets
+                    if isinstance(candidate, ast.Assign)
+                    else [candidate.target]
+                )
+                if not any(
+                    isinstance(target, ast.Name) and target.id == expr.id for target in targets
+                ):
+                    continue
+                found = True
+                source = candidate.value
+                sub = _literal_keys(source) if source is not None else None
+                if sub is None:
+                    return None
+                keys.extend(sub)
+            return keys if found else None
+        if isinstance(expr, ast.Dict):
+            keys = []
+            for key in expr.keys:
+                if not (isinstance(key, ast.Constant) and isinstance(key.value, str)):
+                    return None
+                keys.append(key.value)
+            return keys
+        return None
+
+    def _unsafe_keys(keys: list[str] | None) -> bool:
+        return keys is None or any(key in members for key in keys)
+
     for item in ast.walk(tree):
         if not isinstance(item, ast.Call):
             continue
-        receiver: ast.expr | None = None
-        if (
-            isinstance(item.func, ast.Name)
-            and (item.func.id in setattr_names or item.func.id in tainted_callables)
-            and len(item.args) >= 2
-        ):
-            receiver = item.args[0]
-        elif isinstance(item.func, ast.Attribute) and item.func.attr in {"__setattr__", "__setitem__"}:
-            receiver = item.func.value
-        elif (
-            isinstance(item.func, ast.Attribute)
-            and item.func.attr in {"update", "setdefault", "clear", "pop", "popitem"}
-            and _value_tainted(item.func.value)
-        ):
+        func = item.func
+        has_star = any(isinstance(argument, ast.Starred) for argument in item.args)
+        if isinstance(func, ast.Name) and func.id in setattr_aliases:
+            if has_star or len(item.args) < 3:
+                return True
+            if plain_data_base(item.args[0]):
+                continue
             return True
-        if receiver is None:
+        if isinstance(func, ast.Name) and func.id in bound_callables:
+            kind, _bound = bound_callables[func.id]
+            if has_star:
+                return True
+            if kind in {"setattr", "setitem"}:
+                if len(item.args) < 2:
+                    return True
+                return True
+            if not item.args:
+                return True
+            keys = _literal_keys(item.args[0])
+            for keyword in item.keywords:
+                if keyword.arg is None:
+                    extra = _literal_keys(keyword.value)
+                    keys = None if extra is None or keys is None else keys + extra
+                elif keys is not None:
+                    keys = keys + [keyword.arg]
+            if _unsafe_keys(keys):
+                return True
             continue
-        if plain_data_base(receiver):
+        if isinstance(func, ast.Attribute) and func.attr in {"__setattr__", "__setitem__"}:
+            if has_star or len(item.args) < 2:
+                return True
+            if plain_data_base(func.value):
+                continue
+            return True
+        if (
+            isinstance(func, ast.Attribute)
+            and func.attr in {"update", "setdefault"}
+            and _value_tainted(func.value)
+        ):
+            if not item.args or has_star:
+                return True
+            keys = _literal_keys(item.args[0])
+            for keyword in item.keywords:
+                if keyword.arg is None:
+                    extra = _literal_keys(keyword.value)
+                    keys = None if extra is None or keys is None else keys + extra
+                elif keys is not None:
+                    keys = keys + [keyword.arg]
+            if _unsafe_keys(keys):
+                return True
             continue
-        return True
     return False
 
 
