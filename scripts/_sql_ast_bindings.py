@@ -35,6 +35,22 @@ this module.  It is not runtime order, branch dominance, loop iteration count,
 cooldown or call count.  if/else bodies are visited in source order and share
 the same order space; callers must combine this inventory with their own
 reachability/control-flow proof before declaring a name unchanged at a point.
+
+Alias and lookup limits
+=======================
+Order-aware lookup is used only for alias assignment boundaries (for example
+``alias = exec`` before a later ``def exec``) and dynamic call classification.
+It is not runtime SSA, dominance, reachability or call-count analysis; other
+lookups are flow-insensitive traversal order.  Unknown aliases (containers,
+importlib, dynamic getattr, unresolved receivers) collapse to dynamic/Unproven
+instead of a native claim.  Module-level ``locals()``/``globals()`` denote the
+module dict; function fast-locals and class-body ``locals()``/``vars()`` writes
+are reported but marked unproven because their runtime effect is not proven.
+
+``before`` must be an AST node visited by this inventory.  Foreign/unvisited
+nodes and position tuples raise ``BeforeUnsupported`` instead of silently
+falling back to line/column.  A NamedExpr's own binding is allocated after its
+RHS traversal, so ``before=namedexpr_node`` excludes that own binding.
 '''
 
 from __future__ import annotations
@@ -46,6 +62,7 @@ from dataclasses import dataclass
 __all__ = [
     'BINDING_KINDS',
     'VALUE_BINDING_KINDS',
+    'BeforeUnsupported',
     'BindingEvent',
     'BindingInventory',
     'NamespaceMutation',
@@ -172,6 +189,10 @@ class Unproven:
     order: int
     node: ast.AST
     detail: str | None = None
+
+
+class BeforeUnsupported(ValueError):
+    '''``before`` must be a traced AST node; other inputs are not guessed.'''
 
 
 @dataclass(frozen=True)
@@ -814,10 +835,12 @@ class _Collector:
             self._add_call_mutation(node, 'mapping_call')
 
     def _add_call_mutation(self, node: ast.Call, kind: str) -> None:
+        order = self.order
+        self.order += 1
         self.raw_mutations.append(
             _RawMutation(
                 kind, node, self._current_scope(), 'call',
-                _node_line(node), _node_column(node), self.order,
+                _node_line(node), _node_column(node), order,
             )
         )
 
@@ -969,8 +992,22 @@ class BindingInventory:
         events.sort(key=lambda event: event.order)
         return tuple(events)
 
-    def _lookup_name(self, scope_id: str, name: str) -> tuple[str, BindingEvent | None]:
-        '''Approximate lexical lookup used only to classify mutation receivers.'''
+    @staticmethod
+    def _events_before(
+        events: tuple[BindingEvent, ...], before_order: int | None,
+    ) -> tuple[BindingEvent, ...]:
+        if before_order is None:
+            return events
+        return tuple(event for event in events if event.order < before_order)
+
+    def _lookup_name(
+        self, scope_id: str, name: str, before_order: int | None = None,
+    ) -> tuple[str, BindingEvent | None]:
+        '''Approximate lexical lookup used only to classify receivers.
+
+        ``before_order`` limits the visible bindings to this stable traversal
+        order; this is an alias-assignment boundary, not runtime SSA/dominance.
+        '''
         current: str | None = scope_id
         while current is not None:
             scope = self._scopes[current]
@@ -980,21 +1017,20 @@ class BindingInventory:
                 and name in declarations['global']
                 and current != self.module_scope_id
             ):
-                return self._lookup_module(name)
-            events = self._by_scope.get(current, {}).get(name)
+                return self._lookup_module(name, before_order)
+            events = self._events_before(
+                self._by_scope.get(current, {}).get(name, ()), before_order,
+            )
             if events:
                 value = [
                     event for event in events
                     if event.value_binding and event.kind not in ('global', 'nonlocal')
                 ]
-                imports = [
-                    event for event in value
-                    if event.kind in ('import', 'import_from')
-                ]
-                if imports:
-                    return 'import', imports[-1]
                 if value:
-                    return ('module' if current == self.module_scope_id else 'local'), value[-1]
+                    latest = value[-1]
+                    if latest.kind in ('import', 'import_from'):
+                        return 'import', latest
+                    return ('module' if current == self.module_scope_id else 'local'), latest
                 return 'local', events[-1]
             if declarations is not None and name in declarations['nonlocal']:
                 current = scope.parent_id
@@ -1007,21 +1043,24 @@ class BindingInventory:
             current = parent
         return 'unbound', None
 
-    def _lookup_module(self, name: str) -> tuple[str, BindingEvent | None]:
-        events = self._by_scope.get(self.module_scope_id, {}).get(name)
+    def _lookup_module(
+        self, name: str, before_order: int | None = None,
+    ) -> tuple[str, BindingEvent | None]:
+        events = self._events_before(
+            self._by_scope.get(self.module_scope_id, {}).get(name, ()),
+            before_order,
+        )
         if not events:
             return 'unbound', None
         value = [
             event for event in events
             if event.value_binding and event.kind not in ('global', 'nonlocal')
         ]
-        imports = [
-            event for event in value if event.kind in ('import', 'import_from')
-        ]
-        if imports:
-            return 'import', imports[-1]
         if value:
-            return 'module', value[-1]
+            latest = value[-1]
+            if latest.kind in ('import', 'import_from'):
+                return 'import', latest
+            return 'module', latest
         return 'module', events[-1]
 
     def _resolve_dynamic_calls(
@@ -1030,13 +1069,23 @@ class BindingInventory:
         '''Unbound builtin exec/eval/compile/__import__ calls are never silent.'''
         items: list[Unproven] = []
         for call, scope_id, order in raw_calls:
-            canonical = self._builtin_function_name(call.func, scope_id)
+            canonical = self._builtin_function_name(
+                call.func, scope_id, before_order=order,
+            )
             if canonical in ('exec', 'eval', 'compile'):
                 reason = 'dynamic_execution'
             elif canonical == '__import__':
                 reason = 'dynamic_import'
             else:
                 continue
+            patched = any(
+                mutation.namespace == 'builtins'
+                and mutation.name == canonical
+                and mutation.order < order
+                for mutation in self._mutations
+            )
+            if patched:
+                reason = 'monkey_patched_builtin'
             items.append(
                 Unproven(
                     reason, scope_id, _node_line(call), _node_column(call),
@@ -1045,14 +1094,46 @@ class BindingInventory:
             )
         return tuple(items)
 
+    def _is_builtins_module(
+        self, expr: ast.AST, scope_id: str, before_order: int | None = None,
+        depth: int = 0,
+    ) -> bool:
+        '''True only for the real builtins module or an order-local alias.'''
+        if depth > 5:
+            return False
+        if isinstance(expr, ast.Attribute) and expr.attr == '__dict__':
+            return self._is_builtins_module(expr.value, scope_id, before_order, depth + 1)
+        if not isinstance(expr, ast.Name):
+            return False
+        fact, event = self._lookup_name(scope_id, expr.id, before_order)
+        if fact == 'unbound':
+            return expr.id == 'builtins'
+        if fact == 'import' and event is not None:
+            return event.import_source == 'builtins'
+        if (
+            fact in ('module', 'local')
+            and event is not None
+            and isinstance(event.value_node, (ast.Name, ast.Attribute))
+            and event.value_node is not None
+        ):
+            return self._is_builtins_module(
+                event.value_node, event.scope_id, event.order, depth + 1,
+            )
+        return False
+
     def _builtin_function_name(
         self, expr: ast.AST, scope_id: str, depth: int = 0,
+        before_order: int | None = None,
     ) -> str | None:
-        '''Canonical builtin/alias name, or None when bound to something else.'''
+        '''Canonical builtin/alias name, or None when bound to something else.
+
+        Aliases are followed only through a value binding at assignment order;
+        this is not runtime SSA and does not model branch dominance.
+        '''
         if depth > 5:
             return None
         if isinstance(expr, ast.Name):
-            fact, event = self._lookup_name(scope_id, expr.id)
+            fact, event = self._lookup_name(scope_id, expr.id, before_order)
             if fact == 'unbound':
                 return expr.id if expr.id in _NAMESPACE_FUNCTIONS else None
             if fact == 'import' and event is not None:
@@ -1065,37 +1146,71 @@ class BindingInventory:
             if (
                 fact in ('module', 'local')
                 and event is not None
-                and isinstance(event.value_node, (ast.Name, ast.Attribute))
+                and isinstance(
+                    event.value_node, (ast.Name, ast.Attribute, ast.Call, ast.Subscript)
+                )
             ):
                 return self._builtin_function_name(
-                    event.value_node, event.scope_id, depth + 1,
+                    event.value_node, event.scope_id, depth + 1, event.order,
                 )
             return None
         if isinstance(expr, ast.Attribute):
-            if isinstance(expr.value, ast.Name) and expr.value.id == 'builtins':
-                fact, _event = self._lookup_name(scope_id, 'builtins')
-                if fact != 'local' and expr.attr in _NAMESPACE_FUNCTIONS:
-                    return expr.attr
+            if expr.attr in _NAMESPACE_FUNCTIONS and self._is_builtins_module(
+                expr.value, scope_id, before_order,
+            ):
+                return expr.attr
+            return None
+        if isinstance(expr, ast.Subscript):
+            if (
+                isinstance(expr.value, ast.Attribute)
+                and expr.value.attr == '__dict__'
+                and self._is_builtins_module(expr.value.value, scope_id, before_order)
+            ):
+                name = _literal_key(expr.slice)
+                if name in _NAMESPACE_FUNCTIONS:
+                    return name
+            return None
+        if isinstance(expr, ast.Call):
+            canonical = self._builtin_function_name(
+                expr.func, scope_id, depth + 1, before_order,
+            )
+            if (
+                canonical == 'getattr'
+                and len(expr.args) >= 2
+                and self._is_builtins_module(expr.args[0], scope_id, before_order)
+            ):
+                name = _literal_key(expr.args[1])
+                if name in _NAMESPACE_FUNCTIONS:
+                    return name
             return None
         return None
 
     def _module_source(
         self, expr: ast.AST, scope_id: str, depth: int = 0,
+        before_order: int | None = None,
     ) -> str | None:
         '''Import source when expr is proven to be a module object, else None.'''
         if depth > 5 or not isinstance(expr, ast.Name):
             return None
-        fact, event = self._lookup_name(scope_id, expr.id)
+        fact, event = self._lookup_name(scope_id, expr.id, before_order)
+        if fact == 'unbound':
+            return 'builtins' if expr.id == 'builtins' else None
         if fact == 'import' and event is not None:
             source = event.import_source or ''
-            return source if source and source != 'builtins' else None
+            return source or None
         if (
             fact in ('module', 'local')
             and event is not None
             and isinstance(event.value_node, ast.Name)
         ):
-            return self._module_source(event.value_node, event.scope_id, depth + 1)
+            return self._module_source(
+                event.value_node, event.scope_id, depth + 1, event.order,
+            )
         return None
+
+    @staticmethod
+    def _dict_namespace(source: str) -> str:
+        return 'builtins_dict' if source == 'builtins' else 'module_dict'
 
     def _describe(self, expr: ast.AST, scope_id: str, depth: int = 0) -> _Receiver:
         '''Describe the namespace object a mutation target is reached through.'''
@@ -1109,8 +1224,12 @@ class BindingInventory:
             if inner.namespace == 'sys' and expr.attr == 'modules':
                 return _Receiver('sys.modules', 'sys.modules', True, inner.dynamic, False, None)
             if expr.attr == '__dict__':
-                if self._module_source(expr.value, scope_id) is not None:
-                    return _Receiver('module_dict', base, True, inner.dynamic, inner.via_getattr, inner.unproven)
+                source = self._module_source(expr.value, scope_id)
+                if source is not None:
+                    return _Receiver(
+                        self._dict_namespace(source), base, True,
+                        inner.dynamic, inner.via_getattr, inner.unproven,
+                    )
                 if inner.namespace in ('builtins', 'builtins_dict'):
                     return _Receiver('builtins_dict', base, True, inner.dynamic, inner.via_getattr, inner.unproven)
                 return _Receiver('object_dict', base, False, True, inner.via_getattr, 'unproven_object_namespace')
@@ -1136,25 +1255,38 @@ class BindingInventory:
             return _Receiver('dynamic', name, False, True, False, 'dynamic_receiver')
         if name == '__builtins__':
             fact, event = self._lookup_name(scope_id, name)
-            if fact == 'local' and event is not None and event.kind not in (
-                'import', 'import_from',
+            if fact == 'unbound':
+                return _Receiver('builtins', name, True, False, False, None)
+            if (
+                fact == 'import' and event is not None
+                and event.import_source == 'builtins'
             ):
-                return _Receiver('dynamic', name, False, True, False, 'unproven_builtins_shadowed')
-            return _Receiver('builtins', name, True, False, False, None)
-        if name == 'builtins':
+                return _Receiver('builtins', name, True, False, False, None)
+            return _Receiver(
+                'dynamic', name, False, True, False, 'unproven_builtins_shadowed',
+            )
+        if name in ('builtins', 'sys'):
             fact, event = self._lookup_name(scope_id, name)
-            if fact == 'local' and event is not None and event.kind not in ('import', 'import_from'):
-                return _Receiver('local', name, False, False, False, None)
-            return _Receiver('builtins', name, True, False, False, None)
-        if name == 'sys':
-            fact, event = self._lookup_name(scope_id, name)
-            if fact == 'local' and event is not None and event.kind not in ('import', 'import_from'):
-                return _Receiver('local', name, False, False, False, None)
-            return _Receiver('sys', name, True, False, False, None)
-        if name in ('globals', 'locals', 'vars'):
-            fact, _event = self._lookup_name(scope_id, name)
-            if fact in ('unbound', 'import'):
+            if fact == 'unbound':
                 return _Receiver(name, name, True, False, False, None)
+            if fact == 'import' and event is not None:
+                if event.import_source == name:
+                    return _Receiver(name, name, True, False, False, None)
+                return _Receiver('module', name, True, False, False, None)
+            return _Receiver(
+                'dynamic', name, False, True, False, f'unproven_{name}_shadowed',
+            )
+        if name in ('globals', 'locals', 'vars'):
+            fact, event = self._lookup_name(scope_id, name)
+            if fact == 'unbound':
+                return _Receiver(name, name, True, False, False, None)
+            if fact == 'import' and event is not None:
+                if (
+                    event.import_source == 'builtins'
+                    and event.imported_name == name
+                ):
+                    return _Receiver(name, name, True, False, False, None)
+                return _Receiver('module', name, True, False, False, None)
         fact, event = self._lookup_name(scope_id, name)
         if fact == 'import' and event is not None:
             if event.import_source == 'builtins':
@@ -1194,10 +1326,11 @@ class BindingInventory:
         if canonical in ('globals', 'locals', 'vars'):
             if canonical == 'vars' and expr.args:
                 inner = self._describe(expr.args[0], scope_id, depth + 1)
-                if self._module_source(expr.args[0], scope_id) is not None:
+                source = self._module_source(expr.args[0], scope_id)
+                if source is not None:
                     return _Receiver(
-                        'module_dict', f'vars({inner.base})', True, False, False,
-                        None,
+                        self._dict_namespace(source), f'vars({inner.base})',
+                        True, False, False, None,
                     )
                 return _Receiver(
                     'object_dict', f'vars({inner.base})', False, True, False,
@@ -1211,8 +1344,12 @@ class BindingInventory:
             if isinstance(attribute, ast.Constant) and isinstance(attribute.value, str):
                 text = f'getattr({inner.base}, {attribute.value!r})'
                 if attribute.value == '__dict__':
-                    if self._module_source(expr.args[0], scope_id) is not None:
-                        return _Receiver('module_dict', text, True, False, True, None)
+                    source = self._module_source(expr.args[0], scope_id)
+                    if source is not None:
+                        return _Receiver(
+                            self._dict_namespace(source), text, True, False,
+                            True, None,
+                        )
                     return _Receiver(
                         'object_dict', text, False, True, True,
                         'unproven_object_namespace',
@@ -1240,11 +1377,12 @@ class BindingInventory:
     ) -> str | None:
         if unproven is not None:
             return unproven
-        if (
-            namespace in ('locals', 'vars')
-            and self._scopes[raw.scope_id].kind in _FUNCTION_KINDS
-        ):
-            return 'fast_locals_not_rebinding'
+        scope_kind = self._scopes[raw.scope_id].kind
+        if namespace in ('locals', 'vars'):
+            if scope_kind in _FUNCTION_KINDS:
+                return 'fast_locals_not_rebinding'
+            if scope_kind == 'class':
+                return 'class_locals_not_rebinding'
         return None
 
     def _attribute_namespace(self, namespace: str) -> str:
@@ -1395,13 +1533,16 @@ class BindingInventory:
             name = _literal_key(call.args[1])
         dynamic = receiver.dynamic or name is None
         unproven = receiver.unproven
-        if name is None and unproven is None:
+        if name is None:
             unproven = 'dynamic_attribute_name'
         namespace = self._attribute_namespace(receiver.namespace)
+        dynamic, native, unproven = self._dynamic_state(
+            receiver, namespace, dynamic, receiver.native, unproven,
+        )
         text = f'setattr({receiver.base}, {name!r})' if name is not None else f'setattr({receiver.base}, ...)'
         return self._make_mutation(
             raw, 'setattr', namespace, text, receiver.base, name, dynamic,
-            receiver.native, unproven=unproven,
+            native, unproven=unproven,
         )
 
     def _mutate_mapping_call(self, raw: _RawMutation) -> list[NamespaceMutation]:
@@ -1498,12 +1639,18 @@ class BindingInventory:
             return None, None
         if isinstance(before, ast.AST):
             order = self._node_orders.get(id(before))
-            if order is not None:
-                return order, None
-            return None, (_node_line(before), _node_column(before))
-        if isinstance(before, tuple) and len(before) == 2:
-            return None, (int(before[0]), int(before[1]))
-        raise TypeError('before must be an ast node or a (line, column) tuple')
+            if order is None:
+                raise BeforeUnsupported(
+                    'before node was not visited by this inventory; pass a '
+                    'node from the analysed tree, not a foreign/raw target node',
+                )
+            return order, None
+        if isinstance(before, tuple):
+            raise BeforeUnsupported(
+                'position tuple before is ambiguous; pass an AST node visited '
+                'by this inventory',
+            )
+        raise TypeError('before must be an ast node visited by this inventory')
 
     @staticmethod
     def _before(
@@ -1531,6 +1678,9 @@ class BindingInventory:
 
         ``before`` is the stable AST traversal order of this inventory, never
         runtime order or branch dominance; combine with control-flow proof.
+        It must be a node visited by this inventory (foreign/raw nodes raise
+        ``BeforeUnsupported``).  A NamedExpr's own binding is allocated after
+        the NamedExpr node order, so ``before`` the NamedExpr excludes it.
         '''
         owner_id = self._owner_id(owner)
         cutoff_order, cutoff_position = self._cutoff(before)

@@ -22,6 +22,7 @@ import pytest
 from scripts._sql_ast_bindings import (
     BINDING_KINDS,
     VALUE_BINDING_KINDS,
+    BeforeUnsupported,
     BindingInventory,
 )
 
@@ -623,3 +624,173 @@ class Box[V]:
     assert len(type_scopes) == 3
     generic = _function(tree, 'generic')
     assert inventory.bindings('value', owner=generic)[0].kind == 'param'
+
+def test_shadowed_native_module_names_are_not_native() -> None:
+    _tree, inventory = _analyze('''
+builtins = {'str': None}
+sys = {'modules': {}}
+__builtins__ = {}
+builtins['len'] = None
+builtins.attr = None
+sys.modules['re'] = None
+__builtins__['sum'] = None
+''')
+    events = {mutation.name: mutation for mutation in inventory.mutations() if mutation.name}
+    for name in ('len', 'attr', 'sum'):
+        assert events[name].namespace == 'dynamic'
+        assert events[name].dynamic is True
+        assert events[name].native is False
+    assert events['re'].namespace == 'dynamic'
+    assert events['re'].native is False
+    assert inventory.mutations(namespace='builtins') == ()
+    assert inventory.mutations(namespace='sys.modules') == ()
+    _alias_tree, alias_inventory = _analyze('''
+import json as builtins
+builtins.loads = None
+''')
+    alias_event = alias_inventory.mutations(name='loads')[0]
+    assert alias_event.namespace == 'module_attribute'
+    assert alias_event.namespace != 'builtins'
+
+
+def test_imported_builtin_name_after_rebind_is_not_dynamic() -> None:
+    _tree, inventory = _analyze('''
+from builtins import exec as run_code
+run_code = 1
+run_code('x')
+import builtins
+builtins.exec = 1
+''')
+    assert [item for item in inventory.unproven() if item.reason == 'dynamic_execution'] == []
+
+
+def test_setattr_unknown_receiver_is_dynamic_and_tainted() -> None:
+    _tree, inventory = _analyze('''
+def rewrite(obj, name, payload):
+    setattr(unknown, 'literal_name', payload)
+    setattr(unknown, name, payload)
+    setattr(obj, '__dict__', payload)
+''')
+    events = {mutation.name: mutation for mutation in inventory.mutations() if mutation.name}
+    literal = events['literal_name']
+    assert literal.namespace == 'dynamic'
+    assert literal.dynamic is True
+    assert literal.native is False
+    assert literal.unproven == 'receiver_not_bound'
+    dynamic_name = [m for m in inventory.mutations() if m.kind == 'setattr' and m.name is None][0]
+    assert dynamic_name.namespace == 'dynamic'
+    assert dynamic_name.dynamic is True
+    assert dynamic_name.native is False
+    assert dynamic_name.unproven == 'dynamic_attribute_name'
+    object_dict = events['__dict__']
+    assert object_dict.native is False
+    assert object_dict.dynamic is False
+
+
+def test_builtins_module_vars_and_getattr_dict_stay_builtins() -> None:
+    _tree, inventory = _analyze('''
+import builtins
+vars(builtins)['len'] = 1
+getattr(builtins, '__dict__')['sum'] = 2
+builtins.__dict__['max'] = 3
+vars(object_holder)['x'] = 4
+''')
+    events = {mutation.name: mutation for mutation in inventory.mutations() if mutation.name}
+    for name in ('len', 'sum', 'max'):
+        assert events[name].namespace == 'builtins'
+        assert events[name].native is True
+    assert events['x'].namespace == 'dynamic'
+    assert events['x'].dynamic is True
+    assert events['x'].native is False
+    assert {mutation.name for mutation in inventory.mutations(namespace='builtins')} >= {
+        'len', 'sum', 'max',
+    }
+
+
+@pytest.mark.parametrize(
+    'source',
+    [
+        'alias = exec\ndef exec(code):\n    pass\nalias("x")\n',
+        'exec("x")\ndef exec(code):\n    pass\n',
+        'import builtins as b\nb.exec("x")\n',
+        'import builtins\ngetattr(builtins, "exec")("x")\n',
+        'import builtins\nbuiltins.__dict__["exec"]("x")\n',
+    ],
+)
+def test_builtin_alias_call_forms_are_dynamic(source: str) -> None:
+    _tree, inventory = _analyze(source)
+    assert [item.reason for item in inventory.unproven()].count('dynamic_execution') == 1
+
+
+def test_monkey_patched_builtin_call_is_unproven() -> None:
+    _tree, inventory = _analyze('''
+import builtins
+builtins.exec = lambda code: None
+exec('x')
+''')
+    reasons = [item.reason for item in inventory.unproven()]
+    assert 'monkey_patched_builtin' in reasons
+    assert 'dynamic_execution' not in reasons
+
+
+def test_class_locals_and_module_globals_dictionary_semantics() -> None:
+    tree, inventory = _analyze('''
+class Box:
+    locals()['field'] = 1
+    vars()['other'] = 2
+globals()['re'] = None
+''')
+    box = next(node for node in tree.body if isinstance(node, ast.ClassDef))
+    field = inventory.mutations(name='field')[0]
+    assert field.namespace == 'locals'
+    assert field.unproven == 'class_locals_not_rebinding'
+    assert field.affected_scope_id is None
+    assert inventory.mutations(name='other')[0].unproven == 'class_locals_not_rebinding'
+    assert {item.reason for item in inventory.unproven(box)} >= {
+        'class_locals_not_rebinding',
+    }
+    global_write = inventory.mutations(name='re')[0]
+    assert global_write.namespace == 'globals'
+    assert global_write.affected_scope_id == inventory.module_scope_id
+
+
+def test_mutation_order_is_unique_and_before_is_strict() -> None:
+    tree, inventory = _analyze('''
+def f():
+    globals().update({'a': 1})
+    globals()['b'] = 2
+    (walrus := 3)
+    return walrus
+''')
+    function = _function(tree, 'f')
+    orders = [mutation.order for mutation in inventory.mutations()]
+    assert len(orders) == len(set(orders))
+    assert inventory.mutations(name='b')[0].order > inventory.mutations(name='a')[0].order
+    named_expr = function.body[-2].value
+    assert isinstance(named_expr, ast.NamedExpr)
+    assert inventory.bindings('walrus', before=named_expr) == ()
+    assert len(inventory.bindings('walrus', before=function.body[-1])) == 1
+
+
+def test_before_rejects_foreign_and_position_inputs() -> None:
+    tree, inventory = _analyze('x = 1\n')
+    foreign = ast.parse('y = 2\n').body[0]
+    with pytest.raises(BeforeUnsupported):
+        inventory.bindings('x', before=foreign)
+    with pytest.raises(BeforeUnsupported):
+        inventory.bindings('x', before=(1, 0))
+    with pytest.raises(BeforeUnsupported):
+        inventory.bindings('x', before=tree.body[0].targets[0])
+
+
+def test_before_parameters_and_default_dispatch_are_stable() -> None:
+    tree, inventory = _analyze('''
+def f(flag=(seen := 1)):
+    return flag
+''')
+    function = _function(tree, 'f')
+    default = function.args.defaults[0]
+    assert inventory.bindings('seen')
+    assert inventory.bindings('seen', before=default) == ()
+    assert len(inventory.bindings('seen', before=function.body[0])) == 1
+    assert inventory.bindings('seen')[0].scope_id == inventory.module_scope_id
