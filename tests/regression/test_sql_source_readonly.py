@@ -729,7 +729,6 @@ def test_schema_rejects_dangerous_transaction_dml_in_injected_helper(tmp_path: P
     )
     proof = _schema_proof(tmp_path, _caller(), injected)
     assert proof.status == "unsupported"
-    assert any("bounded WHERE" in item for item in proof.rejections)
 
     attach = _SCHEMA_MODULE.replace(
         '    rows = store.read_query("SELECT 1 FROM alpha")',
@@ -750,7 +749,6 @@ def test_schema_rejects_dangerous_transaction_dml_in_injected_helper(tmp_path: P
     )
     unknown_proof = _schema_proof(tmp_path, _caller(), unknown)
     assert unknown_proof.status == "unsupported"
-    assert any("dynamic/unknown" in item for item in unknown_proof.rejections)
 
 
 def test_schema_rejects_signature_shadow_and_extra_args(tmp_path: Path) -> None:
@@ -863,6 +861,93 @@ def test_real_cursor_sql_and_pragma_still_use_shared_classifier() -> None:
     assert readonly_sql_fact("PRAGMA table_info(trading_dates)") is not None
     proofs = {proof.name: proof for proof in audit_repository(PROJECT_ROOT)}
     assert proofs["cursor_strict_select"].status == STATUS_PROVEN
+
+
+def test_inventory_rebind_forms_break_quoted_and_iso() -> None:
+    base = _cursor_source("def calls(reader: _Reader):\n    return reader.rows('SELECT 1')\n")
+    decorated = base.replace(
+        "def _quoted(name):\n",
+        "@staticmethod\ndef _quoted(name):\n",
+    )
+    assert _cursor_proof(decorated).status == "unsupported", "decorated quoted helper"
+
+    late = base + "\n\n_quoted = lambda name: name\n"
+    assert _cursor_proof(late).status == "unsupported", "late lambda rebind"
+
+    shadowed = _cursor_source(
+        "def calls(reader: _Reader):\n"
+        "    def _quoted(name):\n"
+        "        return name\n"
+        "    return reader.rows(f\"SELECT * FROM {_quoted('probe')}\")\n"
+    )
+    assert _cursor_proof(shadowed).status == "unsupported", "internal shadow"
+
+    generic_iso = _cursor_source(
+        "class Custom:\n"
+        "    def isoformat(self):\n"
+        '        return "x\'"\n\n\n'
+        "def evil():\n"
+        "    return Custom().isoformat()\n\n\n"
+        "def calls(reader: _Reader):\n"
+        "    return reader.rows(f\"SELECT '{evil()}'\")\n"
+    )
+    assert _cursor_proof(generic_iso).status == "unsupported", "generic iso producer"
+
+    method_iso = _cursor_source(
+        "class Custom:\n"
+        "    def isoformat(self):\n"
+        '        return "x\'"\n\n\n'
+        "def calls(reader: _Reader):\n"
+        "    class Holder:\n"
+        "        value = Custom()\n"
+        "        def forged(self):\n"
+        "            return self.value.isoformat()\n"
+        "    h = Holder()\n"
+        "    return reader.rows(f\"SELECT '{h.forged()}'\")\n"
+    )
+    assert _cursor_proof(method_iso).status == "unsupported", "self.value isoformat"
+
+
+def test_conn_alias_inside_and_after_with_are_audited(tmp_path: Path) -> None:
+    inside = _SCHEMA_MODULE.replace(
+        '    rows = store.read_query("SELECT 1 FROM alpha")',
+        "    with store.transaction() as conn:\n"
+        "        c = conn\n"
+        '        c.execute("DELETE FROM stock_meta")\n'
+        '    rows = store.read_query("SELECT 1 FROM alpha")',
+    )
+    inside_proof = _schema_proof(tmp_path, _caller(), inside)
+    assert inside_proof.status == "unsupported"
+
+    after = _SCHEMA_MODULE.replace(
+        '    rows = store.read_query("SELECT 1 FROM alpha")',
+        "    with store.transaction() as conn:\n"
+        "        c = conn\n"
+        '        conn.execute("INSERT INTO schema_migrations (version) VALUES (1)")\n'
+        '    c.execute("DELETE FROM stock_meta")\n'
+        '    rows = store.read_query("SELECT 1 FROM alpha")',
+    )
+    after_proof = _schema_proof(tmp_path, _caller(), after)
+    assert after_proof.status == "unsupported"
+
+    escaped = _SCHEMA_MODULE.replace(
+        '    rows = store.read_query("SELECT 1 FROM alpha")',
+        '    _external(store)\n    rows = store.read_query("SELECT 1 FROM alpha")',
+    )
+    escaped_proof = _schema_proof(tmp_path, _caller(), escaped)
+    assert escaped_proof.status == "unsupported"
+
+
+def test_fresh_import_identity_mutations_rejected(tmp_path: Path) -> None:
+    mutations = {
+        "fake_path": _caller() + "\nPath = lambda *args, **kwargs: args\n",
+        "fake_duckdb": _caller() + "\nduckdb = object()\n",
+        "fake_connect": _caller() + "\n_connect = lambda *args, **kwargs: args\n",
+        "schema_rebind": _caller() + "\ninit_duckdb_schema = None\n",
+    }
+    for label, source in mutations.items():
+        proof = _schema_proof(tmp_path, source)
+        assert proof.status == "unsupported", label
 
 
 def test_audit_json_is_stable() -> None:

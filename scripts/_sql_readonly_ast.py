@@ -35,6 +35,8 @@ from collections.abc import Iterable
 from dataclasses import dataclass, field
 from pathlib import Path
 
+from scripts._sql_ast_bindings import BindingInventory
+
 STATUS_PROVEN = "proven"
 STATUS_UNSUPPORTED = "unsupported"
 
@@ -657,17 +659,26 @@ def _is_quote_body(node: ast.expr) -> str | None:
 
 
 def _quoted_identifier_helpers(tree: ast.Module) -> dict[str, str]:
-    """结构证明：return '"' + name.replace('"', '""') + '"'。"""
+    """结构证明：module def 无 decorator、唯一绑定，wrap quote == escape quote。"""
     helpers: dict[str, str] = {}
-    assigned = set(_raw_assignments(tree))
-    defs: dict[str, list[ast.FunctionDef]] = {}
+    inventory = BindingInventory(tree)
+    module = inventory.module_scope_id
     for node in tree.body:
-        if isinstance(node, ast.FunctionDef):
-            defs.setdefault(node.name, []).append(node)
-    for name, functions in defs.items():
-        if len(functions) != 1 or name in assigned:
+        if not isinstance(node, ast.FunctionDef) or node.decorator_list:
             continue
-        node = functions[0]
+        name = node.name
+        events = inventory.bindings(name, module, value_only=True)
+        if len(events) != 1 or events[0].kind != "def" or events[0].line != node.lineno:
+            continue
+        if events[0].conditional or events[0].unproven:
+            continue
+        mutated = any(
+            mutation.name in {None, name}
+            and module in (mutation.scope_id, mutation.affected_scope_id)
+            for mutation in inventory.mutations(name=name)
+        )
+        if mutated or inventory.unproven(module):
+            continue
         if len(node.args.args) != 1 or node.args.vararg or node.args.kwarg:
             continue
         returns = [item for item in ast.walk(node) if isinstance(item, ast.Return)]
@@ -682,34 +693,84 @@ def _quoted_identifier_helpers(tree: ast.Module) -> dict[str, str]:
 def _helper_shadowed(
     name: str, owner: ast.FunctionDef | ast.AsyncFunctionDef | None, scope: _Scope
 ) -> bool:
-    module_defs = [
-        node for node in scope.tree.body if isinstance(node, ast.FunctionDef) and node.name == name
-    ]
-    if len(module_defs) != 1:
+    if name not in scope.quoted:
         return True
-    if name in _raw_assignments(scope.tree):
+    module = scope.inventory.module_scope_id
+    events = scope.inventory.bindings(name, module, value_only=True)
+    if len(events) != 1 or events[0].kind != "def":
+        return True
+    if _name_mutated(scope, name, None) or scope.inventory.unproven(module):
         return True
     if owner is not None:
-        parameters = {argument.arg for argument in owner.args.args + owner.args.kwonlyargs}
-        if name in parameters:
+        if _name_events(scope, name, owner):
             return True
-        if name in _local_assignments(owner):
+        if _name_mutated(scope, name, owner):
             return True
-        for node in ast.walk(owner):
-            if (
-                isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef))
-                and node is not owner
-                and node.name == name
-            ):
-                return True
     return False
 
 
 def _iso_producers(tree: ast.Module) -> dict[str, str]:
-    """结构证明：函数所有 return 只能是 None / *.isoformat() / 另一个 ISO producer。"""
+    """bounded ISO helper：只接受真实 date/datetime 构造/转换或带 isinstance(date) 守卫的值。"""
     functions = _definition_nodes(tree)
+    imports = _imports(tree)
+    inventory = BindingInventory(tree)
+    module = inventory.module_scope_id
     result: dict[str, str] = {}
     cache: dict[str, bool] = {}
+
+    def unpatched(expr: ast.expr, expected: str) -> bool:
+        name = _call_name(expr, imports)
+        if name != expected:
+            return False
+        root: ast.expr = expr
+        while isinstance(root, ast.Attribute):
+            root = root.value
+        if isinstance(root, ast.Name) and root.id in imports:
+            events = inventory.bindings(root.id, module, value_only=True)
+            if len(events) != 1 or events[0].conditional or events[0].unproven:
+                return False
+            if any(
+                mutation.name in {None, root.id}
+                and module in (mutation.scope_id, mutation.affected_scope_id)
+                for mutation in inventory.mutations(name=root.id)
+            ):
+                return False
+            return not inventory.unproven(module)
+        return False
+
+    def guarded_date(function: ast.FunctionDef, name: str) -> bool:
+        for node in ast.walk(function):
+            if not isinstance(node, ast.If) or not isinstance(node.test, ast.Call):
+                continue
+            call = node.test
+            if not (isinstance(call.func, ast.Name) and call.func.id == "isinstance"):
+                continue
+            if len(call.args) != 2:
+                continue
+            target, classes = call.args
+            if not (isinstance(target, ast.Name) and target.id == name):
+                continue
+            names = [item.id for item in ast.walk(classes) if isinstance(item, ast.Name)]
+            if any(item in {"datetime", "date"} for item in names):
+                return True
+        return False
+
+    def iso_receiver(expr: ast.expr, function: ast.FunctionDef) -> bool:
+        if isinstance(expr, ast.Call):
+            if isinstance(expr.func, ast.Attribute) and expr.func.attr in {"isoformat", "date"}:
+                return iso_receiver(expr.func.value, function)
+            if unpatched(expr.func, "datetime.date") or unpatched(expr.func, "datetime.datetime"):
+                return True
+            if unpatched(expr.func, "datetime.date.fromisoformat") or unpatched(
+                expr.func, "datetime.datetime.fromisoformat"
+            ):
+                return True
+            if isinstance(expr.func, ast.Name) and expr.func.id in functions:
+                return is_producer(expr.func.id, (function.name,))
+            return False
+        if isinstance(expr, ast.Name):
+            return guarded_date(function, expr.id)
+        return False
 
     def is_producer(name: str, stack: tuple[str, ...]) -> bool:
         if name in cache:
@@ -717,6 +778,23 @@ def _iso_producers(tree: ast.Module) -> dict[str, str]:
         if name in stack or name not in functions:
             return False
         function = functions[name]
+        if function.decorator_list:
+            return False
+        events = inventory.bindings(name, module, value_only=True)
+        if (
+            len(events) != 1
+            or events[0].kind != "def"
+            or events[0].line != function.lineno
+            or events[0].conditional
+            or events[0].unproven
+            or any(
+                mutation.name in {None, name}
+                and module in (mutation.scope_id, mutation.affected_scope_id)
+                for mutation in inventory.mutations(name=name)
+            )
+            or inventory.unproven(module)
+        ):
+            return False
         returns = [node for node in ast.walk(function) if isinstance(node, ast.Return)]
         if not returns:
             return False
@@ -726,8 +804,11 @@ def _iso_producers(tree: ast.Module) -> dict[str, str]:
                 continue
             if isinstance(value, ast.Call):
                 if isinstance(value.func, ast.Attribute) and value.func.attr == "isoformat":
-                    continue
-                if isinstance(value.func, ast.Name) and is_producer(value.func.id, stack + (name,)):
+                    if iso_receiver(value.func.value, function):
+                        continue
+                elif isinstance(value.func, ast.Name) and is_producer(
+                    value.func.id, stack + (name,)
+                ):
                     continue
             return False
         cache[name] = True
@@ -735,7 +816,7 @@ def _iso_producers(tree: ast.Module) -> dict[str, str]:
 
     for name in functions:
         if is_producer(name, ()):
-            result[name] = f"iso_producer:{name}:all returns None or isoformat()"
+            result[name] = f"iso_producer:{name}:bounded None/date-isoformat"
     return result
 
 
@@ -757,7 +838,11 @@ def _function_iso_producer(
         if value is None or (isinstance(value, ast.Constant) and value.value is None):
             continue
         if isinstance(value, ast.Call):
-            if isinstance(value.func, ast.Attribute) and value.func.attr == "isoformat":
+            if (
+                isinstance(value.func, ast.Attribute)
+                and value.func.attr == "isoformat"
+                and _iso_receiver_safe(value.func.value, scope, function)
+            ):
                 continue
             if isinstance(value.func, ast.Name) and value.func.id in scope.iso:
                 continue
@@ -792,6 +877,7 @@ class _Scope:
     functions: dict[str, ast.FunctionDef | ast.AsyncFunctionDef]
     classes: dict[str, ast.ClassDef]
     imports: dict[str, _Import]
+    inventory: BindingInventory = field(default=None)  # type: ignore[assignment]
     iso_cache: dict[int, bool] = field(default_factory=dict)
     loop_cache: dict[int, dict[str, list[str]]] = field(default_factory=dict)
 
@@ -806,6 +892,7 @@ class _Scope:
             functions=_definition_nodes(tree),
             classes={node.name: node for node in tree.body if isinstance(node, ast.ClassDef)},
             imports=_imports(tree),
+            inventory=BindingInventory(tree),
         )
 
 
@@ -824,6 +911,105 @@ def _concat_candidates(left: list[str], right: list[str], limit: int) -> list[st
     if not left or not right:
         return None
     return _dedupe([first + second for first in left for second in right])[:limit]
+
+
+def _scope_id_of(scope: _Scope, owner: ast.AST | None) -> str | None:
+    if owner is None:
+        return scope.inventory.module_scope_id
+    return scope.inventory.scope_id_of(owner)
+
+
+def _name_events(
+    scope: _Scope, name: str, owner: ast.AST | None = None, *, value_only: bool = True
+) -> tuple:
+    return scope.inventory.bindings(name, _scope_id_of(scope, owner), value_only=value_only)
+
+
+def _name_mutated(scope: _Scope, name: str, owner: ast.AST | None = None) -> bool:
+    """inventory mutation 事实：任何 namespace 写入（含 unknown key）都算污染。"""
+    owner_scope = _scope_id_of(scope, owner)
+    for mutation in scope.inventory.mutations(name=name):
+        if mutation.name is not None and mutation.name != name:
+            continue
+        if mutation.name is None and not mutation.native:
+            # 普通对象/局部 mapping 的未知 key 写入不能重绑一个本地名字。
+            continue
+        if owner_scope not in (mutation.scope_id, mutation.affected_scope_id):
+            continue
+        return True
+    return False
+
+
+def _name_tainted(scope: _Scope, name: str, owner: ast.AST | None = None) -> bool:
+    """名字被 rebind/conditional/alias/native patch/unproven 污染就不是证明。"""
+    events = _name_events(scope, name, owner)
+    if len(events) != 1:
+        return True
+    event = events[0]
+    if event.conditional or event.unproven:
+        return True
+    if event.kind in {"import", "import_from"} and event.import_source is None:
+        return True
+    if _name_mutated(scope, name, owner):
+        return True
+    owner_scope = _scope_id_of(scope, owner)
+    if owner_scope is not None:
+        dangerous = {
+            "dynamic_execution",
+            "dynamic_import",
+            "fast_locals_not_rebinding",
+            "unproven_object_namespace",
+            "conditional_binding_unresolved",
+            "star_import",
+        }
+        if any(item.reason in dangerous for item in scope.inventory.unproven(owner_scope)):
+            return True
+    return False
+
+
+def _local_value_nodes(
+    scope: _Scope, owner: ast.FunctionDef | ast.AsyncFunctionDef | None, name: str
+) -> list[ast.expr] | None:
+    """inventory 的唯一非条件 value binding；rebind/conditional/unproven 返回 None。"""
+    if owner is None:
+        return None
+    events = _name_events(scope, name, owner)
+    if len(events) != 1:
+        return None
+    event = events[0]
+    if event.unproven or event.value_node is None:
+        return None
+    # bounded：同一函数/循环内的条件赋值在这里作为候选值事实使用；分支支配
+    # 由调用点的结构化 SQL 分类兜底，不把 conditional 直接当安全 bool。
+    if _name_mutated(scope, name, owner):
+        return None
+    return [event.value_node]
+
+
+def _module_import_event(scope: _Scope, local: str, module: str, name: str | None) -> bool:
+    """literal import 唯一绑定（module 或函数内 import 均可），且未被 rebind/patch。"""
+    events = [
+        event
+        for inventory_scope in scope.inventory.scopes()
+        for event in scope.inventory.bindings(local, inventory_scope.scope_id)
+    ]
+    if len(events) != 1:
+        return False
+    event = events[0]
+    if event.kind not in {"import", "import_from"}:
+        return False
+    if event.import_source != module or event.imported_name != name:
+        return False
+    if event.conditional or event.unproven:
+        return False
+    for mutation in scope.inventory.mutations(name=local):
+        if mutation.name in {None, local} and mutation.native:
+            return False
+    return True
+
+
+def _import_patched(scope: _Scope, *locals_: str) -> bool:
+    return any(_name_tainted(scope, name) for name in locals_)
 
 
 def _loop_values(
@@ -1008,8 +1194,7 @@ def _receiver_class(
             return klass.name if klass else None
         if node.id in bound:
             return None
-        local = _local_assignments(owner) if owner is not None else {}
-        values = local.get(node.id)
+        values = _local_value_nodes(scope, owner, node.id)
         if values:
             classes = {_instance_class(value, scope, owner, bound | {node.id}) for value in values}
             classes.discard(None)
@@ -1258,12 +1443,26 @@ def _uri_skeleton(
 
 
 def _class_unique(scope: _Scope, class_name: str) -> ast.ClassDef | None:
+    module = scope.inventory.module_scope_id
     matches = [
         node
         for node in ast.walk(scope.tree)
         if isinstance(node, ast.ClassDef) and node.name == class_name
     ]
-    return matches[0] if len(matches) == 1 else None
+    if len(matches) != 1:
+        return None
+    events = scope.inventory.bindings(class_name, module, value_only=True)
+    if (
+        len(events) != 1
+        or events[0].kind != "class"
+        or events[0].node is not matches[0]
+        or events[0].conditional
+        or events[0].unproven
+        or _name_mutated(scope, class_name, None)
+        or scope.inventory.unproven(module)
+    ):
+        return None
+    return matches[0]
 
 
 def _class_unique_name(scope: _Scope, class_name: str) -> str | None:
@@ -1271,9 +1470,20 @@ def _class_unique_name(scope: _Scope, class_name: str) -> str | None:
 
 
 def _datetime_call_name(node: ast.expr, scope: _Scope) -> str:
-    if isinstance(node, ast.Call):
-        return _call_name(node.func, scope.imports)
-    return ""
+    if not isinstance(node, ast.Call):
+        return ""
+    name = _call_name(node.func, scope.imports)
+    if name.startswith("datetime."):
+        root: ast.expr = node.func
+        while isinstance(root, ast.Attribute):
+            root = root.value
+        if (
+            isinstance(root, ast.Name)
+            and root.id in scope.imports
+            and _name_tainted(scope, root.id)
+        ):
+            return "<patched>"
+    return name
 
 
 def _date_like(node: ast.expr, scope: _Scope) -> bool:
@@ -1492,6 +1702,17 @@ def _factory_connection_kind(
     )
 
 
+def _unpatched_call(node: ast.expr, scope: _Scope, expected: str) -> bool:
+    if _call_name(node, scope.imports) != expected:
+        return False
+    root: ast.expr = node
+    while isinstance(root, ast.Attribute):
+        root = root.value
+    if isinstance(root, ast.Name) and root.id in scope.imports:
+        return not _name_tainted(scope, root.id)
+    return False
+
+
 def _sqlite_readonly_connect_kind(
     node: ast.expr,
     scope: _Scope,
@@ -1500,7 +1721,7 @@ def _sqlite_readonly_connect_kind(
     """只认 sqlite3.connect(uri, uri=True) 且 URI 的 mode 恰为 ro。"""
     if not isinstance(node, ast.Call) or not isinstance(node.func, ast.Attribute):
         return None
-    if _call_name(node.func, scope.imports) != "sqlite3.connect":
+    if not _unpatched_call(node.func, scope, "sqlite3.connect"):
         return None
     if not node.args or len(node.args) != 1:
         return None
@@ -2636,6 +2857,22 @@ def _resolve_write_connect(
         rejections.append(
             f"no 'if {dest_node.id}.exists(): raise' before connect; destination may already exist"
         )
+    dest_events = _name_events(scope, dest_node.id, function)
+    if len(dest_events) != 1:
+        rejections.append(f"destination {dest_node.id} binding is not unique")
+    else:
+        dest_value = dest_events[0].value_node
+        if not (
+            isinstance(dest_value, ast.Call)
+            and isinstance(dest_value.func, ast.Name)
+            and dest_value.func.id == "Path"
+            and not _name_tainted(scope, "Path")
+        ):
+            rejections.append(
+                f"destination {dest_node.id} is not bound from the real imported Path(...)"
+            )
+        if dest_events[0].conditional or dest_events[0].unproven:
+            rejections.append(f"destination {dest_node.id} binding is conditional/unproven")
     stores = [
         node.lineno
         for node in ast.walk(function)
@@ -2887,9 +3124,19 @@ def _audit_schema_function(
             grand = parents.get(id(parent))
             if isinstance(grand, ast.Call) and grand.func is parent:
                 continue
-        if isinstance(parent, ast.Call) and node in parent.args:
+        if (
+            isinstance(parent, ast.Call)
+            and node in parent.args
+            and isinstance(parent.func, ast.Name)
+            and parent.func.id in schema_scope.functions
+            and parent.args
+            and parent.args[0] is node
+        ):
             continue
-        rejections.append(f"line {node.lineno}: store parameter escapes to {type(parent).__name__}")
+        rejections.append(
+            f"line {node.lineno}: store parameter escapes to "
+            f"{type(parent).__name__} / unknown helper"
+        )
     return bindings, rejections, evidence, boundaries
 
 
@@ -2962,6 +3209,41 @@ def prove_schema_init_fresh_store(
             (),
             (),
             ("caller locally shadows the imported schema function name",),
+            tuple(boundaries),
+        )
+    if not _module_import_event(caller_scope, import_locals[0], schema_module, function_name):
+        return Proof(
+            "fresh_only_schema_init",
+            STATUS_UNSUPPORTED,
+            owners,
+            (),
+            (),
+            ("schema function name is not a clean literal import binding",),
+            tuple(boundaries),
+        )
+    for required in ("Path", "duckdb"):
+        entry = caller_scope.imports.get(required)
+        if entry is None or _name_tainted(caller_scope, required):
+            return Proof(
+                "fresh_only_schema_init",
+                STATUS_UNSUPPORTED,
+                owners,
+                (),
+                (),
+                (f"caller import/module {required!r} is missing or patched/rebound",),
+                tuple(boundaries),
+            )
+    connect_events = [
+        event for event in _name_events(caller_scope, "_connect", None) if event.kind == "def"
+    ]
+    if len(connect_events) != 1 or _name_tainted(caller_scope, "_connect"):
+        return Proof(
+            "fresh_only_schema_init",
+            STATUS_UNSUPPORTED,
+            owners,
+            (),
+            (),
+            ("local _connect function identity is not unique/unpatched",),
             tuple(boundaries),
         )
     call_sites = [
@@ -3260,7 +3542,41 @@ def _audit_connection_body(
                         continue
                     scan(helper.body, helper_params[0], f"{owner_name}->{helper.name}", depth + 1)
 
-    scan(with_node.body, conn_name, function.name, 0)
+    aliases = {conn_name}
+    changed = True
+    while changed:
+        changed = False
+        for node in ast.walk(function):
+            value: ast.expr | None = None
+            targets: list[ast.expr] = []
+            if isinstance(node, ast.Assign) and node.lineno >= with_node.lineno:
+                targets, value = node.targets, node.value
+            elif (
+                isinstance(node, ast.AnnAssign)
+                and node.value is not None
+                and node.lineno >= with_node.lineno
+            ) or (isinstance(node, ast.NamedExpr) and node.lineno >= with_node.lineno):
+                targets, value = [node.target], node.value
+            if not isinstance(value, ast.Name) or value.id not in aliases:
+                continue
+            for target in targets:
+                if isinstance(target, ast.Name) and target.id not in aliases:
+                    aliases.add(target.id)
+                    changed = True
+    scope_id = schema_scope.inventory.scope_id_of(function)
+    for alias in sorted(aliases):
+        if alias == conn_name:
+            continue
+        events = schema_scope.inventory.bindings(alias, scope_id)
+        if len(events) != 1:
+            rejections.append(
+                f"line {with_node.lineno}: conn alias {alias} is not a unique binding"
+            )
+        elif any(event.unproven for event in events):
+            rejections.append(f"conn alias {alias} has unproven binding")
+    scoped_statements = [stmt for stmt in function.body if stmt.lineno >= with_node.lineno]
+    for alias in sorted(aliases):
+        scan(scoped_statements, alias, function.name, 0)
     dml = sum(1 for binding in bindings if binding.sql.kind == "dml")
     ddl = sum(1 for binding in bindings if binding.sql.kind == "ddl")
     if bindings:
