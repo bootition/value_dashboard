@@ -42,6 +42,7 @@ def _mutated_proof(
     *,
     switch_mutations: tuple[tuple[str, str], ...] = (),
     split_mutations: tuple[tuple[str, str], ...] = (),
+    extra_files: dict[str, str] | None = None,
 ) -> ColdDdlProof:
     """Copy the REAL sources, apply one exact mutation each, then prove the copy.
 
@@ -61,6 +62,8 @@ def _mutated_proof(
     scripts_dir.mkdir(parents=True)
     (scripts_dir / "cold_archive_switch.py").write_text(switch_source, encoding="utf-8")
     (scripts_dir / "cold_archive_split.py").write_text(split_source, encoding="utf-8")
+    for name, content in (extra_files or {}).items():
+        (scripts_dir / name).write_text(content, encoding="utf-8")
     return prove_cold_archive_ddl(scripts_dir / "cold_archive_switch.py")
 
 
@@ -199,7 +202,7 @@ def test_dead_none_guard_does_not_authorize_ddl(tmp_path: Path) -> None:
             ),
         ),
     )
-    _assert_unsupported(dead, "main_none_rejection_missing")
+    _assert_unsupported(dead, "main_none_guard_missing")
 
 
 def test_authorized_must_come_from_switched_tables_not_config_tables(tmp_path: Path) -> None:
@@ -272,7 +275,7 @@ def test_weakened_identifier_regex_fails_closed(tmp_path: Path) -> None:
             ('_IDENTIFIER_RE = re.compile(r"^[a-z_][a-z0-9_]*$")', '_IDENTIFIER_RE = re.compile(r".*")'),
         ),
     )
-    _assert_unsupported(proof, "config_table_identifier_regex_not_verified")
+    _assert_unsupported(proof, "config_table_identifier_regex_weakened")
 
 
 def test_missing_source_returns_explicit_unsupported(tmp_path: Path) -> None:
@@ -280,6 +283,252 @@ def test_missing_source_returns_explicit_unsupported(tmp_path: Path) -> None:
     assert proof.status == "unsupported"
     assert proof.descriptors == ()
     assert proof.unsupported
+
+
+def test_authorized_rebinding_or_augmentation_fails(tmp_path: Path) -> None:
+    call = (
+        "    authorized = split.authorized_write_tables(\n"
+        "        config, package.manifest, mode=write_mode, action=write_action\n"
+        "    )"
+    )
+    rebinding = _mutated_proof(
+        tmp_path / "rebinding",
+        switch_mutations=((call, "    authorized = tuple(_expected_names(config))\n" + call),),
+    )
+    _assert_unsupported(rebinding, "main_authorized_rebound")
+
+    augmented = _mutated_proof(
+        tmp_path / "augmented",
+        split_mutations=(
+            (
+                "    authorized = tuple(sorted(cold.table for cold in config.switched_tables()))",
+                "    authorized = tuple(sorted(cold.table for cold in config.switched_tables()))\n"
+                '    authorized += ("__extra__",)',
+            ),
+        ),
+    )
+    _assert_unsupported(augmented, "authorizer_authorized_rebound")
+
+
+def test_none_guard_inside_constant_false_branch_does_not_dominate(tmp_path: Path) -> None:
+    proof = _mutated_proof(
+        tmp_path / "dead-guard",
+        switch_mutations=(
+            (
+                "    if authorized is None:\n        return EXIT_REFUSED",
+                "    if False:\n        if authorized is None:\n            return EXIT_REFUSED",
+            ),
+        ),
+    )
+    _assert_unsupported(proof, "main_none_guard_missing")
+
+
+def test_execute_authority_must_be_bool_args_yes_and_stay_unchanged(tmp_path: Path) -> None:
+    literal_false = _mutated_proof(
+        tmp_path / "exec-false",
+        switch_mutations=(("    execute = bool(args.yes)", "    execute = False"),),
+    )
+    _assert_unsupported(literal_false, "execute_source_not_bool")
+
+    literal_true = _mutated_proof(
+        tmp_path / "exec-true",
+        switch_mutations=(("    execute = bool(args.yes)", "    execute = bool(True)"),),
+    )
+    _assert_unsupported(literal_true, "execute_source_not_args_yes")
+
+    other_source = _mutated_proof(
+        tmp_path / "exec-other",
+        switch_mutations=(("    execute = bool(args.yes)", "    execute = bool(args.dry_run)"),),
+    )
+    _assert_unsupported(other_source, "execute_source_not_args_yes")
+
+    literal_argument = _mutated_proof(
+        tmp_path / "exec-arg",
+        switch_mutations=(
+            (
+                "        code = drop_tables(target, package, authorized, execute=execute)",
+                "        code = drop_tables(target, package, authorized, execute=True)",
+            ),
+        ),
+    )
+    _assert_unsupported(literal_argument, "drop_execute_argument_not_bool_args_yes")
+
+    callee_rebound = _mutated_proof(
+        tmp_path / "exec-callee",
+        switch_mutations=(
+            (
+                "    with target.writer() as connection:\n        _revalidate_drop_actions(connection, actions)",
+                "    execute = True\n"
+                "    with target.writer() as connection:\n        _revalidate_drop_actions(connection, actions)",
+            ),
+        ),
+    )
+    _assert_unsupported(callee_rebound, "drop_execute_parameter_rebound")
+
+
+def test_extra_entry_call_must_use_the_authorized_table_set(tmp_path: Path) -> None:
+    proof = _mutated_proof(
+        tmp_path / "extra-entry",
+        switch_mutations=(
+            (
+                "    if args.create_views:\n        if args.dry_run:",
+                "    create_views(target, package, config.tables)\n"
+                "    if args.create_views:\n        if args.dry_run:",
+            ),
+        ),
+    )
+    _assert_unsupported(proof, "main_entry_not_authorized")
+
+
+def test_unproven_execute_sinks_are_audited_not_ignored(tmp_path: Path) -> None:
+    guard = "    if authorized is None:\n        return EXIT_REFUSED"
+    literal_sink = _mutated_proof(
+        tmp_path / "literal-sink",
+        switch_mutations=(
+            (guard, guard + '\n    target.reader().execute("DROP TABLE stock_beta")'),
+        ),
+    )
+    _assert_unsupported(literal_sink, "unproven_execute_sink:DROP")
+
+    unknown_sink = _mutated_proof(
+        tmp_path / "unknown-sink",
+        switch_mutations=((guard, guard + "\n    target.reader().execute(_build_sql())"),),
+    )
+    _assert_unsupported(unknown_sink, "unknown_sql")
+
+    sibling_entry = _mutated_proof(
+        tmp_path / "sibling-entry",
+        switch_mutations=(
+            (
+                guard,
+                guard + "\n    split.drop_parked_tables(target, package.manifest)",
+            ),
+        ),
+    )
+    _assert_unsupported(sibling_entry, "sibling_write_entry_called")
+
+
+def test_statements_list_alias_or_helper_escape_fails(tmp_path: Path) -> None:
+    init = (
+        "    statements: list[str] = []\n"
+        "    actions: list[dict[str, Any]] = []\n"
+        "    errors: list[str] = []"
+    )
+    alias = _mutated_proof(
+        tmp_path / "alias",
+        switch_mutations=(
+            (
+                init,
+                "    statements: list[str] = []\n"
+                "    leak = statements\n"
+                '    leak.append("DELETE FROM stock_beta")\n'
+                "    actions: list[dict[str, Any]] = []\n"
+                "    errors: list[str] = []",
+            ),
+        ),
+    )
+    _assert_unsupported(alias, "statements_identity_escaped")
+
+    helper = _mutated_proof(
+        tmp_path / "helper",
+        switch_mutations=(
+            (
+                init,
+                "    statements: list[str] = []\n"
+                "    _purge(statements, name)\n"
+                "    actions: list[dict[str, Any]] = []\n"
+                "    errors: list[str] = []",
+            ),
+        ),
+    )
+    _assert_unsupported(helper, "statements_identity_escaped")
+
+
+def test_index_query_must_filter_and_bind_the_authorized_table(tmp_path: Path) -> None:
+    no_predicate = _mutated_proof(
+        tmp_path / "no-predicate",
+        switch_mutations=(
+            (
+                '"SELECT index_name FROM duckdb_indexes() WHERE table_name = ?", [table]',
+                '"SELECT index_name FROM duckdb_indexes()", [table]',
+            ),
+        ),
+    )
+    _assert_unsupported(no_predicate, "index_query_missing_table_filter")
+
+    no_bind = _mutated_proof(
+        tmp_path / "no-bind",
+        switch_mutations=(
+            (
+                '"SELECT index_name FROM duckdb_indexes() WHERE table_name = ?", [table]',
+                '"SELECT index_name FROM duckdb_indexes() WHERE table_name = ?", []',
+            ),
+        ),
+    )
+    _assert_unsupported(no_bind, "index_query_params_not_authorized_table")
+
+
+def test_namespace_bindings_must_share_one_sibling_source(tmp_path: Path) -> None:
+    split_source = SPLIT_SCRIPT.read_text(encoding="utf-8")
+    evil_source = split_source.replace('PARKED_SUFFIX = "__cold_parked"', 'PARKED_SUFFIX = "__evil_parked"', 1)
+    assert evil_source != split_source
+    evil_loader = (
+        "def _load_evil_module() -> Any:\n"
+        '    name = "vd_cold_archive_split_evil"\n'
+        '    spec = importlib.util.spec_from_file_location(\n'
+        '        name, PROJECT_ROOT / "scripts" / "cold_archive_split_evil.py"\n'
+        "    )\n"
+        "    if spec is None or spec.loader is None:\n"
+        '        raise SwitchError("evil")\n'
+        "    module = importlib.util.module_from_spec(spec)\n"
+        "    sys.modules[name] = module\n"
+        "    spec.loader.exec_module(module)\n"
+        "    return module\n"
+        "\n\n"
+    )
+    proof = _mutated_proof(
+        tmp_path / "namespace-diverge",
+        switch_mutations=(
+            ("def _load_split_module() -> Any:", evil_loader + "def _load_split_module() -> Any:"),
+            (
+                "    split = _load_split_module()\n    offenders: list[dict[str, Any]] = []",
+                "    split = _load_evil_module()\n    offenders: list[dict[str, Any]] = []",
+            ),
+        ),
+        extra_files={"cold_archive_split_evil.py": evil_source},
+    )
+    _assert_unsupported(proof, "namespace_bindings_diverge")
+
+
+def test_identifier_guard_must_raise_from_the_validated_table_name(tmp_path: Path) -> None:
+    guard = (
+        "        if not isinstance(name, str) or not _IDENTIFIER_RE.match(name):\n"
+        '            raise ValueError(f"冷库清单表名非法: {name!r}")'
+    )
+    raise_to_pass = _mutated_proof(
+        tmp_path / "raise-pass",
+        split_mutations=((guard, "        if not isinstance(name, str) or not _IDENTIFIER_RE.match(name):\n            pass"),),
+    )
+    _assert_unsupported(raise_to_pass, "config_table_identifier_guard_not_bound")
+
+    commented_guard = _mutated_proof(
+        tmp_path / "comment-guard",
+        split_mutations=((guard, "        # identifier guard removed"),),
+    )
+    _assert_unsupported(commented_guard, "config_table_identifier_guard_not_bound")
+
+    fake_borrow = _mutated_proof(
+        tmp_path / "fake-regex",
+        split_mutations=(
+            (
+                '_IDENTIFIER_RE = re.compile(r"^[a-z_][a-z0-9_]*$")',
+                '_IDENTIFIER_RE = re.compile(r".*")\n'
+                '_FAKE_RE = re.compile(r"^[a-z_][a-z0-9_]*$")\n\n\n'
+                "def _fake_check(value):\n    return _FAKE_RE.match(value)",
+            ),
+        ),
+    )
+    _assert_unsupported(fake_borrow, "config_table_identifier_regex_weakened")
 
 
 def test_proof_module_does_not_import_main_scanner_or_runtime_deps() -> None:

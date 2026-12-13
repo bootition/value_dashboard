@@ -212,6 +212,47 @@ def _local_values(function: ast.FunctionDef) -> dict[str, list[ast.expr]]:
     return values
 
 
+def _target_contains(target: ast.expr, name: str) -> bool:
+    if isinstance(target, ast.Name):
+        return target.id == name
+    if isinstance(target, (ast.Tuple, ast.List)):
+        return any(_target_contains(item, name) for item in target.elts)
+    if isinstance(target, ast.Starred):
+        return _target_contains(target.value, name)
+    return False
+
+
+def _binding_nodes(scope: ast.AST, name: str) -> list[ast.AST]:
+    """Every binding form for a simple local name, including indirect ones.
+
+    A proof that only looks at ast.Assign would miss AugAssign, loop targets,
+    with-as targets, walrus assignments and delete statements. Rebinding any of
+    the values the proof depends on must fail closed.
+    """
+    found: list[ast.AST] = []
+    for node in ast.walk(scope):
+        targets: list[ast.expr | None] = []
+        if isinstance(node, ast.Assign):
+            targets = list(node.targets)
+        elif isinstance(node, (ast.AnnAssign, ast.AugAssign, ast.For, ast.AsyncFor)):
+            targets = [node.target]
+        elif isinstance(node, (ast.With, ast.AsyncWith)):
+            targets = [item.optional_vars for item in node.items if item.optional_vars]
+        elif isinstance(node, ast.NamedExpr):
+            targets = [node.target]
+        elif isinstance(node, ast.Delete):
+            targets = list(node.targets)
+        elif isinstance(node, ast.ExceptHandler) and node.name == name:
+            found.append(node)
+        else:
+            continue
+        if any(
+            target is not None and _target_contains(target, name) for target in targets
+        ) and not any(item is node for item in found):
+            found.append(node)
+    return found
+
+
 def _parents(root: ast.AST) -> dict[ast.AST, ast.AST]:
     parents: dict[ast.AST, ast.AST] = {}
     for parent in ast.walk(root):
@@ -449,7 +490,9 @@ def _verify_namespace_bindings(
     switch_file: Path,
     module: dict[str, list[ast.expr]],
 ) -> tuple[Path, str]:
-    evidence: tuple[Path, str] | None = None
+    evidence: str | None = None
+    resolved: set[str] = set()
+    bindings = 0
     used = False
     for function in functions.values():
         references = [
@@ -462,12 +505,18 @@ def _verify_namespace_bindings(
         if not references:
             continue
         used = True
-        evidence = _resolve_namespace_in_function(
+        function_path, function_evidence = _resolve_namespace_in_function(
             function, namespace, switch_file, module, functions
         )
+        resolved.add(str(function_path))
+        bindings += 1
+        evidence = function_evidence
     if not used or evidence is None:
         raise _Unsupported("namespace_never_used")
-    return evidence
+    if len(resolved) != 1:
+        raise _Unsupported(f"namespace_bindings_diverge:{sorted(resolved)}")
+    canonical = Path(next(iter(resolved)))
+    return canonical, evidence + f"; all {bindings} namespace-bindings resolve to the same file"
 
 
 # --------------------------------------------------------------------------- #
@@ -506,7 +555,17 @@ def _verify_states(assignments: dict[str, list[ast.expr]]) -> tuple[str, str, st
     )
 
 
-def _verify_identifier_regex(tree: ast.Module, assignments: dict[str, list[ast.expr]]) -> str:
+def _verify_config_table_guard(
+    assignments: dict[str, list[ast.expr]], functions: dict[str, ast.FunctionDef]
+) -> str:
+    """Bind the identifier regex to the actual config-table validation site.
+
+    Accepted only when the validated name is assigned from entry.get("table"),
+    that name has exactly one binding, the regex receiver is the actual module
+    re.compile literal used in a Not(...match(name)) rejection branch that
+    raises, and the same name later becomes ColdTable(table=name). A second
+    constant borrowing .match elsewhere is not evidence.
+    """
     attacks = [
         "x; DROP TABLE stock_beta; --",
         "main.stock_beta",
@@ -516,43 +575,102 @@ def _verify_identifier_regex(tree: ast.Module, assignments: dict[str, list[ast.e
         "stock_beta;",
     ]
     positives = ["stock_beta", "csmar_risk_factors"]
-    used_names = {
-        node.func.value.id
-        for node in ast.walk(tree)
-        if isinstance(node, ast.Call)
-        and isinstance(node.func, ast.Attribute)
-        and node.func.attr == "match"
-        and isinstance(node.func.value, ast.Name)
-    }
-    for name in used_names:
-        exprs = assignments.get(name)
-        if not exprs or len(exprs) != 1:
+    for function in functions.values():
+        name_binding = None
+        for node in ast.walk(function):
+            if not isinstance(node, ast.Assign) or len(node.targets) != 1:
+                continue
+            if not isinstance(node.targets[0], ast.Name):
+                continue
+            value = node.value
+            if not (
+                isinstance(value, ast.Call)
+                and isinstance(value.func, ast.Attribute)
+                and value.func.attr == "get"
+                and len(value.args) == 1
+                and isinstance(value.args[0], ast.Constant)
+                and value.args[0].value == "table"
+            ):
+                continue
+            name_binding = node
+        if name_binding is None:
             continue
-        expr = exprs[0]
+        table_name = name_binding.targets[0].id
+        if _binding_nodes(function, table_name) != [name_binding]:
+            raise _Unsupported(f"config_table_name_rebound:{function.name}")
+        rejection: ast.If | None = None
+        match_call: ast.Call | None = None
+        regex_name = ""
+        for node in ast.walk(function):
+            if not isinstance(node, ast.If):
+                continue
+            for child in ast.walk(node.test):
+                if not (
+                    isinstance(child, ast.Call)
+                    and isinstance(child.func, ast.Attribute)
+                    and child.func.attr == "match"
+                    and len(child.args) == 1
+                    and isinstance(child.args[0], ast.Name)
+                    and child.args[0].id == table_name
+                    and isinstance(child.func.value, ast.Name)
+                ):
+                    continue
+                negated = any(
+                    isinstance(up, ast.UnaryOp)
+                    and isinstance(up.op, ast.Not)
+                    and any(item is child for item in ast.walk(up.operand))
+                    for up in ast.walk(node.test)
+                )
+                if not negated:
+                    continue
+                if not any(isinstance(item, ast.Raise) for item in ast.walk(node)):
+                    continue
+                rejection = node
+                match_call = child
+                regex_name = child.func.value.id
+            if rejection is not None:
+                break
+        if rejection is None or match_call is None:
+            continue
+        downstream = [
+            node
+            for node in ast.walk(function)
+            if isinstance(node, ast.Call)
+            and isinstance(node.func, ast.Name)
+            and node.func.id == "ColdTable"
+            and any(
+                keyword.arg == "table"
+                and isinstance(keyword.value, ast.Name)
+                and keyword.value.id == table_name
+                for keyword in node.keywords
+            )
+            and node.lineno > rejection.lineno
+        ]
+        if not downstream:
+            raise _Unsupported(f"config_table_name_not_bound_to_inventory:{table_name}")
+        regex_expr = _single(assignments.get(regex_name), regex_name)
         if not (
-            isinstance(expr, ast.Call)
-            and isinstance(expr.func, ast.Attribute)
-            and expr.func.attr == "compile"
+            isinstance(regex_expr, ast.Call)
+            and isinstance(regex_expr.func, ast.Attribute)
+            and regex_expr.func.attr == "compile"
+            and len(regex_expr.args) == 1
+            and isinstance(regex_expr.args[0], ast.Constant)
+            and isinstance(regex_expr.args[0].value, str)
         ):
-            continue
-        if len(expr.args) != 1 or not isinstance(expr.args[0], ast.Constant):
-            continue
-        pattern_text = expr.args[0].value
-        if not isinstance(pattern_text, str):
-            continue
+            raise _Unsupported(f"config_table_regex_not_module_compile:{regex_name}")
         try:
-            pattern = re.compile(pattern_text)
-        except re.error:
-            continue
-        if not all(pattern.match(item) for item in positives):
-            continue
-        if any(pattern.match(item) for item in attacks):
-            continue
+            pattern = re.compile(regex_expr.args[0].value)
+        except re.error as error:
+            raise _Unsupported(f"config_table_regex_invalid:{regex_name}") from error
+        if not all(pattern.match(item) for item in positives) or any(
+            pattern.match(item) for item in attacks
+        ):
+            raise _Unsupported(f"config_table_identifier_regex_weakened:{regex_name}")
         return (
-            f"{name} rejects SQL metacharacters/schema qualification while "
-            "accepting table identifiers"
+            f"{function.name}: {regex_name}.match({table_name}) rejects before "
+            f"ColdTable(table={table_name}); table name comes from entry.get('table')"
         )
-    raise _Unsupported("config_table_identifier_regex_not_verified")
+    raise _Unsupported("config_table_identifier_guard_not_bound")
 
 
 def _find_method(
@@ -774,6 +892,18 @@ def _verify_authorized_function(
     config_param, manifest_param = params[0], params[1]
     local = _local_values(function)
     authorized = _single(local.get("authorized"), f"{function.name}.authorized")
+    authorized_assignments = [
+        node
+        for node in ast.walk(function)
+        if isinstance(node, ast.Assign)
+        and len(node.targets) == 1
+        and isinstance(node.targets[0], ast.Name)
+        and node.targets[0].id == "authorized"
+    ]
+    if len(authorized_assignments) != 1 or authorized_assignments[0].value is not authorized:
+        raise _Unsupported(f"authorizer_authorized_rebound:{function.name}")
+    if _binding_nodes(function, "authorized") != authorized_assignments:
+        raise _Unsupported(f"authorizer_authorized_rebound:{function.name}")
     if not _is_inventory_expr(authorized, config_param, "switched_tables", as_call=True):
         raise _Unsupported(f"authorizer_not_switched_tables:{function.name}")
     allowed = _single(local.get("allowed"), f"{function.name}.allowed")
@@ -956,7 +1086,9 @@ def _eval_string_expr(expr: ast.expr, param: str, sample: str) -> str:
             if not (isinstance(new, ast.Constant) and isinstance(new.value, str)):
                 raise _Unsupported("escape_replace_new_not_literal")
             return base.replace(old.value, new.value)
-    raise _Unsupported(f"escape_helper_unsupported_expr:{type(expr).__name__}")
+    raise _Unsupported(
+        f"escape_helper_unsupported_expr:{param}:{type(expr).__name__}:{ast.unparse(expr)[:80]}"
+    )
 
 
 def _escape_function(
@@ -1053,6 +1185,184 @@ def _looks_like_entrypoint(function: ast.FunctionDef) -> bool:
     return has_tuple_plan and has_execute_call
 
 
+_READONLY_SQL = frozenset(
+    {"SELECT", "PRAGMA", "DESCRIBE", "EXPLAIN", "SHOW", "SUMMARIZE"}
+)
+_WRITE_SQL = frozenset(
+    {
+        "CREATE",
+        "ALTER",
+        "DROP",
+        "DELETE",
+        "INSERT",
+        "UPDATE",
+        "TRUNCATE",
+        "COPY",
+        "ATTACH",
+        "DETACH",
+        "CALL",
+    }
+)
+
+
+def _const_truth(test: ast.expr) -> bool | None:
+    if isinstance(test, ast.Constant):
+        try:
+            return bool(test.value)
+        except (TypeError, ValueError):
+            return None
+    if isinstance(test, ast.UnaryOp) and isinstance(test.op, ast.Not):
+        inner = _const_truth(test.operand)
+        return None if inner is None else not inner
+    if isinstance(test, ast.BoolOp):
+        values = [_const_truth(value) for value in test.values]
+        if any(value is None for value in values):
+            return None
+        return all(values) if isinstance(test.op, ast.And) else any(values)
+    return None
+
+
+def _block_terminates(statements: list[ast.stmt]) -> bool:
+    if not statements:
+        return False
+    last = statements[-1]
+    if isinstance(last, (ast.Return, ast.Raise)):
+        return True
+    if isinstance(last, ast.If):
+        return (
+            bool(last.body)
+            and bool(last.orelse)
+            and _block_terminates(last.body)
+            and _block_terminates(last.orelse)
+        )
+    return False
+
+
+def _is_none_guard_test(test: ast.expr, name: str) -> bool:
+    return (
+        isinstance(test, ast.Compare)
+        and isinstance(test.left, ast.Name)
+        and test.left.id == name
+        and len(test.ops) == 1
+        and isinstance(test.ops[0], ast.Is)
+        and len(test.comparators) == 1
+        and isinstance(test.comparators[0], ast.Constant)
+        and test.comparators[0].value is None
+    )
+
+
+def _record_call_states(node: ast.AST, checked: bool, targets: dict[int, bool]) -> None:
+    for child in ast.walk(node):
+        if isinstance(child, ast.Call) and id(child) in targets:
+            targets[id(child)] = checked
+
+
+def _walk_block(
+    statements: list[ast.stmt],
+    state: tuple[bool, bool],
+    targets: dict[int, bool],
+    authorized_name: str,
+) -> tuple[tuple[bool, bool], bool]:
+    guard_seen = False
+    for statement in statements:
+        state, seen = _walk_statement(statement, state, targets, authorized_name)
+        guard_seen = guard_seen or seen
+    return state, guard_seen
+
+
+_TRY_NODES: tuple[type[ast.stmt], ...] = (ast.Try,)
+if hasattr(ast, "TryStar"):
+    _TRY_NODES = (*_TRY_NODES, ast.TryStar)
+
+
+def _walk_statement(
+    statement: ast.stmt,
+    state: tuple[bool, bool],
+    targets: dict[int, bool],
+    authorized_name: str,
+) -> tuple[tuple[bool, bool], bool]:
+    bound, checked = state
+    if isinstance(statement, ast.If):
+        truth = _const_truth(statement.test)
+        if truth is False:
+            return _walk_block(statement.orelse, state, targets, authorized_name)
+        if truth is True:
+            return _walk_block(statement.body, state, targets, authorized_name)
+        if (
+            bound
+            and _is_none_guard_test(statement.test, authorized_name)
+            and _block_terminates(statement.body)
+        ):
+            _walk_block(statement.body, (bound, False), targets, authorized_name)
+            after, _ = _walk_block(statement.orelse, (bound, True), targets, authorized_name)
+            return (after[0], True), True
+        _walk_block(statement.body, state, targets, authorized_name)
+        _walk_block(statement.orelse, state, targets, authorized_name)
+        return state, False
+    if isinstance(statement, (ast.For, ast.AsyncFor)):
+        _record_call_states(statement.iter, checked, targets)
+        _walk_block(statement.body, state, targets, authorized_name)
+        _walk_block(statement.orelse, state, targets, authorized_name)
+        return state, False
+    if isinstance(statement, ast.While):
+        _record_call_states(statement.test, checked, targets)
+        _walk_block(statement.body, state, targets, authorized_name)
+        _walk_block(statement.orelse, state, targets, authorized_name)
+        return state, False
+    if isinstance(statement, (ast.With, ast.AsyncWith)):
+        for item in statement.items:
+            _record_call_states(item.context_expr, checked, targets)
+        return _walk_block(statement.body, state, targets, authorized_name)
+    if isinstance(statement, _TRY_NODES):
+        _walk_block(statement.body, state, targets, authorized_name)
+        for handler in statement.handlers:
+            if handler.type is not None:
+                _record_call_states(handler.type, checked, targets)
+            _walk_block(handler.body, state, targets, authorized_name)
+        _walk_block(statement.orelse, state, targets, authorized_name)
+        _walk_block(statement.finalbody, state, targets, authorized_name)
+        return state, False
+    if isinstance(statement, ast.Match):
+        _record_call_states(statement.subject, checked, targets)
+        for case in statement.cases:
+            _walk_block(case.body, state, targets, authorized_name)
+        return state, False
+    if isinstance(statement, (ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef)):
+        return state, False
+    _record_call_states(statement, checked, targets)
+    if isinstance(statement, (ast.Assign, ast.AnnAssign, ast.AugAssign)):
+        assigned = (
+            statement.targets
+            if isinstance(statement, ast.Assign)
+            else [statement.target]
+        )
+        if any(_target_contains(target, authorized_name) for target in assigned):
+            return (True, False), False
+    return state, False
+
+
+def _authority_aliases(main: ast.FunctionDef, authorized_name: str) -> dict[str, ast.AST]:
+    aliases: dict[str, ast.AST] = {}
+    for node in ast.walk(main):
+        if not (
+            isinstance(node, ast.Assign)
+            and len(node.targets) == 1
+            and isinstance(node.targets[0], ast.Name)
+            and isinstance(node.value, ast.Name)
+        ):
+            continue
+        source = node.value.id
+        if source != authorized_name and source not in aliases:
+            continue
+        target = node.targets[0].id
+        if target == authorized_name:
+            raise _Unsupported("authorized_rebound")
+        if _binding_nodes(main, target) != [node]:
+            raise _Unsupported(f"authority_alias_rebound:{target}")
+        aliases[target] = node
+    return aliases
+
+
 def _verify_main(
     tree: ast.Module,
     namespace: str,
@@ -1062,6 +1372,29 @@ def _verify_main(
 ) -> dict[str, Any]:
     main = _find_main_function(tree, functions)
     _resolve_namespace_in_function(main, namespace, switch_file, module, functions)
+    args_param = ""
+    args_binding = None
+    for node in ast.walk(main):
+        if not (
+            isinstance(node, ast.Assign)
+            and len(node.targets) == 1
+            and isinstance(node.targets[0], ast.Name)
+        ):
+            continue
+        value = node.value
+        if (
+            isinstance(value, ast.Call)
+            and isinstance(value.func, ast.Attribute)
+            and value.func.attr == "parse_args"
+        ):
+            if args_binding is not None:
+                raise _Unsupported("main_args_parse_multiple")
+            args_binding = node
+            args_param = node.targets[0].id
+    if args_binding is None:
+        raise _Unsupported("main_args_not_parse_args")
+    if _binding_nodes(main, args_param) != [args_binding]:
+        raise _Unsupported("main_args_rebound")
     config_assignment = None
     authorized_assignment = None
     for node in ast.walk(main):
@@ -1093,8 +1426,12 @@ def _verify_main(
         raise _Unsupported("main_config_assignment_missing")
     if authorized_assignment is None:
         raise _Unsupported("main_authorized_assignment_missing")
-    config_name = config_assignment[0]
+    config_name, config_node = config_assignment
+    if _binding_nodes(main, config_name) != [config_node]:
+        raise _Unsupported("main_config_rebound")
     authorized_name, authorized_node = authorized_assignment
+    if _binding_nodes(main, authorized_name) != [authorized_node]:
+        raise _Unsupported("main_authorized_rebound")
     call = authorized_node.value
     if not isinstance(call, ast.Call):
         raise _Unsupported("main_authorized_not_call")
@@ -1108,62 +1445,58 @@ def _verify_main(
     keywords = {keyword.arg for keyword in call.keywords if keyword.arg}
     if not {"mode", "action"} <= keywords:
         raise _Unsupported("main_authorized_mode_action")
-    check: ast.If | None = None
-    for node in ast.walk(main):
-        if not isinstance(node, ast.If) or not isinstance(node.test, ast.Compare):
-            continue
-        test = node.test
-        if not (
-            isinstance(test.left, ast.Name)
-            and test.left.id == authorized_name
-            and len(test.ops) == 1
-            and isinstance(test.ops[0], ast.Is)
-            and len(test.comparators) == 1
-            and isinstance(test.comparators[0], ast.Constant)
-            and test.comparators[0].value is None
-        ):
-            continue
-        if node.body and isinstance(node.body[-1], (ast.Return, ast.Raise)):
-            check = node
-    if check is None:
-        raise _Unsupported("main_none_rejection_missing")
-    if check.lineno <= authorized_node.lineno:
-        raise _Unsupported("main_none_rejection_not_after_authorization")
-    for node in ast.walk(main):
-        if not isinstance(node, (ast.Assign, ast.AnnAssign)):
-            continue
-        if node.lineno <= check.lineno:
-            continue
-        targets = node.targets if isinstance(node, ast.Assign) else [node.target]
-        if any(
-            isinstance(target, ast.Name) and target.id == authorized_name
-            for target in targets
-        ):
-            raise _Unsupported("main_authorized_rebound_after_none_check")
-    entry_calls: dict[str, tuple[ast.FunctionDef, ast.Call]] = {}
+    aliases = _authority_aliases(main, authorized_name)
+    allowed_names = {authorized_name, *aliases}
+    candidates: list[tuple[ast.FunctionDef, ast.Call]] = []
     for node in ast.walk(main):
         if not isinstance(node, ast.Call) or not isinstance(node.func, ast.Name):
             continue
         function = functions.get(node.func.id)
-        if function is None or len(node.args) < 3:
+        if function is None or not _looks_like_entrypoint(function):
             continue
-        if not (isinstance(node.args[2], ast.Name) and node.args[2].id == authorized_name):
-            continue
-        if node.lineno < check.lineno:
-            raise _Unsupported(f"main_ddl_entry_called_before_none_check:{node.func.id}")
-        if not _looks_like_entrypoint(function):
-            continue
-        if function.name in entry_calls:
-            raise _Unsupported(f"main_entry_called_twice:{function.name}")
-        entry_calls[function.name] = (function, node)
-    if len(entry_calls) != 2:
-        raise _Unsupported(f"main_ddl_entrypoints:{sorted(entry_calls)}")
+        candidates.append((function, node))
+    entry_names = {function.name for function, _ in candidates}
+    if len(entry_names) != 2:
+        raise _Unsupported(f"main_ddl_entrypoints:{sorted(entry_names)}")
+    counts: dict[str, int] = {}
+    for function, node in candidates:
+        counts[function.name] = counts.get(function.name, 0) + 1
+        if len(node.args) < 3 or not isinstance(node.args[2], ast.Name):
+            raise _Unsupported(f"main_entry_not_authorized:{function.name}:line:{node.lineno}")
+        if node.args[2].id not in allowed_names:
+            raise _Unsupported(f"main_entry_not_authorized:{function.name}:line:{node.lineno}")
+    if any(count != 1 for count in counts.values()):
+        raise _Unsupported(f"main_entry_called_twice:{sorted(counts)}")
+    targets = {id(node): False for _, node in candidates}
+    _, guard_seen = _walk_block(main.body, (False, False), targets, authorized_name)
+    if not guard_seen:
+        raise _Unsupported("main_none_guard_missing")
+    if any(not targets[id(node)] for _, node in candidates):
+        raise _Unsupported("main_none_guard_not_dominating_entry_call")
+    entry_lines = [node.lineno for _, node in candidates]
+    guard_lines = [
+        node.lineno
+        for node in ast.walk(main)
+        if isinstance(node, ast.If)
+        and _is_none_guard_test(node.test, authorized_name)
+        and _block_terminates(node.body)
+        and authorized_node.lineno < node.lineno < min(entry_lines)
+    ]
+    if not guard_lines:
+        raise _Unsupported("main_none_guard_witness_missing")
+    entry_calls = {
+        function.name: (function, node)
+        for function, node in sorted(candidates, key=lambda item: item[1].lineno)
+    }
     return {
         "main": main,
+        "args_param": args_param,
         "authorized_name": authorized_name,
         "authorized_line": authorized_node.lineno,
-        "none_check_line": check.lineno,
+        "none_check_line": min(guard_lines),
+        "none_dominates": all(targets[id(node)] for _, node in candidates),
         "entry_calls": entry_calls,
+        "aliases": aliases,
     }
 
 
@@ -1277,6 +1610,7 @@ def _analyze_entrypoint(
             raise _Unsupported(f"entrypoint_statements_rebound:{function.name}")
     dry_gate = None
     errors_gate = None
+    execute_param = None
     if kind == "drop":
         kwonly = [argument.arg for argument in function.args.kwonlyargs]
         if len(kwonly) != 1:
@@ -1310,6 +1644,8 @@ def _analyze_entrypoint(
         "statements": statements,
         "errors": errors,
         "execute_line": execute_call.lineno,
+        "execute_call": execute_call,
+        "execute_param": execute_param,
         "loop_line": loop.lineno,
         "dry_gate_line": dry_gate,
         "errors_gate_line": errors_gate,
@@ -1355,23 +1691,53 @@ def _verify_index_helper(
     helper = functions.get(iterator.func.id)
     if helper is None:
         raise _Unsupported("index_helper_not_local")
-    if len(iterator.args) < 2 or not any(
-        isinstance(item, ast.Name) and item.id == base_var for item in iterator.args[1:]
-    ):
-        raise _Unsupported("index_helper_not_scoped_to_authorized_table")
-    literals = [
-        node.value
-        for node in ast.walk(helper)
-        if isinstance(node, ast.Constant) and isinstance(node.value, str)
+    params = _positional_params(helper)
+    positions = [
+        index
+        for index, argument in enumerate(iterator.args)
+        if isinstance(argument, ast.Name) and argument.id == base_var
     ]
-    if not any("duckdb_indexes(" in text and "index_name" in text for text in literals):
+    if len(positions) != 1:
+        raise _Unsupported("index_helper_not_scoped_to_authorized_table")
+    position = positions[0]
+    if position >= len(params):
+        raise _Unsupported("index_helper_argument_not_parameter")
+    table_param = params[position]
+    query = ""
+    parameters: ast.expr | None = None
+    for node in ast.walk(helper):
+        if not (
+            isinstance(node, ast.Call)
+            and isinstance(node.func, ast.Attribute)
+            and node.func.attr == "execute"
+            and len(node.args) >= 2
+            and isinstance(node.args[0], ast.Constant)
+            and isinstance(node.args[0].value, str)
+            and "duckdb_indexes(" in node.args[0].value
+        ):
+            continue
+        query = node.args[0].value
+        parameters = node.args[1]
+    if not query:
         raise _Unsupported("index_helper_not_reading_duckdb_indexes")
+    if "index_name" not in query:
+        raise _Unsupported("index_helper_not_selecting_index_name")
+    if "table_name" not in query or "?" not in query:
+        raise _Unsupported("index_query_missing_table_filter")
+    if not isinstance(parameters, ast.List) or len(parameters.elts) != 1:
+        raise _Unsupported("index_query_params_not_authorized_table")
+    bound = parameters.elts[0]
+    if not (isinstance(bound, ast.Name) and bound.id == table_param):
+        raise _Unsupported("index_query_bind_not_authorized_table_parameter")
     if not any(
         isinstance(node, ast.Return) and isinstance(node.value, ast.ListComp)
         for node in ast.walk(helper)
     ):
         raise _Unsupported("index_helper_not_returning_index_names")
-    return f"{helper.name}: enumerates index_name from duckdb_indexes() for the authorized table"
+    return (
+        f"{helper.name}: SELECT index_name FROM duckdb_indexes() WHERE table_name = ? "
+        f"bound to [{table_param}] (the authorized loop table)"
+    )
 
 
 def _resolve_placeholder(
@@ -1508,6 +1874,38 @@ def _verify_plan(
         appends.append(node)
     if not appends:
         raise _Unsupported(f"plan_statements_never_appended:{plan_function.name}")
+    identity_parents = _parents(plan_function)
+    init_node = init_assignments[0]
+    for node in ast.walk(plan_function):
+        if not (isinstance(node, ast.Name) and node.id == statements):
+            continue
+        parent = identity_parents.get(node)
+        grandparent = identity_parents.get(parent) if parent is not None else None
+        if isinstance(parent, ast.AnnAssign) and parent is init_node and parent.target is node:
+            continue
+        if isinstance(parent, ast.Assign) and parent is init_node and any(
+            target is node for target in parent.targets
+        ):
+            continue
+        if (
+            isinstance(parent, ast.Attribute)
+            and parent.value is node
+            and parent.attr == "append"
+            and isinstance(grandparent, ast.Call)
+            and grandparent.func is parent
+        ):
+            continue
+        if (
+            isinstance(parent, ast.Tuple)
+            and isinstance(grandparent, ast.Return)
+            and grandparent.value is parent
+            and parent.elts
+            and parent.elts[0] is node
+        ):
+            continue
+        raise _Unsupported(
+            f"statements_identity_escaped:{plan_function.name}:line:{getattr(node, 'lineno', 0)}"
+        )
     base_param = params[2]
     base_loops = [
         node
@@ -1608,6 +2006,151 @@ def _verify_plan(
 # --------------------------------------------------------------------------- #
 # Orchestration
 # --------------------------------------------------------------------------- #
+def _sql_leading_keyword(
+    expr: ast.expr,
+    functions: dict[str, ast.FunctionDef],
+    cache: dict[int, tuple[str, str]],
+    *,
+    verify_placeholders: bool = True,
+) -> str | None:
+    if isinstance(expr, ast.Constant) and isinstance(expr.value, str):
+        text = expr.value
+    elif isinstance(expr, ast.JoinedStr):
+        pieces: list[str] = []
+        for value in expr.values:
+            if isinstance(value, ast.Constant) and isinstance(value.value, str):
+                pieces.append(value.value)
+                continue
+            if (
+                isinstance(value, ast.FormattedValue)
+                and isinstance(value.value, ast.Call)
+                and isinstance(value.value.func, ast.Name)
+                and len(value.value.args) == 1
+                and not value.value.keywords
+            ):
+                helper = functions.get(value.value.func.id)
+                if helper is None:
+                    return None
+                if verify_placeholders:
+                    _escape_function(helper, cache)
+                pieces.append(" x ")
+                continue
+            return None
+        text = "".join(pieces)
+    else:
+        return None
+    if ";" in text or "--" in text or "/*" in text:
+        return None
+    words = text.strip().split()
+    return words[0].upper() if words else None
+
+
+def _audit_execute_sinks(
+    tree: ast.Module,
+    functions: dict[str, ast.FunctionDef],
+    proven_ids: set[int],
+) -> str:
+    cache: dict[int, tuple[str, str]] = {}
+    audited = 0
+    for node in ast.walk(tree):
+        if not isinstance(node, ast.Call) or not isinstance(node.func, ast.Attribute):
+            continue
+        attribute = node.func.attr
+        if attribute not in {"execute", "executemany", "executescript"}:
+            continue
+        if id(node) in proven_ids:
+            audited += 1
+            continue
+        if attribute != "execute":
+            raise _Unsupported(f"unproven_execute_sink:{attribute}:line:{node.lineno}")
+        if not node.args:
+            raise _Unsupported(f"unproven_execute_sink:no_sql:line:{node.lineno}")
+        keyword = _sql_leading_keyword(node.args[0], functions, cache)
+        if keyword is None:
+            raise _Unsupported(f"unproven_execute_sink:unknown_sql:line:{node.lineno}")
+        if keyword not in _READONLY_SQL:
+            raise _Unsupported(f"unproven_execute_sink:{keyword}:line:{node.lineno}")
+        audited += 1
+    return f"all {audited} execute sink(s) audited: only proven DDL loops or read-only SQL"
+
+
+def _split_write_functions(
+    functions: dict[str, ast.FunctionDef],
+) -> frozenset[str]:
+    cache: dict[int, tuple[str, str]] = {}
+    writes: set[str] = set()
+    for name, function in functions.items():
+        for node in ast.walk(function):
+            if not (
+                isinstance(node, ast.Call)
+                and isinstance(node.func, ast.Attribute)
+                and node.func.attr in {"execute", "executemany", "executescript"}
+                and node.args
+            ):
+                continue
+            keyword = _sql_leading_keyword(
+                node.args[0], functions, cache, verify_placeholders=False
+            )
+            if keyword in _WRITE_SQL:
+                writes.add(name)
+                break
+    return frozenset(writes)
+
+
+def _verify_execute_authority(
+    main: ast.FunctionDef,
+    args_param: str,
+    drop_info: dict[str, Any],
+    drop_call: ast.Call,
+) -> str:
+    execute_assign = None
+    for node in ast.walk(main):
+        if (
+            isinstance(node, ast.Assign)
+            and len(node.targets) == 1
+            and isinstance(node.targets[0], ast.Name)
+            and node.targets[0].id == "execute"
+        ):
+            execute_assign = node
+    if execute_assign is None:
+        raise _Unsupported("execute_assignment_missing")
+    if _binding_nodes(main, "execute") != [execute_assign]:
+        raise _Unsupported("execute_rebound")
+    value = execute_assign.value
+    if not (
+        isinstance(value, ast.Call)
+        and isinstance(value.func, ast.Name)
+        and value.func.id == "bool"
+        and len(value.args) == 1
+        and not value.keywords
+    ):
+        raise _Unsupported("execute_source_not_bool")
+    inner = value.args[0]
+    if not (
+        isinstance(inner, ast.Attribute)
+        and inner.attr == "yes"
+        and isinstance(inner.value, ast.Name)
+        and inner.value.id == args_param
+    ):
+        raise _Unsupported("execute_source_not_args_yes")
+    keywords = {keyword.arg: keyword.value for keyword in drop_call.keywords if keyword.arg}
+    supplied = keywords.get("execute")
+    if not (isinstance(supplied, ast.Name) and supplied.id == "execute"):
+        raise _Unsupported("drop_execute_argument_not_bool_args_yes")
+    if drop_call.lineno <= execute_assign.lineno:
+        raise _Unsupported("drop_execute_argument_before_assignment")
+    drop_function = drop_info["function"]
+    execute_param = drop_info["execute_param"]
+    if not execute_param:
+        raise _Unsupported("drop_execute_parameter_missing")
+    if _binding_nodes(drop_function, execute_param):
+        raise _Unsupported(f"drop_execute_parameter_rebound:{drop_function.name}")
+    return (
+        f"main: execute=bool({args_param}.yes) bound once and passed unchanged as "
+        f"drop_tables(execute=execute); {drop_function.name} never rebinds {execute_param}"
+    )
+
+
 def _target_for(operation: str, suffix: str) -> dict[str, Any]:
     if operation == "drop_index":
         return {
@@ -1661,7 +2204,7 @@ def _prove(switch_file: Path) -> tuple[list[dict[str, Any]], Path]:
     suffix = _module_constant(split_module, "PARKED_SUFFIX")
     _validate_suffix(suffix)
     _, _, states_evidence = _verify_states(split_module)
-    regex_evidence = _verify_identifier_regex(split_tree, split_module)
+    regex_evidence = _verify_config_table_guard(split_module, split_functions)
     switched_evidence = _verify_inventory_method(
         classes, "switched_tables", "tables", "SWITCH_SWITCHED", split_module
     )
@@ -1682,6 +2225,41 @@ def _prove(switch_file: Path) -> tuple[list[dict[str, Any]], Path]:
     main_info = _verify_main(switch_tree, namespace, functions, module, switch_file)
     authorized_line = str(main_info["authorized_line"])
     none_line = str(main_info["none_check_line"])
+    sibling_writes = _split_write_functions(split_functions)
+    for node in ast.walk(main_info["main"]):
+        if (
+            isinstance(node, ast.Call)
+            and isinstance(node.func, ast.Attribute)
+            and isinstance(node.func.value, ast.Name)
+            and node.func.value.id == namespace
+            and node.func.attr in sibling_writes
+        ):
+            raise _Unsupported(
+                f"sibling_write_entry_called:{node.func.attr}:line:{node.lineno}"
+            )
+    analyses: list[dict[str, Any]] = []
+    seen_kinds: set[str] = set()
+    for entry_function, entry_call in main_info["entry_calls"].values():
+        info = _analyze_entrypoint(entry_function, entry_call, functions)
+        kind = info["kind"]
+        if kind in seen_kinds:
+            raise _Unsupported(f"duplicate_entrypoint_kind:{kind}")
+        seen_kinds.add(kind)
+        analyses.append(info)
+    if seen_kinds != {"create", "drop"}:
+        raise _Unsupported(f"cold_entrypoint_kinds:{sorted(seen_kinds)}")
+    infos = {info["kind"]: info for info in analyses}
+    create_info = infos["create"]
+    create_call = main_info["entry_calls"][create_info["function"].name][1]
+    if any(keyword.arg == "execute" for keyword in create_call.keywords):
+        raise _Unsupported("create_entry_accepts_execute_keyword")
+    proven_sinks = {id(info["execute_call"]) for info in analyses}
+    sink_evidence = _audit_execute_sinks(switch_tree, functions, proven_sinks)
+    drop_info = infos["drop"]
+    drop_call = main_info["entry_calls"][drop_info["function"].name][1]
+    execute_evidence = _verify_execute_authority(
+        main_info["main"], main_info["args_param"], drop_info, drop_call
+    )
     shared_evidence = [
         loader_evidence,
         f"PARKED_SUFFIX={suffix!r} is a module literal suffix in {split_path.name}",
@@ -1693,16 +2271,15 @@ def _prove(switch_file: Path) -> tuple[list[dict[str, Any]], Path]:
         authorizer_evidence,
         inventory_evidence,
         "main: authorized at line " + authorized_line
-        + "; if authorized is None: return at line " + none_line,
+        + "; structured None guard at line " + none_line
+        + " dominates every entrypoint call",
+        sink_evidence,
+        execute_evidence,
     ]
     descriptors: list[dict[str, Any]] = []
-    seen_kinds: set[str] = set()
-    for entry_function, entry_call in main_info["entry_calls"].values():
-        info = _analyze_entrypoint(entry_function, entry_call, functions)
+    for info in analyses:
+        entry_function = info["function"]
         kind = info["kind"]
-        if kind in seen_kinds:
-            raise _Unsupported(f"duplicate_entrypoint_kind:{kind}")
-        seen_kinds.add(kind)
         context = {
             "functions": functions,
             "namespace": namespace,
@@ -1739,7 +2316,7 @@ def _prove(switch_file: Path) -> tuple[list[dict[str, Any]], Path]:
                         "manifest_required": "switched_tables",
                         "manifest_present": "manifest['tables']",
                         "manifest_allowed": "config.tables",
-                        "none_rejection_dominates": True,
+                        "none_rejection_dominates": main_info["none_dominates"],
                         "authorized_variable_line": main_info["authorized_line"],
                         "none_check_line": main_info["none_check_line"],
                         "entrypoint": entry_function.name,
