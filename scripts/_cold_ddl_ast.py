@@ -53,7 +53,7 @@ from __future__ import annotations
 
 import ast
 import re
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any
 
@@ -456,6 +456,7 @@ def _verify_standard_path_names(tree: ast.Module, expr: ast.expr) -> None:
     ]
     if path_local != ["Path"]:
         raise _Unsupported("path_import_alias")
+    _verify_path_binding_origins(tree)
     for guarded in ("SPLIT_SCRIPT", "PROJECT_ROOT"):
         for node in ast.walk(tree):
             if isinstance(node, (ast.Import, ast.ImportFrom)):
@@ -543,238 +544,1129 @@ def _verify_standard_path_names(tree: ast.Module, expr: ast.expr) -> None:
             raise _Unsupported("sys_modules_method_mutation")
 
 
+# --------------------------------------------------------------------------- #
+# Privileged resource ownership: BindingInventory-backed bounded value origins
+# --------------------------------------------------------------------------- #
+# The loader proof must know which expressions can reach the module namespace,
+# the sys.modules registry or the importlib primitives.  A name is not an
+# identity: class fields, container elements, loop targets, annotated fields,
+# parameters and function returns can all carry the same object.  The bounded
+# lattice below only grants "plain data" to positively-proven fresh literals and
+# local data objects; every unresolved call/field/subscript/return stays
+# "unknown" and is never treated as plain data for a privileged write.
+_PRIVILEGED_KINDS = frozenset(
+    {
+        "privileged",
+        "sys_module",
+        "importlib_module",
+        "importlib_util",
+        "registry",
+        "namespace",
+        "self_module",
+    }
+)
+_RESOURCE_MUTATING_METHODS = frozenset(
+    {
+        "__delitem__",
+        "__setattr__",
+        "__setitem__",
+        "add",
+        "append",
+        "clear",
+        "discard",
+        "extend",
+        "insert",
+        "pop",
+        "popitem",
+        "remove",
+        "reverse",
+        "setdefault",
+        "sort",
+        "update",
+    }
+)
+_RESOURCE_REFLECTION_BUILTINS = frozenset({"getattr", "globals", "locals", "vars"})
+_RESOURCE_DYNAMIC_BUILTINS = frozenset({"__import__", "compile", "eval", "exec"})
+_RESOURCE_BUILTIN_NAMES = frozenset(
+    {
+        "__import__",
+        "bool",
+        "compile",
+        "delattr",
+        "dict",
+        "eval",
+        "exec",
+        "frozenset",
+        "getattr",
+        "globals",
+        "hasattr",
+        "int",
+        "isinstance",
+        "iter",
+        "len",
+        "list",
+        "locals",
+        "repr",
+        "reversed",
+        "set",
+        "setattr",
+        "sorted",
+        "str",
+        "tuple",
+        "vars",
+        "zip",
+        "enumerate",
+    }
+)
+_UNPROVEN_RESOURCE_REASONS = frozenset(
+    {
+        "dynamic_execution",
+        "dynamic_import",
+        "fast_locals_not_rebinding",
+        "import_star",
+        "nonlocal_unresolved",
+        "type_parameter_unresolved",
+        "unproven_object_namespace",
+    }
+)
+_ORIGIN_CONTAINER_BUILTINS = frozenset(
+    {"dict", "frozenset", "list", "reversed", "set", "sorted", "tuple"}
+)
+
+
+@dataclass(frozen=True)
+class _Origin:
+    """Bounded value origin; unknown is never a plain-data default."""
+
+    kind: str = "unknown"
+    text: str | None = None
+    fields: tuple[tuple[str, _Origin], ...] = ()
+    elems: tuple[_Origin, ...] = ()
+    items: tuple[tuple[str, _Origin], ...] = ()
+    index: int = -1
+
+
+_ORIGIN_UNKNOWN = _Origin()
+_ORIGIN_PLAIN = _Origin("plain")
+_ORIGIN_PRIVILEGED = _Origin("privileged")
+_ORIGIN_ENTRY = _Origin("entry")
+_ORIGIN_REGISTRY = _Origin("registry")
+_ORIGIN_SELF_MODULE = _Origin("self_module")
+_ORIGIN_NAMESPACE = _Origin("namespace")
+_ORIGIN_SYS_MODULE = _Origin("sys_module")
+_ORIGIN_IMPORTLIB_MODULE = _Origin("importlib_module")
+_ORIGIN_IMPORTLIB_UTIL = _Origin("importlib_util")
+_ORIGIN_FRESH_OBJECT = _Origin("fresh_object")
+_ORIGIN_MODULE_OBJECT = _Origin("module_object")
+_POSITIVE_WRITE_KINDS = frozenset({"plain", "container", "mapping", "fresh_object"})
+
+
+def _origin_plain(text: str | None = None) -> _Origin:
+    return _Origin("plain", text=text) if text is not None else _ORIGIN_PLAIN
+
+
+def _origin_object(fields: tuple[tuple[str, _Origin], ...] = ()) -> _Origin:
+    merged: dict[str, _Origin] = {}
+    for key, value in fields:
+        merged[key] = _origin_join(merged[key], value) if key in merged else value
+    return _Origin("fresh_object", fields=tuple(sorted(merged.items())))
+
+
+def _origin_container(elems: tuple[_Origin, ...] | list[_Origin]) -> _Origin:
+    return _Origin("container", elems=tuple(elems))
+
+
+def _origin_mapping(
+    items: dict[str, _Origin] | tuple[tuple[str, _Origin], ...],
+) -> _Origin:
+    return _Origin("mapping", items=tuple(sorted(dict(items).items())))
+
+
+def _origin_module_object() -> _Origin:
+    return _ORIGIN_MODULE_OBJECT
+
+
+def _origin_builtin(name: str) -> _Origin:
+    return _Origin("builtin", text=name)
+
+
+def _origin_param(index: int) -> _Origin:
+    return _Origin("param", index=index)
+
+
+def _origin_is_privileged(origin: _Origin) -> bool:
+    return origin.kind in _PRIVILEGED_KINDS
+
+
+def _origin_has_privilege(origin: _Origin) -> bool:
+    if _origin_is_privileged(origin):
+        return True
+    if origin.kind == "fresh_object":
+        return any(_origin_has_privilege(value) for _, value in origin.fields)
+    if origin.kind == "container":
+        return any(_origin_has_privilege(item) for item in origin.elems)
+    if origin.kind == "mapping":
+        return any(_origin_has_privilege(value) for _, value in origin.items)
+    return False
+
+
+def _origin_join_all(origins: list[_Origin]) -> _Origin:
+    if not origins:
+        return _ORIGIN_UNKNOWN
+    result = origins[0]
+    for origin in origins[1:]:
+        result = _origin_join(result, origin)
+    return result
+
+
+def _origin_join(left: _Origin, right: _Origin) -> _Origin:
+    """Conservative join: privilege never decays into plain data."""
+    if left == right:
+        return left
+    if left.kind == "unknown":
+        if _origin_is_privileged(right) or right.kind == "entry":
+            return right
+        return _ORIGIN_UNKNOWN
+    if right.kind == "unknown":
+        if _origin_is_privileged(left) or left.kind == "entry":
+            return left
+        return _ORIGIN_UNKNOWN
+    if _origin_is_privileged(left) or _origin_is_privileged(right):
+        return _ORIGIN_PRIVILEGED
+    if left.kind == "fresh_object" and right.kind == "fresh_object":
+        return _origin_object(left.fields + right.fields)
+    if left.kind == "container" and right.kind == "container":
+        if len(left.elems) == len(right.elems):
+            return _origin_container(
+                [
+                    _origin_join(a, b)
+                    for a, b in zip(left.elems, right.elems, strict=True)
+                ]
+            )
+        uniform = _origin_join_all(list(left.elems) + list(right.elems))
+        size = max(len(left.elems), len(right.elems))
+        return _origin_container([uniform] * size)
+    if left.kind == "mapping" and right.kind == "mapping":
+        items = dict(left.items)
+        for key, value in right.items:
+            items[key] = _origin_join(items[key], value) if key in items else value
+        return _origin_mapping(items)
+    if "entry" in (left.kind, right.kind):
+        return _ORIGIN_ENTRY
+    return _ORIGIN_UNKNOWN
+
+
+def _origin_field(origin: _Origin, name: str) -> _Origin:
+    if origin.kind == "fresh_object":
+        for key, value in origin.fields:
+            if key == name:
+                return value
+        return _ORIGIN_UNKNOWN
+    if origin.kind in {"entry", "self_module"} and name == "__dict__":
+        return _ORIGIN_PRIVILEGED
+    return _ORIGIN_UNKNOWN
+
+
+def _origin_element(origin: _Origin, index: int) -> _Origin:
+    if origin.kind == "container" and -len(origin.elems) <= index < len(origin.elems):
+        return origin.elems[index]
+    if origin.kind == "container":
+        return _origin_join_all(list(origin.elems))
+    return _ORIGIN_UNKNOWN
+
+
+def _origin_iteration(origin: _Origin) -> _Origin:
+    if origin.kind == "container":
+        return _origin_join_all(list(origin.elems))
+    if origin.kind == "mapping":
+        return _origin_join_all([value for _, value in origin.items])
+    return _ORIGIN_UNKNOWN
+
+
+def _origin_mapping_get(origin: _Origin, key: _Origin) -> _Origin:
+    if origin.kind != "mapping":
+        return _ORIGIN_UNKNOWN
+    if key.kind == "plain" and key.text is not None:
+        for name, value in origin.items:
+            if name == key.text:
+                return value
+        return _ORIGIN_UNKNOWN
+    return _origin_join_all([value for _, value in origin.items])
+
+
+def _origin_substitute(origin: _Origin, roles: dict[int, _Origin]) -> _Origin:
+    if origin.kind == "param":
+        return roles.get(origin.index, _ORIGIN_UNKNOWN)
+    if origin.kind == "fresh_object":
+        return _origin_object(
+            tuple((key, _origin_substitute(value, roles)) for key, value in origin.fields)
+        )
+    if origin.kind == "container":
+        return _origin_container(
+            [_origin_substitute(item, roles) for item in origin.elems]
+        )
+    if origin.kind == "mapping":
+        return _origin_mapping(
+            tuple((key, _origin_substitute(value, roles)) for key, value in origin.items)
+        )
+    return origin
+
+
+@dataclass
+class _OriginContext:
+    env: dict[str, _Origin] = field(default_factory=dict)
+    owner: str | None = None
+    audit: bool = False
+    returns: list[_Origin] = field(default_factory=list)
+    calls: list[tuple[str, tuple[_Origin, ...], dict[str, _Origin]]] = field(
+        default_factory=list
+    )
+
+
+def _resource_merge_env(
+    base: dict[str, _Origin], other: dict[str, _Origin]
+) -> dict[str, _Origin]:
+    merged: dict[str, _Origin] = {}
+    for name in set(base) | set(other):
+        left = base.get(name, _ORIGIN_UNKNOWN)
+        right = other.get(name, _ORIGIN_UNKNOWN)
+        merged[name] = _origin_join(left, right)
+    return merged
+
+
+class _ResourceOrigins:
+    """Positive ownership of module/registry resources inside one script tree."""
+
+    def __init__(
+        self,
+        tree: ast.Module,
+        inventory: BindingInventory,
+        sys_name: str,
+        importlib_name: str,
+    ) -> None:
+        self.tree = tree
+        self.inventory = inventory
+        self.module_scope = inventory.module_scope_id
+        self.sys_name = sys_name
+        self.importlib_name = importlib_name
+        self.functions: dict[str, ast.FunctionDef] = {
+            node.name: node
+            for node in tree.body
+            if isinstance(node, ast.FunctionDef)
+        }
+        self.function_ids = {id(node) for node in self.functions.values()}
+        self.class_names: set[str] = {
+            node.name for node in tree.body if isinstance(node, ast.ClassDef)
+        }
+        self.class_fields: dict[str, tuple[tuple[str, _Origin], ...]] = {}
+        self.module_env: dict[str, _Origin] = {}
+        self.module_calls: list[tuple[str, tuple[_Origin, ...], dict[str, _Origin]]] = []
+        self.param_roles: dict[tuple[str, str], _Origin] = {}
+        self.summaries: dict[str, _Origin] = {
+            name: _ORIGIN_UNKNOWN for name in self.functions
+        }
+        self.allowed_sys_write: tuple[int, int] = (0, 0)
+
+    # -- shared inventory facts --------------------------------------------
+    def _audit_inventory_facts(self) -> None:
+        for fact in self.inventory.unproven():
+            if fact.reason in _UNPROVEN_RESOURCE_REASONS:
+                raise _Unsupported(f"loader_unproven_binding:{fact.reason}")
+        canonical_line = self.allowed_sys_write[0]
+        for mutation in self.inventory.mutations(native_only=True):
+            if mutation.kind in {"store", "delete"} and mutation.line != canonical_line:
+                raise _Unsupported(
+                    f"loader_privileged_native_mutation:line:{mutation.line}"
+                )
+
+    # -- expression evaluation ---------------------------------------------
+    def _resolve_name(self, name: str, ctx: _OriginContext) -> _Origin:
+        if name in ctx.env:
+            return ctx.env[name]
+        if name in self.module_env:
+            return self.module_env[name]
+        if name == self.sys_name:
+            return _ORIGIN_SYS_MODULE
+        if name == self.importlib_name:
+            return _ORIGIN_IMPORTLIB_MODULE
+        if name in _RESOURCE_BUILTIN_NAMES:
+            return _origin_builtin(name)
+        return _ORIGIN_UNKNOWN
+
+    def _eval(self, node: ast.expr | None, ctx: _OriginContext) -> _Origin:
+        if node is None:
+            return _ORIGIN_PLAIN
+        if isinstance(node, ast.Constant):
+            if isinstance(node.value, str):
+                return _origin_plain(node.value)
+            return _ORIGIN_PLAIN
+        if isinstance(node, ast.Name):
+            return self._resolve_name(node.id, ctx)
+        if isinstance(node, ast.Attribute):
+            return self._eval_attribute(node, ctx)
+        if isinstance(node, ast.Subscript):
+            return self._eval_subscript(node, ctx)
+        if isinstance(node, ast.Call):
+            return self._eval_call(node, ctx)
+        if isinstance(node, (ast.List, ast.Tuple, ast.Set)):
+            return _origin_container([self._eval(item, ctx) for item in node.elts])
+        if isinstance(node, ast.Dict):
+            items: dict[str, _Origin] = {}
+            for key, value in zip(node.keys, node.values, strict=True):
+                value_role = self._eval(value, ctx)
+                key_role = self._eval(key, ctx) if key is not None else None
+                if (
+                    key_role is not None
+                    and key_role.kind == "plain"
+                    and key_role.text is not None
+                ):
+                    items[key_role.text] = value_role
+            return _origin_mapping(items)
+        if isinstance(node, ast.NamedExpr):
+            value_role = self._eval(node.value, ctx)
+            self._bind_target(node.target, value_role, ctx)
+            return value_role
+        if isinstance(node, ast.BoolOp):
+            return _origin_join_all([self._eval(value, ctx) for value in node.values])
+        if isinstance(node, ast.IfExp):
+            self._eval(node.test, ctx)
+            return _origin_join(
+                self._eval(node.body, ctx), self._eval(node.orelse, ctx)
+            )
+        if isinstance(node, ast.Starred):
+            return self._eval(node.value, ctx)
+        if isinstance(node, (ast.Await, ast.Yield, ast.YieldFrom)):
+            return self._eval(node.value, ctx)
+        if isinstance(node, ast.Lambda):
+            return _ORIGIN_FRESH_OBJECT
+        if isinstance(node, ast.ListComp):
+            return self._eval_comprehension(node, ctx)
+        if isinstance(node, (ast.SetComp, ast.GeneratorExp)):
+            return self._eval_comprehension(node, ctx)
+        if isinstance(node, ast.DictComp):
+            return self._eval_comprehension(node, ctx)
+        if isinstance(node, (ast.JoinedStr, ast.Compare, ast.UnaryOp, ast.BinOp)):
+            for child in ast.iter_child_nodes(node):
+                if isinstance(child, ast.expr):
+                    self._eval(child, ctx)
+            return _ORIGIN_PLAIN
+        return _ORIGIN_UNKNOWN
+
+    def _eval_attribute(self, node: ast.Attribute, ctx: _OriginContext) -> _Origin:
+        base = self._eval(node.value, ctx)
+        if base.kind == "sys_module":
+            if node.attr == "modules":
+                return _ORIGIN_REGISTRY
+            return _ORIGIN_PLAIN if node.attr == "path" else _ORIGIN_UNKNOWN
+        if base.kind == "importlib_module":
+            if node.attr == "util":
+                return _ORIGIN_IMPORTLIB_UTIL
+            return _ORIGIN_UNKNOWN
+        if base.kind in {"self_module", "namespace"}:
+            if node.attr == "__dict__":
+                return _ORIGIN_PRIVILEGED
+            return self.module_env.get(node.attr, _ORIGIN_UNKNOWN)
+        return _origin_field(base, node.attr)
+
+    def _registry_key(self, key: _Origin) -> _Origin:
+        if key.kind == "plain" and key.text is not None:
+            return _ORIGIN_SELF_MODULE if key.text == "__name__" else _ORIGIN_ENTRY
+        return _ORIGIN_PRIVILEGED
+
+    def _eval_subscript(self, node: ast.Subscript, ctx: _OriginContext) -> _Origin:
+        base = self._eval(node.value, ctx)
+        key = self._eval(node.slice, ctx)
+        if base.kind == "registry":
+            return self._registry_key(key)
+        if base.kind in {"self_module", "namespace"}:
+            if key.kind == "plain" and key.text is not None:
+                return self.module_env.get(key.text, _ORIGIN_UNKNOWN)
+            return _ORIGIN_UNKNOWN
+        if base.kind == "mapping":
+            return _origin_mapping_get(base, key)
+        if base.kind == "container":
+            literal = self._literal_value(node.slice)
+            if isinstance(literal, int):
+                return _origin_element(base, literal)
+            return _origin_iteration(base)
+        return _ORIGIN_UNKNOWN
+
+    @staticmethod
+    def _literal_value(node: ast.expr) -> str | int | None:
+        if isinstance(node, ast.Constant) and isinstance(node.value, (str, int)):
+            return node.value
+        return None
+
+    def _builtin_result(self, name: str, args: list[_Origin]) -> _Origin:
+        if name in {"globals", "locals", "vars"}:
+            return _ORIGIN_UNKNOWN
+        if name in {"getattr", "hasattr", "repr", "len", "int", "bool", "str", "iter"}:
+            return _ORIGIN_PLAIN
+        if name == "dict":
+            items: dict[str, _Origin] = {}
+            for arg in args:
+                if arg.kind == "mapping":
+                    for key, value in arg.items:
+                        items[key] = value
+            return _origin_mapping(items)
+        if name in _ORIGIN_CONTAINER_BUILTINS:
+            elems: list[_Origin] = []
+            for arg in args:
+                if arg.kind == "container":
+                    elems.extend(arg.elems)
+                else:
+                    elems.append(arg)
+            return _origin_container(elems)
+        return _ORIGIN_UNKNOWN
+
+    def _call_bindings(
+        self,
+        callee: str,
+        positional: list[_Origin],
+        keywords: dict[str, _Origin],
+    ) -> dict[int, _Origin]:
+        params = _argument_names(self.functions[callee])
+        roles: dict[int, _Origin] = {}
+        for index, role in enumerate(positional):
+            if index < len(params):
+                roles[index] = role
+        for name, role in keywords.items():
+            if name in params:
+                roles[params.index(name)] = role
+        return roles
+
+    def _eval_call(self, node: ast.Call, ctx: _OriginContext) -> _Origin:
+        func = node.func
+        positional = [self._eval(arg, ctx) for arg in node.args]
+        keywords = {
+            keyword.arg: self._eval(keyword.value, ctx)
+            for keyword in node.keywords
+            if keyword.arg is not None
+        }
+        starred = any(isinstance(arg, ast.Starred) for arg in node.args) or any(
+            keyword.arg is None for keyword in node.keywords
+        )
+        escaped = any(_origin_has_privilege(role) for role in positional) or any(
+            _origin_has_privilege(role) for role in keywords.values()
+        )
+        if isinstance(func, ast.Name):
+            role = self._resolve_name(func.id, ctx)
+            if role.kind == "builtin":
+                name = role.text or ""
+                if name in {"setattr", "delattr"}:
+                    raise _Unsupported("loader_builtin_setter_alias")
+                if name in _RESOURCE_DYNAMIC_BUILTINS:
+                    raise _Unsupported(f"dynamic_execution:{name}")
+                if (
+                    ctx.audit
+                    and name in _RESOURCE_REFLECTION_BUILTINS
+                    and positional
+                    and (
+                        _origin_is_privileged(positional[0])
+                        or positional[0].kind == "entry"
+                    )
+                ):
+                    raise _Unsupported("loader_dynamic_member_address")
+                if ctx.audit and name not in _PURE_BUILTINS and escaped:
+                    raise _Unsupported("loader_privileged_arg_escape")
+                if name in {"globals", "locals", "vars"} and not positional:
+                    return _ORIGIN_NAMESPACE if ctx.owner is None else _ORIGIN_UNKNOWN
+                return self._builtin_result(name, positional)
+            if func.id in self.functions:
+                if ctx.audit and starred and escaped:
+                    raise _Unsupported("loader_privileged_arg_escape")
+                if starred:
+                    return _ORIGIN_UNKNOWN
+                return _origin_substitute(
+                    self.summaries.get(func.id, _ORIGIN_UNKNOWN),
+                    self._call_bindings(func.id, positional, keywords),
+                )
+            if func.id in self.class_names:
+                return self.module_env.get(func.id, role)
+            if ctx.audit and escaped:
+                raise _Unsupported("loader_privileged_arg_escape")
+            return _ORIGIN_UNKNOWN
+        if isinstance(func, ast.Attribute):
+            base = self._eval(func.value, ctx)
+            return self._attribute_call(base, func.attr, positional, keywords, ctx)
+        if ctx.audit and escaped:
+            raise _Unsupported("loader_privileged_arg_escape")
+        self._eval(func, ctx)
+        return _ORIGIN_UNKNOWN
+
+    def _audit_receiver(self, base: _Origin, method: str) -> None:
+        if method not in _RESOURCE_MUTATING_METHODS:
+            return
+        if base.kind == "entry" or _origin_is_privileged(base):
+            raise _Unsupported(f"loader_privileged_member_write:{method}")
+        if base.kind not in _POSITIVE_WRITE_KINDS:
+            raise _Unsupported(f"loader_mutator_target_not_fresh:{base.kind}")
+
+    def _attribute_call(
+        self,
+        base: _Origin,
+        method: str,
+        positional: list[_Origin],
+        keywords: dict[str, _Origin],
+        ctx: _OriginContext,
+    ) -> _Origin:
+        escaped = any(_origin_has_privilege(role) for role in positional) or any(
+            _origin_has_privilege(role) for role in keywords.values()
+        )
+        if ctx.audit:
+            self._audit_receiver(base, method)
+            if escaped:
+                raise _Unsupported("loader_privileged_arg_escape")
+        if base.kind == "registry":
+            if method == "get" and positional:
+                return self._registry_key(positional[0])
+            if method == "copy":
+                return _ORIGIN_PRIVILEGED
+            return _ORIGIN_UNKNOWN
+        if base.kind == "importlib_util":
+            if method in {"spec_from_file_location", "module_from_spec"}:
+                return _origin_object()
+            return _ORIGIN_UNKNOWN
+        if base.kind == "mapping" and method == "get" and positional:
+            return _origin_mapping_get(base, positional[0])
+        return _ORIGIN_UNKNOWN
+
+    def _eval_comprehension(
+        self, node: ast.expr, ctx: _OriginContext
+    ) -> _Origin:
+        inner = _OriginContext(env=dict(ctx.env), owner=ctx.owner, audit=ctx.audit)
+        generators = getattr(node, "generators", [])
+        for generator in generators:
+            iter_role = self._eval(generator.iter, inner)
+            self._bind_target(generator.target, _origin_iteration(iter_role), inner)
+            for condition in generator.ifs:
+                self._eval(condition, inner)
+        if isinstance(node, ast.DictComp):
+            key_role = self._eval(node.key, inner)
+            value_role = self._eval(node.value, inner)
+            items: dict[str, _Origin] = {}
+            if key_role.kind == "plain" and key_role.text is not None:
+                items[key_role.text] = value_role
+            return _origin_mapping(items)
+        elt = getattr(node, "elt", None)
+        return _origin_container([self._eval(elt, inner)])
+
+    # -- binding ------------------------------------------------------------
+    def _bind_target(
+        self,
+        target: ast.expr,
+        role: _Origin,
+        ctx: _OriginContext,
+        *,
+        allow_canonical: bool = False,
+    ) -> None:
+        if isinstance(target, ast.Name):
+            ctx.env[target.id] = role
+            return
+        if isinstance(target, (ast.Tuple, ast.List)):
+            for index, item in enumerate(target.elts):
+                if isinstance(item, ast.Starred):
+                    self._bind_target(item.value, _ORIGIN_UNKNOWN, ctx)
+                else:
+                    self._bind_target(item, _origin_element(role, index), ctx)
+            return
+        if isinstance(target, ast.Starred):
+            self._bind_target(target.value, _ORIGIN_UNKNOWN, ctx)
+            return
+        if isinstance(target, ast.Attribute):
+            base_role = self._eval(target.value, ctx)
+            if ctx.audit and not allow_canonical:
+                self._audit_store(base_role, target)
+            if isinstance(target.value, ast.Name):
+                holder = ctx.env.get(
+                    target.value.id,
+                    self.module_env.get(target.value.id, _ORIGIN_UNKNOWN),
+                )
+                if holder.kind == "object":
+                    ctx.env[target.value.id] = _origin_object(
+                        holder.fields + ((target.attr, role),)
+                    )
+                else:
+                    ctx.env[target.value.id] = _origin_object(((target.attr, role),))
+            return
+        if isinstance(target, ast.Subscript):
+            base_role = self._eval(target.value, ctx)
+            if ctx.audit and not allow_canonical:
+                self._audit_store(base_role, target)
+            literal = self._literal_value(target.slice)
+            if isinstance(target.value, ast.Name):
+                holder = ctx.env.get(
+                    target.value.id,
+                    self.module_env.get(target.value.id, _ORIGIN_UNKNOWN),
+                )
+                if holder.kind == "mapping" and isinstance(literal, str):
+                    items = dict(holder.items)
+                    items[literal] = role
+                    ctx.env[target.value.id] = _origin_mapping(items)
+                elif holder.kind == "container" and isinstance(literal, int):
+                    elems = list(holder.elems)
+                    if -len(elems) <= literal < len(elems):
+                        elems[literal] = role
+                        ctx.env[target.value.id] = _origin_container(elems)
+            return
+
+    def _audit_store(self, base_role: _Origin, target: ast.expr) -> None:
+        if base_role.kind == "entry" or _origin_is_privileged(base_role):
+            raise _Unsupported(
+                f"loader_privileged_member_write:line:{getattr(target, 'lineno', 0)}"
+            )
+        if base_role.kind not in _POSITIVE_WRITE_KINDS:
+            raise _Unsupported(
+                "loader_write_target_not_fresh:"
+                f"{base_role.kind}:line:{getattr(target, 'lineno', 0)}"
+            )
+
+    # -- statements ---------------------------------------------------------
+    def _is_canonical_store(self, node: ast.Assign) -> bool:
+        return (
+            (node.lineno, node.col_offset) == self.allowed_sys_write
+            and len(node.targets) == 1
+            and isinstance(node.targets[0], ast.Subscript)
+        )
+
+    def _walk_statements(self, statements: list[ast.stmt], ctx: _OriginContext) -> None:
+        for statement in statements:
+            self._walk_statement(statement, ctx)
+
+    def _walk_statement(self, node: ast.stmt, ctx: _OriginContext) -> None:
+        if isinstance(node, ast.Assign):
+            value_role = self._eval(node.value, ctx)
+            canonical = ctx.audit and self._is_canonical_store(node)
+            for target in node.targets:
+                self._bind_target(target, value_role, ctx, allow_canonical=canonical)
+            return
+        if isinstance(node, ast.AnnAssign):
+            value_role = self._eval(node.value, ctx)
+            self._bind_target(node.target, value_role, ctx)
+            return
+        if isinstance(node, ast.AugAssign):
+            value_role = self._eval(node.value, ctx)
+            if isinstance(node.target, ast.Name):
+                previous = self._resolve_name(node.target.id, ctx)
+                ctx.env[node.target.id] = _origin_join(previous, value_role)
+            elif isinstance(node.target, (ast.Attribute, ast.Subscript)):
+                base_role = self._eval(node.target.value, ctx)
+                if ctx.audit:
+                    self._audit_store(base_role, node.target.value)
+            return
+        if isinstance(node, (ast.For, ast.AsyncFor)):
+            iter_role = self._eval(node.iter, ctx)
+            before = dict(ctx.env)
+            self._bind_target(node.target, _origin_iteration(iter_role), ctx)
+            body_ctx = _OriginContext(env=dict(ctx.env), owner=ctx.owner, audit=ctx.audit)
+            self._walk_statements(node.body, body_ctx)
+            merged = _resource_merge_env(ctx.env, body_ctx.env)
+            orelse_ctx = _OriginContext(env=dict(merged), owner=ctx.owner, audit=ctx.audit)
+            self._walk_statements(node.orelse, orelse_ctx)
+            ctx.env = _resource_merge_env(before, orelse_ctx.env)
+            return
+        if isinstance(node, ast.While):
+            self._eval(node.test, ctx)
+            before = dict(ctx.env)
+            body_ctx = _OriginContext(env=dict(ctx.env), owner=ctx.owner, audit=ctx.audit)
+            self._walk_statements(node.body, body_ctx)
+            merged = _resource_merge_env(before, body_ctx.env)
+            orelse_ctx = _OriginContext(env=dict(merged), owner=ctx.owner, audit=ctx.audit)
+            self._walk_statements(node.orelse, orelse_ctx)
+            ctx.env = orelse_ctx.env
+            return
+        if isinstance(node, ast.If):
+            self._eval(node.test, ctx)
+            before = dict(ctx.env)
+            body_ctx = _OriginContext(env=dict(before), owner=ctx.owner, audit=ctx.audit)
+            self._walk_statements(node.body, body_ctx)
+            else_ctx = _OriginContext(env=dict(before), owner=ctx.owner, audit=ctx.audit)
+            self._walk_statements(node.orelse, else_ctx)
+            ctx.env = _resource_merge_env(body_ctx.env, else_ctx.env)
+            return
+        if isinstance(node, (ast.With, ast.AsyncWith)):
+            for item in node.items:
+                self._eval(item.context_expr, ctx)
+                if item.optional_vars is not None:
+                    self._bind_target(item.optional_vars, _ORIGIN_UNKNOWN, ctx)
+            self._walk_statements(node.body, ctx)
+            return
+        if isinstance(node, ast.Try) or (
+            hasattr(ast, "TryStar") and isinstance(node, ast.TryStar)
+        ):
+            before = dict(ctx.env)
+            body_ctx = _OriginContext(env=dict(before), owner=ctx.owner, audit=ctx.audit)
+            self._walk_statements(node.body, body_ctx)
+            merged = _resource_merge_env(before, body_ctx.env)
+            for handler in node.handlers:
+                handler_ctx = _OriginContext(
+                    env=dict(merged), owner=ctx.owner, audit=ctx.audit
+                )
+                if handler.name:
+                    handler_ctx.env[handler.name] = _ORIGIN_UNKNOWN
+                self._eval(handler.type, handler_ctx)
+                self._walk_statements(handler.body, handler_ctx)
+                merged = _resource_merge_env(merged, handler_ctx.env)
+            orelse_ctx = _OriginContext(env=dict(merged), owner=ctx.owner, audit=ctx.audit)
+            self._walk_statements(node.orelse, orelse_ctx)
+            self._walk_statements(node.finalbody, orelse_ctx)
+            ctx.env = orelse_ctx.env
+            return
+        if isinstance(node, ast.Match):
+            subject_role = self._eval(node.subject, ctx)
+            before = dict(ctx.env)
+            result = dict(before)
+            for case in node.cases:
+                case_ctx = _OriginContext(env=dict(before), owner=ctx.owner, audit=ctx.audit)
+                self._bind_pattern(case.pattern, subject_role, case_ctx)
+                self._eval(case.guard, case_ctx)
+                self._walk_statements(case.body, case_ctx)
+                result = _resource_merge_env(result, case_ctx.env)
+            ctx.env = result
+            return
+        if isinstance(node, ast.ClassDef):
+            self._visit_class(node, ctx)
+            return
+        if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef)):
+            ctx.env[node.name] = _ORIGIN_UNKNOWN
+            if ctx.audit and id(node) not in self.function_ids:
+                self._audit_nested_function(node)
+            return
+        if isinstance(node, ast.Return):
+            ctx.returns.append(self._eval(node.value, ctx))
+            return
+        if isinstance(node, (ast.Import, ast.ImportFrom)):
+            self._bind_import(node, ctx)
+            return
+        if isinstance(node, ast.Delete):
+            for target in node.targets:
+                if isinstance(target, (ast.Attribute, ast.Subscript)):
+                    base_role = self._eval(target.value, ctx)
+                    if ctx.audit:
+                        self._audit_store(base_role, target.value)
+                if isinstance(target, ast.Name):
+                    ctx.env[target.id] = _ORIGIN_UNKNOWN
+            return
+        if isinstance(node, ast.Expr):
+            self._eval(node.value, ctx)
+            return
+        if isinstance(node, ast.Raise):
+            self._eval(node.exc, ctx)
+            self._eval(node.cause, ctx)
+            return
+        if isinstance(node, ast.Assert):
+            self._eval(node.test, ctx)
+            self._eval(node.msg, ctx)
+            return
+        if isinstance(
+            node, (ast.Global, ast.Nonlocal, ast.Pass, ast.Break, ast.Continue)
+        ):
+            return
+        for child in ast.iter_child_nodes(node):
+            if isinstance(child, ast.stmt):
+                self._walk_statement(child, ctx)
+            elif isinstance(child, ast.expr):
+                self._eval(child, ctx)
+
+    def _bind_pattern(
+        self, pattern: ast.pattern, subject: _Origin, ctx: _OriginContext
+    ) -> None:
+        if isinstance(pattern, ast.MatchAs):
+            if pattern.name is not None:
+                ctx.env[pattern.name] = subject
+            elif pattern.pattern is not None:
+                self._bind_pattern(pattern.pattern, subject, ctx)
+            return
+        if isinstance(pattern, ast.MatchStar):
+            if pattern.name is not None:
+                ctx.env[pattern.name] = _ORIGIN_UNKNOWN
+            return
+        if isinstance(pattern, ast.MatchMapping):
+            for key in pattern.keys:
+                self._eval(key, ctx)
+            for sub_pattern in pattern.patterns:
+                self._bind_pattern(sub_pattern, _ORIGIN_UNKNOWN, ctx)
+            if pattern.rest is not None:
+                ctx.env[pattern.rest] = _ORIGIN_UNKNOWN
+            return
+        if isinstance(pattern, ast.MatchSequence):
+            for index, sub_pattern in enumerate(pattern.patterns):
+                self._bind_pattern(sub_pattern, _origin_element(subject, index), ctx)
+            return
+        if isinstance(pattern, ast.MatchOr):
+            joined = _ORIGIN_UNKNOWN
+            for _sub_pattern in pattern.patterns:
+                joined = _origin_join(joined, subject)
+            for name in _pattern_names(pattern):
+                ctx.env[name] = joined
+            for sub_pattern in pattern.patterns:
+                self._bind_pattern(sub_pattern, subject, ctx)
+            return
+        if isinstance(pattern, ast.MatchValue):
+            self._eval(pattern.value, ctx)
+            return
+        if isinstance(pattern, ast.MatchClass):
+            for sub_pattern in pattern.patterns:
+                self._bind_pattern(sub_pattern, _ORIGIN_UNKNOWN, ctx)
+            for sub_pattern in pattern.kwd_patterns:
+                self._bind_pattern(sub_pattern, _ORIGIN_UNKNOWN, ctx)
+
+    def _bind_import(
+        self, node: ast.Import | ast.ImportFrom, ctx: _OriginContext
+    ) -> None:
+        if isinstance(node, ast.Import):
+            for alias in node.names:
+                local = alias.asname or alias.name.split(".")[0]
+                root = alias.name.split(".")[0]
+                if root == self.sys_name:
+                    ctx.env[local] = _ORIGIN_SYS_MODULE
+                elif root == self.importlib_name:
+                    ctx.env[local] = _ORIGIN_IMPORTLIB_MODULE
+                else:
+                    ctx.env[local] = _origin_module_object()
+            return
+        module = node.module or ""
+        root = module.split(".")[0]
+        for alias in node.names:
+            local = alias.asname or alias.name
+            if root in {self.sys_name, self.importlib_name}:
+                if alias.name == "modules":
+                    ctx.env[local] = _ORIGIN_REGISTRY
+                elif alias.name == "util":
+                    ctx.env[local] = _ORIGIN_IMPORTLIB_UTIL
+                else:
+                    ctx.env[local] = _ORIGIN_PRIVILEGED
+            elif module == "builtins" and alias.name in _RESOURCE_BUILTIN_NAMES:
+                ctx.env[local] = _origin_builtin(alias.name)
+            else:
+                ctx.env[local] = _ORIGIN_UNKNOWN
+
+    def _visit_class(self, node: ast.ClassDef, ctx: _OriginContext) -> None:
+        class_ctx = _OriginContext(env=dict(ctx.env), owner=node.name, audit=False)
+        self._walk_statements(node.body, class_ctx)
+        fields: dict[str, _Origin] = {}
+        for statement in node.body:
+            if isinstance(statement, ast.Assign):
+                for target in statement.targets:
+                    if isinstance(target, ast.Name):
+                        fields[target.id] = self._eval(statement.value, class_ctx)
+            elif isinstance(statement, ast.AnnAssign) and isinstance(
+                statement.target, ast.Name
+            ):
+                fields[statement.target.id] = self._eval(statement.value, class_ctx)
+        merged = _origin_object(tuple(fields.items()))
+        self.class_fields[node.name] = merged.fields
+        self.class_names.add(node.name)
+        ctx.env[node.name] = merged
+        if ctx.audit:
+            audit_ctx = _OriginContext(env=dict(ctx.env), owner=node.name, audit=True)
+            self._walk_statements(node.body, audit_ctx)
+
+    # -- function summaries / parameter provenance --------------------------
+    def _params(self, node: ast.FunctionDef) -> list[str]:
+        return _argument_names(node)
+
+    def _function_context(
+        self, node: ast.FunctionDef, *, markers: bool
+    ) -> _OriginContext:
+        ctx = _OriginContext(env=dict(self.module_env), owner=node.name, audit=False)
+        params = self._params(node)
+        for index, name in enumerate(params):
+            if markers:
+                ctx.env[name] = _origin_param(index)
+            else:
+                ctx.env[name] = self.param_roles.get((node.name, name), _ORIGIN_UNKNOWN)
+        if node.args.vararg is not None:
+            ctx.env[node.args.vararg.arg] = _ORIGIN_UNKNOWN
+        if node.args.kwarg is not None:
+            ctx.env[node.args.kwarg.arg] = _ORIGIN_UNKNOWN
+        return ctx
+
+    def _analyze_function(
+        self, node: ast.FunctionDef, *, markers: bool
+    ) -> tuple[_Origin, _OriginContext]:
+        ctx = self._function_context(node, markers=markers)
+        self._walk_statements(node.body, ctx)
+        summary = _origin_join_all(ctx.returns) if ctx.returns else _ORIGIN_PLAIN
+        return summary, ctx
+
+    def prepare(self) -> None:
+        module_ctx = _OriginContext(env={}, audit=False)
+        self._walk_statements(self.tree.body, module_ctx)
+        self.module_env = dict(module_ctx.env)
+        self.module_calls = []
+        self._collect_calls(self.tree.body, module_ctx, self.module_calls)
+        for _ in range(8):
+            previous_params = dict(self.param_roles)
+            previous_summaries = dict(self.summaries)
+            summaries: dict[str, _Origin] = {}
+            collected: list[tuple[str, tuple[_Origin, ...], dict[str, _Origin]]] = (
+                list(self.module_calls)
+            )
+            for name, node in self.functions.items():
+                summary, _ctx = self._analyze_function(node, markers=True)
+                summaries[name] = summary
+            self.summaries = summaries
+            for _name, node in self.functions.items():
+                ctx = self._function_context(node, markers=False)
+                self._walk_statements(node.body, ctx)
+                self._collect_calls(node.body, ctx, collected)
+            for callee, positional, keywords in collected:
+                params = self._params(self.functions[callee])
+                for index, role in enumerate(positional):
+                    if index < len(params):
+                        key = (callee, params[index])
+                        self.param_roles[key] = _origin_join(
+                            self.param_roles.get(key, _ORIGIN_UNKNOWN), role
+                        )
+                for keyword, role in keywords.items():
+                    if keyword in params:
+                        key = (callee, keyword)
+                        self.param_roles[key] = _origin_join(
+                            self.param_roles.get(key, _ORIGIN_UNKNOWN), role
+                        )
+            if self.param_roles == previous_params and summaries == previous_summaries:
+                break
+
+    def _collect_calls(
+        self,
+        statements: list[ast.stmt],
+        ctx: _OriginContext,
+        sink: list[tuple[str, tuple[_Origin, ...], dict[str, _Origin]]],
+    ) -> None:
+        for statement in statements:
+            for child in ast.walk(statement):
+                if isinstance(child, ast.Call) and isinstance(child.func, ast.Name):
+                    callee = child.func.id
+                    if callee not in self.functions:
+                        continue
+                    roles = tuple(self._eval(arg, ctx) for arg in child.args)
+                    keyword_roles = {
+                        keyword.arg: self._eval(keyword.value, ctx)
+                        for keyword in child.keywords
+                        if keyword.arg is not None
+                    }
+                    sink.append((callee, roles, keyword_roles))
+
+    def _audit_nested_function(self, node: ast.FunctionDef) -> None:
+        ctx = _OriginContext(env=dict(self.module_env), owner=node.name, audit=True)
+        for name in self._params(node):
+            ctx.env[name] = _ORIGIN_UNKNOWN
+        self._walk_statements(node.body, ctx)
+
+    def audit(self, allowed_sys_write: tuple[int, int]) -> None:
+        self.allowed_sys_write = allowed_sys_write
+        self._audit_inventory_facts()
+        module_ctx = _OriginContext(env=dict(self.module_env), audit=True)
+        self._walk_statements(self.tree.body, module_ctx)
+        for _name, node in self.functions.items():
+            ctx = self._function_context(node, markers=False)
+            ctx.audit = True
+            self._walk_statements(node.body, ctx)
+
+
+def _pattern_names(pattern: ast.pattern) -> set[str]:
+    names: set[str] = set()
+    for node in ast.walk(pattern):
+        name = getattr(node, "name", None)
+        if isinstance(name, str):
+            names.add(name)
+        rest = getattr(node, "rest", None)
+        if isinstance(rest, str):
+            names.add(rest)
+    return names
+
+
+def _verify_path_binding_origins(tree: ast.Module) -> None:
+    """SPLIT_SCRIPT/PROJECT_ROOT/Path/__file__ must keep literal binding origins."""
+    inventory = BindingInventory(tree)
+    module_scope = inventory.module_scope_id
+    for name in ("PROJECT_ROOT", "SPLIT_SCRIPT"):
+        events = inventory.bindings(name)
+        if not events:
+            raise _Unsupported(f"module_literal_binding_not_unique:{name}")
+        if len(events) != 1:
+            raise _Unsupported(f"module_literal_binding_rebound:{name}")
+        event = events[0]
+        if (
+            event.scope_id != module_scope
+            or event.kind != "assign"
+            or not event.simple_target
+            or not event.value_binding
+            or event.conditional
+            or event.unproven is not None
+        ):
+            raise _Unsupported(f"module_literal_binding_rebound:{name}")
+    path_events = inventory.bindings("Path")
+    if (
+        len(path_events) != 1
+        or path_events[0].scope_id != module_scope
+        or path_events[0].kind != "import_from"
+        or path_events[0].import_source != "pathlib"
+        or path_events[0].imported_name != "Path"
+        or path_events[0].conditional
+    ):
+        raise _Unsupported("path_import_origin_unproven")
+    if inventory.bindings("__file__"):
+        raise _Unsupported("path_free_name_rebound:__file__")
+
+
+def _verify_canonical_import_identity(
+    tree: ast.Module,
+    inventory: BindingInventory,
+    sys_name: str,
+    importlib_name: str,
+) -> None:
+    """The privileged names must be the unique real stdlib imports, no aliasing."""
+    module_scope = inventory.module_scope_id
+    for name, expected in ((sys_name, "sys"), (importlib_name, "importlib")):
+        events = inventory.bindings(name)
+        if len(events) != 1:
+            raise _Unsupported(f"loader_import_origin_not_unique:{name}")
+        event = events[0]
+        source = event.import_source or ""
+        if (
+            event.scope_id != module_scope
+            or event.syntactic_scope_id != module_scope
+            or event.kind != "import"
+            or source.split(".")[0] != expected
+            or event.conditional
+            or event.unproven is not None
+        ):
+            raise _Unsupported(f"loader_import_origin_unproven:{name}")
+    privileged_roots = {sys_name, importlib_name}
+    for node in ast.walk(tree):
+        if isinstance(node, ast.ImportFrom) and node.module:
+            root = node.module.split(".")[0]
+            if root in privileged_roots:
+                raise _Unsupported(
+                    f"loader_import_origin_from_import:{node.module}"
+                )
+            if node.module == "builtins" and any(
+                alias.name in {"setattr", "delattr"} for alias in node.names
+            ):
+                raise _Unsupported("loader_builtin_writer_import")
+
+
 def _audit_privileged_source_escapes(
     tree: ast.Module,
     sys_name: str,
     importlib_name: str,
     allowed_sys_write: tuple[int, int],
 ) -> None:
-    functions = {
-        node.name: node
-        for node in tree.body
-        if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef))
-    }
-    alias: dict[str, str] = {}
-    privileged: set[str] = {sys_name, importlib_name}
-    entries: set[str] = set()
-    fields: set[tuple[str, str]] = set()
-    selectors: set[tuple[str, str]] = set()
-    setters: set[str] = {"setattr", "delattr"}
-    params: dict[str, set[str]] = {}
+    """Reject any unproven route from a privileged resource to a write/call.
 
-    def resolve(name: str) -> str:
-        seen: set[str] = set()
-        while name in alias and name not in seen:
-            seen.add(name)
-            name = alias[name]
-        return name
-
-    def is_priv(expr: ast.expr, owner: str | None = None) -> bool:
-        if isinstance(expr, ast.Name):
-            name = resolve(expr.id)
-            if name in privileged or name in entries:
-                return True
-            return owner is not None and name in params.get(owner, set())
-        if isinstance(expr, ast.Attribute):
-            root = resolve(_root_of(expr.value))
-            if expr.attr == "modules" and root == sys_name:
-                return True
-            if expr.attr == "util" and root == importlib_name:
-                return True
-            if root is not None and (root, expr.attr) in fields:
-                return True
-            return is_priv(expr.value, owner)
-        if isinstance(expr, ast.Subscript):
-            if isinstance(expr.value, ast.Name):
-                key = expr.slice.value if isinstance(expr.slice, ast.Constant) and isinstance(expr.slice.value, str) else None
-                if (resolve(expr.value.id), key) in selectors if key is not None else False:
-                    return True
-            return is_priv(expr.value, owner)
-        if isinstance(expr, (ast.List, ast.Tuple, ast.Set)):
-            return any(is_priv(item, owner) for item in expr.elts)
-        if isinstance(expr, ast.Dict):
-            return any(is_priv(item, owner) for item in expr.values if item is not None)
-        return False
-
-    def _root_of(expr: ast.expr) -> str:
-        current: ast.expr = expr
-        while isinstance(current, (ast.Attribute, ast.Subscript)):
-            current = current.value
-        return current.id if isinstance(current, ast.Name) else ""
-
-    changed = True
-    while changed:
-        changed = False
-        for node in tree.body:
-            if not isinstance(node, ast.Assign):
-                continue
-            value = node.value
-            targets = node.targets
-            if (
-                len(targets) == 1
-                and isinstance(targets[0], (ast.Tuple, ast.List))
-                and isinstance(value, (ast.Tuple, ast.List))
-                and len(targets[0].elts) == len(value.elts)
-            ):
-                for target, item in zip(targets[0].elts, value.elts, strict=True):
-                    if isinstance(target, ast.Name) and is_priv(item) and target.id not in privileged:
-                        privileged.add(target.id)
-                        changed = True
-                    if isinstance(target, ast.Name) and isinstance(item, ast.Name) and item.id in setters:
-                        setters.add(target.id)
-            if len(targets) == 1 and isinstance(targets[0], ast.Name):
-                target = targets[0].id
-                if isinstance(value, ast.Name):
-                    alias[target] = value.id
-                    if value.id in setters:
-                        setters.add(target)
-                if isinstance(value, ast.Name) and resolve(value.id) in privileged and target not in privileged:
-                    privileged.add(target)
-                    changed = True
-                if isinstance(value, ast.Name) and resolve(value.id) in entries and target not in entries:
-                    entries.add(target)
-                    changed = True
-                if isinstance(value, ast.Dict):
-                    for key, item in zip(value.keys, value.values, strict=True):
-                        if (
-                            isinstance(key, ast.Constant)
-                            and isinstance(key.value, str)
-                            and item is not None
-                            and is_priv(item)
-                        ):
-                            selectors.add((target, key.value))
-                if isinstance(value, ast.Subscript) and isinstance(value.value, ast.Name):
-                    key = (
-                        value.slice.value
-                        if isinstance(value.slice, ast.Constant)
-                        and isinstance(value.slice.value, str)
-                        else None
-                    )
-                    if key is not None and (resolve(value.value.id), key) in selectors and target not in privileged:
-                        privileged.add(target)
-                        changed = True
-                if (
-                    isinstance(value, ast.Subscript)
-                    and isinstance(value.value, ast.Attribute)
-                    and value.value.attr == "modules"
-                    and _root_of(value.value.value) == sys_name
-                    and target not in entries
-                ):
-                    entries.add(target)
-                    changed = True
-            if (
-                len(targets) == 1
-                and isinstance(targets[0], ast.Attribute)
-                and isinstance(targets[0].value, ast.Name)
-                and is_priv(value)
-            ):
-                pair = (resolve(targets[0].value.id), targets[0].attr)
-                if pair not in fields:
-                    fields.add(pair)
-                    changed = True
-        for _function_name, function in functions.items():
-            for node in ast.walk(function):
-                if not (isinstance(node, ast.Call) and isinstance(node.func, ast.Name)):
-                    continue
-                callee = node.func.id
-                if callee not in functions:
-                    continue
-                callee_params = _positional_params(functions[callee]) + [
-                    argument.arg for argument in functions[callee].args.kwonlyargs
-                ]
-                for index, argument in enumerate(node.args):
-                    if (
-                        index < len(callee_params)
-                        and is_priv(argument)
-                        and callee_params[index] not in params.setdefault(callee, set())
-                    ):
-                        params.setdefault(callee, set()).add(callee_params[index])
-                        changed = True
-                for keyword in node.keywords:
-                    if (
-                        keyword.arg in callee_params
-                        and is_priv(keyword.value)
-                        and keyword.arg not in params.setdefault(callee, set())
-                    ):
-                        params.setdefault(callee, set()).add(keyword.arg)
-                        changed = True
-        for statement in tree.body:
-            for node in ast.walk(statement):
-                if not (isinstance(node, ast.Call) and isinstance(node.func, ast.Name)):
-                    continue
-                callee = node.func.id
-                if callee not in functions:
-                    continue
-                callee_params = _positional_params(functions[callee]) + [
-                    argument.arg for argument in functions[callee].args.kwonlyargs
-                ]
-                for index, argument in enumerate(node.args):
-                    if (
-                        index < len(callee_params)
-                        and is_priv(argument)
-                        and callee_params[index] not in params.setdefault(callee, set())
-                    ):
-                        params.setdefault(callee, set()).add(callee_params[index])
-                        changed = True
-                for keyword in node.keywords:
-                    if (
-                        keyword.arg in callee_params
-                        and is_priv(keyword.value)
-                        and keyword.arg not in params.setdefault(callee, set())
-                    ):
-                        params.setdefault(callee, set()).add(keyword.arg)
-                        changed = True
-
-    for node in ast.walk(tree):
-        if isinstance(node, ast.Call) and isinstance(node.func, ast.Name):
-            if node.func.id in setters:
-                raise _Unsupported("loader_builtin_setter_alias")
-            callee = node.func.id
-            if (
-                callee not in functions
-                and callee not in _PURE_BUILTINS
-                and (
-                    any(is_priv(argument) for argument in node.args)
-                    or any(is_priv(keyword.value) for keyword in node.keywords)
-                )
-            ):
-                raise _Unsupported("loader_privileged_arg_escape")
-            if callee == "getattr" and node.args and any(
-                isinstance(argument, ast.Constant)
-                and argument.value in {"__dict__", "__class__", "__mro__", "__bases__"}
-                for argument in node.args
-            ):
-                raise _Unsupported("loader_dynamic_member_address")
-        if isinstance(node, (ast.Assign, ast.AnnAssign, ast.AugAssign, ast.Delete)):
-            if (
-                isinstance(node, ast.Assign)
-                and len(node.targets) == 1
-                and (node.lineno, node.col_offset) == allowed_sys_write
-            ):
-                continue
-            targets = (
-                list(node.targets)
-                if isinstance(node, (ast.Assign, ast.Delete))
-                else [node.target]
-            )
-            for target in targets:
-                base = target.value if isinstance(target, (ast.Attribute, ast.Subscript)) else None
-                if base is not None and is_priv(base):
-                    raise _Unsupported("loader_privileged_member_write")
-    for function_name in params:
-        function = functions[function_name]
-        for node in ast.walk(function):
-            if not isinstance(node, (ast.Assign, ast.AnnAssign, ast.AugAssign, ast.Delete)):
-                continue
-            targets = (
-                list(node.targets)
-                if isinstance(node, (ast.Assign, ast.Delete))
-                else [node.target]
-            )
-            for target in targets:
-                base = target.value if isinstance(target, (ast.Attribute, ast.Subscript)) else None
-                if base is not None and is_priv(base, function_name):
-                    raise _Unsupported("loader_privileged_param_member_write")
+    Source facts come from the shared BindingInventory (canonical import
+    identity, unproven escapes, native namespace mutations); value ownership is
+    the bounded _ResourceOrigins lattice, so class fields, container elements,
+    loop targets, annotated fields, parameters and function returns keep their
+    privileged kind instead of decaying into ordinary data.
+    """
+    inventory = BindingInventory(tree)
+    _verify_canonical_import_identity(tree, inventory, sys_name, importlib_name)
+    origins = _ResourceOrigins(tree, inventory, sys_name, importlib_name)
+    origins.prepare()
+    origins.audit(allowed_sys_write)
 
 
 def _audit_loader_namespace_integrity(
@@ -798,6 +1690,9 @@ def _audit_loader_namespace_integrity(
     sys_name, importlib_name = sys_locals[0], importlib_locals[0]
     if sys_name != "sys" or importlib_name != "importlib":
         raise _Unsupported("loader_import_alias_unsupported")
+    _verify_canonical_import_identity(
+        tree, BindingInventory(tree), sys_name, importlib_name
+    )
     _audit_privileged_source_escapes(
         tree, sys_name, importlib_name, allowed_sys_write
     )

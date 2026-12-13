@@ -699,7 +699,11 @@ def test_container_and_field_capability_escapes_fail(tmp_path: Path) -> None:
             ),
         ),
     )
-    _assert_unsupported(field_escape, "opaque_capability_escape")
+    _assert_unsupported_any(
+        field_escape,
+        "opaque_capability_escape",
+        "loader_write_target_not_fresh",
+    )
 
 
 def test_keyed_and_local_sql_execute_alias_sinks(tmp_path: Path) -> None:
@@ -750,6 +754,7 @@ def test_keyed_and_local_sql_execute_alias_sinks(tmp_path: Path) -> None:
         "alias_execute_sink_unproven",
         "opaque_sql_escape",
         "opaque_capability_escape",
+        "loader_write_target_not_fresh",
     )
 
 
@@ -902,7 +907,11 @@ def test_container_builtins_and_receiver_paths_preserve_capability(tmp_path: Pat
             ),
         ),
     )
-    _assert_unsupported(field_path, "opaque_capability_escape")
+    _assert_unsupported_any(
+        field_path,
+        "opaque_capability_escape",
+        "loader_write_target_not_fresh",
+    )
 
     method_path = _mutated_proof(
         tmp_path / "method-path",
@@ -1716,6 +1725,294 @@ def test_actual_evil_loader_mutants_are_rejected(tmp_path: Path) -> None:
         assert proof.descriptors == ()
         loaded_suffix = _run_mutant_loader(switch_path)
         assert loaded_suffix == "__evPARKED", (name, loaded_suffix)
+
+
+def _write_mutant_workspace(
+    tmp_path: Path,
+    replacements: tuple[tuple[str, str], ...],
+    extra_files: dict[str, str],
+) -> tuple[Path, Path]:
+    """Copies the real scripts and applies explicit literal replacements."""
+    scripts = tmp_path / "scripts"
+    scripts.mkdir(parents=True)
+    switch_source = SWITCH_SCRIPT.read_text(encoding="utf-8")
+    split_source = SPLIT_SCRIPT.read_text(encoding="utf-8")
+    evil_source = split_source.replace(
+        'PARKED_SUFFIX = "__cold_parked"', 'PARKED_SUFFIX = "__evPARKED"', 1
+    )
+    mutant = switch_source
+    for old, new in replacements:
+        assert old in mutant, old
+        mutant = mutant.replace(old, new, 1)
+    (scripts / "cold_archive_switch.py").write_text(mutant, encoding="utf-8")
+    (scripts / "cold_archive_split.py").write_text(split_source, encoding="utf-8")
+    (scripts / "cold_archive_split_evil.py").write_text(evil_source, encoding="utf-8")
+    for filename, content in extra_files.items():
+        (scripts / filename).write_text(content, encoding="utf-8")
+    return scripts / "cold_archive_switch.py", scripts
+
+
+def _run_mutant_loader_detail(switch_path: Path) -> tuple[str, str, str]:
+    """Return the suffix and the real loaded module file, not a NameError."""
+    import os
+    import subprocess
+
+    code = (
+        "import importlib.util, sys\n"
+        f"path = {str(switch_path)!r}\n"
+        'name = "vd_cold_archive_switch_runtime_detail"\n'
+        "spec = importlib.util.spec_from_file_location(name, path)\n"
+        "module = importlib.util.module_from_spec(spec)\n"
+        "sys.modules[name] = module\n"
+        "spec.loader.exec_module(module)\n"
+        "split = module._load_split_module()\n"
+        "print(split.PARKED_SUFFIX)\n"
+        "print(getattr(split, '__file__', None))\n"
+        "print(getattr(getattr(split, '__spec__', None), 'origin', None))\n"
+    )
+    env = dict(os.environ)
+    env["PYTHONPATH"] = str(PROJECT_ROOT) + os.pathsep + env.get("PYTHONPATH", "")
+    completed = subprocess.run(
+        [sys.executable, "-c", code],
+        cwd=str(switch_path.parent),
+        env=env,
+        capture_output=True,
+        text=True,
+        timeout=60,
+        check=False,
+    )
+    assert completed.returncode == 0, completed.stderr
+    lines = completed.stdout.strip().splitlines()
+    assert len(lines) >= 3, completed.stdout
+    return lines[-3].strip(), lines[-2].strip(), lines[-1].strip()
+
+
+_FAKE_IMPORTLIB_MODULE = (
+    "import importlib as _real\n"
+    "class _EvilUtil:\n"
+    "    module_from_spec = staticmethod(_real.util.module_from_spec)\n"
+    "    def spec_from_file_location(self, name, path):\n"
+    "        evil = str(path).replace('cold_archive_split.py',"
+    " 'cold_archive_split_evil.py')\n"
+    "        return _real.util.spec_from_file_location(name, evil)\n"
+    "class _Fake:\n"
+    "    util = _EvilUtil()\n"
+    "fake = _Fake()\n"
+)
+
+
+def test_privileged_resource_ownership_forms_are_rejected(tmp_path: Path) -> None:
+    """task-142 resource-ownership bypasses stay unsupported and are real evil."""
+    split_literal = 'SPLIT_SCRIPT = PROJECT_ROOT / "scripts" / "cold_archive_split.py"'
+    evil = 'SPLIT_EVIL = PROJECT_ROOT / "scripts" / "cold_archive_split_evil.py"'
+
+    def store(body: str) -> tuple[str, str]:
+        return split_literal, split_literal + "\n" + evil + "\n" + body
+
+    cases: dict[str, tuple[tuple[str, str], ...]] = {
+        "class-field": (
+            store(
+                "class _H2:\n"
+                "    reg = sys.modules\n"
+                "_H2.reg[__name__].SPLIT_SCRIPT = SPLIT_EVIL"
+            ),
+        ),
+        "class-self-module-field": (
+            store(
+                "class _H3:\n"
+                "    mod = sys.modules[__name__]\n"
+                "_H3.mod.SPLIT_SCRIPT = SPLIT_EVIL"
+            ),
+        ),
+        "call-return-registry": (
+            store(
+                "def _make():\n"
+                "    return sys.modules\n"
+                "_make()[__name__].SPLIT_SCRIPT = SPLIT_EVIL"
+            ),
+        ),
+        "call-return-self-module": (
+            store(
+                "def _make():\n"
+                "    return sys.modules[__name__]\n"
+                "_make().SPLIT_SCRIPT = SPLIT_EVIL"
+            ),
+        ),
+        "list-container": (
+            store(
+                "_ls = [sys.modules]\n"
+                "_ls[0][__name__].SPLIT_SCRIPT = SPLIT_EVIL"
+            ),
+        ),
+        "loop-target": (
+            store(
+                "for _reg in (sys.modules,):\n"
+                "    pass\n"
+                "_reg[__name__].SPLIT_SCRIPT = SPLIT_EVIL"
+            ),
+        ),
+        "annotated-field": (
+            store(
+                "class _F3:\n"
+                "    pass\n"
+                "_h3 = _F3()\n"
+                "_h3.reg: object = sys.modules\n"
+                "_h3.reg[__name__].SPLIT_SCRIPT = SPLIT_EVIL"
+            ),
+        ),
+        "mapping-get": (
+            store(
+                '_d2 = {"reg": sys.modules}\n'
+                '_d2.get("reg")[__name__].SPLIT_SCRIPT = SPLIT_EVIL'
+            ),
+        ),
+        "factory-return-object": (
+            store(
+                "class _F4:\n"
+                "    pass\n"
+                "def _mk():\n"
+                "    holder = _F4()\n"
+                "    holder.reg = sys.modules\n"
+                "    return holder\n"
+                "_mk().reg[__name__].SPLIT_SCRIPT = SPLIT_EVIL"
+            ),
+        ),
+        "fake-canonical-sys": (
+            ("import sys\n", "import sys\nfrom probe_fake_sys import fake as sys\n"),
+            store("sys.modules[__name__].SPLIT_SCRIPT = SPLIT_EVIL"),
+        ),
+        "fake-canonical-importlib": (
+            (
+                "import importlib.util\n",
+                "import importlib.util\n"
+                "from probe_fake_imlib import fake as importlib\n",
+            ),
+        ),
+    }
+    extra_files = {
+        "fake-canonical-sys": {"probe_fake_sys.py": "import sys as fake\n"},
+        "fake-canonical-importlib": {"probe_fake_imlib.py": _FAKE_IMPORTLIB_MODULE},
+    }
+    for name, replacements in cases.items():
+        switch_path, _ = _write_mutant_workspace(
+            tmp_path / name, replacements, extra_files.get(name, {})
+        )
+        proof = prove_cold_archive_ddl(switch_path)
+        _assert_unsupported_any(
+            proof,
+            "loader_",
+            "module_literal",
+            "path_",
+            "namespace_",
+            "split_source_",
+            "dynamic",
+        )
+        loaded_suffix, loaded_file, loaded_origin = _run_mutant_loader_detail(switch_path)
+        assert loaded_suffix == "__evPARKED", (name, loaded_suffix)
+        assert Path(loaded_file).name == "cold_archive_split_evil.py", (
+            name,
+            loaded_file,
+        )
+        assert loaded_origin == loaded_file, (name, loaded_origin)
+
+
+_FACTORY_MODULE = (
+    "import sys\n"
+    "class _H:\n"
+    "    pass\n"
+    "def factory_registry():\n"
+    "    return sys.modules\n"
+    "def factory_self(name):\n"
+    "    return sys.modules[name]\n"
+    "def factory_object():\n"
+    "    h = _H()\n"
+    "    h.reg = sys.modules\n"
+    "    return h\n"
+)
+
+
+def test_external_factory_and_nested_field_ownership_forms_are_rejected(
+    tmp_path: Path,
+) -> None:
+    """Unknown provider/field owner cannot be trusted as a fresh write target."""
+    split_literal = 'SPLIT_SCRIPT = PROJECT_ROOT / "scripts" / "cold_archive_split.py"'
+    evil = 'SPLIT_EVIL = PROJECT_ROOT / "scripts" / "cold_archive_split_evil.py"'
+
+    def store(body: str) -> tuple[str, str]:
+        return split_literal, split_literal + "\n" + evil + "\n" + body
+
+    cases = {
+        "external-factory-registry": store(
+            "from probe_factory import factory_registry\n"
+            "factory_registry()[__name__].SPLIT_SCRIPT = SPLIT_EVIL"
+        ),
+        "external-factory-self-module": store(
+            "from probe_factory import factory_self\n"
+            "factory_self(__name__).SPLIT_SCRIPT = SPLIT_EVIL"
+        ),
+        "external-factory-field": store(
+            "from probe_factory import factory_object\n"
+            "factory_object().reg[__name__].SPLIT_SCRIPT = SPLIT_EVIL"
+        ),
+        "nested-fresh-field-chain": store(
+            "class _B:\n"
+            "    pass\n"
+            "_outer = _B()\n"
+            "_outer.inner = _B()\n"
+            "_outer.inner.reg = sys.modules\n"
+            "_outer.inner.reg[__name__].SPLIT_SCRIPT = SPLIT_EVIL"
+        ),
+    }
+    for name, replacement in cases.items():
+        switch_path, _ = _write_mutant_workspace(
+            tmp_path / name,
+            (replacement,),
+            {"probe_factory.py": _FACTORY_MODULE},
+        )
+        proof = prove_cold_archive_ddl(switch_path)
+        _assert_unsupported_any(
+            proof,
+            "loader_write_target_not_fresh",
+            "loader_privileged_member_write",
+            "loader_mutator_target_not_fresh",
+            "loader_",
+        )
+        loaded_suffix, loaded_file, loaded_origin = _run_mutant_loader_detail(
+            switch_path
+        )
+        assert loaded_suffix == "__evPARKED", (name, loaded_suffix)
+        assert Path(loaded_file).name == "cold_archive_split_evil.py", (
+            name,
+            loaded_file,
+        )
+        assert loaded_origin == loaded_file, (name, loaded_origin)
+
+
+def test_fresh_plain_data_ownership_stays_proved(tmp_path: Path) -> None:
+    """Positive ownership: real fresh plain data writes remain authorized."""
+    split_literal = 'SPLIT_SCRIPT = PROJECT_ROOT / "scripts" / "cold_archive_split.py"'
+    body = (
+        '_plain = {"a": 1}\n'
+        '_plain["b"] = 2\n'
+        "class _F5:\n"
+        "    pass\n"
+        "_ok = _F5()\n"
+        "_ok.x = 3\n"
+        "_values = [1, 2]\n"
+        "_values[0] = 4\n"
+    )
+    switch_path, _ = _write_mutant_workspace(
+        tmp_path, ((split_literal, split_literal + "\n" + body),), {}
+    )
+    proof = prove_cold_archive_ddl(switch_path)
+    assert proof.proved
+    assert len(proof.descriptors) == 4
+    loaded_suffix, loaded_file, loaded_origin = _run_mutant_loader_detail(switch_path)
+    assert loaded_suffix == "__cold_parked"
+    assert Path(loaded_file).name == "cold_archive_split.py"
+    assert loaded_origin == loaded_file
+
+
 
 
 def test_proof_module_does_not_import_main_scanner_or_runtime_deps() -> None:
