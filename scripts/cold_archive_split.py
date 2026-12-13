@@ -1310,8 +1310,22 @@ def main(argv: Sequence[str] | None = None) -> int:
         if not report.ok:
             logger.error("[drop] 冷库校验未通过，拒绝删物理表：\n%s", report.error_text())
             return EXIT_VERIFY_FAILED
+        # rows/hash 只证明包自洽；DROP 目标必须另受 switched_tables 授权约束。
+        expected_names = sorted(cold.table for cold in config.switched_tables())
+        expected = set(expected_names)
+        actual = set(manifest["tables"])
+        if actual != expected:
+            missing = sorted(expected - actual)
+            extra = sorted(actual - expected)
+            logger.error(
+                "[drop] 冷库包与当前清单 switched_tables 不一致（缺 %s / 多 %s），"
+                "拒绝删除任何物理表",
+                missing,
+                extra,
+            )
+            return EXIT_REFUSED
         try:
-            actions = drop_parked_tables(target, sorted(manifest["tables"]), manifest)
+            actions = drop_parked_tables(target, expected_names, manifest)
         except (RuntimeError, duckdb.Error) as error:
             logger.error("[drop] 失败（事务已回滚，物理表未删）：%s", error)
             return EXIT_ERROR

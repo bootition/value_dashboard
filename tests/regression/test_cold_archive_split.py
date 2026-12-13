@@ -30,6 +30,7 @@ from pathlib import Path
 
 import duckdb
 import pytest
+import yaml
 
 _REPO = Path(__file__).resolve().parents[2]
 _SCRIPT = _REPO / "scripts" / "cold_archive_split.py"
@@ -153,6 +154,40 @@ def _cold_tables(module):
             consumers=(_DATA_PACKAGE,),
         ),
     ]
+
+
+def _write_mini_config(tmp_path: Path, tables) -> Path:
+    """为两表迷你包写一份**精确匹配**的清单（默认 17 张清单不匹配它）。
+
+    ``--drop`` 的删除授权是 ``config.switched_tables()`` 与 manifest 表集合的
+    严格相等（防止一份合法 manifest 顺带扩大物理表删除范围）。本文件的迷你包
+    只有两张表，所以必须显式喂一份同样只有这两张的清单：这样“清单内的合法
+    subset 仍然可 DROP”才是被测路径，拿默认 17 张清单来跑会被授权门禁正确
+    拒绝（那条拒绝由 ``test_cold_archive_manifest_scope.py`` 守，不在这里取消）。
+    """
+    path = tmp_path / "cold_archive_mini.yaml"
+    path.write_text(
+        yaml.safe_dump(
+            {
+                "version": 1,
+                "source_cutoff": "2025-03-31",
+                "tables": [
+                    {
+                        "table": cold.table,
+                        "reason": cold.reason,
+                        "source_cutoff": cold.source_cutoff,
+                        "consumers": list(cold.consumers),
+                        "physical_switch": cold.physical_switch,
+                    }
+                    for cold in tables
+                ],
+            },
+            allow_unicode=True,
+            sort_keys=False,
+        ),
+        encoding="utf-8",
+    )
+    return path
 
 
 def _sha256_file(path: Path) -> str:
@@ -484,7 +519,17 @@ def test_drop_refuses_before_views_exist(cold, tmp_path: Path) -> None:
     """没有同名视图就删表 = 把数据删没了还没替代品，必须拒绝。"""
     module, _target, db_path = cold
     pkg = _export(cold, tmp_path)
-    code = module.main(["--drop", "--pkg", str(pkg), "--db", str(db_path), "--yes"])
+    config_path = _write_mini_config(tmp_path, _cold_tables(module))
+    code = module.main([
+        "--drop",
+        "--pkg",
+        str(pkg),
+        "--db",
+        str(db_path),
+        "--config",
+        str(config_path),
+        "--yes",
+    ])
     assert code == module.EXIT_ERROR
     assert _query(db_path, "SELECT COUNT(*) FROM csmar_fi_t1") == [(3,)]
 
@@ -507,7 +552,19 @@ def test_drop_removes_parked_table_and_keeps_view_working(cold, tmp_path: Path) 
     module, _target, db_path = cold
     pkg = _export(cold, tmp_path)
     assert module.main(["--views", "--pkg", str(pkg), "--db", str(db_path), "--yes"]) == module.EXIT_OK
-    code = module.main(["--drop", "--pkg", str(pkg), "--db", str(db_path), "--yes"])
+    # 迷你包只有两张表：显式传同样只有两张的清单，证明清单内的合法 subset 仍可 DROP
+    # （默认 17 张清单与包不匹配会被授权门禁拒绝，那是另一条被测试守住的正确拒绝）
+    config_path = _write_mini_config(tmp_path, _cold_tables(module))
+    code = module.main([
+        "--drop",
+        "--pkg",
+        str(pkg),
+        "--db",
+        str(db_path),
+        "--config",
+        str(config_path),
+        "--yes",
+    ])
     assert code == module.EXIT_OK
     remaining = {
         name for (name,) in _query(db_path, "SELECT table_name FROM information_schema.tables")
