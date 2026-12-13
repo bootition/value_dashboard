@@ -687,6 +687,68 @@ def _quoted_identifier_helpers(tree: ast.Module) -> dict[str, str]:
         quote = _is_quote_body(returns[0].value)
         if quote is not None:
             helpers[name] = f"identifier_quoted:{name}:wrap={quote}:replace(doubling same quote)"
+    if not helpers:
+        return helpers
+    roots = {name: name for name in helpers}
+    aliases: dict[str, str] = {}
+    changed = True
+    while changed:
+        changed = False
+        for node in ast.walk(tree):
+            targets: list[ast.expr] = []
+            value: ast.expr | None = None
+            if isinstance(node, ast.Assign):
+                targets, value = node.targets, node.value
+            elif isinstance(node, ast.AnnAssign):
+                targets, value = [node.target], node.value
+            if not isinstance(value, ast.Name) or value.id not in roots:
+                continue
+            for target in targets:
+                if isinstance(target, ast.Name) and target.id not in roots:
+                    roots[target.id] = roots[value.id]
+                    changed = True
+    attrs = {"__code__", "__defaults__", "__kwdefaults__", "__dict__", "__globals__", "__closure__"}
+    for node in ast.walk(tree):
+        targets: list[ast.expr] = []
+        if isinstance(node, (ast.Assign, ast.AugAssign)):
+            targets = node.targets if isinstance(node, ast.Assign) else [node.target]
+        elif isinstance(node, ast.AnnAssign):
+            targets = [node.target]
+        for target in targets:
+            if isinstance(target, ast.Attribute) and target.attr in attrs:
+                base = target.value
+                if isinstance(base, ast.Name) and base.id in roots:
+                    aliases[base.id] = roots[base.id]
+            if (
+                isinstance(target, ast.Subscript)
+                and isinstance(target.value, ast.Attribute)
+                and target.value.attr in attrs
+                and isinstance(target.value.value, ast.Name)
+                and target.value.value.id in roots
+            ):
+                aliases[target.value.value.id] = roots[target.value.value.id]
+        if isinstance(node, ast.Delete):
+            for target in node.targets:
+                if (
+                    isinstance(target, ast.Attribute)
+                    and target.attr in attrs
+                    and isinstance(target.value, ast.Name)
+                    and target.value.id in roots
+                ):
+                    aliases[target.value.id] = roots[target.value.id]
+        if (
+            isinstance(node, ast.Call)
+            and isinstance(node.func, ast.Name)
+            and node.func.id == "setattr"
+            and len(node.args) >= 2
+            and isinstance(node.args[0], ast.Name)
+            and node.args[0].id in roots
+            and isinstance(node.args[1], ast.Constant)
+            and node.args[1].value in attrs
+        ):
+            aliases[node.args[0].id] = roots[node.args[0].id]
+    for root in aliases.values():
+        helpers.pop(root, None)
     return helpers
 
 
@@ -710,7 +772,7 @@ def _helper_shadowed(
 
 
 def _iso_producers(tree: ast.Module) -> dict[str, str]:
-    """bounded ISO helper：只接受真实 date/datetime 构造/转换或带 isinstance(date) 守卫的值。"""
+    """只接受 exact native date/datetime 构造/fromisoformat 或已证 producer；isinstance subclass 不放行。"""
     functions = _definition_nodes(tree)
     imports = _imports(tree)
     inventory = BindingInventory(tree)
@@ -719,57 +781,59 @@ def _iso_producers(tree: ast.Module) -> dict[str, str]:
     cache: dict[str, bool] = {}
 
     def unpatched(expr: ast.expr, expected: str) -> bool:
-        name = _call_name(expr, imports)
-        if name != expected:
+        if _call_name(expr, imports) != expected:
             return False
         root: ast.expr = expr
         while isinstance(root, ast.Attribute):
             root = root.value
-        if isinstance(root, ast.Name) and root.id in imports:
-            events = inventory.bindings(root.id, module, value_only=True)
-            if len(events) != 1 or events[0].conditional or events[0].unproven:
-                return False
-            if any(
-                mutation.name in {None, root.id}
-                and module in (mutation.scope_id, mutation.affected_scope_id)
-                for mutation in inventory.mutations(name=root.id)
-            ):
-                return False
-            return not inventory.unproven(module)
-        return False
+        if not (isinstance(root, ast.Name) and root.id in imports):
+            return False
+        events = inventory.bindings(root.id, module, value_only=True)
+        if len(events) != 1 or events[0].conditional or events[0].unproven:
+            return False
+        if any(
+            mutation.name in {None, root.id}
+            and module in (mutation.scope_id, mutation.affected_scope_id)
+            and mutation.native
+            for mutation in inventory.mutations(name=root.id)
+        ):
+            return False
+        return not any(
+            mutation.name == "connect" and mutation.base == root.id
+            for mutation in inventory.mutations()
+        )
 
-    def guarded_date(function: ast.FunctionDef, name: str) -> bool:
-        for node in ast.walk(function):
-            if not isinstance(node, ast.If) or not isinstance(node.test, ast.Call):
-                continue
-            call = node.test
-            if not (isinstance(call.func, ast.Name) and call.func.id == "isinstance"):
-                continue
-            if len(call.args) != 2:
-                continue
-            target, classes = call.args
-            if not (isinstance(target, ast.Name) and target.id == name):
-                continue
-            names = [item.id for item in ast.walk(classes) if isinstance(item, ast.Name)]
-            if any(item in {"datetime", "date"} for item in names):
-                return True
-        return False
+    def local_exact(name: str, function: ast.FunctionDef, depth: int) -> bool:
+        if depth > 3:
+            return False
+        assignments = [
+            node
+            for node in ast.walk(function)
+            if isinstance(node, ast.Assign)
+            and any(isinstance(target, ast.Name) and target.id == name for target in node.targets)
+        ]
+        if not assignments:
+            return False
+        return all(iso_receiver(node.value, function, depth + 1) for node in assignments)
 
-    def iso_receiver(expr: ast.expr, function: ast.FunctionDef) -> bool:
+    def iso_receiver(expr: ast.expr, function: ast.FunctionDef, depth: int = 0) -> bool:
+        if depth > 5:
+            return False
         if isinstance(expr, ast.Call):
-            if isinstance(expr.func, ast.Attribute) and expr.func.attr in {"isoformat", "date"}:
-                return iso_receiver(expr.func.value, function)
-            if unpatched(expr.func, "datetime.date") or unpatched(expr.func, "datetime.datetime"):
+            func = expr.func
+            if isinstance(func, ast.Attribute) and func.attr in {"isoformat", "date"}:
+                return iso_receiver(func.value, function, depth + 1)
+            if unpatched(func, "datetime.date") or unpatched(func, "datetime.datetime"):
                 return True
-            if unpatched(expr.func, "datetime.date.fromisoformat") or unpatched(
-                expr.func, "datetime.datetime.fromisoformat"
+            if unpatched(func, "datetime.date.fromisoformat") or unpatched(
+                func, "datetime.datetime.fromisoformat"
             ):
                 return True
-            if isinstance(expr.func, ast.Name) and expr.func.id in functions:
-                return is_producer(expr.func.id, (function.name,))
+            if isinstance(func, ast.Name) and func.id in functions:
+                return is_producer(func.id, (function.name,))
             return False
         if isinstance(expr, ast.Name):
-            return guarded_date(function, expr.id)
+            return local_exact(expr.id, function, depth + 1)
         return False
 
     def is_producer(name: str, stack: tuple[str, ...]) -> bool:
@@ -790,9 +854,15 @@ def _iso_producers(tree: ast.Module) -> dict[str, str]:
             or any(
                 mutation.name in {None, name}
                 and module in (mutation.scope_id, mutation.affected_scope_id)
+                and mutation.native
                 for mutation in inventory.mutations(name=name)
             )
-            or inventory.unproven(module)
+        ):
+            return False
+        if any(
+            event.name == "isinstance"
+            for scope in inventory.scopes()
+            for event in inventory.bindings("isinstance", scope.scope_id)
         ):
             return False
         returns = [node for node in ast.walk(function) if isinstance(node, ast.Return)]
@@ -816,7 +886,7 @@ def _iso_producers(tree: ast.Module) -> dict[str, str]:
 
     for name in functions:
         if is_producer(name, ()):
-            result[name] = f"iso_producer:{name}:bounded None/date-isoformat"
+            result[name] = f"iso_producer:{name}:exact-native-date"
     return result
 
 
@@ -899,6 +969,9 @@ class _Scope:
 # --------------------------------------------------------------------------- #
 # SQL/URI 表达式解析
 # --------------------------------------------------------------------------- #
+_CANDIDATE_BUDGET = 64
+
+
 def _dedupe(items: Iterable[str]) -> list[str]:
     result: list[str] = []
     for item in items:
@@ -907,10 +980,25 @@ def _dedupe(items: Iterable[str]) -> list[str]:
     return result
 
 
+def _bounded_patterns(items: Iterable[str]) -> list[str]:
+    """受限分支候选必须完整覆盖；超预算或含洞即 Unsupported 标记，不截断。"""
+    patterns = _dedupe(items)
+    if len(patterns) > _CANDIDATE_BUDGET:
+        return [_UNKNOWN]
+    return patterns
+
+
+_CANDIDATE_BUDGET = 64
+
+
 def _concat_candidates(left: list[str], right: list[str], limit: int) -> list[str] | None:
+    """完整笛卡尔积；超过预算即 Unsupported（绝不截断后当 proven）。"""
     if not left or not right:
         return None
-    return _dedupe([first + second for first in left for second in right])[:limit]
+    product = _dedupe([first + second for first in left for second in right])
+    if len(product) > min(limit, _CANDIDATE_BUDGET):
+        return None
+    return product
 
 
 def _scope_id_of(scope: _Scope, owner: ast.AST | None) -> str | None:
@@ -973,6 +1061,9 @@ def _local_value_nodes(
     """inventory 的唯一非条件 value binding；rebind/conditional/unproven 返回 None。"""
     if owner is None:
         return None
+    all_events = _name_events(scope, name, owner, value_only=False)
+    if any(event.kind in {"aug_assign", "delete"} for event in all_events):
+        return None
     events = _name_events(scope, name, owner)
     if len(events) != 1:
         return None
@@ -1010,6 +1101,25 @@ def _module_import_event(scope: _Scope, local: str, module: str, name: str | Non
 
 def _import_patched(scope: _Scope, *locals_: str) -> bool:
     return any(_name_tainted(scope, name) for name in locals_)
+
+
+def _attribute_patched(scope: _Scope, base: str, attrs: set[str]) -> bool:
+    """模块对象属性被赋值/删除（任意 scope 都影响模块对象）即 native identity 污染。"""
+    for mutation in scope.inventory.mutations():
+        if mutation.base != base:
+            continue
+        if mutation.name is None or mutation.name in attrs:
+            return True
+    return False
+
+
+def _sys_modules_mutated(scope: _Scope) -> bool:
+    for mutation in scope.inventory.mutations():
+        if "sys.modules" in mutation.namespace:
+            return True
+        if mutation.base == "sys" and mutation.name in {None, "modules"}:
+            return True
+    return False
 
 
 def _loop_values(
@@ -1071,7 +1181,7 @@ def _hole_patterns(
             return resolved
         return [_UNKNOWN]
     if isinstance(node, ast.IfExp):
-        return _dedupe(
+        return _bounded_patterns(
             _hole_patterns(
                 node.body, scope, owner, depth=depth + 1, bound=bound, drop_none=drop_none
             )
@@ -1082,8 +1192,7 @@ def _hole_patterns(
     if isinstance(node, ast.Name):
         if node.id in bound:
             return [_UNKNOWN]
-        local = _local_assignments(owner) if owner is not None else {}
-        values = local.get(node.id)
+        values = _local_value_nodes(scope, owner, node.id)
         if values:
             result: list[str] = []
             for value in values:
@@ -1092,7 +1201,7 @@ def _hole_patterns(
                         value, scope, owner, depth=depth + 1, bound=bound, drop_none=drop_none
                     )
                 )
-            return _dedupe(result)
+            return _bounded_patterns(result)
         loop_values = _loop_values(owner, scope).get(node.id)
         if loop_values:
             return list(loop_values)
@@ -1140,7 +1249,7 @@ def _parameter_hole_actuals(
             # 永远到不了 SQL sink；不能把它当成未知 SQL 洞。
             continue
         result.extend(_hole_patterns(actual, scope, caller, drop_none=rejects_none))
-    return _dedupe(result)
+    return _bounded_patterns(result)
 
 
 def _function_rejects_none(
@@ -1248,7 +1357,7 @@ def _resolve_patterns(
     *,
     depth: int = 0,
     bound: frozenset[str] = frozenset(),
-    candidates_limit: int = 8,
+    candidates_limit: int = _CANDIDATE_BUDGET,
 ) -> list[str] | None:
     """把 SQL 表达式解析成候选 pattern；None 表示根表达式不可解析。"""
     if depth > 10:
@@ -1258,8 +1367,7 @@ def _resolve_patterns(
     if isinstance(node, ast.Name):
         if node.id in bound:
             return None
-        local = _local_assignments(owner) if owner is not None else {}
-        values = local.get(node.id)
+        values = _local_value_nodes(scope, owner, node.id)
         if values:
             patterns: list[str] = []
             for value in values:
@@ -1269,7 +1377,10 @@ def _resolve_patterns(
                 if resolved is None:
                     return None
                 patterns.extend(resolved)
-            return _dedupe(patterns)[:candidates_limit]
+            patterns = _dedupe(patterns)
+            if len(patterns) > min(candidates_limit, _CANDIDATE_BUDGET):
+                return None
+            return patterns
         loop_values = _loop_values(owner, scope).get(node.id)
         if loop_values:
             return list(loop_values)
@@ -1303,7 +1414,10 @@ def _resolve_patterns(
         right = _resolve_patterns(node.orelse, scope, owner, depth=depth + 1, bound=bound)
         if left is None or right is None:
             return None
-        return _dedupe(left + right)[:candidates_limit]
+        merged = _dedupe(left + right)
+        if len(merged) > min(candidates_limit, _CANDIDATE_BUDGET):
+            return None
+        return merged
     if isinstance(node, ast.Call):
         func = node.func
         if (
@@ -1502,15 +1616,15 @@ def _iso_receiver_safe(
     owner: ast.FunctionDef | ast.AsyncFunctionDef | None,
     depth: int = 0,
 ) -> bool:
-    """只有真实 date/datetime 构建/转换（或可证 ISO 函数）的 isoformat 才安全。"""
-    if depth > 4:
+    """exact native date/datetime 构造/fromisoformat 或已证 producer；不放行 isinstance subclass。"""
+    if depth > 5:
+        return False
+    if owner is not None and _name_events(scope, "isinstance", owner):
         return False
     if _date_like(node, scope):
         return True
     if isinstance(node, ast.Call) and isinstance(node.func, ast.Attribute):
-        if node.func.attr == "isoformat":
-            return _iso_receiver_safe(node.func.value, scope, owner, depth + 1)
-        if node.func.attr == "date":
+        if node.func.attr in {"isoformat", "date"}:
             return _iso_receiver_safe(node.func.value, scope, owner, depth + 1)
         klass = _receiver_class(node.func.value, scope, owner)
         method = _find_method(scope, klass, node.func.attr) if klass else None
@@ -1521,9 +1635,9 @@ def _iso_receiver_safe(
             _date_like(left, scope) and _datetime_call_name(right, scope) == "datetime.timedelta"
         ) or (_date_like(right, scope) and _datetime_call_name(left, scope) == "datetime.timedelta")
     if isinstance(node, ast.Name) and owner is not None:
-        values = _local_assignments(owner).get(node.id)
-        if values:
-            return all(_iso_receiver_safe(value, scope, owner, depth + 1) for value in values)
+        values = _local_value_nodes(scope, owner, node.id)
+        if values and all(_iso_receiver_safe(value, scope, owner, depth + 1) for value in values):
+            return True
     return False
 
 
@@ -1668,16 +1782,28 @@ def _audit_readonly_factory(
 
 
 def _factory_connection_kind(
-    node: ast.expr, scope: _Scope, project_root: Path | None
+    node: ast.expr,
+    scope: _Scope,
+    project_root: Path | None,
+    owner: ast.FunctionDef | ast.AsyncFunctionDef | None = None,
 ) -> tuple[str, str, str, int, str] | None:
     """解析 imported factory 调用并审计真实模块 body；名字本身不是证据。"""
     if project_root is None or not isinstance(node, ast.Call):
+        return None
+    if not isinstance(node.func, ast.Name):
+        return None
+    local_name = node.func.id
+    if owner is not None and _name_events(scope, local_name, owner):
+        return None
+    if _name_mutated(scope, local_name, None) or _sys_modules_mutated(scope):
         return None
     qualified = _call_name(node.func, scope.imports)
     if "." not in qualified:
         return None
     module_name, function_name = qualified.rsplit(".", 1)
     if module_name not in {entry.module for entry in scope.imports.values()}:
+        return None
+    if not _module_import_event(scope, local_name, module_name, function_name):
         return None
     path = _module_source(project_root, module_name)
     if path is None:
@@ -1722,6 +1848,8 @@ def _sqlite_readonly_connect_kind(
     if not isinstance(node, ast.Call) or not isinstance(node.func, ast.Attribute):
         return None
     if not _unpatched_call(node.func, scope, "sqlite3.connect"):
+        return None
+    if _attribute_patched(scope, "sqlite3", {"connect"}) or _sys_modules_mutated(scope):
         return None
     if not node.args or len(node.args) != 1:
         return None
@@ -1892,7 +2020,7 @@ def prove_sqlite_lazy_readonly(
                             continue
                         kind = _sqlite_readonly_connect_kind(value, scope, function)
                         factory = (
-                            _factory_connection_kind(value, scope, project_root)
+                            _factory_connection_kind(value, scope, project_root, function)
                             if kind is None
                             else None
                         )
@@ -2736,9 +2864,14 @@ def _resolve_write_connect(
             [],
             ["store construction is not inside a function; fresh destination unproven"],
         )
+    if _attribute_patched(scope, "duckdb", {"connect"}) or _sys_modules_mutated(scope):
+        return False, [], ["duckdb.connect / sys.modules native identity is patched"]
+    if _name_events(scope, "Path", function):
+        return False, [], ["caller function locally shadows/redefines Path"]
     if isinstance(conn_expr, ast.Name):
-        values = _local_assignments(function).get(conn_expr.id, [])
-        if len(values) != 1:
+        events = _name_events(scope, conn_expr.id, function)
+        values = [event.value_node for event in events if event.value_node is not None]
+        if len(events) != 1 or len(values) != 1 or events[0].unproven:
             return (
                 False,
                 [],
@@ -2752,6 +2885,8 @@ def _resolve_write_connect(
     connect_line = conn_expr.lineno
     connector_body_line = 0
     if isinstance(conn_expr, ast.Call) and isinstance(conn_expr.func, ast.Name):
+        if _name_events(scope, conn_expr.func.id, function):
+            return False, [], [f"caller function locally shadows connector {conn_expr.func.id}"]
         local = scope.functions.get(conn_expr.func.id)
         if local is not None:
             parameters = [argument.arg for argument in local.args.args]
@@ -2807,6 +2942,8 @@ def _resolve_write_connect(
     elif isinstance(conn_expr, ast.Call) and isinstance(conn_expr.func, ast.Attribute):
         if _call_name(conn_expr.func, scope.imports) != "duckdb.connect":
             rejections.append("conn is not duckdb.connect")
+        elif not _unpatched_call(conn_expr.func, scope, "duckdb.connect"):
+            rejections.append("duckdb.connect native identity is patched")
         else:
             connector_body_line = conn_expr.lineno
             if conn_expr.args and isinstance(conn_expr.args[0], ast.Name):
@@ -3137,6 +3274,7 @@ def _audit_schema_function(
             f"line {node.lineno}: store parameter escapes to "
             f"{type(parent).__name__} / unknown helper"
         )
+    rejections.extend(_audit_unproven_sql_sinks(schema_scope, function, store_param, class_spec))
     return bindings, rejections, evidence, boundaries
 
 
@@ -3585,6 +3723,106 @@ def _audit_connection_body(
             f"(dml={dml}, ddl={ddl}); every target/schema/bounded-WHERE fact recorded"
         )
     return bindings, rejections, evidence
+
+
+_SQL_SINK_METHODS = frozenset(
+    {
+        "execute",
+        "executemany",
+        "execute_many",
+        "query",
+        "read_query",
+        "execute_script",
+        "executescript",
+    }
+)
+
+
+def _danger_sql_patterns(patterns: list[str] | None) -> bool:
+    if patterns is None:
+        return True
+    for pattern in patterns:
+        if _UNKNOWN in pattern:
+            return True
+        fact = _classify_pattern(pattern)
+        if fact.kind in {"attach", "file_write", "write", "multi_statement", "dml", "ddl"}:
+            return True
+    return False
+
+
+def _audit_unproven_sql_sinks(
+    schema_scope: _Scope,
+    function: ast.FunctionDef,
+    store_param: str,
+    class_spec: _StoreClassSpec,
+) -> list[str]:
+    """分离“SQL sink 是否存在”与“receiver 是否证明”：unknown/容器 receiver + danger literal 必须拒绝。"""
+    rejections: list[str] = []
+    parents = _parents(schema_scope.tree)
+    bound: dict[str, list[ast.With]] = {}
+    for node in ast.walk(function):
+        if not (isinstance(node, ast.Call) and isinstance(node.func, ast.Attribute)):
+            continue
+        if not (
+            isinstance(node.func.value, ast.Name)
+            and node.func.value.id == store_param
+            and node.func.attr in {"transaction", "write_connection"}
+        ):
+            continue
+        with_node = _enclosing_with(parents, node)
+        if with_node is None or not with_node.items:
+            continue
+        optional = with_node.items[0].optional_vars
+        if isinstance(optional, ast.Name):
+            bound.setdefault(optional.id, []).append(with_node)
+    changed = True
+    while changed:
+        changed = False
+        for node in ast.walk(function):
+            value: ast.expr | None = None
+            targets: list[ast.expr] = []
+            if isinstance(node, ast.Assign):
+                targets, value = node.targets, node.value
+            elif (isinstance(node, ast.AnnAssign) and node.value is not None) or isinstance(
+                node, ast.NamedExpr
+            ):
+                targets, value = [node.target], node.value
+            if not isinstance(value, ast.Name) or value.id not in bound:
+                continue
+            for target in targets:
+                if isinstance(target, ast.Name) and target.id not in bound:
+                    bound[target.id] = list(bound[value.id])
+                    changed = True
+    for node in ast.walk(function):
+        if not (isinstance(node, ast.Call) and isinstance(node.func, ast.Attribute)):
+            continue
+        if node.func.attr not in _SQL_SINK_METHODS:
+            continue
+        receiver = node.func.value
+        if isinstance(receiver, ast.Name) and receiver.id == store_param:
+            continue
+        argument = node.args[0] if node.args else None
+        patterns = (
+            _resolve_patterns(argument, schema_scope, function) if argument is not None else None
+        )
+        if patterns is not None and not _danger_sql_patterns(patterns):
+            continue
+        proven = False
+        if isinstance(receiver, ast.Name) and receiver.id in bound:
+            enclosing = _enclosing_with(parents, node)
+            for with_node in bound[receiver.id]:
+                if enclosing is with_node and with_node.lineno <= node.lineno <= (
+                    with_node.end_lineno or 0
+                ):
+                    proven = True
+                    break
+        if not proven:
+            rejections.append(
+                f"line {node.lineno}: SQL sink receiver "
+                f"{ast.unparse(receiver)[:60]!r} is not a proven current transaction/fresh "
+                "receiver for a danger literal"
+            )
+    return rejections
 
 
 # --------------------------------------------------------------------------- #

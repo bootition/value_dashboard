@@ -487,7 +487,10 @@ class _Reader:
         if latest is None:
             return None
         try:
-            window_hi = (date.fromisoformat(latest) + timedelta(days=1)).isoformat()
+            # 只把 exact 原生 date 重新格式化后的值拼进 SQL：normalize_date 的
+            # 自定义 isoformat 不能进入 SQL 文本（SQL 注入面）。
+            safe_latest = date.fromisoformat(latest).isoformat()
+            window_hi = (date.fromisoformat(safe_latest) + timedelta(days=1)).isoformat()
         except ValueError:
             return None
         safe_columns = [column for column in columns if _IDENTIFIER_RE.match(column)]
@@ -495,7 +498,7 @@ class _Reader:
             return None
         selects = ", ".join(["COUNT(*)"] + [f"COUNT({_quoted(c)})" for c in safe_columns])
         sql = (
-            f"SELECT {selects} FROM {_quoted(table)} WHERE {_quoted(date_column)} >= '{latest}' "
+            f"SELECT {selects} FROM {_quoted(table)} WHERE {_quoted(date_column)} >= '{safe_latest}' "
             f"AND {_quoted(date_column)} < '{window_hi}'"
         )
         row = self.row(sql)

@@ -950,6 +950,139 @@ def test_fresh_import_identity_mutations_rejected(tmp_path: Path) -> None:
         assert proof.status == "unsupported", label
 
 
+def test_task100_date_identity_and_helper_tamper() -> None:
+    evil_subclass = _cursor_source(
+        "from datetime import date\n\n\n"
+        "class EvilDate(date):\n"
+        "    def isoformat(self):\n"
+        '        return "x\'; DELETE FROM probe; --"\n\n\n'
+        "def calls(reader: _Reader):\n"
+        "    evil = EvilDate(2025, 1, 1)\n"
+        "    return reader.rows(f\"SELECT '{evil.isoformat()}'\")\n"
+    )
+    assert _cursor_proof(evil_subclass).status == "unsupported"
+
+    producer = _cursor_source(
+        "from datetime import date\n\n\n"
+        "class Custom:\n"
+        "    def isoformat(self):\n"
+        '        return "x\'"\n\n\n'
+        "def fake_iso(value):\n"
+        "    if isinstance(value, date):\n"
+        "        return value.isoformat()\n"
+        "    return Custom().isoformat()\n\n\n"
+        "def calls(reader: _Reader):\n"
+        "    return reader.rows(f\"SELECT '{fake_iso(1)}'\")\n"
+    )
+    assert _cursor_proof(producer).status == "unsupported"
+
+    for tamper in (
+        "_quoted.__code__ = (lambda *args: args).__code__\n",
+        "_q = _quoted\n_q.__code__ = (lambda *args: args).__code__\n",
+        "setattr(_quoted, '__globals__', {})\n",
+    ):
+        source = _cursor_source("def calls(reader: _Reader):\n    return reader.rows('SELECT 1')\n")
+        assert _cursor_proof(source + "\n" + tamper).status == "unsupported", tamper
+
+
+def test_task100_candidate_budget_and_augassign() -> None:
+    explosion = _cursor_source(
+        "A = ('a', 'b', 'c', 'd')\n"
+        "B = ('a', 'b', 'c', 'd')\n"
+        "C = ('a', 'b', 'c', 'd')\n\n\n"
+        "def calls(reader: _Reader):\n"
+        "    a = A\n    b = B\n    c = C\n"
+        '    return reader.rows(f"SELECT {a}{b}{c}{a}{b}{c}")\n'
+    )
+    assert _cursor_proof(explosion).status == "unsupported"
+
+    aug = _cursor_source(
+        "def calls(reader: _Reader):\n"
+        "    sql = 'SELECT 1'\n"
+        "    sql += '; DELETE FROM probe'\n"
+        "    return reader.rows(sql)\n"
+    )
+    assert _cursor_proof(aug).status == "unsupported"
+
+    branch_leak = _cursor_source(
+        "from datetime import date\n\n\n"
+        "def calls(reader: _Reader, flag):\n"
+        "    sql = f\"SELECT '{date.fromisoformat('2025-01-01').isoformat()}'\"\n"
+        "    if flag:\n"
+        '        sql = "DELETE FROM probe"\n'
+        "    return reader.rows(sql)\n"
+    )
+    assert _cursor_proof(branch_leak).status == "unsupported"
+
+
+def test_task100_conn_containers_and_second_with(tmp_path: Path) -> None:
+    tuple_alias = _SCHEMA_MODULE.replace(
+        '    rows = store.read_query("SELECT 1 FROM alpha")',
+        "    with store.transaction() as conn:\n"
+        "        box = (conn,)\n"
+        '        box[0].execute("DELETE FROM stock_meta")\n'
+        '    rows = store.read_query("SELECT 1 FROM alpha")',
+    )
+    assert _schema_proof(tmp_path, _caller(), tuple_alias).status == "unsupported"
+
+    mapping_alias = _SCHEMA_MODULE.replace(
+        '    rows = store.read_query("SELECT 1 FROM alpha")',
+        "    writers = {}\n"
+        "    with store.transaction() as conn:\n"
+        "        writers['writer'] = conn\n"
+        "    writers['writer'].execute(\"DELETE FROM stock_meta\")\n"
+        '    rows = store.read_query("SELECT 1 FROM alpha")',
+    )
+    assert _schema_proof(tmp_path, _caller(), mapping_alias).status == "unsupported"
+
+    helper_container = _SCHEMA_MODULE.replace(
+        '    rows = store.read_query("SELECT 1 FROM alpha")',
+        "    with store.transaction() as conn:\n"
+        "        box = _wrap(conn)\n"
+        '        box[0].execute("DELETE FROM stock_meta")\n'
+        '    rows = store.read_query("SELECT 1 FROM alpha")',
+    ).replace(
+        "def init_duckdb_schema(store):",
+        "def _wrap(conn):\n    return (conn,)\n\n\ndef init_duckdb_schema(store):",
+    )
+    assert _schema_proof(tmp_path, _caller(), helper_container).status == "unsupported"
+
+    second_with = _SCHEMA_MODULE.replace(
+        '    rows = store.read_query("SELECT 1 FROM alpha")',
+        "    with store.transaction() as first:\n"
+        '        first.execute("INSERT INTO schema_migrations (version) VALUES (1)")\n'
+        "    with store.transaction() as second:\n"
+        '        first.execute("DELETE FROM stock_meta")\n'
+        '    rows = store.read_query("SELECT 1 FROM alpha")',
+    )
+    assert _schema_proof(tmp_path, _caller(), second_with).status == "unsupported"
+
+
+def test_task100_factory_callsite_lexical_identity(tmp_path: Path) -> None:
+    local_connect = _caller().replace(
+        "    conn = _connect(dest, read_only=False)",
+        "    _connect = lambda *args, **kwargs: duckdb.connect(dest, read_only=True)\n"
+        "    conn = _connect(dest, read_only=False)",
+    )
+    assert _schema_proof(tmp_path, local_connect).status == "unsupported"
+
+    local_path = _caller().replace(
+        "    dest = Path(args.dest)",
+        "    Path = lambda *args, **kwargs: args\n    dest = Path(args.dest)",
+    )
+    assert _schema_proof(tmp_path, local_path).status == "unsupported"
+
+    patched_duckdb = _caller() + "\nduckdb.connect = lambda *a, **k: None\n"
+    assert _schema_proof(tmp_path, patched_duckdb).status == "unsupported"
+
+    sys_modules = _caller() + "\nimport sys\nsys.modules['duckdb'] = object()\n"
+    assert _schema_proof(tmp_path, sys_modules).status == "unsupported"
+
+    factory_rebind = _lazy_source("self._sqlite = open_readonly_sqlite(self._sqlite_path)")
+    factory_rebind += "\nopen_readonly_sqlite = lambda path: sqlite3.connect(path)\n"
+    assert _lazy_proof(factory_rebind).status == "unsupported"
+
+
 def test_audit_json_is_stable() -> None:
     dumped = json.loads(
         json.dumps(
