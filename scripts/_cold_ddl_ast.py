@@ -1,0 +1,1763 @@
+"""Bounded, file-local AST proof for the cold-archive physical-switch DDL.
+
+Why this module exists (task-88, 2026-12-13)
+-------------------------------------------
+scripts/cold_archive_switch.py executes two batches of DDL that a plain
+scanner only sees as connection.execute(statement):
+
+* create_views() (line ~551) executes the statements returned by
+  plan_create_views(): DROP INDEX IF EXISTS <idx>,
+  ALTER TABLE <t> RENAME TO <t>__cold_parked and
+  CREATE OR REPLACE VIEW <t> AS SELECT * FROM read_parquet(...).
+  These are DDL with real effects (an index is dropped and a physical table is
+  renamed); they are NOT harmless reads and they are NOT a DROP TABLE check.
+* drop_tables() (line ~655) executes DROP TABLE <t>__cold_parked produced by
+  plan_drop_tables().
+
+Both batches are fed from "authorized", returned by
+cold_archive_split.authorized_write_tables(config, package.manifest, ...).
+That module is loaded from the literal file path SPLIT_SCRIPT, so a proof must
+read the actual sibling source definitions (PARKED_SUFFIX, switched filter,
+manifest present/required/allowed, None rejection) instead of trusting function
+or attribute names.
+
+Trust model / sidebar (this is intentionally NOT an arbitrary Python prover)
+--------------------------------------------------------------------------
+* File-local only. The analyzer parses two files with ast.parse: the switch
+  script and the sibling module reachable through spec_from_file_location.
+  It never imports, executes, or resolves values at runtime.
+* The result is an explicit ColdDdlProof:
+  - status == "proved" with four serializable descriptors
+    (operation / target / authority / evidence / site), or
+  - status == "unsupported" with the concrete unsupported reasons and an
+    EMPTY descriptor list. There is no vague boolean and no partial proof.
+* Supported shapes are bounded: literal path expressions
+  (PROJECT_ROOT / "scripts" / ..., Path(__file__), .resolve(), .parents[n]),
+  split = _load_split_module() where that function body loads exactly that
+  literal path via spec_from_file_location, module literal constants, local
+  list.append(<f-string>) accumulation, one tuple return, tuple unpacking into
+  a "for ... in statements" loop whose body calls connection.execute(statement),
+  and a verified quote-escaping helper.
+* Unsupported / rejected: dynamic or aliased split paths, import-based
+  namespaces, module-member assignments, rebinding of the statements list,
+  appends of unknown expressions, unknown SQL templates, a raw-returning
+  _ident, a non-dominating or dead None guard, present = set(allowed),
+  authorized from config.tables instead of switched_tables(), a DROP TABLE
+  without the parked suffix, a DELETE posing as the drop, and a weakened
+  identifier regex. Any of those returns unsupported, never a guessed
+  descriptor.
+* The proof never changes production semantics and never executes DDL.
+"""
+
+from __future__ import annotations
+
+import ast
+import re
+from dataclasses import dataclass
+from pathlib import Path
+from typing import Any
+
+__all__ = ["ColdDdlProof", "EXPECTED_OPERATIONS", "prove_cold_archive_ddl"]
+
+EXPECTED_OPERATIONS: tuple[str, ...] = (
+    "drop_index",
+    "alter_table_rename",
+    "create_view",
+    "drop_table",
+)
+
+_TOKEN_TABLE = "<IDENT:table>"
+_TOKEN_PARKED = "<IDENT:parked>"
+_TOKEN_INDEX = "<IDENT:index>"
+_TOKEN_SQL_LITERAL = "<SQLLIT:parquet>"
+
+_SQL_TEMPLATES: dict[str, str] = {
+    "DROP INDEX IF EXISTS " + _TOKEN_INDEX: "drop_index",
+    "ALTER TABLE " + _TOKEN_TABLE + " RENAME TO " + _TOKEN_PARKED: "alter_table_rename",
+    "CREATE OR REPLACE VIEW " + _TOKEN_TABLE
+    + " AS SELECT * FROM read_parquet(" + _TOKEN_SQL_LITERAL + ")": "create_view",
+    "DROP TABLE " + _TOKEN_PARKED: "drop_table",
+}
+
+_EXPECTED_BY_ENTRY: dict[str, tuple[str, ...]] = {
+    "create": ("drop_index", "alter_table_rename", "create_view"),
+    "drop": ("drop_table",),
+}
+
+_STATES = {"switched", "pending"}
+_NAMESPACE_ATTRS = frozenset(
+    {"PARKED_SUFFIX", "authorized_write_tables", "manifest_scope_violations"}
+)
+_SUFFIX_RE = re.compile(r"^[a-z_][a-z0-9_]*$")
+
+
+class _Unsupported(Exception):
+    """Raised when the bounded proof cannot be completed; never a silent skip."""
+
+
+@dataclass(frozen=True)
+class ColdDdlProof:
+    """Explicit proof result: all descriptors, or none plus concrete reasons."""
+
+    status: str
+    switch_path: str
+    split_path: str
+    descriptors: tuple[dict[str, Any], ...] = ()
+    unsupported: tuple[str, ...] = ()
+
+    @property
+    def proved(self) -> bool:
+        return self.status == "proved"
+
+    def to_dict(self) -> dict[str, Any]:
+        return {
+            "status": self.status,
+            "switch_path": self.switch_path,
+            "split_path": self.split_path,
+            "descriptors": [dict(item) for item in self.descriptors],
+            "unsupported": list(self.unsupported),
+        }
+
+
+def prove_cold_archive_ddl(switch_path: str | Path) -> ColdDdlProof:
+    """Prove the four cold-switch DDL call sites from the real source definitions.
+
+    Returns an explicit unsupported result (empty descriptors) whenever a
+    bounded shape cannot be proven. The caller must treat an unsupported result
+    as fail-closed; it is not a warning.
+    """
+    path = Path(switch_path).expanduser().resolve()
+    try:
+        descriptors, split_path = _prove(path)
+    except _Unsupported as error:
+        return ColdDdlProof("unsupported", str(path), "", (), (str(error),))
+    except OSError as error:
+        return ColdDdlProof("unsupported", str(path), "", (), (f"os_error:{error}",))
+    return ColdDdlProof("proved", str(path), str(split_path), tuple(descriptors), ())
+
+
+# --------------------------------------------------------------------------- #
+# AST primitives
+# --------------------------------------------------------------------------- #
+def _parse(path: Path) -> ast.Module:
+    try:
+        source = path.read_text(encoding="utf-8")
+    except OSError as error:
+        raise _Unsupported(f"unreadable_source:{path.name}") from error
+    try:
+        return ast.parse(source, filename=str(path))
+    except SyntaxError as error:
+        raise _Unsupported(f"source_not_python:{path.name}:{error.lineno}") from error
+
+
+def _top_assignments(tree: ast.Module) -> dict[str, list[ast.expr]]:
+    values: dict[str, list[ast.expr]] = {}
+    for node in tree.body:
+        if isinstance(node, ast.Assign):
+            targets, value = node.targets, node.value
+        elif isinstance(node, ast.AnnAssign):
+            targets, value = [node.target], node.value
+        else:
+            continue
+        if value is None or len(targets) != 1 or not isinstance(targets[0], ast.Name):
+            continue
+        values.setdefault(targets[0].id, []).append(value)
+    return values
+
+
+def _top_functions(tree: ast.Module) -> dict[str, ast.FunctionDef]:
+    functions: dict[str, ast.FunctionDef] = {}
+    for node in tree.body:
+        if isinstance(node, ast.FunctionDef):
+            if node.name in functions:
+                raise _Unsupported(f"duplicate_function:{node.name}")
+            functions[node.name] = node
+    return functions
+
+
+def _top_classes(tree: ast.Module) -> list[ast.ClassDef]:
+    return [node for node in tree.body if isinstance(node, ast.ClassDef)]
+
+
+def _single(exprs: list[ast.expr] | None, name: str) -> ast.expr:
+    if not exprs:
+        raise _Unsupported(f"missing_name:{name}")
+    if len(exprs) != 1:
+        raise _Unsupported(f"ambiguous_name:{name}")
+    return exprs[0]
+
+
+def _module_constant(assignments: dict[str, list[ast.expr]], name: str) -> str:
+    expr = _single(assignments.get(name), name)
+    if not isinstance(expr, ast.Constant) or not isinstance(expr.value, str):
+        raise _Unsupported(f"not_a_literal_constant:{name}")
+    return expr.value
+
+
+def _local_values(function: ast.FunctionDef) -> dict[str, list[ast.expr]]:
+    values: dict[str, list[ast.expr]] = {}
+    for node in ast.walk(function):
+        if (
+            isinstance(node, ast.Assign)
+            and len(node.targets) == 1
+            and isinstance(node.targets[0], ast.Name)
+        ):
+            values.setdefault(node.targets[0].id, []).append(node.value)
+        elif (
+            isinstance(node, ast.AnnAssign)
+            and isinstance(node.target, ast.Name)
+            and node.value is not None
+        ):
+            values.setdefault(node.target.id, []).append(node.value)
+    return values
+
+
+def _parents(root: ast.AST) -> dict[ast.AST, ast.AST]:
+    parents: dict[ast.AST, ast.AST] = {}
+    for parent in ast.walk(root):
+        for child in ast.iter_child_nodes(parent):
+            parents[child] = parent
+    return parents
+
+
+def _ancestors(node: ast.AST, parents: dict[ast.AST, ast.AST]) -> list[ast.AST]:
+    chain: list[ast.AST] = []
+    current = parents.get(node)
+    while current is not None:
+        chain.append(current)
+        current = parents.get(current)
+    return chain
+
+
+def _is_ancestor(ancestor: ast.AST, node: ast.AST, parents: dict[ast.AST, ast.AST]) -> bool:
+    return any(item is ancestor for item in _ancestors(node, parents))
+
+
+def _positional_params(function: ast.FunctionDef) -> list[str]:
+    return [argument.arg for argument in function.args.posonlyargs + function.args.args]
+
+
+def _argument_names(function: ast.FunctionDef) -> list[str]:
+    """Positional then keyword-only parameter names, in declaration order."""
+    return _positional_params(function) + [argument.arg for argument in function.args.kwonlyargs]
+
+
+def _returns(function: ast.FunctionDef) -> list[ast.Return]:
+    return sorted(
+        (node for node in ast.walk(function) if isinstance(node, ast.Return)),
+        key=lambda node: (node.lineno, node.col_offset),
+    )
+
+
+# --------------------------------------------------------------------------- #
+# Literal sibling path / namespace resolution
+# --------------------------------------------------------------------------- #
+def _resolve_path(expr: ast.expr, base_file: Path, lookup: Any, depth: int = 0) -> Path:
+    if depth > 24:
+        raise _Unsupported("path_expression_too_deep")
+    if isinstance(expr, ast.Constant) and isinstance(expr.value, str):
+        return Path(expr.value)
+    if isinstance(expr, ast.Name):
+        if expr.id == "__file__":
+            return base_file
+        return _resolve_path(lookup(expr.id), base_file, lookup, depth + 1)
+    if isinstance(expr, ast.Call):
+        func = expr.func
+        if (
+            isinstance(func, ast.Name)
+            and func.id == "Path"
+            and len(expr.args) == 1
+            and not expr.keywords
+        ):
+            return _resolve_path(expr.args[0], base_file, lookup, depth + 1)
+        if (
+            isinstance(func, ast.Attribute)
+            and func.attr in {"resolve", "expanduser"}
+            and not expr.args
+            and not expr.keywords
+        ):
+            return _resolve_path(func.value, base_file, lookup, depth + 1)
+        raise _Unsupported(f"unsupported_path_call:{ast.unparse(func)}")
+    if isinstance(expr, ast.Subscript):
+        base = expr.value
+        if (
+            isinstance(base, ast.Attribute)
+            and base.attr == "parents"
+            and isinstance(expr.slice, ast.Constant)
+            and isinstance(expr.slice.value, int)
+        ):
+            path = _resolve_path(base.value, base_file, lookup, depth + 1)
+            if expr.slice.value < 0 or expr.slice.value > 8:
+                raise _Unsupported("unsupported_parents_index")
+            for _ in range(expr.slice.value + 1):
+                path = path.parent
+            return path
+        raise _Unsupported("unsupported_path_subscript")
+    if isinstance(expr, ast.BinOp) and isinstance(expr.op, ast.Div):
+        left = _resolve_path(expr.left, base_file, lookup, depth + 1)
+        if isinstance(expr.right, ast.Constant) and isinstance(expr.right.value, str):
+            right = Path(expr.right.value)
+        else:
+            right = _resolve_path(expr.right, base_file, lookup, depth + 1)
+        if right.is_absolute():
+            raise _Unsupported("absolute_path_join")
+        return left / right
+    raise _Unsupported(f"unsupported_path_expression:{type(expr).__name__}")
+
+
+def _lookup_factory(
+    module: dict[str, list[ast.expr]], local: dict[str, list[ast.expr]]
+) -> Any:
+    def lookup(name: str) -> ast.expr:
+        if name in local:
+            return _single(local[name], name)
+        return _single(module.get(name), name)
+
+    return lookup
+
+
+def _is_sys_modules_cache(value: ast.expr | None) -> bool:
+    return (
+        isinstance(value, ast.Subscript)
+        and isinstance(value.value, ast.Attribute)
+        and value.value.attr == "modules"
+        and isinstance(value.value.value, ast.Name)
+        and value.value.value.id == "sys"
+    )
+
+
+def _assigned_name(scope: ast.AST, value: ast.expr) -> str:
+    for node in ast.walk(scope):
+        if not isinstance(node, ast.Assign) or len(node.targets) != 1:
+            continue
+        if not isinstance(node.targets[0], ast.Name):
+            continue
+        if node.value is value:
+            return node.targets[0].id
+    raise _Unsupported("assignment_target_missing")
+
+
+def _verify_loader(
+    loader: ast.FunctionDef, switch_file: Path, module: dict[str, list[ast.expr]]
+) -> tuple[Path, str]:
+    args = loader.args
+    if args.posonlyargs or args.args or args.vararg or args.kwonlyargs or args.kwarg:
+        raise _Unsupported(f"loader_signature_not_literal:{loader.name}")
+    local = _local_values(loader)
+    lookup = _lookup_factory(module, local)
+    spec_calls = [
+        node
+        for node in ast.walk(loader)
+        if isinstance(node, ast.Call)
+        and isinstance(node.func, ast.Attribute)
+        and node.func.attr == "spec_from_file_location"
+    ]
+    if len(spec_calls) != 1:
+        raise _Unsupported(f"loader_spec_calls_not_unique:{loader.name}")
+    spec_call = spec_calls[0]
+    if len(spec_call.args) != 2 or spec_call.keywords:
+        raise _Unsupported(f"loader_spec_shape:{loader.name}")
+    split_path = _resolve_path(spec_call.args[1], switch_file, lookup)
+    if not split_path.is_file():
+        raise _Unsupported(f"split_source_missing:{split_path.name}")
+    spec_name = _assigned_name(loader, spec_call)
+    module_name = None
+    for node in ast.walk(loader):
+        if (
+            not isinstance(node, ast.Assign)
+            or len(node.targets) != 1
+            or not isinstance(node.targets[0], ast.Name)
+        ):
+            continue
+        value = node.value
+        if (
+            isinstance(value, ast.Call)
+            and isinstance(value.func, ast.Attribute)
+            and value.func.attr == "module_from_spec"
+            and len(value.args) == 1
+            and isinstance(value.args[0], ast.Name)
+            and value.args[0].id == spec_name
+        ):
+            module_name = node.targets[0].id
+    if module_name is None:
+        raise _Unsupported(f"loader_module_chain_missing:{loader.name}")
+    loader_returns = _returns(loader)
+    if not loader_returns or not (
+        isinstance(loader_returns[-1].value, ast.Name)
+        and loader_returns[-1].value.id == module_name
+    ):
+        raise _Unsupported(f"loader_final_return_not_module:{loader.name}")
+    for other in loader_returns[:-1]:
+        if not _is_sys_modules_cache(other.value):
+            raise _Unsupported(f"loader_extra_return:{loader.name}")
+    evidence = (
+        f"{loader.name}: spec_from_file_location path resolves to {split_path.name} "
+        f"(line {loader.lineno})"
+    )
+    return split_path.resolve(), evidence
+
+
+def _namespace_name(tree: ast.Module) -> str:
+    candidates: set[str] = set()
+    for node in ast.walk(tree):
+        if (
+            isinstance(node, ast.Attribute)
+            and node.attr in _NAMESPACE_ATTRS
+            and isinstance(node.value, ast.Name)
+        ):
+            candidates.add(node.value.id)
+    if len(candidates) != 1:
+        raise _Unsupported(f"namespace_aliases_not_unique:{sorted(candidates)}")
+    return candidates.pop()
+
+
+def _resolve_namespace_in_function(
+    function: ast.FunctionDef,
+    namespace: str,
+    switch_file: Path,
+    module: dict[str, list[ast.expr]],
+    functions: dict[str, ast.FunctionDef],
+) -> tuple[Path, str]:
+    local = _local_values(function)
+    expr = _single(local.get(namespace), f"{function.name}.{namespace}")
+    seen: set[str] = set()
+    while isinstance(expr, ast.Name):
+        if expr.id in seen:
+            raise _Unsupported(f"namespace_alias_cycle:{function.name}")
+        seen.add(expr.id)
+        if expr.id in local:
+            expr = _single(local[expr.id], expr.id)
+        else:
+            expr = _single(module.get(expr.id), expr.id)
+    if (
+        not isinstance(expr, ast.Call)
+        or not isinstance(expr.func, ast.Name)
+        or expr.args
+        or expr.keywords
+    ):
+        raise _Unsupported(f"namespace_binding_not_loader_call:{function.name}")
+    loader = functions.get(expr.func.id)
+    if loader is None:
+        raise _Unsupported(f"namespace_loader_not_local:{function.name}:{expr.func.id}")
+    return _verify_loader(loader, switch_file, module)
+
+
+def _verify_namespace_bindings(
+    tree: ast.Module,
+    namespace: str,
+    functions: dict[str, ast.FunctionDef],
+    switch_file: Path,
+    module: dict[str, list[ast.expr]],
+) -> tuple[Path, str]:
+    evidence: tuple[Path, str] | None = None
+    used = False
+    for function in functions.values():
+        references = [
+            node
+            for node in ast.walk(function)
+            if isinstance(node, ast.Attribute)
+            and isinstance(node.value, ast.Name)
+            and node.value.id == namespace
+        ]
+        if not references:
+            continue
+        used = True
+        evidence = _resolve_namespace_in_function(
+            function, namespace, switch_file, module, functions
+        )
+    if not used or evidence is None:
+        raise _Unsupported("namespace_never_used")
+    return evidence
+
+
+# --------------------------------------------------------------------------- #
+# Sibling module (cold_archive_split.py) real definitions
+# --------------------------------------------------------------------------- #
+def _validate_suffix(value: str) -> None:
+    if not value or not _SUFFIX_RE.match(value):
+        raise _Unsupported(f"parked_suffix_not_identifier_suffix:{value!r}")
+
+
+def _verify_states(assignments: dict[str, list[ast.expr]]) -> tuple[str, str, str]:
+    switched = _module_constant(assignments, "SWITCH_SWITCHED")
+    pending = _module_constant(assignments, "SWITCH_PENDING")
+    if switched != "switched" or pending != "pending":
+        raise _Unsupported("switch_state_constants_changed")
+    states_expr = _single(assignments.get("_ALLOWED_SWITCH_STATES"), "_ALLOWED_SWITCH_STATES")
+    if not (isinstance(states_expr, ast.Call) and isinstance(states_expr.func, ast.Name)):
+        raise _Unsupported("switch_state_set_not_literal")
+    if states_expr.func.id != "frozenset" or len(states_expr.args) != 1:
+        raise _Unsupported("switch_state_set_not_frozenset")
+    inner = states_expr.args[0]
+    if not isinstance(inner, ast.Set):
+        raise _Unsupported("switch_state_set_not_literal")
+    members: set[str] = set()
+    for item in inner.elts:
+        if not isinstance(item, ast.Name):
+            raise _Unsupported("switch_state_set_member_not_constant_name")
+        members.add(_module_constant(assignments, item.id))
+    if members != _STATES:
+        raise _Unsupported("switch_state_set_does_not_match_contract")
+    return (
+        switched,
+        pending,
+        "SWITCH_SWITCHED=switched / SWITCH_PENDING=pending are the only "
+        "physical_switch states",
+    )
+
+
+def _verify_identifier_regex(tree: ast.Module, assignments: dict[str, list[ast.expr]]) -> str:
+    attacks = [
+        "x; DROP TABLE stock_beta; --",
+        "main.stock_beta",
+        "stock beta",
+        "stock-beta",
+        "1stock",
+        "stock_beta;",
+    ]
+    positives = ["stock_beta", "csmar_risk_factors"]
+    used_names = {
+        node.func.value.id
+        for node in ast.walk(tree)
+        if isinstance(node, ast.Call)
+        and isinstance(node.func, ast.Attribute)
+        and node.func.attr == "match"
+        and isinstance(node.func.value, ast.Name)
+    }
+    for name in used_names:
+        exprs = assignments.get(name)
+        if not exprs or len(exprs) != 1:
+            continue
+        expr = exprs[0]
+        if not (
+            isinstance(expr, ast.Call)
+            and isinstance(expr.func, ast.Attribute)
+            and expr.func.attr == "compile"
+        ):
+            continue
+        if len(expr.args) != 1 or not isinstance(expr.args[0], ast.Constant):
+            continue
+        pattern_text = expr.args[0].value
+        if not isinstance(pattern_text, str):
+            continue
+        try:
+            pattern = re.compile(pattern_text)
+        except re.error:
+            continue
+        if not all(pattern.match(item) for item in positives):
+            continue
+        if any(pattern.match(item) for item in attacks):
+            continue
+        return (
+            f"{name} rejects SQL metacharacters/schema qualification while "
+            "accepting table identifiers"
+        )
+    raise _Unsupported("config_table_identifier_regex_not_verified")
+
+
+def _find_method(
+    classes: list[ast.ClassDef], method_name: str
+) -> tuple[ast.ClassDef, ast.FunctionDef]:
+    found: list[tuple[ast.ClassDef, ast.FunctionDef]] = []
+    for cls in classes:
+        for node in cls.body:
+            if isinstance(node, ast.FunctionDef) and node.name == method_name:
+                found.append((cls, node))
+    if len(found) != 1:
+        raise _Unsupported(f"method_not_found_once:{method_name}")
+    return found[0]
+
+
+def _verify_inventory_method(
+    classes: list[ast.ClassDef],
+    method_name: str,
+    table_attr: str,
+    state_constant: str,
+    assignments: dict[str, list[ast.expr]],
+) -> str:
+    cls, method = _find_method(classes, method_name)
+    params = _positional_params(method)
+    if params != ["self"]:
+        raise _Unsupported(f"inventory_method_signature:{method_name}")
+    if not any(
+        isinstance(node, ast.AnnAssign)
+        and isinstance(node.target, ast.Name)
+        and node.target.id == table_attr
+        for node in cls.body
+    ):
+        raise _Unsupported(f"inventory_class_field_missing:{table_attr}")
+    method_returns = _returns(method)
+    if len(method_returns) != 1 or method_returns[0].value is None:
+        raise _Unsupported(f"inventory_method_returns:{method_name}")
+    value = method_returns[0].value
+    if not (
+        isinstance(value, ast.Call)
+        and isinstance(value.func, ast.Name)
+        and value.func.id == "tuple"
+    ):
+        raise _Unsupported(f"inventory_method_not_tuple:{method_name}")
+    if len(value.args) != 1 or not isinstance(value.args[0], ast.GeneratorExp):
+        raise _Unsupported(f"inventory_method_not_generator:{method_name}")
+    generator = value.args[0]
+    if len(generator.generators) != 1:
+        raise _Unsupported(f"inventory_method_generators:{method_name}")
+    comprehension = generator.generators[0]
+    if not isinstance(comprehension.target, ast.Name):
+        raise _Unsupported(f"inventory_method_target:{method_name}")
+    if not (
+        isinstance(comprehension.iter, ast.Attribute)
+        and comprehension.iter.attr == table_attr
+        and isinstance(comprehension.iter.value, ast.Name)
+        and comprehension.iter.value.id == "self"
+    ):
+        raise _Unsupported(f"inventory_method_iter:{method_name}")
+    elt = generator.elt
+    if not (isinstance(elt, ast.Name) and elt.id == comprehension.target.id):
+        raise _Unsupported(f"inventory_method_element:{method_name}")
+    if len(comprehension.ifs) != 1:
+        raise _Unsupported(f"inventory_method_missing_state_filter:{method_name}")
+    condition = comprehension.ifs[0]
+    if not (
+        isinstance(condition, ast.Compare)
+        and len(condition.ops) == 1
+        and isinstance(condition.ops[0], ast.Eq)
+        and isinstance(condition.left, ast.Attribute)
+        and condition.left.attr == "physical_switch"
+        and isinstance(condition.left.value, ast.Name)
+        and condition.left.value.id == comprehension.target.id
+        and isinstance(condition.comparators[0], ast.Name)
+        and condition.comparators[0].id == state_constant
+    ):
+        raise _Unsupported(f"inventory_method_state_filter:{method_name}")
+    state_value = _module_constant(assignments, state_constant)
+    return (
+        f"{cls.name}.{method_name}: tuple(item for item in self.{table_attr} "
+        f"if item.physical_switch == {state_constant}={state_value!r})"
+    )
+
+
+def _is_inventory_expr(
+    expr: ast.expr, config_param: str, attr_name: str, *, as_call: bool
+) -> bool:
+    node = expr
+    wrappers = 0
+    while (
+        isinstance(node, ast.Call)
+        and isinstance(node.func, ast.Name)
+        and node.func.id in {"tuple", "list", "sorted"}
+    ):
+        if len(node.args) != 1 or node.keywords:
+            return False
+        node = node.args[0]
+        wrappers += 1
+        if wrappers > 4:
+            return False
+    if not isinstance(node, ast.GeneratorExp) or len(node.generators) != 1:
+        return False
+    comprehension = node.generators[0]
+    if comprehension.ifs or not isinstance(comprehension.target, ast.Name):
+        return False
+    elt = node.elt
+    if not (
+        isinstance(elt, ast.Attribute)
+        and elt.attr == "table"
+        and isinstance(elt.value, ast.Name)
+        and elt.value.id == comprehension.target.id
+    ):
+        return False
+    iterator = comprehension.iter
+    if as_call:
+        return (
+            isinstance(iterator, ast.Call)
+            and isinstance(iterator.func, ast.Attribute)
+            and iterator.func.attr == attr_name
+            and isinstance(iterator.func.value, ast.Name)
+            and iterator.func.value.id == config_param
+            and not iterator.args
+            and not iterator.keywords
+        )
+    return (
+        isinstance(iterator, ast.Attribute)
+        and iterator.attr == attr_name
+        and isinstance(iterator.value, ast.Name)
+        and iterator.value.id == config_param
+    )
+
+
+def _unwrap_calls(node: ast.expr, names: set[str]) -> ast.expr:
+    for _ in range(4):
+        if not (
+            isinstance(node, ast.Call)
+            and isinstance(node.func, ast.Name)
+            and node.func.id in names
+            and len(node.args) == 1
+            and not node.keywords
+        ):
+            break
+        node = node.args[0]
+    return node
+
+
+def _is_manifest_tables_source(
+    expr: ast.expr, manifest_param: str, forbidden: set[str]
+) -> bool:
+    inner = _unwrap_calls(expr, {"set"})
+    if isinstance(inner, ast.BoolOp) and isinstance(inner.op, ast.Or) and len(inner.values) == 2:
+        head, tail = inner.values
+        if not (isinstance(tail, ast.Dict) and not tail.keys and not tail.values):
+            return False
+        inner = head
+    if not (
+        isinstance(inner, ast.Call)
+        and isinstance(inner.func, ast.Attribute)
+        and inner.func.attr == "get"
+        and isinstance(inner.func.value, ast.Name)
+        and inner.func.value.id == manifest_param
+        and len(inner.args) == 1
+        and isinstance(inner.args[0], ast.Constant)
+        and inner.args[0].value == "tables"
+    ):
+        return False
+    names = {node.id for node in ast.walk(inner) if isinstance(node, ast.Name)}
+    return not (names & forbidden)
+
+
+def _is_set_of(expr: ast.expr, name: str) -> bool:
+    if isinstance(expr, ast.Name):
+        return expr.id == name
+    unwrapped = _unwrap_calls(expr, {"set", "frozenset", "sorted", "list", "tuple"})
+    return isinstance(unwrapped, ast.Name) and unwrapped.id == name
+
+
+def _is_scope_difference(expr: ast.expr, left_name: str, right_name: str) -> bool:
+    node = _unwrap_calls(expr, {"sorted", "list", "tuple"})
+    if not (isinstance(node, ast.BinOp) and isinstance(node.op, ast.Sub)):
+        return False
+    return _is_set_of(node.left, left_name) and _is_set_of(node.right, right_name)
+
+
+def _verify_scope_helper(function: ast.FunctionDef) -> str:
+    params = _argument_names(function)
+    if len(params) < 3:
+        raise _Unsupported(f"scope_helper_signature:{function.name}")
+    manifest_param, required_param, allowed_param = params[0], params[1], params[2]
+    local = _local_values(function)
+    present = _single(local.get("present"), f"{function.name}.present")
+    if not _is_manifest_tables_source(present, manifest_param, {required_param, allowed_param}):
+        raise _Unsupported(f"scope_helper_present_not_manifest:{function.name}")
+    missing = _single(local.get("missing"), f"{function.name}.missing")
+    if not _is_scope_difference(missing, required_param, "present"):
+        raise _Unsupported(f"scope_helper_missing_not_required_minus_present:{function.name}")
+    extra = _single(local.get("extra"), f"{function.name}.extra")
+    if not _is_scope_difference(extra, "present", allowed_param):
+        raise _Unsupported(f"scope_helper_extra_not_present_minus_allowed:{function.name}")
+    helper_returns = _returns(function)
+    if len(helper_returns) != 1 or not isinstance(helper_returns[0].value, ast.Tuple):
+        raise _Unsupported(f"scope_helper_return:{function.name}")
+    elts = helper_returns[0].value.elts
+    if len(elts) != 2 or not all(isinstance(item, ast.Name) for item in elts):
+        raise _Unsupported(f"scope_helper_return_names:{function.name}")
+    if {item.id for item in elts} != {"missing", "extra"}:
+        raise _Unsupported(f"scope_helper_return_wrong_names:{function.name}")
+    return (
+        f"{function.name}: present=manifest['tables'], "
+        "missing=required-present, extra=present-allowed"
+    )
+
+
+def _verify_authorized_function(
+    function: ast.FunctionDef, scope_helper: ast.FunctionDef
+) -> str:
+    params = _positional_params(function)
+    if len(params) < 2:
+        raise _Unsupported(f"authorizer_signature:{function.name}")
+    config_param, manifest_param = params[0], params[1]
+    local = _local_values(function)
+    authorized = _single(local.get("authorized"), f"{function.name}.authorized")
+    if not _is_inventory_expr(authorized, config_param, "switched_tables", as_call=True):
+        raise _Unsupported(f"authorizer_not_switched_tables:{function.name}")
+    allowed = _single(local.get("allowed"), f"{function.name}.allowed")
+    if not _is_inventory_expr(allowed, config_param, "tables", as_call=False):
+        raise _Unsupported(f"authorizer_allowed_not_config_tables:{function.name}")
+    scope_calls: list[ast.Call] = []
+    scope_targets: list[ast.Name] = []
+    for node in ast.walk(function):
+        if not (
+            isinstance(node, ast.Assign)
+            and len(node.targets) == 1
+            and isinstance(node.targets[0], ast.Tuple)
+            and isinstance(node.value, ast.Call)
+            and isinstance(node.value.func, ast.Name)
+            and node.value.func.id == scope_helper.name
+        ):
+            continue
+        scope_calls.append(node.value)
+        scope_targets.extend(
+            item for item in node.targets[0].elts if isinstance(item, ast.Name)
+        )
+    if len(scope_calls) != 1:
+        raise _Unsupported(f"authorizer_scope_call:{function.name}")
+    scope_call = scope_calls[0]
+    if len(scope_call.args) != 1 or not (
+        isinstance(scope_call.args[0], ast.Name)
+        and scope_call.args[0].id == manifest_param
+    ):
+        raise _Unsupported(f"authorizer_scope_manifest_arg:{function.name}")
+    keywords = {keyword.arg: keyword.value for keyword in scope_call.keywords if keyword.arg}
+    required_kw = keywords.get("required")
+    allowed_kw = keywords.get("allowed")
+    if not (
+        isinstance(required_kw, ast.Name)
+        and required_kw.id == "authorized"
+        and isinstance(allowed_kw, ast.Name)
+        and allowed_kw.id == "allowed"
+    ):
+        raise _Unsupported(f"authorizer_scope_keywords:{function.name}")
+    if {item.id for item in scope_targets} != {"missing", "extra"}:
+        raise _Unsupported(f"authorizer_scope_targets:{function.name}")
+    rejection: ast.If | None = None
+    for node in ast.walk(function):
+        if not isinstance(node, ast.If):
+            continue
+        test = node.test
+        if not (
+            isinstance(test, ast.BoolOp)
+            and isinstance(test.op, ast.Or)
+            and {item.id for item in test.values if isinstance(item, ast.Name)}
+            == {"missing", "extra"}
+        ):
+            continue
+        if node.body and isinstance(node.body[-1], ast.Return) and node.body[-1].value is not None:
+            value = node.body[-1].value
+            if isinstance(value, ast.Constant) and value.value is None:
+                rejection = node
+    if rejection is None:
+        raise _Unsupported(f"authorizer_none_rejection_missing:{function.name}")
+    authorizer_returns = _returns(function)
+    if len(authorizer_returns) != 2:
+        raise _Unsupported(f"authorizer_returns:{function.name}")
+    if not (
+        isinstance(authorizer_returns[-1].value, ast.Name)
+        and authorizer_returns[-1].value.id == "authorized"
+    ):
+        raise _Unsupported(f"authorizer_final_return:{function.name}")
+    if not (
+        isinstance(authorizer_returns[0].value, ast.Constant)
+        and authorizer_returns[0].value.value is None
+    ):
+        raise _Unsupported(f"authorizer_none_return:{function.name}")
+    return (
+        f"{function.name}: authorized=config.switched_tables(), allowed=config.tables, "
+        f"manifest present/required/allowed via {scope_helper.name}, "
+        "returns None on scope error, else authorized"
+    )
+
+
+def _verify_package_inventory(
+    tree: ast.Module,
+    namespace: str,
+    functions: dict[str, ast.FunctionDef],
+    module: dict[str, list[ast.expr]],
+) -> str:
+    parents = _parents(tree)
+    calls = [
+        node
+        for node in ast.walk(tree)
+        if isinstance(node, ast.Call)
+        and isinstance(node.func, ast.Attribute)
+        and node.func.attr == "manifest_scope_violations"
+        and isinstance(node.func.value, ast.Name)
+        and node.func.value.id == namespace
+    ]
+    if len(calls) != 1:
+        raise _Unsupported("package_scope_call_not_unique")
+    call = calls[0]
+    keywords = {keyword.arg: keyword.value for keyword in call.keywords if keyword.arg}
+    required = keywords.get("required")
+    allowed = keywords.get("allowed")
+    if not (
+        isinstance(required, ast.Name)
+        and isinstance(allowed, ast.Name)
+        and required.id == allowed.id
+    ):
+        raise _Unsupported("package_scope_required_allowed_not_same_set")
+    expected_name = required.id
+    function_node: ast.AST | None = call
+    while function_node is not None and not isinstance(function_node, ast.FunctionDef):
+        function_node = parents.get(function_node)
+    if function_node is None:
+        raise _Unsupported("package_scope_call_outside_function")
+    local = _local_values(function_node)
+    expected = _single(local.get(expected_name), f"{function_node.name}.{expected_name}")
+    wrapper = _unwrap_calls(expected, {"tuple", "list"})
+    if not (
+        isinstance(wrapper, ast.Call)
+        and isinstance(wrapper.func, ast.Name)
+        and len(wrapper.args) == 1
+    ):
+        raise _Unsupported("package_expected_not_inventory_call")
+    helper = functions.get(wrapper.func.id)
+    if helper is None:
+        raise _Unsupported("package_expected_helper_not_local")
+    helper_params = _positional_params(helper)
+    helper_returns = _returns(helper)
+    if (
+        not helper_params
+        or len(helper_returns) != 1
+        or not isinstance(helper_returns[0].value, ast.ListComp)
+    ):
+        raise _Unsupported("package_expected_helper_shape")
+    comprehension = helper_returns[0].value.generators[0]
+    if (
+        comprehension.ifs
+        or not isinstance(comprehension.iter, ast.Attribute)
+        or comprehension.iter.attr != "tables"
+    ):
+        raise _Unsupported("package_expected_helper_not_config_tables")
+    elt = helper_returns[0].value.elt
+    if not (isinstance(elt, ast.Attribute) and elt.attr == "table"):
+        raise _Unsupported("package_expected_helper_element")
+    if not (
+        isinstance(wrapper.args[0], ast.Name)
+        and wrapper.args[0].id == helper_params[0]
+    ):
+        raise _Unsupported("package_expected_helper_arg")
+    return (
+        "package inventory: manifest_scope_violations(required=allowed=config.tables) "
+        "so pending tables are allowed in the package; DDL authorization is "
+        "separately switched_tables-only"
+    )
+
+
+# --------------------------------------------------------------------------- #
+# Quote-escaping helper proof (real body, behavioral samples)
+# --------------------------------------------------------------------------- #
+def _eval_string_expr(expr: ast.expr, param: str, sample: str) -> str:
+    if isinstance(expr, ast.Constant) and isinstance(expr.value, str):
+        return expr.value
+    if isinstance(expr, ast.Name):
+        if expr.id == param:
+            return sample
+        raise _Unsupported(f"escape_helper_free_name:{expr.id}")
+    if isinstance(expr, ast.BinOp) and isinstance(expr.op, ast.Add):
+        return _eval_string_expr(expr.left, param, sample) + _eval_string_expr(
+            expr.right, param, sample
+        )
+    if isinstance(expr, ast.Call) and isinstance(expr.func, ast.Attribute) and not expr.keywords:
+        method = expr.func.attr
+        if method == "as_posix" and not expr.args:
+            return _eval_string_expr(expr.func.value, param, sample)
+        if method == "replace" and len(expr.args) == 2:
+            base = _eval_string_expr(expr.func.value, param, sample)
+            old = expr.args[0]
+            new = expr.args[1]
+            if not (isinstance(old, ast.Constant) and isinstance(old.value, str)):
+                raise _Unsupported("escape_replace_old_not_literal")
+            if not (isinstance(new, ast.Constant) and isinstance(new.value, str)):
+                raise _Unsupported("escape_replace_new_not_literal")
+            return base.replace(old.value, new.value)
+    raise _Unsupported(f"escape_helper_unsupported_expr:{type(expr).__name__}")
+
+
+def _escape_function(
+    function: ast.FunctionDef, cache: dict[int, tuple[str, str]]
+) -> tuple[str, str]:
+    cached = cache.get(id(function))
+    if cached is not None:
+        return cached
+    args = function.args
+    positional = args.posonlyargs + args.args
+    if len(positional) != 1 or args.vararg or args.kwonlyargs or args.kwarg:
+        raise _Unsupported(f"escape_helper_signature:{function.name}")
+    param = positional[0].arg
+    body = [
+        statement
+        for statement in function.body
+        if not (
+            isinstance(statement, ast.Expr)
+            and isinstance(statement.value, ast.Constant)
+            and isinstance(statement.value.value, str)
+        )
+    ]
+    if len(body) != 1 or not isinstance(body[0], ast.Return) or body[0].value is None:
+        raise _Unsupported(f"escape_helper_body:{function.name}")
+    expression = body[0].value
+    probe = _eval_string_expr(expression, param, "abc")
+    if len(probe) < 2 or probe[0] != probe[-1] or probe[0] not in {"'", chr(34)}:
+        raise _Unsupported(f"escape_helper_not_quoted:{function.name}")
+    quote = probe[0]
+    samples = [
+        "stock_beta",
+        "a" + quote + "b",
+        "x" + quote + "; DROP TABLE t; --",
+        "C:/tmp/pkg/a.parquet",
+    ]
+    for sample in samples:
+        expected = quote + sample.replace(quote, quote * 2) + quote
+        actual = _eval_string_expr(expression, param, sample)
+        if actual != expected:
+            raise _Unsupported(f"escape_helper_does_not_escape:{function.name}")
+    evidence = (
+        f"{function.name}: wraps in {quote} and doubles embedded {quote} "
+        f"(line {function.lineno})"
+    )
+    cache[id(function)] = (quote, evidence)
+    return quote, evidence
+
+
+# --------------------------------------------------------------------------- #
+# Entrypoint / plan / template proof
+# --------------------------------------------------------------------------- #
+def _find_main_function(
+    tree: ast.Module, functions: dict[str, ast.FunctionDef]
+) -> ast.FunctionDef:
+    for node in tree.body:
+        if not isinstance(node, ast.If) or not isinstance(node.test, ast.Compare):
+            continue
+        test = node.test
+        if not (
+            isinstance(test.left, ast.Name)
+            and test.left.id == "__name__"
+            and len(test.comparators) == 1
+            and isinstance(test.comparators[0], ast.Constant)
+            and test.comparators[0].value == "__main__"
+        ):
+            continue
+        for statement in node.body:
+            if not isinstance(statement, ast.Raise) or statement.exc is None:
+                continue
+            call = statement.exc
+            if isinstance(call, ast.Call) and call.args and isinstance(call.args[0], ast.Call):
+                call = call.args[0]
+            if isinstance(call, ast.Call) and isinstance(call.func, ast.Name):
+                function = functions.get(call.func.id)
+                if function is not None:
+                    return function
+    raise _Unsupported("main_function_not_resolved")
+
+
+def _looks_like_entrypoint(function: ast.FunctionDef) -> bool:
+    has_tuple_plan = any(
+        isinstance(node.targets[0], ast.Tuple)
+        and isinstance(node.value, ast.Call)
+        and isinstance(node.value.func, ast.Name)
+        for node in ast.walk(function)
+        if isinstance(node, ast.Assign) and len(node.targets) == 1
+    )
+    has_execute_call = any(
+        isinstance(node, ast.Call)
+        and isinstance(node.func, ast.Attribute)
+        and node.func.attr == "execute"
+        for node in ast.walk(function)
+    )
+    return has_tuple_plan and has_execute_call
+
+
+def _verify_main(
+    tree: ast.Module,
+    namespace: str,
+    functions: dict[str, ast.FunctionDef],
+    module: dict[str, list[ast.expr]],
+    switch_file: Path,
+) -> dict[str, Any]:
+    main = _find_main_function(tree, functions)
+    _resolve_namespace_in_function(main, namespace, switch_file, module, functions)
+    config_assignment = None
+    authorized_assignment = None
+    for node in ast.walk(main):
+        if (
+            not isinstance(node, ast.Assign)
+            or len(node.targets) != 1
+            or not isinstance(node.targets[0], ast.Name)
+        ):
+            continue
+        target = node.targets[0].id
+        value = node.value
+        if (
+            isinstance(value, ast.Call)
+            and isinstance(value.func, ast.Attribute)
+            and value.func.attr == "load_config"
+            and isinstance(value.func.value, ast.Name)
+            and value.func.value.id == namespace
+        ):
+            config_assignment = (target, node)
+        if (
+            isinstance(value, ast.Call)
+            and isinstance(value.func, ast.Attribute)
+            and value.func.attr == "authorized_write_tables"
+            and isinstance(value.func.value, ast.Name)
+            and value.func.value.id == namespace
+        ):
+            authorized_assignment = (target, node)
+    if config_assignment is None:
+        raise _Unsupported("main_config_assignment_missing")
+    if authorized_assignment is None:
+        raise _Unsupported("main_authorized_assignment_missing")
+    config_name = config_assignment[0]
+    authorized_name, authorized_node = authorized_assignment
+    call = authorized_node.value
+    if not isinstance(call, ast.Call):
+        raise _Unsupported("main_authorized_not_call")
+    if len(call.args) < 2:
+        raise _Unsupported("main_authorized_args")
+    if not (isinstance(call.args[0], ast.Name) and call.args[0].id == config_name):
+        raise _Unsupported("main_authorized_config_arg")
+    manifest_arg = call.args[1]
+    if not (isinstance(manifest_arg, ast.Attribute) and manifest_arg.attr == "manifest"):
+        raise _Unsupported("main_authorized_manifest_arg")
+    keywords = {keyword.arg for keyword in call.keywords if keyword.arg}
+    if not {"mode", "action"} <= keywords:
+        raise _Unsupported("main_authorized_mode_action")
+    check: ast.If | None = None
+    for node in ast.walk(main):
+        if not isinstance(node, ast.If) or not isinstance(node.test, ast.Compare):
+            continue
+        test = node.test
+        if not (
+            isinstance(test.left, ast.Name)
+            and test.left.id == authorized_name
+            and len(test.ops) == 1
+            and isinstance(test.ops[0], ast.Is)
+            and len(test.comparators) == 1
+            and isinstance(test.comparators[0], ast.Constant)
+            and test.comparators[0].value is None
+        ):
+            continue
+        if node.body and isinstance(node.body[-1], (ast.Return, ast.Raise)):
+            check = node
+    if check is None:
+        raise _Unsupported("main_none_rejection_missing")
+    if check.lineno <= authorized_node.lineno:
+        raise _Unsupported("main_none_rejection_not_after_authorization")
+    for node in ast.walk(main):
+        if not isinstance(node, (ast.Assign, ast.AnnAssign)):
+            continue
+        if node.lineno <= check.lineno:
+            continue
+        targets = node.targets if isinstance(node, ast.Assign) else [node.target]
+        if any(
+            isinstance(target, ast.Name) and target.id == authorized_name
+            for target in targets
+        ):
+            raise _Unsupported("main_authorized_rebound_after_none_check")
+    entry_calls: dict[str, tuple[ast.FunctionDef, ast.Call]] = {}
+    for node in ast.walk(main):
+        if not isinstance(node, ast.Call) or not isinstance(node.func, ast.Name):
+            continue
+        function = functions.get(node.func.id)
+        if function is None or len(node.args) < 3:
+            continue
+        if not (isinstance(node.args[2], ast.Name) and node.args[2].id == authorized_name):
+            continue
+        if node.lineno < check.lineno:
+            raise _Unsupported(f"main_ddl_entry_called_before_none_check:{node.func.id}")
+        if not _looks_like_entrypoint(function):
+            continue
+        if function.name in entry_calls:
+            raise _Unsupported(f"main_entry_called_twice:{function.name}")
+        entry_calls[function.name] = (function, node)
+    if len(entry_calls) != 2:
+        raise _Unsupported(f"main_ddl_entrypoints:{sorted(entry_calls)}")
+    return {
+        "main": main,
+        "authorized_name": authorized_name,
+        "authorized_line": authorized_node.lineno,
+        "none_check_line": check.lineno,
+        "entry_calls": entry_calls,
+    }
+
+
+def _enclosing_writer(for_node: ast.For, parents: dict[ast.AST, ast.AST]) -> ast.With | None:
+    for ancestor in _ancestors(for_node, parents):
+        if not isinstance(ancestor, ast.With):
+            continue
+        item = ancestor.items[0] if ancestor.items else None
+        if item is None:
+            continue
+        context = item.context_expr
+        if (
+            isinstance(context, ast.Call)
+            and isinstance(context.func, ast.Attribute)
+            and context.func.attr == "writer"
+        ):
+            return ancestor
+    return None
+
+
+def _analyze_entrypoint(
+    function: ast.FunctionDef,
+    call: ast.Call,
+    functions: dict[str, ast.FunctionDef],
+) -> dict[str, Any]:
+    params = _positional_params(function)
+    if len(params) < 3:
+        raise _Unsupported(f"entrypoint_signature:{function.name}")
+    plan_assignments: list[ast.Assign] = []
+    for node in ast.walk(function):
+        if not isinstance(node, ast.Assign) or len(node.targets) != 1:
+            continue
+        target = node.targets[0]
+        value = node.value
+        if not (
+            isinstance(target, ast.Tuple)
+            and isinstance(value, ast.Call)
+            and isinstance(value.func, ast.Name)
+        ):
+            continue
+        if value.func.id not in functions:
+            continue
+        plan_assignments.append(node)
+    if len(plan_assignments) != 1:
+        raise _Unsupported(f"entrypoint_plan_assignment:{function.name}")
+    plan_assignment = plan_assignments[0]
+    targets = plan_assignment.targets[0].elts
+    if len(targets) not in {2, 3} or not all(isinstance(item, ast.Name) for item in targets):
+        raise _Unsupported(f"entrypoint_plan_targets:{function.name}")
+    kind = "create" if len(targets) == 2 else "drop"
+    plan_call = plan_assignment.value
+    if not isinstance(plan_call, ast.Call):
+        raise _Unsupported(f"entrypoint_plan_call:{function.name}")
+    plan_function = functions[plan_call.func.id]
+    if len(plan_call.args) < 3 or plan_call.keywords:
+        raise _Unsupported(f"entrypoint_plan_args:{function.name}")
+    if not (isinstance(plan_call.args[2], ast.Name) and plan_call.args[2].id == params[2]):
+        raise _Unsupported(f"entrypoint_plan_names_param:{function.name}")
+    # The caller (verified in _verify_main) passes the authorized variable at
+    # positional index 2, which is the same slot forwarded to the plan function.
+    statements = targets[0].id
+    errors = targets[2].id if len(targets) == 3 else None
+    parents = _parents(function)
+    execute_loops = [
+        node
+        for node in ast.walk(function)
+        if isinstance(node, ast.For)
+        and isinstance(node.iter, ast.Name)
+        and node.iter.id == statements
+    ]
+    if len(execute_loops) != 1:
+        raise _Unsupported(f"entrypoint_statements_loop:{function.name}")
+    loop = execute_loops[0]
+    if not isinstance(loop.target, ast.Name):
+        raise _Unsupported(f"entrypoint_loop_target:{function.name}")
+    loop_var = loop.target.id
+    execute_calls = [
+        node
+        for node in ast.walk(loop)
+        if isinstance(node, ast.Call)
+        and isinstance(node.func, ast.Attribute)
+        and node.func.attr == "execute"
+        and len(node.args) == 1
+        and isinstance(node.args[0], ast.Name)
+        and node.args[0].id == loop_var
+        and isinstance(node.func.value, ast.Name)
+    ]
+    if len(execute_calls) != 1:
+        raise _Unsupported(f"entrypoint_execute_call:{function.name}")
+    execute_call = execute_calls[0]
+    connection_name = execute_call.func.value.id
+    writer = _enclosing_writer(loop, parents)
+    if writer is None:
+        raise _Unsupported(f"entrypoint_writer_missing:{function.name}")
+    writer_item = writer.items[0]
+    if not (
+        isinstance(writer_item.optional_vars, ast.Name)
+        and writer_item.optional_vars.id == connection_name
+    ):
+        raise _Unsupported(f"entrypoint_writer_connection:{function.name}")
+    for node in ast.walk(function):
+        if not isinstance(node, (ast.Assign, ast.AnnAssign)):
+            continue
+        if not plan_assignment.lineno < node.lineno < loop.lineno:
+            continue
+        targets = node.targets if isinstance(node, ast.Assign) else [node.target]
+        if any(
+            isinstance(target, ast.Name) and target.id == statements
+            for target in targets
+        ):
+            raise _Unsupported(f"entrypoint_statements_rebound:{function.name}")
+    dry_gate = None
+    errors_gate = None
+    if kind == "drop":
+        kwonly = [argument.arg for argument in function.args.kwonlyargs]
+        if len(kwonly) != 1:
+            raise _Unsupported(f"drop_execute_param:{function.name}")
+        execute_param = kwonly[0]
+        for node in ast.walk(function):
+            if not isinstance(node, ast.If) or node.lineno >= writer.lineno:
+                continue
+            if not (node.body and isinstance(node.body[-1], ast.Return)):
+                continue
+            test = node.test
+            if (
+                isinstance(test, ast.UnaryOp)
+                and isinstance(test.op, ast.Not)
+                and isinstance(test.operand, ast.Name)
+                and test.operand.id == execute_param
+            ):
+                dry_gate = node.lineno
+            if isinstance(test, ast.Name) and test.id == errors:
+                errors_gate = node.lineno
+        if dry_gate is None:
+            raise _Unsupported(f"drop_dry_run_gate_missing:{function.name}")
+        if errors_gate is None:
+            raise _Unsupported(f"drop_errors_gate_missing:{function.name}")
+    return {
+        "kind": kind,
+        "function": function,
+        "call": call,
+        "plan_function": plan_function,
+        "plan_line": plan_assignment.lineno,
+        "statements": statements,
+        "errors": errors,
+        "execute_line": execute_call.lineno,
+        "loop_line": loop.lineno,
+        "dry_gate_line": dry_gate,
+        "errors_gate_line": errors_gate,
+        "writer_line": writer.lineno,
+    }
+
+
+def _check_sql_text(text: str) -> None:
+    if ";" in text or "--" in text or "/*" in text:
+        raise _Unsupported("sql_literal_contains_statement_separator_or_comment")
+
+
+def _is_parked_template(expr: ast.expr, base_var: str, namespace: str) -> bool:
+    if not isinstance(expr, ast.JoinedStr):
+        return False
+    formatted: list[ast.FormattedValue] = []
+    for value in expr.values:
+        if isinstance(value, ast.Constant) and value.value == "":
+            continue
+        if isinstance(value, ast.FormattedValue):
+            formatted.append(value)
+            continue
+        return False
+    if len(formatted) != 2:
+        return False
+    first, second = formatted[0].value, formatted[1].value
+    if not (isinstance(first, ast.Name) and first.id == base_var):
+        return False
+    return (
+        isinstance(second, ast.Attribute)
+        and second.attr == "PARKED_SUFFIX"
+        and isinstance(second.value, ast.Name)
+        and second.value.id == namespace
+    )
+
+
+def _verify_index_helper(
+    index_for: ast.For, base_var: str, functions: dict[str, ast.FunctionDef]
+) -> str:
+    iterator = index_for.iter
+    if not (isinstance(iterator, ast.Call) and isinstance(iterator.func, ast.Name)):
+        raise _Unsupported("index_iterator_not_local_helper")
+    helper = functions.get(iterator.func.id)
+    if helper is None:
+        raise _Unsupported("index_helper_not_local")
+    if len(iterator.args) < 2 or not any(
+        isinstance(item, ast.Name) and item.id == base_var for item in iterator.args[1:]
+    ):
+        raise _Unsupported("index_helper_not_scoped_to_authorized_table")
+    literals = [
+        node.value
+        for node in ast.walk(helper)
+        if isinstance(node, ast.Constant) and isinstance(node.value, str)
+    ]
+    if not any("duckdb_indexes(" in text and "index_name" in text for text in literals):
+        raise _Unsupported("index_helper_not_reading_duckdb_indexes")
+    if not any(
+        isinstance(node, ast.Return) and isinstance(node.value, ast.ListComp)
+        for node in ast.walk(helper)
+    ):
+        raise _Unsupported("index_helper_not_returning_index_names")
+    return f"{helper.name}: enumerates index_name from duckdb_indexes() for the authorized table"
+
+
+def _resolve_placeholder(
+    expr: ast.expr, append: ast.Call, context: dict[str, Any]
+) -> tuple[str, dict[str, str], str]:
+    if not (
+        isinstance(expr, ast.Call)
+        and isinstance(expr.func, ast.Name)
+        and len(expr.args) == 1
+        and not expr.keywords
+    ):
+        raise _Unsupported(f"sql_placeholder_not_escape_helper_line:{append.lineno}")
+    function = context["functions"].get(expr.func.id)
+    if function is None:
+        raise _Unsupported(f"sql_placeholder_helper_not_local:{expr.func.id}")
+    quote, evidence = _escape_function(function, context["escape_cache"])
+    inner = expr.args[0]
+    if not isinstance(inner, ast.Name):
+        raise _Unsupported(f"sql_placeholder_argument_not_name_line:{append.lineno}")
+    name = inner.id
+    if quote == chr(34):
+        if name == context["base_var"]:
+            return (
+                _TOKEN_TABLE,
+                {"kind": "authorized_table", "source": "config.switched_tables()"},
+                evidence,
+            )
+        if name == context["parked_var"]:
+            return (
+                _TOKEN_PARKED,
+                {
+                    "kind": "parked_table",
+                    "base": "authorized_table",
+                    "suffix": context["suffix"],
+                },
+                evidence,
+            )
+        if (
+            name == context["index_var"]
+            and context["index_for"] is not None
+            and _is_ancestor(context["index_for"], append, context["parents"])
+        ):
+            return (
+                _TOKEN_INDEX,
+                {"kind": "index_identifier", "source": "duckdb_indexes()"},
+                evidence,
+            )
+    if quote == chr(39) and name == context["parquet_var"]:
+        return (
+            _TOKEN_SQL_LITERAL,
+            {"kind": "parquet_path", "source": "package.parquet_path(authorized_table)"},
+            evidence,
+        )
+    raise _Unsupported(f"sql_placeholder_target_unproven:{name}:line:{append.lineno}")
+
+
+def _render_append(
+    append: ast.Call, context: dict[str, Any]
+) -> tuple[str, list[dict[str, str]], list[str]]:
+    argument = append.args[0]
+    facts: list[dict[str, str]] = []
+    evidence: list[str] = []
+    if isinstance(argument, ast.Constant) and isinstance(argument.value, str):
+        _check_sql_text(argument.value)
+        return argument.value, facts, evidence
+    if not isinstance(argument, ast.JoinedStr):
+        raise _Unsupported(f"append_not_sql_literal_line:{append.lineno}")
+    parts: list[str] = []
+    for value in argument.values:
+        if isinstance(value, ast.Constant) and isinstance(value.value, str):
+            _check_sql_text(value.value)
+            parts.append(value.value)
+            continue
+        if not isinstance(value, ast.FormattedValue):
+            raise _Unsupported(f"append_not_sql_literal_line:{append.lineno}")
+        if value.conversion != -1 or value.format_spec is not None:
+            raise _Unsupported(f"append_formatted_value_conversion:{append.lineno}")
+        token, fact, helper_evidence = _resolve_placeholder(value.value, append, context)
+        parts.append(token)
+        facts.append(fact)
+        if helper_evidence not in evidence:
+            evidence.append(helper_evidence)
+    return "".join(parts), facts, evidence
+
+
+def _verify_plan(
+    plan_function: ast.FunctionDef, info: dict[str, Any], context: dict[str, Any]
+) -> tuple[list[dict[str, Any]], list[str]]:
+    params = _positional_params(plan_function)
+    if len(params) < 3:
+        raise _Unsupported(f"plan_signature:{plan_function.name}")
+    statements = info["statements"]
+    init_assignments: list[ast.AST] = []
+    for node in ast.walk(plan_function):
+        if not isinstance(node, (ast.Assign, ast.AnnAssign)):
+            continue
+        targets = node.targets if isinstance(node, ast.Assign) else [node.target]
+        if len(targets) == 1 and isinstance(targets[0], ast.Name) and targets[0].id == statements:
+            init_assignments.append(node)
+    if len(init_assignments) != 1:
+        raise _Unsupported(f"plan_statements_assignment:{plan_function.name}")
+    init_value = init_assignments[0].value
+    if not (isinstance(init_value, ast.List) and not init_value.elts):
+        raise _Unsupported(f"plan_statements_not_empty_list:{plan_function.name}")
+    plan_returns = _returns(plan_function)
+    if len(plan_returns) != 1:
+        raise _Unsupported(f"plan_single_return:{plan_function.name}")
+    return_value = plan_returns[0].value
+    if not (
+        isinstance(return_value, ast.Tuple)
+        and return_value.elts
+        and isinstance(return_value.elts[0], ast.Name)
+        and return_value.elts[0].id == statements
+    ):
+        raise _Unsupported(f"plan_return_tuple:{plan_function.name}")
+    appends: list[ast.Call] = []
+    for node in ast.walk(plan_function):
+        if (
+            isinstance(node, ast.AugAssign)
+            and isinstance(node.target, ast.Name)
+            and node.target.id == statements
+        ):
+            raise _Unsupported(f"plan_statements_augmented:{plan_function.name}")
+        if not (
+            isinstance(node, ast.Call)
+            and isinstance(node.func, ast.Attribute)
+            and isinstance(node.func.value, ast.Name)
+        ):
+            continue
+        if node.func.value.id != statements:
+            continue
+        if node.func.attr != "append" or len(node.args) != 1:
+            raise _Unsupported(f"plan_statements_non_append_mutation:{plan_function.name}")
+        appends.append(node)
+    if not appends:
+        raise _Unsupported(f"plan_statements_never_appended:{plan_function.name}")
+    base_param = params[2]
+    base_loops = [
+        node
+        for node in ast.walk(plan_function)
+        if isinstance(node, ast.For)
+        and isinstance(node.iter, ast.Name)
+        and node.iter.id == base_param
+    ]
+    if len(base_loops) != 1 or not isinstance(base_loops[0].target, ast.Name):
+        raise _Unsupported(f"plan_names_loop:{plan_function.name}")
+    base_loop = base_loops[0]
+    base_var = base_loop.target.id
+    parked_assignments: list[str] = []
+    for node in ast.walk(base_loop):
+        if not isinstance(node, (ast.Assign, ast.AnnAssign)):
+            continue
+        targets = node.targets if isinstance(node, ast.Assign) else [node.target]
+        if len(targets) != 1 or not isinstance(targets[0], ast.Name):
+            continue
+        if _is_parked_template(node.value, base_var, context["namespace"]):
+            parked_assignments.append(targets[0].id)
+    if len(parked_assignments) != 1:
+        raise _Unsupported(f"plan_parked_assignment:{plan_function.name}")
+    parked_var = parked_assignments[0]
+    parquet_var = None
+    index_for = None
+    index_var = None
+    if info["kind"] == "create":
+        parquet_assignments = [
+            node
+            for node in ast.walk(base_loop)
+            if isinstance(node, ast.Assign)
+            and len(node.targets) == 1
+            and isinstance(node.targets[0], ast.Name)
+            and isinstance(node.value, ast.Call)
+            and isinstance(node.value.func, ast.Attribute)
+            and node.value.func.attr == "parquet_path"
+            and len(node.value.args) == 1
+            and isinstance(node.value.args[0], ast.Name)
+            and node.value.args[0].id == base_var
+        ]
+        if len(parquet_assignments) != 1:
+            raise _Unsupported(f"plan_parquet_assignment:{plan_function.name}")
+        parquet_var = parquet_assignments[0].targets[0].id
+        for node in ast.walk(base_loop):
+            if isinstance(node, ast.For) and node is not base_loop:
+                index_for = node
+                if isinstance(node.target, ast.Name):
+                    index_var = node.target.id
+        if index_for is None or index_var is None:
+            raise _Unsupported(f"plan_index_loop:{plan_function.name}")
+        _verify_index_helper(index_for, base_var, context["functions"])
+    context = dict(context)
+    context.update(
+        {
+            "base_var": base_var,
+            "parked_var": parked_var,
+            "parquet_var": parquet_var,
+            "index_for": index_for,
+            "index_var": index_var,
+        }
+    )
+    operations: list[dict[str, Any]] = []
+    evidence: list[str] = []
+    kind = info["kind"]
+    expected = _EXPECTED_BY_ENTRY[kind]
+    for append in appends:
+        if not _is_ancestor(base_loop, append, context["parents"]):
+            raise _Unsupported(f"append_outside_authorized_table_loop:{append.lineno}")
+        skeleton, facts, helper_evidence = _render_append(append, context)
+        operation = _SQL_TEMPLATES.get(skeleton)
+        if operation is None:
+            raise _Unsupported(f"sql_template_not_allowed:{skeleton}")
+        if operation not in expected:
+            raise _Unsupported(f"sql_operation_not_allowed_for_{kind}:{operation}")
+        operations.append(
+            {
+                "operation": operation,
+                "facts": facts,
+                "line": append.lineno,
+                "skeleton": skeleton,
+            }
+        )
+        evidence.extend(item for item in helper_evidence if item not in evidence)
+    counts = {
+        name: sum(1 for item in operations if item["operation"] == name)
+        for name in expected
+    }
+    if any(count != 1 for count in counts.values()) or len(operations) != len(expected):
+        raise _Unsupported(f"sql_operation_counts:{counts}")
+    evidence.append(
+        f"{plan_function.name}: statements list is initialized empty and only "
+        f"receives {len(appends)} proven append SQL template(s); one tuple return"
+    )
+    return operations, evidence
+
+
+# --------------------------------------------------------------------------- #
+# Orchestration
+# --------------------------------------------------------------------------- #
+def _target_for(operation: str, suffix: str) -> dict[str, Any]:
+    if operation == "drop_index":
+        return {
+            "entity": "index",
+            "name": "<index identifier from duckdb_indexes()>",
+            "enclosing_table": "<authorized_table>",
+            "identifier_escaped": True,
+        }
+    if operation == "alter_table_rename":
+        return {
+            "entity": "table",
+            "from": "<authorized_table>",
+            "to": "<authorized_table>" + suffix,
+            "suffix": suffix,
+            "identifier_escaped": True,
+        }
+    if operation == "create_view":
+        return {
+            "entity": "view",
+            "name": "<authorized_table>",
+            "source": (
+                "read_parquet(<package.parquet_path(authorized_table) "
+                "as escaped SQL literal>)"
+            ),
+            "identifier_escaped": True,
+        }
+    if operation == "drop_table":
+        return {
+            "entity": "table",
+            "name": "<authorized_table>" + suffix,
+            "authorized_table": "<authorized_table>",
+            "suffix": suffix,
+            "requires_parked_suffix": True,
+            "identifier_escaped": True,
+        }
+    raise _Unsupported(f"target_operation_unknown:{operation}")
+
+
+def _prove(switch_file: Path) -> tuple[list[dict[str, Any]], Path]:
+    switch_tree = _parse(switch_file)
+    module = _top_assignments(switch_tree)
+    functions = _top_functions(switch_tree)
+    namespace = _namespace_name(switch_tree)
+    split_path, loader_evidence = _verify_namespace_bindings(
+        switch_tree, namespace, functions, switch_file, module
+    )
+    split_tree = _parse(split_path)
+    split_module = _top_assignments(split_tree)
+    split_functions = _top_functions(split_tree)
+    classes = _top_classes(split_tree)
+    suffix = _module_constant(split_module, "PARKED_SUFFIX")
+    _validate_suffix(suffix)
+    _, _, states_evidence = _verify_states(split_module)
+    regex_evidence = _verify_identifier_regex(split_tree, split_module)
+    switched_evidence = _verify_inventory_method(
+        classes, "switched_tables", "tables", "SWITCH_SWITCHED", split_module
+    )
+    pending_evidence = _verify_inventory_method(
+        classes, "pending_tables", "tables", "SWITCH_PENDING", split_module
+    )
+    scope_helper = split_functions.get("manifest_scope_violations")
+    if scope_helper is None:
+        raise _Unsupported("scope_helper_missing")
+    scope_evidence = _verify_scope_helper(scope_helper)
+    authorizer = split_functions.get("authorized_write_tables")
+    if authorizer is None:
+        raise _Unsupported("authorizer_missing")
+    authorizer_evidence = _verify_authorized_function(authorizer, scope_helper)
+    inventory_evidence = _verify_package_inventory(
+        switch_tree, namespace, functions, module
+    )
+    main_info = _verify_main(switch_tree, namespace, functions, module, switch_file)
+    authorized_line = str(main_info["authorized_line"])
+    none_line = str(main_info["none_check_line"])
+    shared_evidence = [
+        loader_evidence,
+        f"PARKED_SUFFIX={suffix!r} is a module literal suffix in {split_path.name}",
+        states_evidence,
+        regex_evidence,
+        switched_evidence,
+        pending_evidence,
+        scope_evidence,
+        authorizer_evidence,
+        inventory_evidence,
+        "main: authorized at line " + authorized_line
+        + "; if authorized is None: return at line " + none_line,
+    ]
+    descriptors: list[dict[str, Any]] = []
+    seen_kinds: set[str] = set()
+    for entry_function, entry_call in main_info["entry_calls"].values():
+        info = _analyze_entrypoint(entry_function, entry_call, functions)
+        kind = info["kind"]
+        if kind in seen_kinds:
+            raise _Unsupported(f"duplicate_entrypoint_kind:{kind}")
+        seen_kinds.add(kind)
+        context = {
+            "functions": functions,
+            "namespace": namespace,
+            "suffix": suffix,
+            "parents": _parents(info["plan_function"]),
+            "escape_cache": {},
+        }
+        operations, plan_evidence = _verify_plan(info["plan_function"], info, context)
+        dry_run_gate = None
+        if kind == "drop":
+            dry_run_gate = (
+                "if not execute: return before writer (line "
+                + str(info["dry_gate_line"])
+                + "); --yes sets execute=True"
+            )
+        for item in operations:
+            operation = item["operation"]
+            descriptor_evidence = [
+                *shared_evidence,
+                f"{entry_function.name}: DDL executes connection.execute(statement) at "
+                f"line {info['execute_line']} inside target.writer() "
+                f"(line {info['writer_line']})",
+                f"{info['plan_function'].name}: SQL template {item['skeleton']!r} "
+                f"at line {item['line']}",
+                *plan_evidence,
+            ]
+            descriptors.append(
+                {
+                    "operation": operation,
+                    "target": _target_for(operation, suffix),
+                    "authority": {
+                        "table_set": "config.switched_tables()",
+                        "inventory_set": "config.tables (manifest required == allowed)",
+                        "manifest_required": "switched_tables",
+                        "manifest_present": "manifest['tables']",
+                        "manifest_allowed": "config.tables",
+                        "none_rejection_dominates": True,
+                        "authorized_variable_line": main_info["authorized_line"],
+                        "none_check_line": main_info["none_check_line"],
+                        "entrypoint": entry_function.name,
+                        "dry_run_gate": dry_run_gate,
+                    },
+                    "site": {
+                        "plan_function": info["plan_function"].name,
+                        "plan_line": info["plan_line"],
+                        "append_line": item["line"],
+                        "execute_line": info["execute_line"],
+                        "writer_line": info["writer_line"],
+                    },
+                    "evidence": descriptor_evidence,
+                }
+            )
+    operations_seen = {item["operation"] for item in descriptors}
+    if operations_seen != set(EXPECTED_OPERATIONS):
+        raise _Unsupported(
+            f"cold_ddl_operations_not_fully_covered:{sorted(operations_seen)}"
+        )
+    return descriptors, split_path
