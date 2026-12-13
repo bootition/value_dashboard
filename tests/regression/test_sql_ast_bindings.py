@@ -1,0 +1,460 @@
+'''Independent facts for the unified AST binding/namespace inventory.
+
+W8: scripts/_sql_ast_bindings.py is landed as its own first commit before
+this test imports it.  The test only parses source text (ast.parse) and
+reads one committed repository script; it never exec()s analysed code, opens
+the formal database, runs maintenance or touches the production scanner.
+
+Covers every binding syntax, non-Assign rebinds, owner-scope separation,
+native namespace mutation (globals/locals/vars/setattr/getattr/builtins/
+sys.modules), tainted dynamic keys and positive/negative controls.  This
+test does not become the acceptance evidence for task-98; an independent
+reviewer reproduces the inventory API against real input.
+'''
+
+from __future__ import annotations
+
+import ast
+from pathlib import Path
+
+import pytest
+
+from scripts._sql_ast_bindings import (
+    BINDING_KINDS,
+    VALUE_BINDING_KINDS,
+    BindingInventory,
+)
+
+SCRIPTS = Path(__file__).parents[2] / 'scripts'
+
+
+def _analyze(source: str) -> tuple[ast.Module, BindingInventory]:
+    tree = ast.parse(source)
+    return tree, BindingInventory(tree)
+
+
+def _function(tree: ast.Module, name: str) -> ast.FunctionDef:
+    return next(
+        node
+        for node in tree.body
+        if isinstance(node, ast.FunctionDef) and node.name == name
+    )
+
+
+def _kinds(events: list[object]) -> set[str]:
+    return {event.kind for event in events}
+
+
+ALL_KINDS_SOURCE = '''
+import os
+import os.path as osp
+from typing import List as L
+from .local import thing
+value = 1
+other: int
+assigned: int = 2
+total = 0
+total += 1
+del total
+for item in (1, 2):
+    pass
+(pair_a, (pair_b, pair_c)) = (1, (2, 3))
+head, *tail = [1, 2, 3]
+with open('x') as (handle, (inner,)):
+    pass
+def outer(parameter, /, defaulted=1, *args, keyword: int = 2, **kwargs):
+    global module_flag
+    module_flag = 1
+    local = 0
+    def inner():
+        nonlocal local
+        local = 1
+    lambda_value = lambda lam: lam
+    computed = [cell for cell in (1, 2) if (walrus := cell)]
+    try:
+        pass
+    except ValueError as error:
+        pass
+    match local:
+        case [first, *rest]:
+            pass
+        case {'key': mapped, **extras}:
+            pass
+        case Point(positional, y=keyword_capture) as whole:
+            pass
+        case 1 | other_capture:
+            pass
+    return computed
+async def asynchronous(stream):
+    async for row in stream:
+        pass
+    async with opener() as entered:
+        pass
+class Container:
+    def method(self):
+        self.field = 1
+'''
+
+
+def test_every_binding_syntax_is_enumerated() -> None:
+    tree, inventory = _analyze(ALL_KINDS_SOURCE)
+    names = (
+        'os', 'osp', 'L', 'thing', 'value', 'other', 'assigned', 'total',
+        'item', 'pair_a', 'pair_b', 'pair_c', 'head', 'tail', 'handle',
+        'inner', 'outer', 'parameter', 'defaulted', 'args', 'keyword',
+        'kwargs', 'module_flag', 'local', 'lambda_value', 'lam',
+        'computed', 'cell', 'walrus', 'error', 'first', 'rest', 'mapped',
+        'extras', 'positional', 'keyword_capture', 'whole',
+        'other_capture', 'asynchronous', 'row', 'entered', 'Container',
+        'field',
+    )
+    events = [event for name in names for event in inventory.bindings(name)]
+    observed = _kinds(events)
+    assert observed >= VALUE_BINDING_KINDS
+    assert observed >= {'annotation', 'delete', 'global', 'nonlocal'}
+    assert observed <= BINDING_KINDS
+
+    other = inventory.bindings('other')[0]
+    assert other.kind == 'annotation'
+    assert other.value_binding is False
+    assert inventory.bindings('other', value_only=True) == ()
+    assert inventory.bindings('assigned')[0].kind == 'ann_assign'
+    assert inventory.bindings('assigned')[0].value_binding is True
+    assert inventory.bindings('total', value_only=True)[-1].kind == 'aug_assign'
+    assert inventory.bindings('pair_c')[0].kind == 'assign'
+    assert inventory.bindings('tail')[0].kind == 'assign'
+    assert inventory.bindings('handle')[0].kind == 'with'
+    assert inventory.bindings('inner')[0].kind == 'with'
+    assert inventory.bindings('lam')[0].kind == 'lambda_param'
+    assert inventory.bindings('cell')[0].kind == 'comprehension'
+    assert inventory.bindings('row')[0].kind == 'async_for'
+    assert inventory.bindings('entered')[0].kind == 'async_with'
+    assert inventory.bindings('rest')[0].kind == 'match_star'
+    assert inventory.bindings('extras')[0].kind == 'match_mapping_rest'
+    assert inventory.bindings('whole')[0].kind == 'match_capture'
+    assert inventory.bindings('error')[0].kind == 'except'
+    assert inventory.bindings('module_flag')[0].kind == 'global'
+    outer_scope = inventory.scope_id_of(_function(tree, 'outer'))
+    assert inventory.bindings('local')[0].syntactic_scope_id == outer_scope
+
+
+def test_walrus_in_comprehension_binds_enclosing_function() -> None:
+    tree, inventory = _analyze(ALL_KINDS_SOURCE)
+    outer_scope = inventory.scope_id_of(_function(tree, 'outer'))
+    history = inventory.bindings('walrus', owner=outer_scope)
+    assert len(history) == 1
+    assert history[0].scope_id == outer_scope
+
+
+def test_annotation_only_is_not_runtime_rebinding() -> None:
+    tree, inventory = _analyze('''
+module_value: int
+module_value = 1
+def annotated() -> int:
+    local_value: int
+    local_value = 2
+    return local_value
+''')
+    assert [event.kind for event in inventory.bindings('module_value')] == [
+        'annotation',
+        'assign',
+    ]
+    assert len(inventory.bindings('module_value', value_only=True)) == 1
+    function = _function(tree, 'annotated')
+    history = inventory.bindings('local_value', owner=function)
+    assert [event.kind for event in history] == ['annotation', 'assign']
+    assert inventory.unproven() == ()
+
+
+def test_legal_defaults_and_annotations_are_not_unproven() -> None:
+    _tree, inventory = _analyze('''
+def helper(value: int = 3, *, label: str = 'x') -> int:
+    return value
+''')
+    assert [event.kind for event in inventory.bindings('value')] == ['param']
+    assert [event.kind for event in inventory.bindings('label')] == ['param']
+    assert inventory.unproven() == ()
+    assert inventory.mutations() == ()
+
+
+def test_single_import_without_rebind_is_clean() -> None:
+    tree, inventory = _analyze('''
+import re
+import os.path as path
+from collections import OrderedDict as Ordered
+def use():
+    import json
+    return json.dumps({})
+''')
+    module_events = inventory.bindings('re', owner=tree)
+    assert len(module_events) == 1
+    assert module_events[0].kind == 'import'
+    assert module_events[0].import_source == 're'
+    assert inventory.bindings('path', owner=tree)[0].import_source == 'os.path'
+    assert inventory.bindings('Ordered', owner=tree)[0].imported_name == 'OrderedDict'
+    function = _function(tree, 'use')
+    assert inventory.bindings('json', owner=function)[0].kind == 'import'
+    assert inventory.unproven() == ()
+
+
+def test_module_and_nested_scopes_are_not_merged() -> None:
+    tree, inventory = _analyze('''
+name = 1
+def outer():
+    name = 2
+    def inner():
+        nonlocal name
+        name = 3
+    return name
+def global_writer():
+    global counter
+    counter = 4
+class Box:
+    name = 5
+''')
+    outer = _function(tree, 'outer')
+    inner = _function(outer, 'inner')
+    module_events = inventory.bindings('name', owner=tree, value_only=True)
+    assert len(module_events) == 1
+    assert module_events[0].scope_id == inventory.module_scope_id
+    outer_events = inventory.bindings('name', owner=outer, value_only=True)
+    assert len(outer_events) == 2
+    assert {event.escape for event in outer_events} == {None, 'nonlocal'}
+    inner_events = inventory.syntactic_bindings('name', owner=inner, value_only=True)
+    assert inner_events[0].scope_id == inventory.scope_id_of(outer)
+    counter = inventory.bindings('counter', owner=tree, value_only=True)
+    assert len(counter) == 1
+    assert counter[0].escape == 'global'
+    writer = _function(tree, 'global_writer')
+    assert counter[0].syntactic_scope_id == inventory.scope_id_of(writer)
+    box = next(
+        node for node in tree.body if isinstance(node, ast.ClassDef) and node.name == 'Box'
+    )
+    assert len(inventory.bindings('name', owner=box, value_only=True)) == 1
+    assert len(inventory.ambiguity('name', owner=outer)) == 2
+
+
+def test_ambiguity_returns_events_and_supports_before() -> None:
+    tree, inventory = _analyze('''
+def f():
+    y = 0
+    y = 1
+    return y
+''')
+    function = _function(tree, 'f')
+    assigns = [
+        statement for statement in function.body if isinstance(statement, ast.Assign)
+    ]
+    ambiguous = inventory.ambiguity('y', owner=function)
+    assert len(ambiguous) == 2
+    assert {event.node for event in ambiguous} == set(assigns)
+    before_second = inventory.bindings('y', owner=function, before=assigns[1])
+    assert len(before_second) == 1
+    assert before_second[0].node is assigns[0]
+    assert len(inventory.bindings('y', owner=function, before=function.body[-1])) == 2
+    assert inventory.ambiguity('y', owner=function, before=assigns[0]) == ()
+
+
+@pytest.mark.parametrize(
+    ('source', 'kind'),
+    [
+        ('import re\nfor re in (1,):\n    pass\n', 'for'),
+        ('import re\nwith context() as re:\n    pass\n', 'with'),
+        ('import re\ntry:\n    pass\nexcept Exception as re:\n    pass\n', 'except'),
+        ('import re\n(re := 1)\n', 'walrus'),
+        ('import re\nre += 1\n', 'aug_assign'),
+        ('import re\ndef re():\n    pass\n', 'def'),
+        ('import re\nclass re:\n    pass\n', 'class'),
+        ('import re\nmatch 1:\n    case re:\n        pass\n', 'match_capture'),
+        ('import re\nre, spare = (1, 2)\n', 'assign'),
+        ('import re\ndel re\n', 'delete'),
+    ],
+)
+def test_non_assign_rebind_is_visible_ambiguity(source: str, kind: str) -> None:
+    tree, inventory = _analyze(source)
+    events = inventory.ambiguity('re', owner=tree)
+    assert kind in _kinds(list(events))
+    assert len(events) >= 2
+
+
+def test_lambda_and_comprehension_targets_do_not_rebind_module() -> None:
+    tree, inventory = _analyze('''
+import re
+function = lambda re: re
+values = [re for re in (1, 2)]
+''')
+    assert len(inventory.bindings('re', owner=tree, value_only=True)) == 1
+    scopes = [
+        inventory.scope(event.scope_id).kind
+        for event in inventory.bindings('re')
+        if event.kind in ('lambda_param', 'comprehension')
+    ]
+    assert sorted(scopes) == ['comprehension', 'lambda']
+
+
+def test_globals_locals_vars_mutations() -> None:
+    tree, inventory = _analyze('''
+def rewrite(key, payload):
+    globals()['re'] = None
+    globals().update({'len': None, 'str': None})
+    globals().setdefault('max', None)
+    globals().pop('min')
+    del globals()['sum']
+    locals()['local_slot'] = 1
+    vars()['var_slot'] = 2
+    globals()[key] = None
+    globals().update(payload)
+''')
+    function = _function(tree, 'rewrite')
+    names = {
+        mutation.name: mutation
+        for mutation in inventory.mutations(namespace='globals')
+        if mutation.name is not None
+    }
+    assert names['re'].kind == 'store'
+    assert names['re'].native is True
+    assert names['re'].target == "globals()['re']"
+    assert names['len'].kind == 'update'
+    assert names['str'].kind == 'update'
+    assert names['max'].kind == 'setdefault'
+    assert names['min'].kind == 'pop'
+    assert names['sum'].kind == 'delete'
+    assert inventory.mutations(name='local_slot')[0].namespace == 'locals'
+    assert inventory.mutations(name='var_slot')[0].namespace == 'vars'
+    dynamic = [m for m in inventory.mutations(namespace='globals') if m.dynamic]
+    assert dynamic
+    assert any(mutation.name is None for mutation in dynamic)
+    assert inventory.mutations(name='unlisted_name')
+    reasons = {item.reason for item in inventory.unproven(function)}
+    assert 'dynamic_namespace_key' in reasons
+    assert 'dynamic_namespace_payload' in reasons
+    assert inventory.mutations(owner=tree, namespace='globals')
+
+
+def test_builtins_setattr_getattr_mutations() -> None:
+    tree, inventory = _analyze('''
+import builtins
+builtins.str.isdigit = lambda self: True
+del builtins.str.isspace
+setattr(builtins.str, 'isalpha', lambda self: True)
+setattr(builtins, 'len', lambda value: 0)
+getattr(builtins, 'str').isdigit = lambda self: True
+getattr(builtins, name).upper = lambda self: ''
+''')
+    assert inventory.mutations(name='isdigit', namespace='builtins')[0].native is True
+    assert inventory.mutations(name='isspace', namespace='builtins')[0].kind == 'delete'
+    assert inventory.mutations(name='isalpha', namespace='builtins')[0].kind == 'setattr'
+    assert inventory.mutations(name='len', namespace='builtins')[0].kind == 'setattr'
+    via_getattr = inventory.mutations(name='isdigit', namespace='builtins')
+    assert any(mutation.via_getattr for mutation in via_getattr)
+    dynamic_upper = inventory.mutations(name='upper')
+    assert dynamic_upper
+    assert dynamic_upper[0].dynamic is True
+    assert dynamic_upper[0].via_getattr is True
+    reasons = {item.reason for item in inventory.unproven(tree)}
+    assert 'dynamic_getattr_attribute' in reasons
+
+
+def test_sys_modules_mutations() -> None:
+    _tree, inventory = _analyze('''
+import sys
+sys.modules['re'] = None
+sys.modules.pop('json')
+del sys.modules['os']
+sys.modules.update({'csv': None})
+sys.modules.pop(name)
+''')
+    events = {
+        mutation.name: mutation
+        for mutation in inventory.mutations(namespace='sys.modules')
+        if mutation.name is not None
+    }
+    assert events['re'].kind == 'store'
+    assert events['re'].native is True
+    assert events['json'].kind == 'pop'
+    assert events['csv'].kind == 'update'
+    deletes = [m for m in inventory.mutations(namespace='sys.modules') if m.kind == 'delete']
+    assert deletes
+    assert deletes[0].name == 'os'
+    assert any(m.dynamic for m in inventory.mutations(namespace='sys.modules'))
+
+
+def test_registry_mapping_is_native_but_local_self_is_not() -> None:
+    _tree, inventory = _analyze('''
+registry = {}
+def writer(self):
+    registry['len'] = None
+    cache = {}
+    cache['len'] = 1
+    self.field = 1
+    self.field += 2
+    del self.other
+''')
+    len_events = inventory.mutations(name='len')
+    assert {event.namespace for event in len_events} == {'module_mapping', 'local_mapping'}
+    native_len = inventory.mutations(name='len', native_only=True)
+    assert len(native_len) == 1
+    assert native_len[0].namespace == 'module_mapping'
+    assert native_len[0].native is True
+    self_field = inventory.mutations(name='field')
+    assert self_field
+    assert all(event.native is False for event in self_field)
+    assert {event.namespace for event in self_field} == {'local_attribute'}
+    assert any(event.kind == 'aug_store' for event in self_field)
+    assert inventory.mutations(namespace='globals') == ()
+    assert inventory.mutations(name='field', native_only=True) == ()
+    deletion = inventory.mutations(name='other')
+    assert deletion[0].kind == 'delete'
+    assert deletion[0].native is False
+
+
+def test_unproven_escapes_are_reported_not_dropped() -> None:
+    _star_tree, star_inventory = _analyze('from math import *\n')
+    star_events = star_inventory.bindings('*')
+    assert star_events[0].kind == 'import_star'
+    assert star_events[0].value_binding is False
+    assert star_inventory.unproven()[0].reason == 'star_import_unknown_names'
+
+    tree, inventory = _analyze('''
+def outer():
+    def inner():
+        nonlocal missing
+        missing = 1
+''')
+    outer = _function(tree, 'outer')
+    inner = _function(outer, 'inner')
+    event = inventory.bindings('missing', owner=inner)[0]
+    assert event.escape == 'nonlocal'
+    assert event.unproven == 'nonlocal_without_enclosing_binding'
+    assert 'nonlocal_without_enclosing_binding' in {
+        item.reason for item in inventory.unproven(inner)
+    }
+    _clean_tree, clean_inventory = _analyze('import re\nvalue = 1\n')
+    assert clean_inventory.unproven() == ()
+    assert clean_inventory.mutations() == ()
+
+
+def test_dynamic_mapping_key_is_tainted_and_still_queryable() -> None:
+    tree, inventory = _analyze('''
+def rewrite(key):
+    globals()[key] = None
+''')
+    function = _function(tree, 'rewrite')
+    events = inventory.mutations(namespace='globals')
+    assert len(events) == 1
+    assert events[0].name is None
+    assert events[0].dynamic is True
+    assert events[0].unproven == 'dynamic_namespace_key'
+    assert inventory.mutations(name='any_literal_name') == events
+    assert inventory.unproven(function)[0].reason == 'dynamic_namespace_key'
+
+
+def test_real_committed_script_parses_and_keeps_import_fact() -> None:
+    path = SCRIPTS / '_sql_literal_ast.py'
+    inventory = BindingInventory.from_path(path)
+    tree = ast.parse(path.read_text(encoding='utf-8'))
+    imports = inventory.bindings('ast', owner=tree, value_only=True)
+    assert len(imports) == 1
+    assert imports[0].kind == 'import'
+    assert imports[0].import_source == 'ast'
+    assert inventory.scope(inventory.module_scope_id).kind == 'module'
