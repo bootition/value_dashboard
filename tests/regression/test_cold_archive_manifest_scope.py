@@ -1,0 +1,223 @@
+"""冷库 manifest 删除范围授权回归（task-39）。
+
+完整性校验只能证明 manifest 与 parquet 自洽，不能证明其中每张表都获准
+删除 ``__cold_parked`` 物理表。本文件全程使用临时 DuckDB/Parquet，验证
+``--drop`` 只接受当前配置 ``switched_tables()`` 所表达的精确表集合。
+"""
+
+from __future__ import annotations
+
+import importlib.util
+import json
+import sys
+from copy import deepcopy
+from pathlib import Path
+from types import SimpleNamespace
+
+import duckdb
+import pytest
+import yaml
+
+_REPO = Path(__file__).resolve().parents[2]
+_SCRIPT = _REPO / "scripts" / "cold_archive_split.py"
+_SWITCHED = ("csmar_fi_t1", "csmar_disclosure_metrics")
+_PENDING = "pending_archive"
+_UNLISTED = "unlisted_archive"
+
+
+def _load_module():
+    name = "vd_cold_archive_split_manifest_scope"
+    if name in sys.modules:
+        return sys.modules[name]
+    spec = importlib.util.spec_from_file_location(name, _SCRIPT)
+    module = importlib.util.module_from_spec(spec)
+    assert spec.loader is not None
+    sys.modules[name] = module
+    spec.loader.exec_module(module)
+    return module
+
+
+def _write_manifest(pkg_dir: Path, manifest: dict) -> None:
+    (pkg_dir / "manifest.json").write_text(
+        json.dumps(manifest, ensure_ascii=False), encoding="utf-8"
+    )
+
+
+def _object_kinds(db_path: Path) -> dict[str, str]:
+    connection = duckdb.connect(str(db_path), read_only=True)
+    try:
+        rows = connection.execute(
+            "SELECT table_name, table_type FROM information_schema.tables "
+            "WHERE table_schema = 'main'"
+        ).fetchall()
+        return {str(name): str(kind) for name, kind in rows}
+    finally:
+        connection.close()
+
+
+def _run(cold: SimpleNamespace, mode: str) -> int:
+    return cold.module.main(
+        [
+            mode,
+            "--config",
+            str(cold.config_path),
+            "--pkg",
+            str(cold.pkg_dir),
+            "--db",
+            str(cold.db_path),
+            "--yes",
+        ]
+    )
+
+
+@pytest.fixture
+def cold_scope(tmp_path: Path) -> SimpleNamespace:
+    """先导出三份合法 parquet，再用精确的两表包完成正常 views。
+
+    配置另含一个 pending 项，确保实现不会误用全部 ``config.tables``。
+    ``_UNLISTED`` 的合法 manifest 条目暂存起来，供额外表攻击用例恢复；
+    它不是伪造哈希，也不是复用其他表的条目。
+    """
+    module = _load_module()
+    config_path = tmp_path / "cold_archive.yaml"
+    config_path.write_text(
+        yaml.safe_dump(
+            {
+                "version": 1,
+                "source_cutoff": "2025-03-31",
+                "tables": [
+                    *[
+                        {
+                            "table": name,
+                            "reason": "测试 switched 授权域",
+                            "source_cutoff": "2025-03-31",
+                            "physical_switch": "switched",
+                        }
+                        for name in _SWITCHED
+                    ],
+                    {
+                        "table": _PENDING,
+                        "reason": "pending 不属于 DROP 授权集合",
+                        "source_cutoff": "2025-03-31",
+                        "physical_switch": "pending",
+                    },
+                ],
+            },
+            allow_unicode=True,
+            sort_keys=False,
+        ),
+        encoding="utf-8",
+    )
+    db_path = tmp_path / "scope.duckdb"
+    connection = duckdb.connect(str(db_path))
+    try:
+        for index, name in enumerate((*_SWITCHED, _UNLISTED)):
+            connection.execute(
+                f"CREATE TABLE {name} (stock_code VARCHAR, report_date DATE, value DOUBLE)"
+            )
+            connection.execute(
+                f"INSERT INTO {name} VALUES "
+                f"('000001', DATE '2020-12-31', {index + 0.5}), "
+                f"('600519', DATE '2021-12-31', {index + 1.5})"
+            )
+    finally:
+        connection.close()
+
+    config = module.load_config(config_path)
+    export_tables = [
+        *config.switched_tables(),
+        module.ColdTable(
+            table=_UNLISTED,
+            reason="先合法导出自己的条目，再把它移出授权包",
+            source_cutoff="2025-03-31",
+        ),
+    ]
+    pkg_dir = tmp_path / "pkg"
+    module.export_package(module.TargetDatabase(db_path), export_tables, pkg_dir)
+    manifest = json.loads((pkg_dir / "manifest.json").read_text(encoding="utf-8"))
+    unlisted_entry = deepcopy(manifest["tables"].pop(_UNLISTED))
+    _write_manifest(pkg_dir, manifest)
+
+    cold = SimpleNamespace(
+        module=module,
+        config_path=config_path,
+        db_path=db_path,
+        pkg_dir=pkg_dir,
+        unlisted_entry=unlisted_entry,
+    )
+    assert _run(cold, "--views") == module.EXIT_OK
+    return cold
+
+
+def _assert_switched_views_and_parks_survive(cold: SimpleNamespace) -> None:
+    kinds = _object_kinds(cold.db_path)
+    for name in _SWITCHED:
+        assert kinds[name] == "VIEW"
+        assert kinds[f"{name}__cold_parked"] == "BASE TABLE"
+
+
+def test_drop_refuses_valid_but_unlisted_manifest_entry(
+    cold_scope: SimpleNamespace, caplog: pytest.LogCaptureFixture
+) -> None:
+    """额外条目自身完全合法，也绝不能扩大物理停车表的删除授权。"""
+    cold = cold_scope
+    entry = cold.unlisted_entry
+    parquet = cold.pkg_dir / entry["file"]
+    connection = duckdb.connect(str(cold.db_path))
+    try:
+        connection.execute(f"ALTER TABLE {_UNLISTED} RENAME TO {_UNLISTED}__cold_parked")
+        connection.execute(
+            f"CREATE VIEW {_UNLISTED} AS SELECT * FROM read_parquet("
+            f"'{parquet.as_posix()}')"
+        )
+    finally:
+        connection.close()
+    manifest = json.loads((cold.pkg_dir / "manifest.json").read_text(encoding="utf-8"))
+    manifest["tables"][_UNLISTED] = entry
+    _write_manifest(cold.pkg_dir, manifest)
+    assert cold.module.verify_package(cold.pkg_dir).ok
+
+    code = _run(cold, "--drop")
+
+    assert code == cold.module.EXIT_REFUSED
+    assert _UNLISTED in caplog.text
+    assert "缺 []" in caplog.text
+    assert f"多 ['{_UNLISTED}']" in caplog.text
+    _assert_switched_views_and_parks_survive(cold)
+    kinds = _object_kinds(cold.db_path)
+    assert kinds[_UNLISTED] == "VIEW"
+    assert kinds[f"{_UNLISTED}__cold_parked"] == "BASE TABLE"
+
+
+def test_drop_refuses_manifest_missing_a_switched_table(
+    cold_scope: SimpleNamespace, caplog: pytest.LogCaptureFixture
+) -> None:
+    """少登记一张授权表必须整体拒绝，不能静默漏删后仍报成功。"""
+    cold = cold_scope
+    missing = _SWITCHED[0]
+    manifest = json.loads((cold.pkg_dir / "manifest.json").read_text(encoding="utf-8"))
+    manifest["tables"].pop(missing)
+    _write_manifest(cold.pkg_dir, manifest)
+    assert cold.module.verify_package(cold.pkg_dir).ok
+
+    code = _run(cold, "--drop")
+
+    assert code == cold.module.EXIT_REFUSED
+    assert f"缺 ['{missing}']" in caplog.text
+    assert "多 []" in caplog.text
+    _assert_switched_views_and_parks_survive(cold)
+
+
+def test_drop_exact_switched_package_removes_only_authorized_parks(
+    cold_scope: SimpleNamespace,
+) -> None:
+    """精确包正常删除；清单外的普通物理表不受 DDL 影响。"""
+    cold = cold_scope
+
+    assert _run(cold, "--drop") == cold.module.EXIT_OK
+
+    kinds = _object_kinds(cold.db_path)
+    for name in _SWITCHED:
+        assert kinds[name] == "VIEW"
+        assert f"{name}__cold_parked" not in kinds
+    assert kinds[_UNLISTED] == "BASE TABLE"
