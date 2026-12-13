@@ -83,6 +83,20 @@ dynamic/native=False with ``unproven_alias_expression``/
 existing mapping object semantics and are never reported as an import module.
 The resulting conditional provenance propagates to later mutations
 (``conditional`` and ``conditional_binding_unresolved``).
+
+Receiver/source kinds
+=====================
+``receiver_kind`` and ``source_kind`` are structured facts, defaulting to
+``unknown``/``None`` for backward compatibility.  ``import_module`` means a
+real ``import m`` module object (source is the module name);
+``native_namespace`` means a proven builtins/sys.modules/globals()/locals()/
+vars() context or a proven module-object ``__dict__`` (source names it);
+``literal_collection`` means a single plain Name bound directly to a literal
+dict/list/tuple/set (source ``literal``); ``object`` means an ordinary object,
+function or from-import value; ``unknown`` means unresolved.  A lexical
+``namespace`` label is not an imported-module identity, and ``native=True`` is
+only a recognised native context, not a safety proof: dynamic/conditional/
+unproven facts may coexist and must be combined by the consumer.
 '''
 
 from __future__ import annotations
@@ -188,11 +202,26 @@ class BindingEvent:
     escape: str | None = None
     unproven: str | None = None
     conditional: bool = False
+    simple_target: bool = False
 
 
 @dataclass(frozen=True)
 class NamespaceMutation:
-    '''One namespace write/delete, with the affected target and taint state.'''
+    '''One namespace write/delete, with the affected target and taint state.
+
+    ``namespace`` is the lexical scope label chosen for the receiver (for
+    example ``module_mapping`` or ``sys.modules``); it is not an authority and
+    not proof of an imported module object.  ``receiver_kind``/``source_kind``
+    are the structured receiver provenance: ``import_module`` (real module
+    object), ``native_namespace`` (proven builtins/sys.modules/globals/locals/
+    vars or a proven module ``__dict__``), ``literal_collection`` (a single
+    plain Name bound directly to a dict/list/tuple/set literal), ``object``
+    (ordinary object/function/from-import value), ``unknown`` (unresolved).
+    ``native=True`` only means a native module/namespace context was
+    recognised for this fact; it is not a safety proof.  ``dynamic``,
+    ``conditional`` and ``unproven`` may be combined with it, and consumers
+    must combine all fields instead of treating one bool as proof.
+    '''
 
     kind: str
     namespace: str
@@ -248,6 +277,7 @@ class _RawBinding:
     order: int
     unproven: str | None
     conditional: bool = False
+    simple_target: bool = False
 
 
 @dataclass(frozen=True)
@@ -483,6 +513,7 @@ class _Collector:
         imported_name: str | None = None,
         import_level: int = 0,
         unproven: str | None = None,
+        simple_target: bool = False,
     ) -> None:
         syntactic = scope_id or self._current_scope()
         order = self.order
@@ -492,7 +523,7 @@ class _Collector:
                 name, kind, node, site, syntactic, value_binding, value_node,
                 import_source, imported_name, import_level,
                 _node_line(site), _node_column(site), order, unproven,
-                self.conditional_depth > 0,
+                self.conditional_depth > 0, simple_target,
             )
         )
 
@@ -506,23 +537,25 @@ class _Collector:
         scope_id: str | None = None,
         value_binding: bool = True,
         operation: str = 'store',
+        simple: bool = False,
     ) -> None:
         if isinstance(target, ast.Name):
             self._touch(target)
             self._add_binding(
                 target.id, kind, site, target, value_binding=value_binding,
-                value_node=value_node, scope_id=scope_id,
+                value_node=value_node, scope_id=scope_id, simple_target=simple,
             )
         elif isinstance(target, ast.Starred):
             self._bind_target(
                 target.value, kind, site, value_node, scope_id=scope_id,
-                value_binding=value_binding, operation=operation,
+                value_binding=value_binding, operation=operation, simple=False,
             )
         elif isinstance(target, (ast.Tuple, ast.List)):
             for element in target.elts:
                 self._bind_target(
                     element, kind, site, value_node, scope_id=scope_id,
                     value_binding=value_binding, operation=operation,
+                    simple=False,
                 )
         elif isinstance(target, (ast.Attribute, ast.Subscript)):
             self._record_store(target, operation)
@@ -553,7 +586,10 @@ class _Collector:
         if isinstance(node, ast.Assign):
             self._visit_expr(node.value)
             for target in node.targets:
-                self._bind_target(target, 'assign', node, node.value)
+                self._bind_target(
+                    target, 'assign', node, node.value,
+                    simple=(len(node.targets) == 1 and isinstance(target, ast.Name)),
+                )
             return
         if isinstance(node, ast.AnnAssign):
             if not self.future_annotations:
@@ -566,7 +602,10 @@ class _Collector:
                     )
                 return
             self._visit_expr(node.value)
-            self._bind_target(node.target, 'ann_assign', node, node.value)
+            self._bind_target(
+                node.target, 'ann_assign', node, node.value,
+                simple=isinstance(node.target, ast.Name),
+            )
             return
         if isinstance(node, ast.AugAssign):
             self._visit_expr(node.value)
@@ -1127,7 +1166,7 @@ class BindingInventory:
                     item.line, item.column, item.order, item.value_binding,
                     item.node, item.site, item.value_node, item.import_source,
                     item.imported_name, item.import_level, escape, unproven,
-                    item.conditional,
+                    item.conditional, item.simple_target,
                 )
             )
         events.sort(key=lambda event: event.order)
@@ -1182,6 +1221,8 @@ class BindingInventory:
             events = self._events_before(
                 self._by_scope.get(current, {}).get(name, ()), before_order,
             )
+            if events and events[-1].kind == 'delete':
+                return 'delete', events[-1]
             if events:
                 value = [
                     event for event in events
@@ -1213,6 +1254,8 @@ class BindingInventory:
         )
         if not events:
             return 'unbound', None
+        if events[-1].kind == 'delete':
+            return 'delete', events[-1]
         value = [
             event for event in events
             if event.value_binding and event.kind not in ('global', 'nonlocal')
@@ -1520,6 +1563,11 @@ class BindingInventory:
             ):
                 return _Receiver('module', name, True, False, False, None)
         fact, event = self._lookup_name(scope_id, name, before_order)
+        if fact == 'delete':
+            return _Receiver(
+                'dynamic', name, False, True, False, 'unproven_deleted_name',
+                False, 'unknown', None,
+            )
         if fact == 'import' and event is not None:
             if event.conditional:
                 return _Receiver(
@@ -1538,11 +1586,22 @@ class BindingInventory:
                     'object', name, False, True, False, 'from_import_not_module',
                 )
             if event.import_source == 'builtins':
-                return _Receiver('builtins', name, True, False, False, None)
-            return _Receiver('module', name, True, False, False, None)
+                return _Receiver(
+                    'builtins', name, True, False, False, None, False,
+                    'builtins_module', 'builtins',
+                )
+            return _Receiver(
+                'module', name, True, False, False, None, False,
+                'import_module', event.import_source,
+            )
         if fact in ('module', 'local') and event is not None:
             is_import = event.kind in ('import', 'import_from')
             value_node = event.value_node
+            if event.conditional and not is_import:
+                return _Receiver(
+                    'dynamic', name, False, True, False,
+                    'conditional_binding_unresolved', True, 'unknown', None,
+                )
             if (
                 not is_import
                 and value_node is not None
@@ -1625,9 +1684,13 @@ class BindingInventory:
             literal_container = isinstance(
                 value_node, (ast.Dict, ast.List, ast.Tuple, ast.Set),
             )
+            if literal_container and not event.simple_target:
+                return _Receiver(
+                    'dynamic', name, False, True, False,
+                    'unproven_destructured_value', False, 'unknown', None,
+                )
             return _Receiver(
-                namespace, name, namespace == 'module_value', False, False, None,
-                False,
+                namespace, name, False, False, False, None, False,
                 'literal_collection' if literal_container else 'object',
                 'literal' if literal_container else None,
             )
@@ -1943,6 +2006,10 @@ class BindingInventory:
                     self._make_mutation(
                         raw, 'update', namespace, f'{base}.update(...)', base,
                         name, dynamic, base_native, unproven=unproven,
+                        conditional=receiver.conditional,
+                        via_getattr=receiver.via_getattr,
+                        receiver_kind=receiver.kind,
+                        source_kind=receiver.source_kind,
                     )
                 )
             return results
@@ -1953,6 +2020,10 @@ class BindingInventory:
                         raw, method, namespace, f'{base}.{method}()', base,
                         None, base_dynamic, base_native,
                         unproven=base_unproven,
+                        conditional=receiver.conditional,
+                        via_getattr=receiver.via_getattr,
+                        receiver_kind=receiver.kind,
+                        source_kind=receiver.source_kind,
                     )
                 ]
             name: str | None = None
@@ -1976,6 +2047,10 @@ class BindingInventory:
                 self._make_mutation(
                     raw, operation, namespace, text, base, name,
                     tainted or base_dynamic, base_native, unproven=unproven,
+                    conditional=receiver.conditional,
+                    via_getattr=receiver.via_getattr,
+                    receiver_kind=receiver.kind,
+                    source_kind=receiver.source_kind,
                 )
             ]
         return results

@@ -394,9 +394,8 @@ def writer(self):
     len_events = inventory.mutations(name='len')
     assert {event.namespace for event in len_events} == {'module_mapping', 'local_mapping'}
     native_len = inventory.mutations(name='len', native_only=True)
-    assert len(native_len) == 1
-    assert native_len[0].namespace == 'module_mapping'
-    assert native_len[0].native is True
+    assert native_len == ()
+    assert all(event.native is False for event in len_events)
     self_field = inventory.mutations(name='field')
     assert self_field
     assert all(event.native is False for event in self_field)
@@ -1018,7 +1017,8 @@ scalar.attr = 2
 ''')
     collection = inventory.mutations(name='x')[0]
     assert collection.namespace == 'module_mapping'
-    assert collection.native is True
+    assert collection.native is False
+    assert collection.receiver_kind == 'literal_collection'
     assert collection.namespace != 'module_attribute'
     scalar = inventory.mutations(name='attr')[0]
     assert scalar.namespace == 'dynamic'
@@ -1147,3 +1147,105 @@ k.exec = ghost
     assert alias.native is False
     assert alias.conditional is True
     assert alias.unproven == 'unproven_alias_expression'
+
+def test_mapping_call_propagates_receiver_provenance() -> None:
+    _tree, inventory = _analyze('''
+import json
+import sys
+registry = {}
+registry.update({'a': 1})
+json.__dict__.update({'b': 2})
+sys.modules.update({'c': None})
+getattr(json, '__dict__').update({'d': 3})
+def use(flag):
+    if flag:
+        holder = json
+    holder.__dict__.update({'e': 4})
+''')
+    events = {mutation.name: mutation for mutation in inventory.mutations() if mutation.name}
+    assert events['a'].receiver_kind == 'literal_collection'
+    assert events['a'].native is False
+    assert events['a'].conditional is False
+    assert events['b'].receiver_kind == 'native_namespace'
+    assert events['b'].source_kind == 'json.__dict__'
+    assert events['b'].native is True
+    assert events['c'].receiver_kind == 'native_namespace'
+    assert events['c'].source_kind == 'sys.modules'
+    assert events['d'].via_getattr is True
+    assert events['d'].source_kind == 'json.__dict__'
+    assert events['e'].conditional is True
+    assert events['e'].native is False
+    assert events['e'].unproven is not None
+
+
+def test_destructured_containers_are_not_literal_collection() -> None:
+    _tree, inventory = _analyze('''
+def make_object():
+    return object()
+single, = (make_object(),)
+single.attr = 1
+first, second = (make_object(), {})
+first.attr2 = 2
+second.attr3 = 3
+plain = {}
+plain['x'] = 1
+''')
+    events = {mutation.name: mutation for mutation in inventory.mutations() if mutation.name}
+    for name in ('attr', 'attr2', 'attr3'):
+        assert events[name].namespace == 'dynamic'
+        assert events[name].native is False
+        assert events[name].unproven == 'unproven_destructured_value'
+    assert events['x'].receiver_kind == 'literal_collection'
+    assert events['x'].native is False
+
+
+def test_import_module_attr_vs_literal_object_attr() -> None:
+    _tree, inventory = _analyze('''
+import json
+json.dumps = None
+registry = {}
+registry.attr = 1
+''')
+    events = {mutation.name: mutation for mutation in inventory.mutations() if mutation.name}
+    assert events['dumps'].receiver_kind == 'import_module'
+    assert events['dumps'].source_kind == 'json'
+    assert events['dumps'].native is True
+    assert events['attr'].receiver_kind == 'literal_collection'
+    assert events['attr'].native is False
+
+
+def test_conditional_binding_without_value_and_delete_are_unproven() -> None:
+    _tree, inventory = _analyze('''
+def use(flag, items):
+    for item in items:
+        pass
+    item.loop_attr = 1
+    with open('x') as handle:
+        pass
+    handle.with_attr = 2
+victim = {}
+del victim
+victim.deleted_attr = 3
+''')
+    events = {mutation.name: mutation for mutation in inventory.mutations() if mutation.name}
+    for name in ('loop_attr', 'with_attr'):
+        assert events[name].namespace == 'dynamic'
+        assert events[name].native is False
+        assert events[name].conditional is True
+        assert events[name].unproven is not None
+    deleted = events['deleted_attr']
+    assert deleted.namespace == 'dynamic'
+    assert deleted.native is False
+    assert deleted.unproven == 'unproven_deleted_name'
+
+
+def test_receiver_kind_contract_is_documented() -> None:
+    import scripts._sql_ast_bindings as module
+    assert 'Receiver/source kinds' in module.__doc__
+    assert 'native=True' in module.__doc__
+    assert 'literal_collection' in module.__doc__
+    assert 'import_module' in module.__doc__
+    from scripts._sql_ast_bindings import BindingEvent, NamespaceMutation
+    assert BindingEvent.__dataclass_fields__['simple_target'].default is False
+    assert NamespaceMutation.__dataclass_fields__['receiver_kind'].default == 'unknown'
+    assert NamespaceMutation.__dataclass_fields__['source_kind'].default is None
