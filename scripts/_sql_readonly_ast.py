@@ -2054,11 +2054,204 @@ def _native_patched_tree(
                 native_member_values.add(target.id)
                 changed = True
 
+    # native module dict source-taint 固定点：module/builtins 的 Name alias、
+    # 容器元素、vars()/__dict__/getattr(dict) 派生 dict source；dict 的任意
+    # subscript/member choice 与 .get 都产出未证 native member callable，提取值
+    # 沿 Assign/AnnAssign/Name alias 链继续 taint。plain literal dict 不是 source。
+    module_exprs: set[str] = set(native_ref_names)
+    module_containers: set[str] = set()
+    dict_exprs: set[str] = set()
+    dict_containers: set[str] = set()
+    member_exprs: set[str] = set()
+    member_containers: set[str] = set()
+
+    def _is_module(expr: ast.expr) -> bool:
+        text = ast.unparse(expr)
+        if text in module_exprs:
+            return True
+        return isinstance(expr, ast.Subscript) and ast.unparse(expr.value) in module_containers
+
+    def _is_dict(expr: ast.expr) -> bool:
+        text = ast.unparse(expr)
+        if text in dict_exprs:
+            return True
+        if isinstance(expr, ast.Attribute) and expr.attr == "__dict__" and _is_module(expr.value):
+            return True
+        if (
+            isinstance(expr, ast.Call)
+            and isinstance(expr.func, ast.Name)
+            and expr.func.id == "vars"
+            and len(expr.args) == 1
+            and _is_module(expr.args[0])
+        ):
+            return True
+        if (
+            isinstance(expr, ast.Call)
+            and isinstance(expr.func, ast.Name)
+            and expr.func.id == "getattr"
+            and len(expr.args) == 2
+            and isinstance(expr.args[1], ast.Constant)
+            and expr.args[1].value == "__dict__"
+            and _is_module(expr.args[0])
+        ):
+            return True
+        return isinstance(expr, ast.Subscript) and ast.unparse(expr.value) in dict_containers
+
+    def _is_member(expr: ast.expr) -> bool:
+        text = ast.unparse(expr)
+        if text in member_exprs:
+            return True
+        if isinstance(expr, ast.Subscript):
+            return (
+                _is_dict(expr.value)
+                or ast.unparse(expr.value) in member_containers
+                or _is_member(expr.value)
+            )
+        if isinstance(expr, ast.Attribute):
+            return _is_dict(expr.value) or _is_member(expr.value)
+        if isinstance(expr, ast.Call):
+            if isinstance(expr.func, ast.Attribute):
+                if expr.func.attr in {"get", "pop", "setdefault", "__getitem__"}:
+                    return _is_dict(expr.func.value) or _is_member(expr.func.value)
+                return _is_member(expr.func.value)
+            if (
+                isinstance(expr.func, ast.Name)
+                and expr.func.id == "getattr"
+                and expr.args
+            ):
+                return _is_dict(expr.args[0]) or _is_member(expr.args[0])
+        return False
+
+    changed = True
+    while changed:
+        changed = False
+        for item in ast.walk(tree):
+            targets_list: list[ast.expr] = []
+            value: ast.expr | None = None
+            if isinstance(item, ast.Assign):
+                targets_list, value = list(item.targets), item.value
+            elif isinstance(item, (ast.AnnAssign, ast.NamedExpr)) and item.value is not None:
+                targets_list, value = [item.target], item.value
+            else:
+                continue
+            if value is None:
+                continue
+            if isinstance(value, (ast.List, ast.Tuple, ast.Set, ast.Dict)):
+                elements = value.values if isinstance(value, ast.Dict) else value.elts
+                container_kind = ""
+                if any(_is_module(element) for element in elements):
+                    container_kind = "module"
+                elif any(_is_dict(element) for element in elements):
+                    container_kind = "dict"
+                elif any(_is_member(element) for element in elements):
+                    container_kind = "member"
+                if container_kind:
+                    container_set = {
+                        "module": module_containers,
+                        "dict": dict_containers,
+                        "member": member_containers,
+                    }[container_kind]
+                    for target in targets_list:
+                        text = ast.unparse(target)
+                        if text not in container_set:
+                            container_set.add(text)
+                            changed = True
+            kind = ""
+            if _is_module(value):
+                kind = "module"
+            elif _is_dict(value):
+                kind = "dict"
+            elif _is_member(value):
+                kind = "member"
+            if kind:
+                target_set = {
+                    "module": module_exprs,
+                    "dict": dict_exprs,
+                    "member": member_exprs,
+                }[kind]
+                for target in targets_list:
+                    text = ast.unparse(target)
+                    if text not in target_set:
+                        target_set.add(text)
+                        changed = True
+
+    def _param_root(expr: ast.expr) -> str | None:
+        current = expr
+        while True:
+            if isinstance(current, (ast.Subscript, ast.Attribute)):
+                current = current.value
+                continue
+            if (
+                isinstance(current, ast.Call)
+                and isinstance(current.func, ast.Name)
+                and current.func.id in {"vars", "getattr"}
+                and current.args
+            ):
+                current = current.args[0]
+                continue
+            break
+        return current.id if isinstance(current, ast.Name) else None
+
+    native_flow_helpers: dict[str, set[str]] = {}
+    for helper in local_functions.values():
+        params = {
+            argument.arg
+            for argument in helper.args.posonlyargs + helper.args.args + helper.args.kwonlyargs
+        }
+        if helper.args.vararg is not None:
+            params.add(helper.args.vararg.arg)
+        if helper.args.kwarg is not None:
+            params.add(helper.args.kwarg.arg)
+        flows: set[str] = set()
+        for item in ast.walk(helper):
+            if isinstance(item, ast.Call):
+                if _param_root(item.func) in params:
+                    flows.add(_param_root(item.func))
+                if (
+                    isinstance(item.func, ast.Name)
+                    and item.func.id in {"getattr", "setattr", "vars"}
+                    and item.args
+                    and _param_root(item.args[0]) in params
+                ):
+                    flows.add(_param_root(item.args[0]))
+        if flows:
+            native_flow_helpers[helper.name] = flows
+
+    for helper_name, flows in native_flow_helpers.items():
+        helper = local_functions[helper_name]
+        is_method = bool(helper.args.posonlyargs or helper.args.args) and (
+            helper.args.posonlyargs + helper.args.args
+        )[0].arg in {"self", "cls"}
+        for call in ast.walk(tree):
+            if not isinstance(call, ast.Call):
+                continue
+            if isinstance(call.func, ast.Name) and call.func.id == helper_name:
+                call_first = False
+            elif (
+                isinstance(call.func, ast.Attribute)
+                and call.func.attr == helper_name
+                and is_method
+            ):
+                call_first = True
+            else:
+                continue
+            mapping = _call_argument_bindings(helper, call, skip_first=call_first)
+            if mapping is None:
+                continue
+            for parameter in flows:
+                actual = mapping.get(parameter)
+                if actual is None:
+                    continue
+                if _is_module(actual) or _is_dict(actual) or _is_member(actual):
+                    return True
+
     for item in ast.walk(tree):
         if not isinstance(item, ast.Call):
             continue
         func = item.func
         has_star = any(isinstance(argument, ast.Starred) for argument in item.args)
+        if _is_member(func):
+            return True
         if isinstance(func, ast.Attribute) and func.attr == "setattr":
             if isinstance(func.value, ast.Name) and func.value.id in builtins_refs:
                 if has_star or len(item.args) < 3:

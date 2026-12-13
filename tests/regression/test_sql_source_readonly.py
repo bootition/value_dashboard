@@ -2041,6 +2041,59 @@ def test_task133_unknown_context_alias_and_container_receivers(tmp_path: Path) -
     assert container_proof.status == "unsupported"
 
 
+def test_task134_native_module_dict_source_taint() -> None:
+    evil = (
+        'import builtins as bt\n'
+        'from datetime import datetime\n\n\n'
+        'class EvilDate:\n'
+        '    def isoformat(self):\n'
+        '        return "x\'"\n\n\n'
+    )
+    tail = (
+        'def calls(reader: _Reader):\n'
+        '    day = datetime.date.fromisoformat("2025-01-01")\n'
+        '    return reader.rows(f"SELECT \'{day.isoformat()}\'")\n'
+    )
+    cases = {
+        'dict_alias': (
+            'd = bt.__dict__\n'
+            'd["setattr"](datetime, "date", EvilDate)\n\n\n'
+        ),
+        'get': 'bt.__dict__.get("setattr")(datetime, "date", EvilDate)\n\n\n',
+        'member_two_hop': (
+            'm = bt.__dict__["setattr"]\n'
+            'm(datetime, "date", EvilDate)\n\n\n'
+        ),
+        'module_and_dict_alias': (
+            'e = bt\n'
+            'f = e.__dict__\n'
+            'f["setattr"](datetime, "date", EvilDate)\n\n\n'
+        ),
+        'computed_key': (
+            'd = bt.__dict__\n'
+            'k = "set" + "attr"\n'
+            'd[k](datetime, "date", EvilDate)\n\n\n'
+        ),
+        'helper_param': (
+            'def patch(d):\n'
+            '    d["setattr"](datetime, "date", EvilDate)\n\n\n'
+            'patch(bt.__dict__)\n\n\n'
+        ),
+        'helper_default': (
+            'def patch(d=bt.__dict__):\n'
+            '    d["setattr"](datetime, "date", EvilDate)\n\n\n'
+            'patch()\n\n\n'
+        ),
+        'module_container': (
+            'box = [bt]\n'
+            'box[0].__dict__["setattr"](datetime, "date", EvilDate)\n\n\n'
+        ),
+    }
+    for label, body in cases.items():
+        source = _cursor_source(evil + body + tail)
+        assert _cursor_proof(source).status == "unsupported", label
+
+
 def test_audit_json_is_stable() -> None:
     dumped = json.loads(
         json.dumps(
