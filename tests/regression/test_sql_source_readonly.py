@@ -1909,6 +1909,72 @@ def test_task130_after_with_conn_use_requires_keep_alive(tmp_path: Path) -> None
     assert any("keep-alive" in item for item in proof.rejections)
 
 
+def test_task132_builtins_import_alias_setter_identity() -> None:
+    evil = (
+        'import builtins as bt\n'
+        'from datetime import datetime\n\n\n'
+        'class EvilDate:\n'
+        '    def isoformat(self):\n'
+        '        return "x\'"\n\n\n'
+    )
+    imported_alias = _cursor_source(
+        evil
+        + 'bt.setattr(datetime, "date", EvilDate)\n\n\n'
+        'def calls(reader: _Reader):\n'
+        '    day = datetime.date.fromisoformat("2025-01-01")\n'
+        '    return reader.rows(f"SELECT \'{day.isoformat()}\'")\n'
+    )
+    assert _cursor_proof(imported_alias).status == "unsupported"
+
+    name_alias = _cursor_source(
+        evil
+        + 'b = builtins\n'
+        'b.setattr(datetime, "date", EvilDate)\n\n\n'
+        'def calls(reader: _Reader):\n'
+        '    day = datetime.date.fromisoformat("2025-01-01")\n'
+        '    return reader.rows(f"SELECT \'{day.isoformat()}\'")\n'
+    )
+    assert _cursor_proof(name_alias).status == "unsupported"
+
+    setter_alias = _cursor_source(
+        evil
+        + 's = bt.setattr\n'
+        's(datetime, "date", EvilDate)\n\n\n'
+        'def calls(reader: _Reader):\n'
+        '    day = datetime.date.fromisoformat("2025-01-01")\n'
+        '    return reader.rows(f"SELECT \'{day.isoformat()}\'")\n'
+    )
+    assert _cursor_proof(setter_alias).status == "unsupported"
+
+
+def test_task132_conn_alias_lifetime_and_file_context_sink(tmp_path: Path) -> None:
+    original = (
+        '    with store.transaction() as conn:\n'
+        '        conn.execute("INSERT INTO schema_migrations (version) VALUES (1)")\n'
+        '        conn.execute("UPDATE stock_meta SET is_listed = TRUE WHERE is_listed IS NULL")\n'
+    )
+    alias_after = (
+        '    with store.transaction() as conn:\n'
+        '        conn.execute("INSERT INTO schema_migrations (version) VALUES (1)")\n'
+        '        conn.execute("UPDATE stock_meta SET is_listed = TRUE WHERE is_listed IS NULL")\n'
+        '    alias = conn\n'
+        '    alias.execute("SELECT 1")\n'
+    )
+    alias_proof = _schema_proof(tmp_path, _caller(), _SCHEMA_MODULE.replace(original, alias_after))
+    assert alias_proof.status == "unsupported"
+
+    open_with = (
+        '    with store.transaction() as conn:\n'
+        '        conn.execute("INSERT INTO schema_migrations (version) VALUES (1)")\n'
+        '        conn.execute("UPDATE stock_meta SET is_listed = TRUE WHERE is_listed IS NULL")\n'
+        '    with open("/tmp/probe.txt") as conn:\n'
+        '        conn.execute("SELECT 1")\n'
+    )
+    open_proof = _schema_proof(tmp_path, _caller(), _SCHEMA_MODULE.replace(original, open_with))
+    assert open_proof.status == "unsupported"
+    assert any("context" in item for item in open_proof.rejections)
+
+
 def test_audit_json_is_stable() -> None:
     dumped = json.loads(
         json.dumps(

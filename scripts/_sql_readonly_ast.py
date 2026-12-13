@@ -1896,6 +1896,12 @@ def _native_patched_tree(
     # 参数票据按 literal/proven key 分析，未知 key 立即 Unsupported；不能把
     # len(args)>=2 当成所有 setter 的统一判据。
     setattr_aliases = {"setattr"}
+    # 真正的 builtins module identity：literal import（含 as alias）与 Name alias 链，
+    # 不用字符串等于 builtins 判断。
+    builtins_refs = {"builtins"}
+    for local_name, entry in imports.items():
+        if entry.module == "builtins" and entry.name is None:
+            builtins_refs.add(local_name)
     changed = True
     while changed:
         changed = False
@@ -1903,8 +1909,20 @@ def _native_patched_tree(
             if not isinstance(item, ast.Assign):
                 continue
             value = item.value
+            if (
+                len(item.targets) == 1
+                and isinstance(item.targets[0], ast.Name)
+                and isinstance(value, ast.Name)
+                and value.id in builtins_refs
+                and item.targets[0].id not in builtins_refs
+            ):
+                builtins_refs.add(item.targets[0].id)
+                changed = True
             is_setattr = (isinstance(value, ast.Name) and value.id in setattr_aliases) or (
-                isinstance(value, ast.Attribute) and value.attr == "setattr"
+                isinstance(value, ast.Attribute)
+                and value.attr == "setattr"
+                and isinstance(value.value, ast.Name)
+                and value.value.id in builtins_refs
             )
             if not is_setattr:
                 continue
@@ -1990,16 +2008,21 @@ def _native_patched_tree(
             continue
         func = item.func
         has_star = any(isinstance(argument, ast.Starred) for argument in item.args)
-        if (
-            isinstance(func, ast.Attribute)
-            and func.attr == "setattr"
-            and isinstance(func.value, ast.Name)
-            and func.value.id == "builtins"
-        ):
-            if has_star or len(item.args) < 3:
+        if isinstance(func, ast.Attribute) and func.attr == "setattr":
+            if isinstance(func.value, ast.Name) and func.value.id in builtins_refs:
+                if has_star or len(item.args) < 3:
+                    return True
+                if plain_data_base(item.args[0]):
+                    continue
                 return True
-            if plain_data_base(item.args[0]):
-                continue
+            # 地址/identity 未解析的 .setattr 不能当成非 native 放行。
+            return True
+        if (
+            isinstance(func, ast.Call)
+            and isinstance(func.func, ast.Name)
+            and func.func.id == "getattr"
+        ):
+            # 动态 getattr 出来的 setter/任意 native function 一律不可证。
             return True
         if isinstance(func, ast.Subscript) and _value_tainted(func.value):
             return True
@@ -4857,6 +4880,28 @@ def _audit_connection_body(
     # 推断 with 结束后 conn 仍 open；body 外再用同一 conn 必须有 file-local
     # keep-alive 证据，否则 Unsupported（SQL clause 本身不证明连接存活）。
     scoped_statements = list(with_node.body)
+    with_context = with_node.items[0].context_expr if with_node.items else None
+    store_base = (
+        with_context.func.value.id
+        if isinstance(with_context, ast.Call)
+        and isinstance(with_context.func, ast.Attribute)
+        and isinstance(with_context.func.value, ast.Name)
+        and with_context.func.attr in {"transaction", "write_connection"}
+        else None
+    )
+
+    def _is_store_capability_with(candidate: ast.With) -> bool:
+        if len(candidate.items) != 1:
+            return False
+        context = candidate.items[0].context_expr
+        return (
+            isinstance(context, ast.Call)
+            and isinstance(context.func, ast.Attribute)
+            and isinstance(context.func.value, ast.Name)
+            and context.func.attr in {"transaction", "write_connection"}
+            and (store_base is None or context.func.value.id == store_base)
+        )
+
     other_withs = [
         item
         for item in ast.walk(function)
@@ -4867,11 +4912,37 @@ def _audit_connection_body(
             and binding.optional_vars.id == conn_name
             for binding in item.items
         )
+        and _is_store_capability_with(item)
     ]
+    # 该 with 连接能力的 Name alias 闭包（c = conn; m = conn.execute; ...）：
+    # 只要 live DB capability 在 with 外被使用（不限 DML/不限 conn 原名）即 Unsupported。
+    capability_names = set(aliases)
+    changed = True
+    while changed:
+        changed = False
+        for item in ast.walk(function):
+            targets_list: list[ast.expr] = []
+            value: ast.expr | None = None
+            if isinstance(item, ast.Assign):
+                targets_list, value = list(item.targets), item.value
+            elif isinstance(item, (ast.AnnAssign, ast.NamedExpr)) and item.value is not None:
+                targets_list, value = [item.target], item.value
+            else:
+                continue
+            if not any(
+                isinstance(name_node, ast.Name) and name_node.id in capability_names
+                for name_node in ast.walk(value)
+            ):
+                continue
+            for target in targets_list:
+                for name_node in ast.walk(target):
+                    if isinstance(name_node, ast.Name) and name_node.id not in capability_names:
+                        capability_names.add(name_node.id)
+                        changed = True
     with_end = with_node.end_lineno or with_node.lineno
     lifetime_reported: set[str] = set()
     for node in ast.walk(function):
-        if not isinstance(node, ast.Name) or node.id != conn_name:
+        if not isinstance(node, ast.Name) or node.id not in capability_names:
             continue
         if node.lineno <= with_end:
             continue
@@ -5365,6 +5436,23 @@ def _audit_unproven_sql_sinks(
                 if isinstance(target, ast.Name) and target.id not in bound:
                     bound[target.id] = list(bound[value.id])
                     changed = True
+    unknown_context_names: set[str] = set()
+    for item in ast.walk(function):
+        if not isinstance(item, ast.With):
+            continue
+        for binding in item.items:
+            if not isinstance(binding.optional_vars, ast.Name):
+                continue
+            context = binding.context_expr
+            is_store = (
+                isinstance(context, ast.Call)
+                and isinstance(context.func, ast.Attribute)
+                and isinstance(context.func.value, ast.Name)
+                and context.func.value.id == store_param
+                and context.func.attr in {"transaction", "write_connection"}
+            )
+            if not is_store:
+                unknown_context_names.add(binding.optional_vars.id)
     method_aliases: dict[str, str] = {}
     changed = True
     while changed:
@@ -5413,6 +5501,17 @@ def _audit_unproven_sql_sinks(
         ):
             rejections.append(
                 f"line {node.lineno}: SQL method __call__ is an indirect sink, not collected"
+            )
+            continue
+        if (
+            isinstance(node.func, ast.Attribute)
+            and node.func.attr in _SQL_SINK_METHODS
+            and isinstance(node.func.value, ast.Name)
+            and node.func.value.id in unknown_context_names
+        ):
+            rejections.append(
+                f"line {node.lineno}: SQL sink on unknown/file context connection "
+                f"{node.func.value.id!r} is not a proven DB capability even for SELECT"
             )
             continue
         receiver: ast.expr | None = None
