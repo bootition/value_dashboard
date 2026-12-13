@@ -4,8 +4,8 @@
 #
 # 四条设计原则（改之前先读 README，别往这里塞慢检查）：
 #   1. 快     ：总预算 ≤10s。只跑「暂存 .py 的 ruff」+「9 组静态护栏」。慢检查一律不进钩子。
-#   2. 准     ：只看暂存区。没有暂存内容 → 直接 exit 0，不打扰、不打印。
-#   3. 不锁死 ：工具缺失 / 超时 / 环境坏了 → 打印警告后放行（fail-open），绝不把仓库锁死。
+#   2. 准     ：在临时目录导出暂存快照，guards/ruff 都不读工作区。
+#   3. 不锁死 ：明确工具缺失/超时才 fail-open；未知守卫异常绝不能伪装成环境问题。
 #   4. 留痕   ：SKIP_GATES=1 可绕过，但会打醒目警告并记到 $GIT_DIR/hook-skips.log。
 #
 # 副作用边界：只读仓库文件 + 写系统临时目录 + 写 $GIT_DIR/hook-skips.log。
@@ -87,26 +87,41 @@ count_lines() {
         printf 0
     fi
 }
-# 退出码分类：只有「rc=1 且输出确实是一条 finding」才判该红。
-# 其余一律 fail-open —— 钩子的第一职责是别把仓库锁死。
+# 退出码分类：finding 或未知异常判红；只有明确的外部环境缺失才 fail-open。
 #   guards 的 finding 一定带 [RG6] / [RG1] 这类前缀（见 scripts/check_rework_guards.py finding.render）
 #   ruff   的 finding 一定是 path.py:行:列: CODE（--output-format=concise 默认样子）
 # classify_rc <rc> <输出文件> <guards|ruff>  → pass | block | timeout | env
 #
 # 「环境错误」的识别模式（2026-11-19 收窄，reports/140 §11.6 的续修）：
-#   · 必须出现在**行首**（异常类）或**真正来自 shell 的 "command not found" 行**，
+#   · 只认明确的解释器/依赖缺失，必须出现在**行首**或**真正来自 shell**
+#     的 "command not found" 行；任意 Traceback 不算工具缺失。
 #     不允许只凭"消息正文里恰好有这几个词"就放行。
 #   · 旧写法 `command not found|No module named|failed to (spawn|launch)` 没有行首锚定，
 #     于是 ruff 报的 `F821 undefined name 'No module named ...'` 这类**真实 finding**
 #     会被误判成环境问题而**放行** —— 门禁自己制造假绿。同 §11.6 是同一个坑，只是窄口没堵完。
 #   · `command not found` 只认 shell 自己打的那一行（`bash: line 1: uv: command not found`），
 #     因为那是"工具没装"的唯一可靠指纹；行首裸的 `bash:/sh:/dash:/zsh:/ash:/cmd:` 前缀也认。
-ENV_PATTERN='^((Traceback \(most recent call last\):)|(ModuleNotFoundError:)|(ImportError:)|(No module named)|(Failed to (spawn|launch)))|^([^:]*/)?(bash|sh|dash|zsh|ash|cmd)(\.exe)?: .*: command not found$'
+ENV_PATTERN='^(ModuleNotFoundError:|(No module named)|(Failed to (spawn|launch)))|^([^:]*/)?(bash|sh|dash|zsh|ash|cmd)(\.exe)?: .*: command not found$'
 classify_rc() {
     case "$1" in
         0) printf 'pass' ;;
         124 | 143) printf 'timeout' ;;
         1)
+            # 结构化 finding 的证据优先：真违规后即使打印 Traceback 也必须 block。
+            if [ "${3:-guards}" = ruff ]; then
+                if grep -qE '(\.py:[0-9]+:[0-9]+:|-->)' "$2" 2>/dev/null; then
+                    printf 'block'
+                    return 0
+                fi
+            elif grep -qE '\[RG[0-9]+\]' "$2" 2>/dev/null; then
+                printf 'block'
+                return 0
+            fi
+            # app/scripts/tests 自己坏了不是环境缺少第三方包；普通 ImportError 也不赦免。
+            if grep -qE "ModuleNotFoundError: No module named ['\"]?(app|scripts|tests)([.'\"]|$)" "$2" 2>/dev/null; then
+                printf 'block'
+                return 0
+            fi
             # 2026-11-18 加固（reports/140 §11.6）：Exception 类关键字必须**行首锚定**。
             # 否则 ruff 报的某条消息里恰好含 "ImportError" 之类字样时，真实 finding 会被
             # 误判成"环境问题"而**放行**——即门禁自己制造假绿。
@@ -116,15 +131,17 @@ classify_rc() {
             fi
             case "${3:-guards}" in
                 ruff)
-                    # 兼容两种排版：concise 的 "x.py:1:8: F401 ..." 与 pretty 的 "--> x.py:1:8"
-                    if grep -qE '(\.py:[0-9]+:[0-9]+:|-->)' "$2" 2>/dev/null; then printf 'block'; else printf 'env'; fi
+                    # 已进入工具但结果无法分类：没有合规证明，不能默认放行。
+                    printf 'block'
                     ;;
                 *)
-                    if grep -qE '\[RG[0-9]+\]' "$2" 2>/dev/null; then printf 'block'; else printf 'env'; fi
+                    printf 'block'
                     ;;
             esac
             ;;
-        *) printf 'env' ;;
+        *)
+            if grep -qiE "$ENV_PATTERN" "$2" 2>/dev/null; then printf 'env'; else printf 'block'; fi
+            ;;
     esac
 }
 
@@ -168,8 +185,8 @@ if [ -n "${SKIP_GATES:-}" ] && [ "${SKIP_GATES}" != 0 ]; then
         "WARNING: gates SKIPPED via SKIP_GATES=${SKIP_GATES} (no checks ran)"
     say "⚠️  这条记录已写入 \$GIT_DIR/hook-skips.log，属于可审计的绕过。" \
         "WARNING: logged to \$GIT_DIR/hook-skips.log (auditable bypass)."
-    say "⚠️  补跑一次：uv run --locked python scripts/check_rework_guards.py" \
-        "Re-run later: uv run --locked python scripts/check_rework_guards.py"
+    say "⚠️  补跑一次：uv run --locked --no-sync python scripts/check_rework_guards.py" \
+        "Re-run later: uv run --locked --no-sync python scripts/check_rework_guards.py"
     printf '%s ============================================================\n' "$TAG" >&2
     blank
     audit_log "SKIP_GATES=${SKIP_GATES}"
@@ -241,7 +258,7 @@ PY_BIN=""
 RUFF_MODE="" # uv | bin | ""(缺失)
 if command -v uv >/dev/null 2>&1 && [ -f uv.lock ] && [ -f pyproject.toml ]; then
     PY_MODE=uv
-    if [ "$N_PY" -gt 0 ] && tl 25 uv run --locked ruff --version >/dev/null 2>&1; then RUFF_MODE=uv; fi
+    if [ "$N_PY" -gt 0 ] && tl 25 uv run --locked --no-sync ruff --version >/dev/null 2>&1; then RUFF_MODE=uv; fi
 fi
 if [ -z "$PY_MODE" ]; then
     # 逐个探测：Windows 的 python3 可能只是 Microsoft Store 的假壳子，能 `command -v` 到但跑不起来。
@@ -257,29 +274,30 @@ if [ -z "$RUFF_MODE" ] && command -v ruff >/dev/null 2>&1; then RUFF_MODE=bin; f
 
 run_guards() {
     if [ "$PY_MODE" = uv ]; then
-        tl 60 uv run --locked python scripts/check_rework_guards.py
+        (cd "$CHECK_ROOT" && tl 60 uv run --locked --no-sync --project "$REPO_ROOT" \
+            python scripts/check_rework_guards.py --root "$CHECK_ROOT")
     else
-        tl 60 "$PY_BIN" scripts/check_rework_guards.py
+        (cd "$CHECK_ROOT" && tl 60 "$PY_BIN" scripts/check_rework_guards.py --root "$CHECK_ROOT")
     fi
 }
 # --output-format=concise：固定成 "path.py:行:列: CODE msg" 一行一条，
 # 默认的 pretty 格式会多打源码片段、也不利于 classify_rc 可靠识别 finding。
 run_ruff() { # $@ = 文件
     if [ "$RUFF_MODE" = uv ]; then
-        tl 30 uv run --locked ruff check --output-format=concise "$@"
+        tl 30 uv run --locked --no-sync ruff check --output-format=concise "$@"
     else
         tl 30 ruff check --output-format=concise "$@"
     fi
 }
 guards_cmd() { # 给人复制的命令（哪怕当前环境没装 python 也要能打印出可用命令）
     case "$PY_MODE" in
-        uv) printf 'uv run --locked python scripts/check_rework_guards.py' ;;
+        uv) printf 'uv run --locked --no-sync python scripts/check_rework_guards.py' ;;
         bin) printf '%s scripts/check_rework_guards.py' "$PY_BIN" ;;
-        *) printf 'uv run --locked python scripts/check_rework_guards.py' ;;
+        *) printf 'uv run --locked --no-sync python scripts/check_rework_guards.py' ;;
     esac
 }
 ruff_cmd() {
-    if [ "$RUFF_MODE" = uv ]; then printf 'uv run --locked ruff check'; else printf 'ruff check'; fi
+    if [ "$RUFF_MODE" = uv ]; then printf 'uv run --locked --no-sync ruff check'; else printf 'ruff check'; fi
 }
 
 if [ "${VD_HOOK_DRY_RUN:-0}" = 1 ]; then
@@ -289,15 +307,37 @@ if [ "${VD_HOOK_DRY_RUN:-0}" = 1 ]; then
     exit 0
 fi
 
+# ---------------------------------------------------------------- 5.5 只读导出真实暂存快照
+# 不用 stash：更不能拿暂存文件名去读工作区。索引可能是 git commit -- <paths>
+# 的临时索引；GIT_DIR / GIT_INDEX_FILE 保留它，checkout-index 导出的是同一个树。
+CHECK_ROOT="$TMP_DIR/staged-snapshot"
+mkdir -p "$CHECK_ROOT" || {
+    say "无法创建暂存快照目录，无法审核本次提交。" "Cannot create index snapshot."
+    exit 1
+}
+git checkout-index --all --prefix="$CHECK_ROOT/" || {
+    say "无法导出暂存快照，工作区没有被修改，也不会回退到读取工作区。" \
+        "Cannot export index snapshot. Refusing unverified workspace fallback."
+    exit 1
+}
+GIT_DIR=$(git rev-parse --absolute-git-dir) || exit 1
+GIT_WORK_TREE="$CHECK_ROOT"
+# 必须显式保留 Git 可能为 path-limited commit 注入的临时索引，绝不能改回主索引。
+if [ -z "${GIT_INDEX_FILE:-}" ]; then
+    GIT_INDEX_FILE=$(git rev-parse --git-path index) || exit 1
+fi
+export GIT_DIR GIT_WORK_TREE GIT_INDEX_FILE
+
 T0=$(now_ms)
 fail=0
 guards_ran=0
 ruff_ran=0
 
 # ---------------------------------------------------------------- 6. 检查 A：9 组静态护栏（RG1–RG10）
-if [ ! -f scripts/check_rework_guards.py ]; then
-    say "⚠️  未找到 scripts/check_rework_guards.py，跳过护栏检查（fail-open）。" \
-        "WARNING: scripts/check_rework_guards.py missing; skipping guard check."
+if [ ! -f "$CHECK_ROOT/scripts/check_rework_guards.py" ]; then
+    say "❌ 暂存内容缺少反返工检查器，无法证明本次提交合规。" \
+        "FAILED: rework guards are missing from the staged snapshot."
+    exit 1
 elif [ -z "$PY_MODE" ]; then
     say "⚠️  未找到 python（uv/python3/python 都没有），跳过护栏检查（fail-open）。" \
         "WARNING: no python interpreter found; skipping guard check."
@@ -344,7 +384,7 @@ if [ "$N_PY" -gt 0 ]; then
             "WARNING: ruff not found; skipping lint. Fix: uv sync --extra dev"
     else
         set --
-        while IFS= read -r f; do set -- "$@" "$f"; done <"$list_py_gate"
+        while IFS= read -r f; do set -- "$@" "$CHECK_ROOT/$f"; done <"$list_py_gate"
         out="$TMP_DIR/ruff.log"
         rc=0
         run_ruff "$@" >"$out" 2>&1 || rc=$?

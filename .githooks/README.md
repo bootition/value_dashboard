@@ -49,13 +49,20 @@ bash .githooks/pre-commit; echo exit=$?        # 无暂存内容时应快速 exi
 | 触发条件 | 跑什么 | 量级 |
 | --- | --- | --- |
 | 暂存区为空 | **什么都不跑**，静默 `exit 0` | ~0.2s |
-| 任意暂存内容 | `uv run --locked python scripts/check_rework_guards.py`（RG1–RG9 九组） | ~3s |
+| 任意暂存内容 | `git checkout-index --all` 导出暂存快照；`check_rework_guards.py --root <快照>`（RG1–RG10） | ~3s |
 | 暂存 `app/**`、`tests/**`、`conftest.py`、`_pytest_policy.py` 的 `.py` | `uv run --locked ruff check --output-format=concise <只这些文件>` | ~0.3–1s |
 | 暂存 `docs/**/*.md` | **不额外跑**（编号/front-matter/supersede/真相源已由 RG6–RG9 覆盖），只打一行提示 | 0 |
 | 暂存 `frontend/**` | **不跑** lint/test/build，只打一行提示 | 0 |
 | 暂存 `scripts/**` 等其它 `.py` | 不 lint（存量债务，见 §8），只打一行提示 | 0 |
 
 RG1–RG9 具体是什么，见 `scripts/check_rework_guards.py` 文件头 docstring 与 `AGENTS.md` 反返工段落。
+
+**暂存快照契约**：guards 与 ruff 只读系统临时目录中由 `git checkout-index` 导出的索引树；
+保留 `GIT_DIR` 与 Git 为 `git commit -- <paths>` 提供的 `GIT_INDEX_FILE`，不 stash、不修改工作区。
+解释器/工程解析仍指向原仓库；uv 显式使用 `--no-sync --project "$REPO_ROOT"`，不在临时树新建 `.venv`。
+结构化 RG/ruff finding 优先于异常分类；未知守卫异常阻断，项目内部模块/符号导入失败也算代码缺陷。
+只有明确的外部工具/依赖缺失或已显式告警的超时才 fail-open；未知返回码、检查器被暂存删除均阻断。
+不再对所有 ImportError/Traceback 放行。
 
 ---
 
@@ -151,8 +158,5 @@ wc -l .git/hook-skips.log && tail -20 .git/hook-skips.log
   范围外的 `.py` 只提示不拦截；要强制可用 `VD_HOOK_RUFF_ALL=1`，彻底解决应放到 CI 或单独清理批次。
 - **钩子不做「工作区是否干净」检查**：本仓库常有多个 agent 并行改文件，那样会天天误报。
 - **副作用边界**：钩子只读仓库文件 + 写系统临时目录 + 写 `$GIT_DIR/hook-skips.log`，
-  **不修改工作区任何文件**。两个已知例外，都是 `uv run --locked` 自身的行为：
-  - 触发 sync 时会写 `.venv/`（已在 `.gitignore` 内）；
-  - 触发 sync 时 uv 会在仓库根留下 `uv-*.lock`（进程互斥锁，**未**被 `.gitignore` 覆盖）。
-    ⇒ 建议 `.gitignore` 加一行 `uv-*.lock`，与下面 `.gitattributes` 那条一起补。
+  **不修改工作区任何文件**。钩子的 uv 调用已带 `--no-sync`，不会为快照新建或同步环境。
 - 建议在 `.gitattributes` 里加一行 `.githooks/* text eol=lf`，从根本上避免 CRLF 事故。
