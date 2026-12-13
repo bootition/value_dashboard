@@ -564,6 +564,31 @@ def _audit_loader_namespace_integrity(
     sys_name, importlib_name = sys_locals[0], importlib_locals[0]
     if sys_name != "sys" or importlib_name != "importlib":
         raise _Unsupported("loader_import_alias_unsupported")
+    from_sys_aliases: set[str] = set()
+    from_importlib_aliases: set[str] = set()
+    guarded_import_locals: set[str] = set()
+    for node in tree.body:
+        if not isinstance(node, ast.ImportFrom) or not node.module:
+            continue
+        for alias in node.names:
+            local_name = alias.asname or alias.name
+            if node.module == "sys" and alias.name == "modules":
+                from_sys_aliases.add(local_name)
+                guarded_import_locals.add(local_name)
+            elif node.module == "importlib":
+                from_importlib_aliases.add(local_name)
+                guarded_import_locals.add(local_name)
+            elif node.module == "builtins" and alias.name in {"setattr", "delattr", "getattr"}:
+                raise _Unsupported("loader_builtin_writer_import")
+    for local_name in guarded_import_locals:
+        if _binding_nodes(tree, local_name):
+            raise _Unsupported(f"loader_import_rebound:{local_name}")
+        if any(
+            isinstance(item, (ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef))
+            and item.name == local_name
+            for item in ast.walk(tree)
+        ):
+            raise _Unsupported(f"loader_import_shadowed:{local_name}")
     for local_name in (sys_name, importlib_name):
         if _binding_nodes(tree, local_name):
             raise _Unsupported(f"loader_import_rebound:{local_name}")
@@ -639,6 +664,63 @@ def _audit_loader_namespace_integrity(
             return current.func.id
         return current.id if isinstance(current, ast.Name) else None
 
+    registry_aliases = {sys_name} | from_sys_aliases
+    util_aliases = {importlib_name} | from_importlib_aliases
+    entry_aliases: set[str] = set()
+    changed = True
+    while changed:
+        changed = False
+        for node in tree.body:
+            if not (
+                isinstance(node, ast.Assign)
+                and len(node.targets) == 1
+                and isinstance(node.targets[0], ast.Name)
+            ):
+                continue
+            target = node.targets[0].id
+            value = node.value
+            if isinstance(value, ast.Name):
+                resolved = resolve(value.id)
+                if resolved in registry_aliases and target not in registry_aliases:
+                    registry_aliases.add(target)
+                    changed = True
+                if resolved in util_aliases and target not in util_aliases:
+                    util_aliases.add(target)
+                    changed = True
+                if resolved in entry_aliases and target not in entry_aliases:
+                    entry_aliases.add(target)
+                    changed = True
+            if (
+                isinstance(value, ast.Attribute)
+                and value.attr == "modules"
+                and isinstance(value.value, ast.Name)
+                and resolve(value.value.id) in registry_aliases
+                and target not in registry_aliases
+            ):
+                registry_aliases.add(target)
+                changed = True
+            if (
+                isinstance(value, ast.Attribute)
+                and isinstance(value.value, ast.Name)
+                and resolve(value.value.id) == importlib_name
+                and target not in util_aliases
+            ):
+                util_aliases.add(target)
+                changed = True
+            if (
+                isinstance(value, ast.Subscript)
+                and isinstance(value.value, ast.Attribute)
+                and value.value.attr == "modules"
+                and isinstance(value.value.value, ast.Name)
+                and resolve(value.value.value.id) in registry_aliases
+                and target not in entry_aliases
+            ):
+                entry_aliases.add(target)
+                changed = True
+            if is_self_module(value) and target not in entry_aliases:
+                entry_aliases.add(target)
+                changed = True
+
     def mutates_module_state(target: ast.expr) -> bool:
         if is_self_module(target):
             return True
@@ -653,7 +735,11 @@ def _audit_loader_namespace_integrity(
         ):
             return True
         root = root_name(target)
-        return root is not None and resolve(root) == "__namespace__"
+        return root is not None and (
+            resolve(root) == "__namespace__"
+            or root in registry_aliases
+            or root in entry_aliases
+        )
 
     for node in ast.walk(tree):
         if (
@@ -669,6 +755,9 @@ def _audit_loader_namespace_integrity(
                 else [node.target]
             )
             for target in assigned:
+                root = root_name(target)
+                if root is not None and root in util_aliases:
+                    raise _Unsupported("loader_importlib_member_write")
                 if not mutates_module_state(target):
                     continue
                 canonical = (
@@ -689,14 +778,58 @@ def _audit_loader_namespace_integrity(
                 is_self_module(receiver)
                 or (isinstance(receiver, ast.Name) and resolve(receiver.id) == sys_name)
                 or (
+                    isinstance(receiver, ast.Name)
+                    and resolve(receiver.id) in registry_aliases
+                )
+                or (
                     isinstance(receiver, ast.Attribute)
                     and receiver.attr == "modules"
                     and isinstance(receiver.value, ast.Name)
                     and resolve(receiver.value.id) == sys_name
                 )
                 or root_name(receiver) == "__namespace__"
+                or (
+                    root_name(receiver) is not None
+                    and root_name(receiver) in (registry_aliases | entry_aliases | util_aliases)
+                )
             ):
                 raise _Unsupported("loader_module_state_method")
+        if (
+            isinstance(node, ast.Call)
+            and isinstance(node.func, ast.Name)
+            and node.func.id == "getattr"
+        ):
+            if any(
+                isinstance(argument, ast.Constant)
+                and argument.value in {"__dict__", "__class__", "__mro__", "__bases__"}
+                for argument in node.args
+            ):
+                raise _Unsupported("loader_dynamic_member_address")
+            if node.args:
+                first = node.args[0]
+                if (
+                    is_self_module(first)
+                    or (
+                        isinstance(first, ast.Name)
+                        and resolve(first.id) in (registry_aliases | util_aliases | entry_aliases)
+                    )
+                ):
+                    raise _Unsupported("loader_dynamic_member_address")
+        if (
+            isinstance(node, ast.Call)
+            and isinstance(node.func, ast.Name)
+            and node.func.id in {"vars", "globals", "locals"}
+            and node.args
+        ):
+            first = node.args[0]
+            if (
+                is_self_module(first)
+                or (
+                    isinstance(first, ast.Name)
+                    and resolve(first.id) in (registry_aliases | util_aliases | entry_aliases)
+                )
+            ):
+                raise _Unsupported("loader_dynamic_member_address")
 
 
 def _verify_loader(

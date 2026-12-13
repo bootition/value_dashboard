@@ -1450,11 +1450,23 @@ def test_runtime_alternate_module_never_matches_real_sibling(tmp_path: Path) -> 
     evil.__spec__ = types.SimpleNamespace(origin=str(evil_path))
     evil.__file__ = str(evil_path)
     evil._cold_archive_split_mtime = evil_path.stat().st_mtime_ns
+    saved_split = sys.modules.get("vd_cold_archive_split")
     try:
         spec.loader.exec_module(switch_module)
         assert switch_module._is_current_split_module(evil) is False
+        original_script = switch_module.SPLIT_SCRIPT
+        switch_module.SPLIT_SCRIPT = evil_path
+        loaded_evil = switch_module._load_split_module()
+        assert loaded_evil.PARKED_SUFFIX == "__evPARKED"
+        switch_module.SPLIT_SCRIPT = original_script
+        loaded_real = switch_module._load_split_module()
+        assert loaded_real.PARKED_SUFFIX == "__cold_parked"
     finally:
         sys.modules.pop(module_name, None)
+        if saved_split is None:
+            sys.modules.pop("vd_cold_archive_split", None)
+        else:
+            sys.modules["vd_cold_archive_split"] = saved_split
 
 
 def test_self_module_and_import_receiver_rewrites_fail(tmp_path: Path) -> None:
@@ -1529,6 +1541,73 @@ def test_self_module_and_import_receiver_rewrites_fail(tmp_path: Path) -> None:
             "path_free",
             "namespace_",
             "dynamic",
+        )
+
+
+def test_privileged_module_alias_and_factory_writes_fail(tmp_path: Path) -> None:
+    split_literal = 'SPLIT_SCRIPT = PROJECT_ROOT / "scripts" / "cold_archive_split.py"'
+    evil_source = SPLIT_SCRIPT.read_text(encoding="utf-8").replace(
+        'PARKED_SUFFIX = "__cold_parked"', 'PARKED_SUFFIX = "__evPARKED"', 1
+    )
+    evil_setup = (
+        'SPLIT_EVIL = PROJECT_ROOT / "scripts" / "cold_archive_split_evil.py"\n'
+    )
+    cases = {
+        "from-sys-modules": (
+            split_literal,
+            split_literal + "\nfrom sys import modules\nmodules[__name__] = object()",
+        ),
+        "from-importlib-util": (
+            split_literal,
+            split_literal
+            + "\nfrom importlib import util\nutil.spec_from_file_location = _fake",
+        ),
+        "from-builtins-setattr": (
+            split_literal,
+            split_literal
+            + "\nfrom builtins import setattr\n"
+            + evil_setup
+            + "setattr(sys.modules[__name__], 'SPLIT_SCRIPT', SPLIT_EVIL)",
+        ),
+        "registry-attribute-alias": (
+            split_literal,
+            split_literal + "\n_reg = sys.modules\n_reg['some_key'] = None",
+        ),
+        "util-attribute-alias": (
+            split_literal,
+            split_literal
+            + "\n_iu = importlib.util\n_iu.spec_from_file_location = _fake",
+        ),
+        "pseudo-cached-object": (
+            split_literal,
+            split_literal
+            + "\n"
+            + evil_setup
+            + "_reg2 = sys.modules['vd_cold_archive_split']\n"
+            + "_reg2.SPLIT_SCRIPT = SPLIT_EVIL",
+        ),
+        "getattr-dict-update": (
+            split_literal,
+            split_literal
+            + "\n"
+            + evil_setup
+            + "getattr(sys.modules[__name__], '__dict__').update("
+            + "{'SPLIT_SCRIPT': SPLIT_EVIL})",
+        ),
+    }
+    for name, (old, new) in cases.items():
+        proof = _mutated_proof(
+            tmp_path / name,
+            switch_mutations=((old, new),),
+            extra_files={"cold_archive_split_evil.py": evil_source},
+        )
+        _assert_unsupported_any(
+            proof,
+            "loader_",
+            "module_literal",
+            "namespace_",
+            "dynamic",
+            "split_source_",
         )
 
 
