@@ -16,7 +16,8 @@
 
 - 只读：只读日志文件（`mtime` + 尾部若干字节）、只打本机 `127.0.0.1` 的 health 接口、
   只读文件系统剩余空间；**绝不打开 `data/` 下的正式库**（更新子进程正在写它）。
-- 唯一的写入是**追加** `data/logs/watchdog.log`（一行一个 JSON，>5 MB 自截断）。
+- 写入仅限追加 `data/logs/watchdog.log`（一行一个 JSON，>5 MB 自截断），以及用
+  同目录临时文件原子替换 `data/logs/watchdog-latest.json`（供 Web 读取最新事实）。
 - 零依赖：只用标准库。
 
 ## 检查项（9 项，每项输出 OK/WARN/FAIL + 证据）
@@ -44,7 +45,7 @@ python scripts/watch_service.py
 # 机器可读（给将来的告警接入用）
 python scripts/watch_service.py --json
 
-# 只连不查日志（例如临时排查）
+# 只连不查日志（例如临时排查；不覆盖完整 latest 快照）
 python scripts/watch_service.py --health-only
 
 # 关掉 watchdog.log 追加（纯观察，不落任何文件）
@@ -66,6 +67,7 @@ import re
 import shutil
 import subprocess
 import sys
+import tempfile
 import urllib.error
 import urllib.request
 from collections.abc import Iterator, Sequence
@@ -92,6 +94,8 @@ HEARTBEAT_PID_RE = re.compile(r"pid=(\d+)")
 READ_CHUNK_BYTES = 256 * 1024
 DEFAULT_WATCHDOG_LOG_MAX_BYTES = 5 * 1024 * 1024
 DEFAULT_WATCHDOG_LOG_KEEP_LINES = 1000
+WATCHDOG_LATEST_SCHEMA_VERSION = 1
+WATCHDOG_LATEST_SOURCE = "watch_service.py"
 TAIL_SNIPPET_LINES = 5
 SNIPPET_CHARS = 200
 
@@ -156,6 +160,7 @@ class Options:
     fallback_log: Path
     update_log: Path
     watchdog_log: Path
+    watchdog_latest: Path
     data_dir: Path
     restart_script: Path
     heartbeat_stale_min: float
@@ -1049,6 +1054,61 @@ def append_watchdog_log(
     return True, f"已追加（截断={'是' if truncated else '否'}）"
 
 
+def build_latest_report(
+    checks: Sequence[Check], now: datetime, *, action: str | None
+) -> dict[str, Any]:
+    """供 Web 消费的扁平契约；WARN 也是必须可见的 degraded，不能藏进 OK 计数。"""
+    issues = [item.to_dict() for item in checks if item.status in (STATUS_WARN, STATUS_FAIL)]
+    return {
+        "schema_version": WATCHDOG_LATEST_SCHEMA_VERSION,
+        "check_at": format_dt(now),
+        "health": "degraded" if issues else "healthy",
+        "issues": issues,
+        "action": action,
+        "source": WATCHDOG_LATEST_SOURCE,
+    }
+
+
+def write_latest_report(
+    options: Options, checks: Sequence[Check], now: datetime, *, action: str | None
+) -> tuple[bool, str]:
+    """原子替换最新事实；失败保留上一份并明确报错，由调用方 fail-closed。"""
+    if not options.write_log:
+        return True, "已用 --no-write-log 关闭"
+    if options.health_only:
+        return True, "--health-only 是局部排查，不覆盖完整值守快照"
+    path = options.watchdog_latest
+    temporary: Path | None = None
+    try:
+        path.parent.mkdir(parents=True, exist_ok=True)
+        with tempfile.NamedTemporaryFile(
+            mode="w",
+            encoding="utf-8",
+            newline="\n",
+            dir=path.parent,
+            prefix=f"{path.name}.",
+            suffix=".tmp",
+            delete=False,
+        ) as handle:
+            temporary = Path(handle.name)
+            json.dump(
+                build_latest_report(checks, now, action=action),
+                handle,
+                ensure_ascii=False,
+                indent=2,
+            )
+            handle.write("\n")
+            handle.flush()
+            os.fsync(handle.fileno())
+        os.replace(temporary, path)
+    except (OSError, TypeError, ValueError) as error:
+        if temporary is not None:
+            with contextlib.suppress(OSError):
+                temporary.unlink(missing_ok=True)
+        return False, f"{path} 写入失败: {type(error).__name__}: {error}"
+    return True, f"已原子替换 {path}"
+
+
 def render_report(
     options: Options,
     checks: Sequence[Check],
@@ -1057,9 +1117,11 @@ def render_report(
     action: str | None,
     detail: str,
     log_note: str,
+    latest_note: str,
+    persistence_errors: Sequence[str] = (),
 ) -> str:
     summary = summarize(checks)
-    exit_code = 1 if summary["fail"] else 0
+    exit_code = 1 if summary["fail"] or persistence_errors else 0
     if options.emit_json:
         payload = {
             "timestamp": format_dt(now),
@@ -1070,6 +1132,8 @@ def render_report(
             "action": action,
             "action_detail": detail or None,
             "watchdog_log": None if not options.write_log else str(options.watchdog_log),
+            "watchdog_latest": None if not options.write_log else str(options.watchdog_latest),
+            "persistence_errors": list(persistence_errors),
         }
         return json.dumps(payload, ensure_ascii=False, indent=2)
     lines = [f"# watch_service {format_dt(now)}  {options.health_url}"]
@@ -1077,6 +1141,8 @@ def render_report(
     if action is not None:
         lines.append(f"FIX   action={action}  {detail}")
     lines.append(f"note: watchdog.log {log_note}")
+    lines.append(f"note: watchdog-latest.json {latest_note}")
+    lines.extend(f"FAIL   persistence    {error}" for error in persistence_errors)
     lines.append(
         f"SUMMARY: ok={summary['ok']} warn={summary['warn']} fail={summary['fail']}"
     )
@@ -1092,7 +1158,7 @@ def build_parser() -> argparse.ArgumentParser:
         description=(
             "外部服务守护（单次只读体检）：每 5 分钟由计划任务拉起一次，"
             "默认只报告不动作。\n"
-            "无 FAIL 退出码 0，有 FAIL 退出码 1。"
+            "无 FAIL 且报告写入成功退出码 0；有 FAIL 或报告写入失败退出码 1。"
         ),
         epilog=(
             "示例：\n"
@@ -1176,7 +1242,9 @@ def build_parser() -> argparse.ArgumentParser:
         "--json", action="store_true", dest="emit_json", help="输出结构化 JSON（供告警接入）"
     )
     parser.add_argument(
-        "--health-only", action="store_true", help="只跑 health 一项（临时排查用）"
+        "--health-only",
+        action="store_true",
+        help="只跑 health 一项（临时排查用；不覆盖完整 watchdog-latest.json）",
     )
     parser.add_argument(
         "--fix",
@@ -1185,7 +1253,9 @@ def build_parser() -> argparse.ArgumentParser:
         help="仅在 health FAIL（连不上）时用 start.bat 重启；503 不触发（默认关闭）",
     )
     parser.add_argument(
-        "--no-write-log", action="store_true", help="不追加 data/logs/watchdog.log（纯观察）"
+        "--no-write-log",
+        action="store_true",
+        help="不追加 watchdog.log，也不写 watchdog-latest.json（纯观察）",
     )
     parser.add_argument(
         "--watchdog-log-max-bytes",
@@ -1205,6 +1275,7 @@ def build_parser() -> argparse.ArgumentParser:
 def build_options(namespace: argparse.Namespace) -> Options:
     data_dir = Path(namespace.data_dir).expanduser() if namespace.data_dir else REPO_ROOT / "data"
     logs_dir = data_dir / "logs"
+    latest_override = os.environ.get("VD_WATCHDOG_LATEST_PATH")
 
     def pick(value: str | None, fallback: Path) -> Path:
         return Path(value).expanduser() if value else fallback
@@ -1216,6 +1287,7 @@ def build_options(namespace: argparse.Namespace) -> Options:
         fallback_log=pick(namespace.fallback_log, logs_dir / "app-fallback.log"),
         update_log=pick(namespace.update_log, logs_dir / "auto-update-child.log"),
         watchdog_log=pick(namespace.watchdog_log, logs_dir / "watchdog.log"),
+        watchdog_latest=pick(latest_override, logs_dir / "watchdog-latest.json"),
         data_dir=data_dir,
         restart_script=pick(namespace.restart_script, REPO_ROOT / "start.bat"),
         heartbeat_stale_min=namespace.heartbeat_stale_min,
@@ -1259,12 +1331,30 @@ def main(argv: Sequence[str] | None = None) -> int:
     checks = run_checks(options, now=now)
     action, detail = apply_fix(options, checks) if options.apply_fix else (None, "")
     entry = build_entry(checks, now, action=action, detail=detail)
+    latest_written, latest_note = write_latest_report(options, checks, now, action=action)
+    if not latest_written:
+        entry["latest_report_error"] = latest_note
     written, log_note = append_watchdog_log(options, entry)
+    persistence_errors: list[str] = []
     if options.write_log and not written:
         log_note = f"写入失败（{log_note}）"
-    report = render_report(options, checks, now, action=action, detail=detail, log_note=log_note)
+        persistence_errors.append(f"watchdog.log {log_note}")
+    if not latest_written:
+        persistence_errors.append(f"watchdog-latest.json {latest_note}")
+    report = render_report(
+        options,
+        checks,
+        now,
+        action=action,
+        detail=detail,
+        log_note=log_note,
+        latest_note=latest_note,
+        persistence_errors=persistence_errors,
+    )
     print(report)
-    return 1 if summarize(checks)["fail"] else 0
+    for error in persistence_errors:
+        print(f"FAIL   persistence    {error}", file=sys.stderr)
+    return 1 if summarize(checks)["fail"] or persistence_errors else 0
 
 
 if __name__ == "__main__":

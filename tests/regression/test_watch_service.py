@@ -47,6 +47,7 @@ class FakeEnv:
     fallback_log: Path
     update_log: Path
     watchdog_log: Path
+    watchdog_latest: Path
 
 
 @pytest.fixture
@@ -59,7 +60,13 @@ def env(tmp_path: Path) -> FakeEnv:
         fallback_log=logs / "app-fallback.log",
         update_log=logs / "auto-update-child.log",
         watchdog_log=logs / "watchdog.log",
+        watchdog_latest=logs / "watchdog-latest.json",
     )
+
+@pytest.fixture(autouse=True)
+def isolate_latest_path(monkeypatch: pytest.MonkeyPatch) -> None:
+    """外部环境的覆盖变量也不能让测试写出本次 tmp_path。"""
+    monkeypatch.delenv("VD_WATCHDOG_LATEST_PATH", raising=False)
 
 
 def stamp(minutes_ago: float, now: datetime) -> str:
@@ -196,6 +203,152 @@ def test_all_healthy_reports_zero_and_exits_zero(
     assert entry["summary"]["fail"] == 0
     assert entry["checks"]["heartbeat"] == "OK"
     assert entry["ts"]  # 每行都带时间戳
+
+
+def test_latest_report_atomically_persists_healthy_fact(
+    env: FakeEnv, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    """latest 是最新事实快照：全 OK 才 healthy，同目录临时文件完成后 replace。"""
+    now = datetime.now()
+    healthy_world(env, now)
+    patch_probes(monkeypatch)
+    replacements: list[tuple[Path, Path]] = []
+    real_replace = watch_service.os.replace
+
+    def recording_replace(source, destination) -> None:
+        replacements.append((Path(source), Path(destination)))
+        real_replace(source, destination)
+
+    monkeypatch.setattr(watch_service.os, "replace", recording_replace)
+
+    code, _ = run_json(capsys, base_args(env))
+
+    assert code == 0
+    latest = json.loads(env.watchdog_latest.read_text(encoding="utf-8"))
+    assert set(latest) == {"schema_version", "check_at", "health", "issues", "action", "source"}
+    assert latest["schema_version"] == 1
+    assert datetime.strptime(latest["check_at"], "%Y-%m-%d %H:%M:%S")
+    assert latest["health"] == "healthy"
+    assert latest["issues"] == []
+    assert latest["action"] is None
+    assert latest["source"] == "watch_service.py"
+    temporary, destination = replacements[-1]
+    assert destination == env.watchdog_latest
+    assert temporary.parent == destination.parent
+    assert temporary.suffix == ".tmp"
+    assert not temporary.exists()
+    assert list(env.watchdog_latest.parent.glob("watchdog-latest.json.*.tmp")) == []
+
+@pytest.mark.parametrize(
+    ("restart_ok", "expected_action"),
+    [(True, "restart"), (False, "restart-failed")],
+)
+def test_latest_report_exposes_warn_fail_and_fix_result(
+    env: FakeEnv,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+    restart_ok: bool,
+    expected_action: str,
+) -> None:
+    """WARN/FAIL 都是 issues；--fix 的两种结果与检查发生时间一起持久化。"""
+    now = datetime.now()
+    healthy_world(env, now)
+    write_log(env.fallback_log, [f"{stamp(1, now)} [WARNING] stderr 链路已降级"])
+    patch_probes(monkeypatch, health=(None, {}, "URLError: connection refused"))
+    monkeypatch.setattr(
+        watch_service,
+        "restart_service",
+        lambda options: (restart_ok, "fake restart result"),
+    )
+
+    code, _ = run_json(capsys, base_args(env, "--fix"))
+
+    assert code == 1
+    latest = json.loads(env.watchdog_latest.read_text(encoding="utf-8"))
+    assert latest["health"] == "degraded"
+    assert latest["action"] == expected_action
+    issues = {item["name"]: item for item in latest["issues"]}
+    assert issues["health"]["status"] == "FAIL"
+    assert issues["fallback-log"]["status"] == "WARN"
+    assert set(issues["health"]) == {"name", "status", "message", "evidence"}
+
+
+def test_latest_report_path_can_be_overridden_for_isolated_runs(
+    env: FakeEnv, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    """VD_WATCHDOG_LATEST_PATH 指向另一临时位置，默认路径不被写入。"""
+    now = datetime.now()
+    healthy_world(env, now)
+    patch_probes(monkeypatch)
+    override = env.data_dir / "isolated" / "visible-watchdog.json"
+    monkeypatch.setenv("VD_WATCHDOG_LATEST_PATH", str(override))
+
+    code, _ = run_json(capsys, base_args(env))
+
+    assert code == 0
+    assert json.loads(override.read_text(encoding="utf-8"))["health"] == "healthy"
+    assert not env.watchdog_latest.exists()
+
+
+def test_latest_report_replace_failure_is_not_healthy_or_silent(
+    env: FakeEnv, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    """反向用例：replace 失败须退出 1、输出错误、保留旧件且清理临时文件。"""
+    now = datetime.now()
+    healthy_world(env, now)
+    patch_probes(monkeypatch)
+    previous = {
+        "schema_version": 1,
+        "check_at": "2026-01-01 00:00:00",
+        "health": "healthy",
+        "issues": [],
+        "action": None,
+        "source": "watch_service.py",
+    }
+    write_log(env.watchdog_latest, [json.dumps(previous)])
+
+    def deny_replace(source, destination) -> None:
+        raise OSError("simulated atomic replace denial")
+
+    monkeypatch.setattr(watch_service.os, "replace", deny_replace)
+
+    code = watch_service.main([*base_args(env), "--json"])
+    captured = capsys.readouterr()
+    report = json.loads(captured.out)
+
+    assert code == 1
+    assert report["summary"]["fail"] == 0  # 失败来自报告通道，不篡改原 9 项检查。
+    assert report["exit_code"] == 1
+    assert len(report["persistence_errors"]) == 1
+    assert "simulated atomic replace denial" in report["persistence_errors"][0]
+    assert "FAIL" in captured.err
+    assert "simulated atomic replace denial" in captured.err
+    assert json.loads(env.watchdog_latest.read_text(encoding="utf-8")) == previous
+    assert list(env.watchdog_latest.parent.glob("watchdog-latest.json.*.tmp")) == []
+    entry = json.loads(env.watchdog_log.read_text(encoding="utf-8").strip())
+    assert "simulated atomic replace denial" in entry["latest_report_error"]
+
+
+def test_health_only_does_not_replace_full_latest_fact(
+    env: FakeEnv, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    """单项临时排查不能把未检查的其余八项写成假健康。"""
+    patch_probes(monkeypatch)
+    previous = {
+        "schema_version": 1,
+        "check_at": "2026-01-01 00:00:00",
+        "health": "degraded",
+        "issues": [{"name": "heartbeat", "status": "FAIL", "message": "old", "evidence": {}}],
+        "action": None,
+        "source": "watch_service.py",
+    }
+    write_log(env.watchdog_latest, [json.dumps(previous)])
+
+    code, report = run_json(capsys, base_args(env, "--health-only"))
+
+    assert code == 0
+    assert report["summary"]["total"] == 1
+    assert json.loads(env.watchdog_latest.read_text(encoding="utf-8")) == previous
 
 
 def test_stale_heartbeat_fails_and_exits_one(
@@ -562,6 +715,7 @@ def test_no_write_log_leaves_no_file(
 
     assert code == 0
     assert not env.watchdog_log.exists()
+    assert not env.watchdog_latest.exists()
     assert "SUMMARY" in out
 
 
@@ -571,30 +725,20 @@ def test_no_write_log_leaves_no_file(
 # （实测 19:11:12 出现 `conhost.exe parent=pythonw.exe`）。
 
 
-def test_all_subprocess_calls_suppress_console_window(monkeypatch) -> None:
-    """`find_port_owner_pid` / `process_alive` 的子进程必须带 CREATE_NO_WINDOW。"""
+def test_process_probes_never_start_console_subprocesses(monkeypatch) -> None:
+    """ctypes 探针不得退回 netstat/tasklist：任何子进程都可能拉起可见终端。"""
     if os.name != "nt":
         pytest.skip("只在 Windows 上有 conhost 弹窗问题")
 
-    captured: list[list[str]] = []
+    def forbid_subprocess(*args, **kwargs) -> None:
+        raise AssertionError("进程探针不应启动子进程")
 
-    class _Done:
-        stdout = ""
-        returncode = 0
-
-    def fake_run(cmd, **kwargs):
-        captured.append(cmd)
-        assert kwargs.get("creationflags") == watch_service.HIDDEN_CREATIONFLAGS, kwargs
-        info = kwargs.get("startupinfo")
-        assert info is not None and info.dwFlags & 1, "缺 STARTF_USESHOWWINDOW"
-        return _Done()
-
-    monkeypatch.setattr(watch_service.subprocess, "run", fake_run)
+    monkeypatch.setattr(watch_service.subprocess, "run", forbid_subprocess)
+    monkeypatch.setattr(watch_service.subprocess, "Popen", forbid_subprocess)
 
     watch_service.find_port_owner_pid(8765)
     watch_service.process_exists(999999)
 
-    assert len(captured) == 2, captured
     assert watch_service.HIDDEN_CREATIONFLAGS & 0x08000000, "必须是 CREATE_NO_WINDOW"
 
 
@@ -621,6 +765,7 @@ def _mk_options(env: FakeEnv) -> watch_service.Options:
         fallback_log=env.fallback_log,
         update_log=env.update_log,
         watchdog_log=env.watchdog_log,
+        watchdog_latest=env.watchdog_latest,
         data_dir=env.data_dir,
         restart_script=env.data_dir / "start.bat",
         heartbeat_stale_min=12.0,

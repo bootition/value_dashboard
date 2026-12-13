@@ -3,7 +3,7 @@ title: 外部服务守护（ValueDashboard-Watchdog）运行手册
 status: approved
 category: runbooks
 created: 2026-12-02
-last-reviewed: 2026-12-02
+last-reviewed: 2026-12-13
 ---
 
 # 外部服务守护（ValueDashboard-Watchdog）运行手册
@@ -18,7 +18,8 @@ last-reviewed: 2026-12-02
 ## 0. 一句话
 
 计划任务每 **5 分钟**拉起一次 `scripts/watch_service.py`（单次、零依赖、**只读**），
-有任何 FAIL 就以**退出码 1** 结束；每次结论追加一行 JSON 到 `data/logs/watchdog.log`。
+有任何 FAIL 或报告持久化失败就以**退出码 1** 结束；每次结论追加一行 JSON 到
+`data/logs/watchdog.log`，并原子替换供 Web 读取的 `data/logs/watchdog-latest.json`。
 
 ## 1. 安装 / 卸载 / 验证
 
@@ -45,13 +46,14 @@ Get-ScheduledTaskInfo -TaskName ValueDashboard-Watchdog
 .venv/Scripts/python.exe scripts/watch_service.py --help     # 全部参数与默认值
 ```
 
-退出码：**无 FAIL → 0；有 FAIL → 1**（WARN 不影响退出码）。
+退出码：**无 FAIL 且报告写入成功 → 0；有 FAIL 或任一报告写入失败 → 1**。
+WARN 单独出现时不影响退出码，但会进入 latest 的 `issues`，使 `health=degraded`。
 
 ### 注册脚本里几个刻意的选择
 
 | 选择 | 为什么 |
 |---|---|
-| 解释器默认 `.venv\Scripts\pythonw.exe` | 每 5 分钟跑一次，`python.exe` 会闪黑窗；`pythonw` 无窗口，证据落在 `watchdog.log` 与 `LastTaskResult`。要调试输出就 `-PythonPath .venv\Scripts\python.exe` |
+| 解释器默认 `.venv\Scripts\pythonw.exe` | 每 5 分钟跑一次，`python.exe` 会闪黑窗；`pythonw` 无窗口，证据落在 `watchdog.log`、`watchdog-latest.json` 与 `LastTaskResult`。要调试输出就 `-PythonPath .venv\Scripts\python.exe` |
 | 触发 `-Once -At (Get-Date)` + `-RepetitionInterval 5min` + `-RepetitionDuration [TimeSpan]::MaxValue` | "从注册时刻开始、5 分钟一次、永不结束" 的标准写法 |
 | `MaxValue` 失败自动降级 `3650 天 → 30 天` | **本机 Win10 实测**：`MaxValue` 被任务计划程序拒绝——`任务 XML 包含格式不正确或超出范围的值。(10,42):Duration:P99999999DT23H59M59S`。降级后 `Repetition = PT5M / P3650D`，语义等价于"一直重复"；**重跑一次安装脚本即续期** |
 | `-RunLevel Limited` + 当前用户 Interactive | 守护是只读体检，不需要提权；只在用户登录时跑（个人研究工具的取舍，见 §7） |
@@ -70,7 +72,7 @@ Get-ScheduledTaskInfo -TaskName ValueDashboard-Watchdog
 | 5 | `update-progress` | 更新运行中时，`data/logs/auto-update-child.log` 的 **mtime 距今 > 20 分钟 → FAIL**（有进程但没进展——最难发现的那种卡死） | `--progress-stale-min 20` |
 | 6 | `child-stall` | **更新锁还在**（`data/.value-dashboard.update.lock` 或 `data/.locks/db-write.lease.json`，且属主 PID 活着）**且** `auto-update-child.log` 的 **mtime 距今 > 25 分钟 → FAIL**。文案直读："更新子进程在跑但 25 分钟没有任何输出" | `--child-stall-min 25` |
 | 7 | `disk` | `data/` 所在盘剩余 **< 10 GB → WARN** | `--min-free-gb 10` |
-| 8 | `process` | `--pid` 指定，或 `netstat -ano` 反查 8765 端口的 LISTENING PID；PID 不存在 → FAIL | `--pid`、`--port 8765` |
+| 8 | `process` | `--pid` 指定，或用 `GetExtendedTcpTable` 反查 8765 端口的 LISTENING PID、`OpenProcess` 查存活（纯 ctypes，不起子进程）；PID 不存在 → FAIL | `--pid`、`--port 8765` |
 | 9 | `log-stall` | 两份日志（`start.log` / `app-fallback.log`）里**最新**的那份 mtime 距今 **> 15 分钟 → WARN**（日志停摆的旁证） | `--log-stall-min 15` |
 
 **`child-stall` 与 `update-progress` 的分工**（2026-12-02 audit H1）：
@@ -149,14 +151,16 @@ Action 参数后追加 `--max-cycle-min 600` 之类（`-DryRun` 会打印出实�
 | `--log-stall-min 15` | 心跳 5 分钟一行，3 拍不写才 WARN |
 | `--min-free-gb 10` | 磁盘满会先炸恢复流程（见 `reports/149`），10 GB 是留给人反应的时间 |
 
-## 5. `watchdog.log` 在哪、长什么样
+## 5. `watchdog.log` 与 `watchdog-latest.json` 在哪、长什么样
+
+### 5.1 追加流水：`watchdog.log`
 
 - 位置：**`data/logs/watchdog.log`**（一行一个 JSON）。
 - 字段：`ts`（结论时间）、`action`（`null` / `restart` / `restart-failed`）、`detail`、
   `summary`（ok/warn/fail/total）、`checks`（9 项的 OK/WARN/FAIL 一览）、`messages`（每项一句话）。
 - 自截断：**超过 5 MB 时只保留最后 1000 行**（`--watchdog-log-max-bytes` /
   `--watchdog-log-keep-lines`）——守护自己不能把盘写满。
-- 纯观察不落盘：`--no-write-log`。
+- 纯观察不落盘：`--no-write-log` 同时关闭这份流水和下面的 latest 快照。
 
 ```bash
 tail -n 3 data/logs/watchdog.log                       # 最近三次结论
@@ -164,10 +168,56 @@ grep -c '"fail": 0' data/logs/watchdog.log             # 健康的次数
 grep -v '"fail": 0' data/logs/watchdog.log | tail -5   # 有 FAIL 的几次
 ```
 
+### 5.2 最新事实：`watchdog-latest.json`
+
+- 默认位置：**`data/logs/watchdog-latest.json`**。隔离测试可用
+  **`VD_WATCHDOG_LATEST_PATH`** 覆盖；测试不得省掉隔离路径而写正式日志。
+- 默认每轮完整检查后，先在同目录写随机 `*.tmp` 文件，`flush + fsync` 关闭后再用
+  `os.replace` 原子替换。Web 不会读到半份 JSON；失败时清理临时文件并保留上一份。
+- `--health-only` 只做单项临时排查，**不覆盖**完整 latest：否则未检查的八项会被伪装成健康。
+- 完整 schema 如下；顶层只有这六个字段，`schema_version=1` 的读取方不得另猜字段含义：
+
+| 字段 | 契约 |
+|---|---|
+| `schema_version` | 固定整数 `1` |
+| `check_at` | 本轮检查时间，格式 `YYYY-MM-DD HH:MM:SS`，本地 naive；Web 按 Asia/Shanghai 解释 |
+| `health` | 任一 WARN/FAIL 都是 **`degraded`**；只有所有已运行检查均 OK 才是 **`healthy`** |
+| `issues` | WARN/FAIL 原样列表，每项都有 `name/status/message/evidence`；不是只保留 FAIL |
+| `action` | `null` / `restart` / `restart-failed`，对应本轮 `--fix` 结果 |
+| `source` | 固定字符串 `watch_service.py` |
+
+```json
+{
+  "schema_version": 1,
+  "check_at": "2026-12-13 12:00:00",
+  "health": "degraded",
+  "issues": [
+    {
+      "name": "health",
+      "status": "WARN",
+      "message": "HTTP 503 更新中/降级（已知行为，不算服务死亡）",
+      "evidence": {"http_status": 503}
+    }
+  ],
+  "action": null,
+  "source": "watch_service.py"
+}
+```
+
+**陈旧不是健康**：latest 是“最后一次成功写入的事实”，不是“此刻一定健康”。Web 必须校验
+schema、解析与 `check_at` 的新鲜度；缺文件、坏 JSON、未知 schema 或超过当前约定的
+15 分钟（三轮计划任务）都要显式返回 `unknown/stale/error`，**不得拿旧 `healthy` 或
+`last_success_at` 冒充当前健康**。展示使用固定降级区域即可，不新增侵入式弹窗。
+
+latest 写失败时，脚本向 stderr 打 `FAIL persistence`、JSON 输出增加
+`persistence_errors`、流水条目增加 `latest_report_error`，并以退出码 1 告警；原九项检查的
+状态和计数不被篡改。因为上一份 latest 会被保留，Web 的陈旧判定是最后一道防线。
+
 ## 6. `--fix`（默认关闭）
 
 - 只有当 `health` 为 **FAIL（连不上）** 时才动作：用 `start.bat` 以 detached 方式拉起服务，
-  并在 `watchdog.log` 记 `action=restart`；拉起失败记 `action=restart-failed` 和原因。
+  并在 `watchdog.log` 与完整 latest 快照记 `action=restart`；拉起失败记
+  `action=restart-failed`，详细原因仍在流水的 `detail`。
 - **503 永不触发**（理由见 §3）；其它检查项再红也不触发（进程都在，重启只会打断更新）。
 - 幂等性靠 `start.bat` 自己：它启动前会先探 health，服务已在时只开浏览器，不会起第二个实例。
 - 目前计划任务里**没有**启用（先只报告）。要启用就在 Action 参数后加 `--fix`，再 `-DryRun` 确认。
@@ -221,6 +271,7 @@ SUMMARY: ok=8 warn=1 fail=0
 - 计划任务是 Interactive（用户登录才跑）：注销/睡眠期间守护不跑，没有"机器级常驻"。
 - 8765 端口若被别的程序占用，`process` 会误判"Web 存在"；用 `--pid` 指定可排除。
 - `watchdog.log` 只追加 + 自截断，不做历史归档；需要长期趋势请接外部日志。
+- `watchdog-latest.json` 只有最后一次成功写入的完整检查快照；它不替代上面的陈旧/错误判定。
 - `/api/health` 503 在更新期间是**正常**的（§3）；要知道更新是否活着，看 `update-progress`
   与 `child-stall`（锁还在 + 子进程日志 mtime 是否停更）。
 
@@ -230,6 +281,7 @@ SUMMARY: ok=8 warn=1 fail=0
 |---|---|
 | `scripts/watch_service.py` | 9 项检查本体（零依赖、只读、默认不动手） |
 | `scripts/register_watchdog_task.ps1` | 注册/卸载/干跑计划任务（幂等、先自检 python 路径） |
-| `tests/regression/test_watch_service.py` | 19 个用例钉住阈值判定（含 503=WARN、40 分钟无进展、锁在 + 日志 mtime 停更、300 分钟长跑、心跳落兜底） |
+| `tests/regression/test_watch_service.py` | 钉住阈值判定、零子进程、latest 原子替换与写失败反例（含 503=WARN、无进展、锁在 + 日志停更、长跑、心跳落兜底） |
 | `data/logs/watchdog.log` | 追加式结论流水（一行一 JSON） |
+| `data/logs/watchdog-latest.json` | Web 消费的最后一次完整事实快照（原子替换） |
 | `app/core/log_setup.py::start_log_watchdog` | 应用内的日志链路守护（写 `[heartbeat]`） |
