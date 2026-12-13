@@ -241,6 +241,15 @@ def test_parse_insert_target_returns_the_insert_table(
         "INSERT INTO balance_sheet (a VALUES (1)",
         "INSERT INTO balance_sheet (a) VALUES (1) "
         "ON CONFLICT DO UPDATE SET a = 1 ON CONFLICT DO NOTHING",
+        "INSERT INTO balance_sheet (a) VALUES (1) GARBAGE",
+        "INSERT INTO balance_sheet (a) SELECT 1 GARBAGE",
+        "INSERT INTO balance_sheet (a) VALUES (1),",
+        "INSERT INTO balance_sheet (a) VALUES (1) ON CONFLICT (a) DO NOTHING GARBAGE",
+        "INSERT INTO balance_sheet (a) VALUES (1) ON CONFLICT (a) DO UPDATE SET",
+        "INSERT INTO balance_sheet (a) VALUES (1) ON CONFLICT (a) DO UPDATE SET a =",
+        "INSERT INTO balance_sheet (a) VALUES (1) ON CONFLICT (a) DO UPDATE SET a = 1,",
+        "INSERT INTO balance_sheet (a) VALUES (1) "
+        "ON CONFLICT (a) DO UPDATE SET a = 1 GARBAGE",
     ],
 )
 def test_parse_insert_target_refuses_unknown_or_multi_statement_sql(sql: str) -> None:
@@ -304,11 +313,112 @@ def _guard_variant(test_source: str) -> ast.Module:
         "not code.isdigit() and len(code) != 6",
         "not (code.isdigit() or len(code) != 6)",
         "not code.isdigit() or len(code) < 6",
+        "code.isdigit() or len(code) != 6",
+        "re.fullmatch(r'[0-9]{6}', code) or len(code) != 6",
+        "not (not code.isdigit()) or len(code) != 6",
+        "not code.isdigit() or len(code) == 6",
+        "not (code.isdigit() and len(code) == 6)",
     ],
 )
 def test_lax_validator_guards_are_never_proven(guard: str) -> None:
     proof = prove_stock_code_in_list(_guard_variant(guard), "build_update_sql")
     assert isinstance(proof, Unsupported), proof
+
+
+def test_guard_else_branch_can_pollute_values() -> None:
+    tree = _tree(REPAIR)
+    validator = _function(tree, "normalize_codes")
+    loop = next(node for node in validator.body if isinstance(node, ast.For))
+    loop.body[1].orelse = [ast.Expr(value=ast.Constant(value="polluted"))]
+    proof = prove_stock_code_in_list(tree, "build_update_sql")
+    assert isinstance(proof, Unsupported), proof
+    assert "else" in proof.reason
+
+
+def test_guard_builtin_shadowing_is_refused() -> None:
+    tree = _tree(REPAIR)
+    tree.body.append(ast.parse("len = 6").body[0])
+    proof = prove_stock_code_in_list(tree, "build_update_sql")
+    assert isinstance(proof, Unsupported), proof
+    assert "shadows" in proof.reason
+
+
+def test_decorated_validator_and_builder_are_refused() -> None:
+    decorated_validator = _tree(REPAIR)
+    _function(decorated_validator, "normalize_codes").decorator_list = [
+        ast.Name(id="cache", ctx=ast.Load())
+    ]
+    proof = prove_stock_code_in_list(decorated_validator, "build_update_sql")
+    assert isinstance(proof, Unsupported), proof
+    assert "decorated" in proof.reason
+    decorated_builder = _tree(REPAIR)
+    _function(decorated_builder, "build_update_sql").decorator_list = [
+        ast.Name(id="cache", ctx=ast.Load())
+    ]
+    builder_proof = prove_stock_code_in_list(decorated_builder, "build_update_sql")
+    assert isinstance(builder_proof, Unsupported), builder_proof
+    assert "decorated" in builder_proof.reason
+
+
+def test_validator_input_rebinding_is_refused() -> None:
+    tree = _tree(REPAIR)
+    validator = _function(tree, "normalize_codes")
+    validator.body.insert(1, ast.parse("codes = []").body[0])
+    proof = prove_stock_code_in_list(tree, "build_update_sql")
+    assert isinstance(proof, Unsupported), proof
+    assert "rebinds" in proof.reason
+
+
+@pytest.mark.parametrize(
+    "mutation",
+    [
+        'normalized = ["evil"]',
+        'in_list = "abcdef"',
+    ],
+)
+def test_builder_assignment_rebinding_is_refused(mutation: str) -> None:
+    tree = _tree(REPAIR)
+    builder = _function(tree, "build_update_sql")
+    builder.body.insert(len(builder.body) - 1, ast.parse(mutation).body[0])
+    proof = prove_stock_code_in_list(tree, "build_update_sql")
+    assert isinstance(proof, Unsupported), proof
+    assert "rebound" in proof.reason or "assigned outside" in proof.reason
+
+
+def test_import_or_alias_conflict_is_refused() -> None:
+    tree = _tree(REPAIR)
+    tree.body.append(ast.parse("from other_module import normalize_codes").body[0])
+    proof = prove_stock_code_in_list(tree, "build_update_sql")
+    assert isinstance(proof, Unsupported), proof
+    alias_tree = _tree(REPAIR)
+    alias_tree.body.append(ast.parse("_normalize = normalize_codes").body[0])
+    builder = _function(alias_tree, "build_update_sql")
+    assignment = next(
+        node
+        for node in builder.body
+        if isinstance(node, ast.Assign)
+        and isinstance(node.targets[0], ast.Name)
+        and node.targets[0].id == "normalized"
+    )
+    assert isinstance(assignment.value, ast.Call)
+    assignment.value.func = ast.Name(id="_normalize", ctx=ast.Load())
+    alias_proof = prove_stock_code_in_list(alias_tree, "build_update_sql")
+    assert isinstance(alias_proof, Unsupported), alias_proof
+
+
+def test_non_literal_early_return_is_refused() -> None:
+    tree = _tree(REPAIR)
+    builder = _function(tree, "build_update_sql")
+    early = next(
+        node
+        for node in builder.body
+        if isinstance(node, ast.If)
+        and isinstance(node.body[0], ast.Return)
+    )
+    early.body[0].value = ast.parse('f"UPDATE {normalized}"', mode="eval").body
+    proof = prove_stock_code_in_list(tree, "build_update_sql")
+    assert isinstance(proof, Unsupported), proof
+    assert "early return" in proof.reason
 
 
 def test_skipping_instead_of_raising_is_never_proven() -> None:
@@ -436,6 +546,94 @@ def test_rebound_owner_local_and_rebound_callee_parameter_are_refused() -> None:
         rebound_callee, "build_sql", {"code": LiteralText("201318")}
     )
     assert isinstance(rebound_result, Unsupported), rebound_result
+
+
+def test_reachable_returns_only_and_unreachable_return_is_not_an_alternative() -> None:
+    source = (
+        "def build_sql(flag):\n"
+        "    if flag:\n"
+        '        return "DELETE FROM balance_sheet"\n'
+        '    return "UPDATE balance_sheet SET x = 1"\n'
+        '    return "INSERT INTO evil"\n'
+    )
+    result = evaluate_literal_sql(
+        ast.parse(source), "build_sql", {"flag": SymbolicBoolean("reach.flag")}
+    )
+    assert isinstance(result, ProvenSql), result
+    assert result.candidates == (
+        "DELETE FROM balance_sheet",
+        "UPDATE balance_sheet SET x = 1",
+    )
+    assert "INSERT INTO evil" not in result.candidates
+
+
+@pytest.mark.parametrize(
+    ("literal", "expected"),
+    [
+        ("{}", "B"),
+        ("[]", "B"),
+        ("()", "B"),
+        ('""', "B"),
+        ("set()", "B"),
+        ('{"x": "y"}', "A"),
+        ('["x"]', "A"),
+        ('"x"', "A"),
+    ],
+)
+def test_python_truthiness_controls_ifexp(literal: str, expected: str) -> None:
+    source = (
+        "def build_sql():\n"
+        f"    cond = {literal}\n"
+        '    return "A" if cond else "B"\n'
+    )
+    result = evaluate_literal_sql(ast.parse(source), "build_sql")
+    assert isinstance(result, ProvenSql), result
+    assert result.candidates == (expected,)
+
+
+@pytest.mark.parametrize(
+    ("literal", "excluded_first"),
+    [
+        ("{}", True),
+        ('{"x": "y"}', False),
+    ],
+)
+def test_empty_dict_truthiness_mutation_on_real_builder(
+    literal: str, excluded_first: bool,
+) -> None:
+    tree = _tree(FETCH)
+    builder = _function(tree, "build_write_sql")
+    builder.body.insert(1, ast.parse(f"empty_cond = {literal}").body[0])
+    conflict_test = next(
+        node for node in ast.walk(builder) if isinstance(node, ast.IfExp)
+    )
+    conflict_test.test = ast.Name(id="empty_cond", ctx=ast.Load())
+    result = evaluate_literal_sql(
+        tree,
+        "build_write_sql",
+        {"only_missing": SymbolicBoolean("empty.only_missing")},
+    )
+    assert isinstance(result, ProvenSql), result
+    assert len(result.candidates) == 1
+    candidate = result.candidates[0]
+    if excluded_first:
+        assert "COALESCE(excluded.fixed_assets_gross" in candidate
+    else:
+        assert "COALESCE(balance_sheet.fixed_assets_gross" in candidate
+
+
+def test_decorated_real_fetch_builder_is_refused() -> None:
+    tree = _tree(FETCH)
+    _function(tree, "build_write_sql").decorator_list = [
+        ast.Name(id="cache", ctx=ast.Load())
+    ]
+    result = evaluate_literal_sql(
+        tree,
+        "build_write_sql",
+        {"only_missing": SymbolicBoolean("decorated.only_missing")},
+    )
+    assert isinstance(result, Unsupported), result
+    assert "decorated" in result.reason
 
 
 def test_helper_does_not_import_the_scanner_or_execute_code() -> None:

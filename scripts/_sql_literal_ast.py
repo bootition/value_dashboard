@@ -199,12 +199,61 @@ def _literal(value: str, conds: _Conds = ()) -> tuple[_Alt, ...]:
     return (_Alt(value, conds),)
 
 
+def _python_truth(value: object) -> bool:
+    """Python truthiness of a proven literal; never a wrapper dataclass."""
+    if isinstance(value, str):
+        return bool(value)
+    if isinstance(value, bool):
+        return value
+    if isinstance(value, tuple):
+        return bool(value)
+    if isinstance(value, _DictLiteral):
+        return bool(value.pairs)
+    _refuse("literal value has no proven Python truthiness")
+
+
+def _module_bound_names(node: ast.stmt) -> list[str]:
+    """Every name a top-level statement binds (for import/alias conflicts)."""
+    if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef)):
+        return [node.name]
+    if isinstance(node, ast.Assign):
+        names: list[str] = []
+        for target in node.targets:
+            names.extend(
+                child.id for child in ast.walk(target) if isinstance(child, ast.Name)
+            )
+        return names
+    if isinstance(node, ast.AnnAssign) and isinstance(node.target, ast.Name):
+        return [node.target.id]
+    if isinstance(node, ast.Import):
+        return [alias.asname or alias.name.split(".")[0] for alias in node.names]
+    if isinstance(node, ast.ImportFrom):
+        return [alias.asname or alias.name for alias in node.names]
+    return []
+
+
 def _iterable_items(value: object, what: str) -> tuple[object, ...]:
     if isinstance(value, _DictLiteral):
         return tuple(key for key, _value in value.pairs)
     if isinstance(value, tuple):
         return value
     _refuse(f"{what} is not a provably literal ordered collection")
+
+
+def _assignment_target_counts(func: ast.FunctionDef) -> dict[str, int]:
+    """Count every name-assignment site in a function body (rebind detection)."""
+    counts: dict[str, int] = {}
+    for node in ast.walk(func):
+        targets: list[ast.expr] = []
+        if isinstance(node, ast.Assign):
+            targets.extend(node.targets)
+        elif isinstance(node, (ast.AnnAssign, ast.AugAssign)):
+            targets.append(node.target)
+        for target in targets:
+            for child in ast.walk(target):
+                if isinstance(child, ast.Name):
+                    counts[child.id] = counts.get(child.id, 0) + 1
+    return counts
 
 
 def _as_dict_items(value: object, what: str) -> tuple[tuple[object, object], ...]:
@@ -221,18 +270,25 @@ class _LiteralEvaluator:
     """Bounded literal evaluator; the only "interpreter" is straight-line code."""
 
     def __init__(self, module: ast.Module) -> None:
+        self.module = module
         self.functions: dict[str, ast.FunctionDef] = {}
         self.constants: dict[str, ast.Assign | ast.AnnAssign] = {}
         self.ambiguous: set[str] = set()
         self._constant_cache: dict[str, tuple[_Alt, ...]] = {}
         self._constant_busy: set[str] = set()
+        module_bindings: dict[str, int] = {}
         for node in module.body:
+            for name in _module_bound_names(node):
+                module_bindings[name] = module_bindings.get(name, 0) + 1
             if isinstance(node, ast.FunctionDef):
                 self._register(self.functions, node.name, node)
             elif isinstance(node, (ast.Assign, ast.AnnAssign)):
                 target = self._single_name_target(node)
                 if target is not None:
                     self._register(self.constants, target, node)
+        self.ambiguous |= {
+            name for name, count in module_bindings.items() if count > 1
+        }
 
     @staticmethod
     def _single_name_target(node: ast.Assign | ast.AnnAssign) -> str | None:
@@ -298,23 +354,39 @@ class _LiteralEvaluator:
     ) -> tuple[_Alt, ...]:
         if depth >= _MAX_DEPTH:
             _refuse("call/expression depth limit exceeded")
+        if func.decorator_list:
+            _refuse(f"builder {func.name!r} is decorated; its body is not the callable")
         if func.name in path:
             _refuse(f"recursive builder call through {func.name!r}")
         path = (*path, func.name)
         scope = _FuncScope(func=func, params=dict(params), locals={})
-        assignments = [
-            node
-            for node in func.body
-            if isinstance(node, (ast.Assign, ast.AnnAssign))
-        ]
-        targets: dict[str, int] = {}
-        for node in assignments:
-            target = self._single_name_target(node)
-            if target is not None:
-                targets[target] = targets.get(target, 0) + 1
-        rebound = {name for name, count in targets.items() if count > 1}
-        rebound |= set(params).intersection(targets)
-        for index, statement in enumerate(func.body):
+        counts = _assignment_target_counts(func)
+        rebound = {name for name, count in counts.items() if count > 1}
+        rebound |= set(params).intersection(counts)
+        returns, fell_through = self._exec_block(
+            func.body, scope, rebound, path, depth + 1
+        )
+        if fell_through:
+            _refuse(f"builder {func.name!r} can fall through without returning SQL")
+        if not returns:
+            _refuse(f"builder {func.name!r} has no reachable return")
+        return _cap(returns)
+
+    def _exec_block(
+        self,
+        statements: list[ast.stmt],
+        scope: _FuncScope,
+        rebound: set[str],
+        path: tuple[str, ...],
+        depth: int,
+    ) -> tuple[list[_Alt], bool]:
+        """Execute the straight-line/If subset; stop at the first return.
+
+        Returns ``(return_alternatives, can_fall_through)``. Statements after a
+        return are never evaluated, so unreachable returns are never offered as
+        alternative SQL. A symbolic test keeps every possible branch.
+        """
+        for index, statement in enumerate(statements):
             if (
                 isinstance(statement, ast.Expr)
                 and isinstance(statement.value, ast.Constant)
@@ -334,14 +406,44 @@ class _LiteralEvaluator:
             if isinstance(statement, ast.Return):
                 if statement.value is None:
                     _refuse("builder function returns without a value")
-                if index != len(func.body) - 1:
-                    _refuse("builder function has statements after return")
-                return self.eval_expr(statement.value, scope, depth + 1)
+                return list(self.eval_expr(statement.value, scope, depth + 1)), False
+            if isinstance(statement, ast.If):
+                decisions = self._decide_test(statement.test, scope, depth + 1)
+                returns: list[_Alt] = []
+                fell_through = False
+                for extra, truth in decisions:
+                    branch = statement.body if truth else statement.orelse
+                    branch_scope = _FuncScope(
+                        func=scope.func,
+                        params=scope.params,
+                        locals=dict(scope.locals),
+                    )
+                    branch_returns, branch_fell = self._exec_block(
+                        branch, branch_scope, rebound, path, depth + 1
+                    )
+                    for alt in branch_returns:
+                        conds = _merge(alt.conds, extra)
+                        if conds is not None:
+                            returns.append(_Alt(alt.value, conds))
+                    if branch_fell:
+                        rest_returns, rest_fell = self._exec_block(
+                            statements[index + 1:],
+                            branch_scope,
+                            rebound,
+                            path,
+                            depth + 1,
+                        )
+                        for alt in rest_returns:
+                            conds = _merge(alt.conds, extra)
+                            if conds is not None:
+                                returns.append(_Alt(alt.value, conds))
+                        fell_through = fell_through or rest_fell
+                return list(_cap(returns)), fell_through
             _refuse(
-                f"builder function {func.name!r} uses unsupported statement "
+                f"builder function {scope.func.name!r} uses unsupported statement "
                 f"{type(statement).__name__}"
             )
-        _refuse(f"builder function {func.name!r} has no final return")
+        return [], True
 
     # -- expression evaluation -------------------------------------------
 
@@ -519,7 +621,24 @@ class _LiteralEvaluator:
         self, test: ast.expr, scope: _FuncScope | None, depth: int,
     ) -> list[tuple[_Conds, bool]]:
         if isinstance(test, ast.Constant) and isinstance(test.value, bool | str):
-            return [((), bool(test.value))]
+            return [((), _python_truth(test.value))]
+        if isinstance(test, (ast.Tuple, ast.List)):
+            return [((), bool(test.elts))]
+        if isinstance(test, ast.Set):
+            return [((), bool(test.elts))]
+        if isinstance(test, ast.Dict):
+            return [((), bool(test.keys))]
+        if (
+            isinstance(test, ast.Call)
+            and isinstance(test.func, ast.Name)
+            and test.func.id in {"set", "frozenset"}
+            and not test.args
+            and not test.keywords
+            and test.func.id not in self.functions
+            and test.func.id not in self.constants
+            and test.func.id not in self.ambiguous
+        ):
+            return [((), False)]
         if isinstance(test, ast.UnaryOp) and isinstance(test.op, ast.Not):
             return [
                 (conds, not truth)
@@ -528,7 +647,7 @@ class _LiteralEvaluator:
         if isinstance(test, ast.Name):
             bound = self.lookup(test.id, scope, depth + 1)
             if bound.alts is not None:
-                return [(alt.conds, bool(alt.value)) for alt in bound.alts]
+                return [(alt.conds, _python_truth(alt.value)) for alt in bound.alts]
             key = bound.symbolic
             if key is None:
                 _refuse("boolean test has no proven identity")
@@ -549,6 +668,16 @@ class _LiteralEvaluator:
                 _refuse("join separator is not a proven string")
             positions = self._sequence_positions(node.args[0], scope, depth + 1)
             return self._join(separator[0].value, positions, separator[0].conds)
+        if (
+            isinstance(node.func, ast.Name)
+            and node.func.id in {"set", "frozenset"}
+            and not node.args
+            and not node.keywords
+            and node.func.id not in self.functions
+            and node.func.id not in self.constants
+            and node.func.id not in self.ambiguous
+        ):
+            return _single(())
         if isinstance(node.func, ast.Name):
             callee = self.unique_function(node.func.id)
             params = self._bind_call(callee, node, scope, depth + 1)
@@ -1004,6 +1133,116 @@ def _parse_identifier(tokens: list[_Token], index: int, what: str) -> tuple[str,
     return name, index + 1
 
 
+_TOP_LEVEL_KEYWORDS = frozenset({
+    "all", "and", "as", "asc", "between", "by", "case", "conflict",
+    "cross", "current", "default", "desc", "distinct", "do", "else",
+    "end", "except", "exclude", "exists", "filter", "first", "from",
+    "full", "group", "having", "ilike", "in", "inner", "insert", "intersect",
+    "into", "is", "join", "last", "left", "like", "limit", "natural",
+    "not", "nothing", "null", "nulls", "offset", "on", "or", "order",
+    "outer", "over", "partition", "range", "replace", "returning", "right",
+    "row", "rows", "select", "set", "then", "union", "update", "using",
+    "values", "when", "where", "window", "with",
+})
+_ALIAS_KEYWORDS = frozenset({"from", "join", "as"})
+
+
+def _check_top_level_adjacency(tokens: list[_Token]) -> None:
+    """Reject a bare clause word after an already complete top-level value.
+
+    This is what refuses ``VALUES (1) GARBAGE`` and ``SET a = 1 GARBAGE``;
+    it only inspects depth-0 tokens, so balanced expressions stay opaque.
+    """
+    depth = 0
+    previous_value = False
+    alias_budget = 0
+    for token in tokens:
+        if token.kind == "punct":
+            if token.text == "(":
+                depth += 1
+                continue
+            if token.text == ")":
+                depth -= 1
+                if depth < 0:
+                    _refuse("unbalanced parentheses in INSERT statement")
+                previous_value = depth == 0
+                alias_budget = 0
+                continue
+            if depth == 0:
+                previous_value = False
+                alias_budget = 0
+            continue
+        if depth > 0:
+            continue
+        if token.kind == "word" and _fold(token) in _TOP_LEVEL_KEYWORDS:
+            previous_value = False
+            fold = _fold(token)
+            alias_budget = 2 if fold in {"from", "join"} else (1 if fold == "as" else 0)
+            continue
+        if previous_value:
+            if alias_budget > 0:
+                alias_budget -= 1
+            else:
+                _refuse(f"unexpected token {token.text!r} after a complete clause")
+        previous_value = True
+
+
+def _validate_set_clause(tokens: list[_Token], index: int) -> int:
+    """Split DO UPDATE SET assignments and return the first trailing clause word."""
+    depth = 0
+    segments: list[list[_Token]] = [[]]
+    cursor = index
+    while cursor < len(tokens):
+        token = tokens[cursor]
+        if depth == 0 and token.kind == "word":
+            fold = _fold(token)
+            starts_another_conflict = (
+                fold == "on"
+                and cursor + 1 < len(tokens)
+                and tokens[cursor + 1].kind == "word"
+                and _fold(tokens[cursor + 1]) == "conflict"
+            )
+            if fold in {"where", "returning"} or starts_another_conflict:
+                break
+        if token.kind == "punct":
+            if token.text == "(":
+                depth += 1
+            elif token.text == ")":
+                depth -= 1
+                if depth < 0:
+                    _refuse("unbalanced parentheses in DO UPDATE SET")
+            elif token.text == "," and depth == 0:
+                segments.append([])
+                cursor += 1
+                continue
+        segments[-1].append(token)
+        cursor += 1
+    if depth != 0:
+        _refuse("unbalanced parentheses in DO UPDATE SET")
+    if not segments or not any(segments):
+        _refuse("DO UPDATE SET has no assignment")
+    for segment in segments:
+        if not segment:
+            _refuse("DO UPDATE SET has an empty/trailing assignment")
+        inner_depth = 0
+        equals = -1
+        for position, token in enumerate(segment):
+            if token.kind == "punct":
+                if token.text == "(":
+                    inner_depth += 1
+                elif token.text == ")":
+                    inner_depth -= 1
+                elif token.text == "=" and inner_depth == 0:
+                    if equals >= 0:
+                        _refuse("DO UPDATE SET assignment has duplicate equals")
+                    equals = position
+        if equals <= 0 or equals == len(segment) - 1:
+            _refuse("DO UPDATE SET assignment is empty or incomplete")
+        if segment[0].kind not in {"word", "ident"}:
+            _refuse("DO UPDATE SET assignment does not start with a column")
+    return cursor
+
+
 def parse_insert_target(sql: str) -> InsertTarget | Unsupported:
     """Resolve the real INSERT target of a single proven SQL statement.
 
@@ -1056,6 +1295,35 @@ def parse_insert_target(sql: str) -> InsertTarget | Unsupported:
         ) or (source.kind == "punct" and source.text == "(")
         if not source_ok:
             _refuse(f"unknown INSERT source clause {source.text!r}")
+        if source.kind == "word" and _fold(source) == "default":
+            index = _expect_word(tokens, index + 1, "values")
+        elif source.kind == "word" and _fold(source) == "values":
+            cursor = index + 1
+            while True:
+                cursor = _skip_balanced(tokens, cursor)
+                if (
+                    cursor < len(tokens)
+                    and tokens[cursor].kind == "punct"
+                    and tokens[cursor].text == ","
+                ):
+                    cursor += 1
+                    if (
+                        cursor >= len(tokens)
+                        or tokens[cursor].kind != "punct"
+                        or tokens[cursor].text != "("
+                    ):
+                        _refuse("malformed VALUES row list")
+                    continue
+                break
+            if cursor < len(tokens):
+                following = tokens[cursor]
+                if not (
+                    following.kind == "word"
+                    and _fold(following) in {"on", "returning"}
+                ):
+                    _refuse(f"unknown tail after VALUES list: {following.text!r}")
+            index = cursor
+        _check_top_level_adjacency(tokens)
         conflict_action: str | None = None
         depth = 0
         cursor = index
@@ -1091,8 +1359,16 @@ def parse_insert_target(sql: str) -> InsertTarget | Unsupported:
                 cursor += 1
                 if action == "nothing":
                     conflict_action = "do_nothing"
+                    if cursor < len(tokens) and not (
+                        tokens[cursor].kind == "word"
+                        and _fold(tokens[cursor]) == "returning"
+                    ):
+                        _refuse(
+                            f"unknown tail after DO NOTHING: {tokens[cursor].text!r}"
+                        )
                 elif action == "update":
                     cursor = _expect_word(tokens, cursor, "set")
+                    cursor = _validate_set_clause(tokens, cursor)
                     conflict_action = "do_update"
                 else:
                     _refuse(f"unknown ON CONFLICT action {action!r}")
@@ -1140,27 +1416,43 @@ def _six_digit_constants(expression: ast.expr) -> list[str] | None:
     return None
 
 
-def _guard_atoms(test: ast.expr, name: str) -> set[str] | None:
-    """Collect recognized invalid-value checks from one reject guard."""
-    if isinstance(test, ast.BoolOp):
-        if not isinstance(test.op, ast.Or):
-            return None
-        found: set[str] = set()
-        for part in test.values:
-            atoms = _guard_atoms(part, name)
-            if atoms is None:
-                return None
-            found.update(atoms)
-        return found or None
-    if isinstance(test, ast.UnaryOp) and isinstance(test.op, ast.Not):
-        if isinstance(test.operand, ast.BoolOp):
-            return None
-        return _guard_atoms(test.operand, name)
+_DIGIT_METHODS = frozenset({"isdigit", "isdecimal", "isnumeric"})
+_GUARD_BUILTINS = frozenset({"str", "len", "re"})
+
+
+def _shadowed_guard_builtins(module: ast.Module, func: ast.FunctionDef) -> set[str]:
+    """Names {str,len,re} that are rebound anywhere and would fake the guard."""
+    shadowed: set[str] = set()
+    for node in module.body:
+        shadowed.update(_module_bound_names(node))
+    for node in ast.walk(func):
+        if isinstance(node, ast.arg):
+            shadowed.add(node.arg)
+        elif isinstance(node, (ast.Assign, ast.AnnAssign, ast.AugAssign)):
+            targets = node.targets if isinstance(node, ast.Assign) else [node.target]
+            for target in targets:
+                shadowed.update(
+                    child.id for child in ast.walk(target) if isinstance(child, ast.Name)
+                )
+    return shadowed & _GUARD_BUILTINS
+
+
+def _six_digit_regex_argument(node: ast.expr) -> bool:
+    if not (isinstance(node, ast.Constant) and isinstance(node.value, str)):
+        return False
+    return bool(
+        re.fullmatch(r"\^?\[0-9\]\{6\}\$?", node.value)
+        or re.fullmatch(r"\^?\\d\{6\}\$?", node.value)
+    )
+
+
+def _valid_atoms(test: ast.expr, name: str) -> set[str] | None:
+    """Predicates TRUE exactly when the value is valid (never bare truthiness)."""
     if isinstance(test, ast.Call) and isinstance(test.func, ast.Attribute):
         if (
             isinstance(test.func.value, ast.Name)
             and test.func.value.id == name
-            and test.func.attr in {"isdigit", "isdecimal", "isnumeric"}
+            and test.func.attr in _DIGIT_METHODS
             and not test.args
             and not test.keywords
         ):
@@ -1170,61 +1462,170 @@ def _guard_atoms(test: ast.expr, name: str) -> set[str] | None:
             and len(test.args) == 2
             and isinstance(test.func.value, ast.Name)
             and test.func.value.id == "re"
+            and _six_digit_regex_argument(test.args[0])
+            and isinstance(test.args[1], ast.Name)
+            and test.args[1].id == name
+            and not test.keywords
         ):
-            pattern = test.args[0]
-            if not (isinstance(pattern, ast.Constant) and isinstance(pattern.value, str)):
-                return None
-            normalized = pattern.value
-            if re.fullmatch(r"\^?\[0-9\]\{6\}\$?", normalized):
-                return {"re.fullmatch([0-9]{6})"}
-            if re.fullmatch(r"\^?\\d\{6\}\$?", normalized):
-                return {"re.fullmatch(\\d{6})"}
-            return None
+            return {"re.fullmatch(six-digit)"}
         return None
-    if (
-        isinstance(test, ast.Compare)
-        and len(test.ops) == 1
-        and isinstance(test.ops[0], ast.NotEq)
-        and isinstance(test.left, ast.Call)
-        and isinstance(test.left.func, ast.Name)
-        and test.left.func.id == "len"
-        and len(test.left.args) == 1
-        and isinstance(test.left.args[0], ast.Name)
-        and test.left.args[0].id == name
-        and isinstance(test.comparators[0], ast.Constant)
-        and test.comparators[0].value == 6
-    ):
-        return {f"len({name}) != 6"}
+    if isinstance(test, ast.Compare) and len(test.ops) == 1:
+        left, op, right = test.left, test.ops[0], test.comparators[0]
+        if (
+            isinstance(op, ast.Eq)
+            and isinstance(left, ast.Call)
+            and isinstance(left.func, ast.Name)
+            and left.func.id == "len"
+            and len(left.args) == 1
+            and isinstance(left.args[0], ast.Name)
+            and left.args[0].id == name
+            and isinstance(right, ast.Constant)
+            and right.value == 6
+        ):
+            return {f"len({name}) == 6"}
+        if (
+            isinstance(op, (ast.IsNot, ast.NotEq))
+            and isinstance(left, ast.Call)
+            and isinstance(left.func, ast.Attribute)
+            and left.func.attr == "fullmatch"
+            and isinstance(left.func.value, ast.Name)
+            and left.func.value.id == "re"
+            and len(left.args) == 2
+            and _six_digit_regex_argument(left.args[0])
+            and isinstance(left.args[1], ast.Name)
+            and left.args[1].id == name
+            and isinstance(right, ast.Constant)
+            and right.value is None
+        ):
+            return {"re.fullmatch(six-digit) is not None"}
+        if (
+            isinstance(op, (ast.Is, ast.Eq))
+            and isinstance(left, ast.Call)
+            and isinstance(left.func, ast.Attribute)
+            and left.func.attr in _DIGIT_METHODS
+            and isinstance(left.func.value, ast.Name)
+            and left.func.value.id == name
+            and not left.args
+            and isinstance(right, ast.Constant)
+            and right.value is True
+        ):
+            return {f"{name}.{left.func.attr}() is True"}
+    return None
+
+
+def _invalid_atoms(test: ast.expr, name: str) -> set[str] | None:
+    """Predicates TRUE exactly when the value must be rejected (raise side)."""
+    if isinstance(test, ast.BoolOp):
+        if not isinstance(test.op, ast.Or):
+            return None
+        found: set[str] = set()
+        for part in test.values:
+            atoms = _invalid_atoms(part, name)
+            if atoms is None:
+                return None
+            found.update(atoms)
+        return found or None
+    if isinstance(test, ast.UnaryOp) and isinstance(test.op, ast.Not):
+        if isinstance(test.operand, (ast.UnaryOp, ast.BoolOp)):
+            return None
+        valid = _valid_atoms(test.operand, name)
+        if valid is None:
+            return None
+        return {"not " + atom for atom in valid}
+    if isinstance(test, ast.Compare) and len(test.ops) == 1:
+        left, op, right = test.left, test.ops[0], test.comparators[0]
+        if (
+            isinstance(op, ast.NotEq)
+            and isinstance(left, ast.Call)
+            and isinstance(left.func, ast.Name)
+            and left.func.id == "len"
+            and len(left.args) == 1
+            and isinstance(left.args[0], ast.Name)
+            and left.args[0].id == name
+            and isinstance(right, ast.Constant)
+            and right.value == 6
+        ):
+            return {f"len({name}) != 6"}
+        if (
+            isinstance(op, (ast.Is, ast.Eq))
+            and isinstance(left, ast.Call)
+            and isinstance(left.func, ast.Attribute)
+            and left.func.attr == "fullmatch"
+            and isinstance(left.func.value, ast.Name)
+            and left.func.value.id == "re"
+            and len(left.args) == 2
+            and _six_digit_regex_argument(left.args[0])
+            and isinstance(left.args[1], ast.Name)
+            and left.args[1].id == name
+            and isinstance(right, ast.Constant)
+            and right.value is None
+        ):
+            return {"not re.fullmatch(six-digit)"}
+        if (
+            isinstance(op, (ast.Is, ast.Eq))
+            and isinstance(left, ast.Call)
+            and isinstance(left.func, ast.Attribute)
+            and left.func.attr in _DIGIT_METHODS
+            and isinstance(left.func.value, ast.Name)
+            and left.func.value.id == name
+            and not left.args
+            and isinstance(right, ast.Constant)
+            and right.value is False
+        ):
+            return {f"not {name}.{left.func.attr}()"}
     return None
 
 
 def _guard_checks(test: ast.expr, name: str) -> set[str] | None:
-    """Require a guard that rejects both non-digits and non-6-length values."""
+    """Require raise-on-invalid direction for both digit and 6-length checks."""
     if isinstance(test, ast.BoolOp) and isinstance(test.op, ast.And):
         return None
-    checks = _guard_atoms(test, name)
+    checks = _invalid_atoms(test, name)
     if not checks:
         return None
     digit = any(
-        marker.startswith((f"{name}.is", "re.fullmatch")) for marker in checks
+        marker.startswith(f"not {name}.is") or "fullmatch" in marker
+        for marker in checks
     )
-    length = any(marker.startswith("len(") for marker in checks)
-    if not digit:
-        return None
-    if not length and not any(marker.startswith("re.fullmatch") for marker in checks):
+    length = any(
+        marker.startswith("len(")
+        or marker.startswith("not len(")
+        or "fullmatch" in marker
+        for marker in checks
+    )
+    if not digit or not length:
         return None
     return checks
 
 
-def _prove_six_digit_validator(func: ast.FunctionDef) -> list[str]:
+def _prove_six_digit_validator(
+    module: ast.Module, func: ast.FunctionDef,
+) -> list[str]:
     """Prove a validator body returns only 6-character digit strings."""
+    if func.decorator_list:
+        _refuse(f"validator {func.name!r} is decorated; its body is not the callable")
     if func.args.vararg is not None or func.args.kwarg is not None:
         _refuse(f"validator {func.name!r} uses varargs")
     if func.args.posonlyargs or func.args.kwonlyargs:
         _refuse(f"validator {func.name!r} has an unsupported parameter shape")
     if len(func.args.args) != 1:
         _refuse(f"validator {func.name!r} does not take exactly one codes argument")
+    shadowed = _shadowed_guard_builtins(module, func)
+    if shadowed:
+        _refuse(
+            f"validator {func.name!r} shadows guard builtins: {sorted(shadowed)}"
+        )
+    if any(
+        isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef, ast.Lambda))
+        and node is not func
+        for node in ast.walk(func)
+    ):
+        _refuse(f"validator {func.name!r} contains a nested callable/class")
+    if sum(isinstance(node, ast.For) for node in ast.walk(func)) != 1:
+        _refuse(f"validator {func.name!r} must have exactly one normalization loop")
     input_name = func.args.args[0].arg
+    if input_name in _assigned_names(func):
+        _refuse(f"validator {func.name!r} rebinds its input argument")
     evidence: list[str] = []
     body = [
         statement
@@ -1292,6 +1693,10 @@ def _prove_six_digit_validator(func: ast.FunctionDef) -> list[str]:
     guard = loop_body[1]
     if not isinstance(guard, ast.If):
         _refuse(f"validator {func.name!r} missing the digit/length guard")
+    if guard.orelse:
+        _refuse(
+            f"validator {func.name!r} guard has an else branch that can pollute values"
+        )
     if len(guard.body) != 1 or not isinstance(guard.body[0], ast.Raise):
         _refuse(f"validator {func.name!r} guard does not reject with raise")
     guard_evidence = _guard_checks(guard.test, code_name)
@@ -1316,6 +1721,23 @@ def _prove_six_digit_validator(func: ast.FunctionDef) -> list[str]:
         _refuse(f"validator {func.name!r} does not append the guarded value")
     accumulator = append_statement.value.func.value.id
     evidence.append(f"{accumulator}.append({code_name})")
+    append_sites = [
+        node
+        for node in ast.walk(func)
+        if isinstance(node, ast.Expr)
+        and isinstance(node.value, ast.Call)
+        and isinstance(node.value.func, ast.Attribute)
+        and node.value.func.attr == "append"
+        and isinstance(node.value.func.value, ast.Name)
+        and node.value.func.value.id == accumulator
+    ]
+    if len(append_sites) != 1:
+        _refuse(f"validator {func.name!r} appends outside the guarded loop")
+    returns = [node for node in ast.walk(func) if isinstance(node, ast.Return)]
+    if len(returns) > 2:
+        _refuse(f"validator {func.name!r} has more than one guarded/default return")
+    if len(body[:loop_index]) > 2:
+        _refuse(f"validator {func.name!r} has too many pre-loop statements")
     # Statements before the loop: empty accumulator and (optionally) a default.
     for statement in body[:loop_index]:
         if isinstance(statement, ast.Assign):
@@ -1338,6 +1760,15 @@ def _prove_six_digit_validator(func: ast.FunctionDef) -> list[str]:
         ):
             continue
         if isinstance(statement, ast.If):
+            if statement.orelse:
+                _refuse(f"validator {func.name!r} pre-loop default has an else branch")
+            if not (
+                isinstance(statement.test, ast.UnaryOp)
+                and isinstance(statement.test.op, ast.Not)
+                and isinstance(statement.test.operand, ast.Name)
+                and statement.test.operand.id == input_name
+            ):
+                _refuse(f"validator {func.name!r} pre-loop guard is not (not input)")
             if len(statement.body) != 1 or not isinstance(statement.body[0], ast.Return):
                 _refuse(f"validator {func.name!r} pre-loop default is not a simple return")
             returned = statement.body[0].value
@@ -1473,7 +1904,7 @@ def _find_and_suffix(
     func: ast.FunctionDef, join_target: str, evaluator: _LiteralEvaluator,
 ) -> tuple[str, str, str] | None:
     """Find `base + f"... AND <column> IN ({join_target})"` as the final return."""
-    for statement in func.body:
+    for statement in func.body[-1:]:
         if not isinstance(statement, ast.Return) or statement.value is None:
             continue
         value = statement.value
@@ -1516,6 +1947,13 @@ def _find_and_suffix(
     return None
 
 
+def _safe_early_return(expression: ast.expr, evaluator: _LiteralEvaluator) -> bool:
+    """A non-final return may only emit a literal or a literal module constant."""
+    if isinstance(expression, ast.Constant) and isinstance(expression.value, str):
+        return True
+    return isinstance(expression, ast.Name) and expression.id in evaluator.constants
+
+
 def prove_stock_code_in_list(
     module: ast.Module,
     function_name: str,
@@ -1533,17 +1971,24 @@ def prove_stock_code_in_list(
     evaluator = _LiteralEvaluator(module)
     try:
         func = evaluator.unique_function(function_name)
-        # Locate every join-built IN list at function top level.
-        for statement in func.body:
-            if not isinstance(statement, ast.Assign) or len(statement.targets) != 1:
+        if func.decorator_list:
+            _refuse(f"builder {function_name!r} is decorated; its body is not the callable")
+        counts = _assignment_target_counts(func)
+        assigned = _assigned_names(func)
+        for index, statement in enumerate(func.body):
+            if not isinstance(statement, (ast.Assign, ast.AnnAssign)):
                 continue
-            if not isinstance(statement.targets[0], ast.Name):
+            join_target = _LiteralEvaluator._single_name_target(statement)
+            if join_target is None:
                 continue
-            join_target = statement.targets[0].id
             join_info = _find_in_join(func, join_target)
             if join_info is None:
                 continue
             separator, iterable, element_name = join_info
+            if counts.get(iterable, 0) != 1:
+                _refuse(f"IN iterable {iterable!r} is assigned outside its validator call")
+            if counts.get(join_target, 0) != 1:
+                _refuse(f"IN list {join_target!r} is rebound after the join")
             binding = _validator_binding(func, iterable)
             if binding is None:
                 _refuse(
@@ -1552,14 +1997,34 @@ def prove_stock_code_in_list(
                 )
             validator_name, arguments = binding
             validator = evaluator.unique_function(validator_name)
-            evidence = _prove_six_digit_validator(validator)
+            evidence = _prove_six_digit_validator(module, validator)
             parameter = arguments[0]
+            if parameter in assigned:
+                _refuse(f"caller parameter {parameter!r} is rebound before the IN list")
+            validator_index = next(
+                (
+                    position
+                    for position, candidate in enumerate(func.body)
+                    if isinstance(candidate, (ast.Assign, ast.AnnAssign))
+                    and _LiteralEvaluator._single_name_target(candidate) == iterable
+                ),
+                None,
+            )
+            if validator_index is None or validator_index >= index:
+                _refuse(f"IN list {join_target!r} is built before its validator binding")
             suffix = _find_and_suffix(func, join_target, evaluator)
             if suffix is None:
                 _refuse(
-                    f"IN list {join_target!r} is not an appended AND-narrowing suffix over "
-                    "a WHERE-bearing literal constant"
+                    f"IN list {join_target!r} is not the final appended AND-narrowing "
+                    "suffix over a WHERE-bearing literal constant"
                 )
+            final = func.body[-1]
+            assert isinstance(final, ast.Return)
+            for node in ast.walk(func):
+                if not isinstance(node, ast.Return) or node is final:
+                    continue
+                if node.value is None or not _safe_early_return(node.value, evaluator):
+                    _refuse(f"builder {function_name!r} has a non-literal early return")
             base_constant, column, clause_template = suffix
             return StockCodeInListProof(
                 function=function_name,
