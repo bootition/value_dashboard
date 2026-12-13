@@ -2125,13 +2125,16 @@ def _native_patched_tree(
                 _is_dict(value) for key, value in zip(expr.keys, expr.values, strict=False)
                 if value is not None and (key is None or _is_dict(value))
             ) or any(_is_dict(value) for value in expr.values)
-        if (
-            isinstance(expr, ast.Call)
-            and isinstance(expr.func, ast.Name)
-            and expr.func.id == "dict"
-            and len(expr.args) == 1
-        ):
-            return _is_dict(expr.args[0])
+        if isinstance(expr, ast.Call) and isinstance(expr.func, ast.Name) and expr.func.id == "dict":
+            if len(expr.args) == 1 and _is_dict(expr.args[0]):
+                return True
+            if any(
+                keyword.arg is None and _is_dict(keyword.value)
+                for keyword in expr.keywords
+            ):
+                return True
+            if any(_is_dict(keyword.value) for keyword in expr.keywords):
+                return True
         if isinstance(expr, ast.IfExp):
             return _is_dict(expr.body) or _is_dict(expr.orelse)
         if isinstance(expr, ast.BoolOp):
@@ -2143,7 +2146,9 @@ def _native_patched_tree(
             and isinstance(expr.func, ast.Attribute)
             and expr.func.attr == "copy"
         ):
-            return _is_dict(expr.func.value)
+            return _is_dict(expr.func.value) or any(
+                _is_dict(argument) for argument in expr.args if not isinstance(argument, ast.Starred)
+            )
         return False
 
     def _is_member(expr: ast.expr) -> bool:
@@ -2249,6 +2254,7 @@ def _native_patched_tree(
         return current.id if isinstance(current, ast.Name) else None
 
     native_flow_helpers: dict[str, set[str]] = {}
+    native_flow_origins: dict[str, dict[str, set[str]]] = {}
     for helper in local_functions.values():
         params = {
             argument.arg
@@ -2270,8 +2276,91 @@ def _native_patched_tree(
                     and _param_root(item.args[0]) in params
                 ):
                     flows.add(_param_root(item.args[0]))
+        origins: dict[str, set[str]] = {param: {param} for param in params}
+        changed = True
+        while changed:
+            changed = False
+            for item in ast.walk(helper):
+                targets_list: list[ast.expr] = []
+                value: ast.expr | None = None
+                if isinstance(item, ast.Assign):
+                    targets_list, value = list(item.targets), item.value
+                elif isinstance(item, (ast.AnnAssign, ast.NamedExpr)) and item.value is not None:
+                    targets_list, value = [item.target], item.value
+                else:
+                    continue
+                found: set[str] = set()
+                for node in ast.walk(value):
+                    if isinstance(node, ast.Name) and node.id in origins:
+                        found |= origins[node.id]
+                    if ast.unparse(node) in origins:
+                        found |= origins[ast.unparse(node)]
+                if not found:
+                    continue
+                for target in targets_list:
+                    text = ast.unparse(target)
+                    existing = origins.setdefault(text, set())
+                    if not found <= existing:
+                        existing |= found
+                        changed = True
+                    if isinstance(target, ast.Name):
+                        existing_name = origins.setdefault(target.id, set())
+                        if not found <= existing_name:
+                            existing_name |= found
+                            changed = True
+        native_flow_origins[helper.name] = origins
+        for item in ast.walk(helper):
+            if not isinstance(item, ast.Call) or not isinstance(item.func, ast.Subscript):
+                continue
+            for node in ast.walk(item.func):
+                if isinstance(node, ast.Name) and node.id in origins:
+                    flows |= origins[node.id]
+                if ast.unparse(node) in origins:
+                    flows |= origins[ast.unparse(node)]
         if flows:
             native_flow_helpers[helper.name] = flows
+
+    local_class_defs = {
+        node.name: node for node in ast.walk(tree) if isinstance(node, ast.ClassDef)
+    }
+    class_method_names: dict[str, set[str]] = {
+        name: {member.name for member in klass.body if isinstance(member, ast.FunctionDef)}
+        for name, klass in local_class_defs.items()
+    }
+    method_owner: dict[str, str] = {}
+    for class_name, method_names in class_method_names.items():
+        for method_name in method_names:
+            method_owner.setdefault(method_name, class_name)
+    instances_map: dict[str, str] = {}
+    for item in ast.walk(tree):
+        if not isinstance(item, ast.Assign) or len(item.targets) != 1:
+            continue
+        target, value = item.targets[0], item.value
+        if (
+            isinstance(target, ast.Name)
+            and isinstance(value, ast.Call)
+            and isinstance(value.func, ast.Name)
+            and value.func.id in local_class_defs
+        ):
+            instances_map[target.id] = value.func.id
+    bound_method_aliases: dict[str, tuple[str, str]] = {}
+    for item in ast.walk(tree):
+        if not isinstance(item, ast.Assign) or len(item.targets) != 1:
+            continue
+        target, value = item.targets[0], item.value
+        if not (
+            isinstance(target, ast.Name)
+            and isinstance(value, ast.Attribute)
+            and isinstance(value.value, ast.Name)
+            and value.value.id in instances_map
+        ):
+            continue
+        class_name = instances_map[value.value.id]
+        bound_method_aliases[target.id] = (
+            (class_name, value.attr)
+            if value.attr in class_method_names.get(class_name, set())
+            else ("", "")
+        )
 
     for helper_name, flows in native_flow_helpers.items():
         helper = local_functions[helper_name]
@@ -2296,6 +2385,16 @@ def _native_patched_tree(
                     if mapped != helper_name:
                         continue
                     call_first = False
+                elif call.func.id in bound_method_aliases:
+                    class_name, method_name = bound_method_aliases[call.func.id]
+                    owner = method_owner.get(helper_name)
+                    if method_name == "":
+                        return True
+                    if method_name != helper_name:
+                        continue
+                    if owner is not None and class_name != owner:
+                        continue
+                    call_first = True
                 else:
                     continue
             elif (
@@ -2349,6 +2448,58 @@ def _native_patched_tree(
                     return True
                 if _is_module(actual) or _is_dict(actual) or _is_member(actual):
                     return True
+                if (
+                    helper.args.kwarg is not None
+                    and parameter == helper.args.kwarg.arg
+                    and isinstance(actual, ast.Dict)
+                ):
+                    origins_map = native_flow_origins.get(helper_name, {})
+                    for get_call in ast.walk(helper):
+                        if not (
+                            isinstance(get_call, ast.Call)
+                            and isinstance(get_call.func, ast.Attribute)
+                            and get_call.func.attr == "get"
+                            and get_call.args
+                        ):
+                            continue
+                        receiver_origins: set[str] = set()
+                        for node in ast.walk(get_call.func.value):
+                            if isinstance(node, ast.Name) and node.id in origins_map:
+                                receiver_origins |= origins_map[node.id]
+                            if ast.unparse(node) in origins_map:
+                                receiver_origins |= origins_map[ast.unparse(node)]
+                        if parameter not in receiver_origins:
+                            continue
+                        keys = _bound_literal_sources(get_call.args[0], {}, tree)
+                        if keys is None:
+                            return True
+                        default_expr = get_call.args[1] if len(get_call.args) > 1 else None
+                        for key in keys:
+                            matched = False
+                            for dict_key, dict_value in zip(
+                                actual.keys, actual.values, strict=False
+                            ):
+                                if (
+                                    isinstance(dict_key, ast.Constant)
+                                    and isinstance(dict_key.value, str)
+                                    and dict_key.value == key
+                                ):
+                                    matched = True
+                                    if (
+                                        _is_module(dict_value)
+                                        or _is_dict(dict_value)
+                                        or _is_member(dict_value)
+                                    ):
+                                        return True
+                            if not matched:
+                                if default_expr is None:
+                                    return True
+                                if (
+                                    _is_module(default_expr)
+                                    or _is_dict(default_expr)
+                                    or _is_member(default_expr)
+                                ):
+                                    return True
 
     for item in ast.walk(tree):
         if not isinstance(item, ast.Call):
