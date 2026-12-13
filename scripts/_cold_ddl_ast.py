@@ -543,6 +543,162 @@ def _verify_standard_path_names(tree: ast.Module, expr: ast.expr) -> None:
             raise _Unsupported("sys_modules_method_mutation")
 
 
+def _audit_loader_namespace_integrity(
+    tree: ast.Module, allowed_sys_write: tuple[int, int]
+) -> None:
+    sys_locals: list[str] = []
+    importlib_locals: list[str] = []
+    import_locals: list[str] = []
+    for node in tree.body:
+        if not isinstance(node, ast.Import):
+            continue
+        for alias in node.names:
+            local_name = alias.asname or alias.name.split(".")[0]
+            import_locals.append(local_name)
+            if alias.name == "sys":
+                sys_locals.append(local_name)
+            elif alias.name.split(".")[0] == "importlib":
+                importlib_locals.append(local_name)
+    if len(sys_locals) != 1 or len(importlib_locals) != 1:
+        raise _Unsupported("loader_import_source_not_unique")
+    sys_name, importlib_name = sys_locals[0], importlib_locals[0]
+    if sys_name != "sys" or importlib_name != "importlib":
+        raise _Unsupported("loader_import_alias_unsupported")
+    for local_name in (sys_name, importlib_name):
+        if _binding_nodes(tree, local_name):
+            raise _Unsupported(f"loader_import_rebound:{local_name}")
+        if any(
+            isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef))
+            and node.name == local_name
+            for node in ast.walk(tree)
+        ):
+            raise _Unsupported(f"loader_import_shadowed:{local_name}")
+        if sum(1 for item in import_locals if item == local_name) != 1:
+            raise _Unsupported(f"loader_import_duplicated:{local_name}")
+    alias_map: dict[str, str] = {}
+    for node in tree.body:
+        if not (
+            isinstance(node, ast.Assign)
+            and len(node.targets) == 1
+            and isinstance(node.targets[0], ast.Name)
+        ):
+            continue
+        target = node.targets[0].id
+        value = node.value
+        if isinstance(value, ast.Name):
+            alias_map[target] = value.id
+        elif (
+            isinstance(value, ast.Call)
+            and isinstance(value.func, ast.Name)
+            and value.func.id in {"globals", "locals", "vars"}
+        ):
+            alias_map[target] = "__namespace__"
+
+    def resolve(name: str) -> str:
+        seen: set[str] = set()
+        while name in alias_map and name not in seen:
+            seen.add(name)
+            name = alias_map[name]
+        return name
+
+    self_module_names: set[str] = set()
+    for node in tree.body:
+        if not (
+            isinstance(node, ast.Assign)
+            and len(node.targets) == 1
+            and isinstance(node.targets[0], ast.Name)
+            and isinstance(node.value, ast.Subscript)
+            and isinstance(node.value.value, ast.Attribute)
+            and node.value.value.attr == "modules"
+            and isinstance(node.value.value.value, ast.Name)
+            and resolve(node.value.value.value.id) == sys_name
+            and isinstance(node.value.slice, ast.Name)
+            and node.value.slice.id == "__name__"
+        ):
+            continue
+        self_module_names.add(node.targets[0].id)
+
+    def is_self_module(expr: ast.expr) -> bool:
+        if isinstance(expr, ast.Name) and expr.id in self_module_names:
+            return True
+        return (
+            isinstance(expr, ast.Subscript)
+            and isinstance(expr.value, ast.Attribute)
+            and expr.value.attr == "modules"
+            and isinstance(expr.value.value, ast.Name)
+            and resolve(expr.value.value.id) == sys_name
+            and isinstance(expr.slice, ast.Name)
+            and expr.slice.id == "__name__"
+        )
+
+    def root_name(expr: ast.expr) -> str | None:
+        current: ast.expr = expr
+        while isinstance(current, (ast.Attribute, ast.Subscript)):
+            current = current.value
+        if isinstance(current, ast.Call) and isinstance(current.func, ast.Name):
+            return current.func.id
+        return current.id if isinstance(current, ast.Name) else None
+
+    def mutates_module_state(target: ast.expr) -> bool:
+        if is_self_module(target):
+            return True
+        if isinstance(target, (ast.Attribute, ast.Subscript)) and is_self_module(target.value):
+            return True
+        if (
+            isinstance(target, ast.Subscript)
+            and isinstance(target.value, ast.Attribute)
+            and target.value.attr == "modules"
+            and isinstance(target.value.value, ast.Name)
+            and resolve(target.value.value.id) == sys_name
+        ):
+            return True
+        root = root_name(target)
+        return root is not None and resolve(root) == "__namespace__"
+
+    for node in ast.walk(tree):
+        if (
+            isinstance(node, ast.Call)
+            and isinstance(node.func, ast.Name)
+            and node.func.id in {"setattr", "delattr"}
+        ):
+            raise _Unsupported("loader_dynamic_attribute_writer")
+        if isinstance(node, (ast.Assign, ast.AnnAssign, ast.AugAssign, ast.Delete)):
+            assigned = (
+                list(node.targets)
+                if isinstance(node, (ast.Assign, ast.Delete))
+                else [node.target]
+            )
+            for target in assigned:
+                if not mutates_module_state(target):
+                    continue
+                canonical = (
+                    isinstance(node, ast.Assign)
+                    and len(node.targets) == 1
+                    and (node.lineno, node.col_offset) == allowed_sys_write
+                    and isinstance(target, ast.Subscript)
+                )
+                if not canonical:
+                    raise _Unsupported("loader_module_state_write")
+        if (
+            isinstance(node, ast.Call)
+            and isinstance(node.func, ast.Attribute)
+            and node.func.attr in {"update", "setdefault", "clear", "pop", "__setitem__", "__delitem__"}
+        ):
+            receiver = node.func.value
+            if (
+                is_self_module(receiver)
+                or (isinstance(receiver, ast.Name) and resolve(receiver.id) == sys_name)
+                or (
+                    isinstance(receiver, ast.Attribute)
+                    and receiver.attr == "modules"
+                    and isinstance(receiver.value, ast.Name)
+                    and resolve(receiver.value.id) == sys_name
+                )
+                or root_name(receiver) == "__namespace__"
+            ):
+                raise _Unsupported("loader_module_state_method")
+
+
 def _verify_loader(
     loader: ast.FunctionDef,
     switch_file: Path,
@@ -740,6 +896,9 @@ def _verify_loader(
         and body[9].value.id == module_var
     ):
         raise _Unsupported("loader_final_return")
+    _audit_loader_namespace_integrity(
+        switch_tree, (body[6].lineno, body[6].col_offset)
+    )
     tree_parents = _parents(switch_tree)
 
     def enclosing_function(node: ast.AST) -> ast.AST | None:

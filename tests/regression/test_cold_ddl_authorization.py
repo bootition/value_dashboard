@@ -1457,6 +1457,81 @@ def test_runtime_alternate_module_never_matches_real_sibling(tmp_path: Path) -> 
         sys.modules.pop(module_name, None)
 
 
+def test_self_module_and_import_receiver_rewrites_fail(tmp_path: Path) -> None:
+    split_literal = 'SPLIT_SCRIPT = PROJECT_ROOT / "scripts" / "cold_archive_split.py"'
+    evil_source = SPLIT_SCRIPT.read_text(encoding="utf-8").replace(
+        'PARKED_SUFFIX = "__cold_parked"', 'PARKED_SUFFIX = "__evPARKED"', 1
+    )
+    evil_setup = (
+        'SPLIT_EVIL = PROJECT_ROOT / "scripts" / "cold_archive_split_evil.py"\n'
+    )
+    cases = {
+        "self-module-attr-write": (
+            split_literal,
+            split_literal
+            + "\n"
+            + evil_setup
+            + "sys.modules[__name__].SPLIT_SCRIPT = SPLIT_EVIL",
+        ),
+        "self-module-alias-write": (
+            split_literal,
+            split_literal
+            + "\n"
+            + evil_setup
+            + "_ALIAS = sys.modules[__name__]\n"
+            + "_ALIAS.SPLIT_SCRIPT = SPLIT_EVIL",
+        ),
+        "self-module-setattr": (
+            split_literal,
+            split_literal
+            + "\n"
+            + evil_setup
+            + 'setattr(sys.modules[__name__], "SPLIT_SCRIPT", SPLIT_EVIL)',
+        ),
+        "self-module-update": (
+            split_literal,
+            split_literal
+            + "\n"
+            + evil_setup
+            + 'sys.modules[__name__].update({"SPLIT_SCRIPT": SPLIT_EVIL})',
+        ),
+        "sys-alias-write": (
+            split_literal,
+            split_literal
+            + '\n_SYS = sys\n_SYS.modules["some_key"] = None',
+        ),
+        "globals-alias-store": (
+            split_literal,
+            split_literal
+            + "\n"
+            + evil_setup
+            + '_G = globals\n_G()["SPLIT_SCRIPT"] = SPLIT_EVIL',
+        ),
+        "fake-sys-import": (
+            "import sys\n",
+            "import evil_module as sys\n",
+        ),
+        "fake-importlib-import": (
+            "import importlib.util\n",
+            "import evil_module as importlib\n",
+        ),
+    }
+    for name, (old, new) in cases.items():
+        proof = _mutated_proof(
+            tmp_path / name,
+            switch_mutations=((old, new),),
+            extra_files={"cold_archive_split_evil.py": evil_source},
+        )
+        _assert_unsupported_any(
+            proof,
+            "loader_",
+            "module_literal",
+            "path_free",
+            "namespace_",
+            "dynamic",
+        )
+
+
 def test_proof_module_does_not_import_main_scanner_or_runtime_deps() -> None:
     module_source = (SCRIPTS_DIR / "_cold_ddl_ast.py").read_text(encoding="utf-8")
     assert "verify_no_dangerous_maintenance" not in module_source
