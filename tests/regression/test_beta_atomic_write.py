@@ -76,7 +76,7 @@ def _row(
     beta_value: float = 1.0,
     source: str | None = "self:test",
 ) -> dict[str, Any]:
-    """一条 stock_beta 行（key 与 schema.py 的 13 列逐字一致）。"""
+    """一条 stock_beta 行（13 列与 schema.py 逐字一致，主键四列齐全）。"""
     return {
         "stock_code": stock_code,
         "report_date": date.fromisoformat(report_date),
