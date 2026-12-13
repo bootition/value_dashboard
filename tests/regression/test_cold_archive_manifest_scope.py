@@ -1,8 +1,9 @@
-"""冷库 manifest 删除范围授权回归（task-39）。
+"""冷库 manifest 写操作范围授权回归（task-39 / task-53）。
 
 完整性校验只能证明 manifest 与 parquet 自洽，不能证明其中每张表都获准
-删除 ``__cold_parked`` 物理表。本文件全程使用临时 DuckDB/Parquet，验证
-``--drop`` 只接受当前配置 ``switched_tables()`` 所表达的精确表集合。
+``--views``（把物理表改名停车再建视图）或 ``--drop``（删掉停车表）。本文件
+全程使用临时 DuckDB/Parquet，验证两个写操作都只接受当前配置
+``switched_tables()`` 所表达的精确表集合；被拒绝时主库视图/停车表一字不动。
 """
 
 from __future__ import annotations
@@ -70,9 +71,8 @@ def _run(cold: SimpleNamespace, mode: str) -> int:
     )
 
 
-@pytest.fixture
-def cold_scope(tmp_path: Path) -> SimpleNamespace:
-    """先导出三份合法 parquet，再用精确的两表包完成正常 views。
+def _build_scope_package(tmp_path: Path) -> SimpleNamespace:
+    """造配置/主库/冷库包：包内恰是配置声明的 switched 表。
 
     配置另含一个 pending 项，确保实现不会误用全部 ``config.tables``。
     ``_UNLISTED`` 的合法 manifest 条目暂存起来，供额外表攻击用例恢复；
@@ -138,14 +138,26 @@ def cold_scope(tmp_path: Path) -> SimpleNamespace:
     unlisted_entry = deepcopy(manifest["tables"].pop(_UNLISTED))
     _write_manifest(pkg_dir, manifest)
 
-    cold = SimpleNamespace(
+    return SimpleNamespace(
         module=module,
         config_path=config_path,
         db_path=db_path,
         pkg_dir=pkg_dir,
         unlisted_entry=unlisted_entry,
     )
-    assert _run(cold, "--views") == module.EXIT_OK
+
+
+@pytest.fixture
+def cold_scope_unviewed(tmp_path: Path) -> SimpleNamespace:
+    """尚未执行 --views：主库三张都是物理表，正好用来测两个拒绝方向。"""
+    return _build_scope_package(tmp_path)
+
+
+@pytest.fixture
+def cold_scope(cold_scope_unviewed: SimpleNamespace) -> SimpleNamespace:
+    """先导出三份合法 parquet，再用精确的两表包完成正常 views。"""
+    cold = cold_scope_unviewed
+    assert _run(cold, "--views") == cold.module.EXIT_OK
     return cold
 
 
@@ -154,6 +166,63 @@ def _assert_switched_views_and_parks_survive(cold: SimpleNamespace) -> None:
     for name in _SWITCHED:
         assert kinds[name] == "VIEW"
         assert kinds[f"{name}__cold_parked"] == "BASE TABLE"
+
+
+def _assert_original_tables_untouched(cold: SimpleNamespace) -> None:
+    """拒绝后主库必须一字未动：原表都还是物理表，没有视图也没有停车表。"""
+    kinds = _object_kinds(cold.db_path)
+    for name in (*_SWITCHED, _UNLISTED):
+        assert kinds[name] == "BASE TABLE"
+        assert f"{name}__cold_parked" not in kinds
+    assert not any(kind == "VIEW" for kind in kinds.values())
+
+
+def test_views_exact_switched_package_creates_views_only_for_authorized(
+    cold_scope: SimpleNamespace,
+) -> None:
+    """反例：精确匹配的包必须正常建视图，且清单外物理表连改名都不能发生。"""
+    cold = cold_scope
+    _assert_switched_views_and_parks_survive(cold)
+    kinds = _object_kinds(cold.db_path)
+    assert kinds[_UNLISTED] == "BASE TABLE"
+    assert f"{_UNLISTED}__cold_parked" not in kinds
+
+
+def test_views_refuses_manifest_missing_a_switched_table(
+    cold_scope_unviewed: SimpleNamespace, caplog: pytest.LogCaptureFixture
+) -> None:
+    """原有物理表没进清单：--views 必须整体拒绝，不能把它留在热库（半冷半热）。"""
+    cold = cold_scope_unviewed
+    missing = _SWITCHED[0]
+    manifest = json.loads((cold.pkg_dir / "manifest.json").read_text(encoding="utf-8"))
+    manifest["tables"].pop(missing)
+    _write_manifest(cold.pkg_dir, manifest)
+    assert cold.module.verify_package(cold.pkg_dir).ok
+
+    code = _run(cold, "--views")
+
+    assert code == cold.module.EXIT_REFUSED
+    assert f"缺 ['{missing}']" in caplog.text
+    assert "多 []" in caplog.text
+    _assert_original_tables_untouched(cold)
+
+
+def test_views_refuses_valid_but_unlisted_manifest_entry(
+    cold_scope_unviewed: SimpleNamespace, caplog: pytest.LogCaptureFixture
+) -> None:
+    """额外条目自身完全合法，也绝不能把清单外物理表改名暴露成冷库视图。"""
+    cold = cold_scope_unviewed
+    manifest = json.loads((cold.pkg_dir / "manifest.json").read_text(encoding="utf-8"))
+    manifest["tables"][_UNLISTED] = cold.unlisted_entry
+    _write_manifest(cold.pkg_dir, manifest)
+    assert cold.module.verify_package(cold.pkg_dir).ok
+
+    code = _run(cold, "--views")
+
+    assert code == cold.module.EXIT_REFUSED
+    assert "缺 []" in caplog.text
+    assert f"多 ['{_UNLISTED}']" in caplog.text
+    _assert_original_tables_untouched(cold)
 
 
 def test_drop_refuses_valid_but_unlisted_manifest_entry(

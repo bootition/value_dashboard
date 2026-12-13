@@ -74,10 +74,13 @@ DuckDB 不允许视图与同名物理表共存（实测 1.5.x）：
   ``--views --pkg <pkg> --yes``（幂等：物理表已不在时它就只建视图）。
 - **搬冷库目录后必须重跑 --views**：视图里存的是建视图那一刻的**绝对路径**。
   manifest 记的是相对文件名，所以搬完重跑一次即可，不用重新导出。
+- **清单增减表后必须重新导出**：``--views`` / ``--drop`` 只接受表集合与当前
+  清单 ``switched_tables()`` 严格相等的包（多一张/少一张都拒绝，主库不动）。
+  清单增删冷表后先重跑 ``--export`` + ``--verify``，不要拿旧包接着建视图。
 - **DROP 不会让主库文件立刻变小**：DuckDB 只是把块标记为可复用，真正释放
   磁盘空间要到下一次重建/导出（28GB → 小库是"重建收益"，不是"DROP 收益"）。
 
-安全门禁（三重，缺一不可）
+安全门禁（四重，缺一不可）
 --------------------------
 1. 目标库默认只能经 ``require_formal_maintenance_paths()`` 解析到正式档位；
    ``--db`` 仅允许 ``VD_ENV=test|staging``（演练/回归），正式档位下直接拒绝。
@@ -85,6 +88,11 @@ DuckDB 不允许视图与同名物理表共存（实测 1.5.x）：
    ``any_write_lock_active()`` 为假。
 3. 正式库写入走 ``DuckDBStore.transaction()``（自带 ``.duckdb.write.lock`` 与
    维护锁断言）；``--drop`` 还要求 verify 通过 + 同名视图已存在且行数对得上。
+4. 写操作的目标表集合必须与当前清单 ``switched_tables()`` **严格相等**，由同一个
+   ``authorized_write_tables()`` 同时守 ``--views`` 与 ``--drop``：包内校验通过只
+   证明 manifest 与 parquet 自洽，不证明其中的表获准动。少一张会留下"半冷半热"
+   （没进包的表还是物理表），多一张会把清单外物理表改名/删除；两种情况都在
+   事务/改名开始前拒绝，主库一字不动。
 
 退出码
 ------
@@ -886,6 +894,46 @@ def _require_valid_package(pkg_dir: Path) -> tuple[VerifyReport, dict[str, Any]]
     return report, manifest
 
 
+def authorized_write_tables(
+    config: ColdArchiveConfig,
+    manifest: dict[str, Any],
+    *,
+    mode: str,
+    action: str,
+) -> tuple[str, ...] | None:
+    """写操作的目标表集合授权：必须与当前清单 ``switched_tables()`` 严格相等。
+
+    为什么 verify 通过还不够：``verify_package`` 只证明"parquet 与 manifest 自洽"
+    （行数/sha256/列/回执哈希）。一份完全合法的 manifest 可以多登记或少登记一张表，
+    而 ``--views`` 会把同名物理表改名停车再建视图、``--drop`` 会删掉停车表 —— 两者
+    都是不可逆 DDL，只能对**当前清单声明已物理切换**的表执行：
+    - 少一张（包只是清单的真子集）：视图只建一半，没进包的表仍留在主库，安静形成
+      "半冷半热"；
+    - 多一张（清单外的合法条目）：一张未授权物理表被顺带改名或被删除。
+    两个模式的授权口径必须逐字相同，所以判定只写在这里、两边复用。各写一份 if 就是
+    同一事实的第二份实现，改一处漏一处必然漂移（AGENTS R1）。
+
+    返回获准动手的表名（升序，= 清单 ``switched_tables()``）；不一致时记录错误并返回
+    ``None``，调用方必须返回 ``EXIT_REFUSED`` 且不得执行任何 DDL。
+    """
+    expected = tuple(sorted(cold.table for cold in config.switched_tables()))
+    allowed = set(expected)
+    actual = set(manifest.get("tables") or {})
+    missing = sorted(allowed - actual)
+    extra = sorted(actual - allowed)
+    if missing or extra:
+        logger.error(
+            "[%s] 冷库包与当前清单 switched_tables 不一致（缺 %s / 多 %s），"
+            "拒绝%s（主库未做任何改动）",
+            mode,
+            missing,
+            extra,
+            action,
+        )
+        return None
+    return expected
+
+
 # ─────────────────────── 建视图 / 删物理表 ───────────────────────
 
 
@@ -1287,8 +1335,15 @@ def main(argv: Sequence[str] | None = None) -> int:
         if not report.ok:
             logger.error("[views] 冷库校验未通过，拒绝建视图：\n%s", report.error_text())
             return EXIT_VERIFY_FAILED
+        # 包自洽 ≠ 授权：目标表集合与 --drop 共用同一处判定（见函数 docstring），
+        # 必须在事务/改名之前完成 —— 拒绝时主库不能出现任何 VIEW 或停车表。
+        authorized = authorized_write_tables(
+            config, manifest, mode="views", action="建视图"
+        )
+        if authorized is None:
+            return EXIT_REFUSED
         try:
-            actions = create_views(target, pkg, sorted(manifest["tables"]), manifest)
+            actions = create_views(target, pkg, authorized, manifest)
         except (OSError, RuntimeError, duckdb.Error) as error:
             logger.error("[views] 失败（事务已回滚，主库未变）：%s", error)
             return EXIT_ERROR
@@ -1311,21 +1366,14 @@ def main(argv: Sequence[str] | None = None) -> int:
             logger.error("[drop] 冷库校验未通过，拒绝删物理表：\n%s", report.error_text())
             return EXIT_VERIFY_FAILED
         # rows/hash 只证明包自洽；DROP 目标必须另受 switched_tables 授权约束。
-        expected_names = sorted(cold.table for cold in config.switched_tables())
-        expected = set(expected_names)
-        actual = set(manifest["tables"])
-        if actual != expected:
-            missing = sorted(expected - actual)
-            extra = sorted(actual - expected)
-            logger.error(
-                "[drop] 冷库包与当前清单 switched_tables 不一致（缺 %s / 多 %s），"
-                "拒绝删除任何物理表",
-                missing,
-                extra,
-            )
+        # 判定与 --views 共用 authorized_write_tables()（同一事实只有一处实现）。
+        authorized = authorized_write_tables(
+            config, manifest, mode="drop", action="删除任何物理表"
+        )
+        if authorized is None:
             return EXIT_REFUSED
         try:
-            actions = drop_parked_tables(target, expected_names, manifest)
+            actions = drop_parked_tables(target, authorized, manifest)
         except (RuntimeError, duckdb.Error) as error:
             logger.error("[drop] 失败（事务已回滚，物理表未删）：%s", error)
             return EXIT_ERROR

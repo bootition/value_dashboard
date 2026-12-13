@@ -12,6 +12,9 @@
    与 manifest 一致的行数；
 7. **重启重建坑的清单必须齐**：schema.py 里每张冷表的 CREATE TABLE / CREATE INDEX
    都要出现在待删清单里（索引语句打在视图上会让每次启动直接报错）。
+8. **写操作授权同源**：``--views`` / ``--drop`` 都只对清单 ``switched_tables()``
+   的严格集合动手（包多一张/少一张都拒绝且主库零改动）；迷你包的合法 subset
+   必须显式喂同集合清单才放行。
 
 隔离：全部用 ``tmp_path`` 下的临时 DuckDB + 临时输出目录，**绝不碰**
 ``data/valuedashboard.duckdb``。
@@ -159,11 +162,13 @@ def _cold_tables(module):
 def _write_mini_config(tmp_path: Path, tables) -> Path:
     """为两表迷你包写一份**精确匹配**的清单（默认 17 张清单不匹配它）。
 
-    ``--drop`` 的删除授权是 ``config.switched_tables()`` 与 manifest 表集合的
-    严格相等（防止一份合法 manifest 顺带扩大物理表删除范围）。本文件的迷你包
-    只有两张表，所以必须显式喂一份同样只有这两张的清单：这样“清单内的合法
-    subset 仍然可 DROP”才是被测路径，拿默认 17 张清单来跑会被授权门禁正确
-    拒绝（那条拒绝由 ``test_cold_archive_manifest_scope.py`` 守，不在这里取消）。
+    ``--views`` / ``--drop`` 的写操作授权都是 ``config.switched_tables()`` 与
+    manifest 表集合的严格相等（防止一份合法 manifest 顺带扩大物理表改名/删除
+    范围）。本文件的迷你包只有两张表，所以两个模式都必须显式喂一份同样只有这
+    两张的清单：这样"清单内的合法 subset 仍然可 view/drop"才是被测路径，拿默认
+    17 张清单来跑会被授权门禁正确拒绝（那条拒绝由
+    ``test_views_refuses_package_outside_configured_scope`` 与
+    ``test_cold_archive_manifest_scope.py`` 守，不在这里取消）。
     """
     path = tmp_path / "cold_archive_mini.yaml"
     path.write_text(
@@ -188,6 +193,30 @@ def _write_mini_config(tmp_path: Path, tables) -> Path:
         encoding="utf-8",
     )
     return path
+
+
+def _mini_config_args(tmp_path: Path, module) -> list[str]:
+    """命令行里的 ``--config <精确匹配清单>``（--views / --drop 两个写模式共用）。"""
+    return ["--config", str(_write_mini_config(tmp_path, _cold_tables(module)))]
+
+
+def _run_write_mode(module, tmp_path: Path, mode: str, pkg: Path, db_path: Path) -> int:
+    """以「与迷你包精确匹配的清单」执行写模式（``--views`` / ``--drop``）。
+
+    写操作授权要求 ``config.switched_tables()`` 与 manifest 严格相等：迷你包只有
+    两张表，所以两个写模式的正常路径都必须显式带上这份清单。共用一个入口是为了
+    避免"一个带清单、另一个漏掉"—— 漏掉会被门禁正确拒绝，但测试意图就不再是
+    "正常路径"了（那条拒绝由本文件与 test_cold_archive_manifest_scope.py 分守）。
+    """
+    return module.main([
+        mode,
+        "--pkg",
+        str(pkg),
+        "--db",
+        str(db_path),
+        *_mini_config_args(tmp_path, module),
+        "--yes",
+    ])
 
 
 def _sha256_file(path: Path) -> str:
@@ -480,7 +509,8 @@ def test_views_parks_table_and_view_reads_the_parquet(cold, tmp_path: Path) -> N
     """建视图必须先把物理表停车（DuckDB 不允许同名表与视图共存）。"""
     module, _target, db_path = cold
     pkg = _export(cold, tmp_path)
-    code = module.main(["--views", "--pkg", str(pkg), "--db", str(db_path), "--yes"])
+    # 反例方向：清单内的合法 subset（两张表 = 迷你包全集）必须正常建视图
+    code = _run_write_mode(module, tmp_path, "--views", pkg, db_path)
     assert code == module.EXIT_OK
 
     kinds = dict(
@@ -506,11 +536,71 @@ def test_views_parks_table_and_view_reads_the_parquet(cold, tmp_path: Path) -> N
     )
 
 
+def test_views_refuses_package_outside_configured_scope(
+    cold, tmp_path: Path, caplog: pytest.LogCaptureFixture
+) -> None:
+    """--views 与 --drop 同源授权：包集合必须等于清单 switched_tables。
+
+    清单只授权迷你库里的一张表、另登记一张库里不存在的表 —— 缺/多同时出现。
+    拒绝必须发生在任何改名/建视图之前：两张原物理表都保持 BASE TABLE。
+    """
+    module, _target, db_path = cold
+    pkg = _export(cold, tmp_path)
+    config_path = tmp_path / "cold_archive_scope.yaml"
+    config_path.write_text(
+        yaml.safe_dump(
+            {
+                "version": 1,
+                "source_cutoff": "2025-03-31",
+                "tables": [
+                    {
+                        "table": "csmar_fi_t1",
+                        "reason": "测试授权边界：清单授权的表",
+                        "source_cutoff": "2025-03-31",
+                        "physical_switch": "switched",
+                    },
+                    {
+                        "table": "csmar_fi_t5",
+                        "reason": "测试授权边界：清单有、包里没有",
+                        "source_cutoff": "2025-03-31",
+                        "physical_switch": "switched",
+                    },
+                ],
+            },
+            allow_unicode=True,
+            sort_keys=False,
+        ),
+        encoding="utf-8",
+    )
+
+    code = module.main([
+        "--views",
+        "--pkg",
+        str(pkg),
+        "--db",
+        str(db_path),
+        "--config",
+        str(config_path),
+        "--yes",
+    ])
+
+    assert code == module.EXIT_REFUSED
+    assert "缺 ['csmar_fi_t5']" in caplog.text
+    assert "多 ['csmar_disclosure_metrics']" in caplog.text
+    kinds = dict(
+        _query(db_path, "SELECT table_name, table_type FROM information_schema.tables")
+    )
+    assert kinds == {
+        "csmar_fi_t1": "BASE TABLE",
+        "csmar_disclosure_metrics": "BASE TABLE",
+    }
+
+
 def test_export_refuses_once_tables_became_views(cold, tmp_path: Path) -> None:
     """已经是视图的表不能再"导出"一遍（否则会把冷数据当热数据重复打冷库）。"""
     module, target, db_path = cold
     pkg = _export(cold, tmp_path)
-    assert module.main(["--views", "--pkg", str(pkg), "--db", str(db_path), "--yes"]) == module.EXIT_OK
+    assert _run_write_mode(module, tmp_path, "--views", pkg, db_path) == module.EXIT_OK
     with pytest.raises(RuntimeError, match="不是物理表"):
         module.export_package(target, _cold_tables(module), tmp_path / "pkg2")
 
@@ -538,7 +628,7 @@ def test_drop_refuses_without_yes(cold, tmp_path: Path) -> None:
     """--drop 默认永不执行：加了 --views 也不会因为"顺手"就删表。"""
     module, _target, db_path = cold
     pkg = _export(cold, tmp_path)
-    assert module.main(["--views", "--pkg", str(pkg), "--db", str(db_path), "--yes"]) == module.EXIT_OK
+    assert _run_write_mode(module, tmp_path, "--views", pkg, db_path) == module.EXIT_OK
     assert module.main(["--drop", "--pkg", str(pkg), "--db", str(db_path)]) == module.EXIT_REFUSED
     assert _query(
         db_path,
@@ -551,20 +641,10 @@ def test_drop_removes_parked_table_and_keeps_view_working(cold, tmp_path: Path) 
     """--drop 只删停车表；视图仍然能读到 parquet 且行数不变。"""
     module, _target, db_path = cold
     pkg = _export(cold, tmp_path)
-    assert module.main(["--views", "--pkg", str(pkg), "--db", str(db_path), "--yes"]) == module.EXIT_OK
-    # 迷你包只有两张表：显式传同样只有两张的清单，证明清单内的合法 subset 仍可 DROP
+    # 迷你包只有两张表：显式传同样只有两张的清单，证明清单内的合法 subset 仍可 view/drop
     # （默认 17 张清单与包不匹配会被授权门禁拒绝，那是另一条被测试守住的正确拒绝）
-    config_path = _write_mini_config(tmp_path, _cold_tables(module))
-    code = module.main([
-        "--drop",
-        "--pkg",
-        str(pkg),
-        "--db",
-        str(db_path),
-        "--config",
-        str(config_path),
-        "--yes",
-    ])
+    assert _run_write_mode(module, tmp_path, "--views", pkg, db_path) == module.EXIT_OK
+    code = _run_write_mode(module, tmp_path, "--drop", pkg, db_path)
     assert code == module.EXIT_OK
     remaining = {
         name for (name,) in _query(db_path, "SELECT table_name FROM information_schema.tables")
@@ -579,7 +659,7 @@ def test_drop_refuses_when_package_no_longer_verifies(cold, tmp_path: Path) -> N
     """verify 不通过就绝不删物理表（退出码必须是校验失败，而不是"删了再说"）。"""
     module, _target, db_path = cold
     pkg = _export(cold, tmp_path)
-    assert module.main(["--views", "--pkg", str(pkg), "--db", str(db_path), "--yes"]) == module.EXIT_OK
+    assert _run_write_mode(module, tmp_path, "--views", pkg, db_path) == module.EXIT_OK
     parquet = pkg / "csmar_fi_t1.parquet"
     parquet.write_bytes(parquet.read_bytes() + b"corrupt")
     assert module.main(["--drop", "--pkg", str(pkg), "--db", str(db_path), "--yes"]) == (
