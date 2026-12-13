@@ -18,12 +18,14 @@ from __future__ import annotations
 import ast
 import hashlib
 import importlib.util
+import re
 import sys
 from pathlib import Path
 from types import SimpleNamespace
 
 import pandas as pd
 import pytest
+import yaml
 
 from app.core.storage import csmar_atomic
 from app.core.storage.cold_archive_guard import ColdArchiveTableError
@@ -559,3 +561,130 @@ def test_only_parameter_narrows_plan_and_rejects_unknown(
         case.module.main()
     assert excinfo.value.code == 2
 
+
+# ─── 11. 计划内表必须与当前 schema 一致（csmar_fi_t7 已删，不得再登记）──────
+
+
+def _current_schema_target_tables() -> set[str]:
+    """当前 schema 能解析出的目标表名 = 主库物理 DDL ∪ 冷库清单登记。
+
+    csmar_fi_t7 两边都不在：DDL 随「杠杆已自算」删除，冷库清单也不收它 ——
+    所以它不能再出现在导入计划里（否则默认全量 ``--yes`` 必然失败）。
+    冷库清单的结构与 physical_switch 合法性由 test_cold_archive_split.py 守护，
+    这里只取表名做计划解析，不重复实现清单校验。
+    """
+    from app.core.storage.schema import DUCKDB_SCHEMA_V1
+
+    physical = set(
+        re.findall(r"CREATE TABLE IF NOT EXISTS\s+([A-Za-z_][A-Za-z0-9_]*)", DUCKDB_SCHEMA_V1)
+    )
+    config = yaml.safe_load(
+        (PROJECT_ROOT / "config" / "cold_archive.yaml").read_text(encoding="utf-8")
+    )
+    return physical | {entry["table"] for entry in config["tables"]}
+
+
+def _forbid_database_access(module, monkeypatch: pytest.MonkeyPatch) -> None:
+    """dry-run 路径一旦构造 store / 初始化 schema / 解析正式库路径就立刻失败。"""
+
+    def forbidden(*_args, **_kwargs):
+        raise AssertionError("dry-run 不得构造 store / 初始化 schema / 解析正式库路径")
+
+    monkeypatch.setattr(module, "DuckDBStore", forbidden)
+    monkeypatch.setattr(module, "init_duckdb_schema", forbidden)
+    monkeypatch.setattr(module, "require_formal_maintenance_paths", forbidden)
+
+
+def test_full_import_plan_drops_removed_leverage_table() -> None:
+    """csmar_fi_t7 的 DDL 已删（杠杆本项目自算），计划 map 里也必须消失。
+
+    旧 TABLE_FILES 仍登记 t7 时，默认全量 dry-run 会把它算进计划；``--yes`` 在
+    目标 schema 校验时必然失败 —— 默认计划就成了只能手工 ``--only`` 绕开的半成品。
+    """
+    module = _load_module("import_csmar_tables_full")
+
+    assert "csmar_fi_t7" not in module.TABLE_FILES, (
+        "csmar_fi_t7 已随 DDL 删除（杠杆由本项目自算），不得再登记进导入计划"
+    )
+    # KNOWN_TABLES 必须由同一张 map 自然派生（R1），不允许 ignore/deny 特判。
+    assert frozenset(module.TABLE_FILES) == module.KNOWN_TABLES
+    assert "csmar_fi_t7" not in module.KNOWN_TABLES
+
+
+def test_full_plan_targets_resolve_in_current_schema() -> None:
+    """默认计划的每张目标表都必须能被当前 schema 解析，不得留 t7 这种空目标。"""
+    module = _load_module("import_csmar_tables_full")
+
+    unresolved = sorted(set(module.TABLE_FILES) - _current_schema_target_tables())
+    assert not unresolved, (
+        "默认全量计划含 current schema 解析不到的表（无物理 DDL、也不在冷库清单）："
+        f"{unresolved}；先从 TABLE_FILES 移除，或先补 DDL / 冷库登记"
+    )
+
+
+def test_default_full_dry_run_plan_equals_table_files(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """默认（不传 --only）全量 dry-run 的计划范围 == TABLE_FILES，且不含 t7。"""
+    case = _case_for("import_csmar_tables_full")
+    _write_source_tree(case, tmp_path / "package")
+    monkeypatch.setattr(case.module, "PACKAGE_DIR", tmp_path / "package")
+    _forbid_database_access(case.module, monkeypatch)
+    captured: dict = {}
+    monkeypatch.setattr(
+        case.module,
+        "_dry_run",
+        lambda plans: captured.setdefault("tables", [plan.table for plan in plans]),
+    )
+    monkeypatch.setattr(sys, "argv", ["import_csmar.py"])
+    case.module.main()
+
+    assert captured["tables"] == list(case.module.TABLE_FILES)
+    assert "csmar_fi_t7" not in captured["tables"]
+
+
+@pytest.mark.parametrize(
+    "only",
+    ["csmar_fi_t7", "csmar_fi_t1,csmar_fi_t7"],
+    ids=["removed-table-alone", "removed-table-in-list"],
+)
+def test_only_rejects_removed_table_instead_of_silent_filter(
+    only: str,
+    monkeypatch: pytest.MonkeyPatch,
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    """--only 指到已删的 t7 必须显式 unsupported 退出（2），不能过滤后继续。"""
+    module = _load_module("import_csmar_tables_full")
+
+    def forbidden(*_args, **_kwargs):
+        raise AssertionError(f"--only 含计划外表名时不得准备任何源数据: {only}")
+
+    monkeypatch.setattr(module, "_prepare", forbidden)
+    monkeypatch.setattr(sys, "argv", ["import_csmar.py", "--only", only])
+    with caplog.at_level("ERROR"), pytest.raises(SystemExit) as excinfo:
+        module.main()
+
+    assert excinfo.value.code == 2
+    assert "csmar_fi_t7" in caplog.text
+
+
+def test_only_still_narrows_surviving_tables(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """删 t7 不影响旧 --only 语义：其它表名仍收窄计划，且顺序按 TABLE_FILES。"""
+    case = _case_for("import_csmar_tables_full")
+    _write_source_tree(case, tmp_path / "package")
+    monkeypatch.setattr(case.module, "PACKAGE_DIR", tmp_path / "package")
+    _forbid_database_access(case.module, monkeypatch)
+    captured: dict = {}
+    monkeypatch.setattr(
+        case.module,
+        "_dry_run",
+        lambda plans: captured.setdefault("tables", [plan.table for plan in plans]),
+    )
+    monkeypatch.setattr(
+        sys, "argv", ["import_csmar.py", "--only", "csmar_fi_t9,csmar_fi_t1"]
+    )
+    case.module.main()
+
+    assert captured["tables"] == ["csmar_fi_t1", "csmar_fi_t9"]

@@ -1,7 +1,9 @@
 """全量导入 CSMAR 剩余指标表（v34）。
 
-「榨干数据包」的完整性收口：把此前未接入的 11 张 CSMAR 指标表**整表导入**
-（439 个数据字段）。列名保留 CSMAR 原始代码，中文名见数据包内的字段字典。
+「榨干数据包」的完整性收口：把 ``TABLE_FILES`` 登记的 CSMAR 指标表**整表导入**。
+计划范围与 ``--only`` 白名单都只从这一张 map 派生，不写死表数/字段数 ——
+表会随 schema 裁决增删（如杠杆表 csmar_fi_t7 已随 DDL 删除），硬数字必然过期。
+列名保留 CSMAR 原始代码，中文名见数据包内的字段字典。
 
 设计：**从 .dta 文件的实际列推导字段**（减去维度列），不维护字段清单 ——
 避免「代码里的清单」与「真实文件」漂移。
@@ -66,7 +68,7 @@ DIM_COLUMNS = {
     "IndustryCode1", "IndustryName1", "Annodt", "Symbol", "EndDate",
 }
 
-# 表名 → .dta 相对路径（由脚本生成，见 .planning 的 gen_ddl.py）
+# 表名 → .dta 相对路径。新增登记前必须校验当前目标表及源字段口径。
 TABLE_FILES: dict[str, str] = {
     "csmar_fi_t1": "偿债能力/FI_T1.dta",
     "csmar_fi_t8": "发展能力/FI_T8.dta",
@@ -78,8 +80,10 @@ TABLE_FILES: dict[str, str] = {
     "csmar_fi_t4": "经营能力/FI_T4.dta",
     "csmar_fi_t11": "股利分配/FI_T11.dta",
     "csmar_far_finidx": "财务指标文件(年度)/FAR_Finidx.dta",
-    "csmar_fi_t7": "风险水平/FI_T7.dta",
 }
+
+# 注：csmar_fi_t7（风险水平/杠杆）已连同 DDL 从 schema 删除（杠杆本项目自算），
+# 不得再登记 —— 它已不在 current schema 里，默认全量计划会因此必然失败。
 
 #: 只允许写这些计划内的表名（--only 也只能收窄到这里）。
 KNOWN_TABLES = frozenset(TABLE_FILES)
