@@ -20,6 +20,7 @@ from scripts._sql_literal_ast import (
     SymbolicBoolean,
     UnknownArgument,
     Unsupported,
+    _parse_update_base_sql,
     evaluate_call_site_sql,
     evaluate_literal_sql,
     parse_insert_target,
@@ -831,6 +832,19 @@ def _base_sql_variant(sql: str) -> ast.Module:
         "UPDATE balance_sheet SET x = 1 WHERE stock_code = ? FROM t",
         "UPDATE balance_sheet SET x = 1 WHERE stock_code = ? WHERE b.x = 1",
         "UPDATE balance_sheet SET x = 1 WHERE stock_code = NULL AND",
+        "UPDATE balance_sheet SET x = 1 WHERE stock_code = ? GROUP BY stock_code",
+        "UPDATE balance_sheet SET x = 1 WHERE stock_code = ? ORDER BY stock_code",
+        "UPDATE balance_sheet SET x = 1 WHERE stock_code = ? LIMIT 1",
+        "UPDATE balance_sheet SET x = 1 WHERE stock_code = ? OFFSET 1",
+        "UPDATE balance_sheet SET x = 1 WHERE stock_code = ? HAVING x",
+        "UPDATE balance_sheet SET x = 1 WHERE stock_code = ? WINDOW w AS ()",
+        "UPDATE balance_sheet SET x = 1 WHERE stock_code = ? QUALIFY x",
+        "UPDATE balance_sheet SET x = 1 GROUP BY stock_code WHERE stock_code = ?",
+        "UPDATE balance_sheet SET x = 1 WHERE stock_code = ? JOIN other o ON o.x = x",
+        "UPDATE balance_sheet SET x = 1 WHERE stock_code = ? RETURNING x",
+        "UPDATE balance_sheet SET x = 1 WHERE stock_code = ?, b.x = ?",
+        "UPDATE balance_sheet SET x = 1 WHERE stock_code = ? b.x = ?",
+        "UPDATE balance_sheet SET x = 1 WHERE stock_code = ? second_where = ?",
     ],
 )
 def test_base_sql_must_be_a_true_update_with_top_level_where(sql: str) -> None:
@@ -899,6 +913,45 @@ def test_legal_and_between_function_and_quoted_predicates_still_prove() -> None:
     proof = prove_stock_code_in_list(tree, "build_update_sql")
     assert isinstance(proof, StockCodeInListProof), proof
     assert proof.target_schema == "main"
+
+
+def test_legal_in_list_and_shape_only_self_comparison_still_prove() -> None:
+    tree = _base_sql_variant(
+        "UPDATE balance_sheet SET x = f(a, b) "
+        "WHERE stock_code IN (?, ?, ?) AND contract_liabilities = contract_liabilities"
+    )
+    proof = prove_stock_code_in_list(tree, "build_update_sql")
+    assert isinstance(proof, StockCodeInListProof), proof
+    payload = proof.to_dict()
+    assert payload["row_scope_proven"] is False
+    assert payload["concrete_in_values_proven"] is False
+    assert payload["authorization_proven"] is False
+
+
+def test_terminal_semicolon_requires_the_real_bounded_rstrip_chain() -> None:
+    stripped = _base_sql_variant(
+        "UPDATE balance_sheet SET x = 1 WHERE stock_code = ?;"
+    )
+    stripped_proof = prove_stock_code_in_list(stripped, "build_update_sql")
+    assert isinstance(stripped_proof, StockCodeInListProof), stripped_proof
+    unstripped = _base_sql_variant(
+        "UPDATE balance_sheet SET x = 1 WHERE stock_code = ?;"
+    )
+    builder = _function(unstripped, "build_update_sql")
+    final_return = builder.body[-1]
+    assert isinstance(final_return, ast.Return)
+    assert isinstance(final_return.value, ast.BinOp)
+    final_return.value.left = ast.Call(
+        func=ast.Attribute(
+            value=ast.Name(id="UPDATE_REPAIR_SQL", ctx=ast.Load()),
+            attr="rstrip",
+            ctx=ast.Load(),
+        ),
+        args=[],
+        keywords=[],
+    )
+    rejected = prove_stock_code_in_list(unstripped, "build_update_sql")
+    assert isinstance(rejected, Unsupported), rejected
 
 
 def test_evil_table_target_is_exposed_without_authorization() -> None:
@@ -978,10 +1031,23 @@ def test_isolated_builder_static_target_matches_actual_built_table() -> None:
     tree = ast.parse(_ISOLATED_BUILDER_SOURCE)
     proof = prove_stock_code_in_list(tree, "build_update_sql")
     assert isinstance(proof, StockCodeInListProof), proof
-    assert proof.target_table == "balance_sheet"
-    assert proof.target_schema == "main"
+    assert "duckdb" not in _ISOLATED_BUILDER_SOURCE.casefold()
+    assert "sqlite" not in _ISOLATED_BUILDER_SOURCE.casefold()
+    assert "requests" not in _ISOLATED_BUILDER_SOURCE.casefold()
+    namespace: dict[str, object] = {}
+    exec(compile(_ISOLATED_BUILDER_SOURCE, "<isolated-builder>", "exec"), namespace)
+    builder = namespace["build_update_sql"]
+    assert callable(builder)
+    actual_sql = builder(["601318"])
+    assert isinstance(actual_sql, str)
+    actual_target = _parse_update_base_sql(actual_sql)
+    assert actual_target is not None, actual_sql
+    assert "WHERE b.stock_code = ?" in actual_sql
+    assert actual_target.table == proof.target_table == "balance_sheet"
+    assert actual_target.schema == proof.target_schema == "main"
     built_table = "main" + "." + "balance_sheet"
     assert proof.target_schema + "." + proof.target_table == built_table
+    assert any("target" in item for item in proof.evidence)
 
 
 @pytest.mark.parametrize(

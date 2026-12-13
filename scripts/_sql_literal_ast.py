@@ -2052,6 +2052,14 @@ _UPDATE_RESERVED = frozenset({
 _UPDATE_FORBIDDEN_CLAUSES = frozenset({
     "select", "insert", "update", "delete", "union", "intersect", "except",
     "values", "into", "returning", "on", "conflict", "do", "set",
+    "group", "order", "limit", "offset", "having", "window", "qualify",
+    "join", "where", "from",
+})
+_STATEMENT_TAIL_CLAUSES = frozenset({
+    "select", "insert", "update", "delete", "union", "intersect", "except",
+    "values", "into", "returning", "on", "conflict", "do", "set",
+    "group", "order", "limit", "offset", "having", "window", "qualify",
+    "join",
 })
 
 
@@ -2260,10 +2268,14 @@ def _validate_where_predicate(tokens: list[_Token], where_index: int) -> bool:
         seen_relation = False
         operand_before = False
         operand_after = False
+        previous_operand = False
         for token in conjunct:
             if token.kind == "punct":
+                if token.text == "," and inner == 0:
+                    return False
                 if token.text == "(":
                     inner += 1
+                    previous_operand = False
                     if seen_relation:
                         operand_after = True
                     else:
@@ -2272,6 +2284,7 @@ def _validate_where_predicate(tokens: list[_Token], where_index: int) -> bool:
                     inner -= 1
                     if inner < 0:
                         return False
+                    previous_operand = True
                     if seen_relation:
                         operand_after = True
                     else:
@@ -2282,17 +2295,26 @@ def _validate_where_predicate(tokens: list[_Token], where_index: int) -> bool:
                     has_relation = True
                     seen_relation = True
                     operand_after = False
+                    previous_operand = False
                 elif inner == 0 and token.text == "?":
+                    if previous_operand:
+                        return False
+                    previous_operand = True
                     if seen_relation:
                         operand_after = True
                     else:
                         operand_before = True
                 elif inner == 0 and seen_relation:
                     operand_after = True
+                    previous_operand = False
                 elif inner == 0:
                     operand_before = True
+                    previous_operand = False
                 continue
             if token.kind in {"string", "number"}:
+                if previous_operand:
+                    return False
+                previous_operand = True
                 if seen_relation:
                     operand_after = True
                 else:
@@ -2301,7 +2323,10 @@ def _validate_where_predicate(tokens: list[_Token], where_index: int) -> bool:
             if token.kind != "word":
                 continue
             fold = _fold(token)
+            if inner == 0 and fold in _UPDATE_FORBIDDEN_CLAUSES:
+                return False
             if inner == 0 and fold in {"and", "or"}:
+                previous_operand = False
                 continue
             if inner == 0 and fold in _UPDATE_RELATION_WORDS:
                 if not operand_before:
@@ -2309,7 +2334,14 @@ def _validate_where_predicate(tokens: list[_Token], where_index: int) -> bool:
                 has_relation = True
                 seen_relation = True
                 operand_after = False
+                previous_operand = False
                 continue
+            if fold in {"not", "date", "timestamp", "interval"}:
+                previous_operand = False
+                continue
+            if previous_operand:
+                return False
+            previous_operand = True
             if fold in _PREDICATE_VALUE_WORDS or fold in _TOP_LEVEL_KEYWORDS:
                 if seen_relation:
                     operand_after = True
@@ -2338,7 +2370,9 @@ _PREDICATE_VALUE_WORDS = frozenset({
 })
 
 
-def _parse_update_base_sql(sql: str) -> _ParsedUpdateTarget | None:
+def _parse_update_base_sql(
+    sql: str, *, allow_terminal_semicolon: bool = False,
+) -> _ParsedUpdateTarget | None:
     """Parse one true UPDATE statement, its real target and top-level WHERE."""
     try:
         tokens = _lex_sql(sql)
@@ -2350,7 +2384,11 @@ def _parse_update_base_sql(sql: str) -> _ParsedUpdateTarget | None:
         if token.kind == "punct" and token.text == ";"
     ]
     if semicolons:
-        if len(semicolons) != 1 or semicolons[0] != len(tokens) - 1:
+        if (
+            not allow_terminal_semicolon
+            or len(semicolons) != 1
+            or semicolons[0] != len(tokens) - 1
+        ):
             return None
         tokens = tokens[:-1]
     if not tokens or tokens[0].kind != "word" or _fold(tokens[0]) != "update":
@@ -2418,6 +2456,8 @@ def _parse_update_base_sql(sql: str) -> _ParsedUpdateTarget | None:
         if depth != 0 or token.kind != "word":
             continue
         fold = _fold(token)
+        if fold in _STATEMENT_TAIL_CLAUSES:
+            return None
         if fold == "from" and from_index is None and where_index is None:
             from_index = index
         elif fold == "where" and where_index is None:
@@ -2468,8 +2508,23 @@ def _parse_update_base_sql(sql: str) -> _ParsedUpdateTarget | None:
     )
 
 
+def _bounded_semicolon_strip(expression: ast.expr) -> bool:
+    """True only for a real ``.rstrip(';')`` in the base expression chain."""
+    node = expression
+    while isinstance(node, ast.Call) and isinstance(node.func, ast.Attribute):
+        if (
+            node.func.attr in {"rstrip", "strip"}
+            and len(node.args) == 1
+            and isinstance(node.args[0], ast.Constant)
+            and node.args[0].value == ";"
+        ):
+            return True
+        node = node.func.value
+    return False
+
+
 def _prove_update_base_constant(
-    evaluator: _LiteralEvaluator, name: str,
+    evaluator: _LiteralEvaluator, name: str, *, allow_terminal_semicolon: bool = False,
 ) -> _ParsedUpdateTarget | None:
     statement = _safe_module_constant_statement(evaluator, name)
     if statement is None or statement.value is None:
@@ -2477,7 +2532,9 @@ def _prove_update_base_constant(
     rendered = _render_symbolic_sql(evaluator, statement.value, frozenset({name}))
     if rendered is None:
         return None
-    return _parse_update_base_sql(rendered)
+    return _parse_update_base_sql(
+        rendered, allow_terminal_semicolon=allow_terminal_semicolon
+    )
 
 
 def _validator_binding(
@@ -2594,7 +2651,11 @@ def _find_and_suffix(
         base_root = _strip_string_methods(base, {"strip", "lstrip", "rstrip"})
         if not (isinstance(base_root, ast.Name) and base_root.id in evaluator.constants):
             return None
-        target = _prove_update_base_constant(evaluator, base_root.id)
+        target = _prove_update_base_constant(
+            evaluator,
+            base_root.id,
+            allow_terminal_semicolon=_bounded_semicolon_strip(base),
+        )
         if target is None:
             return None
         return base_root.id, column, f"{prefix}{{{join_target}}}{closing}", target
