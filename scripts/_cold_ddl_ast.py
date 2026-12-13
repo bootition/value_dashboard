@@ -543,6 +543,240 @@ def _verify_standard_path_names(tree: ast.Module, expr: ast.expr) -> None:
             raise _Unsupported("sys_modules_method_mutation")
 
 
+def _audit_privileged_source_escapes(
+    tree: ast.Module,
+    sys_name: str,
+    importlib_name: str,
+    allowed_sys_write: tuple[int, int],
+) -> None:
+    functions = {
+        node.name: node
+        for node in tree.body
+        if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef))
+    }
+    alias: dict[str, str] = {}
+    privileged: set[str] = {sys_name, importlib_name}
+    entries: set[str] = set()
+    fields: set[tuple[str, str]] = set()
+    selectors: set[tuple[str, str]] = set()
+    setters: set[str] = {"setattr", "delattr"}
+    params: dict[str, set[str]] = {}
+
+    def resolve(name: str) -> str:
+        seen: set[str] = set()
+        while name in alias and name not in seen:
+            seen.add(name)
+            name = alias[name]
+        return name
+
+    def is_priv(expr: ast.expr, owner: str | None = None) -> bool:
+        if isinstance(expr, ast.Name):
+            name = resolve(expr.id)
+            if name in privileged or name in entries:
+                return True
+            return owner is not None and name in params.get(owner, set())
+        if isinstance(expr, ast.Attribute):
+            root = resolve(_root_of(expr.value))
+            if expr.attr == "modules" and root == sys_name:
+                return True
+            if expr.attr == "util" and root == importlib_name:
+                return True
+            if root is not None and (root, expr.attr) in fields:
+                return True
+            return is_priv(expr.value, owner)
+        if isinstance(expr, ast.Subscript):
+            if isinstance(expr.value, ast.Name):
+                key = expr.slice.value if isinstance(expr.slice, ast.Constant) and isinstance(expr.slice.value, str) else None
+                if (resolve(expr.value.id), key) in selectors if key is not None else False:
+                    return True
+            return is_priv(expr.value, owner)
+        if isinstance(expr, (ast.List, ast.Tuple, ast.Set)):
+            return any(is_priv(item, owner) for item in expr.elts)
+        if isinstance(expr, ast.Dict):
+            return any(is_priv(item, owner) for item in expr.values if item is not None)
+        return False
+
+    def _root_of(expr: ast.expr) -> str:
+        current: ast.expr = expr
+        while isinstance(current, (ast.Attribute, ast.Subscript)):
+            current = current.value
+        return current.id if isinstance(current, ast.Name) else ""
+
+    changed = True
+    while changed:
+        changed = False
+        for node in tree.body:
+            if not isinstance(node, ast.Assign):
+                continue
+            value = node.value
+            targets = node.targets
+            if (
+                len(targets) == 1
+                and isinstance(targets[0], (ast.Tuple, ast.List))
+                and isinstance(value, (ast.Tuple, ast.List))
+                and len(targets[0].elts) == len(value.elts)
+            ):
+                for target, item in zip(targets[0].elts, value.elts, strict=True):
+                    if isinstance(target, ast.Name) and is_priv(item) and target.id not in privileged:
+                        privileged.add(target.id)
+                        changed = True
+                    if isinstance(target, ast.Name) and isinstance(item, ast.Name) and item.id in setters:
+                        setters.add(target.id)
+            if len(targets) == 1 and isinstance(targets[0], ast.Name):
+                target = targets[0].id
+                if isinstance(value, ast.Name):
+                    alias[target] = value.id
+                    if value.id in setters:
+                        setters.add(target)
+                if isinstance(value, ast.Name) and resolve(value.id) in privileged and target not in privileged:
+                    privileged.add(target)
+                    changed = True
+                if isinstance(value, ast.Name) and resolve(value.id) in entries and target not in entries:
+                    entries.add(target)
+                    changed = True
+                if isinstance(value, ast.Dict):
+                    for key, item in zip(value.keys, value.values, strict=True):
+                        if (
+                            isinstance(key, ast.Constant)
+                            and isinstance(key.value, str)
+                            and item is not None
+                            and is_priv(item)
+                        ):
+                            selectors.add((target, key.value))
+                if isinstance(value, ast.Subscript) and isinstance(value.value, ast.Name):
+                    key = (
+                        value.slice.value
+                        if isinstance(value.slice, ast.Constant)
+                        and isinstance(value.slice.value, str)
+                        else None
+                    )
+                    if key is not None and (resolve(value.value.id), key) in selectors and target not in privileged:
+                        privileged.add(target)
+                        changed = True
+                if (
+                    isinstance(value, ast.Subscript)
+                    and isinstance(value.value, ast.Attribute)
+                    and value.value.attr == "modules"
+                    and _root_of(value.value.value) == sys_name
+                    and target not in entries
+                ):
+                    entries.add(target)
+                    changed = True
+            if (
+                len(targets) == 1
+                and isinstance(targets[0], ast.Attribute)
+                and isinstance(targets[0].value, ast.Name)
+                and is_priv(value)
+            ):
+                pair = (resolve(targets[0].value.id), targets[0].attr)
+                if pair not in fields:
+                    fields.add(pair)
+                    changed = True
+        for _function_name, function in functions.items():
+            for node in ast.walk(function):
+                if not (isinstance(node, ast.Call) and isinstance(node.func, ast.Name)):
+                    continue
+                callee = node.func.id
+                if callee not in functions:
+                    continue
+                callee_params = _positional_params(functions[callee]) + [
+                    argument.arg for argument in functions[callee].args.kwonlyargs
+                ]
+                for index, argument in enumerate(node.args):
+                    if (
+                        index < len(callee_params)
+                        and is_priv(argument)
+                        and callee_params[index] not in params.setdefault(callee, set())
+                    ):
+                        params.setdefault(callee, set()).add(callee_params[index])
+                        changed = True
+                for keyword in node.keywords:
+                    if (
+                        keyword.arg in callee_params
+                        and is_priv(keyword.value)
+                        and keyword.arg not in params.setdefault(callee, set())
+                    ):
+                        params.setdefault(callee, set()).add(keyword.arg)
+                        changed = True
+        for statement in tree.body:
+            for node in ast.walk(statement):
+                if not (isinstance(node, ast.Call) and isinstance(node.func, ast.Name)):
+                    continue
+                callee = node.func.id
+                if callee not in functions:
+                    continue
+                callee_params = _positional_params(functions[callee]) + [
+                    argument.arg for argument in functions[callee].args.kwonlyargs
+                ]
+                for index, argument in enumerate(node.args):
+                    if (
+                        index < len(callee_params)
+                        and is_priv(argument)
+                        and callee_params[index] not in params.setdefault(callee, set())
+                    ):
+                        params.setdefault(callee, set()).add(callee_params[index])
+                        changed = True
+                for keyword in node.keywords:
+                    if (
+                        keyword.arg in callee_params
+                        and is_priv(keyword.value)
+                        and keyword.arg not in params.setdefault(callee, set())
+                    ):
+                        params.setdefault(callee, set()).add(keyword.arg)
+                        changed = True
+
+    for node in ast.walk(tree):
+        if isinstance(node, ast.Call) and isinstance(node.func, ast.Name):
+            if node.func.id in setters:
+                raise _Unsupported("loader_builtin_setter_alias")
+            callee = node.func.id
+            if (
+                callee not in functions
+                and callee not in _PURE_BUILTINS
+                and (
+                    any(is_priv(argument) for argument in node.args)
+                    or any(is_priv(keyword.value) for keyword in node.keywords)
+                )
+            ):
+                raise _Unsupported("loader_privileged_arg_escape")
+            if callee == "getattr" and node.args and any(
+                isinstance(argument, ast.Constant)
+                and argument.value in {"__dict__", "__class__", "__mro__", "__bases__"}
+                for argument in node.args
+            ):
+                raise _Unsupported("loader_dynamic_member_address")
+        if isinstance(node, (ast.Assign, ast.AnnAssign, ast.AugAssign, ast.Delete)):
+            if (
+                isinstance(node, ast.Assign)
+                and len(node.targets) == 1
+                and (node.lineno, node.col_offset) == allowed_sys_write
+            ):
+                continue
+            targets = (
+                list(node.targets)
+                if isinstance(node, (ast.Assign, ast.Delete))
+                else [node.target]
+            )
+            for target in targets:
+                base = target.value if isinstance(target, (ast.Attribute, ast.Subscript)) else None
+                if base is not None and is_priv(base):
+                    raise _Unsupported("loader_privileged_member_write")
+    for function_name in params:
+        function = functions[function_name]
+        for node in ast.walk(function):
+            if not isinstance(node, (ast.Assign, ast.AnnAssign, ast.AugAssign, ast.Delete)):
+                continue
+            targets = (
+                list(node.targets)
+                if isinstance(node, (ast.Assign, ast.Delete))
+                else [node.target]
+            )
+            for target in targets:
+                base = target.value if isinstance(target, (ast.Attribute, ast.Subscript)) else None
+                if base is not None and is_priv(base, function_name):
+                    raise _Unsupported("loader_privileged_param_member_write")
+
+
 def _audit_loader_namespace_integrity(
     tree: ast.Module, allowed_sys_write: tuple[int, int]
 ) -> None:
@@ -564,6 +798,9 @@ def _audit_loader_namespace_integrity(
     sys_name, importlib_name = sys_locals[0], importlib_locals[0]
     if sys_name != "sys" or importlib_name != "importlib":
         raise _Unsupported("loader_import_alias_unsupported")
+    _audit_privileged_source_escapes(
+        tree, sys_name, importlib_name, allowed_sys_write
+    )
     from_sys_aliases: set[str] = set()
     from_importlib_aliases: set[str] = set()
     guarded_import_locals: set[str] = set()

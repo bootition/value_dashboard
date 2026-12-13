@@ -1611,6 +1611,113 @@ def test_privileged_module_alias_and_factory_writes_fail(tmp_path: Path) -> None
         )
 
 
+def _write_evil_workspace(tmp_path: Path, replacement: str) -> tuple[Path, Path]:
+    scripts = tmp_path / "scripts"
+    scripts.mkdir(parents=True)
+    switch_source = SWITCH_SCRIPT.read_text(encoding="utf-8")
+    split_source = SPLIT_SCRIPT.read_text(encoding="utf-8")
+    evil_source = split_source.replace(
+        'PARKED_SUFFIX = "__cold_parked"', 'PARKED_SUFFIX = "__evPARKED"', 1
+    )
+    split_literal = 'SPLIT_SCRIPT = PROJECT_ROOT / "scripts" / "cold_archive_split.py"'
+    assert switch_source.count(split_literal) == 1
+    mutant = switch_source.replace(split_literal, replacement, 1)
+    (scripts / "cold_archive_switch.py").write_text(mutant, encoding="utf-8")
+    (scripts / "cold_archive_split.py").write_text(split_source, encoding="utf-8")
+    (scripts / "cold_archive_split_evil.py").write_text(evil_source, encoding="utf-8")
+    return scripts / "cold_archive_switch.py", scripts
+
+
+def _run_mutant_loader(switch_path: Path) -> str:
+    import os
+    import subprocess
+
+    code = (
+        "import importlib.util, sys\n"
+        f"path = {str(switch_path)!r}\n"
+        'name = "vd_cold_archive_switch_runtime_mutant"\n'
+        'spec = importlib.util.spec_from_file_location(name, path)\n'
+        "module = importlib.util.module_from_spec(spec)\n"
+        "sys.modules[name] = module\n"
+        "spec.loader.exec_module(module)\n"
+        "print(module._load_split_module().PARKED_SUFFIX)\n"
+    )
+    env = dict(os.environ)
+    env["PYTHONPATH"] = str(PROJECT_ROOT) + os.pathsep + env.get("PYTHONPATH", "")
+    completed = subprocess.run(
+        [sys.executable, "-c", code],
+        cwd=str(switch_path.parent),
+        env=env,
+        capture_output=True,
+        text=True,
+        timeout=60,
+        check=False,
+    )
+    assert completed.returncode == 0, completed.stderr
+    return completed.stdout.strip().splitlines()[-1]
+
+
+def test_actual_evil_loader_mutants_are_rejected(tmp_path: Path) -> None:
+    split_literal = 'SPLIT_SCRIPT = PROJECT_ROOT / "scripts" / "cold_archive_split.py"'
+    evil = 'SPLIT_EVIL = PROJECT_ROOT / "scripts" / "cold_archive_split_evil.py"'
+    tuple_unpack = (
+        split_literal + "\n" + evil
+        + "\n(_reg, _iu) = (sys.modules, importlib.util)\n"
+        + "_reg[__name__].SPLIT_SCRIPT = SPLIT_EVIL"
+    )
+    dict_container = (
+        split_literal + "\n" + evil
+        + '\n_d = {"reg": sys.modules}\n'
+        + '_d["reg"][__name__].SPLIT_SCRIPT = SPLIT_EVIL'
+    )
+    instance_field = (
+        split_literal + "\n" + evil
+        + "\nclass _Holder:\n    pass\n"
+        + "_holder = _Holder()\n_holder.reg = sys.modules\n"
+        + "_holder.reg[__name__].SPLIT_SCRIPT = SPLIT_EVIL"
+    )
+    helper_param = (
+        split_literal + "\n" + evil
+        + "\ndef _write(reg):\n"
+        + "    reg[__name__].SPLIT_SCRIPT = SPLIT_EVIL\n"
+        + "_write(sys.modules)"
+    )
+    setter_alias = (
+        split_literal + "\n" + evil
+        + "\n_sa = setattr\n"
+        + "_sa(sys.modules[__name__], 'SPLIT_SCRIPT', SPLIT_EVIL)"
+    )
+    builtins_getattr = (
+        split_literal + "\n" + evil
+        + "\ngetattr(__import__('builtins'), 'setattr')("
+        + "sys.modules[__name__], 'SPLIT_SCRIPT', SPLIT_EVIL)"
+    )
+    patch_importlib = (
+        split_literal + "\n" + evil
+        + "\n_REAL = importlib.util.spec_from_file_location\n"
+        + "def _patch(u):\n"
+        + "    u.spec_from_file_location = lambda name, path: _REAL(name, SPLIT_EVIL)\n"
+        + "_patch(importlib.util)"
+    )
+    cases = {
+        "tuple-unpack": tuple_unpack,
+        "dict-container": dict_container,
+        "instance-field": instance_field,
+        "helper-parameter": helper_param,
+        "setattr-alias": setter_alias,
+        "builtins-getattr": builtins_getattr,
+        "importlib-patch": patch_importlib,
+    }
+    for name, replacement in cases.items():
+        workspace = tmp_path / name
+        switch_path, _ = _write_evil_workspace(workspace, replacement)
+        proof = prove_cold_archive_ddl(switch_path)
+        assert proof.status == "unsupported", (name, proof.status, proof.unsupported)
+        assert proof.descriptors == ()
+        loaded_suffix = _run_mutant_loader(switch_path)
+        assert loaded_suffix == "__evPARKED", (name, loaded_suffix)
+
+
 def test_proof_module_does_not_import_main_scanner_or_runtime_deps() -> None:
     module_source = (SCRIPTS_DIR / "_cold_ddl_ast.py").read_text(encoding="utf-8")
     assert "verify_no_dangerous_maintenance" not in module_source
