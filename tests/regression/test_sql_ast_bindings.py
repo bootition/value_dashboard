@@ -458,3 +458,168 @@ def test_real_committed_script_parses_and_keeps_import_fact() -> None:
     assert imports[0].kind == 'import'
     assert imports[0].import_source == 'ast'
     assert inventory.scope(inventory.module_scope_id).kind == 'module'
+
+
+def test_globals_dict_alias_and_unknown_namespace_are_explicit() -> None:
+    _tree, inventory = _analyze('''
+def rewrite():
+    mapping = globals()
+    mapping['re'] = None
+unknown['x'] = 1
+unknown.attr = 2
+''')
+    events = {mutation.name: mutation for mutation in inventory.mutations() if mutation.name}
+    assert events['re'].namespace == 'globals'
+    assert events['re'].native is True
+    assert events['x'].namespace == 'dynamic'
+    assert events['x'].dynamic is True
+    assert events['x'].native is False
+    assert events['attr'].namespace == 'dynamic'
+    assert events['attr'].dynamic is True
+    assert events['attr'].native is False
+
+def test_dynamic_exec_and_import_calls_are_unproven() -> None:
+    tree, inventory = _analyze('''
+from builtins import exec as run_code
+def run(code):
+    exec(code)
+    eval(code)
+    __import__('json')
+    run_code(code)
+''')
+    function = _function(tree, 'run')
+    reasons = {item.reason for item in inventory.unproven(function)}
+    assert {'dynamic_execution', 'dynamic_import'} <= reasons
+    execution = [item for item in inventory.unproven(function) if item.reason == 'dynamic_execution']
+    assert len(execution) == 3
+    assert all(item.scope_id == inventory.scope_id_of(function) for item in execution)
+    imports = [item for item in inventory.unproven(function) if item.reason == 'dynamic_import']
+    assert len(imports) == 1
+    assert imports[0].detail == '__import__(...)'
+
+
+def test_real_script_import_call_is_visible() -> None:
+    inventory = BindingInventory.from_path(SCRIPTS / 'rebuild_duckdb.py')
+    imports = [item for item in inventory.unproven() if item.reason == 'dynamic_import']
+    assert imports
+    assert inventory.scope(imports[0].scope_id).kind in {'function', 'module'}
+    assert imports[0].detail == '__import__(...)'
+
+
+def test_vars_module_identity_vs_object_receiver() -> None:
+    _tree, inventory = _analyze('''
+import json as j
+def writer(module, obj):
+    alias = j
+    vars(alias)['a'] = 1
+    vars(obj)['b'] = 2
+    vars(module)['e'] = 5
+    getattr(alias, '__dict__')['c'] = 3
+    getattr(obj, '__dict__')['d'] = 4
+''')
+    by_name = {mutation.name: mutation for mutation in inventory.mutations() if mutation.name}
+    assert by_name['a'].namespace == 'module_mapping'
+    assert by_name['a'].native is True
+    assert by_name['a'].via_getattr is False
+    assert by_name['b'].namespace == 'dynamic'
+    assert by_name['b'].dynamic is True
+    assert by_name['b'].native is False
+    assert by_name['b'].unproven == 'unproven_object_namespace'
+    assert by_name['e'].namespace == 'dynamic'
+    assert by_name['c'].namespace == 'module_mapping'
+    assert by_name['c'].via_getattr is True
+    assert by_name['d'].namespace == 'dynamic'
+    assert by_name['d'].via_getattr is True
+    assert by_name['d'].unproven == 'unproven_object_namespace'
+
+
+def test_dunder_builtins_mapping_and_attribute_writes() -> None:
+    _tree, inventory = _analyze('''
+__builtins__['len'] = None
+__builtins__.sum = None
+del __builtins__['max']
+''')
+    events = {mutation.name: mutation for mutation in inventory.mutations() if mutation.name}
+    assert events['len'].namespace == 'builtins'
+    assert events['len'].native is True
+    assert events['sum'].namespace == 'builtins'
+    assert events['sum'].kind == 'store'
+    assert events['max'].namespace == 'builtins'
+    assert events['max'].kind == 'delete'
+
+
+def test_function_fast_locals_writes_are_unproven() -> None:
+    tree, inventory = _analyze('''
+def rewrite():
+    locals()['x'] = 1
+    vars()['y'] = 2
+locals()['z'] = 3
+''')
+    function = _function(tree, 'rewrite')
+    x = inventory.mutations(name='x')[0]
+    assert x.namespace == 'locals'
+    assert x.unproven == 'fast_locals_not_rebinding'
+    assert x.affected_scope_id is None
+    assert inventory.mutations(name='y')[0].unproven == 'fast_locals_not_rebinding'
+    z = inventory.mutations(name='z')[0]
+    assert z.namespace == 'locals'
+    assert z.affected_scope_id == inventory.module_scope_id
+    assert z.unproven is None
+    assert {item.reason for item in inventory.unproven(function)} >= {
+        'fast_locals_not_rebinding',
+    }
+
+
+def test_namespace_function_aliases_stay_native() -> None:
+    tree, inventory = _analyze('''
+import builtins
+from builtins import globals as g
+alias = globals
+def rewrite():
+    g()['x'] = 1
+    alias()['y'] = 2
+    builtins.globals()['z'] = 3
+''')
+    events = {mutation.name: mutation for mutation in inventory.mutations() if mutation.name}
+    for name in ('x', 'y', 'z'):
+        assert events[name].namespace == 'globals'
+        assert events[name].native is True
+        assert events[name].affected_scope_id == inventory.module_scope_id
+    assert inventory.mutations(owner=tree, namespace='globals')
+
+
+def test_future_annotations_skip_annotation_side_effects() -> None:
+    plain = 'cache = {}\nvalue: cache.pop("key")\n'
+    postponed = 'from __future__ import annotations\ncache = {}\nvalue: cache.pop("key")\n'
+    _plain_tree, plain_inventory = _analyze(plain)
+    assert plain_inventory.mutations(name='key')
+    assert plain_inventory.mutations(name='key')[0].kind == 'pop'
+    _future_tree, future_inventory = _analyze(postponed)
+    assert future_inventory.mutations(name='key') == ()
+
+
+def test_try_star_and_type_params_have_explicit_scopes() -> None:
+    tree, inventory = _analyze('''
+try:
+    pass
+except* ValueError as star_error:
+    pass
+type Alias[T] = list[T]
+def generic[U](value: U) -> U:
+    return value
+class Box[V]:
+    pass
+''')
+    assert inventory.bindings('star_error')[0].kind == 'except'
+    alias_event = inventory.bindings('Alias')[0]
+    assert alias_event.kind == 'type_alias'
+    type_scopes = set()
+    for name in ('T', 'U', 'V'):
+        event = inventory.bindings(name)[0]
+        assert event.kind == 'type_param'
+        scope = inventory.scope(event.scope_id)
+        assert scope.kind == 'type_param'
+        type_scopes.add(scope.scope_id)
+    assert len(type_scopes) == 3
+    generic = _function(tree, 'generic')
+    assert inventory.bindings('value', owner=generic)[0].kind == 'param'
