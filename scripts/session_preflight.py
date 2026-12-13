@@ -117,12 +117,22 @@ def check_working_tree(porcelain: str | None) -> Check:
     )
 
 
-#: `git worktree list` 的一行：`<path>  <sha> [<branch>]`（path 与 sha 之间是两个以上空格）
-_WORKTREE_LINE = re.compile(r"^(?P<path>.+?)\s{2,}(?P<sha>[0-9a-f]{7,})\s")
+#: 人读输出只作为旧调用方的兼容输入；长路径的分隔符可能只有一个空格，
+#: 因此不以列宽定界，而以行尾 sha + branch/detached 定界。
+_WORKTREE_LINE = re.compile(
+    r"^(?P<path>.+?)\s+(?P<sha>[0-9a-f]{7,})(?:\s+\[.*\]|\s+\(detached HEAD\))$"
+)
 
 
 def _worktree_paths(worktree_list: str) -> list[str]:
-    """从 `git worktree list` 的人类可读输出里抽出路径列表（顺序 = 主树在前）。"""
+    """从 Git 的 porcelain（首选）或人类可读输出抽出有序 worktree 路径。"""
+    porcelain = [
+        line.removeprefix("worktree ")
+        for line in worktree_list.splitlines()
+        if line.startswith("worktree ")
+    ]
+    if porcelain:
+        return porcelain
     paths: list[str] = []
     for line in worktree_list.splitlines():
         match = _WORKTREE_LINE.match(line.strip())
@@ -151,7 +161,9 @@ def check_worktrees(worktree_list: str | None, *, current_root: str | None = Non
     """
     if worktree_list is None:
         return Check("worktree", WARN, "取不到 worktree 列表，降级放行")
-    entries = [line for line in worktree_list.splitlines() if line.strip()]
+    # porcelain 每个 worktree 含 HEAD/branch 等多行，只把 worktree 行当条目计数。
+    porcelain = [line for line in worktree_list.splitlines() if line.startswith("worktree ")]
+    entries = porcelain or [line for line in worktree_list.splitlines() if line.strip()]
     if len(entries) <= 1:
         return Check("worktree", PASS, "只有主工作树")
 
@@ -242,13 +254,15 @@ def collect_porcelain() -> str | None:
 def collect_worktrees() -> str | None:
     # core.quotePath=false：否则非 ASCII 路径会被转义成 æ…
     # 那样 check_worktrees 的"当前目录是不是我的 worktree"永远比不中 → 永久 BLOCK。
-    return _run(["git", "-c", "core.quotePath=false", "worktree", "list"])
+    # porcelain 以 `worktree <path>` 单行给路径；人读表格在长路径下只有一个分隔空格，
+    # 2026-12-13 的真实 worktree 因此解析漏掉自己、把已隔离会话永久 BLOCK。
+    return _run(["git", "-c", "core.quotePath=false", "worktree", "list", "--porcelain"])
 
 
 def collect_toplevel() -> str | None:
     """当前所在工作树的根目录（用来判断「我是不是已经在私有 worktree 里」）。"""
     output = _run(["git", "rev-parse", "--show-toplevel"])
-    return output.strip() if output else None
+    return output.rstrip("\r\n") if output else None
 
 
 def collect_python_processes() -> list[str] | None:
@@ -282,7 +296,7 @@ def check_db_write_lease() -> Check:
     try:
         import session_lease
     except Exception:  # noqa: BLE001 - 租约模块缺失不该让自检崩掉
-        return Check("写租约", PASS, "session_lease 不可用（跳过）")
+        return Check("写租约", WARN, "租约探测不可用；不知道是否有人持有，不能宣称无人持有")
 
     lease = session_lease._read_lease()
     if lease is None:

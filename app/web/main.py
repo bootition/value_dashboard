@@ -478,7 +478,7 @@ def auto_update_due_reason(duck: DuckDBStore, sqlite: SQLiteStore) -> str:
     * ``"retry"`` —— `retry_list` 有到期任务（**最高优先**，有到期重试就必须跑）；
     * ``"raw"`` —— 目标交易日 raw 覆盖不足 / 旧判据显示 raw 没到目标日（跑整轮）；
     * ``"qfq"`` —— raw 已覆盖但 qfq 覆盖不足（源侧 qfq 未发布，只等源侧）；
-    * ``""`` —— 今天已经更新完了 / 更新已关闭或暂停 / 有写锁 / 判据自身出错。
+    * ``""`` —— 今天已经更新完了 / 更新已关闭或暂停 / 有写锁。
 
     触发条件（顺序即语义，不可互换）：
     1. `retry_list` 中存在已到下次重试时间的失败任务 → **直接 "retry"**，
@@ -593,8 +593,11 @@ def auto_update_due_reason(duck: DuckDBStore, sqlite: SQLiteStore) -> str:
         latest = trading_calendar.latest_raw_trade_date(duck, strict=True)
         return "raw" if latest is None or latest < target_day else ""
     except Exception as error:
-        logger.warning("自动更新到期检查失败: %s", error)
-        return ""
+        # 未知错误不是"今天已更新完"。若返回空原因，调度器直接 continue，
+        # `_startup_update_mode` 宣称的异常 -> full 兜底也永远接不到异常。
+        # 沿既有 raw 原因退回整轮，不伪造 qfq-only 或 retry 的具体事实。
+        logger.warning("自动更新到期检查失败，保守回落整轮(raw): %s", error)
+        return "raw"
 
 
 def auto_update_is_due(duck: DuckDBStore, sqlite: SQLiteStore) -> bool:

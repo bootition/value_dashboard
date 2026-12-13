@@ -83,14 +83,18 @@ class _SqliteStub:
         retry_due: int = 0,
         state: str = "enabled",
         paused: int = 0,
+        state_error: Exception | None = None,
     ) -> None:
         self.target = target
         self.retry_due = retry_due
         self.state = state
         self.paused = paused
+        self.state_error = state_error
 
     def query(self, sql: str, params: list[Any] | None = None) -> list[dict]:
         if "auto_update_state" in sql:
+            if self.state_error is not None:
+                raise self.state_error
             return [{"state": self.state, "paused": self.paused}]
         if "retry_list" in sql:
             return [{"due": self.retry_due}]
@@ -215,3 +219,41 @@ def test_zero_listed_denominator_keeps_raw_max_behaviour(
 
     duck.latest = "2026-11-27"
     assert _due(monkeypatch, duck, _SqliteStub()) is True
+
+
+def test_due_check_internal_error_falls_back_to_full_update(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path,
+) -> None:
+    """reports/211：未知判据错误不是"已更新完"，保守选择与现有 raw/full 同路。"""
+    duck = _duck(tmp_path)
+    sqlite = _SqliteStub(state_error=RuntimeError("state query failed"))
+    controller = type("Controller", (), {"status": lambda _self: {"enabled": True, "paused": False}})()
+
+    assert web_main.auto_update_due_reason(duck, sqlite) == "raw"
+    assert web_main._startup_update_mode(duck, sqlite, controller) == "full"
+
+
+def test_scheduler_still_launches_full_child_when_due_check_fails(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path,
+) -> None:
+    """reports/211：不能只测启动返回值；调度遇到空原因会永远 continue。"""
+    launches: list[bool] = []
+    ticks = [0]
+
+    def stop_if_no_child(_seconds: float) -> None:
+        ticks[0] += 1
+        if ticks[0] > 1 and not launches:
+            raise KeyboardInterrupt
+
+    def fake_child(_duck, _sqlite, *, qfq_only: bool = False) -> bool:
+        launches.append(qfq_only)
+        raise KeyboardInterrupt
+
+    monkeypatch.setattr(web_main.time, "sleep", stop_if_no_child)
+    monkeypatch.setattr(web_main, "run_auto_update_child", fake_child)
+
+    with pytest.raises(KeyboardInterrupt):
+        web_main._auto_update_scheduler_loop(
+            _duck(tmp_path), _SqliteStub(state_error=RuntimeError("state query failed")),
+        )
+    assert launches == [False], "判据未知不能降级成 qfq-only；必须沿既有整轮入口启动"

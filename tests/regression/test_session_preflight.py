@@ -124,6 +124,69 @@ def test_worktree_路径带空格也能解析() -> None:
     assert check.status == preflight.PASS
 
 
+def test_worktree_长中文路径只有一个分隔空格也能识别() -> None:
+    """reports/211：真实长 worktree 让人读表格退化成单空格分隔，旧正则漏掉自己。"""
+    current = "D:/Mr.Q/掌控经济/value-dashboard/.agents/worktrees/audit-rework-onboarding-architecture"
+    listing = (
+        "D:/Mr.Q/掌控经济/value-dashboard  9e79510 [fix/audit-remediation]\n"
+        f"{current} 9e79510 [audit-rework-onboarding-architecture]\n"
+    )
+    assert preflight._worktree_paths(listing)[-1] == current
+    assert preflight.check_worktrees(listing, current_root=current).status == preflight.PASS
+
+
+def test_worktree_porcelain保留POSIX路径尾随空格(monkeypatch) -> None:
+    """POSIX 允许尾随空白；只有移除 `worktree ` 前缀，不能顺手 strip 路径。"""
+    current = "/tmp/agent trailing-space "
+    listing = f"worktree /repo\nHEAD abc1234\n\nworktree {current}\nHEAD def5678\n"
+    assert preflight._worktree_paths(listing)[-1] == current
+    assert preflight.check_worktrees(listing, current_root=current).status == preflight.PASS
+
+    def fake_run(args: list[str]) -> str:
+        return current + "\n" if args[:2] == ["git", "rev-parse"] else listing
+
+    monkeypatch.setattr(preflight, "_run", fake_run)
+    check = preflight.check_worktrees(
+        preflight.collect_worktrees(), current_root=preflight.collect_toplevel(),
+    )
+    assert check.status == preflight.PASS, check
+
+
+def test_db_lease_probe_unavailable_never_claims_nobody_holds_it(monkeypatch) -> None:
+    """reports/211：探测失败=未知，不是"正式库无人持有"。"""
+    monkeypatch.setitem(sys.modules, "session_lease", None)
+    check = preflight.check_db_write_lease()
+    assert check.status == preflight.WARN
+    assert check.status != preflight.PASS
+
+
+def test_worktree_采集使用porcelain且不把元数据算作额外工作树(monkeypatch) -> None:
+    """reports/211：机器格式必须覆盖采集端，不能只修一个脱离真实命令的解析夹具。"""
+    commands: list[list[str]] = []
+    primary = "D:/Mr.Q/掌控经济/value-dashboard"
+    current = f"{primary}/.agents/worktrees/a long agent branch"
+
+    def fake_run(args: list[str]) -> str:
+        commands.append(args)
+        if args[:2] == ["git", "rev-parse"]:
+            return current
+        assert args[-1] == "--porcelain", "人读表格的长路径列宽不稳定，不能重新退回解析它"
+        return (
+            f"worktree {primary}\nHEAD 9e795101ec63650742cf43820290abf46870f4e8\n"
+            "branch refs/heads/fix/audit-remediation\n\n"
+            f"worktree {current}\nHEAD 9e795101ec63650742cf43820290abf46870f4e8\n"
+            "branch refs/heads/audit-rework-onboarding-architecture\n"
+        )
+
+    monkeypatch.setattr(preflight, "_run", fake_run)
+    check = preflight.check_worktrees(
+        preflight.collect_worktrees(), current_root=preflight.collect_toplevel()
+    )
+    assert check.status == preflight.PASS, check
+    assert "另有 1 个 worktree" in check.detail
+    assert any(command[-1] == "--porcelain" for command in commands)
+
+
 # ─── 3. 端口 ───────────────────────────────────────────────────────
 
 
