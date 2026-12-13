@@ -1067,3 +1067,83 @@ m['json'] = None
     assert events['json'].namespace == 'sys.modules'
     assert events['re'].native is True
     assert events['re'].unproven is None
+
+def test_conditional_wrapper_paths_keep_conditional_unproven() -> None:
+    _tree, inventory = _analyze('''
+import builtins
+class Holder:
+    pass
+def use(flag):
+    aliases = Holder()
+    if flag:
+        alias = builtins
+    vars(alias)['x'] = 1
+    getattr(alias, '__dict__')['y'] = 2
+    alias.__dict__['w'] = 3
+    alias.modules['z'] = 4
+''')
+    events = {mutation.name: mutation for mutation in inventory.mutations() if mutation.name}
+    for name in ('x', 'y', 'w', 'z'):
+        assert events[name].namespace == 'dynamic'
+        assert events[name].native is False
+        assert events[name].conditional is True
+        assert events[name].unproven is not None
+    assert events['z'].namespace != 'sys.modules'
+
+
+def test_ordinary_attribute_cannot_borrow_module_identity() -> None:
+    _tree, inventory = _analyze('''
+import sys
+import json
+import builtins
+slist = sys.path
+slist.modules['x'] = 1
+fn = builtins.max
+fn.exec = ghost
+d = json.dumps
+d.attr = 1
+''')
+    events = {mutation.name: mutation for mutation in inventory.mutations() if mutation.name}
+    assert events['x'].namespace == 'dynamic'
+    assert events['x'].namespace != 'sys.modules'
+    for name in ('exec', 'attr'):
+        assert events[name].namespace == 'dynamic'
+        assert events[name].native is False
+        assert events[name].unproven is not None
+
+
+def test_receiver_kind_distinguishes_literal_and_native_mapping() -> None:
+    _tree, inventory = _analyze('''
+import json
+import sys
+registry = {}
+registry['x'] = 1
+json.__dict__['y'] = 2
+sys.modules['z'] = None
+''')
+    events = {mutation.name: mutation for mutation in inventory.mutations() if mutation.name}
+    assert events['x'].receiver_kind == 'literal_collection'
+    assert events['x'].source_kind == 'literal'
+    assert events['y'].receiver_kind == 'native_namespace'
+    assert events['y'].source_kind == 'json.__dict__'
+    assert events['z'].receiver_kind == 'native_namespace'
+    assert events['z'].source_kind == 'sys.modules'
+
+
+def test_chained_boolop_literal_truth_skips_unreachable_binding() -> None:
+    _tree, inventory = _analyze('''
+True and False and (n := builtins)
+False or True or (m := 1)
+flag and False and (p := builtins)
+True and (k := builtins)
+k.exec = ghost
+''')
+    assert inventory.bindings('n') == ()
+    assert inventory.bindings('m') == ()
+    assert inventory.bindings('p') == ()
+    assert inventory.bindings('k')[0].conditional is False
+    alias = inventory.mutations(name='exec')[0]
+    assert alias.namespace == 'dynamic'
+    assert alias.native is False
+    assert alias.conditional is True
+    assert alias.unproven == 'unproven_alias_expression'

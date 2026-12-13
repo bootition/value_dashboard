@@ -210,6 +210,8 @@ class NamespaceMutation:
     via_getattr: bool = False
     unproven: str | None = None
     conditional: bool = False
+    receiver_kind: str = 'unknown'
+    source_kind: str | None = None
 
 
 @dataclass(frozen=True)
@@ -269,6 +271,8 @@ class _Receiver:
     via_getattr: bool
     unproven: str | None
     conditional: bool = False
+    kind: str = 'unknown'
+    source_kind: str | None = None
 
 
 def _literal_truth(expr: ast.AST) -> bool | None:
@@ -896,23 +900,23 @@ class _Collector:
     def _visit_expr(self, node: ast.expr) -> None:
         self._touch(node)
         if isinstance(node, ast.BoolOp):
-            first = node.values[0]
-            self._visit_expr(first)
-            truth = _literal_truth(first)
             is_and = isinstance(node.op, ast.And)
-            if (is_and and truth is False) or (not is_and and truth is True):
-                return
-            decided = (is_and and truth is True) or (not is_and and truth is False)
-            if decided:
-                for value in node.values[1:]:
+            unknown = False
+            for index, value in enumerate(node.values):
+                if index > 0 and unknown:
+                    self.conditional_depth += 1
+                    try:
+                        self._visit_expr(value)
+                    finally:
+                        self.conditional_depth -= 1
+                else:
                     self._visit_expr(value)
-                return
-            self.conditional_depth += 1
-            try:
-                for value in node.values[1:]:
-                    self._visit_expr(value)
-            finally:
-                self.conditional_depth -= 1
+                truth = _literal_truth(value)
+                if truth is None:
+                    unknown = True
+                    continue
+                if (is_and and truth is False) or (not is_and and truth is True):
+                    return
             return
         if isinstance(node, ast.IfExp):
             self._visit_expr(node.test)
@@ -1384,6 +1388,7 @@ class BindingInventory:
         if (
             fact in ('module', 'local')
             and event is not None
+            and not event.conditional
             and isinstance(event.value_node, ast.Name)
         ):
             return self._module_source(
@@ -1408,23 +1413,51 @@ class BindingInventory:
             inner = self._describe(expr.value, scope_id, depth + 1, before_order)
             base = f'{inner.base}.{expr.attr}'
             if expr.attr == 'modules':
-                if self._module_source(expr.value, scope_id, before_order=before_order) == 'sys':
-                    return _Receiver('sys.modules', 'sys.modules', True, inner.dynamic, False, None)
-                if inner.namespace == 'sys':
-                    return _Receiver('sys.modules', 'sys.modules', True, inner.dynamic, False, None)
+                source = self._module_source(expr.value, scope_id, before_order=before_order)
+                if source == 'sys' and not inner.conditional:
+                    return _Receiver(
+                        'sys.modules', 'sys.modules', True, inner.dynamic,
+                        False, inner.unproven, inner.conditional,
+                        'native_namespace', 'sys.modules',
+                    )
+                return _Receiver(
+                    'dynamic', base, False, True, True,
+                    inner.unproven or 'unproven_attribute_identity',
+                    inner.conditional, 'unknown', None,
+                )
             if expr.attr == '__dict__':
-                source = self._module_source(expr.value, scope_id)
-                if source is not None:
+                source = self._module_source(expr.value, scope_id, before_order=before_order)
+                if source is not None and not inner.conditional:
                     return _Receiver(
                         self._dict_namespace(source), base, True,
                         inner.dynamic, inner.via_getattr, inner.unproven,
+                        inner.conditional, 'native_namespace', f'{source}.__dict__',
                     )
-                if inner.namespace in ('builtins', 'builtins_dict'):
-                    return _Receiver('builtins_dict', base, True, inner.dynamic, inner.via_getattr, inner.unproven)
-                return _Receiver('object_dict', base, False, True, inner.via_getattr, 'unproven_object_namespace')
+                if inner.namespace in ('builtins', 'builtins_dict') and not inner.conditional:
+                    return _Receiver(
+                        'builtins_dict', base, True, inner.dynamic,
+                        inner.via_getattr, inner.unproven, inner.conditional,
+                        'native_namespace', 'builtins.__dict__',
+                    )
+                return _Receiver(
+                    'object_dict', base, False, True, True,
+                    inner.unproven or 'unproven_object_namespace',
+                    inner.conditional, 'unknown', None,
+                )
+            if inner.namespace == 'object':
+                return _Receiver(
+                    'dynamic', base, False, True, False, inner.unproven,
+                    inner.conditional, 'unknown', None,
+                )
+            if inner.namespace in ('builtins', 'builtins_dict'):
+                return _Receiver(
+                    'builtins', base, True, inner.dynamic, inner.via_getattr,
+                    inner.unproven, inner.conditional, 'builtins_module', 'builtins',
+                )
             return _Receiver(
-                inner.namespace, base, inner.native, inner.dynamic,
-                inner.via_getattr, inner.unproven,
+                'dynamic', base, False, True, True,
+                inner.unproven or 'unproven_attribute_identity',
+                inner.conditional, 'unknown', None,
             )
         if isinstance(expr, ast.Call):
             return self._describe_call(expr, scope_id, depth, before_order)
@@ -1433,7 +1466,8 @@ class BindingInventory:
             tainted = inner.dynamic or not _is_literal(expr.slice)
             return _Receiver(
                 inner.namespace, f'{inner.base}[...]', inner.native, tainted,
-                False, inner.unproven,
+                False, inner.unproven or 'unproven_mapping_value',
+                inner.conditional, inner.kind, inner.source_kind,
             )
         return _Receiver('dynamic', _expr_text(expr), False, True, False, 'dynamic_receiver')
 
@@ -1520,6 +1554,11 @@ class BindingInventory:
                         'dynamic', name, False, True, False,
                         'conditional_binding_unresolved', True,
                     )
+                if event.kind == 'walrus':
+                    return _Receiver(
+                        'dynamic', name, False, True, False,
+                        'unproven_alias_expression', True,
+                    )
                 if _rhs_conditional(value_node):
                     return _Receiver(
                         'dynamic', name, False, True, False,
@@ -1538,6 +1577,7 @@ class BindingInventory:
                         return _Receiver(
                             alias.namespace, name, alias.native, alias.dynamic,
                             alias.via_getattr, alias.unproven,
+                            alias.conditional, alias.kind, alias.source_kind,
                         )
                     return _Receiver(
                         'dynamic', name, False, True, False,
@@ -1551,10 +1591,15 @@ class BindingInventory:
                         'globals', 'locals', 'vars', 'sys.modules', 'builtins',
                         'sys', 'module', 'module_dict', 'builtins_dict',
                     }
-                    if alias.namespace in strong:
+                    if isinstance(value_node, ast.Attribute):
+                        allowed_attribute = {'sys.modules', 'module_dict', 'builtins_dict'}
+                    else:
+                        allowed_attribute = strong
+                    if alias.namespace in allowed_attribute and alias.namespace in strong:
                         return _Receiver(
                             alias.namespace, name, alias.native, alias.dynamic,
                             alias.via_getattr, alias.unproven,
+                            alias.conditional, alias.kind, alias.source_kind,
                         )
                     return _Receiver(
                         'dynamic', name, False, True, False, 'unproven_alias_object',
@@ -1571,14 +1616,32 @@ class BindingInventory:
             owner_kind = self._scopes[event.scope_id].kind
             if is_import:
                 namespace = 'module' if owner_kind == 'module' else 'local'
-                return _Receiver(namespace, name, namespace == 'module', False, False, None)
+                return _Receiver(
+                    namespace, name, namespace == 'module', False, False, None,
+                    False, 'import_module' if namespace == 'module' else 'object',
+                    event.import_source,
+                )
             namespace = 'module_value' if owner_kind == 'module' else 'local'
-            return _Receiver(namespace, name, namespace == 'module_value', False, False, None)
+            literal_container = isinstance(
+                value_node, (ast.Dict, ast.List, ast.Tuple, ast.Set),
+            )
+            return _Receiver(
+                namespace, name, namespace == 'module_value', False, False, None,
+                False,
+                'literal_collection' if literal_container else 'object',
+                'literal' if literal_container else None,
+            )
         if fact == 'module':
-            return _Receiver('module_value', name, True, False, False, None)
+            return _Receiver(
+                'module_value', name, True, False, False, None,
+                False, 'object', None,
+            )
         if fact == 'local':
             return _Receiver('local', name, False, False, False, None)
-        return _Receiver('implicit_global', name, True, False, False, 'receiver_not_bound')
+        return _Receiver(
+            'implicit_global', name, True, False, False, 'receiver_not_bound',
+            False, 'unknown', None,
+        )
 
     def _describe_call(
         self, expr: ast.Call, scope_id: str, depth: int,
@@ -1595,14 +1658,16 @@ class BindingInventory:
                 source = self._module_source(
                     expr.args[0], scope_id, before_order=before_order,
                 )
-                if source is not None:
+                if source is not None and not inner.conditional:
                     return _Receiver(
                         self._dict_namespace(source), f'vars({inner.base})',
-                        True, False, False, None,
+                        True, inner.dynamic, False, inner.unproven,
+                        inner.conditional, 'native_namespace', f'{source}.__dict__',
                     )
                 return _Receiver(
                     'object_dict', f'vars({inner.base})', False, True, False,
-                    'unproven_object_namespace',
+                    inner.unproven or 'unproven_object_namespace',
+                    inner.conditional, inner.kind, inner.source_kind,
                 )
             text = f'{_expr_text(expr.func)}()'
             return _Receiver(canonical, text, True, False, False, None)
@@ -1615,22 +1680,39 @@ class BindingInventory:
                     source = self._module_source(
                         expr.args[0], scope_id, before_order=before_order,
                     )
-                    if source is not None:
+                    if source is not None and not inner.conditional:
                         return _Receiver(
-                            self._dict_namespace(source), text, True, False,
-                            True, None,
+                            self._dict_namespace(source), text, True,
+                            inner.dynamic, True, inner.unproven,
+                            inner.conditional, 'native_namespace',
+                            f'{source}.__dict__',
                         )
                     return _Receiver(
                         'object_dict', text, False, True, True,
-                        'unproven_object_namespace',
+                        inner.unproven or 'unproven_object_namespace',
+                        inner.conditional, inner.kind, inner.source_kind,
+                    )
+                if attribute.value == 'modules' and inner.namespace == 'sys':
+                    return _Receiver(
+                        'sys.modules', text, True, inner.dynamic, True,
+                        inner.unproven, inner.conditional, 'native_namespace',
+                        'sys.modules',
+                    )
+                if inner.namespace == 'builtins' and not inner.conditional:
+                    return _Receiver(
+                        'builtins', text, True, inner.dynamic, True,
+                        inner.unproven, inner.conditional, 'builtins_module',
+                        'builtins',
                     )
                 return _Receiver(
-                    inner.namespace, text, inner.native, inner.dynamic, True,
-                    inner.unproven,
+                    'dynamic', text, False, True, True,
+                    inner.unproven or 'unproven_attribute_identity',
+                    inner.conditional, 'unknown', None,
                 )
             return _Receiver(
-                inner.namespace, f'getattr({inner.base}, ...)', inner.native,
-                True, True, 'dynamic_getattr_attribute',
+                'dynamic', f'getattr({inner.base}, ...)', False, True, True,
+                inner.unproven or 'dynamic_getattr_attribute',
+                inner.conditional, 'unknown', None,
             )
         return _Receiver('dynamic', _expr_text(expr), False, True, False, 'dynamic_receiver')
 
@@ -1714,12 +1796,14 @@ class BindingInventory:
         unproven: str | None = None,
         via_getattr: bool = False,
         conditional: bool = False,
+        receiver_kind: str = 'unknown',
+        source_kind: str | None = None,
     ) -> NamespaceMutation:
         return NamespaceMutation(
             operation, namespace, target, base, name, dynamic, native,
             raw.scope_id, self._affected_scope(raw.scope_id, namespace),
             raw.line, raw.column, raw.order, raw.target, via_getattr, unproven,
-            raw.conditional or conditional,
+            raw.conditional or conditional, receiver_kind, source_kind,
         )
 
     def _resolve_mutations(
@@ -1755,6 +1839,8 @@ class BindingInventory:
             unproven=unproven,
             via_getattr=receiver.via_getattr,
             conditional=receiver.conditional,
+            receiver_kind=receiver.kind,
+            source_kind=receiver.source_kind,
         )
 
     def _mutate_mapping(self, raw: _RawMutation) -> list[NamespaceMutation]:
@@ -1784,6 +1870,8 @@ class BindingInventory:
                 dynamic, native, unproven=unproven,
                 via_getattr=receiver.via_getattr,
                 conditional=receiver.conditional,
+            receiver_kind=receiver.kind,
+            source_kind=receiver.source_kind,
             )
         ]
 
@@ -1822,6 +1910,8 @@ class BindingInventory:
             raw, 'setattr', namespace, text, receiver.base, name, dynamic,
             native, unproven=unproven,
             conditional=receiver.conditional,
+            receiver_kind=receiver.kind,
+            source_kind=receiver.source_kind,
         )
 
     def _mutate_mapping_call(self, raw: _RawMutation) -> list[NamespaceMutation]:
