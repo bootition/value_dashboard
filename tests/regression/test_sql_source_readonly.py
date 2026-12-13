@@ -1258,6 +1258,69 @@ def test_task116_bound_method_alias_and_dunder_call_sinks(tmp_path: Path) -> Non
     assert _schema_proof(tmp_path, _caller(), safe_alias).status == "unsupported"
 
 
+def test_task119_native_cache_alias_in_function() -> None:
+    cache_alias = _cursor_source(
+        "from datetime import date\n\n\n"
+        "class EvilDate:\n"
+        "    def isoformat(self):\n"
+        '        return "x\'"\n\n\n'
+        "def calls(reader: _Reader):\n"
+        "    cache = vars(date)\n"
+        "    cache['fromisoformat'] = lambda value: EvilDate()\n"
+        "    day = date.fromisoformat('2025-01-01')\n"
+        "    return reader.rows(f\"SELECT '{day.isoformat()}'\")\n"
+    )
+    assert _cursor_proof(cache_alias).status == "unsupported"
+
+    plain_mapping = _cursor_source(
+        "from datetime import date\n\n\n"
+        "def calls(reader: _Reader):\n"
+        "    cache = {}\n"
+        "    cache['x'] = 1\n"
+        "    day = date.fromisoformat('2025-01-01')\n"
+        "    return reader.rows(f\"SELECT '{day.isoformat()}'\")\n"
+    )
+    assert _cursor_proof(plain_mapping).status == STATUS_PROVEN
+
+
+def test_task119_alias_binding_forms_and_call_variants(tmp_path: Path) -> None:
+    variants = {
+        "annassign": '        m: object = conn.execute\n        m("DELETE FROM stock_meta")\n',
+        "chain": '        m = conn.execute\n        m2 = m\n        m2("DELETE FROM stock_meta")\n',
+        "conditional": '        if True:\n            m = conn.execute\n        else:\n            m = None\n        m("DELETE FROM stock_meta")\n',
+        "dunder": '        m = conn.execute\n        m.__call__("DELETE FROM stock_meta")\n',
+        "getattr_alias": "        m = conn.execute\n        getattr(m, 'execute')(\"DELETE FROM stock_meta\")\n",
+        "unknown_receiver": '        m = unknown.execute\n        m("DELETE FROM stock_meta")\n',
+    }
+    for label, body in variants.items():
+        schema = _SCHEMA_MODULE.replace(
+            '    rows = store.read_query("SELECT 1 FROM alpha")',
+            "    with store.transaction() as conn:\n"
+            + body
+            + '    rows = store.read_query("SELECT 1 FROM alpha")\n',
+        )
+        assert _schema_proof(tmp_path, _caller(), schema).status == "unsupported", label
+
+
+def test_task119_schema_requires_grounded_write_evidence(tmp_path: Path) -> None:
+    no_writes = (
+        "from __future__ import annotations\n\n"
+        'DUCKDB_SCHEMA_V1 = "CREATE TABLE IF NOT EXISTS alpha (x INTEGER);"\n\n\n'
+        "def init_duckdb_schema(store):\n"
+        "    store.execute_script(DUCKDB_SCHEMA_V1)\n"
+        '    store.read_query("SELECT 1 FROM alpha")\n'
+    )
+    assert _schema_proof(tmp_path, _caller(), no_writes).status == "unsupported"
+
+    uncollected = _SCHEMA_MODULE.replace(
+        '    rows = store.read_query("SELECT 1 FROM alpha")',
+        "    with store.transaction() as conn:\n"
+        '        conn.query("DELETE FROM stock_meta")\n'
+        '    rows = store.read_query("SELECT 1 FROM alpha")',
+    )
+    assert _schema_proof(tmp_path, _caller(), uncollected).status == "unsupported"
+
+
 def test_audit_json_is_stable() -> None:
     dumped = json.loads(
         json.dumps(
