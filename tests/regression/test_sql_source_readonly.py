@@ -3116,3 +3116,67 @@ def test_task89r_import_member_without_capability_stays_proven() -> None:
     )
     proof = _cursor_proof(_cursor_source(_task141_evil() + body))
     assert proof.status == STATUS_PROVEN, proof.rejections
+
+
+def test_task89r_capability_containers_starred_and_kwargs_fail_closed() -> None:
+    # capability 必须递归穿透 Starred / **kwargs dict / 容器内容 / Name binding
+    # 与容器 mutation；comprehension/generator 内容不可枚举同样 Unsupported。
+    tail = "def calls(reader: _Reader):\n" + _task141_iso_tail()
+    cases = {
+        "starred_class": (
+            "from my_helpers import retarget\n\n\nretarget(*(_Reader,))\n\n\n"
+        ),
+        "starred_module": (
+            "from my_helpers import poison\n\n\npoison(*(datetime,))\n\n\n"
+        ),
+        "kwargs_dict": (
+            "from my_helpers import retarget\n\n\n"
+            "def go(reader: _Reader):\n"
+            '    retarget(**{"x": reader})\n\n\n'
+            "go(_Reader())\n\n\n"
+        ),
+        "container_binding": (
+            "from my_helpers import retarget\n\n\nbox = [_Reader]\nretarget(box)\n\n\n"
+        ),
+        "container_append": (
+            "from my_helpers import retarget\n\n\n"
+            "box = []\nbox.append(_Reader)\nretarget(box)\n\n\n"
+        ),
+        "comprehension_star": (
+            "from my_helpers import retarget\n\n\n"
+            "retarget(*(x for x in (_Reader,)))\n\n\n"
+        ),
+    }
+    for label, body in cases.items():
+        proof = _cursor_proof(_cursor_source(_task141_evil() + body + tail))
+        assert proof.status == "unsupported", (label, proof.rejections)
+
+
+def test_task89r_unknown_call_return_is_not_interface_safe() -> None:
+    # 未证 return role 的 local/foreign factory 结果不能直接当接口对象：
+    # make_thing()/ext.make() 返回 object()/未知类型时 .patch() 不是 string/
+    # readonly 方法，赋变量后 patch 同样 Unsupported（与 no-ISO preflight 一致）。
+    cases = {
+        "unknown_local_factory": (
+            "def make_thing():\n    return object()\n\n\nmake_thing().patch()\n"
+        ),
+        "unknown_foreign_factory": (
+            "import my_helpers as ext\n\n\next.make().patch()\n"
+        ),
+    }
+    for label, body in cases.items():
+        proof = _cursor_proof(_cursor_source(body))
+        assert proof.status == "unsupported", (label, proof.rejections)
+
+
+def test_task89r_plain_data_containers_are_not_capability() -> None:
+    # literal plain data 容器/标量不在 capability 递归里被整体禁掉。
+    body = (
+        "def calls(reader: _Reader):\n"
+        "    values = [1, 2, 3]\n"
+        "    names = {\"a\": \"b\"}\n"
+        '    reader.rows("SELECT 1")\n'
+        "    return values, names\n"
+    )
+    proof = _cursor_proof(_cursor_source(body))
+    assert proof.status == STATUS_PROVEN, proof.rejections
