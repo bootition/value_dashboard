@@ -794,3 +794,93 @@ def f(flag=(seen := 1)):
     assert inventory.bindings('seen', before=default) == ()
     assert len(inventory.bindings('seen', before=function.body[0])) == 1
     assert inventory.bindings('seen')[0].scope_id == inventory.module_scope_id
+
+def test_order_local_alias_keeps_original_builtins_identity() -> None:
+    _tree, inventory = _analyze('''
+import builtins
+alias = builtins
+builtins = dict()
+alias['len'] = 1
+alias.exec = ghost
+import sys
+sys_alias = sys
+sys = dict()
+sys_alias.modules['re'] = None
+''')
+    events = {mutation.name: mutation for mutation in inventory.mutations() if mutation.name}
+    assert events['len'].namespace == 'builtins'
+    assert events['len'].native is True
+    assert events['exec'].namespace == 'builtins'
+    assert events['exec'].native is True
+    assert events['re'].namespace == 'sys.modules'
+    assert events['re'].native is True
+
+
+def test_import_from_binds_object_not_module() -> None:
+    _tree, inventory = _analyze('''
+from builtins import globals as builtins
+from builtins import exec as __builtins__
+from json import dumps as d
+builtins['len'] = 1
+builtins.exec = ghost
+__builtins__['sum'] = 2
+d.attr = 1
+from sys import modules as m
+m['re'] = None
+import sys as s
+s.modules['os'] = None
+''')
+    events = {mutation.name: mutation for mutation in inventory.mutations() if mutation.name}
+    for name in ('len', 'exec', 'sum', 'attr'):
+        assert events[name].namespace == 'dynamic'
+        assert events[name].dynamic is True
+        assert events[name].native is False
+        assert events[name].unproven in {
+            'from_import_not_module', 'unproven_builtins_shadowed',
+        }
+    assert events['re'].namespace == 'sys.modules'
+    assert events['re'].native is True
+    assert events['os'].namespace == 'sys.modules'
+    assert events['os'].native is True
+
+
+def test_conditional_bindings_and_native_import_are_unproven() -> None:
+    tree, inventory = _analyze('''
+def use(flag, custom):
+    if flag:
+        exec = custom
+    exec('code')
+''')
+    function = _function(tree, 'use')
+    conditional = inventory.conditional_bindings('exec', owner=function)
+    assert len(conditional) == 1
+    assert conditional[0].conditional is True
+    reasons = {item.reason for item in inventory.unproven(function)}
+    assert 'conditional_binding_unresolved' in reasons
+
+
+def test_conditional_native_import_and_mutation_flags() -> None:
+    tree, inventory = _analyze('''
+def use(flag):
+    if flag:
+        import builtins
+        globals()['x'] = 1
+    builtins.exec('code')
+''')
+    function = _function(tree, 'use')
+    assert inventory.bindings('builtins', owner=function)[0].conditional is True
+    assert inventory.mutations(name='x')[0].conditional is True
+    assert 'conditional_binding_unresolved' in {
+        item.reason for item in inventory.unproven(function)
+    }
+
+
+def test_literal_true_branch_uses_bounded_rule() -> None:
+    _tree, inventory = _analyze('''
+if True:
+    value = 1
+if False:
+    other = 2
+''')
+    assert inventory.bindings('value')[0].conditional is False
+    assert inventory.bindings('other') == ()

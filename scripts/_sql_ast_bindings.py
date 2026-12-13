@@ -51,6 +51,16 @@ are reported but marked unproven because their runtime effect is not proven.
 nodes and position tuples raise ``BeforeUnsupported`` instead of silently
 falling back to line/column.  A NamedExpr's own binding is allocated after its
 RHS traversal, so ``before=namedexpr_node`` excludes that own binding.
+
+Conditional facts
+=================
+Bindings inside non-literal if/while/for/with/try/match/IfExp/comprehension
+filter bodies carry ``conditional=True``; mutations from those sites carry the
+same flag.  They are facts, not runtime dominance: callers must add their own
+reachability proof.  Literal ``if True``/``if False`` bodies use the bounded
+rule and only the taken branch is visited.  Conditional native import/rebind
+makes later call resolution uncertain and yields
+``Unproven(conditional_binding_unresolved)`` instead of a native proof.
 '''
 
 from __future__ import annotations
@@ -155,6 +165,7 @@ class BindingEvent:
     import_level: int = 0
     escape: str | None = None
     unproven: str | None = None
+    conditional: bool = False
 
 
 @dataclass(frozen=True)
@@ -176,6 +187,7 @@ class NamespaceMutation:
     node: ast.AST
     via_getattr: bool = False
     unproven: str | None = None
+    conditional: bool = False
 
 
 @dataclass(frozen=True)
@@ -211,6 +223,7 @@ class _RawBinding:
     column: int
     order: int
     unproven: str | None
+    conditional: bool = False
 
 
 @dataclass(frozen=True)
@@ -222,6 +235,7 @@ class _RawMutation:
     line: int
     column: int
     order: int
+    conditional: bool = False
 
 
 @dataclass(frozen=True)
@@ -352,6 +366,7 @@ class _Collector:
         self.order = 0
         self.module_scope_id = '<module>'
         self.future_annotations = False
+        self.conditional_depth = 0
         self._stack: list[str] = []
 
     def run(self, module: ast.Module) -> None:
@@ -433,6 +448,7 @@ class _Collector:
                 name, kind, node, site, syntactic, value_binding, value_node,
                 import_source, imported_name, import_level,
                 _node_line(site), _node_column(site), order, unproven,
+                self.conditional_depth > 0,
             )
         )
 
@@ -472,12 +488,20 @@ class _Collector:
             _RawMutation(
                 kind, target, self._current_scope(), operation,
                 _node_line(target), _node_column(target), self._touch(target),
+                self.conditional_depth > 0,
             )
         )
 
     def _visit_body(self, statements: list[ast.stmt]) -> None:
         for statement in statements:
             self._visit_stmt(statement)
+
+    def _visit_conditional_body(self, statements: list[ast.stmt]) -> None:
+        self.conditional_depth += 1
+        try:
+            self._visit_body(statements)
+        finally:
+            self.conditional_depth -= 1
 
     def _visit_stmt(self, node: ast.stmt) -> None:
         self._touch(node)
@@ -516,52 +540,78 @@ class _Collector:
             return
         if isinstance(node, ast.For):
             self._visit_expr(node.iter)
-            self._bind_target(node.target, 'for', node)
-            self._visit_body(node.body)
-            self._visit_body(node.orelse)
+            self.conditional_depth += 1
+            try:
+                self._bind_target(node.target, 'for', node)
+                self._visit_body(node.body)
+                self._visit_body(node.orelse)
+            finally:
+                self.conditional_depth -= 1
             return
         if isinstance(node, ast.AsyncFor):
             self._visit_expr(node.iter)
-            self._bind_target(node.target, 'async_for', node)
-            self._visit_body(node.body)
-            self._visit_body(node.orelse)
+            self.conditional_depth += 1
+            try:
+                self._bind_target(node.target, 'async_for', node)
+                self._visit_body(node.body)
+                self._visit_body(node.orelse)
+            finally:
+                self.conditional_depth -= 1
             return
         if isinstance(node, ast.With):
             for item in node.items:
                 self._visit_expr(item.context_expr)
-                if item.optional_vars is not None:
-                    self._bind_target(item.optional_vars, 'with', item)
-            self._visit_body(node.body)
+            self.conditional_depth += 1
+            try:
+                for item in node.items:
+                    if item.optional_vars is not None:
+                        self._bind_target(item.optional_vars, 'with', item)
+                self._visit_body(node.body)
+            finally:
+                self.conditional_depth -= 1
             return
         if isinstance(node, ast.AsyncWith):
             for item in node.items:
                 self._visit_expr(item.context_expr)
-                if item.optional_vars is not None:
-                    self._bind_target(item.optional_vars, 'async_with', item)
-            self._visit_body(node.body)
+            self.conditional_depth += 1
+            try:
+                for item in node.items:
+                    if item.optional_vars is not None:
+                        self._bind_target(item.optional_vars, 'async_with', item)
+                self._visit_body(node.body)
+            finally:
+                self.conditional_depth -= 1
             return
         if isinstance(node, ast.If):
             self._visit_expr(node.test)
-            self._visit_body(node.body)
-            self._visit_body(node.orelse)
+            if isinstance(node.test, ast.Constant) and isinstance(node.test.value, bool):
+                self._visit_body(node.body if node.test.value else node.orelse)
+                return
+            self._visit_conditional_body(node.body)
+            self._visit_conditional_body(node.orelse)
             return
         if isinstance(node, ast.While):
             self._visit_expr(node.test)
-            self._visit_body(node.body)
-            self._visit_body(node.orelse)
+            self._visit_conditional_body(node.body)
+            self._visit_conditional_body(node.orelse)
             return
         if isinstance(node, _TRY_KINDS):
-            self._visit_body(node.body)
-            for handler in node.handlers:
-                if handler.type is not None:
-                    self._visit_expr(handler.type)
-                if handler.name is not None:
-                    self._add_binding(
-                        handler.name, 'except', handler, handler, value_binding=True,
-                    )
-                self._visit_body(handler.body)
-            self._visit_body(node.orelse)
-            self._visit_body(node.finalbody)
+            self.conditional_depth += 1
+            try:
+                self._visit_body(node.body)
+                for handler in node.handlers:
+                    if handler.type is not None:
+                        self._visit_expr(handler.type)
+                    if handler.name is not None:
+                        self._add_binding(
+                            handler.name, 'except', handler, handler,
+                            value_binding=True,
+                        )
+                    self._visit_body(handler.body)
+                self._visit_body(node.orelse)
+                self._visit_body(node.finalbody)
+            finally:
+                self.conditional_depth -= 1
             return
         if isinstance(node, ast.Import):
             for alias in node.names:
@@ -647,11 +697,15 @@ class _Collector:
             return
         if isinstance(node, ast.Match):
             self._visit_expr(node.subject)
-            for case in node.cases:
-                self._visit_pattern(case.pattern)
-                if case.guard is not None:
-                    self._visit_expr(case.guard)
-                self._visit_body(case.body)
+            self.conditional_depth += 1
+            try:
+                for case in node.cases:
+                    self._visit_pattern(case.pattern)
+                    if case.guard is not None:
+                        self._visit_expr(case.guard)
+                    self._visit_body(case.body)
+            finally:
+                self.conditional_depth -= 1
             return
         if isinstance(node, (ast.Return, ast.Expr, ast.Raise, ast.Assert, ast.Yield)):
             for child in ast.iter_child_nodes(node):
@@ -734,16 +788,28 @@ class _Collector:
     ) -> None:
         label = f'<{type(node).__name__.lower()}>'
         self._new_scope(node, 'comprehension', label)
-        for generator in node.generators:
-            self._bind_target(generator.target, 'comprehension', generator)
-            self._visit_expr(generator.iter)
-            for condition in generator.ifs:
-                self._visit_expr(condition)
-        if isinstance(node, ast.DictComp):
-            self._visit_expr(node.key)
-            self._visit_expr(node.value)
-        else:
-            self._visit_expr(node.elt)
+        for index, generator in enumerate(node.generators):
+            if index > 0:
+                self.conditional_depth += 1
+                try:
+                    self._visit_expr(generator.iter)
+                finally:
+                    self.conditional_depth -= 1
+            else:
+                self._visit_expr(generator.iter)
+        self.conditional_depth += 1
+        try:
+            for generator in node.generators:
+                self._bind_target(generator.target, 'comprehension', generator)
+                for condition in generator.ifs:
+                    self._visit_expr(condition)
+            if isinstance(node, ast.DictComp):
+                self._visit_expr(node.key)
+                self._visit_expr(node.value)
+            else:
+                self._visit_expr(node.elt)
+        finally:
+            self.conditional_depth -= 1
         self._pop_scope()
 
     def _visit_pattern(self, pattern: ast.pattern) -> None:
@@ -788,6 +854,15 @@ class _Collector:
 
     def _visit_expr(self, node: ast.expr) -> None:
         self._touch(node)
+        if isinstance(node, ast.IfExp):
+            self._visit_expr(node.test)
+            self.conditional_depth += 1
+            try:
+                self._visit_expr(node.body)
+                self._visit_expr(node.orelse)
+            finally:
+                self.conditional_depth -= 1
+            return
         if isinstance(node, ast.NamedExpr):
             self._visit_expr(node.value)
             self._bind_target(
@@ -841,6 +916,7 @@ class _Collector:
             _RawMutation(
                 kind, node, self._current_scope(), 'call',
                 _node_line(node), _node_column(node), order,
+                self.conditional_depth > 0,
             )
         )
 
@@ -987,6 +1063,7 @@ class BindingInventory:
                     item.line, item.column, item.order, item.value_binding,
                     item.node, item.site, item.value_node, item.import_source,
                     item.imported_name, item.import_level, escape, unproven,
+                    item.conditional,
                 )
             )
         events.sort(key=lambda event: event.order)
@@ -999,6 +1076,26 @@ class BindingInventory:
         if before_order is None:
             return events
         return tuple(event for event in events if event.order < before_order)
+
+    def _conditional_names_for(
+        self, exprs: list[ast.AST], scope_id: str, before_order: int,
+    ) -> bool:
+        names = {
+            node.id
+            for expr in exprs
+            for node in ast.walk(expr)
+            if isinstance(node, ast.Name)
+        }
+        for name in names:
+            current: str | None = scope_id
+            while current is not None:
+                events = self._events_before(
+                    self._by_scope.get(current, {}).get(name, ()), before_order,
+                )
+                if any(event.conditional for event in events):
+                    return True
+                current = self._scopes[current].parent_id
+        return False
 
     def _lookup_name(
         self, scope_id: str, name: str, before_order: int | None = None,
@@ -1069,9 +1166,19 @@ class BindingInventory:
         '''Unbound builtin exec/eval/compile/__import__ calls are never silent.'''
         items: list[Unproven] = []
         for call, scope_id, order in raw_calls:
+            conditional = self._conditional_names_for([call.func], scope_id, order)
             canonical = self._builtin_function_name(
                 call.func, scope_id, before_order=order,
             )
+            if conditional:
+                items.append(
+                    Unproven(
+                        'conditional_binding_unresolved', scope_id,
+                        _node_line(call), _node_column(call), order, call,
+                        detail=f'{canonical or _expr_text(call.func)}(...)',
+                    )
+                )
+                continue
             if canonical in ('exec', 'eval', 'compile'):
                 reason = 'dynamic_execution'
             elif canonical == '__import__':
@@ -1109,13 +1216,19 @@ class BindingInventory:
         if fact == 'unbound':
             return expr.id == 'builtins'
         if fact == 'import' and event is not None:
-            return event.import_source == 'builtins'
+            if event.conditional:
+                return False
+            if event.kind == 'import':
+                return event.import_source == 'builtins'
+            return event.import_source == 'builtins' and event.imported_name == 'builtins'
         if (
             fact in ('module', 'local')
             and event is not None
             and isinstance(event.value_node, (ast.Name, ast.Attribute))
             and event.value_node is not None
         ):
+            if event.conditional:
+                return False
             return self._is_builtins_module(
                 event.value_node, event.scope_id, event.order, depth + 1,
             )
@@ -1137,6 +1250,8 @@ class BindingInventory:
             if fact == 'unbound':
                 return expr.id if expr.id in _NAMESPACE_FUNCTIONS else None
             if fact == 'import' and event is not None:
+                if event.conditional:
+                    return None
                 if (
                     event.import_source == 'builtins'
                     and event.imported_name in _NAMESPACE_FUNCTIONS
@@ -1146,6 +1261,7 @@ class BindingInventory:
             if (
                 fact in ('module', 'local')
                 and event is not None
+                and not event.conditional
                 and isinstance(
                     event.value_node, (ast.Name, ast.Attribute, ast.Call, ast.Subscript)
                 )
@@ -1189,13 +1305,20 @@ class BindingInventory:
         self, expr: ast.AST, scope_id: str, depth: int = 0,
         before_order: int | None = None,
     ) -> str | None:
-        '''Import source when expr is proven to be a module object, else None.'''
+        '''Import source when expr is proven to be a module object, else None.
+
+        Only ``import m`` (and order-local aliases of such module objects)
+        proves a module.  ``from m import obj`` binds an attribute object, never
+        a source module.
+        '''
         if depth > 5 or not isinstance(expr, ast.Name):
             return None
         fact, event = self._lookup_name(scope_id, expr.id, before_order)
         if fact == 'unbound':
             return 'builtins' if expr.id == 'builtins' else None
         if fact == 'import' and event is not None:
+            if event.kind != 'import' or event.conditional:
+                return None
             source = event.import_source or ''
             return source or None
         if (
@@ -1212,17 +1335,23 @@ class BindingInventory:
     def _dict_namespace(source: str) -> str:
         return 'builtins_dict' if source == 'builtins' else 'module_dict'
 
-    def _describe(self, expr: ast.AST, scope_id: str, depth: int = 0) -> _Receiver:
+    def _describe(
+        self, expr: ast.AST, scope_id: str, depth: int = 0,
+        before_order: int | None = None,
+    ) -> _Receiver:
         '''Describe the namespace object a mutation target is reached through.'''
         if depth > 8:
             return _Receiver('dynamic', _expr_text(expr), False, True, False, 'dynamic_receiver')
         if isinstance(expr, ast.Name):
-            return self._describe_name(expr.id, scope_id, depth + 1)
+            return self._describe_name(expr.id, scope_id, depth + 1, before_order)
         if isinstance(expr, ast.Attribute):
-            inner = self._describe(expr.value, scope_id, depth + 1)
+            inner = self._describe(expr.value, scope_id, depth + 1, before_order)
             base = f'{inner.base}.{expr.attr}'
-            if inner.namespace == 'sys' and expr.attr == 'modules':
-                return _Receiver('sys.modules', 'sys.modules', True, inner.dynamic, False, None)
+            if expr.attr == 'modules':
+                if self._module_source(expr.value, scope_id, before_order=before_order) == 'sys':
+                    return _Receiver('sys.modules', 'sys.modules', True, inner.dynamic, False, None)
+                if inner.namespace == 'sys':
+                    return _Receiver('sys.modules', 'sys.modules', True, inner.dynamic, False, None)
             if expr.attr == '__dict__':
                 source = self._module_source(expr.value, scope_id)
                 if source is not None:
@@ -1238,9 +1367,9 @@ class BindingInventory:
                 inner.via_getattr, inner.unproven,
             )
         if isinstance(expr, ast.Call):
-            return self._describe_call(expr, scope_id, depth)
+            return self._describe_call(expr, scope_id, depth, before_order)
         if isinstance(expr, ast.Subscript):
-            inner = self._describe(expr.value, scope_id, depth + 1)
+            inner = self._describe(expr.value, scope_id, depth + 1, before_order)
             tainted = inner.dynamic or not _is_literal(expr.slice)
             return _Receiver(
                 inner.namespace, f'{inner.base}[...]', inner.native, tainted,
@@ -1250,45 +1379,69 @@ class BindingInventory:
 
     def _describe_name(
         self, name: str, scope_id: str, depth: int = 0,
+        before_order: int | None = None,
     ) -> _Receiver:
         if depth > 6:
             return _Receiver('dynamic', name, False, True, False, 'dynamic_receiver')
         if name == '__builtins__':
-            fact, event = self._lookup_name(scope_id, name)
+            fact, event = self._lookup_name(scope_id, name, before_order)
             if fact == 'unbound':
                 return _Receiver('builtins', name, True, False, False, None)
             if (
                 fact == 'import' and event is not None
+                and event.kind == 'import'
                 and event.import_source == 'builtins'
+                and not event.conditional
             ):
                 return _Receiver('builtins', name, True, False, False, None)
             return _Receiver(
                 'dynamic', name, False, True, False, 'unproven_builtins_shadowed',
             )
         if name in ('builtins', 'sys'):
-            fact, event = self._lookup_name(scope_id, name)
+            fact, event = self._lookup_name(scope_id, name, before_order)
             if fact == 'unbound':
                 return _Receiver(name, name, True, False, False, None)
             if fact == 'import' and event is not None:
-                if event.import_source == name:
+                if event.kind == 'import' and event.import_source == name and not event.conditional:
                     return _Receiver(name, name, True, False, False, None)
-                return _Receiver('module', name, True, False, False, None)
+                if event.kind == 'import' and not event.conditional:
+                    return _Receiver('module', name, True, False, False, None)
+                return _Receiver(
+                    'dynamic', name, False, True, False,
+                    'conditional_binding_unresolved' if event.conditional else f'unproven_{name}_shadowed',
+                )
             return _Receiver(
                 'dynamic', name, False, True, False, f'unproven_{name}_shadowed',
             )
         if name in ('globals', 'locals', 'vars'):
-            fact, event = self._lookup_name(scope_id, name)
+            fact, event = self._lookup_name(scope_id, name, before_order)
             if fact == 'unbound':
                 return _Receiver(name, name, True, False, False, None)
-            if fact == 'import' and event is not None:
+            if (
+                fact == 'import' and event is not None
+                and not event.conditional
+                and event.kind == 'import'
+                and event.import_source == 'builtins'
+            ):
+                return _Receiver('module', name, True, False, False, None)
+        fact, event = self._lookup_name(scope_id, name, before_order)
+        if fact == 'import' and event is not None:
+            if event.conditional:
+                return _Receiver(
+                    'dynamic', name, False, True, False,
+                    'conditional_binding_unresolved',
+                )
+            if event.kind == 'import_from':
+                if event.import_source == 'sys' and event.imported_name == 'modules':
+                    return _Receiver('sys.modules', name, True, False, False, None)
                 if (
                     event.import_source == 'builtins'
-                    and event.imported_name == name
+                    and event.imported_name == 'builtins'
                 ):
-                    return _Receiver(name, name, True, False, False, None)
-                return _Receiver('module', name, True, False, False, None)
-        fact, event = self._lookup_name(scope_id, name)
-        if fact == 'import' and event is not None:
+                    return _Receiver('builtins', name, True, False, False, None)
+                return _Receiver(
+                    'object', name, False, True, False, 'from_import_not_module',
+                )
             if event.import_source == 'builtins':
                 return _Receiver('builtins', name, True, False, False, None)
             return _Receiver('module', name, True, False, False, None)
@@ -1297,10 +1450,12 @@ class BindingInventory:
             value_node = event.value_node
             if (
                 not is_import
-                and isinstance(value_node, (ast.Name, ast.Attribute, ast.Call))
+                and isinstance(value_node, (ast.Name, ast.Attribute, ast.Call, ast.Subscript))
                 and not (isinstance(value_node, ast.Name) and value_node.id == name)
             ):
-                alias = self._describe(value_node, event.scope_id, depth + 1)
+                alias = self._describe(
+                    value_node, event.scope_id, depth + 1, event.order,
+                )
                 if alias.namespace in (
                     'globals', 'locals', 'vars', 'sys.modules', 'builtins',
                     'module', 'module_value', 'module_dict', 'local',
@@ -1321,12 +1476,21 @@ class BindingInventory:
             return _Receiver('local', name, False, False, False, None)
         return _Receiver('implicit_global', name, True, False, False, 'receiver_not_bound')
 
-    def _describe_call(self, expr: ast.Call, scope_id: str, depth: int) -> _Receiver:
-        canonical = self._builtin_function_name(expr.func, scope_id)
+    def _describe_call(
+        self, expr: ast.Call, scope_id: str, depth: int,
+        before_order: int | None = None,
+    ) -> _Receiver:
+        canonical = self._builtin_function_name(
+            expr.func, scope_id, before_order=before_order,
+        )
         if canonical in ('globals', 'locals', 'vars'):
             if canonical == 'vars' and expr.args:
-                inner = self._describe(expr.args[0], scope_id, depth + 1)
-                source = self._module_source(expr.args[0], scope_id)
+                inner = self._describe(
+                    expr.args[0], scope_id, depth + 1, before_order,
+                )
+                source = self._module_source(
+                    expr.args[0], scope_id, before_order=before_order,
+                )
                 if source is not None:
                     return _Receiver(
                         self._dict_namespace(source), f'vars({inner.base})',
@@ -1339,12 +1503,14 @@ class BindingInventory:
             text = f'{_expr_text(expr.func)}()'
             return _Receiver(canonical, text, True, False, False, None)
         if canonical == 'getattr' and len(expr.args) >= 2:
-            inner = self._describe(expr.args[0], scope_id, depth + 1)
+            inner = self._describe(expr.args[0], scope_id, depth + 1, before_order)
             attribute = expr.args[1]
             if isinstance(attribute, ast.Constant) and isinstance(attribute.value, str):
                 text = f'getattr({inner.base}, {attribute.value!r})'
                 if attribute.value == '__dict__':
-                    source = self._module_source(expr.args[0], scope_id)
+                    source = self._module_source(
+                        expr.args[0], scope_id, before_order=before_order,
+                    )
                     if source is not None:
                         return _Receiver(
                             self._dict_namespace(source), text, True, False,
@@ -1388,6 +1554,8 @@ class BindingInventory:
     def _attribute_namespace(self, namespace: str) -> str:
         if namespace in ('builtins', 'builtins_dict'):
             return 'builtins'
+        if namespace == 'object':
+            return 'dynamic'
         if namespace in ('module', 'module_value', 'module_dict'):
             return 'module_attribute'
         if namespace == 'implicit_global':
@@ -1446,6 +1614,7 @@ class BindingInventory:
             operation, namespace, target, base, name, dynamic, native,
             raw.scope_id, self._affected_scope(raw.scope_id, namespace),
             raw.line, raw.column, raw.order, raw.target, via_getattr, unproven,
+            raw.conditional,
         )
 
     def _resolve_mutations(
@@ -1466,7 +1635,7 @@ class BindingInventory:
 
     def _mutate_attribute(self, raw: _RawMutation) -> NamespaceMutation:
         target = raw.target
-        receiver = self._describe(target.value, raw.scope_id) if isinstance(target, ast.Attribute) else _Receiver(
+        receiver = self._describe(target.value, raw.scope_id, before_order=raw.order) if isinstance(target, ast.Attribute) else _Receiver(
             'dynamic', '<target>', False, True, False, 'dynamic_receiver',
         )
         namespace = self._attribute_namespace(receiver.namespace)
@@ -1486,7 +1655,7 @@ class BindingInventory:
         target = raw.target
         if not isinstance(target, ast.Subscript):
             return []
-        receiver = self._describe(target.value, raw.scope_id)
+        receiver = self._describe(target.value, raw.scope_id, before_order=raw.order)
         name = _literal_key(target.slice)
         literal = _is_literal(target.slice)
         dynamic = receiver.dynamic or not literal
@@ -1514,7 +1683,9 @@ class BindingInventory:
     def _mutate_setattr(self, raw: _RawMutation) -> NamespaceMutation:
         call = raw.target
         canonical = (
-            self._builtin_function_name(call.func, raw.scope_id)
+            self._builtin_function_name(
+                call.func, raw.scope_id, before_order=raw.order,
+            )
             if isinstance(call, ast.Call)
             else None
         )
@@ -1524,7 +1695,7 @@ class BindingInventory:
                 None, True, False, unproven='setattr_shadowed',
             )
         receiver = (
-            self._describe(call.args[0], raw.scope_id)
+            self._describe(call.args[0], raw.scope_id, before_order=raw.order)
             if call.args
             else _Receiver('dynamic', '<expr>', False, True, False, 'dynamic_receiver')
         )
@@ -1550,7 +1721,7 @@ class BindingInventory:
         if not isinstance(call, ast.Call) or not isinstance(call.func, ast.Attribute):
             return []
         method = call.func.attr
-        receiver = self._describe(call.func.value, raw.scope_id)
+        receiver = self._describe(call.func.value, raw.scope_id, before_order=raw.order)
         namespace = self._mapping_namespace(receiver.namespace)
         base = receiver.base
         native = receiver.native
@@ -1728,6 +1899,20 @@ class BindingInventory:
                 continue
             result.append(event)
         return tuple(result)
+
+    def conditional_bindings(
+        self,
+        name: str,
+        owner: str | ast.AST | None = None,
+        *,
+        before: ast.AST | None = None,
+    ) -> tuple[BindingEvent, ...]:
+        '''Bindings of name executed only on a conditional path (facts only).'''
+        return tuple(
+            event
+            for event in self.bindings(name, owner, before=before)
+            if event.conditional
+        )
 
     def ambiguity(
         self,
