@@ -283,6 +283,9 @@ def test_real_repair_in_suffix_is_proven_from_the_validator_body() -> None:
     assert proof.element_template == "'{code}'"
     assert proof.narrowing == "and_suffix"
     assert proof.base_constant == "UPDATE_REPAIR_SQL"
+    assert proof.target_table == "balance_sheet"
+    assert proof.target_schema is None
+    assert proof.to_dict()["target"] == {"schema": "main", "table": "balance_sheet"}
     assert proof.clause_template.endswith("AND b.stock_code IN ({in_list})")
     evidence = " ".join(proof.evidence)
     assert "code.isdigit()" in evidence
@@ -807,9 +810,20 @@ def _base_sql_variant(sql: str) -> ast.Module:
         "UPDATE balance_sheet SET x = (SELECT y FROM t WHERE 1=1)",
         "UPDATE balance_sheet SET x = 1; DELETE FROM balance_sheet",
         "UPDATE balance_sheet SET x = 1",
-        "UPDATE balance_sheet AS SET x = 1 WHERE 1 = 1",
+        "UPDATE balance_sheet AS SET x = 1 WHERE stock_code = ?",
         "UPDATE balance_sheet SET x = 1 WHERE",
-        "UPDATE balance_sheet SET x = 1 WHERE 1 = 1 UNION SELECT 1",
+        "UPDATE balance_sheet SET x = 1 WHERE stock_code = ? UNION SELECT 1",
+        "UPDATE t SET WHERE x = 1",
+        "UPDATE t SET =1 WHERE x = 1",
+        "UPDATE t SET x= WHERE x = 1",
+        "UPDATE t SET x = 1, WHERE x = 1",
+        "UPDATE t SET x = 1,, y = 2 WHERE x = 1",
+        "UPDATE t SET x = 1 WHERE ?",
+        "UPDATE t SET x = 1 WHERE 1 = 1",
+        "UPDATE t SET x = 1 WHERE stock_code",
+        "UPDATE scratch.balance_sheet SET x = 1 WHERE stock_code = ?",
+        "UPDATE a.b.c SET x = 1 WHERE stock_code = ?",
+        "UPDATE main.balance_sheet.x SET x = 1 WHERE stock_code = ?",
     ],
 )
 def test_base_sql_must_be_a_true_update_with_top_level_where(sql: str) -> None:
@@ -819,10 +833,46 @@ def test_base_sql_must_be_a_true_update_with_top_level_where(sql: str) -> None:
 
 def test_true_update_base_with_real_where_still_proves() -> None:
     tree = _base_sql_variant(
-        "UPDATE balance_sheet SET contract_liabilities = NULL WHERE 1 = 1"
+        "UPDATE balance_sheet SET contract_liabilities = NULL "
+        "WHERE stock_code = ?"
     )
     proof = prove_stock_code_in_list(tree, "build_update_sql")
     assert isinstance(proof, StockCodeInListProof), proof
+    assert proof.target_table == "balance_sheet"
+    assert proof.target_schema is None
+    payload = proof.to_dict()
+    assert payload["target"] == {"schema": "main", "table": "balance_sheet"}
+    assert payload["row_scope_proven"] is False
+    assert payload["concrete_in_values_proven"] is False
+    assert payload["authorization_proven"] is False
+    assert any("target" in item for item in proof.evidence)
+
+
+def test_legal_update_target_alias_from_and_parameterised_predicate() -> None:
+    tree = _base_sql_variant(
+        "UPDATE main.balance_sheet AS b "
+        "SET contract_liabilities = CASE WHEN b.report_date > ? THEN NULL ELSE 0 END, "
+        "total_liabilities = f(b.total_liabilities, 'a,b') "
+        "FROM stock_meta m "
+        "WHERE b.stock_code = ? AND m.sw_level2 IS NOT NULL"
+    )
+    proof = prove_stock_code_in_list(tree, "build_update_sql")
+    assert isinstance(proof, StockCodeInListProof), proof
+    assert proof.target_table == "balance_sheet"
+    assert proof.target_schema == "main"
+
+
+def test_evil_table_target_is_exposed_without_authorization() -> None:
+    tree = _base_sql_variant(
+        "UPDATE evil_table SET x = 1 WHERE stock_code = ?"
+    )
+    proof = prove_stock_code_in_list(tree, "build_update_sql")
+    assert isinstance(proof, StockCodeInListProof), proof
+    assert proof.target_table == "evil_table"
+    payload = proof.to_dict()
+    assert payload["target"]["table"] == "evil_table"
+    assert payload["authorization_proven"] is False
+    assert payload["row_scope_proven"] is False
 
 
 @pytest.mark.parametrize(

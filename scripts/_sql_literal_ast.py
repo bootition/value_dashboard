@@ -128,7 +128,30 @@ class StockCodeInListProof:
     clause_template: str
     base_constant: str | None
     narrowing: str
+    target_table: str
+    target_schema: str | None
     evidence: tuple[str, ...]
+
+    def to_dict(self) -> dict[str, object]:
+        return {
+            "function": self.function,
+            "validator": self.validator,
+            "parameter": self.parameter,
+            "target": {
+                "schema": self.target_schema or "main",
+                "table": self.target_table,
+            },
+            "column": self.column,
+            "separator": self.separator,
+            "element_template": self.element_template,
+            "clause_template": self.clause_template,
+            "base_constant": self.base_constant,
+            "narrowing": self.narrowing,
+            "evidence": list(self.evidence),
+            "row_scope_proven": False,
+            "concrete_in_values_proven": False,
+            "authorization_proven": False,
+        }
 
 
 class _Refused(Exception):
@@ -2013,6 +2036,15 @@ def _prove_six_digit_validator(
     return evidence
 
 
+@dataclass(frozen=True)
+class _ParsedUpdateTarget:
+    """Structured UPDATE target fact; never an authorization claim."""
+
+    table: str
+    schema: str | None
+    evidence: tuple[str, ...]
+
+
 _UPDATE_RESERVED = frozenset({
     "set", "where", "from", "select", "values", "into", "update", "delete",
     "returning", "as", "on", "join", "union", "insert", "using",
@@ -2075,12 +2107,166 @@ def _render_symbolic_sql(
     return None
 
 
-def _validate_update_base_sql(sql: str) -> bool:
-    """A true single UPDATE statement whose top-level WHERE exists after SET."""
+def _validate_set_assignments(
+    tokens: list[_Token], start: int, boundary: int,
+) -> int:
+    """Prove comma-separated SET assignments: column(s) = non-empty expression."""
+    if start >= boundary:
+        return 0
+    depth = 0
+    segment: list[_Token] = []
+    segments: list[list[_Token]] = []
+    index = start
+    while index < boundary:
+        token = tokens[index]
+        if token.kind == "punct":
+            if token.text == "(":
+                depth += 1
+            elif token.text == ")":
+                depth -= 1
+                if depth < 0:
+                    return 0
+            elif token.text == "," and depth == 0:
+                segments.append(segment)
+                segment = []
+                index += 1
+                continue
+        segment.append(token)
+        index += 1
+    if depth != 0:
+        return 0
+    segments.append(segment)
+    if not segments or not any(segments):
+        return 0
+    for assignment in segments:
+        if not assignment:
+            return 0
+        first = assignment[0]
+        if first.kind not in {"word", "ident"}:
+            return 0
+        if first.kind == "word" and _fold(first) in _UPDATE_RESERVED:
+            return 0
+        position = 1
+        while (
+            position + 1 < len(assignment)
+            and assignment[position].kind == "punct"
+            and assignment[position].text == "."
+        ):
+            if assignment[position + 1].kind not in {"word", "ident"}:
+                return 0
+            position += 2
+        if (
+            position >= len(assignment)
+            or assignment[position].kind != "punct"
+            or assignment[position].text != "="
+        ):
+            return 0
+        rhs = assignment[position + 1:]
+        if not rhs:
+            return 0
+        inner = 0
+        for token in rhs:
+            if token.kind == "punct":
+                if token.text == "(":
+                    inner += 1
+                elif token.text == ")":
+                    inner -= 1
+                    if inner < 0:
+                        return 0
+                elif token.text == "=" and inner == 0:
+                    return 0
+            elif token.kind == "word" and _fold(token) in _UPDATE_FORBIDDEN_CLAUSES:
+                return 0
+        if inner != 0:
+            return 0
+        last = rhs[-1]
+        if last.kind == "punct" and last.text in {
+            "=", "<", ">", "!", "+", "-", "/", "*", "%", "|", "&", ",", ".",
+        }:
+            return 0
+    return len(segments)
+
+
+def _validate_where_predicate(tokens: list[_Token], where_index: int) -> bool:
+    """Require a real bounded filter: column relation with optional holes."""
+    body = tokens[where_index + 1:]
+    if not body:
+        return False
+    conjuncts: list[list[_Token]] = []
+    current: list[_Token] = []
+    depth = 0
+    between_pending = 0
+    for token in body:
+        if token.kind == "punct":
+            if token.text == "(":
+                depth += 1
+            elif token.text == ")":
+                depth -= 1
+                if depth < 0:
+                    return False
+            current.append(token)
+            continue
+        if depth == 0 and token.kind == "word":
+            fold = _fold(token)
+            if fold in {"and", "or"}:
+                if fold == "and" and between_pending > 0:
+                    between_pending -= 1
+                    current.append(token)
+                    continue
+                if current:
+                    conjuncts.append(current)
+                current = []
+                continue
+            if fold == "between":
+                between_pending += 1
+        current.append(token)
+    if depth != 0:
+        return False
+    if current:
+        conjuncts.append(current)
+    if not conjuncts or any(not conjunct for conjunct in conjuncts):
+        return False
+    for conjunct in conjuncts:
+        inner = 0
+        has_relation = False
+        has_column = False
+        for token in conjunct:
+            if token.kind == "punct":
+                if token.text == "(":
+                    inner += 1
+                elif token.text == ")":
+                    inner -= 1
+                elif inner == 0 and token.text in {
+                    "=", "<", ">", "!", ",",
+                }:
+                    has_relation = True
+                continue
+            if token.kind != "word":
+                continue
+            fold = _fold(token)
+            if inner == 0 and fold in _UPDATE_RELATION_WORDS:
+                has_relation = True
+            if fold in _PREDICATE_VALUE_WORDS or fold in _TOP_LEVEL_KEYWORDS:
+                continue
+            has_column = True
+        if not has_relation or not has_column:
+            return False
+    return True
+
+
+_UPDATE_RELATION_WORDS = frozenset({"is", "in", "like", "ilike", "between"})
+_PREDICATE_VALUE_WORDS = frozenset({
+    "null", "true", "false", "date", "timestamp", "interval", "current_date",
+    "current_timestamp", "case", "when", "then", "else", "end", "asc", "desc",
+})
+
+
+def _parse_update_base_sql(sql: str) -> _ParsedUpdateTarget | None:
+    """Parse one true UPDATE statement, its real target and top-level WHERE."""
     try:
         tokens = _lex_sql(sql)
     except _Refused:
-        return False
+        return None
     semicolons = [
         index
         for index, token in enumerate(tokens)
@@ -2088,10 +2274,10 @@ def _validate_update_base_sql(sql: str) -> bool:
     ]
     if semicolons:
         if len(semicolons) != 1 or semicolons[0] != len(tokens) - 1:
-            return False
+            return None
         tokens = tokens[:-1]
     if not tokens or tokens[0].kind != "word" or _fold(tokens[0]) != "update":
-        return False
+        return None
 
     def identifier(index: int) -> int | None:
         if index >= len(tokens) or tokens[index].kind not in {"word", "ident"}:
@@ -2102,19 +2288,31 @@ def _validate_update_base_sql(sql: str) -> bool:
 
     cursor = identifier(1)
     if cursor is None:
-        return False
+        return None
+    schema: str | None = None
+    table = tokens[1].text
     if (
         cursor < len(tokens)
         and tokens[cursor].kind == "punct"
         and tokens[cursor].text == "."
     ):
+        schema = table
+        if schema.casefold() != "main":
+            return None
         cursor = identifier(cursor + 1)
         if cursor is None:
-            return False
+            return None
+        table = tokens[cursor - 1].text
+        if (
+            cursor < len(tokens)
+            and tokens[cursor].kind == "punct"
+            and tokens[cursor].text == "."
+        ):
+            return None
     if cursor < len(tokens) and tokens[cursor].kind == "word" and _fold(tokens[cursor]) == "as":
         cursor = identifier(cursor + 1)
         if cursor is None:
-            return False
+            return None
     elif cursor < len(tokens) and tokens[cursor].kind in {"word", "ident"} and not (
         tokens[cursor].kind == "word" and _fold(tokens[cursor]) in _UPDATE_RESERVED
     ):
@@ -2124,10 +2322,9 @@ def _validate_update_base_sql(sql: str) -> bool:
         or tokens[cursor].kind != "word"
         or _fold(tokens[cursor]) != "set"
     ):
-        return False
+        return None
     cursor += 1
     depth = 0
-    saw_equals = False
     from_index: int | None = None
     where_index: int | None = None
     for index in range(cursor, len(tokens)):
@@ -2138,9 +2335,7 @@ def _validate_update_base_sql(sql: str) -> bool:
             elif token.text == ")":
                 depth -= 1
                 if depth < 0:
-                    return False
-            elif token.text == "=" and depth == 0:
-                saw_equals = True
+                    return None
             continue
         if depth != 0 or token.kind != "word":
             continue
@@ -2149,15 +2344,14 @@ def _validate_update_base_sql(sql: str) -> bool:
             from_index = index
         elif fold == "where" and where_index is None:
             where_index = index
-    if depth != 0 or not saw_equals or where_index is None:
-        return False
-    if where_index == len(tokens) - 1:
-        return False
+    if depth != 0 or where_index is None or where_index == len(tokens) - 1:
+        return None
     if from_index is not None and from_index > where_index:
-        return False
-    for token in tokens[cursor:where_index]:
-        if token.kind == "word" and _fold(token) in _UPDATE_FORBIDDEN_CLAUSES:
-            return False
+        return None
+    boundary = from_index if from_index is not None else where_index
+    assignment_count = _validate_set_assignments(tokens, cursor, boundary)
+    if assignment_count <= 0:
+        return None
     if from_index is not None:
         saw_source = False
         index = from_index + 1
@@ -2175,23 +2369,36 @@ def _validate_update_base_sql(sql: str) -> bool:
                 saw_source = True
                 index += 1
                 continue
-            return False
+            return None
         if not saw_source:
-            return False
+            return None
     for token in tokens[where_index + 1:]:
         if token.kind == "word" and _fold(token) in _UPDATE_FORBIDDEN_CLAUSES:
-            return False
-    return True
+            return None
+    if not _validate_where_predicate(tokens, where_index):
+        return None
+    qualified = f"{schema}.{table}" if schema else table
+    return _ParsedUpdateTarget(
+        table=table,
+        schema=schema,
+        evidence=(
+            f"single UPDATE target {qualified}",
+            f"SET assignments: {assignment_count}",
+            "top-level WHERE predicate with column relation",
+        ),
+    )
 
 
-def _prove_update_base_constant(evaluator: _LiteralEvaluator, name: str) -> bool:
+def _prove_update_base_constant(
+    evaluator: _LiteralEvaluator, name: str,
+) -> _ParsedUpdateTarget | None:
     statement = evaluator.constants.get(name)
     if statement is None or statement.value is None:
-        return False
+        return None
     rendered = _render_symbolic_sql(evaluator, statement.value, frozenset({name}))
     if rendered is None:
-        return False
-    return _validate_update_base_sql(rendered)
+        return None
+    return _parse_update_base_sql(rendered)
 
 
 def _validator_binding(
@@ -2272,7 +2479,7 @@ def _find_in_join(
 
 def _find_and_suffix(
     func: ast.FunctionDef, join_target: str, evaluator: _LiteralEvaluator,
-) -> tuple[str, str, str] | None:
+) -> tuple[str, str, str, _ParsedUpdateTarget] | None:
     """Find `base + f"... AND <column> IN ({join_target})"` as the final return."""
     for statement in func.body[-1:]:
         if not isinstance(statement, ast.Return) or statement.value is None:
@@ -2306,14 +2513,12 @@ def _find_and_suffix(
         if column.casefold() != "stock_code" and not column.casefold().endswith(".stock_code"):
             return None
         base_root = _strip_string_methods(base, {"strip", "lstrip", "rstrip"})
-        base_constant: str | None = None
-        if isinstance(base_root, ast.Name) and base_root.id in evaluator.constants:
-            if not _prove_update_base_constant(evaluator, base_root.id):
-                return None
-            base_constant = base_root.id
-        else:
+        if not (isinstance(base_root, ast.Name) and base_root.id in evaluator.constants):
             return None
-        return base_constant, column, f"{prefix}{{{join_target}}}{closing}"
+        target = _prove_update_base_constant(evaluator, base_root.id)
+        if target is None:
+            return None
+        return base_root.id, column, f"{prefix}{{{join_target}}}{closing}", target
     return None
 
 
@@ -2434,7 +2639,7 @@ def prove_stock_code_in_list(
             assert isinstance(final, ast.Return)
             if any(_statement_always_returns(item) for item in func.body[:-1]):
                 _refuse(f"builder {function_name!r} final SQL return is unreachable")
-            base_constant, column, clause_template = suffix
+            base_constant, column, clause_template, base_target = suffix
             base_event = _single_event(inventory, base_constant, inventory.module_scope_id)
             base_statement = evaluator.constants.get(base_constant)
             if (
@@ -2477,7 +2682,9 @@ def prove_stock_code_in_list(
                 clause_template=clause_template,
                 base_constant=base_constant,
                 narrowing="and_suffix",
-                evidence=tuple(evidence),
+                target_table=base_target.table,
+                target_schema=base_target.schema,
+                evidence=tuple(evidence) + base_target.evidence,
             )
         _refuse(f"function {function_name!r} has no join-built IN list")
     except _Refused as error:
