@@ -1,6 +1,6 @@
 ---
 title: PRD 技术约束清单
-status: approved
+status: historical
 category: decisions
 last-reviewed: 2026-07-26
 ---

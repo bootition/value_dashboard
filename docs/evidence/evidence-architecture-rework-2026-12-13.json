@@ -1,0 +1,2583 @@
+{
+  "schema_version": 1,
+  "generated_at": "2026-12-13T11:35:22+08:00",
+  "generator": "manual:git log --no-merges --numstat -M plus set intersection formula below",
+  "scope": {
+    "head": "9e795101ec63650742cf43820290abf46870f4e8",
+    "since": "2026-10-18T00:00:00+08:00",
+    "through": "HEAD",
+    "merges": "excluded",
+    "time_field": "committer"
+  },
+  "reproduction_commands": [
+    "git rev-list --count HEAD",
+    "git rev-list --count --all",
+    "git log --no-merges --since=2026-10-18T00:00:00+08:00 --format=%H%x09%cI%x09%s HEAD",
+    "git log --no-merges --since=2026-10-18T00:00:00+08:00 --format=commit%x09%H%x09%cI%x09%s --numstat -M HEAD"
+  ],
+  "target_type_selection": "Lowercase commit subject; type is the first of fix, perf, revert, chore that is immediately followed by '(' or ':' or a space. The native Git 'Revert \"...\"' form is intentionally included.",
+  "category_mapping": {
+    "tests": "Any path containing a 'tests' directory component; takes precedence over other buckets.",
+    "research_docs": "Any remaining path beginning with docs/.",
+    "code": "Any remaining path beginning with app/, frontend/ or scripts/.",
+    "other": "Every remaining path."
+  },
+  "repetition_algorithm": "For each target fix/perf/revert/chore, compare its changed path set with every prior non-merge commit in (0,96] hours; hit if intersection/current_path_count >= 0.40. Category metrics apply the same test to the category-only path sets. This is a churn screen, not a defect count.",
+  "target_commits": [
+    {
+      "hash": "2a03d2f44866ad513ec5ec8e1584191470de40c2",
+      "at": "2026-10-20T14:51:29+08:00",
+      "type": "fix",
+      "subject": "fix: 本地价格陈旧不再触发全市场整段重拉（吞吐 6→150 只/分）",
+      "files": [
+        "app/core/update.py",
+        "config/default.yaml",
+        "tests/regression/test_incremental_price_lineage.py"
+      ]
+    },
+    {
+      "hash": "8594664c03ef3892fa7502858598e8ca5d80f05c",
+      "at": "2026-10-20T14:51:32+08:00",
+      "type": "fix",
+      "subject": "fix: 自动更新子进程补齐 INFO 日志，结束更新不可观测",
+      "files": [
+        "app/cli/main.py",
+        "tests/regression/test_cli_auto_update_logging.py"
+      ]
+    },
+    {
+      "hash": "4b1cf52f6ed0904f158fc8b71c0196374c5e830a",
+      "at": "2026-10-20T22:58:47+08:00",
+      "type": "perf",
+      "subject": "perf: 分红/除权改批量抓取与批量落库（535 只 76 分钟 → 预计 5-8 分钟）",
+      "files": [
+        "app/core/init.py",
+        "app/core/update.py",
+        "config/default.yaml",
+        "tests/regression/test_announcement_check.py",
+        "tests/regression/test_market_actions_batch.py"
+      ]
+    },
+    {
+      "hash": "4496e365d2685943ecc308be71c80dc9e16b3da9",
+      "at": "2026-10-20T22:58:52+08:00",
+      "type": "fix",
+      "subject": "fix: 本进程持有的更新锁不再被误判为外部锁",
+      "files": [
+        "app/core/storage/duckdb_store.py",
+        "app/core/storage/update_lock.py",
+        "tests/regression/test_update_lock_ownership.py"
+      ]
+    },
+    {
+      "hash": "26faec055e5d503f81f4f9a68004b278742b9e36",
+      "at": "2026-10-20T22:58:57+08:00",
+      "type": "perf",
+      "subject": "perf: S1 门禁固定开销从 8.5 分钟降到约 5 分钟（全量哈希 10 次→2 次）",
+      "files": [
+        "conftest.py",
+        "scripts/s1-path-preflight.ps1",
+        "scripts/s1-pytest.ps1"
+      ]
+    },
+    {
+      "hash": "a54d1d25e32b15243175072cebc10477f54dd549",
+      "at": "2026-10-30T10:32:46+08:00",
+      "type": "fix",
+      "subject": "fix: 自动更新子进程崩溃后无需重启即可继续",
+      "files": [
+        "app/cli/main.py",
+        "app/core/auto_update.py",
+        "app/web/api/data_status.py",
+        "app/web/main.py",
+        "docs/STATUS.md",
+        "docs/reports/116_AUTO_UPDATE_CRASH_RECOVERY_2026-10-30.md",
+        "docs/runbooks/ops-auto-update-retry.md",
+        "docs/runbooks/ops-knowledge-base.md",
+        "tests/regression/test_auto_update_controller.py",
+        "tests/regression/test_auto_update_scheduler.py",
+        "tests/regression/test_web_composition_root.py"
+      ]
+    },
+    {
+      "hash": "b190d0f272ad9129b88290c27ca9bdf695aa61e5",
+      "at": "2026-10-30T11:48:59+08:00",
+      "type": "fix",
+      "subject": "fix: 完成自动更新恢复并修复指标快照/价格重试/摘要 503",
+      "files": [
+        "app/core/data_quality.py",
+        "app/core/update.py",
+        "docs/STATUS.md",
+        "docs/evidence/evidence-price-repair-20261030.json",
+        "docs/evidence/evidence-share-capital-301677-20261030.json",
+        "docs/reports/116_AUTO_UPDATE_CRASH_RECOVERY_2026-10-30.md",
+        "docs/runbooks/ops-auto-update-retry.md",
+        "docs/runbooks/ops-knowledge-base.md",
+        "tests/regression/test_update_job_and_progress.py"
+      ]
+    },
+    {
+      "hash": "aa6b41eeb6a9904b3268316411ff3ac018f203b6",
+      "at": "2026-10-30T12:03:23+08:00",
+      "type": "fix",
+      "subject": "fix: 修正历史股本 0/0 进度并区分就绪与更新中状态",
+      "files": [
+        "app/core/capital.py",
+        "app/web/static/index.html",
+        "docs/STATUS.md",
+        "docs/reports/116_AUTO_UPDATE_CRASH_RECOVERY_2026-10-30.md",
+        "docs/runbooks/ops-auto-update-retry.md",
+        "docs/runbooks/ops-knowledge-base.md",
+        "frontend/src/App.vue",
+        "tests/regression/test_capital_history_domain.py"
+      ]
+    },
+    {
+      "hash": "4434a72acb5c0bcd5ae0909476a09d5ba019602e",
+      "at": "2026-11-12T23:52:16+08:00",
+      "type": "fix",
+      "subject": "fix: 适配器错误分类与熔断隔离（2026-11-12 日志复盘 §S20）",
+      "files": [
+        "app/core/adapters/akshare_adapter.py",
+        "app/core/adapters/baostock_adapter.py",
+        "app/core/adapters/base.py",
+        "app/core/adapters/cninfo_adapter.py",
+        "app/core/adapters/czb_mof_adapter.py",
+        "app/core/adapters/eastmoney_f10_adapter.py",
+        "app/core/adapters/manager.py",
+        "app/core/adapters/tencent_adapter.py",
+        "config/default.yaml",
+        "tests/regression/test_akshare_listing_metadata.py",
+        "tests/regression/test_business_overview_domain.py",
+        "tests/regression/test_fix20261112_adapter_manager.py",
+        "tests/regression/test_fix20261112_adapter_prices_listing.py",
+        "tests/regression/test_fix20261112_adapter_sources.py",
+        "tests/regression/test_funding_and_index_valuation_domain.py",
+        "tests/regression/test_redteam_adapter_truthfulness.py",
+        "tests/regression/test_tencent_adapter.py"
+      ]
+    },
+    {
+      "hash": "325ed50aae8f89c2eecc21dd412a38e6d443dc61",
+      "at": "2026-11-12T23:52:23+08:00",
+      "type": "fix",
+      "subject": "fix: 更新编排——除权窗口按股票、价格攒批写、retry 分类（2026-11-12 日志复盘 §P-PRICE/§C-RETRY）",
+      "files": [
+        "app/core/init.py",
+        "app/core/storage/duckdb_store.py",
+        "app/core/storage/schema.py",
+        "app/core/update.py",
+        "tests/regression/test_announcement_check.py",
+        "tests/regression/test_fix20261112_update_orchestration.py",
+        "tests/regression/test_fix20261112_update_price_batch.py",
+        "tests/regression/test_incremental_update_scope.py",
+        "tests/regression/test_storage_and_ingestion.py"
+      ]
+    },
+    {
+      "hash": "fdfa639a5e9c068356a223eb72daea74d9cf7876",
+      "at": "2026-11-12T23:52:30+08:00",
+      "type": "fix",
+      "subject": "fix: 发布门禁分级与 lineage 摘要形态判定（2026-11-12 日志复盘 §R13-R16/O-READY/D27）",
+      "files": [
+        "app/cli/main.py",
+        "app/core/data_maintenance.py",
+        "app/core/data_quality.py",
+        "app/core/indicators/calculator.py",
+        "app/core/job_status.py",
+        "app/web/api/data_status.py",
+        "app/web/main.py",
+        "tests/regression/test_data_quality_status.py",
+        "tests/regression/test_fix20261112_gate_contract.py",
+        "tests/regression/test_fix20261112_gate_lineage_hash.py",
+        "tests/regression/test_fix20261112_lead_data_maintenance.py",
+        "tests/regression/test_snapshot_atomicity.py",
+        "tests/regression/test_treasury_curve_domain.py"
+      ]
+    },
+    {
+      "hash": "58050ea61fb557e1ca8bb7c5cc6ffc6a5590fa7b",
+      "at": "2026-11-12T23:55:42+08:00",
+      "type": "fix",
+      "subject": "fix: 指标输入缺口也改为逐股排除，不再一票否决全量发布",
+      "files": [
+        "app/core/indicators/calculator.py",
+        "tests/regression/test_fix20261112_lead_publish_missing_inputs.py"
+      ]
+    },
+    {
+      "hash": "32a2e9d33e09100bee40b2254a656318b8511541",
+      "at": "2026-11-13T00:38:50+08:00",
+      "type": "fix",
+      "subject": "fix: 日节流标记按中国交易日归一（UTC/CN 零点边界导致凌晨重跑全量 universe）",
+      "files": [
+        "app/core/update.py",
+        "tests/regression/test_fix20261112_lead_refresh_marker_tz.py"
+      ]
+    },
+    {
+      "hash": "d7bf8406bddd87521aaad2982063cfc760dcaa64",
+      "at": "2026-11-13T01:00:53+08:00",
+      "type": "fix",
+      "subject": "fix: 详情页数据年龄按中国交易日计算（午夜后算出 -1 天）",
+      "files": [
+        "app/web/api/stock_detail.py",
+        "tests/regression/test_fix20261112_lead_refresh_marker_tz.py"
+      ]
+    },
+    {
+      "hash": "68e87ac8ae39da7ca175b5ea88179fda2d04f03a",
+      "at": "2026-11-13T01:24:34+08:00",
+      "type": "fix",
+      "subject": "fix: 重试路径尊重 error_kind，不再以 retry_exhausted 假名义进 missing",
+      "files": [
+        "app/core/update.py",
+        "tests/regression/test_fix20261112_lead_retry_settlement.py"
+      ]
+    },
+    {
+      "hash": "b87415d4b2ef65879cff2e91861a357742da971b",
+      "at": "2026-11-13T18:00:55+08:00",
+      "type": "fix",
+      "subject": "fix: /api/ready 不再假绿 + readiness 与发布门禁同阈值（2026-11-13 复审 P0）",
+      "files": [
+        "app/core/data_quality.py",
+        "app/web/api/data_status.py",
+        "app/web/main.py",
+        "tests/regression/test_data_quality_status.py",
+        "tests/regression/test_fix20261113_probe_ready.py"
+      ]
+    },
+    {
+      "hash": "67f71c6ee4e77237da618251f3fe5e0ebef9eba7",
+      "at": "2026-11-13T18:01:04+08:00",
+      "type": "fix",
+      "subject": "fix: 关闭 qfq 永久错配死角 + 攒批真正生效 + 公告 general 截断不再 partial",
+      "files": [
+        "app/core/adapters/baostock_adapter.py",
+        "app/core/adapters/manager.py",
+        "app/core/update.py",
+        "tests/regression/test_fix20261112_update_price_batch.py",
+        "tests/regression/test_fix20261113_pipeline_price_batch.py",
+        "tests/regression/test_fix20261113_pipeline_qfq_pending.py",
+        "tests/regression/test_fix20261113_pipeline_source_contract.py"
+      ]
+    },
+    {
+      "hash": "6a6ace13cf6309adfc66cf8139e9b49eed4586cd",
+      "at": "2026-11-13T18:01:11+08:00",
+      "type": "perf",
+      "subject": "perf: 统计域逐股指纹去掉全库 verified 计数（每轮全量重建 290s → 约 0）",
+      "files": [
+        "app/core/statistics.py",
+        "tests/regression/test_fix20261113_lead_statistics_fingerprint.py"
+      ]
+    },
+    {
+      "hash": "88268d78c8e6866c39248c2083ea8a001b6daf13",
+      "at": "2026-11-14T18:00:09+08:00",
+      "type": "fix",
+      "subject": "fix: 复核残留项第三轮（熔断中性/批量可疑空/qfq 滞后披露/股本链水位/小库阈值）",
+      "files": [
+        "app/core/adapters/manager.py",
+        "app/core/capital.py",
+        "app/core/data_quality.py",
+        "app/core/indicators/calculator.py",
+        "app/core/update.py",
+        "docs/STATUS.md",
+        "docs/reports/118_POST_FIX_REVIEW_AND_EFFICIENCY_2026-11-13.md",
+        "tests/regression/test_data_quality_status.py",
+        "tests/regression/test_fix20261112_gate_contract.py",
+        "tests/regression/test_fix20261113_adapter_degradation_manager.py",
+        "tests/regression/test_fix20261113_gate_smalllib_ratio.py",
+        "tests/regression/test_fix20261113_pipeline_lag_adapter_injection.py",
+        "tests/regression/test_fix20261113_pipeline_lag_capital.py",
+        "tests/regression/test_fix20261113_pipeline_lag_qfq.py",
+        "tests/regression/test_fix20261113_probe_ready.py",
+        "tests/regression/test_snapshot_atomicity.py"
+      ]
+    },
+    {
+      "hash": "d02219e07a25452dc965893b65bf0cdbd6dec432",
+      "at": "2026-11-14T18:55:08+08:00",
+      "type": "chore",
+      "subject": "chore: 删除公告步骤的重复写（写两次、后者覆盖前者）",
+      "files": [
+        "app/core/update.py"
+      ]
+    },
+    {
+      "hash": "2815102d696fd7bc7187ed77c40f6e595488fcd1",
+      "at": "2026-11-16T00:14:19+08:00",
+      "type": "fix",
+      "subject": "fix(supplement): 血缘摘要改用 sha256 并先归档后登记，修复全站指标被遮蔽（P0）",
+      "files": [
+        "app/core/supplement.py",
+        "docs/reports/124_LINEAGE_MASKING_P0_AND_AUDIT_FIXES_2026-11-15.md",
+        "scripts/repair_supplement_lineage.py",
+        "tests/regression/test_financial_sector_supplement.py"
+      ]
+    },
+    {
+      "hash": "981deb9651a6e2aaf00ffb6d2223d12531d5d16b",
+      "at": "2026-11-16T00:14:26+08:00",
+      "type": "fix",
+      "subject": "fix(s1): 测试包装器无条件清理临时目录，修复 C 盘 100GB+ 泄漏",
+      "files": [
+        "app/core/backup/manager.py",
+        "docs/reports/125_TEMP_LEAK_FIX_2026-11-15.md",
+        "scripts/cleanup_leaked_temp.ps1",
+        "scripts/s1-pytest.ps1"
+      ]
+    },
+    {
+      "hash": "d8ce286d916a2d67635f56d8c5f7f9d5fc41378f",
+      "at": "2026-11-16T00:14:26+08:00",
+      "type": "chore",
+      "subject": "chore(audit): 修正审计发现的文档/注释不一致（PDF 叙事、冷库 pending、quick_ratio、S1 数字、dividend_yield 量纲）",
+      "files": [
+        "app/core/adapters/cninfo_adapter.py",
+        "app/core/adapters/manager.py",
+        "app/core/screening/engine.py",
+        "app/web/api/screening.py",
+        "config/cold_archive.yaml",
+        "config/default.yaml",
+        "docs/STATUS.md",
+        "docs/reports/122_SECOND_ROUND_DATA_FIX_2026-11-15.md",
+        "scripts/cold_archive_split.py",
+        "tests/regression/test_quality_grading.py"
+      ]
+    },
+    {
+      "hash": "5a438b13c98001f9979ec7994b8db76c78b7ee5a",
+      "at": "2026-11-16T12:06:17+08:00",
+      "type": "fix",
+      "subject": "fix(core): 信任出口统一 / 市值单源 / H股市值接口 / 死配置 / 冷却路径（reports/126）",
+      "files": [
+        "app/cli/main.py",
+        "app/core/adapters/hk_price_adapter.py",
+        "app/core/ah_metrics.py",
+        "app/core/data_quality.py",
+        "app/core/dsl/parser.py",
+        "app/core/etf_fundamentals.py",
+        "app/core/hk_dividends.py",
+        "app/core/index_dashboard.py",
+        "app/core/indicators/calculator.py",
+        "app/core/industry_history.py",
+        "app/core/init.py",
+        "app/core/market_cap.py",
+        "app/core/missing_conditions.py",
+        "app/core/quality/asset_health.py",
+        "app/core/screening/defaults.py",
+        "app/core/screening/engine.py",
+        "app/core/storage/schema.py",
+        "app/core/supplement.py",
+        "app/core/update.py",
+        "app/web/api/data_status.py",
+        "app/web/api/screening.py",
+        "app/web/api/stock_detail.py",
+        "app/web/api/watchlist.py",
+        "config/default.yaml",
+        "docs/reports/126_CODE_LEVEL_FIXES_2026-11-16.md",
+        "frontend/src/types/index.ts",
+        "frontend/src/types/stock-detail.ts",
+        "scripts/backfill_share_capital_from_xdxr.py",
+        "scripts/refresh_ah_market_snapshot.py",
+        "scripts/retire_raw_archive_staging.py",
+        "scripts/s1-pytest.ps1",
+        "tests/regression/test_ah_market_snapshot_api.py",
+        "tests/regression/test_config_dead_keys.py",
+        "tests/regression/test_core_web_layering.py",
+        "tests/regression/test_data_status_lock_guard.py",
+        "tests/regression/test_manual_chain_scheduling.py",
+        "tests/regression/test_market_cap_single_source.py",
+        "tests/regression/test_screening_config_limits.py",
+        "tests/regression/test_trust_gate_unified.py"
+      ]
+    },
+    {
+      "hash": "3f91fbe6adaac91831c098d852c06b30c1a1fc2c",
+      "at": "2026-11-16T12:36:15+08:00",
+      "type": "fix",
+      "subject": "fix(s1): 启动清扫因哨兵精确匹配而空转，硬杀/断电遗留仍会累积（reports/127）",
+      "files": [
+        "docs/reports/125_TEMP_LEAK_FIX_2026-11-15.md",
+        "docs/reports/127_S1_STALE_SWEEP_FIX_2026-11-16.md",
+        "scripts/s1-pytest.ps1"
+      ]
+    },
+    {
+      "hash": "a66e6e51a0f5339fac42409e25a2d1a327b5ccb9",
+      "at": "2026-11-16T22:05:51+08:00",
+      "type": "fix",
+      "subject": "fix(docs): ROCE 分母口径更正——已动用资本 = 总资产 − 流动负债（reports/129）",
+      "files": [
+        "app/core/dsl/codegen.py",
+        "app/core/dsl/parser.py",
+        "docs/STATUS.md",
+        "docs/reports/128_ROCE_FEASIBILITY_AND_DESIGN_2026-11-16.md",
+        "docs/reports/129_ROCE_CORRECTED_DEFINITION_2026-11-16.md",
+        "docs/runbooks/ops-knowledge-base.md",
+        "tests/regression/test_dsl_parenthesis.py",
+        "tests/regression/test_screening_config_limits.py"
+      ]
+    },
+    {
+      "hash": "c15f8c22b0df17e7c192e748d1e52a3c587b0d0b",
+      "at": "2026-11-16T22:18:33+08:00",
+      "type": "fix",
+      "subject": "fix(core): 股本链尾对齐零偏离 + 打包配置同步 + 注释编号 + J7 隐藏分支测试（reports/127）",
+      "files": [
+        "app/core/ah_metrics.py",
+        "app/core/storage/schema.py",
+        "app/resources/config/default.yaml",
+        "app/web/api/screening.py",
+        "app/web/api/stock_detail.py",
+        "docs/reports/127_REMAINING_CODE_ITEMS_2026-11-16.md",
+        "scripts/align_share_capital_tail.py",
+        "tests/regression/test_quality_grading.py"
+      ]
+    },
+    {
+      "hash": "f6e9cd255d6a0434d5e69b2d4a952b9a57961208",
+      "at": "2026-11-17T10:33:55+08:00",
+      "type": "fix",
+      "subject": "fix(roce): 快照重发不再清空 roce_* 五列 + 自动更新接入 ROCE 重建（reports/131 §9）",
+      "files": [
+        "app/core/indicators/calculator.py",
+        "app/core/update.py",
+        "docs/reports/131_INVESTMENT_MASTERS_INDICATOR_SURVEY_2026-11-16.md",
+        "tests/regression/test_roce.py"
+      ]
+    },
+    {
+      "hash": "051e05c6e94f45896b802fe6858931ad8e1f0cf3",
+      "at": "2026-11-17T14:05:25+08:00",
+      "type": "fix",
+      "subject": "fix(core): 反返工护栏——时区单源 + 派生列守卫 + RG1–RG4 静态门禁（reports/133）",
+      "files": [
+        "app/core/adapters/czb_mof_adapter.py",
+        "app/core/adapters/index_valuation_adapter.py",
+        "app/core/financial_period.py",
+        "app/core/index_valuation.py",
+        "app/core/indicators/calculator.py",
+        "app/core/indicators/roce.py",
+        "app/core/init.py",
+        "app/core/treasury.py",
+        "app/web/static/index.html",
+        "frontend/src/utils/screening-format.ts",
+        "scripts/check_rework_guards.py",
+        "tests/regression/test_rework_guards.py",
+        "tests/regression/test_snapshot_derived_columns.py"
+      ]
+    },
+    {
+      "hash": "002458657e5d42f7a7589066f52ae18571055127",
+      "at": "2026-11-17T16:03:33+08:00",
+      "type": "fix",
+      "subject": "fix(data): reports/131 §9.2 八个 P0 + 两处静默假红（reports/135，并发会话产出）",
+      "files": [
+        "app/core/data_quality.py",
+        "app/core/financial_guards.py",
+        "app/core/indicators/calculator.py",
+        "app/core/indicators/extended.py",
+        "app/core/init.py",
+        "app/core/quality/asset_health.py",
+        "app/core/quality/null_reason_sweeper.py",
+        "app/core/quality/null_reasons.py",
+        "app/core/screening/field_units.py",
+        "app/core/storage/schema.py",
+        "app/core/supplement.py",
+        "app/core/update.py",
+        "app/resources/config/default.yaml",
+        "app/web/api/screening.py",
+        "app/web/api/stock_detail.py",
+        "config/default.yaml",
+        "docs/reports/135_P0_FIXES_AND_LINEAGE_REGRESSION_2026-11-17.md",
+        "frontend/src/types/data-quality.ts",
+        "frontend/src/utils/screening-format.ts",
+        "scripts/backfill_insurance_contract_liability.py",
+        "scripts/repair_insurance_contract_liability.py",
+        "scripts/repair_lineage_backfill_rows.py",
+        "scripts/restore_cashflow_from_backup.py",
+        "tests/regression/test_asset_health.py",
+        "tests/regression/test_cashflow_row_replacement.py",
+        "tests/regression/test_config_dead_keys.py",
+        "tests/regression/test_data_quality_status.py",
+        "tests/regression/test_indicator_ext.py",
+        "tests/regression/test_insurance_guard_wiring.py",
+        "tests/regression/test_manual_chain_scheduling.py",
+        "tests/regression/test_quality_grading.py",
+        "tests/regression/test_screening_api_regressions.py",
+        "tests/regression/test_snapshot_derived_columns.py",
+        "tests/regression/test_storage_and_ingestion.py",
+        "tests/regression/test_yoy_caliber_and_technical_coverage.py"
+      ]
+    },
+    {
+      "hash": "7611755e1652b23332de9a8241898da3ae51c729",
+      "at": "2026-11-17T17:14:38+08:00",
+      "type": "chore",
+      "subject": "chore(frontend): 删除 /design-preview 假数据样稿与 App.vue 死分支（reports/136 §5.2）",
+      "files": [
+        "app/web/static/index.html",
+        "frontend/src/App.vue",
+        "frontend/src/main.ts",
+        "frontend/src/views/ResearchWorkbenchPreviewPage.vue"
+      ]
+    },
+    {
+      "hash": "5bbbddc4d437e3fa3e153024a9a4b0f3bc8a7c30",
+      "at": "2026-11-17T18:55:52+08:00",
+      "type": "fix",
+      "subject": "fix(data): 科创板成交量按逐行硬证据修复（raw 1,636 行 + qfq 87,407 行）+ 主控工作流复盘",
+      "files": [
+        "docs/runbooks/agent-workflow-lessons.md",
+        "scripts/repair_star_volume_rows.py"
+      ]
+    },
+    {
+      "hash": "970475d56221d8f38cda6f4e17453366cddbd590",
+      "at": "2026-11-18T15:57:11+08:00",
+      "type": "fix",
+      "subject": "fix(ui): ROCE 收敛为 1 个筛选指标 + 股息率提示改成「单位迁移」+ 复合指标显示版本号",
+      "files": [
+        "app/core/dsl/registry.py",
+        "app/core/screening/engine.py",
+        "app/web/api/screening.py",
+        "app/web/static/index.html",
+        "frontend/src/components/DslIndicatorManager.vue",
+        "frontend/src/utils/screening-format.ts"
+      ]
+    },
+    {
+      "hash": "427e015e8aff5121e6e3261e5fe4b230d9e1cf5d",
+      "at": "2026-11-18T17:56:32+08:00",
+      "type": "fix",
+      "subject": "fix(bs-subjects): 取消推导累计折旧 + 合理性闸门 + 脏值清理脚本（reports/139 第二轮验收 P1）",
+      "files": [
+        "app/core/auto_update.py",
+        "app/core/storage/schema.py",
+        "docs/reports/139_INVESTMENT_INDICATOR_FIELD_AUDIT_2026-11-18.md",
+        "scripts/compute_stock_beta.py",
+        "scripts/fetch_balance_sheet_subjects.py",
+        "scripts/repair_bs_subjects_implausible.py"
+      ]
+    },
+    {
+      "hash": "447546fb6e436c9b1625bc63c025a4db7d5da228",
+      "at": "2026-11-18T18:13:57+08:00",
+      "type": "fix",
+      "subject": "fix(readiness,bs-subjects): 就绪自检去假绿 + 清理范围收窄到银行 + 补采列登记链 + 空值原因",
+      "files": [
+        "app/core/dsl/ast_nodes.py",
+        "app/core/quality/null_reason_sweeper.py",
+        "app/core/screening/engine.py",
+        "docs/reports/139_INVESTMENT_INDICATOR_FIELD_AUDIT_2026-11-18.md",
+        "docs/runbooks/ops-knowledge-base.md",
+        "scripts/check_indicator_readiness.py",
+        "scripts/repair_bs_subjects_implausible.py"
+      ]
+    },
+    {
+      "hash": "e151410464560f2ec0ea33c4a5737b23f9a1cab4",
+      "at": "2026-11-18T18:32:00+08:00",
+      "type": "fix",
+      "subject": "fix(readiness,docs): 原值<净值 改为按比例判定（<1% 记口径差 WARN）+ 终验三条更正",
+      "files": [
+        "docs/reports/139_INVESTMENT_INDICATOR_FIELD_AUDIT_2026-11-18.md",
+        "docs/runbooks/ops-knowledge-base.md",
+        "scripts/check_indicator_readiness.py"
+      ]
+    },
+    {
+      "hash": "c58d364ed90b4d8d043d00615370287ed6d214ce",
+      "at": "2026-11-18T19:29:01+08:00",
+      "type": "fix",
+      "subject": "fix(readiness): data_domains 分母改为「年报中有固定资产净值的行」，阈值 80%/50%",
+      "files": [
+        "scripts/check_indicator_readiness.py"
+      ]
+    },
+    {
+      "hash": "e09e3b81049929208edf3bb7c3275e813e5d278f",
+      "at": "2026-11-18T20:07:51+08:00",
+      "type": "fix",
+      "subject": "fix(null-reasons): 补采科目在季报的结构性 NULL 记 NOT_APPLICABLE（不再误记未调度）",
+      "files": [
+        "app/core/quality/null_reason_sweeper.py"
+      ]
+    },
+    {
+      "hash": "498c77e01bb2dfe237240dbfdd4fafb1d508aec9",
+      "at": "2026-11-18T20:36:25+08:00",
+      "type": "fix",
+      "subject": "fix(asset-reference): institution_holdings 不进零引用清单（已被 app/core/institution_holdings.py 读取）",
+      "files": [
+        "config/asset_reference.yaml"
+      ]
+    },
+    {
+      "hash": "e308911064815c8f1842007d384efd75df2e33f9",
+      "at": "2026-11-18T21:53:59+08:00",
+      "type": "fix",
+      "subject": "fix(audit): 终验 4 条反证收口——假 DDL 名、AA 利差补齐、勾稽口径改写、北交所限制登记",
+      "files": [
+        "app/core/storage/schema.py",
+        "docs/reports/139_INVESTMENT_INDICATOR_FIELD_AUDIT_2026-11-18.md",
+        "docs/runbooks/ops-knowledge-base.md",
+        "scripts/fetch_credit_spread_aa.py"
+      ]
+    },
+    {
+      "hash": "05079a408b2c461af2e7e3cd64b92fb3a8656e15",
+      "at": "2026-11-19T00:24:00+08:00",
+      "type": "fix",
+      "subject": "fix(test): .gitignore 把测试夹具整个吞掉四个月——4 个 sina 夹具入库",
+      "files": [
+        ".gitignore",
+        "tests/regression/fixtures/sina/sina_fzb_600519.json",
+        "tests/regression/fixtures/sina/sina_fzb_920000.json",
+        "tests/regression/fixtures/sina/sina_llb_600519.json",
+        "tests/regression/fixtures/sina/sina_lrb_600519.json",
+        "tests/regression/test_repo_integrity_guards.py"
+      ]
+    },
+    {
+      "hash": "55ebf44b2b0efb80638bdbd635181f288a4c0a9c",
+      "at": "2026-11-19T00:24:05+08:00",
+      "type": "fix",
+      "subject": "fix(guards): 新增 RG6–RG9 仓库完整性门禁（编号/supersede/真相源/测试资产）",
+      "files": [
+        "docs/evidence/repo-integrity-baseline.json",
+        "scripts/check_rework_guards.py",
+        "scripts/repo_integrity_guards.py",
+        "tests/regression/test_rework_guards.py"
+      ]
+    },
+    {
+      "hash": "4b25017abbdcca03c93ad8be66360dd69d6e3635",
+      "at": "2026-11-19T01:14:12+08:00",
+      "type": "chore",
+      "subject": "chore(scripts): 删除 11 个零引用一次性脚本（−1,587 行）+ 29 个孤儿字节码",
+      "files": [
+        ".gitignore",
+        "scripts/calibrate_source_rates.py",
+        "scripts/check_rework_guards.py",
+        "scripts/clean_exchange_gain_pollution.py",
+        "scripts/cleanup_csmar_redundant.py",
+        "scripts/export_data_package.py",
+        "scripts/fetch_credit_spread_aa.py",
+        "scripts/fetch_fixed_assets.py",
+        "scripts/fetch_fx_rates.py",
+        "scripts/fetch_hk_prices.py",
+        "scripts/fetch_report_dates_full.py",
+        "scripts/import_employee_history.py",
+        "scripts/refresh_ah_market_snapshot.py",
+        "scripts/repair_hk_dividend_fx_parse.py",
+        "scripts/repair_lineage_backfill_rows.py",
+        "scripts/repair_misdated_duplicates.py",
+        "scripts/repair_price_gaps.py",
+        "scripts/repair_prices.py",
+        "scripts/retire_raw_archive_staging.py",
+        "scripts/sample_external_truth.py"
+      ]
+    },
+    {
+      "hash": "e84614e11cf42bc34593b7add9cf101e12eb49b6",
+      "at": "2026-11-19T01:14:27+08:00",
+      "type": "fix",
+      "subject": "fix(frontend): 单位表死键 + 百分比渲染两处实现收敛为一处（reports/140 R2 漏报）",
+      "files": [
+        "frontend/src/utils/formatters.ts",
+        "frontend/src/utils/screening-format.ts",
+        "frontend/tests/screening-format.test.ts"
+      ]
+    },
+    {
+      "hash": "db0ba9e3333dd95a7ec6e71b072b7b345526dc8c",
+      "at": "2026-11-19T01:22:30+08:00",
+      "type": "fix",
+      "subject": "fix(guards): RG1 正则改 AST + 清零 53 处时区违规；RG2/RG4 去假绿",
+      "files": [
+        "app/cli/main.py",
+        "app/core/adapters/akshare_adapter.py",
+        "app/core/adapters/baostock_adapter.py",
+        "app/core/adapters/capital_history_adapter.py",
+        "app/core/adapters/cninfo_adapter.py",
+        "app/core/adapters/csrc_industry_adapter.py",
+        "app/core/adapters/eastmoney_f10_adapter.py",
+        "app/core/adapters/hk_price_adapter.py",
+        "app/core/adapters/ths_adapter.py",
+        "app/core/ah_metrics.py",
+        "app/core/backfill.py",
+        "app/core/capital.py",
+        "app/core/etf_fundamentals.py",
+        "app/core/etf_prices.py",
+        "app/core/etf_strategy.py",
+        "app/core/index_dashboard.py",
+        "app/core/index_valuation.py",
+        "app/core/indicators/calculator.py",
+        "app/core/init.py",
+        "app/core/statistics.py",
+        "app/core/supplement.py",
+        "app/core/update.py",
+        "app/web/api/research.py",
+        "app/web/api/stock_detail.py",
+        "app/web/main.py",
+        "tests/regression/test_rework_guards.py"
+      ]
+    },
+    {
+      "hash": "0a191cecddada55da34a55fbac589eaca4c9ae8b",
+      "at": "2026-11-19T01:23:48+08:00",
+      "type": "fix",
+      "subject": "fix(hooks): 钩子 now_ms 的八进制陷阱——它刚把主控自己的一次提交挡了下来",
+      "files": [
+        ".githooks/pre-commit",
+        "docs/STATUS.md",
+        "docs/reports/140_REWORK_ROOT_CAUSE_ROUND2_AND_ONBOARDING_2026-11-18.md"
+      ]
+    },
+    {
+      "hash": "088356a65e3a48533d5326402c4d3483e9decc7c",
+      "at": "2026-11-19T13:39:57+08:00",
+      "type": "fix",
+      "subject": "fix(cache): 修掉筛选就绪缓存的「假绿」——指纹看不见就地改动，stale 无上限",
+      "files": [
+        "app/core/data_quality.py",
+        "app/web/api/screening.py",
+        "tests/regression/test_screening_cache_freshness.py",
+        "tests/regression/test_screening_gate.py"
+      ]
+    },
+    {
+      "hash": "7b5cc3d97737a14f1bdacccdd5590562b0b424ad",
+      "at": "2026-11-19T13:40:17+08:00",
+      "type": "fix",
+      "subject": "fix(frontend): 前端首次认知成本评估——删死代码 616 行 + 百分比渲染 9 处收敛为 1 处",
+      "files": [
+        "app/web/static/index.html",
+        "frontend/src/components/EtfStrategyPanel.vue",
+        "frontend/src/components/FinancialTrendCard.vue",
+        "frontend/src/components/IndexValuationChart.vue",
+        "frontend/src/components/IndustryContributionBars.vue",
+        "frontend/src/components/ResearchStatisticsCard.vue",
+        "frontend/src/components/RuleConditionRow.vue",
+        "frontend/src/components/ScreeningRuleEditor.vue",
+        "frontend/src/components/TreasuryComparisonCard.vue",
+        "frontend/src/types/screening.ts",
+        "frontend/src/utils/formatters.ts",
+        "frontend/src/utils/screening-format.ts",
+        "frontend/src/views/DataStatusPage.vue",
+        "frontend/src/views/IndexDetailPage.vue",
+        "frontend/src/views/IndexPage.vue",
+        "frontend/src/views/ScreeningPage.vue",
+        "frontend/tests/component/screening-run-flow.test.ts",
+        "frontend/tests/percent-render-single-source.test.ts"
+      ]
+    },
+    {
+      "hash": "f55ed17631ada33c9118e3e1b470929eae1a6b52",
+      "at": "2026-11-19T13:55:23+08:00",
+      "type": "fix",
+      "subject": "fix(frontend): 排名口径 props 改为可选，缺省不渲染下拉",
+      "files": [
+        "app/web/static/index.html",
+        "frontend/src/components/RuleConditionRow.vue",
+        "frontend/src/components/ScreeningRuleEditor.vue"
+      ]
+    },
+    {
+      "hash": "6cb5d6509e075e741677c1e4fdaf42108bdb4fa2",
+      "at": "2026-11-19T14:15:29+08:00",
+      "type": "fix",
+      "subject": "fix(ui): 复合指标标签改中文优先 + 补齐 11 个字段中文名 + 过耦合审计（reports/143）",
+      "files": [
+        "app/web/api/screening.py",
+        "app/web/static/index.html",
+        "docs/STATUS.md",
+        "docs/reports/143_INDICATOR_LABEL_AND_COUPLING_AUDIT_2026-11-16.md",
+        "docs/runbooks/ops-knowledge-base.md",
+        "frontend/src/utils/screening-format.ts",
+        "frontend/src/views/ScreeningPage.vue",
+        "tests/regression/test_screening_rank_mode.py"
+      ]
+    },
+    {
+      "hash": "3726e5f04154255ea56e1a51bd88679f0899f27c",
+      "at": "2026-11-19T14:16:32+08:00",
+      "type": "fix",
+      "subject": "fix(quality): 恢复 docstring 里 reports/136 的显式追溯（两个 agent 租约重叠导致的冲突）",
+      "files": [
+        "app/core/quality/null_reason_sweeper.py"
+      ]
+    },
+    {
+      "hash": "6fe7ed3d993dd180212c499326a4c1ee8dd88280",
+      "at": "2026-11-19T14:41:05+08:00",
+      "type": "fix",
+      "subject": "fix(cache): stale 硬上限存在绕过口——payload 缺 updated_at 时整块年龄闸门被跳过",
+      "files": [
+        "app/core/data_quality.py",
+        "tests/regression/test_screening_cache_freshness.py"
+      ]
+    },
+    {
+      "hash": "f6d043d665c4639035ca4706055e1643106b14cf",
+      "at": "2026-11-19T14:41:14+08:00",
+      "type": "fix",
+      "subject": "fix(ui): 补 4 个参数化基名的中文名 + 加「指标名必须含中文」守卫测试",
+      "files": [
+        "app/web/static/index.html",
+        "frontend/src/utils/screening-format.ts",
+        "tests/regression/test_indicator_label_coverage.py"
+      ]
+    },
+    {
+      "hash": "afd2ed68195d62bf8500244f3f17f03877295780",
+      "at": "2026-11-19T14:41:38+08:00",
+      "type": "fix",
+      "subject": "fix(guards): RG6 只认键不认值 = 一行空键就能永久豁免；RG9 丢掉「忘提交」信号",
+      "files": [
+        "scripts/repo_integrity_guards.py",
+        "tests/regression/test_repo_integrity_guards.py"
+      ]
+    },
+    {
+      "hash": "ac36ab9abc1294f2b65be49c6959ed2492ac2c9c",
+      "at": "2026-11-19T14:42:22+08:00",
+      "type": "fix",
+      "subject": "fix(ui): 「不可用指标」里废弃字段不再显示「覆盖率未知」",
+      "files": [
+        "app/web/static/index.html",
+        "frontend/src/views/ScreeningPage.vue"
+      ]
+    },
+    {
+      "hash": "41181e1390d7c7ed38a22d0148b4770121bd50e3",
+      "at": "2026-11-19T14:50:28+08:00",
+      "type": "fix",
+      "subject": "fix(ui): 按 agent 审查结论补齐中文名与守卫盲区（reports/143 §11–§12）",
+      "files": [
+        "app/web/static/index.html",
+        "docs/reports/143_INDICATOR_LABEL_AND_COUPLING_AUDIT_2026-11-16.md",
+        "docs/runbooks/ops-knowledge-base.md",
+        "frontend/src/components/DslIndicatorManager.vue",
+        "frontend/src/components/RuleConditionRow.vue",
+        "frontend/src/components/ScreeningResultsPanel.vue",
+        "frontend/src/helpers/screening-quality.ts",
+        "frontend/src/utils/screening-format.ts",
+        "frontend/src/views/ScreeningPage.vue",
+        "tests/regression/test_indicator_label_coverage.py"
+      ]
+    },
+    {
+      "hash": "e331b7a44f60b6db20f3fe0163225bd6dd9357c9",
+      "at": "2026-11-19T15:00:31+08:00",
+      "type": "fix",
+      "subject": "fix(preflight): 已在私有 worktree 内时不该再 BLOCK（执行器自相矛盾）",
+      "files": [
+        "scripts/session_preflight.py",
+        "tests/regression/test_session_preflight.py"
+      ]
+    },
+    {
+      "hash": "ca7c6dc2442ef1bc62d69aa2fbf86f886ad9ee03",
+      "at": "2026-11-19T15:02:45+08:00",
+      "type": "fix",
+      "subject": "fix(screening): 扩展指标覆盖率门禁改按「每个字段自己的最近达标期」（reports/145）",
+      "files": [
+        "app/web/api/screening.py",
+        "app/web/static/index.html",
+        "docs/reports/145_EXTENDED_COVERAGE_BASIS_PERIOD_2026-11-16.md",
+        "frontend/src/types/screening.ts",
+        "frontend/src/views/ScreeningPage.vue",
+        "tests/regression/test_extended_coverage_fallback.py"
+      ]
+    },
+    {
+      "hash": "3fa137d13ecd62eea07a34bc953add071c4b2024",
+      "at": "2026-11-19T15:26:44+08:00",
+      "type": "fix",
+      "subject": "fix(data): 修报告期错记 44.9 万行的根因与守卫 + roce_eligible 不再留 NULL（reports/146）",
+      "files": [
+        "app/core/indicators/roce.py",
+        "app/core/supplement.py",
+        "docs/reports/146_REPORT_DATE_AND_DATA_DEFECTS_2026-11-16.md",
+        "docs/runbooks/ops-knowledge-base.md",
+        "scripts/repair_nonstandard_report_dates.py",
+        "tests/regression/test_report_date_repair.py",
+        "tests/regression/test_roce.py"
+      ]
+    },
+    {
+      "hash": "a5c4390bae99a1fff19932205ee55a9e57f00898",
+      "at": "2026-11-19T15:36:51+08:00",
+      "type": "fix",
+      "subject": "fix(cache): 补齐指纹的 4 个盲区 + 让\"降级\"可见（不再静默退回 count-only）",
+      "files": [
+        "app/core/data_quality.py",
+        "tests/regression/test_screening_fingerprint_blind_spots.py"
+      ]
+    },
+    {
+      "hash": "33c049d54500466f7e4828202dd656d55a593f82",
+      "at": "2026-11-19T15:37:02+08:00",
+      "type": "fix",
+      "subject": "fix(guards): RG3 改双向（前端死键）+ RG10 补反向用例 + 钩子文案对齐 RG1–RG10",
+      "files": [
+        ".githooks/pre-commit",
+        "scripts/check_rework_guards.py",
+        "tests/regression/test_rework_guards.py"
+      ]
+    },
+    {
+      "hash": "fedcd776748497205286f5cea1f23e740723946b",
+      "at": "2026-11-19T15:38:55+08:00",
+      "type": "fix",
+      "subject": "fix(data): 修员工数报告期错记 + 回填 declare_date；系统排查残留（reports/146 §9–§10）",
+      "files": [
+        "app/core/report_periods.py",
+        "docs/reports/146_REPORT_DATE_AND_DATA_DEFECTS_2026-11-16.md",
+        "scripts/repair_data_defects.py",
+        "tests/regression/test_data_defect_repairs.py"
+      ]
+    },
+    {
+      "hash": "cc6e300ac619e7abb84a9bb3947123b4c3e6e28d",
+      "at": "2026-11-19T17:49:32+08:00",
+      "type": "fix",
+      "subject": "fix(ui): 条件行英文字段名 + 「不可用指标」清不空（reports/148）",
+      "files": [
+        "app/core/storage/update_lock.py",
+        "app/web/api/screening.py",
+        "app/web/static/index.html",
+        "docs/reports/148_FIELD_NAME_I18N_AND_UNAVAILABLE_LIST_2026-11-16.md",
+        "docs/runbooks/ops-knowledge-base.md",
+        "frontend/src/components/DslIndicatorManager.vue",
+        "frontend/src/components/RuleConditionRow.vue",
+        "frontend/src/components/ScreeningResultsPanel.vue",
+        "frontend/src/utils/screening-format.ts",
+        "frontend/src/views/DataStatusPage.vue",
+        "frontend/src/views/ScreeningPage.vue",
+        "frontend/tests/component/screening-persist-flow.test.ts",
+        "frontend/tests/field-label-fallback.test.ts"
+      ]
+    },
+    {
+      "hash": "e199fb1d9aea869d0c8f1e27dd9e2e1e2e676622",
+      "at": "2026-11-19T19:36:09+08:00",
+      "type": "fix",
+      "subject": "fix(storage): 修 mini 事故——两个互补的上下文管理器错误把整条写入链打挂",
+      "files": [
+        "app/core/storage/update_lock.py",
+        "tests/regression/test_contextmanager_contract.py"
+      ]
+    },
+    {
+      "hash": "8ae56ac11a43cc6eb82350f3aab544a11865ff3d",
+      "at": "2026-11-19T20:17:08+08:00",
+      "type": "perf",
+      "subject": "perf(test): 每个测试重建 schema 改成\"复制一次模板\"——setup 降 95%，全量约省 5 分钟",
+      "files": [
+        "tests/conftest.py",
+        "tests/regression/test_schema_template_fixture.py",
+        "tests/support/schema_template.py"
+      ]
+    },
+    {
+      "hash": "f9a41d3bc3e35413c2ae3e0c393b42759a883a22",
+      "at": "2026-11-19T20:17:23+08:00",
+      "type": "chore",
+      "subject": "chore(s1): 把 --durations=30 内建进全量回归——历时问题以后不用再靠猜",
+      "files": [
+        "scripts/s1-pytest.ps1"
+      ]
+    },
+    {
+      "hash": "68f343463545388db93233f240bf37274f3038f8",
+      "at": "2026-11-20T09:40:50+08:00",
+      "type": "fix",
+      "subject": "fix(storage): transaction() 是第二条写路径却没推进 content_epoch——假绿从这个口子回来了",
+      "files": [
+        "app/core/storage/duckdb_store.py",
+        "tests/regression/test_screening_fingerprint_blind_spots.py"
+      ]
+    },
+    {
+      "hash": "6dc6883ca09556b0557d2dcdb00f4b469b056b64",
+      "at": "2026-11-20T11:43:04+08:00",
+      "type": "fix",
+      "subject": "fix(ops): 临时目录泄漏到根上——建根与删根放进同一个 finally，并提前在 5/15 GB 拦",
+      "files": [
+        "AGENTS.md",
+        "docs/reports/149_TEMP_DISK_LEAK_AND_HYGIENE_2026-11-20.md",
+        "scripts/cleanup_leaked_temp.ps1",
+        "scripts/s1-pytest.ps1",
+        "scripts/scoped_pytest.py",
+        "scripts/session_preflight.py",
+        "scripts/temp_hygiene.py",
+        "tests/regression/test_temp_hygiene.py"
+      ]
+    },
+    {
+      "hash": "f0560eab6c490fdc3718f9c0cc00afbccfb7c758",
+      "at": "2026-11-20T14:00:36+08:00",
+      "type": "fix",
+      "subject": "fix: 修用户实测的 4 个问题（搜索/自选英文+空白/筛选排序/无法筛选）+ 播种核账收尾",
+      "files": [
+        "app/core/screening/engine.py",
+        "app/web/api/stock_detail.py",
+        "app/web/static/index.html",
+        "frontend/src/components/RuleConditionRow.vue",
+        "frontend/src/components/ScreeningResultsPanel.vue",
+        "frontend/src/components/ScreeningRuleEditor.vue",
+        "frontend/src/views/ScreeningPage.vue",
+        "frontend/src/views/WatchlistPage.vue",
+        "frontend/tests/component/screening-rank-mode-compat.test.ts",
+        "frontend/tests/component/screening-results-sort.test.ts",
+        "frontend/tests/component/screening-standing-conditions.test.ts",
+        "frontend/tests/component/screening-strict-warning.test.ts",
+        "frontend/tests/component/watchlist-flow.test.ts",
+        "tests/regression/test_announcement_check.py",
+        "tests/regression/test_archive_crosscheck.py",
+        "tests/regression/test_auto_update_scheduler.py",
+        "tests/regression/test_financial_sector_supplement.py",
+        "tests/regression/test_indicator_price_domain.py",
+        "tests/regression/test_insurance_guard_wiring.py",
+        "tests/regression/test_manual_overrides.py",
+        "tests/regression/test_publish_missing_inputs.py",
+        "tests/regression/test_quarantine_column_drift.py",
+        "tests/regression/test_retry_persistence.py",
+        "tests/regression/test_screening_engine_regressions.py",
+        "tests/regression/test_screening_performance.py",
+        "tests/regression/test_screening_strict_derived_exemption.py",
+        "tests/regression/test_sector_predicate.py",
+        "tests/regression/test_seed_factory.py",
+        "tests/regression/test_seed_sqlite_factory.py",
+        "tests/regression/test_stock_search.py",
+        "tests/regression/test_trust_gate_unified.py",
+        "tests/regression/test_update_orchestration.py",
+        "tests/support/seed.py",
+        "tests/support/seed_sqlite.py"
+      ]
+    },
+    {
+      "hash": "bbf95e8cdb773e6b2f9c2f732170b771eb2052e1",
+      "at": "2026-11-20T16:54:04+08:00",
+      "type": "fix",
+      "subject": "fix: 修用户实测的\"筛选被拦死\"与\"自选全空\"——两个都是上一轮改动放大的真缺陷",
+      "files": [
+        "app/core/data_quality.py",
+        "app/web/api/screening.py",
+        "app/web/api/watchlist.py",
+        "app/web/static/index.html",
+        "frontend/src/components/ScreeningResultsPanel.vue",
+        "frontend/src/composables/useScreeningColumns.ts",
+        "frontend/src/helpers/api-error.ts",
+        "frontend/src/types/data-quality.ts",
+        "frontend/src/types/screening.ts",
+        "frontend/src/views/ScreeningPage.vue",
+        "frontend/src/views/WatchlistPage.vue",
+        "frontend/tests/api-error.test.ts",
+        "frontend/tests/component/screening-columns-roundtrip.test.ts",
+        "frontend/tests/component/screening-draft-composable.test.ts",
+        "frontend/tests/component/screening-persist-flow.test.ts",
+        "frontend/tests/component/screening-results-sort.test.ts",
+        "frontend/tests/component/screening-run-flow.test.ts",
+        "frontend/tests/component/screening-run-state.test.ts",
+        "frontend/tests/component/screening-strict-warning.test.ts",
+        "frontend/tests/component/watchlist-flow.test.ts",
+        "frontend/tests/data-quality.test.ts",
+        "tests/regression/test_screening_readiness_severity.py",
+        "tests/regression/test_watchlist_duckdb_degradation.py"
+      ]
+    },
+    {
+      "hash": "15a31e70177570c147e9901306d883dd44ef54ad",
+      "at": "2026-11-20T17:35:54+08:00",
+      "type": "fix",
+      "subject": "fix: 8 个用户实测问题——更新窗口解耦 / 筛选 0.9s / 切页保状态 / 自选列可拖动 / 结果列补指标 / 测试提速",
+      "files": [
+        "app/core/data_quality.py",
+        "app/core/storage/read_cache.py",
+        "app/web/api/blacklist.py",
+        "app/web/api/screening.py",
+        "app/web/api/stock_detail.py",
+        "app/web/static/index.html",
+        "frontend/src/components/ScreeningResultsPanel.vue",
+        "frontend/src/composables/useScreeningColumns.ts",
+        "frontend/src/composables/useScreeningDraft.ts",
+        "frontend/src/composables/useWatchlistColumns.ts",
+        "frontend/src/stores/screening-session.ts",
+        "frontend/src/views/ScreeningPage.vue",
+        "frontend/src/views/WatchlistPage.vue",
+        "frontend/tests/component/screening-columns-roundtrip.test.ts",
+        "frontend/tests/component/screening-draft-composable.test.ts",
+        "frontend/tests/component/screening-page-state.test.ts",
+        "frontend/tests/component/screening-rank-mode-compat.test.ts",
+        "frontend/tests/component/screening-results-column-migration.test.ts",
+        "frontend/tests/component/screening-run-flow.test.ts",
+        "frontend/tests/component/screening-standing-conditions.test.ts",
+        "frontend/tests/component/watchlist-column-drag.test.ts",
+        "frontend/tests/component/watchlist-flow.test.ts",
+        "frontend/tests/watchlist-columns.test.ts",
+        "tests/conftest.py",
+        "tests/regression/test_read_cache_decoupling.py",
+        "tests/regression/test_screening_cache_freshness.py"
+      ]
+    },
+    {
+      "hash": "d320ab487d8d014e2a7cf5379f4b35283c21f0c6",
+      "at": "2026-11-20T17:43:09+08:00",
+      "type": "revert",
+      "subject": "revert: 撤掉未经许可的 ROCE 逐年序列实现与文档口径改动",
+      "files": [
+        "app/web/api/stock_detail.py",
+        "docs/reports/150_INDICATOR_KEEP_LIST_2026-11-16.md",
+        "frontend/src/views/StockDetailPage.vue"
+      ]
+    },
+    {
+      "hash": "60544280ac8835437e538772ae645af9cd21c993",
+      "at": "2026-11-20T18:09:19+08:00",
+      "type": "perf",
+      "subject": "perf: 只读连接复用（测试 −21% 墙钟）+ 修 qfq 滞后口径 + 价格流水线补满",
+      "files": [
+        "app/core/storage/duckdb_store.py",
+        "app/core/update.py",
+        "app/core/update_parts/prices_step.py",
+        "tests/regression/test_duckdb_read_connection_cache.py",
+        "tests/regression/test_qfq_lag_disclosure.py"
+      ]
+    },
+    {
+      "hash": "381c0c0ddc1ef1aa11ae2665f7c7e109dc78f085",
+      "at": "2026-11-20T18:22:09+08:00",
+      "type": "perf",
+      "subject": "perf(update): 价格选股改为\"候选+裁决\"——同交易日后续轮 5571 → 0~1 只；+ 筛选 run 只读回退",
+      "files": [
+        "frontend/src/helpers/api-error.ts"
+      ]
+    },
+    {
+      "hash": "0b9a1d72dc3431b8d91dd27f34774473130df0b4",
+      "at": "2026-11-20T18:41:30+08:00",
+      "type": "perf",
+      "subject": "perf(update): 重做价格选股裁决——同交易日后续轮 5571 → 0~1 只（上一版被我误 reset 冲掉）",
+      "files": [
+        "app/core/update.py",
+        "app/core/update_parts/prices_step.py",
+        "config/default.yaml",
+        "tests/regression/test_qfq_source_lag_scope.py"
+      ]
+    },
+    {
+      "hash": "15886af9975934a8fcb514e077aaeeda06e6c9ca",
+      "at": "2026-11-20T18:52:50+08:00",
+      "type": "fix",
+      "subject": "fix: 补回 screening run 只读回退（重做）+ update.py 降到棘轮内（5297 → 5154）",
+      "files": [
+        "app/core/update.py",
+        "app/core/update_parts/prices_step.py",
+        "app/web/api/screening.py",
+        "tests/regression/test_read_cache_decoupling.py",
+        "tests/regression/test_update_prices_step_delegate.py"
+      ]
+    },
+    {
+      "hash": "ef14eff5d34eba57cd843e2d6c713db1e6abc9db",
+      "at": "2026-11-20T19:30:00+08:00",
+      "type": "fix",
+      "subject": "fix(ops): 临时目录清扫器删不掉只读文件（看起来跑了，其实一个没删）",
+      "files": [
+        "scripts/temp_hygiene.py"
+      ]
+    },
+    {
+      "hash": "30904fd819b2ffe64c57a6ef60e9d2f8518af01e",
+      "at": "2026-11-20T20:04:49+08:00",
+      "type": "fix",
+      "subject": "fix: 让筛选在更新期间**真能跑**（快照兜底）+ 修好\"点一次运行就把结果清了\"",
+      "files": [
+        "app/core/storage/screening_snapshot.py",
+        "app/core/update.py",
+        "app/web/api/screening.py",
+        "app/web/main.py",
+        "frontend/src/composables/useStockDetailCache.ts",
+        "frontend/src/composables/useStockDetailLoad.ts",
+        "frontend/src/stores/screening-session.ts",
+        "frontend/src/views/ScreeningPage.vue",
+        "frontend/src/views/StockDetailPage.vue",
+        "frontend/tests/component/screening-keep-results.test.ts",
+        "frontend/tests/component/screening-real-route.test.ts",
+        "frontend/tests/component/screening-session-persist.test.ts",
+        "frontend/tests/component/stock-detail-cache.test.ts",
+        "tests/regression/test_read_cache_decoupling.py",
+        "tests/regression/test_screening_snapshot_fallback.py"
+      ]
+    },
+    {
+      "hash": "4795d38fa9d267101bf2235284fc63d569384f2d",
+      "at": "2026-11-20T20:14:22+08:00",
+      "type": "fix",
+      "subject": "fix: 列迁移真正送到界面（用用户真实草稿验证）+ 修僵尸锁/活属主误结算",
+      "files": [
+        "app/core/storage/update_lock.py",
+        "app/core/update.py",
+        "app/web/main.py",
+        "app/web/static/index.html",
+        "frontend/src/composables/useScreeningColumns.ts",
+        "frontend/src/composables/useScreeningDraft.ts",
+        "frontend/src/composables/useScreeningRules.ts",
+        "frontend/tests/component/screening-columns-auto.test.ts",
+        "frontend/tests/component/screening-columns-user-visible.test.ts",
+        "tests/regression/test_update_lock_reclaim.py"
+      ]
+    },
+    {
+      "hash": "b46465b8315d8171e28e185a4ac6ac22a836fe19",
+      "at": "2026-11-20T22:50:16+08:00",
+      "type": "fix",
+      "subject": "fix: 补掉增量 5 类漏算 + 修掉让每轮更新猝死的 DuckDB 索引损坏",
+      "files": [
+        "app/core/business.py",
+        "app/core/storage/duckdb_store.py",
+        "app/core/update_parts/flow.py",
+        "app/core/update_parts/indicator_scope.py",
+        "app/resources/config/default.yaml",
+        "config/default.yaml",
+        "tests/regression/test_business_overview_index_heal.py",
+        "tests/regression/test_indicator_incremental_scope.py",
+        "tests/regression/test_update_job_and_progress.py"
+      ]
+    },
+    {
+      "hash": "3d8db533c6bc892a54d5ac826fa8655e91e1ef43",
+      "at": "2026-11-21T00:16:19+08:00",
+      "type": "fix",
+      "subject": "fix(update): 补齐最后 2 类增量漏算（股本链 / 外部改价）—— 12 场景 mismatches=0",
+      "files": [
+        "app/core/update_parts/flow.py",
+        "app/core/update_parts/indicator_scope.py",
+        "tests/regression/test_indicator_incremental_scope.py"
+      ]
+    },
+    {
+      "hash": "8faa4d634847f7464aa193d4b5fbba2d52a7eaa6",
+      "at": "2026-11-21T11:18:54+08:00",
+      "type": "perf",
+      "subject": "perf(storage): 删掉全部 30 个二级索引（DuckDB 根本不选它们，纯负担）+ 筛选再快 4.3 倍 + 补 2 处指纹盲区 + 放宽新鲜度判据",
+      "files": [
+        "agents/zs-05-lynch-shiyou.md",
+        "agents/zs-05-lynch-zijin.md",
+        "app/core/data_quality.py",
+        "app/core/screening/engine.py",
+        "app/core/storage/read_cache.py",
+        "app/core/storage/schema.py",
+        "app/core/update_parts/flow.py",
+        "app/core/update_parts/indicator_scope.py",
+        "tests/regression/test_business_overview_index_heal.py",
+        "tests/regression/test_indicator_incremental_scope.py",
+        "tests/regression/test_minimum_data_readiness.py",
+        "tests/regression/test_schema_secondary_index_removal.py",
+        "tests/regression/test_schema_template_fixture.py",
+        "tests/regression/test_screening_probe_cache.py"
+      ]
+    },
+    {
+      "hash": "e06e859bcb43e05e8d7800775d1a79f8f247f980",
+      "at": "2026-11-21T11:55:31+08:00",
+      "type": "fix",
+      "subject": "fix: 独立审查证伪后修掉 8 个真缺陷（缓存假绿 / 迁移不重试 / 新鲜度参数错位 / 3 处漏算 / 2 条回归）",
+      "files": [
+        "app/core/business.py",
+        "app/core/data_quality.py",
+        "app/core/screening/engine.py",
+        "app/core/storage/duckdb_store.py",
+        "app/core/storage/read_cache.py",
+        "app/core/storage/schema.py",
+        "app/core/update_parts/flow.py",
+        "app/core/update_parts/indicator_scope.py",
+        "app/resources/config/default.yaml",
+        "config/default.yaml",
+        "scripts/repair_share_capital_history_index.py",
+        "tests/regression/test_business_overview_index_heal.py",
+        "tests/regression/test_csmar_phase_b_domains.py",
+        "tests/regression/test_indicator_incremental_scope.py",
+        "tests/regression/test_minimum_data_readiness.py",
+        "tests/regression/test_schema_secondary_index_removal.py",
+        "tests/regression/test_schema_template_fixture.py",
+        "tests/regression/test_screening_probe_cache.py",
+        "tests/regression/test_update_job_and_progress.py"
+      ]
+    },
+    {
+      "hash": "84cb048d3f040058bb36c2ced12e835cb4edc57d",
+      "at": "2026-11-22T01:46:45+08:00",
+      "type": "fix",
+      "subject": "fix: 修掉 4 个让更新\"永远 partial\"的假告警 + 伪代码永久重试",
+      "files": [
+        "app/core/etf_prices.py",
+        "app/core/job_status.py",
+        "app/core/treasury.py",
+        "app/core/update_parts/retry_tasks.py",
+        "tests/regression/test_etf_pseudo_code_retry.py",
+        "tests/regression/test_job_status_deferred.py"
+      ]
+    },
+    {
+      "hash": "fc92ccc0739f0578fbc7c744c7f62d26b8dd184f",
+      "at": "2026-11-22T11:12:49+08:00",
+      "type": "fix",
+      "subject": "fix(ui): 更新结束后别再说\"正在更新数据\"；跳过/顺延一律显示绿色（截图实证）",
+      "files": [
+        "app/web/static/index.html",
+        "frontend/src/helpers/auto-update-progress.ts",
+        "frontend/src/views/DataStatusPage.vue",
+        "frontend/tests/component/data-status-flow.test.ts"
+      ]
+    },
+    {
+      "hash": "dc3c9237aaf9c645bd69cdad8c32a3dfe211252e",
+      "at": "2026-11-22T11:58:41+08:00",
+      "type": "perf",
+      "subject": "perf(price): 源侧\"永远没有这只股票\"的行情不再每轮重抓（002122 白烧 10 秒/轮）",
+      "files": [
+        "app/core/update_parts/prices_step.py",
+        "tests/regression/test_price_source_empty_cache.py"
+      ]
+    },
+    {
+      "hash": "b7e888a54267f4ff214f0bb72cfe05621f6bfb42",
+      "at": "2026-11-22T12:04:18+08:00",
+      "type": "revert",
+      "subject": "Revert \"perf(price): 源侧\"永远没有这只股票\"的行情不再每轮重抓（002122 白烧 10 秒/轮）\"",
+      "files": [
+        "app/core/update_parts/prices_step.py",
+        "tests/regression/test_price_source_empty_cache.py"
+      ]
+    },
+    {
+      "hash": "44ee30f08b788cb515cde66e6931a110ae0b39f3",
+      "at": "2026-11-22T15:29:35+08:00",
+      "type": "fix",
+      "subject": "fix(screening): 规则\"跑过一次就永远删不掉\" + 改条件自动堆 v1/v2/v3",
+      "files": [
+        "app/web/api/screening.py",
+        "app/web/static/index.html",
+        "docs/runbooks/user-first-use.md",
+        "frontend/src/composables/useScreeningRules.ts",
+        "frontend/src/helpers/api-error.ts",
+        "frontend/src/views/ScreeningPage.vue",
+        "frontend/tests/api-error.test.ts",
+        "frontend/tests/component/screening-rank-mode-compat.test.ts",
+        "frontend/tests/component/screening-rule-save-semantics.test.ts",
+        "frontend/tests/component/screening-run-flow.test.ts",
+        "tests/regression/test_screening_rule_lifecycle.py"
+      ]
+    },
+    {
+      "hash": "25db91a9a58b824f76af030d5c308aa3a0c44e95",
+      "at": "2026-11-22T20:49:34+08:00",
+      "type": "fix",
+      "subject": "fix(update): 补采步骤失败必须留 traceback（原来只记一句字符串，无从定位）",
+      "files": [
+        "app/core/update.py"
+      ]
+    },
+    {
+      "hash": "767074712c90a5fd814d9107559796a05308a34c",
+      "at": "2026-11-22T21:02:26+08:00",
+      "type": "fix",
+      "subject": "fix(supplement): 补采 lineage 用了未解析的 periods(None) → 三个数据集一到期就全崩",
+      "files": [
+        "app/core/supplement.py",
+        "app/core/update.py",
+        "tests/regression/test_supplement_default_periods.py"
+      ]
+    },
+    {
+      "hash": "89177f5430ae649fe2e3a1ed0a2bee0b7fc58bb2",
+      "at": "2026-11-23T11:07:35+08:00",
+      "type": "fix",
+      "subject": "fix(watchlist): 同一分组重复「保存到自选」改为可选替换 + 新增「删除整个自选分组」",
+      "files": [
+        "app/web/api/screening.py",
+        "app/web/api/watchlist.py",
+        "app/web/static/index.html",
+        "frontend/src/components/ScreeningResultsPanel.vue",
+        "frontend/src/types/screening.ts",
+        "frontend/src/views/WatchlistPage.vue",
+        "frontend/tests/component/screening-watchlist-replace.test.ts",
+        "frontend/tests/component/watchlist-delete-group.test.ts",
+        "tests/regression/test_watchlist_group_replace.py"
+      ]
+    },
+    {
+      "hash": "93090f1c9f45bceef2c66d42c03bee2aec2f64db",
+      "at": "2026-11-23T11:16:08+08:00",
+      "type": "fix",
+      "subject": "fix(ui): 自选分组的「删除」按钮不再压在分组名上——改角落小按钮、悬停才出现",
+      "files": [
+        "app/web/static/index.html",
+        "frontend/src/views/WatchlistPage.vue",
+        "frontend/tests/component/watchlist-delete-group.test.ts"
+      ]
+    },
+    {
+      "hash": "d9fab820570293e663cdbc34979cf0433e8d5c4f",
+      "at": "2026-11-23T19:46:25+08:00",
+      "type": "fix",
+      "subject": "fix(storage): 归档分区登记表有死链会让每次价格落库失败（更新卡死数小时的根因）",
+      "files": [
+        "agents/zs-05-lynch-shiyou.md",
+        "agents/zs-05-lynch-zijin.md",
+        "app/core/storage/duckdb_store.py",
+        "tests/regression/test_archive_registry_dangle.py"
+      ]
+    },
+    {
+      "hash": "da80ee85e2fe41e35289502380ad8cc1d4a0fe36",
+      "at": "2026-11-23T20:51:58+08:00",
+      "type": "perf",
+      "subject": "perf(indicators): 国债曲线变化不再触发\"整股 149 列全量重算\"（每天白烧 2.4 小时）",
+      "files": [
+        "app/core/update_parts/flow.py",
+        "app/core/update_parts/indicator_scope.py",
+        "tests/regression/test_indicator_incremental_scope.py",
+        "tests/regression/test_treasury_curve_scope_not_full.py"
+      ]
+    },
+    {
+      "hash": "724de7792a8d2c6b7c1e9987dbd773d01588b4dc",
+      "at": "2026-11-23T21:48:20+08:00",
+      "type": "perf",
+      "subject": "perf: 每次 SQLite 查询都 spawn 一个 git 进程 → 指标重算 2.4 小时（真凶）+ 新股不再算失败",
+      "files": [
+        "app/core/indicators/calculator.py",
+        "app/core/storage/path_policy.py",
+        "tests/regression/test_new_listing_not_ready.py",
+        "tests/regression/test_shared_data_roots_cached.py"
+      ]
+    },
+    {
+      "hash": "b7aaaae2e4c3a3b226f415552bfac73716feed86",
+      "at": "2026-11-23T22:02:12+08:00",
+      "type": "fix",
+      "subject": "fix(indicators): 零财报新股改判 not_ready（它不只是假告警，还让每轮空转 8–15 分钟）",
+      "files": [
+        "app/core/indicators/calculator.py"
+      ]
+    },
+    {
+      "hash": "5e3d3589e88e33d80181edd586fa2b64eac4185e",
+      "at": "2026-11-23T23:12:17+08:00",
+      "type": "perf",
+      "subject": "perf(indicators): 价格域重算改批量预取 —— 5,563 只 8.3 分钟 → 0.7 分钟（9–10.8×）",
+      "files": [
+        "app/core/indicators/calculator.py",
+        "scripts/compare_price_domain_before_after.py",
+        "scripts/profile_price_domain.py",
+        "tests/regression/test_indicator_price_domain_prefetch.py"
+      ]
+    },
+    {
+      "hash": "a5e36b729889980ecb49c3008dad992161f29f47",
+      "at": "2026-11-24T01:00:29+08:00",
+      "type": "perf",
+      "subject": "perf(market_cap): 批量股本接口 —— 价格域再快 1.36×（42s → 30.8s），累计 33.8×",
+      "files": [
+        "app/core/indicators/calculator.py",
+        "app/core/market_cap.py",
+        "scripts/compare_shares_asof_before_after.py",
+        "tests/regression/test_indicator_price_domain_prefetch.py",
+        "tests/regression/test_market_cap_batch.py"
+      ]
+    },
+    {
+      "hash": "5b002e1d334c5f8cc1d8f274ed28d68e9b6df4bf",
+      "at": "2026-11-24T01:04:33+08:00",
+      "type": "fix",
+      "subject": "fix(treasury): 「当天曲线还没发布」改判 deferred —— 否则每天凌晨的更新都是 partial",
+      "files": [
+        "app/core/treasury.py",
+        "tests/regression/test_treasury_curve_domain.py"
+      ]
+    },
+    {
+      "hash": "dbe26e16653bf43d9a158454ca6447ff3d89d946",
+      "at": "2026-11-24T01:19:58+08:00",
+      "type": "fix",
+      "subject": "fix(treasury): deferred 时不许消费「今天已刷新」标记（否则当天曲线要等到明天）",
+      "files": [
+        "app/core/treasury.py",
+        "tests/regression/test_treasury_curve_domain.py"
+      ]
+    },
+    {
+      "hash": "6bdbe5f8cec2cf5c7100ff875b687f7d3f7c1b1d",
+      "at": "2026-11-24T13:44:40+08:00",
+      "type": "fix",
+      "subject": "fix(watchlist): 从规则分组往自己分组里放改成**复制**（默认），不再移动",
+      "files": [
+        "app/web/api/watchlist.py",
+        "app/web/static/index.html",
+        "frontend/src/views/WatchlistPage.vue",
+        "frontend/tests/component/watchlist-groups-manage.test.ts",
+        "tests/regression/test_watchlist_copy_not_move.py",
+        "tests/regression/test_watchlist_groups_registry.py"
+      ]
+    },
+    {
+      "hash": "7829456944a15f5f2682cee25a91efc0f7cada99",
+      "at": "2026-11-24T13:48:40+08:00",
+      "type": "fix",
+      "subject": "fix(update): 持锁开跑前结算残留的 running 行（防御性加固，**不是**已发生故障）",
+      "files": [
+        "app/core/update.py",
+        "tests/regression/test_stale_running_job_reconciled.py"
+      ]
+    },
+    {
+      "hash": "568697d9c45cf7a573517c185d788944ebf7c137",
+      "at": "2026-11-24T16:11:34+08:00",
+      "type": "fix",
+      "subject": "fix(watchlist): 复制路径补上黑名单拦截（与 /add 同口径）",
+      "files": [
+        "app/web/api/watchlist.py",
+        "tests/regression/test_watchlist_copy_not_move.py"
+      ]
+    },
+    {
+      "hash": "e2ec3624dd78b9cfaefba9d909bbe73229f3b907",
+      "at": "2026-11-24T16:47:01+08:00",
+      "type": "fix",
+      "subject": "fix: 收掉两个自查遗留 —— add 的分组登记并入事务 + 时间口径统一为 UTC（附棘轮）",
+      "files": [
+        "app/cli/main.py",
+        "app/web/api/watchlist.py",
+        "tests/regression/test_naive_local_time_ratchet.py",
+        "tests/regression/test_watchlist_ops_log.py"
+      ]
+    },
+    {
+      "hash": "d517d164e450102dd72d3eb035a66e0a84339ea8",
+      "at": "2026-11-24T16:51:47+08:00",
+      "type": "revert",
+      "subject": "revert(ui): 撤掉自选页的「操作记录」入口 —— 那是排查工具，不该占用户界面",
+      "files": [
+        "app/web/static/index.html",
+        "frontend/src/views/WatchlistPage.vue",
+        "frontend/tests/component/watchlist-ops-log.test.ts"
+      ]
+    },
+    {
+      "hash": "9161f00fbbc6a2db2ce38a62467fc5a007efa4e1",
+      "at": "2026-11-25T18:48:50+08:00",
+      "type": "fix",
+      "subject": "fix(dsl): 维度校验改按存储量纲等价类比较 + 13 个指标 unit 误标 percent→pct",
+      "files": [
+        "app/core/dsl/ast_nodes.py",
+        "app/core/dsl/validator.py",
+        "app/core/screening/engine.py",
+        "docs/STATUS.md",
+        "docs/reports/167_DSL_UNIT_DIMENSION_CLASSES_AND_CYCLICAL_WHITE_HORSE_2026-11-25.md",
+        "docs/runbooks/ops-knowledge-base.md",
+        "tests/regression/test_dsl_unit_dimension_classes.py"
+      ]
+    },
+    {
+      "hash": "54b766646397d515207767f383e71ea252028604",
+      "at": "2026-11-25T20:46:34+08:00",
+      "type": "fix",
+      "subject": "fix(watchlist): 更新期间改用物化快照富化 —— 不再留白，显示上一轮的数据",
+      "files": [
+        "app/web/api/watchlist.py",
+        "app/web/static/index.html",
+        "frontend/src/views/WatchlistPage.vue",
+        "frontend/tests/component/watchlist-snapshot-banner.test.ts",
+        "tests/regression/test_watchlist_snapshot_fallback.py"
+      ]
+    },
+    {
+      "hash": "723ec023bf9193a5c5c72c09d8f7e97beaa3a31e",
+      "at": "2026-11-25T20:48:36+08:00",
+      "type": "fix",
+      "subject": "fix(watchlist): 快照兜底要如实给出\"这是哪一轮的数据\"（读 screening_snapshot_meta.built_at）",
+      "files": [
+        "app/web/api/watchlist.py",
+        "tests/regression/test_watchlist_snapshot_fallback.py"
+      ]
+    },
+    {
+      "hash": "1ab259bc0bda610b7923cf8431fa7f4845303198",
+      "at": "2026-11-25T21:39:21+08:00",
+      "type": "fix",
+      "subject": "fix(blacklist): 小盘股改用市值分位口径（用户质疑：股数≠估值）",
+      "files": [
+        "app/core/floating_blacklist.py",
+        "docs/STATUS.md",
+        "docs/runbooks/ops-knowledge-base.md",
+        "tests/regression/test_floating_blacklist_rules.py"
+      ]
+    },
+    {
+      "hash": "c65165149ddef50961ca7e647b8aedd4fce07cd2",
+      "at": "2026-11-26T23:18:56+08:00",
+      "type": "fix",
+      "subject": "fix(report): 修正 188（神华）—— 我漏读了芒格与核验官，还把自己的推算写成了「核验官裁决」",
+      "files": [
+        "docs/evidence/shenhua-601088-round2-2026-11-26.json",
+        "docs/reports/188_SHENHUA_601088_ROUND2_WEB_2026-11-26.md",
+        "docs/runbooks/ops-knowledge-base.md"
+      ]
+    },
+    {
+      "hash": "f9742b90a3e935a1b5b41d301151b618ffe055df",
+      "at": "2026-11-29T13:50:37+08:00",
+      "type": "fix",
+      "subject": "fix(data): 新股 TTM 历史被 num=1 截断 + 腾讯股本名称后缀误杀（reports/196）",
+      "files": [
+        "app/core/adapters/akshare_adapter.py",
+        "app/core/share_name.py",
+        "app/core/update.py",
+        "app/core/update_parts/__init__.py",
+        "app/core/update_parts/financial_history.py",
+        "app/core/update_parts/prices_step.py",
+        "scripts/rebuild_share_capital.py",
+        "tests/regression/test_financial_history_backfill.py",
+        "tests/regression/test_share_name_normalization.py",
+        "tests/regression/test_storage_and_ingestion.py"
+      ]
+    },
+    {
+      "hash": "fbbd8ac59d36a0c818109d3735a1587c5e8161b5",
+      "at": "2026-11-29T13:50:52+08:00",
+      "type": "perf",
+      "subject": "perf(obs): 日志按大小轮转 + 成功路径降噪 + 归档校验内存有界化 + 更新后归还内存（reports/196）",
+      "files": [
+        "app/core/adapters/manager.py",
+        "app/core/data_quality.py",
+        "app/core/log_setup.py",
+        "app/core/storage/duckdb_store.py",
+        "app/web/main.py",
+        "scripts/measure_memory.py",
+        "tests/regression/test_archive_hash_mismatch_sql.py",
+        "tests/regression/test_duckdb_release_memory.py",
+        "tests/regression/test_log_setup.py"
+      ]
+    },
+    {
+      "hash": "be70415505da014325da41874f17bd862cfeb094",
+      "at": "2026-11-30T22:22:07+08:00",
+      "type": "perf",
+      "subject": "perf(data_quality): lineage 大查询拆成流式聚合，去掉 2.5GB 中间物化（reports/198）",
+      "files": [
+        "app/core/data_quality.py",
+        "tests/regression/test_lineage_streaming_query.py"
+      ]
+    },
+    {
+      "hash": "711342b287ed965d486741ca0b8dda17723adc62",
+      "at": "2026-11-30T22:22:19+08:00",
+      "type": "fix",
+      "subject": "fix(logs): 子进程降噪 + CLI 报告压缩 + 锁消息单行化（reports/198）",
+      "files": [
+        "app/cli/main.py",
+        "app/core/log_setup.py",
+        "app/core/storage/duckdb_store.py",
+        "tests/regression/test_log_setup.py"
+      ]
+    },
+    {
+      "hash": "43d6e07b021b17bb19029491ada3d2a8106523cc",
+      "at": "2026-12-02T09:58:11+08:00",
+      "type": "fix",
+      "subject": "fix(logs): 日志链路守护（心跳 + 失效自愈）+ 摘掉 release_memory 调用点（reports/200）",
+      "files": [
+        "app/core/log_setup.py",
+        "app/web/main.py",
+        "tests/regression/test_log_setup.py"
+      ]
+    },
+    {
+      "hash": "f286c882a8d1832ffb80aea9bf4e2859aea742ee",
+      "at": "2026-12-02T09:58:24+08:00",
+      "type": "perf",
+      "subject": "perf(prices): 价格阶段分段计时 + 归档热表轮转阈值 5GB/100k → 2GB/40k（reports/200）",
+      "files": [
+        "app/core/storage/duckdb_store.py",
+        "app/core/update_parts/prices_step.py",
+        "tests/regression/test_price_phase_timing.py"
+      ]
+    },
+    {
+      "hash": "91337a1738e8351f182c037774605bc720d3a9cb",
+      "at": "2026-12-02T09:58:29+08:00",
+      "type": "fix",
+      "subject": "fix(ui): 占位摘要补真实日期 + 前端三级兜底，横幅不再显示「—」（reports/200）",
+      "files": [
+        "app/web/api/data_status.py",
+        "frontend/src/views/DataStatusPage.vue",
+        "tests/regression/test_lightweight_summary_dates.py"
+      ]
+    },
+    {
+      "hash": "c99155cfb043e576dd95c91fc208dc9d28d18e53",
+      "at": "2026-12-02T10:03:24+08:00",
+      "type": "chore",
+      "subject": "chore(fe): 重新构建前端产物入口（assets 仍按 .gitignore 不提交）",
+      "files": [
+        "app/web/static/index.html"
+      ]
+    },
+    {
+      "hash": "7bed6fde0bfbc0cac6bfe7876a2ff2f39b383522",
+      "at": "2026-12-02T19:19:36+08:00",
+      "type": "fix",
+      "subject": "fix(ops): 守护脚本不再弹控制台窗口（用户反馈\"时不时的黑框\"）",
+      "files": [
+        "app/web/main.py",
+        "scripts/watch_service.py",
+        "tests/regression/test_watch_service.py"
+      ]
+    },
+    {
+      "hash": "19d7bcd90ba6322ed9c58b8b3a54d05ade906fe6",
+      "at": "2026-12-02T19:55:57+08:00",
+      "type": "fix",
+      "subject": "fix(prices): qfq 追平配额加冷却期，解开\"当天封死\"自锁（reports/202 §2）",
+      "files": [
+        "app/core/update.py",
+        "app/core/update_parts/prices_step.py",
+        "app/resources/config/default.yaml",
+        "config/default.yaml",
+        "tests/regression/test_qfq_catchup_attempts_flush.py",
+        "tests/regression/test_qfq_source_lag_scope.py"
+      ]
+    },
+    {
+      "hash": "2547a4a65f8007d0f7bd10bdf4fa0f2d093aadb2",
+      "at": "2026-12-02T19:56:04+08:00",
+      "type": "fix",
+      "subject": "fix(obs): pandas 噪音过滤真正生效 + 价格耗时拆解改成可比口径（reports/202 §1/§3）",
+      "files": [
+        "app/core/adapters/base.py",
+        "app/core/log_setup.py",
+        "tests/regression/test_log_setup.py",
+        "tests/regression/test_price_phase_timing.py"
+      ]
+    },
+    {
+      "hash": "37fa627c8e43cac4edf1e394915c8dbc06cf0764",
+      "at": "2026-12-02T19:56:18+08:00",
+      "type": "fix",
+      "subject": "fix(web): 清掉\"未知卡死\"三处结构性风险（reports/202 §4）",
+      "files": [
+        "app/core/storage/duckdb_store.py",
+        "app/web/api/etf_strategy.py",
+        "app/web/api/index_dashboard.py",
+        "app/web/main.py",
+        "docs/runbooks/service-watchdog.md",
+        "scripts/watch_service.py",
+        "tests/regression/test_auto_update_child_watchdog.py",
+        "tests/regression/test_content_epoch_lock_order.py",
+        "tests/regression/test_no_blocking_endpoints.py",
+        "tests/regression/test_watch_service.py"
+      ]
+    },
+    {
+      "hash": "8c43215ca0f6de8378d75fe272e820950f0abc3b",
+      "at": "2026-12-02T20:15:39+08:00",
+      "type": "fix",
+      "subject": "fix(watchdog): \"是否在运行\"以更新锁为准，修掉守护自己的假红（reports/202 §6）",
+      "files": [
+        "scripts/watch_service.py",
+        "tests/regression/test_watch_service.py"
+      ]
+    },
+    {
+      "hash": "3cce1251c813671649529a94a6a50ac4603c7472",
+      "at": "2026-12-02T21:02:08+08:00",
+      "type": "fix",
+      "subject": "fix: 收口 reports/202 的三条遗留（卡死守卫 / 无上限等待 / 子进程内存实测）",
+      "files": [
+        "app/core/adapters/baostock_adapter.py",
+        "app/core/storage/duckdb_store.py",
+        "docs/reports/202_STALL_AUDIT_QFQ_COOLDOWN_2026-12-02.md",
+        "tests/conftest.py",
+        "tests/regression/test_hang_guard.py",
+        "tests/regression/test_no_unbounded_waits.py",
+        "tests/support/hang_guard.py"
+      ]
+    },
+    {
+      "hash": "8f107457f7732d44eb75bc0d7f48c91ac21194a3",
+      "at": "2026-12-02T21:51:23+08:00",
+      "type": "fix",
+      "subject": "fix(watchdog): 弹窗根因——计划任务的 pythonw 其实是控制台子系统，被 Windows Terminal 接管（reports/203）",
+      "files": [
+        "app/web/main.py",
+        "docs/reports/203_POPUP_WINDOW_ROOT_CAUSE_2026-12-02.md",
+        "docs/runbooks/ops-knowledge-base.md",
+        "scripts/watch_service.py",
+        "scripts/watchdog_launcher.cs"
+      ]
+    },
+    {
+      "hash": "55255bf9c61a1230598fa7b09900610f4fdf0670",
+      "at": "2026-12-04T13:45:56+08:00",
+      "type": "fix",
+      "subject": "fix(update): 更新子进程不再弹终端窗口——绕开 venv trampoline + git 不分配控制台（reports/203 §6）",
+      "files": [
+        "app/core/storage/path_policy.py",
+        "app/web/main.py",
+        "docs/reports/203_POPUP_WINDOW_ROOT_CAUSE_2026-12-02.md",
+        "tests/regression/test_auto_update_child_watchdog.py",
+        "tests/regression/test_no_unbounded_waits.py"
+      ]
+    },
+    {
+      "hash": "44d2fcdf671ccc3601ec9a712593505e39a37385",
+      "at": "2026-12-04T14:20:12+08:00",
+      "type": "fix",
+      "subject": "fix(docs): 勘误块加粗标记重复（**** -> **）格式修正",
+      "files": [
+        "docs/reports/183_EASTROC_605499_ROUND2_WEB_2026-11-26.md",
+        "docs/reports/184_FUYAO_600660_ROUND2_WEB_2026-11-26.md",
+        "docs/reports/185_MIDEA_000333_ROUND2_WEB_2026-11-26.md",
+        "docs/reports/186_YUTONG_600066_ROUND2_WEB_2026-11-26.md",
+        "docs/reports/187_GONGNIU_603195_ROUND2_WEB_2026-11-26.md",
+        "docs/reports/189_DAQIN_601006_ROUND2_WEB_2026-11-26.md",
+        "docs/reports/190_NINGHU_600377_ROUND2_WEB_2026-11-26.md",
+        "docs/reports/191_CONCH_600585_ROUND2_WEB_2026-11-26.md",
+        "docs/reports/192_CWTC_600007_ROUND2_WEB_2026-11-26.md",
+        "docs/reports/193_HIKVISION_002415_ROUND2_WEB_2026-11-26.md",
+        "docs/reports/194_MG_603899_ROUND2_WEB_2026-11-26.md"
+      ]
+    },
+    {
+      "hash": "d6da700eb473abbd03f1682afc29c0b02218fdf5",
+      "at": "2026-12-04T15:27:51+08:00",
+      "type": "fix",
+      "subject": "fix(statistics): 进程池 worker 不再各弹一个终端窗口（reports/205）",
+      "files": [
+        "app/core/statistics.py",
+        "docs/reports/205_POOL_WORKERS_TERMINAL_BURST_2026-12-04.md",
+        "docs/runbooks/ops-knowledge-base.md",
+        "tests/regression/test_pool_no_console_window.py"
+      ]
+    },
+    {
+      "hash": "7f3be94acf8e0be63abeeec821964eb58f1aeb3d",
+      "at": "2026-12-08T14:43:32+08:00",
+      "type": "fix",
+      "subject": "fix: 三份独立复审挖出的 8 个真 bug —— 最严重是产权比率被当成核心一级资本充足率（38 只银行）",
+      "files": [
+        "\"docs/reports/195_ERRATA_\\347\\254\\254\\344\\272\\214\\350\\275\\25613\\345\\256\\266\\345\\213\\230\\350\\257\\257\\344\\270\\216\\346\\234\\257\\350\\257\\255\\347\\273\\237\\344\\270\\200_2026-11-26.md\"",
+        "\"docs/reports/206_SECOND_OPINION_11\\345\\256\\26680\\344\\270\\252\\347\\213\\254\\347\\253\\213\\351\\207\\215\\350\\267\\221_2026-11-26.md\"",
+        "app/core/job_status.py",
+        "app/core/supplement.py",
+        "app/core/update.py",
+        "app/resources/config/default.yaml",
+        "config/default.yaml",
+        "docs/evidence/review-204-206-2026-12-04.md",
+        "docs/evidence/review-207-2026-12-04.md",
+        "docs/evidence/review-code-hk-2026-12-04.md",
+        "docs/evidence/review-docs-2026-12-04.md",
+        "docs/evidence/shenhua-601088-round2-2026-11-26.json",
+        "docs/reports/182_ZIJIN_MINING_601899_ROUND2_WEB_2026-11-26.md",
+        "docs/reports/183_EASTROC_605499_ROUND2_WEB_2026-11-26.md",
+        "docs/reports/184_FUYAO_600660_ROUND2_WEB_2026-11-26.md",
+        "docs/reports/185_MIDEA_000333_ROUND2_WEB_2026-11-26.md",
+        "docs/reports/186_YUTONG_600066_ROUND2_WEB_2026-11-26.md",
+        "docs/reports/187_GONGNIU_603195_ROUND2_WEB_2026-11-26.md",
+        "docs/reports/188_SHENHUA_601088_ROUND2_WEB_2026-11-26.md",
+        "docs/reports/189_DAQIN_601006_ROUND2_WEB_2026-11-26.md",
+        "docs/reports/190_NINGHU_600377_ROUND2_WEB_2026-11-26.md",
+        "docs/reports/191_CONCH_600585_ROUND2_WEB_2026-11-26.md",
+        "docs/reports/192_CWTC_600007_ROUND2_WEB_2026-11-26.md",
+        "docs/reports/193_HIKVISION_002415_ROUND2_WEB_2026-11-26.md",
+        "docs/reports/194_MG_603899_ROUND2_WEB_2026-11-26.md",
+        "docs/reports/204_BOJ_601169_ROUND1_2026-11-26.md",
+        "docs/reports/207_AH_PREMIUM_DECOMPOSITION_2026-12-04.md",
+        "docs/runbooks/ops-knowledge-base.md",
+        "docs/runbooks/verdict-taxonomy.md",
+        "frontend/src/helpers/auto-update-progress.ts",
+        "scripts/analysis/README.md",
+        "scripts/analysis/ah_premium.py",
+        "scripts/analysis/pack_db.py",
+        "scripts/fetch_hk_prices.py",
+        "scripts/fix_core_tier1_misfill.py",
+        "tests/regression/test_retry_only_cycle_and_status.py"
+      ]
+    },
+    {
+      "hash": "f39b203f026200b9e5b8c916a26d27507ca63473",
+      "at": "2026-12-08T19:17:14+08:00",
+      "type": "perf",
+      "subject": "perf(update): 补 qfq 不再重抓 raw + 写锁退避调优 + 可重试失败不污染整轮（reports/206）",
+      "files": [
+        "app/cli/main.py",
+        "app/core/job_status.py",
+        "app/core/storage/duckdb_store.py",
+        "app/core/update_parts/flow.py",
+        "app/core/update_parts/prices_step.py",
+        "app/core/update_parts/retry.py",
+        "app/core/update_parts/retry_tasks.py",
+        "app/resources/config/default.yaml",
+        "app/web/main.py",
+        "config/default.yaml",
+        "tests/regression/test_partial_vs_retryable.py",
+        "tests/regression/test_qfq_only_fetch.py",
+        "tests/regression/test_write_lock_contention.py"
+      ]
+    },
+    {
+      "hash": "af38c4a39b065331954e7bd54b0c2f26d5b4ce6f",
+      "at": "2026-12-08T20:13:37+08:00",
+      "type": "fix",
+      "subject": "fix(update): 清掉审查遗留的 P1-4/5/7/8 + update.py 压回行数棘轮（reports/206 续）",
+      "files": [
+        "app/core/storage/duckdb_store.py",
+        "app/core/update.py",
+        "app/core/update_parts/announcement.py",
+        "app/core/update_parts/flow.py",
+        "app/core/update_parts/prices_step.py",
+        "app/core/update_parts/source_result.py",
+        "app/core/update_parts/step_status.py",
+        "app/resources/config/default.yaml",
+        "config/default.yaml",
+        "tests/regression/test_qfq_only_fetch.py",
+        "tests/regression/test_update_part_extraction.py",
+        "tests/regression/test_write_lock_budget.py",
+        "tests/regression/test_write_lock_contention.py"
+      ]
+    },
+    {
+      "hash": "035b3fa7f3cc20bfee5113e1841dac9fb56421d5",
+      "at": "2026-12-10T18:54:40+08:00",
+      "type": "fix",
+      "subject": "fix(update): 增量检查误判 needs_update=False + 价格阶段静默 38 分钟（线上 P0）",
+      "files": [
+        "app/core/update.py",
+        "app/core/update_parts/calendar.py",
+        "app/core/update_parts/flow.py",
+        "app/core/update_parts/incremental_check.py",
+        "app/core/update_parts/prices_step.py",
+        "app/web/main.py",
+        "tests/regression/test_incremental_check_truth.py"
+      ]
+    },
+    {
+      "hash": "ce0012681a44d7902b6b39e857d60a2a2dc9a0de",
+      "at": "2026-12-10T21:40:24+08:00",
+      "type": "fix",
+      "subject": "fix(update): 补采失败冷却自我续期 + 国债曲线影响面收敛（reports/207）",
+      "files": [
+        "app/core/indicators/calculator.py",
+        "app/core/supplement.py",
+        "app/core/update_parts/__init__.py",
+        "app/core/update_parts/indicator_scope.py",
+        "app/core/update_parts/supplement_cooldown.py",
+        "app/core/update_parts/treasury_curve_scope.py",
+        "app/resources/config/default.yaml",
+        "config/default.yaml",
+        "tests/regression/test_supplement_cooldown_revive.py",
+        "tests/regression/test_yield_spread_scope.py"
+      ]
+    },
+    {
+      "hash": "867ac203c648f266eae1f9b40eb7e7dc66047273",
+      "at": "2026-12-11T22:31:12+08:00",
+      "type": "fix",
+      "subject": "fix(job-status): up_to_date 不计入 executed —— 整轮永远 partial 的真凶（reports/208）",
+      "files": [
+        "app/core/job_status.py",
+        "app/core/update_parts/flow.py",
+        "tests/regression/test_promote_e2e.py"
+      ]
+    }
+  ],
+  "git_totals": {
+    "head_commits": 630,
+    "all_commits": 633
+  },
+  "window_non_merge_commits": 334,
+  "targets": {
+    "fix": {
+      "count": 108,
+      "repeated_within_96h": 77,
+      "commits_repeated": [
+        {
+          "hash": "b190d0f272ad9129b88290c27ca9bdf695aa61e5",
+          "at": "2026-10-30T11:48:59+08:00",
+          "subject": "fix: 完成自动更新恢复并修复指标快照/价格重试/摘要 503"
+        },
+        {
+          "hash": "aa6b41eeb6a9904b3268316411ff3ac018f203b6",
+          "at": "2026-10-30T12:03:23+08:00",
+          "subject": "fix: 修正历史股本 0/0 进度并区分就绪与更新中状态"
+        },
+        {
+          "hash": "58050ea61fb557e1ca8bb7c5cc6ffc6a5590fa7b",
+          "at": "2026-11-12T23:55:42+08:00",
+          "subject": "fix: 指标输入缺口也改为逐股排除，不再一票否决全量发布"
+        },
+        {
+          "hash": "32a2e9d33e09100bee40b2254a656318b8511541",
+          "at": "2026-11-13T00:38:50+08:00",
+          "subject": "fix: 日节流标记按中国交易日归一（UTC/CN 零点边界导致凌晨重跑全量 universe）"
+        },
+        {
+          "hash": "d7bf8406bddd87521aaad2982063cfc760dcaa64",
+          "at": "2026-11-13T01:00:53+08:00",
+          "subject": "fix: 详情页数据年龄按中国交易日计算（午夜后算出 -1 天）"
+        },
+        {
+          "hash": "68e87ac8ae39da7ca175b5ea88179fda2d04f03a",
+          "at": "2026-11-13T01:24:34+08:00",
+          "subject": "fix: 重试路径尊重 error_kind，不再以 retry_exhausted 假名义进 missing"
+        },
+        {
+          "hash": "b87415d4b2ef65879cff2e91861a357742da971b",
+          "at": "2026-11-13T18:00:55+08:00",
+          "subject": "fix: /api/ready 不再假绿 + readiness 与发布门禁同阈值（2026-11-13 复审 P0）"
+        },
+        {
+          "hash": "2815102d696fd7bc7187ed77c40f6e595488fcd1",
+          "at": "2026-11-16T00:14:19+08:00",
+          "subject": "fix(supplement): 血缘摘要改用 sha256 并先归档后登记，修复全站指标被遮蔽（P0）"
+        },
+        {
+          "hash": "5a438b13c98001f9979ec7994b8db76c78b7ee5a",
+          "at": "2026-11-16T12:06:17+08:00",
+          "subject": "fix(core): 信任出口统一 / 市值单源 / H股市值接口 / 死配置 / 冷却路径（reports/126）"
+        },
+        {
+          "hash": "3f91fbe6adaac91831c098d852c06b30c1a1fc2c",
+          "at": "2026-11-16T12:36:15+08:00",
+          "subject": "fix(s1): 启动清扫因哨兵精确匹配而空转，硬杀/断电遗留仍会累积（reports/127）"
+        },
+        {
+          "hash": "a66e6e51a0f5339fac42409e25a2d1a327b5ccb9",
+          "at": "2026-11-16T22:05:51+08:00",
+          "subject": "fix(docs): ROCE 分母口径更正——已动用资本 = 总资产 − 流动负债（reports/129）"
+        },
+        {
+          "hash": "c15f8c22b0df17e7c192e748d1e52a3c587b0d0b",
+          "at": "2026-11-16T22:18:33+08:00",
+          "subject": "fix(core): 股本链尾对齐零偏离 + 打包配置同步 + 注释编号 + J7 隐藏分支测试（reports/127）"
+        },
+        {
+          "hash": "f6e9cd255d6a0434d5e69b2d4a952b9a57961208",
+          "at": "2026-11-17T10:33:55+08:00",
+          "subject": "fix(roce): 快照重发不再清空 roce_* 五列 + 自动更新接入 ROCE 重建（reports/131 §9）"
+        },
+        {
+          "hash": "002458657e5d42f7a7589066f52ae18571055127",
+          "at": "2026-11-17T16:03:33+08:00",
+          "subject": "fix(data): reports/131 §9.2 八个 P0 + 两处静默假红（reports/135，并发会话产出）"
+        },
+        {
+          "hash": "970475d56221d8f38cda6f4e17453366cddbd590",
+          "at": "2026-11-18T15:57:11+08:00",
+          "subject": "fix(ui): ROCE 收敛为 1 个筛选指标 + 股息率提示改成「单位迁移」+ 复合指标显示版本号"
+        },
+        {
+          "hash": "427e015e8aff5121e6e3261e5fe4b230d9e1cf5d",
+          "at": "2026-11-18T17:56:32+08:00",
+          "subject": "fix(bs-subjects): 取消推导累计折旧 + 合理性闸门 + 脏值清理脚本（reports/139 第二轮验收 P1）"
+        },
+        {
+          "hash": "447546fb6e436c9b1625bc63c025a4db7d5da228",
+          "at": "2026-11-18T18:13:57+08:00",
+          "subject": "fix(readiness,bs-subjects): 就绪自检去假绿 + 清理范围收窄到银行 + 补采列登记链 + 空值原因"
+        },
+        {
+          "hash": "e151410464560f2ec0ea33c4a5737b23f9a1cab4",
+          "at": "2026-11-18T18:32:00+08:00",
+          "subject": "fix(readiness,docs): 原值<净值 改为按比例判定（<1% 记口径差 WARN）+ 终验三条更正"
+        },
+        {
+          "hash": "c58d364ed90b4d8d043d00615370287ed6d214ce",
+          "at": "2026-11-18T19:29:01+08:00",
+          "subject": "fix(readiness): data_domains 分母改为「年报中有固定资产净值的行」，阈值 80%/50%"
+        },
+        {
+          "hash": "e09e3b81049929208edf3bb7c3275e813e5d278f",
+          "at": "2026-11-18T20:07:51+08:00",
+          "subject": "fix(null-reasons): 补采科目在季报的结构性 NULL 记 NOT_APPLICABLE（不再误记未调度）"
+        },
+        {
+          "hash": "498c77e01bb2dfe237240dbfdd4fafb1d508aec9",
+          "at": "2026-11-18T20:36:25+08:00",
+          "subject": "fix(asset-reference): institution_holdings 不进零引用清单（已被 app/core/institution_holdings.py 读取）"
+        },
+        {
+          "hash": "e308911064815c8f1842007d384efd75df2e33f9",
+          "at": "2026-11-18T21:53:59+08:00",
+          "subject": "fix(audit): 终验 4 条反证收口——假 DDL 名、AA 利差补齐、勾稽口径改写、北交所限制登记"
+        },
+        {
+          "hash": "55ebf44b2b0efb80638bdbd635181f288a4c0a9c",
+          "at": "2026-11-19T00:24:05+08:00",
+          "subject": "fix(guards): 新增 RG6–RG9 仓库完整性门禁（编号/supersede/真相源/测试资产）"
+        },
+        {
+          "hash": "0a191cecddada55da34a55fbac589eaca4c9ae8b",
+          "at": "2026-11-19T01:23:48+08:00",
+          "subject": "fix(hooks): 钩子 now_ms 的八进制陷阱——它刚把主控自己的一次提交挡了下来"
+        },
+        {
+          "hash": "088356a65e3a48533d5326402c4d3483e9decc7c",
+          "at": "2026-11-19T13:39:57+08:00",
+          "subject": "fix(cache): 修掉筛选就绪缓存的「假绿」——指纹看不见就地改动，stale 无上限"
+        },
+        {
+          "hash": "f55ed17631ada33c9118e3e1b470929eae1a6b52",
+          "at": "2026-11-19T13:55:23+08:00",
+          "subject": "fix(frontend): 排名口径 props 改为可选，缺省不渲染下拉"
+        },
+        {
+          "hash": "6cb5d6509e075e741677c1e4fdaf42108bdb4fa2",
+          "at": "2026-11-19T14:15:29+08:00",
+          "subject": "fix(ui): 复合指标标签改中文优先 + 补齐 11 个字段中文名 + 过耦合审计（reports/143）"
+        },
+        {
+          "hash": "3726e5f04154255ea56e1a51bd88679f0899f27c",
+          "at": "2026-11-19T14:16:32+08:00",
+          "subject": "fix(quality): 恢复 docstring 里 reports/136 的显式追溯（两个 agent 租约重叠导致的冲突）"
+        },
+        {
+          "hash": "6fe7ed3d993dd180212c499326a4c1ee8dd88280",
+          "at": "2026-11-19T14:41:05+08:00",
+          "subject": "fix(cache): stale 硬上限存在绕过口——payload 缺 updated_at 时整块年龄闸门被跳过"
+        },
+        {
+          "hash": "f6d043d665c4639035ca4706055e1643106b14cf",
+          "at": "2026-11-19T14:41:14+08:00",
+          "subject": "fix(ui): 补 4 个参数化基名的中文名 + 加「指标名必须含中文」守卫测试"
+        },
+        {
+          "hash": "afd2ed68195d62bf8500244f3f17f03877295780",
+          "at": "2026-11-19T14:41:38+08:00",
+          "subject": "fix(guards): RG6 只认键不认值 = 一行空键就能永久豁免；RG9 丢掉「忘提交」信号"
+        },
+        {
+          "hash": "ac36ab9abc1294f2b65be49c6959ed2492ac2c9c",
+          "at": "2026-11-19T14:42:22+08:00",
+          "subject": "fix(ui): 「不可用指标」里废弃字段不再显示「覆盖率未知」"
+        },
+        {
+          "hash": "41181e1390d7c7ed38a22d0148b4770121bd50e3",
+          "at": "2026-11-19T14:50:28+08:00",
+          "subject": "fix(ui): 按 agent 审查结论补齐中文名与守卫盲区（reports/143 §11–§12）"
+        },
+        {
+          "hash": "e331b7a44f60b6db20f3fe0163225bd6dd9357c9",
+          "at": "2026-11-19T15:00:31+08:00",
+          "subject": "fix(preflight): 已在私有 worktree 内时不该再 BLOCK（执行器自相矛盾）"
+        },
+        {
+          "hash": "ca7c6dc2442ef1bc62d69aa2fbf86f886ad9ee03",
+          "at": "2026-11-19T15:02:45+08:00",
+          "subject": "fix(screening): 扩展指标覆盖率门禁改按「每个字段自己的最近达标期」（reports/145）"
+        },
+        {
+          "hash": "3fa137d13ecd62eea07a34bc953add071c4b2024",
+          "at": "2026-11-19T15:26:44+08:00",
+          "subject": "fix(data): 修报告期错记 44.9 万行的根因与守卫 + roce_eligible 不再留 NULL（reports/146）"
+        },
+        {
+          "hash": "a5c4390bae99a1fff19932205ee55a9e57f00898",
+          "at": "2026-11-19T15:36:51+08:00",
+          "subject": "fix(cache): 补齐指纹的 4 个盲区 + 让\"降级\"可见（不再静默退回 count-only）"
+        },
+        {
+          "hash": "33c049d54500466f7e4828202dd656d55a593f82",
+          "at": "2026-11-19T15:37:02+08:00",
+          "subject": "fix(guards): RG3 改双向（前端死键）+ RG10 补反向用例 + 钩子文案对齐 RG1–RG10"
+        },
+        {
+          "hash": "cc6e300ac619e7abb84a9bb3947123b4c3e6e28d",
+          "at": "2026-11-19T17:49:32+08:00",
+          "subject": "fix(ui): 条件行英文字段名 + 「不可用指标」清不空（reports/148）"
+        },
+        {
+          "hash": "e199fb1d9aea869d0c8f1e27dd9e2e1e2e676622",
+          "at": "2026-11-19T19:36:09+08:00",
+          "subject": "fix(storage): 修 mini 事故——两个互补的上下文管理器错误把整条写入链打挂"
+        },
+        {
+          "hash": "68f343463545388db93233f240bf37274f3038f8",
+          "at": "2026-11-20T09:40:50+08:00",
+          "subject": "fix(storage): transaction() 是第二条写路径却没推进 content_epoch——假绿从这个口子回来了"
+        },
+        {
+          "hash": "15a31e70177570c147e9901306d883dd44ef54ad",
+          "at": "2026-11-20T17:35:54+08:00",
+          "subject": "fix: 8 个用户实测问题——更新窗口解耦 / 筛选 0.9s / 切页保状态 / 自选列可拖动 / 结果列补指标 / 测试提速"
+        },
+        {
+          "hash": "15886af9975934a8fcb514e077aaeeda06e6c9ca",
+          "at": "2026-11-20T18:52:50+08:00",
+          "subject": "fix: 补回 screening run 只读回退（重做）+ update.py 降到棘轮内（5297 → 5154）"
+        },
+        {
+          "hash": "ef14eff5d34eba57cd843e2d6c713db1e6abc9db",
+          "at": "2026-11-20T19:30:00+08:00",
+          "subject": "fix(ops): 临时目录清扫器删不掉只读文件（看起来跑了，其实一个没删）"
+        },
+        {
+          "hash": "b46465b8315d8171e28e185a4ac6ac22a836fe19",
+          "at": "2026-11-20T22:50:16+08:00",
+          "subject": "fix: 补掉增量 5 类漏算 + 修掉让每轮更新猝死的 DuckDB 索引损坏"
+        },
+        {
+          "hash": "3d8db533c6bc892a54d5ac826fa8655e91e1ef43",
+          "at": "2026-11-21T00:16:19+08:00",
+          "subject": "fix(update): 补齐最后 2 类增量漏算（股本链 / 外部改价）—— 12 场景 mismatches=0"
+        },
+        {
+          "hash": "e06e859bcb43e05e8d7800775d1a79f8f247f980",
+          "at": "2026-11-21T11:55:31+08:00",
+          "subject": "fix: 独立审查证伪后修掉 8 个真缺陷（缓存假绿 / 迁移不重试 / 新鲜度参数错位 / 3 处漏算 / 2 条回归）"
+        },
+        {
+          "hash": "fc92ccc0739f0578fbc7c744c7f62d26b8dd184f",
+          "at": "2026-11-22T11:12:49+08:00",
+          "subject": "fix(ui): 更新结束后别再说\"正在更新数据\"；跳过/顺延一律显示绿色（截图实证）"
+        },
+        {
+          "hash": "44ee30f08b788cb515cde66e6931a110ae0b39f3",
+          "at": "2026-11-22T15:29:35+08:00",
+          "subject": "fix(screening): 规则\"跑过一次就永远删不掉\" + 改条件自动堆 v1/v2/v3"
+        },
+        {
+          "hash": "25db91a9a58b824f76af030d5c308aa3a0c44e95",
+          "at": "2026-11-22T20:49:34+08:00",
+          "subject": "fix(update): 补采步骤失败必须留 traceback（原来只记一句字符串，无从定位）"
+        },
+        {
+          "hash": "767074712c90a5fd814d9107559796a05308a34c",
+          "at": "2026-11-22T21:02:26+08:00",
+          "subject": "fix(supplement): 补采 lineage 用了未解析的 periods(None) → 三个数据集一到期就全崩"
+        },
+        {
+          "hash": "89177f5430ae649fe2e3a1ed0a2bee0b7fc58bb2",
+          "at": "2026-11-23T11:07:35+08:00",
+          "subject": "fix(watchlist): 同一分组重复「保存到自选」改为可选替换 + 新增「删除整个自选分组」"
+        },
+        {
+          "hash": "93090f1c9f45bceef2c66d42c03bee2aec2f64db",
+          "at": "2026-11-23T11:16:08+08:00",
+          "subject": "fix(ui): 自选分组的「删除」按钮不再压在分组名上——改角落小按钮、悬停才出现"
+        },
+        {
+          "hash": "d9fab820570293e663cdbc34979cf0433e8d5c4f",
+          "at": "2026-11-23T19:46:25+08:00",
+          "subject": "fix(storage): 归档分区登记表有死链会让每次价格落库失败（更新卡死数小时的根因）"
+        },
+        {
+          "hash": "b7aaaae2e4c3a3b226f415552bfac73716feed86",
+          "at": "2026-11-23T22:02:12+08:00",
+          "subject": "fix(indicators): 零财报新股改判 not_ready（它不只是假告警，还让每轮空转 8–15 分钟）"
+        },
+        {
+          "hash": "5b002e1d334c5f8cc1d8f274ed28d68e9b6df4bf",
+          "at": "2026-11-24T01:04:33+08:00",
+          "subject": "fix(treasury): 「当天曲线还没发布」改判 deferred —— 否则每天凌晨的更新都是 partial"
+        },
+        {
+          "hash": "dbe26e16653bf43d9a158454ca6447ff3d89d946",
+          "at": "2026-11-24T01:19:58+08:00",
+          "subject": "fix(treasury): deferred 时不许消费「今天已刷新」标记（否则当天曲线要等到明天）"
+        },
+        {
+          "hash": "6bdbe5f8cec2cf5c7100ff875b687f7d3f7c1b1d",
+          "at": "2026-11-24T13:44:40+08:00",
+          "subject": "fix(watchlist): 从规则分组往自己分组里放改成**复制**（默认），不再移动"
+        },
+        {
+          "hash": "7829456944a15f5f2682cee25a91efc0f7cada99",
+          "at": "2026-11-24T13:48:40+08:00",
+          "subject": "fix(update): 持锁开跑前结算残留的 running 行（防御性加固，**不是**已发生故障）"
+        },
+        {
+          "hash": "568697d9c45cf7a573517c185d788944ebf7c137",
+          "at": "2026-11-24T16:11:34+08:00",
+          "subject": "fix(watchlist): 复制路径补上黑名单拦截（与 /add 同口径）"
+        },
+        {
+          "hash": "e2ec3624dd78b9cfaefba9d909bbe73229f3b907",
+          "at": "2026-11-24T16:47:01+08:00",
+          "subject": "fix: 收掉两个自查遗留 —— add 的分组登记并入事务 + 时间口径统一为 UTC（附棘轮）"
+        },
+        {
+          "hash": "54b766646397d515207767f383e71ea252028604",
+          "at": "2026-11-25T20:46:34+08:00",
+          "subject": "fix(watchlist): 更新期间改用物化快照富化 —— 不再留白，显示上一轮的数据"
+        },
+        {
+          "hash": "723ec023bf9193a5c5c72c09d8f7e97beaa3a31e",
+          "at": "2026-11-25T20:48:36+08:00",
+          "subject": "fix(watchlist): 快照兜底要如实给出\"这是哪一轮的数据\"（读 screening_snapshot_meta.built_at）"
+        },
+        {
+          "hash": "1ab259bc0bda610b7923cf8431fa7f4845303198",
+          "at": "2026-11-25T21:39:21+08:00",
+          "subject": "fix(blacklist): 小盘股改用市值分位口径（用户质疑：股数≠估值）"
+        },
+        {
+          "hash": "c65165149ddef50961ca7e647b8aedd4fce07cd2",
+          "at": "2026-11-26T23:18:56+08:00",
+          "subject": "fix(report): 修正 188（神华）—— 我漏读了芒格与核验官，还把自己的推算写成了「核验官裁决」"
+        },
+        {
+          "hash": "711342b287ed965d486741ca0b8dda17723adc62",
+          "at": "2026-11-30T22:22:19+08:00",
+          "subject": "fix(logs): 子进程降噪 + CLI 报告压缩 + 锁消息单行化（reports/198）"
+        },
+        {
+          "hash": "43d6e07b021b17bb19029491ada3d2a8106523cc",
+          "at": "2026-12-02T09:58:11+08:00",
+          "subject": "fix(logs): 日志链路守护（心跳 + 失效自愈）+ 摘掉 release_memory 调用点（reports/200）"
+        },
+        {
+          "hash": "7bed6fde0bfbc0cac6bfe7876a2ff2f39b383522",
+          "at": "2026-12-02T19:19:36+08:00",
+          "subject": "fix(ops): 守护脚本不再弹控制台窗口（用户反馈\"时不时的黑框\"）"
+        },
+        {
+          "hash": "2547a4a65f8007d0f7bd10bdf4fa0f2d093aadb2",
+          "at": "2026-12-02T19:56:04+08:00",
+          "subject": "fix(obs): pandas 噪音过滤真正生效 + 价格耗时拆解改成可比口径（reports/202 §1/§3）"
+        },
+        {
+          "hash": "37fa627c8e43cac4edf1e394915c8dbc06cf0764",
+          "at": "2026-12-02T19:56:18+08:00",
+          "subject": "fix(web): 清掉\"未知卡死\"三处结构性风险（reports/202 §4）"
+        },
+        {
+          "hash": "8c43215ca0f6de8378d75fe272e820950f0abc3b",
+          "at": "2026-12-02T20:15:39+08:00",
+          "subject": "fix(watchdog): \"是否在运行\"以更新锁为准，修掉守护自己的假红（reports/202 §6）"
+        },
+        {
+          "hash": "8f107457f7732d44eb75bc0d7f48c91ac21194a3",
+          "at": "2026-12-02T21:51:23+08:00",
+          "subject": "fix(watchdog): 弹窗根因——计划任务的 pythonw 其实是控制台子系统，被 Windows Terminal 接管（reports/203）"
+        },
+        {
+          "hash": "55255bf9c61a1230598fa7b09900610f4fdf0670",
+          "at": "2026-12-04T13:45:56+08:00",
+          "subject": "fix(update): 更新子进程不再弹终端窗口——绕开 venv trampoline + git 不分配控制台（reports/203 §6）"
+        },
+        {
+          "hash": "44d2fcdf671ccc3601ec9a712593505e39a37385",
+          "at": "2026-12-04T14:20:12+08:00",
+          "subject": "fix(docs): 勘误块加粗标记重复（**** -> **）格式修正"
+        },
+        {
+          "hash": "af38c4a39b065331954e7bd54b0c2f26d5b4ce6f",
+          "at": "2026-12-08T20:13:37+08:00",
+          "subject": "fix(update): 清掉审查遗留的 P1-4/5/7/8 + update.py 压回行数棘轮（reports/206 续）"
+        },
+        {
+          "hash": "035b3fa7f3cc20bfee5113e1841dac9fb56421d5",
+          "at": "2026-12-10T18:54:40+08:00",
+          "subject": "fix(update): 增量检查误判 needs_update=False + 价格阶段静默 38 分钟（线上 P0）"
+        },
+        {
+          "hash": "867ac203c648f266eae1f9b40eb7e7dc66047273",
+          "at": "2026-12-11T22:31:12+08:00",
+          "subject": "fix(job-status): up_to_date 不计入 executed —— 整轮永远 partial 的真凶（reports/208）"
+        }
+      ]
+    },
+    "perf": {
+      "count": 17,
+      "repeated_within_96h": 8,
+      "commits_repeated": [
+        {
+          "hash": "4b1cf52f6ed0904f158fc8b71c0196374c5e830a",
+          "at": "2026-10-20T22:58:47+08:00",
+          "subject": "perf: 分红/除权改批量抓取与批量落库（535 只 76 分钟 → 预计 5-8 分钟）"
+        },
+        {
+          "hash": "60544280ac8835437e538772ae645af9cd21c993",
+          "at": "2026-11-20T18:09:19+08:00",
+          "subject": "perf: 只读连接复用（测试 −21% 墙钟）+ 修 qfq 滞后口径 + 价格流水线补满"
+        },
+        {
+          "hash": "381c0c0ddc1ef1aa11ae2665f7c7e109dc78f085",
+          "at": "2026-11-20T18:22:09+08:00",
+          "subject": "perf(update): 价格选股改为\"候选+裁决\"——同交易日后续轮 5571 → 0~1 只；+ 筛选 run 只读回退"
+        },
+        {
+          "hash": "0b9a1d72dc3431b8d91dd27f34774473130df0b4",
+          "at": "2026-11-20T18:41:30+08:00",
+          "subject": "perf(update): 重做价格选股裁决——同交易日后续轮 5571 → 0~1 只（上一版被我误 reset 冲掉）"
+        },
+        {
+          "hash": "dc3c9237aaf9c645bd69cdad8c32a3dfe211252e",
+          "at": "2026-11-22T11:58:41+08:00",
+          "subject": "perf(price): 源侧\"永远没有这只股票\"的行情不再每轮重抓（002122 白烧 10 秒/轮）"
+        },
+        {
+          "hash": "da80ee85e2fe41e35289502380ad8cc1d4a0fe36",
+          "at": "2026-11-23T20:51:58+08:00",
+          "subject": "perf(indicators): 国债曲线变化不再触发\"整股 149 列全量重算\"（每天白烧 2.4 小时）"
+        },
+        {
+          "hash": "a5e36b729889980ecb49c3008dad992161f29f47",
+          "at": "2026-11-24T01:00:29+08:00",
+          "subject": "perf(market_cap): 批量股本接口 —— 价格域再快 1.36×（42s → 30.8s），累计 33.8×"
+        },
+        {
+          "hash": "be70415505da014325da41874f17bd862cfeb094",
+          "at": "2026-11-30T22:22:07+08:00",
+          "subject": "perf(data_quality): lineage 大查询拆成流式聚合，去掉 2.5GB 中间物化（reports/198）"
+        }
+      ]
+    },
+    "revert": {
+      "count": 3,
+      "repeated_within_96h": 3,
+      "commits_repeated": [
+        {
+          "hash": "d320ab487d8d014e2a7cf5379f4b35283c21f0c6",
+          "at": "2026-11-20T17:43:09+08:00",
+          "subject": "revert: 撤掉未经许可的 ROCE 逐年序列实现与文档口径改动"
+        },
+        {
+          "hash": "b7e888a54267f4ff214f0bb72cfe05621f6bfb42",
+          "at": "2026-11-22T12:04:18+08:00",
+          "subject": "Revert \"perf(price): 源侧\"永远没有这只股票\"的行情不再每轮重抓（002122 白烧 10 秒/轮）\""
+        },
+        {
+          "hash": "d517d164e450102dd72d3eb035a66e0a84339ea8",
+          "at": "2026-11-24T16:51:47+08:00",
+          "subject": "revert(ui): 撤掉自选页的「操作记录」入口 —— 那是排查工具，不该占用户界面"
+        }
+      ]
+    },
+    "chore": {
+      "count": 6,
+      "repeated_within_96h": 3,
+      "commits_repeated": [
+        {
+          "hash": "d02219e07a25452dc965893b65bf0cdbd6dec432",
+          "at": "2026-11-14T18:55:08+08:00",
+          "subject": "chore: 删除公告步骤的重复写（写两次、后者覆盖前者）"
+        },
+        {
+          "hash": "d8ce286d916a2d67635f56d8c5f7f9d5fc41378f",
+          "at": "2026-11-16T00:14:26+08:00",
+          "subject": "chore(audit): 修正审计发现的文档/注释不一致（PDF 叙事、冷库 pending、quick_ratio、S1 数字、dividend_yield 量纲）"
+        },
+        {
+          "hash": "f9a41d3bc3e35413c2ae3e0c393b42759a883a22",
+          "at": "2026-11-19T20:17:23+08:00",
+          "subject": "chore(s1): 把 --durations=30 内建进全量回归——历时问题以后不用再靠猜"
+        }
+      ]
+    }
+  },
+  "category_overlaps": {
+    "code": {
+      "touched_target_commits": 128,
+      "repeated_within_96h": 96,
+      "insertions": 37507,
+      "deletions": 7773
+    },
+    "tests": {
+      "touched_target_commits": 105,
+      "repeated_within_96h": 43,
+      "insertions": 38747,
+      "deletions": 1081
+    },
+    "research_docs": {
+      "touched_target_commits": 39,
+      "repeated_within_96h": 27,
+      "insertions": 5587,
+      "deletions": 401
+    },
+    "other": {
+      "touched_target_commits": 23,
+      "repeated_within_96h": 18,
+      "insertions": 422,
+      "deletions": 251
+    }
+  },
+  "churn": {
+    "insertions": 82263,
+    "deletions": 9506
+  },
+  "touch_counts_code": {
+    "app/core/update.py": 26,
+    "app/web/static/index.html": 24,
+    "app/core/data_quality.py": 15,
+    "app/web/api/screening.py": 15,
+    "app/core/storage/duckdb_store.py": 14,
+    "app/web/main.py": 14,
+    "app/core/indicators/calculator.py": 13,
+    "frontend/src/views/ScreeningPage.vue": 11,
+    "app/core/update_parts/prices_step.py": 11,
+    "app/resources/config/default.yaml": 9
+  },
+  "explicit_revert_commits": [
+    "d320ab487d8d014e2a7cf5379f4b35283c21f0c6",
+    "b7e888a54267f4ff214f0bb72cfe05621f6bfb42",
+    "d517d164e450102dd72d3eb035a66e0a84339ea8"
+  ],
+  "onboarding": {
+    "schema_version": 1,
+    "generator": "scripts/onboarding_metrics.py --json (direct Python import avoids console transcoding)",
+    "metrics": {
+      "app_files": 135,
+      "app_loc": 86736,
+      "top_file_loc": 5171,
+      "functions_gt_150": 49,
+      "functions_gt_80": 149,
+      "widest_class": "app/core/update.py::IncrementalUpdater",
+      "widest_class_methods": 144,
+      "god_modules": 23,
+      "duplicate_helper_names": 29,
+      "duplicate_helper_defs": 41,
+      "report_refs_in_code": 386,
+      "day1_docs_chars": 284434,
+      "superseded_reports": 61,
+      "total_reports": 210,
+      "stale_approved_docs": 62,
+      "incident_named_tests": 0,
+      "total_test_files": 253,
+      "import_cycles": 4,
+      "closure::app.core.update": "72 modules / 51059 LOC",
+      "closure::app.cli.main": "107 modules / 77483 LOC",
+      "closure::app.web.main": "100 modules / 72044 LOC",
+      "closure::app.core.indicators.calculator": "48 modules / 28894 LOC"
+    },
+    "top_files": [
+      "5171 app/core/update.py",
+      "3599 app/core/indicators/calculator.py",
+      "3351 app/core/storage/schema.py",
+      "3195 app/cli/main.py",
+      "3186 app/core/data_quality.py"
+    ],
+    "duplicate_helpers": [
+      "_to_date ×6",
+      "_now_iso ×4",
+      "_parse_date ×3",
+      "list_rules ×3",
+      "update_rule ×3"
+    ]
+  },
+  "fix_chore_combined": {
+    "count": 114,
+    "repeated_within_96h": 80
+  }
+}

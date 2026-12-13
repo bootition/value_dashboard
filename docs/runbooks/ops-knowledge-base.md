@@ -3,7 +3,7 @@ title: 运行期硬约束知识库（Ops Knowledge Base）
 status: approved
 category: runbooks
 created: 2026-09-01
-last-reviewed: 2026-12-02
+last-reviewed: 2026-12-13
 supersedes: null
 ---
 
@@ -937,6 +937,15 @@ supersedes: null
 | I-TERMINAL | **有硬性到期日的资产（土地使用权、特许经营权），缺剩余年限就等于没有内在价值。** 国贸：二次意见 **8/8 全部**在内在价值一栏写「PACK 缺土地使用权剩余年限明细，不编造」；宁沪：**5/8** 写「缺特许经营权剩余年限，无法给单一数值」。这**独立复现**了 `reports/195` 认定的核心问题——192 原报告把「李录的七情景年金」当成核验官成果，而核验官自己说的是「SOTP 无法做」。规则：此类公司**必须先取到到期日/剩余年限，才能出买点**；取不到就一律 V3，不许用永续模型 | `reports/206` §3.1、§3.2 |
 | I-CONSERV | **二次意见整体比审计更保守（**剔除 183/184 两格后为 6/9 家**，T1 中位低 3%–8%），方向是「审计略偏乐观」而非「审计偏保守」。** 这意味着：**用审计结论做买入决策时，实际安全边际比报告写的还要小一点。** 唯一大幅反向的是宁沪（+30.9%），但那是区间宽度之争（剩余年限未知 → 条件区间拉宽），不是估值方法之争。规则：**引审计买点时，向下取整而不是向上** | `reports/206` §1 |
 | I-GRABCHECK | **`grab.py` 不是每家公司都输出财务数据。** 东鹏的 `grab.py` 是纯网页搜索脚本（抓市占率），跑出来只有 4KB、不含任何财务。补救办法：另写通用脚本 `scripts/analysis/pack_db.py <code>` 输出标准财务包再拼接。规则：**跑二次意见前先看 `PACK.txt` 大小，低于 15KB 就要怀疑缺财务数据**（正常 23–49KB） | `reports/206` §5 |
+
+## 63. 2026-12-13 工程验证与状态语义：同一索引、未知不等于正常（`reports/211`）
+
+| # | 约束 | 依据 |
+|---|---|---|
+| C-INDEXCHECK | **pre-commit 只审核 `git checkout-index --all` 导出的暂存快照**，guards 须在快照 cwd 内执行，ruff 接收快照文件；保留原 `GIT_DIR` / `GIT_INDEX_FILE`，不得偷偷退回工作区。命中的 RG/ruff finding 或未知守卫异常必须阻断；项目 app/scripts/tests 的导入破坏不是环境缺依赖 | `.githooks/pre-commit`；`tests/regression/test_pre_commit_checks_staged_content.py` |
+| C-DUEFAIL | **自动更新到期检查的未知异常沿 `raw` 退回整轮**，不可折成空原因（那等于停止调度）；也不是伪造 qfq/retry 的乐观理由。disabled/paused/write-lock 这些明确的判断仍是原始不启动语义；子进程与实际更新的锁不变 | `app/web/main.py::auto_update_due_reason`；`tests/regression/test_auto_update_due_gate.py` |
+| C-WORKTREE | **worktree 用 `--porcelain` 采集；去除路径时只移除前缀和换行，不做 blank strip。** 机器格式里的 HEAD/branch 不算额外 worktree；租约探测失败 = WARN（未知），不能说无人占用 | `scripts/session_preflight.py`；`tests/regression/test_session_preflight.py` |
+| C-SUCCESSMEANING | **进程/轮次完成 ≠ 数据已经追平。** `last_success_at`、health、heartbeat 不能独立证明 qfq/retry 已清；业务追平要有持久 pending 和最后追平时间。21:30 qfq 旁路只是不再按缺口触发的防整夜空转权衡，不能冒称强制补齐 | `app/core/auto_update.py`；`app/web/main.py`；`reports/202` |
 
 ## 55-b. 2026-12-04 A/H 溢价必须分解：股息税 25pp 是盈亏线，最大折价来自正在缩水的资产
 

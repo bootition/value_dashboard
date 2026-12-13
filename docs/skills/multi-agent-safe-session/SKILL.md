@@ -3,7 +3,7 @@ title: 多会话安全开工（worktree / 端口 / 按路径提交）
 status: approved
 category: skills
 created: 2026-11-22
-last-reviewed: 2026-11-22
+last-reviewed: 2026-12-13
 ---
 
 # SKILL：多会话安全开工
@@ -41,6 +41,9 @@ uv run --locked python scripts/session_preflight.py
 | 别人的 `pytest` 在跑 | C3 S1 preflight 反复 `Python process state changed` |
 | 8765 被监听 | C4 `freeze S1` |
 
+它还会检查正式库写租约和项目临时根预算。**租约探测不可用是 WARN（未知），不是 PASS（无人占用）。**
+worktree 采集使用 `--porcelain`；不要用依赖列宽的人读输出判断当前私有树。
+
 自己起过服务时：
 
 ```bash
@@ -61,7 +64,7 @@ git log --oneline -3               # 那是不是我刚提交的？
 ## 3. 建私有工作树
 
 ```bash
-# 方式 A（推荐，本环境工具已提供）：create_worktree
+# 方式 A（推荐，本环境工具已提供）：enter_worktree
 #   会新建分支 + 新检出目录，并把会话工作目录切过去；未提交文件留在原处
 
 # 方式 B（手敲等价物）
@@ -134,14 +137,22 @@ git push origin <topic-branch>
 - [ ] 若提交时把别人的文件留在了工作区：**记录在会话总结里**，别假装干净
 - [ ] 结论回写 `docs/`（`.planning/` 是 gitignore 的，放那里新克隆看不到）
 
-## 7. 什么时候该升级到「路径租约」
+## 7. 正式库写租约（已经存在，不要再写成未来工作）
 
-`AGENTS W8` 目前只有规则 + 本 SKILL，**没有自动执行器**（`reports/144` §6 T1）。触发升级的条件：
+`scripts/session_lease.py` 已实现文件租约 + 排队；它不是文件级**代码租约**，只协调正式库写入。
+长任务须在 TTL 内续租；不要为了抢进度使用 `--force`，先确认进程/属主与保留依据。
 
-- 出现**第二次**同类事故，或
-- 并发会话数 **≥ 3**
+```bash
+# 先查持有者和排队（私有 worktree 里用现有解释器，不要让 uv 同步共享环境）
+./.venv/Scripts/python.exe -B scripts/session_lease.py status
 
-届时按 `reports/144` §6 T1 做 `scripts/session_lease.py`（借 `app/core/storage/update_lock.py`
-现成的 PID 校验 + 僵尸清理），并挂进 `.githooks/pre-commit` 当 RG11。
-外部可参考 [raidlock](https://pypi.org/project/raidlock/0.1.0/)（路径级租约 + 钩子拒绝越界编辑）
-与 [scopelease](https://pkg.go.dev/github.com/Beamfall/corvint@v0.8.1/internal/scopelease)（TTL + 僵尸锁）。
+# 抢不到就登记排队，不忙等；标识用独立分支/会话名
+./.venv/Scripts/python.exe -B scripts/session_lease.py acquire --owner <branch> --purpose "<正式库维护目的>"
+./.venv/Scripts/python.exe -B scripts/session_lease.py enqueue --owner <branch> --purpose "<等待的操作>"
+./.venv/Scripts/python.exe -B scripts/session_lease.py renew --owner <branch>
+./.venv/Scripts/python.exe -B scripts/session_lease.py release --owner <branch>
+```
+
+私有 worktree 的 `.venv` 默认不应存在；按第 3 节先联接主测试环境，并用 `python -B` 运行。
+提交钩子校验的是 `git checkout-index` 导出的暂存快照，保留 Git 为按路径提交注入的
+`GIT_INDEX_FILE`，不 stash，也不为快照创建新环境；详见 `.githooks/README.md`。

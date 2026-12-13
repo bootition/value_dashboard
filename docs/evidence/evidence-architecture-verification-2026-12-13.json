@@ -1,0 +1,116 @@
+{
+  "schema_version": 1,
+  "generated_at": "2026-12-13T11:38:12+08:00",
+  "generator": ".planning/2026-12-13-architecture-rework-audit/run_final_verification.py (subprocess capture, UTF-8)",
+  "root": "D:\\Mr.Q\\掌控经济\\value-dashboard\\.agents\\worktrees\\audit-rework-onboarding-architecture",
+  "not_run": [
+    "full S1",
+    "production web/update",
+    "formal database reads or writes"
+  ],
+  "all_succeeded": true,
+  "checks": [
+    {
+      "name": "targeted_regression",
+      "command": [
+        "D:\\Mr.Q\\掌控经济\\value-dashboard\\.agents\\worktrees\\audit-rework-onboarding-architecture\\.venv\\Scripts\\python.exe",
+        "scripts/scoped_pytest.py",
+        "tests/regression/test_session_preflight.py",
+        "tests/regression/test_auto_update_due_gate.py",
+        "tests/regression/test_startup_update_gate.py",
+        "tests/regression/test_auto_update_scheduler.py",
+        "tests/regression/test_auto_update_child_watchdog.py",
+        "tests/regression/test_incremental_check_truth.py",
+        "tests/regression/test_qfq_catchup_scope.py",
+        "tests/regression/test_pre_commit_checks_staged_content.py",
+        "-q"
+      ],
+      "exit_code": 0,
+      "status": "pass",
+      "duration_ms": 24504,
+      "output_tail": "........................................................................ [ 92%]\n......                                                                   [100%]\n78 passed in 23.41s\n\n已删除运行根 vd-scoped-39vx4wl3（耗时 24.2s）",
+      "output_encoding_errors": 0
+    },
+    {
+      "name": "ruff",
+      "command": [
+        "D:\\Mr.Q\\掌控经济\\value-dashboard\\.agents\\worktrees\\audit-rework-onboarding-architecture\\.venv\\Scripts\\python.exe",
+        "-m",
+        "ruff",
+        "check",
+        "app",
+        "tests/regression"
+      ],
+      "exit_code": 0,
+      "status": "pass",
+      "duration_ms": 207,
+      "output_tail": "All checks passed!",
+      "output_encoding_errors": 0
+    },
+    {
+      "name": "rework_guards",
+      "command": [
+        "D:\\Mr.Q\\掌控经济\\value-dashboard\\.agents\\worktrees\\audit-rework-onboarding-architecture\\.venv\\Scripts\\python.exe",
+        "scripts/check_rework_guards.py"
+      ],
+      "exit_code": 0,
+      "status": "pass",
+      "duration_ms": 3280,
+      "output_tail": "反返工护栏通过（10 组规则）",
+      "output_encoding_errors": 0
+    },
+    {
+      "name": "preflight",
+      "command": [
+        "D:\\Mr.Q\\掌控经济\\value-dashboard\\.agents\\worktrees\\audit-rework-onboarding-architecture\\.venv\\Scripts\\python.exe",
+        "scripts/session_preflight.py",
+        "--json"
+      ],
+      "exit_code": 0,
+      "status": "pass",
+      "duration_ms": 1633,
+      "output_tail": "{\n  \"status\": \"WARN\",\n  \"checks\": [\n    {\n      \"name\": \"工作区\",\n      \"status\": \"WARN\",\n      \"detail\": \"有 18 个未提交改动（.githooks/README.md、.githooks/pre-commit、AGENTS.md、app/web/main.py、docs/README.md 等 18 个文件）\",\n      \"next_step\": \"确认是不是你自己的；不是就先提交/询问，别在别人的未完成改动上开工（reports/144 C1）\"\n    },\n    {\n      \"name\": \"worktree\",\n      \"status\": \"PASS\",\n      \"detail\": \"已在私有 worktree 内（W4 已满足）：D:/Mr.Q/掌控经济/value-dashboard/.agents/worktrees/audit-rework-onboarding-architecture；另有 8 个 worktree（知情即可）\",\n      \"next_step\": \"\"\n    },\n    {\n      \"name\": \"pytest\",\n      \"status\": \"PASS\",\n      \"detail\": \"没有其他 pytest 在跑\",\n      \"next_step\": \"\"\n    },\n    {\n      \"name\": \"端口\",\n      \"status\": \"PASS\",\n      \"detail\": \"8765 空闲\",\n      \"next_step\": \"\"\n    },\n    {\n      \"name\": \"写租约\",\n      \"status\": \"PASS\",\n      \"detail\": \"正式库无人持有写租约\",\n      \"next_step\": \"\"\n    },\n    {\n      \"name\": \"临时目录\",\n      \"status\": \"PASS\",\n      \"detail\": \"%TEMP% 合计 6.6 GB；其中我们造的运行根 0.0 GB / 15 个\",\n      \"next_step\": \"\"\n    }\n  ]\n}",
+      "output_encoding_errors": 0
+    },
+    {
+      "name": "skill_registry",
+      "command": [
+        "D:\\Mr.Q\\掌控经济\\value-dashboard\\.agents\\worktrees\\audit-rework-onboarding-architecture\\.venv\\Scripts\\python.exe",
+        "C:\\Users\\qhdjxgm\\.agents\\skills\\experience-sedimentation\\scripts\\validate_registry.py",
+        "--target-root",
+        "docs/skills",
+        "--registry",
+        ".planning/2026-12-13-architecture-rework-audit/skill-registry.json"
+      ],
+      "exit_code": 0,
+      "status": "pass",
+      "duration_ms": 109,
+      "output_tail": "[OK] Current docs: 3\n[OK] Rulesets: 3\n[OK] Covered lesson files: 3",
+      "output_encoding_errors": 0
+    },
+    {
+      "name": "hook_syntax",
+      "command": [
+        "D:\\Git\\bin\\sh.EXE",
+        "-n",
+        ".githooks/pre-commit"
+      ],
+      "exit_code": 0,
+      "status": "pass",
+      "duration_ms": 46,
+      "output_tail": "",
+      "output_encoding_errors": 0
+    },
+    {
+      "name": "post_write_rework_guards",
+      "command": [
+        "D:\\Mr.Q\\掌控经济\\value-dashboard\\.agents\\worktrees\\audit-rework-onboarding-architecture\\.venv\\Scripts\\python.exe",
+        "scripts/check_rework_guards.py"
+      ],
+      "exit_code": 0,
+      "status": "pass",
+      "output_tail": "反返工护栏通过（10 组规则）",
+      "output_encoding_errors": 0
+    }
+  ]
+}

@@ -3,12 +3,12 @@ title: 代码地图（CODE MAP）—— 想改 X 就读 Y
 status: approved
 category: reference
 created: 2026-11-17
-last-reviewed: 2026-11-22
+last-reviewed: 2026-12-13
 ---
 
 # 代码地图
 
-> **这份文件的唯一目的**：把"读懂本项目需要读 88 个模块 / 60,130 行"压缩成
+> **这份文件的唯一目的**：把"按入口读整棵静态依赖树"压缩成
 > "按任务读 3–5 个文件"。配套数字与判断依据见 `reports/134`。
 >
 > 读法：**先看 §1 的 30 行心智模型，再从 §3 的表里找你今天要改的东西。**
@@ -19,9 +19,9 @@ last-reviewed: 2026-11-22
 ## 1. 心智模型（60 秒）
 
 ```
-                      ┌───────────────────────── config/default.yaml（153 个键）
+                      ┌───────────────────────── config/default.yaml（配置单一来源）
                       │
-外部数据源 ──▶ adapters/（19 个适配器 + AdapterManager）
+外部数据源 ──▶ adapters/（源适配器 + AdapterManager）
                       │        · 每个适配器只负责"取数 + 分类错误 error_kind"
                       ▼
               ┌───────────────┐         ┌────────────────────┐
@@ -56,10 +56,10 @@ last-reviewed: 2026-11-22
 
 | 顺序 | 文件 | 看什么 |
 |---|---|---|
-| 1 | `app/core/update.py` | `IncrementalUpdater`（6,633 行 / 137 方法，**先只看 `_run_incremental_update_flow` 里的 `report_step(...)` 序列**，那 26 行就是完整步骤清单） |
+| 1 | `app/core/update_parts/flow.py` | **主流程实现在这里**；先看 `run_incremental_update_flow` 的 `report_step(...)` 序列。`update.py` 仍保留 `IncrementalUpdater` 与兼容/未迁移职责，入口的 `_run_incremental_update_flow` 只是委托 |
 | 2 | `app/core/adapters/manager.py` | 多源回退、熔断、错误分类 |
-| 3 | `app/core/job_status.py` | 状态怎么归并（107 行，先读它比读 update 划算） |
-| 4 | `app/core/update_steps.py` | **`STEP_ORDER`（26 步）是步骤清单的唯一来源**（每步带 `label`）；`auto_update.py` 的 `STEP_LABELS` 由它派生，不要再手写第二份 |
+| 3 | `app/core/job_status.py` | 状态怎么归并；新状态还要核 controller 日志、前端文案与持久化 |
+| 4 | `app/core/update_steps.py` | **`STEP_ORDER` 是可读步骤清单的唯一来源**（实现顺序由结构测试核对）（每步带 `label`）；`auto_update.py` 的 `STEP_LABELS` 由它派生，不要再手写第二份 |
 
 > 反直觉：`auto_update.py` 只负责**调度与子进程生命周期**，不负责更新内容；内容全在 `update.py`。
 
@@ -89,7 +89,7 @@ last-reviewed: 2026-11-22
 |---|---|---|
 | 加一个指标（比率类） | `docs/skills/composite-indicator/SKILL.md` → `indicators/calculator.py` | `screening/engine.py`(白名单) `screening/field_units.py`(单位) `storage/schema.py`(列) `frontend/src/utils/screening-format.ts`(单位/标签) `derived_snapshot_domains()`(若外部算) |
 | 加一个数据源 | `core/adapters/<name>_adapter.py` + `config/default.yaml` 的井号链 | `adapters/manager.py`(错误分类) `schema.py`(源名 Literal) `tests/regression/test_adapter_configuration.py` |
-| 改更新顺序/加一步 | `update.py::_run_incremental_update_flow`（`report_step` 序列） | `job_status.merge_step_status()` 的归并、前端数据状态页字段 |
+| 改更新顺序/加一步 | `update_parts/flow.py::run_incremental_update_flow`（`report_step` 序列）与 `update_steps.py::STEP_ORDER` | `job_status.merge_step_status()` 的归并、前端数据状态页字段 |
 | 改发布门禁阈值 | `data_quality.py::gate_hard_block_threshold` | readiness (`web/main.py`)、`data_status.py`（必须同源） |
 | 改体检规则 | `quality/asset_health.py`（规则表 + severity/tier） | `data_quality.py::_SNAPSHOT_BLOCKING_WARNINGS`、前端 `data-quality.ts` 的码表 |
 | 改"空值为什么空" | `quality/null_reasons.py`（6 种）→ `null_reason_sweeper.py`（判定） | 前端 tooltip 文案表 |
@@ -98,9 +98,9 @@ last-reviewed: 2026-11-22
 | 改 A+H 相关 | `core/ah_metrics.py`（算）+ `scripts/refresh_ah_market_snapshot.py`（落库） | `ah_market_snapshot` 表、`/api/stock/{code}/ah-metrics` |
 | 改库结构 | `storage/schema.py`（DDL + `schema_migrations`） | `docs/STATUS.md` 的 schema 版本、`data_quality` 的 `SCHEMA_DDL_DRIFT` |
 | 改前端页面 | `frontend/src/views/*.vue` + `frontend/src/types/*.ts` + `frontend/src/http.ts` | `npm run build` 会同步到 `app/web/static/`（`sync-static.mjs`），**不要手改 static/** |
-| 加 CLI 命令 | `app/cli/main.py`（Typer 子 app） | 命名风格：现有 65 个 snake_case 与 24 个 kebab-case 混用，**新增一律 kebab-case** |
-| 跑/修数据 | `scripts/` 下的 `repair_*`（16 个）/ `fetch_*`（11 个）/ `import_*`（12 个），默认 dry-run、`--yes` 落库 | 危险脚本规范见 `scripts/verify_no_dangerous_maintenance.py` |
-| **删任何"看起来多余"的东西** | `docs/reports/136` §7（可移除清单）/ §8（不要删清单）→ 本文件 §9 | 先确认它防的是哪次事故；`AGENTS.md` §8 的 10 项永久保留 |
+| 加 CLI 命令 | `app/cli/main.py`（Typer 子 app） | 历史命令 snake/kebab 混用，**新增一律 kebab-case，旧名保留兼容** |
+| 跑/修数据 | `scripts/` 下对应的 `repair_*` / `fetch_*` / `import_*`，**不能假设默认 dry-run**；先查入口副作用、备份与单写者协调。`scripts/_clean_overrides.py` 是已确认的反例，禁止 import 验证 | 危险脚本规范见 `scripts/verify_no_dangerous_maintenance.py` |
+| **删任何"看起来多余"的东西** | 本文件 §9 + `AGENTS.md` 不要删清单 | `reports/136` 已 historical；先核当前消费者、事故防线、runbook 和打包路径 |
 | **加一个"全局隐藏某只股票"的机制**（黑名单/白名单/忽略名单） | `app/core/blacklist.py`（排除谓词的**唯一**生成点 `exclusion_condition()`） | 读侧出口清单见 `docs/runbooks/ops-knowledge-base.md` §20；单股端点写进 `stock_detail.py` 的 `_guarded_router`，否则结构性测试会红；**不要**停止抓取，理由见 KB U2 |
 | **加一条「自动拉黑」规则 / 改浮动黑名单口径** | `app/core/floating_blacklist.py`（`PRESET_RULES` 与 `refresh()`） | 规则**禁写绝对日期**（用相对年限/滚动指标，否则第二年就失效），门禁在 `test_floating_blacklist_rules.py`；求值必须 `pool_excludes_floating=False`，否则自筛自；口径裁定见 KB §22 |
 | **要同时开第二个会话 / 并行干活** | 先跑 `uv run --locked python scripts/session_preflight.py`（`AGENTS W4` 的执行器），再按 `docs/skills/multi-agent-safe-session/SKILL.md` 开工 | 工作树 `git worktree`、端口按 `web.port` 分、**全量 S1 只由主控串行跑**；提交禁 `git add -A`。事故全貌见 `reports/144`，机器级硬事实见 KB §21 |
@@ -111,7 +111,7 @@ last-reviewed: 2026-11-22
 
 | 词汇 | 取值 | 定义在哪 | 用途 |
 |---|---|---|---|
-| **作业/步骤状态** | `rejected > failed/error > partial > success/ok > skipped` | `core/job_status.py::_STATUS_SEVERITY` | 更新任务对外状态；`rejected` 吸收一切 |
+| **作业/步骤状态** | `rejected > failed/error > partial > success/ok/success_with_retries > skipped`；`up_to_date` 是良性终态 | `core/job_status.py` | 聚合、日志和前端展示都要核；`rejected` 吸收一切 |
 | **适配器错误分类** | `none / legal_empty / per_symbol_data_error / source_unsupported / source_unavailable / deadline / truncated_ok` | `core/adapters/base.py::ErrorKind` | 决定是否计入熔断、是否重试 |
 | **告警码** | `SNAPSHOT_STALE / LINEAGE_INVALID / MINIMUM_DATA_NOT_READY / ...`（26 个） | `core/data_quality.py` | 进 `warning_codes`，决定是否遮蔽整站/字段 |
 | **体检严重度** | `block / disclose / inventory` | `quality/asset_health.py` | 只有 block 进 `warning_codes` / 退出码 |
@@ -128,10 +128,10 @@ last-reviewed: 2026-11-22
 
 | 现象 | 事实 |
 |---|---|
-| `data_quality.py` vs `quality/` | 前者是**门禁/告警/可信判定**（2,039 行）；后者是**体检规则 + 空值原因 + 归档核验**（4,471 行）。两者不是父子关系，是两套并行的"质量"概念 |
+| `data_quality.py` vs `quality/` | 前者是**门禁/告警/可信判定**；后者是**体检规则 + 空值原因 + 归档核验**。两者不是父子关系，是不同语义域；不要为消歧强行合并 |
 | `masked_fields_for_codes()` vs `masked_indicator_fields()` | 曾**同一个函数两个名字**（别名）。2026-11-17 已删除别名（`reports/137`），现在只有 `masked_fields_for_codes()` 一个公开入口，由 `test_trust_gate_single_entry.py` 守护 |
 | `app/core/pdf/` | `reports/123` 说"PDF 方案已删除"——删的是**分红除权日 PDF 解析链**；`pdf/manager.py` 是**公告 PDF 下载/归档**，仍然活着（CLI `vd data download_pdf`） |
-| `scripts/` vs `app/core/` 里的同名能力 | 81 个脚本里有 66 个**直接连 DuckDB**；它们承载了"一次性/维护"逻辑，不在运行时主链上。改运行时要看 `app/`，改历史数据要看 `scripts/`，两者**没有共享的仓储层** |
+| `scripts/` vs `app/core/` 里的同名能力 | 很多维护脚本直接连库，承载"一次性/维护"逻辑。财务 UPSERT 已有部分复用，但 backfill、价格维护和增量仍有独立写入链；没有统一仓储层 |
 | `update.py` vs `init.py` vs `backfill.py` | 三个都能写行情/财务：`init`=首次全量、`backfill`=补历史缺口、`update`=日常增量。**同一个数据可能有三条写入路径**，改口径要三处一起看 |
 | `domain` | 至少三种用法：①数据域（treasury/business）②DSL 字段域（`balance.`/`income.`）③空值原因域（`snapshot`/`ext`）。看上下文判断 |
 
@@ -139,14 +139,11 @@ last-reviewed: 2026-11-22
 
 ## 6. 运行时 vs 维护面（决定你"要不要读"）
 
-按 `reports/134` 实测：
+当前静态闭包以 `scripts/onboarding_metrics.py --json` / 最新证据为准。下面区分运行时与维护面，不沿用过时数量：
 
-- **运行时**（`app.web.main` ∪ `app.cli.main` ∪ `core.auto_update` 可达）：**88 模块 / 60,130 行**
-- **维护面**（只被 `scripts/` 或测试调用）：**17 模块 / 3,055 行**
-  - `quality/null_reason_sweeper.py` 1,441 行（只由 `scripts/classify_null_reasons.py` 使用）
-  - `ah_metrics.py` 935 行（只由 `scripts/refresh_ah_market_snapshot.py` 使用）
-  - `adapters/hk_price_adapter.py` 496 行、`storage/cold_archive_guard.py` 115 行
-  - （`csmar_formulas.py` 198 行已于 2026-11-17 迁到 `tests/support/csmar_field_verdicts.py`，见 `reports/137`）
+- `quality/null_reason_sweeper.py` 由 `scripts/classify_null_reasons.py` 写、Web 读；**已裁决不迁出**。
+- `ah_metrics.py` 等维护面实现按实际调用链阅读；静态 import 闭包不等于数据生产—消费全链。
+  - `csmar_formulas.py` 已迁至测试支持面，不要重复迁。
 
 > 新人第一周**不要读维护面**。等你要跑数据修复时再按 §3 最后一行进。
 
@@ -157,7 +154,7 @@ last-reviewed: 2026-11-22
 **第 1 天（4 小时，只求能改一个 bug）**
 1. `AGENTS.md`（6 千字，规则与红线）
 2. 本文件 §1–§3
-3. `core/job_status.py`（80 行，整个状态语义都在这里）+ `core/update.py::_run_incremental_update_flow`（只看 `report_step(...)` 序列那 25 行）
+3. `core/job_status.py` + `core/update_parts/flow.py::run_incremental_update_flow` 的 `report_step(...)` 序列
 4. 跑一次 `scripts/s1-pytest.ps1 tests/regression`（了解门禁长什么样）
 
 **第 2–3 天（建立"为什么这么多门禁"的直觉）**
@@ -167,12 +164,12 @@ last-reviewed: 2026-11-22
 
 **第 1 周（按任务深入）**
 8. `screening/engine.py` + `dsl/`（如果要做指标/筛选）
-9. `codegraph`/import 图：`uv run python scripts/onboarding_metrics.py --compare <baseline>`
-10. **门禁**：`scripts/check_rework_guards.py`（一条命令跑 RG1–RG9）——代码语义 5 组 + 仓库完整性 4 组
+9. `codegraph`/import 图：`uv run python scripts/onboarding_metrics.py --compare <baseline>`；当前复核入口为 `reports/211` §3，旧数字只看历史基线
+10. **门禁**：`scripts/check_rework_guards.py`（一条命令跑 RG1–RG10）——代码语义与仓库完整性两组
     （编号唯一 / supersede 闭环 / 真相源不引用作废结论 / 测试资产必须入库）；仓库完整性部分在 `scripts/repo_integrity_guards.py`，带基线棘轮 `docs/evidence/repo-integrity-baseline.json`
-11. **提交钩子**：`.githooks/pre-commit`（已装，`core.hooksPath=.githooks`）提交时自动跑上面 9 组 + 暂存 `.py` 的 ruff
+11. **提交钩子**：`.githooks/pre-commit`（已装，`core.hooksPath=.githooks`）提交时自动跑上面门禁 + 对暂存快照的 ruff
 12. **写硬数字前**：读 `docs/skills/hard-facts-registry/SKILL.md`（数字必须可复算、只引用不手抄，见 `AGENTS R2`）
-10. 需要历史时再按 §3 查 `docs/reports/NNN`（**注意 59/134 已 superseded（44%），先看 front-matter**）；
+13. 需要历史时再按 §3 查 `docs/reports/NNN`（先看 front-matter；旧 superseded 数字会漂移，别硬抄）；
     要找某个测试测什么，先看 `tests/regression/README.md` 的旧名→新名映射表
 
 ---
@@ -181,21 +178,25 @@ last-reviewed: 2026-11-22
 
 | 疑问 | 答案（一句话） |
 |---|---|
-| 为什么每个模块顶部都有 `reports/NNN`？ | 代码里 325 处引用报告：这些是**事故编号**，不是设计文档。行为看 docstring 第一段，编号只在追责/溯源时看 |
+| 为什么每个模块顶部都有 `reports/NNN`？ | 代码里大量 `reports/NNN` 引用：这些是**事故编号**，不是设计文档。行为看 docstring 第一段，编号只在追责/溯源时看 |
 | 为什么有的函数 500 行不分拆？ | 多数是"事故修复时把 5 个分支塞进同一事务"的历史产物（`_update_prices_incremental` 501 行）。拆分方案见 `reports/134` §5 S1 |
 | 为什么判空/判可信要跨 8 个文件？ | 可信判定只有 `indicator_trust()` 一个出口，但那 8 个文件都在**调用**它；改判据只改 `data_quality.py` |
-| 为什么有 19 个 adapter 又有 19 个 `_to_float`？ | `_to_float` 在 7 个模块各有一份，**语义还不一样**（有的拒 inf、有的不拒）——这是已知债务，见 `reports/134` §5 S5 |
+| 为什么适配器/工具里有多个 `_to_float`？ | 公共转换已收口大部分；剩余 bool/NaN/Inf 语义不同，不能只按名称机械合并。日期转换也有 `str` 与 `date` 两类返回值 |
 | 为什么测试文件叫 `test_fix20261112_*`？ | 以前按事故日期命名；2026-11-17 已全部改为按行为命名（`incident_named_tests` 25 → 0），旧名→新名映射见 `tests/regression/README.md`；新测试请按 `test_<域>_<行为>.py` 命名 |
 
 ---
 
-## 9. 已确认可移除 / 不要删（`reports/136` §7 / §8）
+## 9. 当前删除决策与后续简化
 
-**要删东西之前只读两处**：`docs/reports/136` **§7 可移除清单**（按 L0→L3 风险排序，可直接执行）
-与 **§8 不要删清单**（每一条都对应一次已发生的事故）。
+**先读 `AGENTS.md` 的不要删清单，再查 tests/scripts/spec/runbooks/打包消费者。**
+`reports/136` 已 historical，只能追溯；本次复核见 `reports/211`（last-reviewed 2026-12-13）。
+**本次没有找到新的、已证明安全的现行文件删除项。**
 
-- **已执行（2026-11-17，见 `reports/137`）**：`/design-preview` 路由 + `ResearchWorkbenchPreviewPage.vue`（123 行假数据）+ `App.vue` 里 4 处 `staticPreview` 死分支、`masked_indicator_fields()` 纯别名、`csmar_formulas.py` 迁入 `tests/support/`、S0 runbook 改 `historical`、`_domestic_direct` 全套（`adapters/_net.py` 已删）、25 个事故命名测试改为行为命名、打包配置改为构建期自动同步。
-- **已撤回（复核后发现不能删/不能改）**：① `scripts/legacy_dangerous/` 不能删——`test_maintenance_scripts_safety.py` 把它当固定 fixture（存在性 + 内容断言）；② `app/web/static/index.html` 保留跟踪——不是为了过 wheel 测试（那测试本来就要求构建后产物），而是为了让 fresh clone 直接能服务 SPA 根路径；③ 3 处 `trust_env=False` 从清理提交撤回——它会真实改变代理路由且失败静默，属需真机验证的独立决策。理由与证据见 `reports/137` §3。
-- **待实测/下一轮**：`screening_readiness_cache`（先测干净库冷启动耗时）、schema 迁移折叠、`null_reason_sweeper` 迁出、`_to_float` 剩余 8 份（`supplement`/`financial_guards` 等）、`_to_date` ×6、`data_quality` 与 `quality/` 合并、`update.py` 完整拆分（见 `reports/137` §5）。
-- **不要删**：`path_policy`/S1 包装器、`update_lock`、`ErrorKind` 七分类、`merge_step_status`、门禁阈值 `max(50,1%)`、`field_units` 双份、`DerivedSnapshotDomain`、`cold_archive` 视图、`cli/protocol` 的 plan→confirm、`dividend_yield` shim —— 逐条理由与对应事故见 `AGENTS.md` §8。
-- **L3 需实测**：`screening_readiness_cache`（`reports/136` §6.5）先测干净库冷启动耗时再决定，未实测前不动。
+- **已移除，勿重复派工**：`_domestic_direct`、预览页、旧公共遮蔽别名、运行时 CSMAR 裁定器及已删的一次性脚本。
+- **当前有真实消费者**：`null_reason_sweeper`（已裁决不迁）、`screening_readiness_cache`（正确性职责）、
+  `legacy_dangerous`、跟踪的 `app/web/static/index.html`、冷库维护脚本及 `populate_csrc_industry.py`。
+- **配置是有意保留的生成物**：根配置为唯一来源，构建期同步包内兜底；不要用删副本代替打包验证。
+- **同样不可按旧清单删除**：DSL、health 的 severity/tier、NULL 六义。
+- **需要迁移，不宜直接删**：巨型 update 对象和长 flow/price 管线，按小垂直切片拆；schema 折叠先做真实旧库升级 fixture；
+  质量域先抽无副作用的字段 catalog；同名日期/数字函数只合并语义相同的子集。
+- 结构指标不能只看单文件行数，也要覆盖委托、owner 可达职责、长函数和联合主流程预算。

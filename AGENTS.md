@@ -111,7 +111,7 @@ uv lock --locked
 
 - 规则：**开工前**先跑 `uv run --locked python scripts/session_preflight.py`（查他人未提交改动 / 其他
   worktree / 8765 端口 / 别人的 pytest 进程）。BLOCK 就换私有资源：工作树 `git worktree`（本环境可用
-  `create_worktree`）、分支独立、Web 端口按 `web.port` 分配、**全量 S1 只由主控串行跑**（端口与 Python
+  `enter_worktree`）、分支独立、Web 端口按 `web.port` 分配、**全量 S1 只由主控串行跑**（端口与 Python
   进程表是机器级的，worktree 隔不开）；agent 在跑时不重启共享 Web 服务、不写正式库，验证接口只在
   临时库起临时实例。命令级流程见 `docs/skills/multi-agent-safe-session/SKILL.md`。
 - 为什么：`reports/144` §2 —— 同工作树两写者一次踩出 6 类冲突：改动被对方 `commit` 吸走两次、5 个历史
@@ -151,7 +151,7 @@ uv lock --locked
 - 规则：同时跑多个 agent 时，先按文件/目录划分**互斥的写域**写进任务书（「你只准写这 N 个文件」），
   跨域修改走主控串行合入。**提交只按显式路径**：`git add <file>…` / `git commit -- <file>…`，
   禁止 `git add -A`、`git add .`、`git commit -a`，提交前 `git diff --cached --stat` 核有无跨主题文件混入。
-  **新建模块必须先单独入库**再让别人 `import`——「未跟踪的新文件 + 已被引用」会让历史提交在新克隆上崩。
+  **新建模块必须先单独入库**再让别人 `import`；提交钩子审核**索引快照**，worktree 列表读取用 `--porcelain`（`reports/211`）。
 - 为什么：`reports/140` §R9 —— `0024586` 与 `f6e9cd2` 在 `calculator.py`/`update.py` 上重叠 5.5 小时；
   `W1–W7` 原本**没有一条**涉及文件所有权，而静态门禁只能事后抓、管不了同时写。`reports/144` §2 C1/C2
   是同一事故的**被撞方视角**：双方都写了"只改这 N 个文件"、也都按路径 `git add`，仍被对方 `commit -a`
@@ -219,7 +219,7 @@ PDF 除权日方案 26 小时建成又被整体删除（1,769 行）。根因不
   这是四份调查一致指向的**单一最大返工源**，且是唯一"没有任何执行器"的那一类。）
 - ✅ **"改了多少行"必须修前按同一谓词数一遍 + 修后终检**，不采信驱动返回的 rowcount
   （DuckDB 对 `UPDATE` 返回 −1；`reports/138` §3.4 里同一个坑踩了三次）
-- ✅ 新增探针/门禁时，必须同时写"它会失败"的反向用例（`reports/125` 的守卫空转 24 小时的教训）
+- ✅ 新增探针/门禁时，必须同时写"它会失败"的反向用例；验证对象与实际提交必须是同一索引快照，未知执行异常不得包装成环境问题放行（`reports/125`、`reports/211`）
 - 🔒 门禁：RG2、`tests/regression/test_rework_guards.py` §2（检查器必须抓得到）
 
 ### R3 派生列三件套：保全 + 重建 + 校验（缺一不可）

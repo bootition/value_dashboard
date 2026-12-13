@@ -1,6 +1,6 @@
 ---
 title: Git 考古与可安全移除的历史包袱（2026-11-17）
-status: approved
+status: historical
 category: reports
 created: 2026-11-17
 last-reviewed: 2026-11-17
