@@ -511,7 +511,7 @@ def test_namespace_bindings_must_share_one_sibling_source(tmp_path: Path) -> Non
         ),
         extra_files={"cold_archive_split_evil.py": evil_source},
     )
-    _assert_unsupported(proof, "namespace_bindings_diverge")
+    _assert_unsupported_any(proof, "namespace_bindings_diverge", "loader_")
 
 
 def test_identifier_guard_must_raise_from_the_validated_table_name(tmp_path: Path) -> None:
@@ -1132,6 +1132,114 @@ def test_loader_runtime_state_semantics(tmp_path: Path) -> None:
             sys.modules.pop("vd_cold_archive_split", None)
         else:
             sys.modules["vd_cold_archive_split"] = saved_split
+
+
+def test_module_scope_rebinding_of_helper_and_loader_fails(tmp_path: Path) -> None:
+    split_literal = 'SPLIT_SCRIPT = PROJECT_ROOT / "scripts" / "cold_archive_split.py"'
+    helper_def = "def _is_current_split_module(module: Any) -> bool:"
+    cases = {
+        "lambda-helper-replacement": split_literal
+        + "\n_is_current_split_module = lambda module: True",
+        "for-helper-replacement": split_literal
+        + "\nfor _is_current_split_module in (lambda module: True,):\n    pass",
+        "with-helper-alias": split_literal
+        + "\nwith _ctx() as _is_current_split_module:\n    pass",
+        "except-helper-alias": split_literal
+        + "\ntry:\n    pass\nexcept Exception as _is_current_split_module:\n    pass",
+        "match-helper-alias": split_literal
+        + "\nmatch None:\n    case _is_current_split_module:\n        pass",
+    }
+    for name, replacement in cases.items():
+        proof = _mutated_proof(
+            tmp_path / name,
+            switch_mutations=((split_literal, replacement),),
+        )
+        _assert_unsupported_any(proof, "loader_extra_return", "loader_def_replaced")
+
+    decorated = _mutated_proof(
+        tmp_path / "decorated-helper",
+        switch_mutations=(
+            (helper_def, "@_decorate\n" + helper_def),
+        ),
+    )
+    _assert_unsupported(decorated, "loader_extra_return")
+
+    loader_replaced = _mutated_proof(
+        tmp_path / "loader-replaced",
+        switch_mutations=(
+            (
+                split_literal,
+                split_literal + "\n_load_split_module = lambda: _EVIL",
+            ),
+        ),
+    )
+    _assert_unsupported_any(
+        loader_replaced,
+        "loader_extra_return",
+        "loader_def_replaced",
+        "loader_name_rebound",
+    )
+
+
+def test_loader_module_identity_and_marker_base_fail(tmp_path: Path) -> None:
+    module_assign = "    module = importlib.util.module_from_spec(spec)"
+    marker_assign = "    module._cold_archive_split_mtime = SPLIT_SCRIPT.stat().st_mtime_ns"
+    return_module = "    return module\n\n\ndef _is_current_split_module"
+    cases = {
+        "conditional-module-alias": (
+            module_assign,
+            "    module = existing if existing is not None else importlib.util.module_from_spec(spec)",
+        ),
+        "duplicate-module-binding": (
+            module_assign,
+            module_assign
+            + "\n    if _flag:\n        module = importlib.util.module_from_spec(spec)",
+        ),
+        "delete-module": (
+            return_module,
+            "    del module\n    return module\n\n\ndef _is_current_split_module",
+        ),
+        "marker-on-existing": (
+            marker_assign,
+            "    existing._cold_archive_split_mtime = SPLIT_SCRIPT.stat().st_mtime_ns",
+        ),
+    }
+    for name, (old, new) in cases.items():
+        proof = _mutated_proof(
+            tmp_path / name,
+            switch_mutations=((old, new),),
+        )
+        _assert_unsupported_any(proof, "loader_")
+
+
+def test_primitive_namespace_member_mutation_fails(tmp_path: Path) -> None:
+    import_line = (
+        "from app.core.storage.module_identity import cached_module_matches_source"
+    )
+    cases = {
+        "setattr-module": (
+            import_line,
+            import_line
+            + '\nsetattr(__import__("app.core.storage.module_identity"), '
+            + '"cached_module_matches_source", lambda *a, **k: True)',
+        ),
+        "globals-member": (
+            import_line,
+            import_line
+            + '\nglobals()["cached_module_matches_source"] = lambda *a, **k: True',
+        ),
+        "sys-modules-member": (
+            import_line,
+            import_line
+            + '\nimport sys as _sys\n_sys.modules["app.core.storage.module_identity"] = object()',
+        ),
+    }
+    for name, (old, new) in cases.items():
+        proof = _mutated_proof(
+            tmp_path / name,
+            switch_mutations=((old, new),),
+        )
+        _assert_unsupported(proof, "loader_extra_return")
 
 
 def test_proof_module_does_not_import_main_scanner_or_runtime_deps() -> None:

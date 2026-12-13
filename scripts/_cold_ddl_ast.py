@@ -245,8 +245,10 @@ def _binding_nodes(scope: ast.AST, name: str) -> list[ast.AST]:
             targets = [node.target]
         elif isinstance(node, ast.Delete):
             targets = list(node.targets)
-        elif isinstance(node, ast.ExceptHandler) and node.name == name:
-            found.append(node)
+        elif isinstance(node, (ast.ExceptHandler, ast.MatchAs, ast.MatchStar, ast.MatchMapping)):
+            bound = node.rest if isinstance(node, ast.MatchMapping) else node.name
+            if bound == name:
+                found.append(node)
         else:
             continue
         if any(
@@ -409,6 +411,7 @@ def _verify_loader(
         raise _Unsupported(f"split_source_missing:{split_path.name}")
     spec_name = _assigned_name(loader, spec_call)
     module_name = None
+    module_assign: ast.Assign | None = None
     for node in ast.walk(loader):
         if (
             not isinstance(node, ast.Assign)
@@ -426,8 +429,83 @@ def _verify_loader(
             and value.args[0].id == spec_name
         ):
             module_name = node.targets[0].id
+            module_assign = node
     if module_name is None:
         raise _Unsupported(f"loader_module_chain_missing:{loader.name}")
+    if module_assign is None or not any(
+        statement is module_assign for statement in loader.body
+    ):
+        raise _Unsupported(f"loader_module_not_direct_binding:{loader.name}")
+    if _binding_nodes(loader, module_name) != [module_assign]:
+        raise _Unsupported(f"loader_module_aliased_or_rebound:{loader.name}")
+    if loader.decorator_list:
+        raise _Unsupported(f"loader_decorated:{loader.name}")
+    switch_tree = _parse(switch_file)
+    loader_defs = [
+        node
+        for node in switch_tree.body
+        if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef))
+        and node.name == loader.name
+    ]
+    if (
+        len(loader_defs) != 1
+        or loader_defs[0].lineno != loader.lineno
+        or loader_defs[0].decorator_list
+    ):
+        raise _Unsupported(f"loader_def_replaced:{loader.name}")
+    if _binding_nodes(switch_tree, loader.name):
+        raise _Unsupported(f"loader_name_rebound:{loader.name}")
+    marker_assignments = [
+        node
+        for node in ast.walk(loader)
+        if isinstance(node, ast.Assign)
+        and len(node.targets) == 1
+        and isinstance(node.targets[0], ast.Attribute)
+        and isinstance(node.targets[0].value, ast.Name)
+        and node.targets[0].value.id == module_name
+    ]
+    if len(marker_assignments) != 1:
+        raise _Unsupported(f"loader_marker_base:{loader.name}")
+    marker_value = marker_assignments[0].value
+    if not (
+        isinstance(marker_value, ast.Attribute)
+        and marker_value.attr == "st_mtime_ns"
+        and isinstance(marker_value.value, ast.Call)
+        and isinstance(marker_value.value.func, ast.Attribute)
+        and marker_value.value.func.attr == "stat"
+    ):
+        raise _Unsupported(f"loader_marker_value:{loader.name}")
+    registered = [
+        node
+        for node in ast.walk(loader)
+        if isinstance(node, ast.Assign)
+        and len(node.targets) == 1
+        and isinstance(node.targets[0], ast.Subscript)
+        and isinstance(node.targets[0].value, ast.Attribute)
+        and node.targets[0].value.attr == "modules"
+        and isinstance(node.targets[0].value.value, ast.Name)
+        and node.targets[0].value.value.id == "sys"
+        and isinstance(node.targets[0].slice, ast.Name)
+        and isinstance(node.value, ast.Name)
+        and node.value.id == module_name
+    ]
+    if len(registered) != 1:
+        raise _Unsupported(f"loader_registration:{loader.name}")
+    executed = [
+        node
+        for node in ast.walk(loader)
+        if isinstance(node, ast.Call)
+        and isinstance(node.func, ast.Attribute)
+        and node.func.attr == "exec_module"
+        and len(node.args) == 1
+        and isinstance(node.args[0], ast.Name)
+        and node.args[0].id == module_name
+    ]
+    if len(executed) != 1:
+        raise _Unsupported(f"loader_exec_same_module:{loader.name}")
+    name_expr = _single(local.get(spec_call.args[0].id) if isinstance(spec_call.args[0], ast.Name) else None, "spec_name")
+    if not (isinstance(name_expr, ast.Constant) and isinstance(name_expr.value, str)):
+        raise _Unsupported(f"loader_spec_name_not_literal:{loader.name}")
     loader_returns = _returns(loader)
     if not loader_returns or not (
         isinstance(loader_returns[-1].value, ast.Name)
@@ -444,6 +522,77 @@ def _verify_loader(
         f"(line {loader.lineno})"
     )
     return split_path.resolve(), evidence
+
+
+def _module_scope_conflict(
+    tree: ast.Module,
+    protected: set[str],
+    allowed_nodes: set[int] | None = None,
+) -> bool:
+    allowed = allowed_nodes or set()
+    for name in protected:
+        if _binding_nodes(tree, name):
+            return True
+
+    def targets_of(node: ast.AST) -> list[ast.expr]:
+        if isinstance(node, ast.Assign):
+            return list(node.targets)
+        if isinstance(node, (ast.AnnAssign, ast.AugAssign)):
+            return [node.target]
+        if isinstance(node, ast.Delete):
+            return list(node.targets)
+        return []
+
+    for node in ast.walk(tree):
+        if id(node) in allowed:
+            continue
+        if (
+            isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef))
+            and node.name in protected
+        ):
+            return True
+        if isinstance(node, (ast.Import, ast.ImportFrom)):
+            for alias in node.names:
+                local_name = alias.asname or alias.name.split(".")[0]
+                if local_name in protected:
+                    return True
+        for target in targets_of(node):
+            for child in ast.walk(target):
+                if isinstance(child, ast.Name) and child.id in protected:
+                    return True
+                if isinstance(child, ast.Attribute) and child.attr in protected:
+                    return True
+                if (
+                    isinstance(child, ast.Subscript)
+                    and isinstance(child.slice, ast.Constant)
+                    and isinstance(child.slice.value, str)
+                    and (
+                        child.slice.value in protected
+                        or "module_identity" in child.slice.value
+                    )
+                ):
+                    return True
+            if (
+                isinstance(target, ast.Subscript)
+                and isinstance(target.value, ast.Call)
+                and isinstance(target.value.func, ast.Name)
+                and target.value.func.id in {"globals", "locals", "vars"}
+            ):
+                return True
+        if (
+            isinstance(node, ast.Call)
+            and isinstance(node.func, ast.Name)
+            and node.func.id == "setattr"
+            and len(node.args) >= 2
+            and isinstance(node.args[1], ast.Constant)
+            and isinstance(node.args[1].value, str)
+            and (
+                node.args[1].value in protected
+                or "module_identity" in str(getattr(node.args[0], "value", ""))
+            )
+        ):
+            return True
+    return False
 
 
 def _verify_cache_guard(
@@ -518,6 +667,21 @@ def _verify_cache_guard(
     helper = functions.get(helper_name)
     if helper is None:
         return False
+    if helper.decorator_list:
+        return False
+    scope_tree = _parse(switch_file)
+    scope_allowed = {
+        id(node)
+        for node in ast.walk(scope_tree)
+        if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef))
+        and node.name in {helper_name, loader.name}
+    }
+    if _module_scope_conflict(
+        scope_tree,
+        {helper_name, loader.name},
+        scope_allowed,
+    ):
+        return False
     if _binding_nodes(loader, helper_name):
         return False
     helper_params = _positional_params(helper)
@@ -581,6 +745,10 @@ def _verify_cache_guard(
         if alias.name == "cached_module_matches_source"
     ]
     if local_imports != [imported_name]:
+        return False
+    if _module_scope_conflict(
+        switch_tree, {imported_name}, {id(import_node)}
+    ):
         return False
     for node in ast.walk(switch_tree):
         if isinstance(node, (ast.FunctionDef, ast.ClassDef)) and node.name == imported_name:
