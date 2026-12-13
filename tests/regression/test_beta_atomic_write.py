@@ -1,4 +1,4 @@
-"""个股 beta 写入的事务边界与清理范围回归（task-44）。
+"""个股 beta 写入的事务边界与清理范围回归（reports/211 I3c 核查 / task-44）。
 
 行为契约（全部在真实 DuckDB 上验证，不 mock SQL 或事务）：
 
@@ -17,6 +17,7 @@
 
 from __future__ import annotations
 
+import json
 from datetime import date, datetime
 from pathlib import Path
 from typing import Any
@@ -25,6 +26,7 @@ import duckdb
 import pytest
 
 from app.core.storage.duckdb_store import DuckDBStore
+from app.core.storage.path_policy import DatabasePathSet
 from scripts import compute_stock_beta as beta
 
 BENCH_KEEP = beta.CAPW_MARKET
@@ -43,6 +45,25 @@ SELECT stock_code, report_date, benchmark, window_days, beta, alpha, r2,
        n_obs, source, fetch_time, raw_hash, confidence, batch_id
 FROM stock_beta
 ORDER BY ALL
+"""
+
+# 端到端用例的最小真实输入：300 只 × 1 年工作日（满足 EW 基准 MIN_BREADTH=300）。
+_PRICE_SEED_SQL = """
+INSERT INTO price_daily_qfq (stock_code, trade_date, close)
+SELECT printf('%06d', i), cal.trade_date,
+       10 + (i % 7) * 0.1 + 0.5 * sin((i + 3) * 0.7 + CAST(day(cal.trade_date) AS DOUBLE) * 0.13)
+FROM range(300) AS t(i)
+CROSS JOIN (
+    SELECT generate_series AS trade_date
+    FROM generate_series(DATE '2025-01-01', DATE '2025-12-31', INTERVAL '1 day')
+    WHERE EXTRACT(ISODOW FROM generate_series) < 6
+) AS cal
+"""
+
+_REPORT_SEED_SQL = """
+INSERT INTO indicator_snapshot (stock_code, report_date, total_market_cap)
+SELECT printf('%06d', i), DATE '2025-09-30', 1e10 + i
+FROM range(300) AS t(i)
 """
 
 
@@ -102,6 +123,16 @@ def _rows_with_keys(
     """按 (stock, report_date, benchmark, window) 精确取快照，用来证明逐字段未变。"""
     wanted = set(keys)
     return [row for row in _snapshot(duck) if _key(row) in wanted]
+
+
+def _count(duck: DuckDBStore, sql: str, params: list[Any] | None = None) -> int:
+    return int(duck.read_query(sql, params or [])[0]["n"])
+
+
+def _seed_price_inputs(duck: DuckDBStore) -> None:
+    with duck.write_connection() as conn:
+        conn.execute(_PRICE_SEED_SQL)
+        conn.execute(_REPORT_SEED_SQL)
 
 
 def test_purge_other_only_touches_current_frame_keys(duckdb_store: DuckDBStore) -> None:
@@ -239,4 +270,64 @@ def test_backup_row_count_reconciles_before_write(
     assert report["before"] == backup["rows"] == 3
     assert report["purged_other_benchmarks"] == 1
     assert report["updated"] == 1
-    assert report["after"] == 3
+    assert report["inserted"] == 0
+    assert report["after"] == 2
+
+
+def test_main_write_path_purges_scope_and_reconciles_backup(
+    duckdb_store: DuckDBStore,
+    database_paths: DatabasePathSet,
+    tmp_path: Path,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    """端到端：真实 CLI 写路径只清本批键、备份行数与写入 before 对账。"""
+    duck = duckdb_store
+    _seed_price_inputs(duck)
+    old_bench = beta.CAPW_MARKET  # 本次 --benchmark ew 会选 EW_MARKET，故旧基准用 CAPW
+    in_scope_old = [
+        _row(f"00000{index}", "2025-09-30", old_bench, 250) for index in range(5)
+    ]
+    sentinels = [
+        _row("000300", "2025-09-30", old_bench, 250, beta_value=6.0),
+        _row("000000", "2024-12-31", old_bench, 250, beta_value=7.0),
+        _row("000000", "2025-09-30", old_bench, 500, beta_value=8.0),
+    ]
+    _seed(duck, [*in_scope_old, *sentinels])
+    sentinel_keys = [_key(row) for row in sentinels]
+    sentinel_before = _rows_with_keys(duck, sentinel_keys)
+
+    exit_code = beta.main([
+        "--yes",
+        "--db", str(database_paths.duckdb_path),
+        "--benchmark", "ew",
+        "--windows", "250",
+        "--codes", "000000,000001,000002,000003,000004",
+        "--purge-other-benchmarks",
+        "--backup-dir", str(tmp_path / "backup"),
+        "--json",
+    ])
+
+    assert exit_code == 0
+    payload = json.loads(capsys.readouterr().out)
+    assert payload["dry_run"] is False
+    assert payload["benchmark"]["code"] == beta.EW_MARKET
+    written = payload["summary"]["written"]
+    assert written == {
+        "before": 8,
+        "after": 8,
+        "upserted": 5,
+        "inserted": 5,
+        "updated": 0,
+        "purged_other_benchmarks": 5,
+        "backup_rows": 8,
+    }
+    assert written["inserted"] != written["after"] - written["before"]
+    backup_file = Path(payload["summary"]["backup_path"])
+    assert _count(duck, "SELECT COUNT(*) AS n FROM read_parquet(?)", [str(backup_file)]) == 8
+
+    assert _rows_with_keys(duck, sentinel_keys) == sentinel_before
+    keys_after = {_key(row) for row in _snapshot(duck)}
+    for index in range(5):
+        code = f"00000{index}"
+        assert (code, date(2025, 9, 30), beta.EW_MARKET, 250) in keys_after
+        assert (code, date(2025, 9, 30), old_bench, 250) not in keys_after
