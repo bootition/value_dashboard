@@ -1172,6 +1172,94 @@ def test_strip_chain_only_removes_real_trailing_characters() -> None:
     assert isinstance(proof, Unsupported), proof
 
 
+def _isolated_predicate_source(base_sql: str, suffix_source: str) -> str:
+    return "\n".join(
+        [
+            "SCHEMA = 'main'",
+            "TABLE = 'balance_sheet'",
+            f'BASE = "{base_sql}"',
+            "def normalize_codes(codes):",
+            "    normalized: list[str] = []",
+            "    for raw in codes:",
+            "        code = str(raw).strip().zfill(6)",
+            "        if not code.isdigit() or len(code) != 6:",
+            "            raise ValueError('bad')",
+            "        normalized.append(code)",
+            "    return sorted(set(normalized))",
+            "def build_update_sql(codes):",
+            "    normalized = normalize_codes(codes)",
+            "    if not normalized:",
+            "        return BASE",
+            "    in_list = ', '.join(f\"'{code}'\" for code in normalized)",
+            f'    return BASE + f"{suffix_source}{{in_list}})"',
+            "",
+        ]
+    )
+
+
+def test_inline_comment_after_base_makes_narrowing_dead() -> None:
+    base = (
+        "UPDATE main.balance_sheet AS b SET contract_liabilities = NULL "
+        "WHERE b.report_date >= DATE '2024-01-01' -- keep"
+    )
+    source = _isolated_predicate_source(base, " AND b.stock_code IN (")
+    proof = prove_stock_code_in_list(ast.parse(source), "build_update_sql")
+    assert isinstance(proof, Unsupported), proof
+    namespace: dict[str, object] = {}
+    exec(compile(source, "<inline-comment-builder>", "exec"), namespace)
+    builder = namespace["build_update_sql"]
+    assert callable(builder)
+    actual_sql = builder(["601318", "601628"])
+    assert isinstance(actual_sql, str)
+    assert "-- keep AND b.stock_code IN ('601318', '601628')" in actual_sql
+    assert native_sql_syntax_ok(actual_sql) is True
+
+
+def test_newline_suffix_keeps_live_filter_and_only_two_codes() -> None:
+    base = (
+        "UPDATE main.balance_sheet AS b SET contract_liabilities = NULL "
+        "WHERE b.report_date >= DATE '2024-01-01'"
+    )
+    source = _isolated_predicate_source(base, "\\n   AND b.stock_code IN (")
+    proof = prove_stock_code_in_list(ast.parse(source), "build_update_sql")
+    assert isinstance(proof, StockCodeInListProof), proof
+    assert (proof.target_schema, proof.target_table) == ("main", "balance_sheet")
+    namespace: dict[str, object] = {}
+    exec(compile(source, "<newline-builder>", "exec"), namespace)
+    builder = namespace["build_update_sql"]
+    assert callable(builder)
+    actual_sql = builder(["601318", "601628"])
+    assert isinstance(actual_sql, str)
+    import duckdb
+
+    connection = duckdb.connect(":memory:")
+    try:
+        connection.execute(
+            "CREATE TABLE balance_sheet "
+            "(stock_code VARCHAR, contract_liabilities DOUBLE, report_date DATE)"
+        )
+        connection.execute(
+            "INSERT INTO balance_sheet VALUES "
+            "('601318', 1.0, DATE '2025-01-01'), "
+            "('601628', 2.0, DATE '2025-01-01'), "
+            "('601318', 9.0, DATE '2020-01-01'), "
+            "('600519', 3.0, DATE '2025-01-01')"
+        )
+        connection.execute(actual_sql)
+        rows = connection.execute(
+            "SELECT stock_code, contract_liabilities, report_date "
+            "FROM balance_sheet ORDER BY stock_code, report_date"
+        ).fetchall()
+    finally:
+        connection.close()
+    assert rows[0][0] == "600519" and rows[0][1] == 3.0
+    assert rows[1][0] == "601318" and rows[1][1] == 9.0
+    assert rows[2][0] == "601318" and rows[2][1] is None
+    assert rows[3][0] == "601628" and rows[3][1] is None
+    assert [row[1] for row in rows].count(None) == 2
+    assert rows[1][2] < rows[2][2]
+
+
 def test_helper_does_not_import_the_scanner_or_execute_code() -> None:
     source = (SCRIPTS / "_sql_literal_ast.py").read_text(encoding="utf-8")
     assert "verify_no_dangerous_maintenance" not in source

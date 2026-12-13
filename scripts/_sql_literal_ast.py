@@ -2648,8 +2648,115 @@ def _find_in_join(
     return None
 
 
+def _open_comment_at_end(sql: str) -> str | None:
+    """Return 'line'/'block' when the string ends inside a comment."""
+    index = 0
+    length = len(sql)
+    while index < length:
+        character = sql[index]
+        if character == "'":
+            index += 1
+            while index < length:
+                if sql[index] == "'":
+                    if index + 1 < length and sql[index + 1] == "'":
+                        index += 2
+                        continue
+                    index += 1
+                    break
+                index += 1
+            continue
+        if character == '"':
+            index += 1
+            while index < length:
+                if sql[index] == '"':
+                    if index + 1 < length and sql[index + 1] == '"':
+                        index += 2
+                        continue
+                    index += 1
+                    break
+                index += 1
+            continue
+        if sql.startswith("--", index):
+            newline = sql.find("\n", index)
+            if newline < 0:
+                return "line"
+            index = newline + 1
+            continue
+        if sql.startswith("/*", index):
+            end = sql.find("*/", index + 2)
+            if end < 0:
+                return "block"
+            index = end + 2
+            continue
+        index += 1
+    return None
+
+
+def _formed_suffix_is_live_predicate(sql: str, column: str) -> bool:
+    """The actual formed SQL ends with exactly AND <column> IN (two codes)."""
+    try:
+        tokens = _lex_sql(sql)
+    except _Refused:
+        return False
+    depth = 0
+    last_and: int | None = None
+    for index, token in enumerate(tokens):
+        if token.kind == "punct":
+            if token.text == "(":
+                depth += 1
+            elif token.text == ")":
+                depth -= 1
+                if depth < 0:
+                    return False
+            elif depth == 0 and token.text == ";":
+                return False
+        elif depth == 0 and token.kind == "word" and _fold(token) == "and":
+            last_and = index
+    if depth != 0 or last_and is None:
+        return False
+    tail = tokens[last_and:]
+    position = 1
+    column_chunks: list[str] = []
+    while position < len(tail):
+        token = tail[position]
+        if token.kind == "word" and _fold(token) == "in":
+            break
+        column_chunks.append(token.text)
+        position += 1
+    if position >= len(tail) or "".join(column_chunks).casefold() != column.casefold():
+        return False
+    position += 1
+    if (
+        position >= len(tail)
+        or tail[position].kind != "punct"
+        or tail[position].text != "("
+    ):
+        return False
+    position += 1
+    codes: list[str] = []
+    closed = False
+    while position < len(tail):
+        token = tail[position]
+        if token.kind == "string":
+            codes.append(token.text)
+            position += 1
+            continue
+        if token.kind == "punct" and token.text == ",":
+            position += 1
+            continue
+        if token.kind == "punct" and token.text == ")":
+            closed = True
+            position += 1
+            break
+        return False
+    return closed and position == len(tail) and codes == ["601318", "601628"]
+
+
 def _find_and_suffix(
-    func: ast.FunctionDef, join_target: str, evaluator: _LiteralEvaluator,
+    func: ast.FunctionDef,
+    join_target: str,
+    evaluator: _LiteralEvaluator,
+    separator: str,
 ) -> tuple[str, str, str, _ParsedUpdateTarget] | None:
     """Find `base + f"... AND <column> IN ({join_target})"` as the final return."""
     for statement in func.body[-1:]:
@@ -2692,7 +2799,15 @@ def _find_and_suffix(
             return None
         if native_sql_syntax_ok(base_sql) is not True:
             return None
-        formed_sql = f"{base_sql}\n   AND {column} IN ('601318', '601628')"
+        open_comment = _open_comment_at_end(base_sql)
+        if open_comment == "block":
+            return None
+        if open_comment == "line" and not prefix.startswith(("\n", "\r")):
+            return None
+        inner_codes = separator.join(f"'{code}'" for code in ("601318", "601628"))
+        formed_sql = base_sql + prefix + inner_codes + closing
+        if not _formed_suffix_is_live_predicate(formed_sql, column):
+            return None
         formed_target = _parse_update_base_sql(formed_sql)
         if formed_target is None or (
             formed_target.table,
@@ -2812,7 +2927,7 @@ def prove_stock_code_in_list(
                 or parameter_event.escape
             ):
                 _refuse(f"caller parameter {parameter!r} is rebound before the IN list")
-            suffix = _find_and_suffix(func, join_target, evaluator)
+            suffix = _find_and_suffix(func, join_target, evaluator, separator)
             if suffix is None:
                 _refuse(
                     f"IN list {join_target!r} is not the final appended AND-narrowing "
