@@ -284,7 +284,7 @@ def test_real_repair_in_suffix_is_proven_from_the_validator_body() -> None:
     assert proof.narrowing == "and_suffix"
     assert proof.base_constant == "UPDATE_REPAIR_SQL"
     assert proof.target_table == "balance_sheet"
-    assert proof.target_schema is None
+    assert proof.target_schema == "main"
     assert proof.to_dict()["target"] == {"schema": "main", "table": "balance_sheet"}
     assert proof.clause_template.endswith("AND b.stock_code IN ({in_list})")
     evidence = " ".join(proof.evidence)
@@ -824,6 +824,13 @@ def _base_sql_variant(sql: str) -> ast.Module:
         "UPDATE scratch.balance_sheet SET x = 1 WHERE stock_code = ?",
         "UPDATE a.b.c SET x = 1 WHERE stock_code = ?",
         "UPDATE main.balance_sheet.x SET x = 1 WHERE stock_code = ?",
+        "UPDATE balance_sheet SET x = 1 WHERE stock_code =",
+        "UPDATE balance_sheet SET x = 1 WHERE stock_code = ? +",
+        "UPDATE balance_sheet SET x = 1 WHERE stock_code = ? AND",
+        "UPDATE balance_sheet SET x = 1 WHERE stock_code = ? OR OR b.x = 1",
+        "UPDATE balance_sheet SET x = 1 WHERE stock_code = ? FROM t",
+        "UPDATE balance_sheet SET x = 1 WHERE stock_code = ? WHERE b.x = 1",
+        "UPDATE balance_sheet SET x = 1 WHERE stock_code = NULL AND",
     ],
 )
 def test_base_sql_must_be_a_true_update_with_top_level_where(sql: str) -> None:
@@ -839,7 +846,7 @@ def test_true_update_base_with_real_where_still_proves() -> None:
     proof = prove_stock_code_in_list(tree, "build_update_sql")
     assert isinstance(proof, StockCodeInListProof), proof
     assert proof.target_table == "balance_sheet"
-    assert proof.target_schema is None
+    assert proof.target_schema == "main"
     payload = proof.to_dict()
     assert payload["target"] == {"schema": "main", "table": "balance_sheet"}
     assert payload["row_scope_proven"] is False
@@ -859,6 +866,38 @@ def test_legal_update_target_alias_from_and_parameterised_predicate() -> None:
     proof = prove_stock_code_in_list(tree, "build_update_sql")
     assert isinstance(proof, StockCodeInListProof), proof
     assert proof.target_table == "balance_sheet"
+    assert proof.target_schema == "main"
+
+
+@pytest.mark.parametrize(
+    "target",
+    [
+        "balance_sheet",
+        "main.balance_sheet",
+        "MAIN.balance_sheet",
+        "MaIn.balance_sheet",
+    ],
+)
+def test_target_schema_is_canonical_main(target: str) -> None:
+    tree = _base_sql_variant(
+        f"UPDATE {target} SET x = 1 WHERE stock_code = ?"
+    )
+    proof = prove_stock_code_in_list(tree, "build_update_sql")
+    assert isinstance(proof, StockCodeInListProof), proof
+    assert proof.target_table == "balance_sheet"
+    assert proof.target_schema == "main"
+    assert proof.to_dict()["target"] == {"schema": "main", "table": "balance_sheet"}
+
+
+def test_legal_and_between_function_and_quoted_predicates_still_prove() -> None:
+    tree = _base_sql_variant(
+        "UPDATE balance_sheet AS b "
+        "SET x = COALESCE(b.x, 0) "
+        "WHERE b.report_date BETWEEN ? AND ? "
+        "AND b.note = 'a,b AND c' AND b.stock_code = ?"
+    )
+    proof = prove_stock_code_in_list(tree, "build_update_sql")
+    assert isinstance(proof, StockCodeInListProof), proof
     assert proof.target_schema == "main"
 
 
@@ -907,6 +946,56 @@ def test_local_literal_mapping_mutations_keep_the_proof(mutation_source: str) ->
     tree.body.extend(ast.parse(mutation_source).body)
     proof = prove_stock_code_in_list(tree, "build_update_sql")
     assert isinstance(proof, StockCodeInListProof), proof
+
+
+_ISOLATED_BUILDER_SOURCE = "\n".join(
+    [
+        "SCHEMA = 'main'",
+        "TABLE = 'balance_sheet'",
+        "HELPER = f\"UPDATE {SCHEMA}.{TABLE} AS b "
+        "SET contract_liabilities = NULL WHERE b.stock_code = ?\"",
+        "BASE = HELPER",
+        "def normalize_codes(codes):",
+        "    normalized: list[str] = []",
+        "    for raw in codes:",
+        "        code = str(raw).strip().zfill(6)",
+        "        if not code.isdigit() or len(code) != 6:",
+        "            raise ValueError('bad')",
+        "        normalized.append(code)",
+        "    return sorted(set(normalized))",
+        "def build_update_sql(codes):",
+        "    normalized = normalize_codes(codes)",
+        "    if not normalized:",
+        "        return BASE",
+        "    in_list = ', '.join(f\"'{code}'\" for code in normalized)",
+        "    return BASE + f\"\\n   AND b.stock_code IN ({in_list})\"",
+        "",
+    ]
+)
+
+
+def test_isolated_builder_static_target_matches_actual_built_table() -> None:
+    tree = ast.parse(_ISOLATED_BUILDER_SOURCE)
+    proof = prove_stock_code_in_list(tree, "build_update_sql")
+    assert isinstance(proof, StockCodeInListProof), proof
+    assert proof.target_table == "balance_sheet"
+    assert proof.target_schema == "main"
+    built_table = "main" + "." + "balance_sheet"
+    assert proof.target_schema + "." + proof.target_table == built_table
+
+
+@pytest.mark.parametrize(
+    "extra",
+    [
+        "\nTABLE = 'evil_table'\n",
+        "\nglobals()['SCHEMA'] = 'scratch'\n",
+        "\nBASE = 'UPDATE evil_table SET x = 1 WHERE stock_code = ?'\n",
+    ],
+)
+def test_nested_symbol_rebind_or_native_mutation_is_unsupported(extra: str) -> None:
+    tree = ast.parse(_ISOLATED_BUILDER_SOURCE + extra)
+    proof = prove_stock_code_in_list(tree, "build_update_sql")
+    assert isinstance(proof, Unsupported), proof
 
 
 def test_helper_does_not_import_the_scanner_or_execute_code() -> None:

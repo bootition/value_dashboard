@@ -2055,6 +2055,33 @@ _UPDATE_FORBIDDEN_CLAUSES = frozenset({
 })
 
 
+def _safe_module_constant_statement(
+    evaluator: _LiteralEvaluator, name: str,
+) -> ast.Assign | ast.AnnAssign | None:
+    """The sole gated module-literal binding for a symbol, or None."""
+    inventory = evaluator.inventory
+    statement = evaluator.constants.get(name)
+    if statement is None or statement.value is None:
+        return None
+    event = _single_event(inventory, name, inventory.module_scope_id)
+    if (
+        event is None
+        or event.kind not in {"assign", "ann_assign"}
+        or not _event_matches(event, statement)
+        or event.conditional
+        or event.unproven
+        or event.escape
+    ):
+        return None
+    native_namespaces = {"module_dict", "builtins", "builtins_dict", "sys.modules"}
+    for mutation in inventory.mutations():
+        if mutation.name is not None and mutation.name != name:
+            continue
+        if mutation.native or mutation.namespace in native_namespaces:
+            return None
+    return statement
+
+
 def _render_symbolic_sql(
     evaluator: _LiteralEvaluator, expression: ast.expr, seen: frozenset[str], depth: int = 0,
 ) -> str | None:
@@ -2098,8 +2125,8 @@ def _render_symbolic_sql(
     if isinstance(expression, ast.Name):
         if expression.id in seen:
             return None
-        statement = evaluator.constants.get(expression.id)
-        if statement is None or statement.value is None:
+        statement = _safe_module_constant_statement(evaluator, expression.id)
+        if statement is None:
             return "?"
         return _render_symbolic_sql(
             evaluator, statement.value, seen | {expression.id}, depth + 1
@@ -2188,7 +2215,7 @@ def _validate_set_assignments(
 
 
 def _validate_where_predicate(tokens: list[_Token], where_index: int) -> bool:
-    """Require a real bounded filter: column relation with optional holes."""
+    """Require a real bounded filter: column relation with non-empty operands."""
     body = tokens[where_index + 1:]
     if not body:
         return False
@@ -2213,43 +2240,93 @@ def _validate_where_predicate(tokens: list[_Token], where_index: int) -> bool:
                     between_pending -= 1
                     current.append(token)
                     continue
-                if current:
-                    conjuncts.append(current)
+                if not current:
+                    return False
+                conjuncts.append(current)
                 current = []
                 continue
             if fold == "between":
                 between_pending += 1
         current.append(token)
-    if depth != 0:
+    if depth != 0 or not current:
         return False
-    if current:
-        conjuncts.append(current)
-    if not conjuncts or any(not conjunct for conjunct in conjuncts):
-        return False
+    conjuncts.append(current)
+    trailing_punct = {"=", "<", ">", "!", "+", "-", "*", "/", "%", "|", "&", ".", ","}
+    trailing_words = {"and", "or", "between", "in", "is", "like", "ilike", "not"}
     for conjunct in conjuncts:
         inner = 0
         has_relation = False
         has_column = False
+        seen_relation = False
+        operand_before = False
+        operand_after = False
         for token in conjunct:
             if token.kind == "punct":
                 if token.text == "(":
                     inner += 1
+                    if seen_relation:
+                        operand_after = True
+                    else:
+                        operand_before = True
                 elif token.text == ")":
                     inner -= 1
-                elif inner == 0 and token.text in {
-                    "=", "<", ">", "!", ",",
-                }:
+                    if inner < 0:
+                        return False
+                    if seen_relation:
+                        operand_after = True
+                    else:
+                        operand_before = True
+                elif inner == 0 and token.text in {"=", "<", ">", "!"}:
+                    if not operand_before:
+                        return False
                     has_relation = True
+                    seen_relation = True
+                    operand_after = False
+                elif inner == 0 and token.text == "?":
+                    if seen_relation:
+                        operand_after = True
+                    else:
+                        operand_before = True
+                elif inner == 0 and seen_relation:
+                    operand_after = True
+                elif inner == 0:
+                    operand_before = True
+                continue
+            if token.kind in {"string", "number"}:
+                if seen_relation:
+                    operand_after = True
+                else:
+                    operand_before = True
                 continue
             if token.kind != "word":
                 continue
             fold = _fold(token)
+            if inner == 0 and fold in {"and", "or"}:
+                continue
             if inner == 0 and fold in _UPDATE_RELATION_WORDS:
+                if not operand_before:
+                    return False
                 has_relation = True
+                seen_relation = True
+                operand_after = False
+                continue
             if fold in _PREDICATE_VALUE_WORDS or fold in _TOP_LEVEL_KEYWORDS:
+                if seen_relation:
+                    operand_after = True
+                else:
+                    operand_before = True
                 continue
             has_column = True
-        if not has_relation or not has_column:
+            if seen_relation:
+                operand_after = True
+            else:
+                operand_before = True
+        if not has_relation or not has_column or not operand_after:
+            return False
+        last = conjunct[-1]
+        if last.kind == "punct" and last.text in trailing_punct:
+            return False
+        if last.kind == "word" and _fold(last) in trailing_words:
             return False
     return True
 
@@ -2289,15 +2366,16 @@ def _parse_update_base_sql(sql: str) -> _ParsedUpdateTarget | None:
     cursor = identifier(1)
     if cursor is None:
         return None
-    schema: str | None = None
+    schema = "main"
+    explicit_schema = False
     table = tokens[1].text
     if (
         cursor < len(tokens)
         and tokens[cursor].kind == "punct"
         and tokens[cursor].text == "."
     ):
-        schema = table
-        if schema.casefold() != "main":
+        explicit_schema = True
+        if table.casefold() != "main":
             return None
         cursor = identifier(cursor + 1)
         if cursor is None:
@@ -2372,12 +2450,13 @@ def _parse_update_base_sql(sql: str) -> _ParsedUpdateTarget | None:
             return None
         if not saw_source:
             return None
+    predicate_forbidden = _UPDATE_FORBIDDEN_CLAUSES | {"from", "where", "join"}
     for token in tokens[where_index + 1:]:
-        if token.kind == "word" and _fold(token) in _UPDATE_FORBIDDEN_CLAUSES:
+        if token.kind == "word" and _fold(token) in predicate_forbidden:
             return None
     if not _validate_where_predicate(tokens, where_index):
         return None
-    qualified = f"{schema}.{table}" if schema else table
+    qualified = f"main.{table}" if explicit_schema else table
     return _ParsedUpdateTarget(
         table=table,
         schema=schema,
@@ -2392,7 +2471,7 @@ def _parse_update_base_sql(sql: str) -> _ParsedUpdateTarget | None:
 def _prove_update_base_constant(
     evaluator: _LiteralEvaluator, name: str,
 ) -> _ParsedUpdateTarget | None:
-    statement = evaluator.constants.get(name)
+    statement = _safe_module_constant_statement(evaluator, name)
     if statement is None or statement.value is None:
         return None
     rendered = _render_symbolic_sql(evaluator, statement.value, frozenset({name}))
