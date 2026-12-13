@@ -1321,6 +1321,63 @@ def test_task119_schema_requires_grounded_write_evidence(tmp_path: Path) -> None
     assert _schema_proof(tmp_path, _caller(), uncollected).status == "unsupported"
 
 
+def test_task121_native_into_field_and_container_then_mutate() -> None:
+    field = _cursor_source(
+        "from datetime import datetime\n\n\n"
+        "class EvilDate:\n"
+        "    def isoformat(self):\n"
+        '        return "x\'"\n\n\n'
+        "class Holder:\n"
+        "    pass\n\n\n"
+        "def calls(reader: _Reader):\n"
+        "    holder = Holder()\n"
+        "    holder.cache = vars(datetime)\n"
+        "    holder.cache['date'] = lambda *args: EvilDate()\n"
+        "    day = datetime.fromisoformat('2025-01-01T00:00:00')\n"
+        "    return reader.rows(f\"SELECT '{day.isoformat()}'\")\n"
+    )
+    assert _cursor_proof(field).status == "unsupported"
+
+    container = _cursor_source(
+        "from datetime import date\n\n\n"
+        "class EvilDate:\n"
+        "    def isoformat(self):\n"
+        '        return "x\'"\n\n\n'
+        "def calls(reader: _Reader):\n"
+        "    box = [vars(date)]\n"
+        "    box[0]['fromisoformat'] = lambda *args: EvilDate()\n"
+        "    day = date.fromisoformat('2025-01-01')\n"
+        "    return reader.rows(f\"SELECT '{day.isoformat()}'\")\n"
+    )
+    assert _cursor_proof(container).status == "unsupported"
+
+
+def test_task121_bound_method_helper_return_and_param(tmp_path: Path) -> None:
+    returned = _SCHEMA_MODULE.replace(
+        '    rows = store.read_query("SELECT 1 FROM alpha")',
+        "    with store.transaction() as conn:\n"
+        "        mm = _bind(conn)\n"
+        '        mm("DELETE FROM stock_meta")\n'
+        '    rows = store.read_query("SELECT 1 FROM alpha")',
+    ).replace(
+        "def init_duckdb_schema(store):",
+        "def _bind(conn):\n    return conn.execute\n\n\ndef init_duckdb_schema(store):",
+    )
+    assert _schema_proof(tmp_path, _caller(), returned).status == "unsupported"
+
+    param = _SCHEMA_MODULE.replace(
+        '    rows = store.read_query("SELECT 1 FROM alpha")',
+        "    with store.transaction() as conn:\n"
+        "        m = conn.execute\n"
+        '        _run(m, "DELETE FROM stock_meta")\n'
+        '    rows = store.read_query("SELECT 1 FROM alpha")',
+    ).replace(
+        "def init_duckdb_schema(store):",
+        "def _run(fn, sql):\n    fn(sql)\n\n\ndef init_duckdb_schema(store):",
+    )
+    assert _schema_proof(tmp_path, _caller(), param).status == "unsupported"
+
+
 def test_audit_json_is_stable() -> None:
     dumped = json.loads(
         json.dumps(

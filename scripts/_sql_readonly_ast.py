@@ -1175,6 +1175,17 @@ def _is_native_slot(expr: ast.expr, names: set[str]) -> bool:
         and expr.args[0].id in names
     ):
         return True
+    if (
+        isinstance(expr, ast.Call)
+        and isinstance(expr.func, ast.Name)
+        and expr.func.id == "getattr"
+        and len(expr.args) >= 2
+        and isinstance(expr.args[0], ast.Name)
+        and expr.args[0].id in names
+        and isinstance(expr.args[1], ast.Constant)
+        and expr.args[1].value == "__dict__"
+    ):
+        return True
     return (
         isinstance(expr, ast.Attribute)
         and expr.attr == "__dict__"
@@ -1237,39 +1248,118 @@ def _native_patched_tree(
                 if isinstance(target, ast.Name) and target.id not in aliases:
                     aliases.add(target.id)
                     changed = True
-    slots = aliases | source_slots
+    extra_slots: set[str] = set()
+    containers: set[str] = set()
+    for node in ast.walk(tree):
+        targets: list[ast.expr] = []
+        value: ast.expr | None = None
+        if isinstance(node, ast.Assign):
+            targets, value = node.targets, node.value
+        elif isinstance(node, ast.AnnAssign) and node.value is not None:
+            targets, value = [node.target], node.value
+        if value is None:
+            continue
+        native_value = _is_native_slot(value, names) or (
+            isinstance(value, ast.Name) and value.id in aliases
+        )
+        container_native = isinstance(value, (ast.List, ast.Tuple, ast.Dict, ast.Set)) and any(
+            _is_native_slot(element, names)
+            for element in ast.walk(value)
+            if isinstance(element, ast.expr)
+        )
+        for target in targets:
+            if native_value and isinstance(target, ast.Attribute):
+                extra_slots.add(ast.unparse(target))
+            if container_native and isinstance(target, ast.Name):
+                containers.add(target.id)
+    slots = aliases | source_slots | extra_slots
     for mutation in inventory.mutations():
         if mutation.base not in slots:
             continue
         if mutation.name is None or mutation.name in members:
             return True
+
+    def plain_data_base(expr: ast.expr) -> bool:
+        text = ast.unparse(expr)
+        if text in slots:
+            return False
+        assigned: list[ast.expr] = []
+        for item in ast.walk(tree):
+            if isinstance(item, (ast.Assign, ast.AnnAssign)):
+                item_targets = item.targets if isinstance(item, ast.Assign) else [item.target]
+                if (
+                    any(ast.unparse(target) == text for target in item_targets)
+                    and item.value is not None
+                ):
+                    assigned.append(item.value)
+        if not assigned:
+            return (
+                isinstance(expr, ast.Call)
+                and isinstance(expr.func, ast.Name)
+                and expr.func.id in {"dict", "list", "set"}
+            )
+        for value in assigned:
+            if isinstance(value, (ast.Dict, ast.List, ast.Set, ast.Tuple)):
+                continue
+            if (
+                isinstance(value, ast.Call)
+                and isinstance(value.func, ast.Name)
+                and value.func.id in {"dict", "list", "set"}
+            ):
+                continue
+            return False
+        return True
+
     for node in ast.walk(tree):
         if isinstance(node, (ast.Assign, ast.AugAssign, ast.AnnAssign)):
             targets = node.targets if isinstance(node, ast.Assign) else [node.target]
             for target in targets:
                 if isinstance(target, ast.Subscript):
-                    base_ok = (isinstance(target.value, ast.Name) and target.value.id in slots) or (
-                        isinstance(target.value, ast.Call)
-                        and isinstance(target.value.func, ast.Name)
-                        and target.value.func.id == "vars"
-                        and target.value.args
-                        and isinstance(target.value.args[0], ast.Name)
-                        and target.value.args[0].id in names
+                    base_ok = (
+                        (
+                            isinstance(target.value, ast.Name)
+                            and (target.value.id in slots or target.value.id in containers)
+                        )
+                        or (
+                            isinstance(target.value, ast.Call)
+                            and isinstance(target.value.func, ast.Name)
+                            and target.value.func.id == "vars"
+                            and target.value.args
+                            and isinstance(target.value.args[0], ast.Name)
+                            and target.value.args[0].id in names
+                        )
+                        or ast.unparse(target.value) in slots
                     )
                     if not base_ok:
+                        key = target.slice
+                        dynamic_key = not isinstance(key, ast.Constant)
+                        constant_member = (
+                            isinstance(key, ast.Constant)
+                            and isinstance(key.value, str)
+                            and key.value in members
+                        )
+                        if (
+                            constant_member
+                            or (dynamic_key and isinstance(target.value, ast.Attribute))
+                        ) and not plain_data_base(target.value):
+                            return True
                         continue
                     key = target.slice
                     if not (isinstance(key, ast.Constant) and isinstance(key.value, str)):
                         return True
                     if key.value in members:
                         return True
-                if (
-                    isinstance(target, ast.Attribute)
-                    and target.attr in members
-                    and isinstance(target.value, ast.Name)
-                    and (target.value.id in slots or target.value.id in names)
-                ):
-                    return True
+                if isinstance(target, ast.Attribute) and target.attr in members:
+                    if isinstance(target.value, ast.Name) and (
+                        target.value.id in slots
+                        or target.value.id in names
+                        or target.value.id in containers
+                    ):
+                        return True
+                    if ast.unparse(target.value) in slots:
+                        return True
+                    if not plain_data_base(target.value):
+                        return True
         if isinstance(node, ast.Call):
             for argument in node.args:
                 if (
@@ -3626,6 +3716,11 @@ def _audit_schema_function(
             f"{type(parent).__name__} / unknown helper"
         )
     rejections.extend(_audit_unproven_sql_sinks(schema_scope, function, store_param, class_spec))
+    cap_rejections, cap_evidence = _audit_call_capabilities(
+        schema_scope, function, store_param, parents
+    )
+    rejections.extend(cap_rejections)
+    evidence.extend(cap_evidence)
     return bindings, rejections, evidence, boundaries
 
 
@@ -4116,6 +4211,238 @@ def _danger_sql_patterns(patterns: list[str] | None) -> bool:
         if fact.kind in {"attach", "file_write", "write", "multi_statement", "dml", "ddl"}:
             return True
     return False
+
+
+_PURE_BUILTINS = frozenset(
+    {
+        "len",
+        "str",
+        "int",
+        "float",
+        "bool",
+        "repr",
+        "sorted",
+        "list",
+        "dict",
+        "tuple",
+        "set",
+        "format",
+        "text",
+    }
+)
+
+
+def _sql_literal_patterns_for(argument: ast.expr, scope: _Scope, function: ast.FunctionDef) -> bool:
+    patterns = _resolve_patterns(argument, scope, function)
+    if patterns is None:
+        return False
+    for pattern in patterns:
+        if _UNKNOWN in pattern:
+            continue
+        fact = _classify_pattern(pattern)
+        if fact.kind != "unknown":
+            return True
+    return False
+
+
+def _audit_call_capabilities(
+    scope: _Scope,
+    function: ast.FunctionDef,
+    store_param: str,
+    parents: dict[int, ast.AST],
+) -> tuple[list[str], list[str]]:
+    """对 function 内每个 Call 做 known SQL sink / known value helper / log-data / Unsupported 分类。"""
+    rejections: list[str] = []
+    evidence: list[str] = []
+    bound: dict[str, list[ast.With]] = {}
+    for item in ast.walk(function):
+        if not (isinstance(item, ast.Call) and isinstance(item.func, ast.Attribute)):
+            continue
+        if not (
+            isinstance(item.func.value, ast.Name)
+            and item.func.value.id == store_param
+            and item.func.attr in {"transaction", "write_connection"}
+        ):
+            continue
+        with_node = _enclosing_with(parents, item)
+        if with_node is None or not with_node.items:
+            continue
+        optional = with_node.items[0].optional_vars
+        if isinstance(optional, ast.Name):
+            bound.setdefault(optional.id, []).append(with_node)
+    bound_names = set(bound)
+
+    cap_returning: set[str] = set()
+    changed = True
+    while changed:
+        changed = False
+        for name, helper in scope.functions.items():
+            if name in cap_returning or name in {"init_duckdb_schema"}:
+                continue
+            local_caps: set[str] = set()
+            for node in ast.walk(helper):
+                if isinstance(node, ast.Return):
+                    value = node.value
+                    if (
+                        isinstance(value, ast.Attribute)
+                        and value.attr in _SQL_SINK_METHODS
+                        and isinstance(value.value, ast.Name)
+                        and (value.value.id in bound_names or value.value.id in local_caps)
+                    ) or (isinstance(value, ast.Name) and value.id in local_caps):
+                        cap_returning.add(name)
+                        changed = True
+                if isinstance(node, (ast.Assign, ast.AnnAssign, ast.NamedExpr)):
+                    targets = node.targets if isinstance(node, ast.Assign) else [node.target]
+                    value = node.value
+                    if value is None:
+                        continue
+                    is_cap = (
+                        (
+                            isinstance(value, ast.Attribute)
+                            and value.attr in _SQL_SINK_METHODS
+                            and (
+                                isinstance(value.value, ast.Name)
+                                and (value.value.id in bound_names or value.value.id in local_caps)
+                            )
+                        )
+                        or (isinstance(value, ast.Name) and value.id in local_caps)
+                        or (
+                            isinstance(value, ast.Call)
+                            and isinstance(value.func, ast.Name)
+                            and value.func.id in cap_returning
+                        )
+                    )
+                    if is_cap:
+                        for target in targets:
+                            if isinstance(target, ast.Name):
+                                local_caps.add(target.id)
+                        changed = True
+    cap_names: set[str] = set()
+    changed = True
+    while changed:
+        changed = False
+        for node in ast.walk(function):
+            if not isinstance(node, (ast.Assign, ast.AnnAssign, ast.NamedExpr)):
+                continue
+            targets = node.targets if isinstance(node, ast.Assign) else [node.target]
+            value = node.value
+            if value is None:
+                continue
+            is_cap = (
+                (
+                    isinstance(value, ast.Attribute)
+                    and value.attr in _SQL_SINK_METHODS
+                    and isinstance(value.value, ast.Name)
+                    and (value.value.id in bound_names or value.value.id in cap_names)
+                )
+                or (isinstance(value, ast.Name) and value.id in cap_names)
+                or (
+                    isinstance(value, ast.Call)
+                    and isinstance(value.func, ast.Name)
+                    and value.func.id in cap_returning
+                )
+            )
+            if is_cap:
+                for target in targets:
+                    if isinstance(target, ast.Name) and target.id not in cap_names:
+                        cap_names.add(target.id)
+                        changed = True
+
+    def is_cap_expr(expr: ast.expr) -> bool:
+        return (
+            isinstance(expr, ast.Attribute)
+            and expr.attr in _SQL_SINK_METHODS
+            and isinstance(expr.value, ast.Name)
+            and (expr.value.id in bound_names or expr.value.id in cap_names)
+        ) or (isinstance(expr, ast.Name) and (expr.id in cap_names or expr.id in bound_names))
+
+    def benign_helper(helper: ast.FunctionDef, seen: frozenset[str] = frozenset()) -> bool:
+        if helper.name in seen:
+            return False
+        for node in ast.walk(helper):
+            if isinstance(node, ast.Call):
+                if not isinstance(node.func, ast.Name):
+                    return False
+                if node.func.id in _SQL_SINK_METHODS:
+                    return False
+                callee = scope.functions.get(node.func.id)
+                if callee is None:
+                    if node.func.id not in _PURE_BUILTINS:
+                        return False
+                elif not benign_helper(callee, seen | {helper.name}):
+                    return False
+            if isinstance(node, ast.Attribute) and node.attr in _SQL_SINK_METHODS:
+                return False
+            if isinstance(node, ast.Call) and isinstance(node.func, ast.Name):
+                for argument in node.args:
+                    if isinstance(argument, ast.Name) and argument.id in {
+                        a.arg for a in helper.args.args
+                    }:
+                        return False
+        return True
+
+    known_sink = 0
+    known_value = 0
+    for node in ast.walk(function):
+        if not isinstance(node, ast.Call):
+            continue
+        receiver_cap = is_cap_expr(node.func) if not isinstance(node.func, ast.Call) else False
+        if isinstance(node.func, ast.Name) and node.func.id in cap_names:
+            rejections.append(
+                f"line {node.lineno}: capability alias {node.func.id!r} invoked as "
+                "callable; not a collected SQL sink"
+            )
+            continue
+        if isinstance(node.func, ast.Call):
+            rejections.append(
+                f"line {node.lineno}: call of a call result is not a proven benign helper"
+            )
+            continue
+        if isinstance(node.func, ast.Attribute) and node.func.attr in _SQL_SINK_METHODS:
+            known_sink += 1
+            continue
+        if isinstance(node.func, ast.Attribute) and is_cap_expr(node.func.value):
+            rejections.append(
+                f"line {node.lineno}: SQL capability attribute call is an indirect sink"
+            )
+            continue
+        if receiver_cap:
+            rejections.append(f"line {node.lineno}: capability callable invoked indirectly")
+            continue
+        capability_args = [argument for argument in node.args if is_cap_expr(argument)] + [
+            keyword.value for keyword in node.keywords if is_cap_expr(keyword.value)
+        ]
+        sql_args = [
+            argument
+            for argument in node.args
+            if isinstance(argument, ast.Constant)
+            and isinstance(argument.value, str)
+            and _sql_literal_patterns_for(argument, scope, function)
+        ]
+        is_store_call = isinstance(node.func, ast.Name) and any(
+            isinstance(argument, ast.Name) and argument.id == store_param for argument in node.args
+        )
+        if store_param in [getattr(argument, "id", None) for argument in node.args]:
+            continue
+        if not (capability_args or sql_args or is_store_call):
+            continue
+        callee = scope.functions.get(node.func.id) if isinstance(node.func, ast.Name) else None
+        if callee is not None and benign_helper(callee):
+            known_value += 1
+            continue
+        if isinstance(node.func, ast.Name) and node.func.id in _PURE_BUILTINS:
+            known_value += 1
+            continue
+        rejections.append(
+            f"line {node.lineno}: call {ast.unparse(node.func)[:50]!r} receives "
+            "SQL capability/literal or connection but is not a proven benign value helper"
+        )
+    evidence.append(
+        f"{scope.module}::{function.name}: call classification "
+        f"known_sql_sink={known_sink}, known_value_helper={known_value}, "
+        f"unsupported={len(rejections)}"
+    )
+    return rejections, evidence
 
 
 def _audit_unproven_sql_sinks(
