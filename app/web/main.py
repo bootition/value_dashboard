@@ -880,6 +880,21 @@ def _readiness_from_screening_decision(decision: dict | None) -> dict | None:
     return None
 
 
+def _merge_initialization_readiness(
+    current: dict,
+    initialization_report: dict | None,
+    initialization_error: str | None,
+) -> dict:
+    """Keep an initialization conflict fatal across every readiness refresh."""
+    if initialization_report is not None:
+        current["initialization"] = initialization_report
+    if initialization_error:
+        current.setdefault("missing", {})["initialization"] = [initialization_error]
+        current.setdefault("missing_counts", {})["initialization"] = 1
+        current["ready"] = False
+    return current
+
+
 def _run_startup_maintenance(
     duck: DuckDBStore,
     sqlite: SQLiteStore,
@@ -909,9 +924,13 @@ def _run_startup_maintenance(
             stock_count = 0
         if stock_count == 0:
             from app.core.init import DataInitializer
+            from app.core.storage.update_lock import exclusive_update
 
             logger.info("检测到空数据库，后台开始最小可用初始化...")
-            initialization_report = DataInitializer(duck=duck, sqlite=sqlite).run_full_init()
+            # CLI 已在 _with_update_lock 外层持有同一把锁；这里是 Web 的最外层。
+            # 整段而非单条 SQL 互斥，且冲突先于 job_logs / 网络抓取等任何写入抛出。
+            with exclusive_update(duck.db_path):
+                initialization_report = DataInitializer(duck=duck, sqlite=sqlite).run_full_init()
             current = readiness_with_low_memory()
             current["initialization"] = initialization_report
     except Exception as error:
@@ -934,21 +953,18 @@ def _run_startup_maintenance(
     prewarmed_readiness = _readiness_from_screening_decision(prewarm_decision)
 
     try:
-        current = store_cached_data_readiness(
-            sqlite,
+        current = (
             prewarmed_readiness
             if prewarmed_readiness is not None
-            else readiness_with_low_memory(),
+            else readiness_with_low_memory()
         )
         if prewarmed_readiness is not None:
             # 如实标注这份 readiness 与被筛选门禁复用的是**同一次**体检。
             current["screening_readiness_prewarmed"] = True
-        if initialization_report is not None:
-            current["initialization"] = initialization_report
-        if initialization_error:
-            current.setdefault("missing", {})["initialization"] = [initialization_error]
-            current.setdefault("missing_counts", {})["initialization"] = 1
-            current["ready"] = False
+        current = _merge_initialization_readiness(
+            current, initialization_report, initialization_error,
+        )
+        current = store_cached_data_readiness(sqlite, current)
         current = _with_quality_warning_codes(current, duck, sqlite)
         if readiness_cb is not None:
             readiness_cb(current)
@@ -1012,14 +1028,15 @@ def _run_startup_maintenance(
     )
     post_update_readiness = _readiness_from_screening_decision(post_update_decision)
     try:
-        current = store_cached_data_readiness(
-            sqlite,
+        current = (
             post_update_readiness
             if post_update_readiness is not None
-            else readiness_with_low_memory(),
+            else readiness_with_low_memory()
         )
-        if initialization_report is not None:
-            current["initialization"] = initialization_report
+        current = _merge_initialization_readiness(
+            current, initialization_report, initialization_error,
+        )
+        current = store_cached_data_readiness(sqlite, current)
         current = _with_quality_warning_codes(current, duck, sqlite)
         if post_update_readiness is not None:
             current["screening_readiness_prewarmed"] = True
