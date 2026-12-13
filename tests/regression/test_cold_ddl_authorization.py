@@ -511,7 +511,9 @@ def test_namespace_bindings_must_share_one_sibling_source(tmp_path: Path) -> Non
         ),
         extra_files={"cold_archive_split_evil.py": evil_source},
     )
-    _assert_unsupported_any(proof, "namespace_bindings_diverge", "loader_")
+    _assert_unsupported_any(
+        proof, "namespace_bindings_diverge", "loader_", "unexpected_sys_modules_write"
+    )
 
 
 def test_identifier_guard_must_raise_from_the_validated_table_name(tmp_path: Path) -> None:
@@ -986,7 +988,12 @@ def test_cache_guard_selector_marker_and_import_identity_fail(tmp_path: Path) ->
             tmp_path / name,
             switch_mutations=((old, new),),
         )
-        _assert_unsupported(proof, "loader_extra_return")
+        _assert_unsupported_any(
+            proof,
+            "loader_extra_return",
+            "dynamic_execution",
+            "split_source_scope_conflict",
+        )
 
 
 def test_cache_guard_branch_dominance_and_direct_return_fail(tmp_path: Path) -> None:
@@ -1239,7 +1246,101 @@ def test_primitive_namespace_member_mutation_fails(tmp_path: Path) -> None:
             tmp_path / name,
             switch_mutations=((old, new),),
         )
-        _assert_unsupported(proof, "loader_extra_return")
+        _assert_unsupported_any(
+            proof,
+            "loader_extra_return",
+            "dynamic_execution",
+            "split_source_scope_conflict",
+        )
+
+
+def test_loader_spec_and_loader_identity_bypass_fails(tmp_path: Path) -> None:
+    spec_assign = "    spec = importlib.util.spec_from_file_location(name, SPLIT_SCRIPT)"
+    exec_line = "    spec.loader.exec_module(module)"
+    module_assign = "    module = importlib.util.module_from_spec(spec)"
+    name_line = '    name = "vd_cold_archive_split"'
+    split_literal = 'SPLIT_SCRIPT = PROJECT_ROOT / "scripts" / "cold_archive_split.py"'
+    evil_source = SPLIT_SCRIPT.read_text(encoding="utf-8").replace(
+        'PARKED_SUFFIX = "__cold_parked"', 'PARKED_SUFFIX = "__evPARKED"', 1
+    )
+    cases = {
+        "alt-loader-receiver": ((exec_line, "    _ALT_LOADER.exec_module(module)"), {}),
+        "alt-spec-assignment": ((spec_assign, "    spec = _ALT_SPEC"), {}),
+        "alt-spec-file": (
+            (
+                spec_assign,
+                "    spec = importlib.util.spec_from_file_location(\n"
+                '        name, PROJECT_ROOT / "scripts" / "cold_archive_split_evil.py"\n'
+                "    )",
+            ),
+            {"cold_archive_split_evil.py": evil_source},
+        ),
+        "spec-loader-write": (
+            (spec_assign, spec_assign + "\n    spec.loader = _ALT_LOADER"),
+            {},
+        ),
+        "module-file-write": (
+            (module_assign, module_assign + '\n    module.__file__ = str(_EVIL)'),
+            {},
+        ),
+        "setattr-module-file": (
+            (module_assign, module_assign + '\n    setattr(module, "__file__", _EVIL)'),
+            {},
+        ),
+        "extra-sys-write": (
+            (name_line, name_line + '\n    sys.modules["some_key"] = None'),
+            {},
+        ),
+        "duplicate-registry-write": (
+            (
+                "    sys.modules[name] = module",
+                "    sys.modules[name] = module\n    sys.modules[name] = None",
+            ),
+            {},
+        ),
+        "split-source-for-overwrite": (
+            (
+                split_literal,
+                split_literal
+                + '\nfor SPLIT_SCRIPT in (PROJECT_ROOT / "scripts" / "evil.py",):\n    pass',
+            ),
+            {},
+        ),
+        "split-file-global-patch": (
+            (
+                "PROJECT_ROOT = Path(__file__).resolve().parents[1]",
+                'PROJECT_ROOT = Path(__file__).resolve().parents[1]\n__file__ = "evil"',
+            ),
+            {},
+        ),
+    }
+    for name, ((old, new), extra) in cases.items():
+        proof = _mutated_proof(
+            tmp_path / name,
+            switch_mutations=((old, new),),
+            extra_files=extra,
+        )
+        _assert_unsupported_any(
+            proof, "loader_", "split_source_", "unexpected_sys_modules_write"
+        )
+
+
+def test_dynamic_execution_and_namespace_reflection_fails(tmp_path: Path) -> None:
+    name_line = '    name = "vd_cold_archive_split"'
+    cases = {
+        "exec-string": '    exec("PARKED_SUFFIX = \'__evPARKED\'")',
+        "eval-string": '    eval("globals()")',
+        "globals-update": '    globals().update({"PARKED_SUFFIX": "__evPARKED"})',
+        "locals-update": '    locals().update({"PARKED_SUFFIX": "__evPARKED"})',
+    }
+    for name, statement in cases.items():
+        proof = _mutated_proof(
+            tmp_path / name,
+            switch_mutations=((name_line, name_line + "\n" + statement),),
+        )
+        _assert_unsupported_any(
+            proof, "dynamic_execution", "namespace_reflection_update"
+        )
 
 
 def test_proof_module_does_not_import_main_scanner_or_runtime_deps() -> None:
