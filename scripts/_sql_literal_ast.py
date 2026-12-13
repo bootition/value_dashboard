@@ -48,6 +48,8 @@ import re
 from collections.abc import Mapping
 from dataclasses import dataclass
 
+from scripts._sql_ast_bindings import BindingEvent, BindingInventory
+
 __all__ = [
     "MAX_COMBINATIONS",
     "InsertTarget",
@@ -240,20 +242,91 @@ def _iterable_items(value: object, what: str) -> tuple[object, ...]:
     _refuse(f"{what} is not a provably literal ordered collection")
 
 
-def _assignment_target_counts(func: ast.FunctionDef) -> dict[str, int]:
-    """Count every name-assignment site in a function body (rebind detection)."""
-    counts: dict[str, int] = {}
-    for node in ast.walk(func):
-        targets: list[ast.expr] = []
-        if isinstance(node, ast.Assign):
-            targets.extend(node.targets)
-        elif isinstance(node, (ast.AnnAssign, ast.AugAssign)):
-            targets.append(node.target)
-        for target in targets:
-            for child in ast.walk(target):
-                if isinstance(child, ast.Name):
-                    counts[child.id] = counts.get(child.id, 0) + 1
-    return counts
+_GUARD_NAMES = frozenset({
+    "str", "len", "re", "isdigit", "isdecimal", "isnumeric", "fullmatch",
+    "builtins", "set", "frozenset", "globals", "locals", "vars",
+})
+_HARD_UNPROVEN_REASONS = frozenset({
+    "dynamic_execution", "dynamic_import", "fast_locals_not_rebinding",
+    "unproven_object_namespace", "star_import", "monkey_patched_builtin",
+    "unproven_type_parameter",
+})
+
+
+def _event_matches(event: BindingEvent, node: ast.AST) -> bool:
+    """Identity/position match between an inventory event and the AST node."""
+    if event.node is node or event.site is node:
+        return True
+    return event.line == getattr(node, "lineno", -1) and event.column == getattr(
+        node, "col_offset", -1,
+    )
+
+
+def _value_bindings(
+    inventory: BindingInventory, name: str, owner: str | ast.AST | None,
+) -> tuple[BindingEvent, ...]:
+    return inventory.bindings(name, owner=owner, value_only=True)
+
+
+def _single_event(
+    inventory: BindingInventory, name: str, owner: str | ast.AST | None,
+) -> BindingEvent | None:
+    """The one state-changing binding event, or None when anything is ambiguous."""
+    if inventory.ambiguity(name, owner=owner):
+        return None
+    history = _value_bindings(inventory, name, owner)
+    if len(history) != 1:
+        return None
+    return history[0]
+
+
+def _guard_namespace_unproven(
+    inventory: BindingInventory,
+    module_scope: str,
+    owner_scope: str | None,
+) -> str | None:
+    """Refuse guard proofs when native/module namespaces may have been patched."""
+    native_namespaces = {
+        "builtins", "builtins_dict", "module_dict", "sys.modules", "object_dict",
+    }
+    scopes = {module_scope}
+    if owner_scope is not None:
+        scopes.add(owner_scope)
+    for name in ("str", "len"):
+        if inventory.bindings(name, owner=module_scope) or (
+            owner_scope is not None and inventory.bindings(name, owner=owner_scope)
+        ):
+            return f"guard builtin {name!r} is rebound/shadowed"
+    for mutation in inventory.mutations():
+        targeted = mutation.name in _GUARD_NAMES
+        native = mutation.native or mutation.namespace in native_namespaces
+        if mutation.name is None:
+            if native and mutation.affected_scope_id in scopes:
+                return "dynamic native namespace mutation may patch guard names"
+            continue
+        if targeted and native:
+            return f"native mutation of guard name {mutation.name!r}"
+    for unproven in inventory.unproven():
+        if unproven.reason in _HARD_UNPROVEN_REASONS:
+            return f"unproven namespace fact: {unproven.reason}"
+    return None
+
+
+def _require_module_import(
+    inventory: BindingInventory, module_scope: str, name: str, source: str,
+) -> str | None:
+    history = _value_bindings(inventory, name, module_scope)
+    if inventory.ambiguity(name, owner=module_scope) or len(history) != 1:
+        return f"module import {name!r} is rebound/ambiguous"
+    event = history[0]
+    if (
+        event.kind != "import"
+        or event.import_source != source
+        or event.conditional
+        or event.unproven
+    ):
+        return f"module import {name!r} is not a proven import of {source!r}"
+    return None
 
 
 def _as_dict_items(value: object, what: str) -> tuple[tuple[object, object], ...]:
@@ -271,6 +344,7 @@ class _LiteralEvaluator:
 
     def __init__(self, module: ast.Module) -> None:
         self.module = module
+        self.inventory = BindingInventory(module)
         self.functions: dict[str, ast.FunctionDef] = {}
         self.constants: dict[str, ast.Assign | ast.AnnAssign] = {}
         self.ambiguous: set[str] = set()
@@ -309,7 +383,18 @@ class _LiteralEvaluator:
     def unique_function(self, name: str) -> ast.FunctionDef:
         if name in self.ambiguous or name not in self.functions:
             _refuse(f"no unique top-level function definition for {name!r}")
-        return self.functions[name]
+        function = self.functions[name]
+        event = _single_event(self.inventory, name, self.inventory.module_scope_id)
+        if (
+            event is None
+            or event.kind != "def"
+            or not _event_matches(event, function)
+            or event.conditional
+            or event.unproven
+            or event.escape
+        ):
+            _refuse(f"function {name!r} is not the sole unconditional module binding")
+        return function
 
     # -- module constants -------------------------------------------------
 
@@ -321,6 +406,24 @@ class _LiteralEvaluator:
         statement = self.constants.get(name)
         if statement is None or statement.value is None:
             _refuse(f"global name {name!r} is not a provable literal constant")
+        event = _single_event(self.inventory, name, self.inventory.module_scope_id)
+        if (
+            event is None
+            or event.kind not in {"assign", "ann_assign"}
+            or not _event_matches(event, statement)
+            or event.conditional
+            or event.unproven
+            or event.escape
+        ):
+            _refuse(f"global name {name!r} has a non-literal/ambiguous module binding")
+        native_namespaces = {
+            "module_dict", "builtins", "builtins_dict", "sys.modules",
+        }
+        for mutation in self.inventory.mutations():
+            if mutation.name is not None and mutation.name != name:
+                continue
+            if mutation.native or mutation.namespace in native_namespaces:
+                _refuse(f"global name {name!r} is mutated through a native namespace")
         self._constant_busy.add(name)
         try:
             values = self.eval_expr(statement.value, None, depth + 1)
@@ -360,11 +463,23 @@ class _LiteralEvaluator:
             _refuse(f"recursive builder call through {func.name!r}")
         path = (*path, func.name)
         scope = _FuncScope(func=func, params=dict(params), locals={})
-        counts = _assignment_target_counts(func)
-        rebound = {name for name, count in counts.items() if count > 1}
-        rebound |= set(params).intersection(counts)
+        scope_id = self.inventory.scope_id_of(func)
+        if scope_id is None:
+            _refuse(f"builder {func.name!r} has no inventory scope")
+        for parameter in params:
+            event = _single_event(self.inventory, parameter, scope_id)
+            if (
+                event is None
+                or event.kind != "param"
+                or event.conditional
+                or event.unproven
+                or event.escape
+            ):
+                _refuse(
+                    f"builder parameter {parameter!r} has extra/conditional bindings"
+                )
         returns, fell_through = self._exec_block(
-            func.body, scope, rebound, path, depth + 1
+            func.body, scope, scope_id, path, depth + 1
         )
         if fell_through:
             _refuse(f"builder {func.name!r} can fall through without returning SQL")
@@ -376,7 +491,7 @@ class _LiteralEvaluator:
         self,
         statements: list[ast.stmt],
         scope: _FuncScope,
-        rebound: set[str],
+        scope_id: str,
         path: tuple[str, ...],
         depth: int,
     ) -> tuple[list[_Alt], bool]:
@@ -397,8 +512,19 @@ class _LiteralEvaluator:
                 target = self._single_name_target(statement)
                 if target is None or statement.value is None:
                     _refuse("builder function uses a non-simple assignment")
-                if target in rebound:
-                    _refuse(f"builder local {target!r} is rebound; identity not provable")
+                event = _single_event(self.inventory, target, scope_id)
+                if (
+                    event is None
+                    or event.kind not in {"assign", "ann_assign"}
+                    or not _event_matches(event, statement)
+                    or event.conditional
+                    or event.unproven
+                    or event.escape
+                ):
+                    _refuse(
+                        f"builder local {target!r} has an ambiguous/conditional/import "
+                        "binding"
+                    )
                 scope.locals[target] = _Bound(
                     alts=self.eval_expr(statement.value, scope, depth + 1),
                 )
@@ -419,7 +545,7 @@ class _LiteralEvaluator:
                         locals=dict(scope.locals),
                     )
                     branch_returns, branch_fell = self._exec_block(
-                        branch, branch_scope, rebound, path, depth + 1
+                        branch, branch_scope, scope_id, path, depth + 1
                     )
                     for alt in branch_returns:
                         conds = _merge(alt.conds, extra)
@@ -429,7 +555,7 @@ class _LiteralEvaluator:
                         rest_returns, rest_fell = self._exec_block(
                             statements[index + 1:],
                             branch_scope,
-                            rebound,
+                            scope_id,
                             path,
                             depth + 1,
                         )
@@ -812,27 +938,6 @@ class _LiteralEvaluator:
         return values
 
 
-def _assigned_names(func: ast.FunctionDef) -> set[str]:
-    """Every name the owner body may write (conservative call-site guard)."""
-    assigned: set[str] = set()
-    for node in ast.walk(func):
-        targets: list[ast.expr] = []
-        if isinstance(node, (ast.Assign, ast.AnnAssign, ast.AugAssign)):
-            if isinstance(node, ast.Assign):
-                targets.extend(node.targets)
-            else:
-                targets.append(node.target)
-        elif isinstance(node, (ast.For, ast.AsyncFor, ast.comprehension)):
-            targets.append(node.target)
-        elif isinstance(node, ast.withitem) and node.optional_vars is not None:
-            targets.append(node.optional_vars)
-        for target in targets:
-            for child in ast.walk(target):
-                if isinstance(child, ast.Name):
-                    assigned.add(child.id)
-    return assigned
-
-
 def _public_bound(value: object, parameter: str) -> _Bound:
     if isinstance(value, LiteralText):
         return _Bound(alts=_literal(value.text))
@@ -968,8 +1073,11 @@ def evaluate_call_site_sql(
             if bindings:
                 _refuse("call-site bindings require an explicit owner")
             owner_scope = None
-        if owner is not None:
-            rebound = _assigned_names(owner)
+        if owner is not None and owner_scope is not None:
+            inventory = evaluator.inventory
+            owner_scope_id = inventory.scope_id_of(owner)
+            if owner_scope_id is None:
+                _refuse("call-site owner has no inventory scope")
             supplied_names = set(bindings or {})
             parameter_names = {argument.arg for argument in owner.args.args}
             parameter_names |= {argument.arg for argument in owner.args.kwonlyargs}
@@ -978,13 +1086,25 @@ def evaluate_call_site_sql(
                 for node in ast.walk(expression):
                     if not isinstance(node, ast.Name):
                         continue
-                    if node.id in rebound:
-                        _refuse(
-                            f"call-site argument {node.id!r} is rebound in the owner body"
-                        )
                     if node.id in parameter_names and node.id not in supplied_names:
                         _refuse(
                             f"call-site argument {node.id!r} is unbound at the owner"
+                        )
+                    event = _single_event(inventory, node.id, owner_scope_id)
+                    if (
+                        event is None
+                        or event.kind != "param"
+                        or event.conditional
+                        or event.unproven
+                        or event.escape
+                    ):
+                        _refuse(
+                            f"call-site argument {node.id!r} is not the sole owner "
+                            "parameter binding"
+                        )
+                    if inventory.mutations(name=node.id, owner=owner_scope_id):
+                        _refuse(
+                            f"call-site argument {node.id!r} has a namespace mutation"
                         )
         callee = evaluator.unique_function(call.func.id)
         params = evaluator._bind_call(callee, call, owner_scope, 0)
@@ -1187,6 +1307,47 @@ def _check_top_level_adjacency(tokens: list[_Token]) -> None:
         previous_value = True
 
 
+_TAIL_FORBIDDEN = frozenset({
+    "select", "insert", "union", "intersect", "except", "values", "from",
+    "join", "into", "update", "delete", "drop", "alter", "create", "set",
+    "do", "conflict", "on", "where", "returning", "default", "with",
+})
+
+
+def _validate_conflict_tail(
+    tokens: list[_Token], index: int, *, allow_where: bool,
+) -> int:
+    """Consume the whole post-conflict tail; unknown clauses are never ignored."""
+    cursor = index
+    stage = "before"
+    need_operand = False
+    while cursor < len(tokens):
+        token = tokens[cursor]
+        if token.kind == "word":
+            fold = _fold(token)
+            if fold == "where":
+                if stage != "before" or not allow_where:
+                    _refuse("WHERE is not allowed at this UPSERT tail position")
+                stage = "where"
+                need_operand = True
+                cursor += 1
+                continue
+            if fold == "returning":
+                if stage == "returning":
+                    _refuse("multiple RETURNING clauses are not proven")
+                stage = "returning"
+                need_operand = True
+                cursor += 1
+                continue
+            if fold in _TAIL_FORBIDDEN:
+                _refuse(f"unexpected UPSERT tail clause {token.text!r}")
+        need_operand = False
+        cursor += 1
+    if need_operand:
+        _refuse("UPSERT tail clause has no expression")
+    return cursor
+
+
 def _validate_set_clause(tokens: list[_Token], index: int) -> int:
     """Split DO UPDATE SET assignments and return the first trailing clause word."""
     depth = 0
@@ -1227,6 +1388,10 @@ def _validate_set_clause(tokens: list[_Token], index: int) -> int:
         inner_depth = 0
         equals = -1
         for position, token in enumerate(segment):
+            if token.kind == "word" and _fold(token) in _TAIL_FORBIDDEN - {
+                "where", "returning",
+            }:
+                _refuse(f"unexpected clause {token.text!r} in DO UPDATE SET")
             if token.kind == "punct":
                 if token.text == "(":
                     inner_depth += 1
@@ -1297,6 +1462,12 @@ def parse_insert_target(sql: str) -> InsertTarget | Unsupported:
             _refuse(f"unknown INSERT source clause {source.text!r}")
         if source.kind == "word" and _fold(source) == "default":
             index = _expect_word(tokens, index + 1, "values")
+            if index < len(tokens) and not (
+                tokens[index].kind == "word"
+                and _fold(tokens[index]) in {"on", "returning"}
+            ):
+                _refuse(f"unknown tail after DEFAULT VALUES: {tokens[index].text!r}")
+
         elif source.kind == "word" and _fold(source) == "values":
             cursor = index + 1
             while True:
@@ -1366,9 +1537,15 @@ def parse_insert_target(sql: str) -> InsertTarget | Unsupported:
                         _refuse(
                             f"unknown tail after DO NOTHING: {tokens[cursor].text!r}"
                         )
+                    cursor = _validate_conflict_tail(
+                        tokens, cursor, allow_where=False
+                    )
                 elif action == "update":
                     cursor = _expect_word(tokens, cursor, "set")
                     cursor = _validate_set_clause(tokens, cursor)
+                    cursor = _validate_conflict_tail(
+                        tokens, cursor, allow_where=True
+                    )
                     conflict_action = "do_update"
                 else:
                     _refuse(f"unknown ON CONFLICT action {action!r}")
@@ -1417,24 +1594,6 @@ def _six_digit_constants(expression: ast.expr) -> list[str] | None:
 
 
 _DIGIT_METHODS = frozenset({"isdigit", "isdecimal", "isnumeric"})
-_GUARD_BUILTINS = frozenset({"str", "len", "re"})
-
-
-def _shadowed_guard_builtins(module: ast.Module, func: ast.FunctionDef) -> set[str]:
-    """Names {str,len,re} that are rebound anywhere and would fake the guard."""
-    shadowed: set[str] = set()
-    for node in module.body:
-        shadowed.update(_module_bound_names(node))
-    for node in ast.walk(func):
-        if isinstance(node, ast.arg):
-            shadowed.add(node.arg)
-        elif isinstance(node, (ast.Assign, ast.AnnAssign, ast.AugAssign)):
-            targets = node.targets if isinstance(node, ast.Assign) else [node.target]
-            for target in targets:
-                shadowed.update(
-                    child.id for child in ast.walk(target) if isinstance(child, ast.Name)
-                )
-    return shadowed & _GUARD_BUILTINS
 
 
 def _six_digit_regex_argument(node: ast.expr) -> bool:
@@ -1598,10 +1757,22 @@ def _guard_checks(test: ast.expr, name: str) -> set[str] | None:
     return checks
 
 
+def _uses_re_fullmatch(func: ast.FunctionDef) -> bool:
+    return any(
+        isinstance(node, ast.Call)
+        and isinstance(node.func, ast.Attribute)
+        and node.func.attr == "fullmatch"
+        and isinstance(node.func.value, ast.Name)
+        and node.func.value.id == "re"
+        for node in ast.walk(func)
+    )
+
+
 def _prove_six_digit_validator(
     module: ast.Module, func: ast.FunctionDef,
 ) -> list[str]:
     """Prove a validator body returns only 6-character digit strings."""
+    inventory = BindingInventory(module)
     if func.decorator_list:
         _refuse(f"validator {func.name!r} is decorated; its body is not the callable")
     if func.args.vararg is not None or func.args.kwarg is not None:
@@ -1610,11 +1781,20 @@ def _prove_six_digit_validator(
         _refuse(f"validator {func.name!r} has an unsupported parameter shape")
     if len(func.args.args) != 1:
         _refuse(f"validator {func.name!r} does not take exactly one codes argument")
-    shadowed = _shadowed_guard_builtins(module, func)
-    if shadowed:
-        _refuse(
-            f"validator {func.name!r} shadows guard builtins: {sorted(shadowed)}"
+    validator_scope = inventory.scope_id_of(func)
+    if validator_scope is None:
+        _refuse(f"validator {func.name!r} has no inventory scope")
+    guard_unproven = _guard_namespace_unproven(
+        inventory, inventory.module_scope_id, validator_scope
+    )
+    if guard_unproven is not None:
+        _refuse(f"validator {func.name!r}: {guard_unproven}")
+    if _uses_re_fullmatch(func):
+        import_problem = _require_module_import(
+            inventory, inventory.module_scope_id, "re", "re"
         )
+        if import_problem is not None:
+            _refuse(f"validator {func.name!r}: {import_problem}")
     if any(
         isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef, ast.Lambda))
         and node is not func
@@ -1624,7 +1804,14 @@ def _prove_six_digit_validator(
     if sum(isinstance(node, ast.For) for node in ast.walk(func)) != 1:
         _refuse(f"validator {func.name!r} must have exactly one normalization loop")
     input_name = func.args.args[0].arg
-    if input_name in _assigned_names(func):
+    input_event = _single_event(inventory, input_name, validator_scope)
+    if (
+        input_event is None
+        or input_event.kind != "param"
+        or input_event.conditional
+        or input_event.unproven
+        or input_event.escape
+    ):
         _refuse(f"validator {func.name!r} rebinds its input argument")
     evidence: list[str] = []
     body = [
@@ -1938,7 +2125,12 @@ def _find_and_suffix(
         base_root = _strip_string_methods(base, {"strip", "lstrip", "rstrip"})
         base_constant: str | None = None
         if isinstance(base_root, ast.Name) and base_root.id in evaluator.constants:
+            chunks = " ".join(_constant_literal_chunks(evaluator, base_root.id)).casefold()
             if not _constant_contains_where(evaluator, base_root.id, set()):
+                return None
+            if "update" not in chunks:
+                return None
+            if "insert into" in chunks or "delete from" in chunks:
                 return None
             base_constant = base_root.id
         else:
@@ -1947,11 +2139,39 @@ def _find_and_suffix(
     return None
 
 
-def _safe_early_return(expression: ast.expr, evaluator: _LiteralEvaluator) -> bool:
-    """A non-final return may only emit a literal or a literal module constant."""
-    if isinstance(expression, ast.Constant) and isinstance(expression.value, str):
+def _statement_always_returns(statement: ast.stmt) -> bool:
+    if isinstance(statement, ast.Return):
         return True
-    return isinstance(expression, ast.Name) and expression.id in evaluator.constants
+    if isinstance(statement, ast.If):
+        return (
+            any(_statement_always_returns(item) for item in statement.body)
+            and any(_statement_always_returns(item) for item in statement.orelse)
+        )
+    return False
+
+
+def _constant_literal_chunks(
+    evaluator: _LiteralEvaluator, name: str,
+) -> tuple[str, ...]:
+    statement = evaluator.constants.get(name)
+    if statement is None or statement.value is None:
+        return ()
+    return tuple(
+        node.value
+        for node in ast.walk(statement.value)
+        if isinstance(node, ast.Constant) and isinstance(node.value, str)
+    )
+
+
+def _safe_early_return(
+    expression: ast.expr, evaluator: _LiteralEvaluator, base_constant: str,
+) -> bool:
+    """A reachable early return must emit the same base SQL constant."""
+    return (
+        isinstance(expression, ast.Name)
+        and expression.id == base_constant
+        and expression.id in evaluator.constants
+    )
 
 
 def prove_stock_code_in_list(
@@ -1969,12 +2189,14 @@ def prove_stock_code_in_list(
     value, no row scope, and no authorization (yes/lock) is claimed here.
     """
     evaluator = _LiteralEvaluator(module)
+    inventory = evaluator.inventory
     try:
         func = evaluator.unique_function(function_name)
         if func.decorator_list:
             _refuse(f"builder {function_name!r} is decorated; its body is not the callable")
-        counts = _assignment_target_counts(func)
-        assigned = _assigned_names(func)
+        builder_scope = inventory.scope_id_of(func)
+        if builder_scope is None:
+            _refuse(f"builder {function_name!r} has no inventory scope")
         for index, statement in enumerate(func.body):
             if not isinstance(statement, (ast.Assign, ast.AnnAssign)):
                 continue
@@ -1985,9 +2207,24 @@ def prove_stock_code_in_list(
             if join_info is None:
                 continue
             separator, iterable, element_name = join_info
-            if counts.get(iterable, 0) != 1:
-                _refuse(f"IN iterable {iterable!r} is assigned outside its validator call")
-            if counts.get(join_target, 0) != 1:
+            iterable_event = _single_event(inventory, iterable, builder_scope)
+            if (
+                iterable_event is None
+                or iterable_event.kind not in {"assign", "ann_assign"}
+                or iterable_event.conditional
+                or iterable_event.unproven
+                or iterable_event.escape
+            ):
+                _refuse(f"IN iterable {iterable!r} has ambiguous/conditional bindings")
+            join_event = _single_event(inventory, join_target, builder_scope)
+            if (
+                join_event is None
+                or join_event.kind not in {"assign", "ann_assign"}
+                or not _event_matches(join_event, statement)
+                or join_event.conditional
+                or join_event.unproven
+                or join_event.escape
+            ):
                 _refuse(f"IN list {join_target!r} is rebound after the join")
             binding = _validator_binding(func, iterable)
             if binding is None:
@@ -1999,8 +2236,6 @@ def prove_stock_code_in_list(
             validator = evaluator.unique_function(validator_name)
             evidence = _prove_six_digit_validator(module, validator)
             parameter = arguments[0]
-            if parameter in assigned:
-                _refuse(f"caller parameter {parameter!r} is rebound before the IN list")
             validator_index = next(
                 (
                     position
@@ -2012,6 +2247,18 @@ def prove_stock_code_in_list(
             )
             if validator_index is None or validator_index >= index:
                 _refuse(f"IN list {join_target!r} is built before its validator binding")
+            validator_statement = func.body[validator_index]
+            if not _event_matches(iterable_event, validator_statement):
+                _refuse(f"IN iterable {iterable!r} is not this validator assignment")
+            parameter_event = _single_event(inventory, parameter, builder_scope)
+            if (
+                parameter_event is None
+                or parameter_event.kind != "param"
+                or parameter_event.conditional
+                or parameter_event.unproven
+                or parameter_event.escape
+            ):
+                _refuse(f"caller parameter {parameter!r} is rebound before the IN list")
             suffix = _find_and_suffix(func, join_target, evaluator)
             if suffix is None:
                 _refuse(
@@ -2020,12 +2267,41 @@ def prove_stock_code_in_list(
                 )
             final = func.body[-1]
             assert isinstance(final, ast.Return)
+            if any(_statement_always_returns(item) for item in func.body[:-1]):
+                _refuse(f"builder {function_name!r} final SQL return is unreachable")
+            base_constant, column, clause_template = suffix
+            base_event = _single_event(inventory, base_constant, inventory.module_scope_id)
+            base_statement = evaluator.constants.get(base_constant)
+            if (
+                base_event is None
+                or base_event.kind not in {"assign", "ann_assign"}
+                or base_statement is None
+                or not _event_matches(base_event, base_statement)
+                or base_event.conditional
+                or base_event.unproven
+                or base_event.escape
+                or any(
+                    (mutation.name is None or mutation.name == base_constant)
+                    and (
+                        mutation.native
+                        or mutation.namespace
+                        in {"module_dict", "builtins", "builtins_dict", "sys.modules"}
+                    )
+                    for mutation in inventory.mutations()
+                )
+                or inventory.bindings(base_constant, owner=builder_scope)
+            ):
+                _refuse(f"base SQL constant {base_constant!r} is not an immutable module literal")
             for node in ast.walk(func):
                 if not isinstance(node, ast.Return) or node is final:
                     continue
-                if node.value is None or not _safe_early_return(node.value, evaluator):
-                    _refuse(f"builder {function_name!r} has a non-literal early return")
-            base_constant, column, clause_template = suffix
+                if node.value is None or not _safe_early_return(
+                    node.value, evaluator, base_constant
+                ):
+                    _refuse(
+                        f"builder {function_name!r} has a reachable early return that is "
+                        "not the same base SQL constant"
+                    )
             return StockCodeInListProof(
                 function=function_name,
                 validator=validator_name,

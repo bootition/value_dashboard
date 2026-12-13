@@ -250,6 +250,15 @@ def test_parse_insert_target_returns_the_insert_table(
         "INSERT INTO balance_sheet (a) VALUES (1) ON CONFLICT (a) DO UPDATE SET a = 1,",
         "INSERT INTO balance_sheet (a) VALUES (1) "
         "ON CONFLICT (a) DO UPDATE SET a = 1 GARBAGE",
+        "INSERT INTO balance_sheet (a) VALUES (1) "
+        "ON CONFLICT (a) DO UPDATE SET a = 1 SELECT 1",
+        "INSERT INTO balance_sheet (a) VALUES (1) "
+        "ON CONFLICT (a) DO UPDATE SET a = 1 UNION SELECT 1",
+        "INSERT INTO balance_sheet (a) VALUES (1) "
+        "ON CONFLICT (a) DO UPDATE SET a = 1 WHERE 1 = 1 SELECT 1",
+        "INSERT INTO balance_sheet (a) VALUES (1) "
+        "ON CONFLICT (a) DO UPDATE SET a = 1 INSERT INTO evil (a) VALUES (1)",
+        "INSERT INTO balance_sheet (a) DEFAULT VALUES GARBAGE",
     ],
 )
 def test_parse_insert_target_refuses_unknown_or_multi_statement_sql(sql: str) -> None:
@@ -340,7 +349,7 @@ def test_guard_builtin_shadowing_is_refused() -> None:
     tree.body.append(ast.parse("len = 6").body[0])
     proof = prove_stock_code_in_list(tree, "build_update_sql")
     assert isinstance(proof, Unsupported), proof
-    assert "shadows" in proof.reason
+    assert "guard builtin" in proof.reason
 
 
 def test_decorated_validator_and_builder_are_refused() -> None:
@@ -382,7 +391,7 @@ def test_builder_assignment_rebinding_is_refused(mutation: str) -> None:
     builder.body.insert(len(builder.body) - 1, ast.parse(mutation).body[0])
     proof = prove_stock_code_in_list(tree, "build_update_sql")
     assert isinstance(proof, Unsupported), proof
-    assert "rebound" in proof.reason or "assigned outside" in proof.reason
+    assert "ambiguous" in proof.reason or "rebound" in proof.reason
 
 
 def test_import_or_alias_conflict_is_refused() -> None:
@@ -419,6 +428,35 @@ def test_non_literal_early_return_is_refused() -> None:
     proof = prove_stock_code_in_list(tree, "build_update_sql")
     assert isinstance(proof, Unsupported), proof
     assert "early return" in proof.reason
+
+
+def _function_statement(source: str) -> ast.stmt:
+    function = ast.parse("def _probe():\n    " + source.replace("\n", "\n    ") + "\n")
+    assert isinstance(function.body[0], ast.FunctionDef)
+    return function.body[0].body[0]
+
+
+@pytest.mark.parametrize(
+    "mutation",
+    [
+        '(normalized := ["evil"])',
+        'with open("x") as normalized:\n    pass',
+        'try:\n    pass\nexcept Exception as normalized:\n    pass',
+        "import in_list",
+        "for normalized in ():\n    pass",
+        'match display:\n    case [in_list]:\n        pass',
+    ],
+)
+def test_non_assign_rebinding_is_refused(mutation: str) -> None:
+    tree = _tree(REPAIR)
+    builder = _function(tree, "build_update_sql")
+    builder.body.insert(len(builder.body) - 1, _function_statement(mutation))
+    proof = prove_stock_code_in_list(tree, "build_update_sql")
+    assert isinstance(proof, Unsupported), proof
+    assert any(
+        marker in proof.reason
+        for marker in ("binding", "ambiguous", "rebound")
+    )
 
 
 def test_skipping_instead_of_raising_is_never_proven() -> None:
@@ -536,7 +574,7 @@ def test_rebound_owner_local_and_rebound_callee_parameter_are_refused() -> None:
     )
     result = evaluate_call_site_sql(tree, related_call, related)
     assert isinstance(result, Unsupported), result
-    assert "rebound" in result.reason
+    assert "sole owner parameter" in result.reason
     rebound_callee = ast.parse(
         "def build_sql(code):\n"
         "    code = \"601318\"\n"
@@ -634,6 +672,117 @@ def test_decorated_real_fetch_builder_is_refused() -> None:
     )
     assert isinstance(result, Unsupported), result
     assert "decorated" in result.reason
+
+
+OWNER_MUTATION_MODULE = OWNER_MODULE + (
+    '\ndef caller_walrus(code):\n'
+    '    (code := "evil")\n'
+    '    return _sql_for(code)\n'
+    '\ndef caller_import(code):\n'
+    '    import os as code\n'
+    '    return _sql_for(code)\n'
+    '\ndef caller_for(code):\n'
+    '    for code in ("evil",):\n'
+    '        pass\n'
+    '    return _sql_for(code)\n'
+)
+
+
+@pytest.mark.parametrize("owner_name", ["caller_walrus", "caller_import", "caller_for"])
+def test_call_site_owner_mutation_of_parameter_is_refused(owner_name: str) -> None:
+    tree = ast.parse(OWNER_MUTATION_MODULE)
+    owner = _function(tree, owner_name)
+    call = next(
+        call for call in _calls_to(tree, "_sql_for") if _owner_of(tree, call) is owner
+    )
+    result = evaluate_call_site_sql(tree, call, owner, {"code": LiteralText("601318")})
+    assert isinstance(result, Unsupported), result
+    assert "sole owner parameter" in result.reason
+
+
+@pytest.mark.parametrize(
+    "mutation",
+    [
+        'UPDATE_REPAIR_SQL = "UPDATE evil WHERE 1=1"',
+        "async def UPDATE_REPAIR_SQL():\n    return 'DELETE FROM balance_sheet'",
+    ],
+)
+def test_module_base_constant_rebind_is_refused(mutation: str) -> None:
+    tree = _tree(REPAIR)
+    tree.body.append(ast.parse(mutation).body[0])
+    proof = prove_stock_code_in_list(tree, "build_update_sql")
+    assert isinstance(proof, Unsupported), proof
+
+
+def test_base_constant_local_shadow_is_refused() -> None:
+    tree = _tree(REPAIR)
+    builder = _function(tree, "build_update_sql")
+    builder.body.insert(
+        len(builder.body) - 1,
+        ast.parse('UPDATE_REPAIR_SQL = "UPDATE evil WHERE 1=1"').body[0],
+    )
+    proof = prove_stock_code_in_list(tree, "build_update_sql")
+    assert isinstance(proof, Unsupported), proof
+    assert "base SQL constant" in proof.reason
+
+
+def test_dead_final_sql_return_is_refused() -> None:
+    tree = _tree(REPAIR)
+    builder = _function(tree, "build_update_sql")
+    builder.body.insert(
+        len(builder.body) - 1,
+        ast.Return(value=ast.Name(id="UPDATE_REPAIR_SQL", ctx=ast.Load())),
+    )
+    proof = prove_stock_code_in_list(tree, "build_update_sql")
+    assert isinstance(proof, Unsupported), proof
+    assert "unreachable" in proof.reason
+
+
+def test_literal_insert_early_return_cannot_be_used_as_base() -> None:
+    tree = _tree(REPAIR)
+    builder = _function(tree, "build_update_sql")
+    early = next(
+        node
+        for node in builder.body
+        if isinstance(node, ast.If) and isinstance(node.body[0], ast.Return)
+    )
+    early.body[0].value = ast.Constant(value="INSERT INTO evil (a) VALUES (1)")
+    proof = prove_stock_code_in_list(tree, "build_update_sql")
+    assert isinstance(proof, Unsupported), proof
+    assert "early return" in proof.reason
+
+
+@pytest.mark.parametrize(
+    "mutation_source",
+    [
+        'globals()["len"] = lambda value: 6',
+        'globals()["re"] = None',
+        'globals()["isdigit"] = lambda value: True',
+    ],
+)
+def test_native_namespace_guard_mutation_is_refused(mutation_source: str) -> None:
+    tree = _tree(REPAIR)
+    tree.body.append(ast.parse(mutation_source).body[0])
+    proof = prove_stock_code_in_list(tree, "build_update_sql")
+    assert isinstance(proof, Unsupported), proof
+    assert "guard" in proof.reason
+
+
+def test_builtins_str_digit_patch_is_refused() -> None:
+    tree = _tree(REPAIR)
+    tree.body.insert(0, ast.parse("import builtins").body[0])
+    tree.body.append(ast.parse("builtins.str.isdigit = lambda value: True").body[0])
+    proof = prove_stock_code_in_list(tree, "build_update_sql")
+    assert isinstance(proof, Unsupported), proof
+    assert "guard" in proof.reason
+
+
+def test_local_literal_mapping_guard_mutation_keeps_the_proof() -> None:
+    tree = _tree(REPAIR)
+    tree.body.append(ast.parse("mapping = {}").body[0])
+    tree.body.append(ast.parse('mapping["len"] = 6').body[0])
+    proof = prove_stock_code_in_list(tree, "build_update_sql")
+    assert isinstance(proof, StockCodeInListProof), proof
 
 
 def test_helper_does_not_import_the_scanner_or_execute_code() -> None:
