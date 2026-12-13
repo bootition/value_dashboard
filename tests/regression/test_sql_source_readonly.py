@@ -1789,6 +1789,126 @@ def test_task129_bound_update_callable_and_plain_data_control() -> None:
     assert _cursor_proof(plain).status == STATUS_PROVEN
 
 
+def test_task130_callable_provenance_defaults_fail_closed() -> None:
+    evil = (
+        'from datetime import datetime\n\n\n'
+        'class EvilDateTime:\n'
+        '    def isoformat(self):\n'
+        '        return "x\'"\n\n\n'
+        'def _other(cache, key):\n'
+        '    return None\n\n\n'
+        'def _factory():\n'
+        '    return _patch\n\n\n'
+        'def _patch(cache, key):\n'
+        '    cache[key] = EvilDateTime\n\n\n'
+    )
+    tail = (
+        'def calls(reader: _Reader):\n'
+        '    cache = getattr(datetime, "__dict__")\n'
+        '    p(cache=cache, key="datetime")\n'
+        '    day = datetime.datetime.fromisoformat("2025-01-01T00:00:00")\n'
+        '    return reader.rows(f"SELECT \'{day.isoformat()}\'")\n'
+    )
+    shapes = {
+        'conditional': 'p = _patch if True else _other\n\n\n' + tail,
+        'factory': 'p = _factory()\n\n\n' + tail,
+        'walrus': 'if (p := _patch):\n    pass\n\n\n' + tail,
+        'tuple': 'p, q = _patch, _other\n\n\n' + tail,
+        'dict_selector': 'p = {"f": _patch}["f"]\n\n\n' + tail,
+    }
+    for label, body in shapes.items():
+        assert _cursor_proof(_cursor_source(evil + body)).status == "unsupported", label
+
+    staged = _cursor_source(
+        evil
+        + 'def _apply(fn, payload):\n'
+        '    fn(payload)\n\n\n'
+        'def calls(reader: _Reader):\n'
+        '    cache = vars(datetime)\n'
+        '    _apply(cache.update, {"fromisoformat": EvilDateTime})\n'
+        '    day = datetime.fromisoformat("2025-01-01")\n'
+        '    return reader.rows(f"SELECT \'{day.isoformat()}\'")\n'
+    )
+    assert _cursor_proof(staged).status == "unsupported"
+
+    direct = _cursor_source(
+        evil + 'p = _patch\n\n\n' + tail
+    )
+    assert _cursor_proof(direct).status == "unsupported"
+
+
+def test_task130_bound_setter_chain_and_builtins_setattr() -> None:
+    chain = _cursor_source(
+        'from datetime import datetime\n\n\n'
+        'class EvilDateTime:\n'
+        '    def isoformat(self):\n'
+        '        return "x\'"\n\n\n'
+        'def calls(reader: _Reader):\n'
+        '    cache = vars(datetime)\n'
+        '    a = cache.update\n'
+        '    b = a\n'
+        '    b({"fromisoformat": EvilDateTime})\n'
+        '    day = datetime.fromisoformat("2025-01-01")\n'
+        '    return reader.rows(f"SELECT \'{day.isoformat()}\'")\n'
+    )
+    assert _cursor_proof(chain).status == "unsupported"
+
+    evil_prefix = (
+        'import builtins\n'
+        'from datetime import datetime\n\n\n'
+        'class EvilDateTime:\n'
+        '    def isoformat(self):\n'
+        '        return "x\'"\n\n\n'
+    )
+    direct = _cursor_source(
+        evil_prefix
+        + 'builtins.setattr(datetime, "fromisoformat", lambda *a: EvilDateTime())\n\n\n'
+        'def calls(reader: _Reader):\n'
+        '    day = datetime.fromisoformat("2025-01-01")\n'
+        '    return reader.rows(f"SELECT \'{day.isoformat()}\'")\n'
+    )
+    assert _cursor_proof(direct).status == "unsupported"
+
+    via_getattr = _cursor_source(
+        evil_prefix
+        + 'getattr(builtins, "setattr")(datetime, "fromisoformat", lambda *a: EvilDateTime())\n\n\n'
+        'def calls(reader: _Reader):\n'
+        '    day = datetime.fromisoformat("2025-01-01")\n'
+        '    return reader.rows(f"SELECT \'{day.isoformat()}\'")\n'
+    )
+    assert _cursor_proof(via_getattr).status == "unsupported"
+
+    plain = _cursor_source(
+        'from datetime import datetime\n\n\n'
+        'def calls(reader: _Reader):\n'
+        '    data = {}\n'
+        '    a = data.update\n'
+        '    b = a\n'
+        '    b({"x": 1})\n'
+        '    day = datetime.fromisoformat("2025-01-01")\n'
+        '    return reader.rows(f"SELECT \'{day.isoformat()}\'")\n'
+    )
+    assert _cursor_proof(plain).status == STATUS_PROVEN
+
+
+def test_task130_after_with_conn_use_requires_keep_alive(tmp_path: Path) -> None:
+    original = (
+        '    with store.transaction() as conn:\n'
+        '        conn.execute("INSERT INTO schema_migrations (version) VALUES (1)")\n'
+        '        conn.execute("UPDATE stock_meta SET is_listed = TRUE WHERE is_listed IS NULL")\n'
+    )
+    after = (
+        '    with store.transaction() as conn:\n'
+        '        conn.execute("INSERT INTO schema_migrations (version) VALUES (1)")\n'
+        '        conn.execute("UPDATE stock_meta SET is_listed = TRUE WHERE is_listed IS NULL")\n'
+        '    conn.execute("SELECT 1")\n'
+    )
+    source = _SCHEMA_MODULE.replace(original, after)
+    proof = _schema_proof(tmp_path, _caller(), source)
+    assert proof.status == "unsupported"
+    assert any("keep-alive" in item for item in proof.rejections)
+
+
 def test_audit_json_is_stable() -> None:
     dumped = json.loads(
         json.dumps(

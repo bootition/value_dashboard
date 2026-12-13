@@ -1647,6 +1647,76 @@ def _native_patched_tree(
         "pop",
         "popitem",
     }
+    # callable 来源不能沿 unique binding 证明 exact function object 时，调用一律
+    # Unsupported；不做 prefix/name/constructor string 推断。只保留 direct/literal
+    # alias 与真实 builtins/定义。
+    parameter_names: set[str] = set()
+    for helper in local_functions.values():
+        for argument in helper.args.posonlyargs + helper.args.args + helper.args.kwonlyargs:
+            parameter_names.add(argument.arg)
+        if helper.args.vararg is not None:
+            parameter_names.add(helper.args.vararg.arg)
+        if helper.args.kwarg is not None:
+            parameter_names.add(helper.args.kwarg.arg)
+    unknown_callee_names: set[str] = set()
+    for item in ast.walk(tree):
+        value: ast.expr | None = None
+        targets: list[ast.expr] = []
+        if isinstance(item, ast.Assign):
+            targets, value = list(item.targets), item.value
+        elif isinstance(item, ast.NamedExpr):
+            targets, value = [item.target], item.value
+        if value is None:
+            continue
+        names: set[str] = set()
+        for target in targets:
+            for node in ast.walk(target):
+                if isinstance(node, ast.Name):
+                    names.add(node.id)
+        if not names:
+            continue
+        risky = any(
+            isinstance(node, ast.Name)
+            and (node.id in local_functions or node.id in function_aliases)
+            for node in ast.walk(value)
+        ) or isinstance(
+            value, (ast.IfExp, ast.Call, ast.Lambda, ast.Subscript, ast.Dict, ast.List, ast.Tuple)
+        )
+        if risky and not isinstance(value, ast.Name):
+            unknown_callee_names.update(names)
+        if isinstance(item, ast.NamedExpr):
+            unknown_callee_names.update(names)
+    for item in ast.walk(tree):
+        if not isinstance(item, ast.Call):
+            continue
+        callee = item.func
+        if isinstance(callee, ast.Name):
+            if callee.id in unknown_callee_names and callee.id not in local_functions:
+                return True
+            if (
+                callee.id in parameter_names
+                and callee.id not in local_functions
+                and callee.id not in _PURE_BUILTINS
+            ):
+                return True
+        elif isinstance(callee, ast.Subscript):
+            if any(
+                isinstance(node, ast.Name) and node.id in local_functions
+                for node in ast.walk(callee)
+            ):
+                return True
+        elif isinstance(callee, ast.Call):
+            if (
+                isinstance(callee.func, ast.Name)
+                and callee.func.id == "getattr"
+                and len(callee.args) >= 2
+                and isinstance(callee.args[0], ast.Name)
+                and callee.args[0].id == "builtins"
+            ):
+                return True
+        elif isinstance(callee, (ast.IfExp, ast.NamedExpr, ast.Lambda)):
+            return True
+
     # 本地 helper 通过形参（含 **kwargs 容器 slot）写 member/容器时，按 callsite
     # positional/keyword/default/literal-dict-** 的实际 source 归属；不可证即
     # 调用侧明确 Unsupported，不得因 None 跳过 native 检查。
@@ -1679,6 +1749,12 @@ def _native_patched_tree(
                 and _mentions_param(node.func.value, params)
             ):
                 sites.append(("mutate", node.func.value, None, node.func.attr))
+            if (
+                isinstance(node, ast.Call)
+                and isinstance(node.func, ast.Name)
+                and node.func.id in params
+            ):
+                sites.append(("callee", node.func, None, node.func.id))
         if not sites:
             continue
         is_method = bool(helper.args.posonlyargs or helper.args.args) and (
@@ -1712,6 +1788,20 @@ def _native_patched_tree(
             for kind, base_expr, key_expr, _member in sites:
                 sources = _bound_source_exprs(base_expr, mapping, tree)
                 if sources is None:
+                    return True
+                if kind == "callee":
+                    actual = sources[0] if len(sources) == 1 else None
+                    if actual is None:
+                        return True
+                    if isinstance(actual, ast.Name) and (
+                        actual.id in local_functions or actual.id in function_aliases
+                    ):
+                        target_helper = function_aliases.get(actual.id, actual.id)
+                        if target_helper in local_functions:
+                            return True
+                        continue
+                    if isinstance(actual, ast.Name) and actual.id in _PURE_BUILTINS:
+                        continue
                     return True
                 if kind in {"member", "mutate"}:
                     if any(not plain_data_base(source) for source in sources):
@@ -1841,6 +1931,22 @@ def _native_patched_tree(
         for target in item.targets:
             if isinstance(target, ast.Name):
                 bound_callables[target.id] = (kind, value.value)
+    changed = True
+    while changed:
+        changed = False
+        for item in ast.walk(tree):
+            if not isinstance(item, ast.Assign) or len(item.targets) != 1:
+                continue
+            target = item.targets[0]
+            value = item.value
+            if (
+                isinstance(target, ast.Name)
+                and isinstance(value, ast.Name)
+                and value.id in bound_callables
+                and target.id not in bound_callables
+            ):
+                bound_callables[target.id] = bound_callables[value.id]
+                changed = True
 
     def _literal_keys(expr: ast.expr) -> list[str] | None:
         if isinstance(expr, ast.Constant) and isinstance(expr.value, str):
@@ -1884,6 +1990,25 @@ def _native_patched_tree(
             continue
         func = item.func
         has_star = any(isinstance(argument, ast.Starred) for argument in item.args)
+        if (
+            isinstance(func, ast.Attribute)
+            and func.attr == "setattr"
+            and isinstance(func.value, ast.Name)
+            and func.value.id == "builtins"
+        ):
+            if has_star or len(item.args) < 3:
+                return True
+            if plain_data_base(item.args[0]):
+                continue
+            return True
+        if isinstance(func, ast.Subscript) and _value_tainted(func.value):
+            return True
+        if (
+            isinstance(func, ast.Attribute)
+            and func.attr in {"__setattr__", "__setitem__", "update", "setdefault"}
+            and _value_tainted(func.value)
+        ):
+            return True
         if isinstance(func, ast.Name) and func.id in setattr_aliases:
             if has_star or len(item.args) < 3:
                 return True
@@ -4728,25 +4853,40 @@ def _audit_connection_body(
             )
         elif any(event.unproven for event in events):
             rejections.append(f"conn alias {alias} has unproven binding")
-    # 从该 with 开始审计后续同 conn 的语句，直到同名 conn 被另一个 with 重新绑定：
-    # 既保留 with 之后仍用该 conn 的真实语句，也不把后续第二个 with 的同一
-    # source statement 重复记两次（source identity 唯一，不是行号授权）。
-    body_statements = list(function.body)
-    try:
-        start_index = body_statements.index(with_node)
-    except ValueError:
-        start_index = 0
-    scoped_statements: list[ast.stmt] = []
-    for statement in body_statements[start_index:]:
-        if statement is not with_node and isinstance(statement, ast.With):
-            rebinds = any(
-                isinstance(item.optional_vars, ast.Name)
-                and item.optional_vars.id == conn_name
-                for item in statement.items
-            )
-            if rebinds:
-                break
-        scoped_statements.append(statement)
+    # 只审计该 with body 内真实可达语句：factory 只返回 connection 对象，不能
+    # 推断 with 结束后 conn 仍 open；body 外再用同一 conn 必须有 file-local
+    # keep-alive 证据，否则 Unsupported（SQL clause 本身不证明连接存活）。
+    scoped_statements = list(with_node.body)
+    other_withs = [
+        item
+        for item in ast.walk(function)
+        if isinstance(item, ast.With)
+        and item is not with_node
+        and any(
+            isinstance(binding.optional_vars, ast.Name)
+            and binding.optional_vars.id == conn_name
+            for binding in item.items
+        )
+    ]
+    with_end = with_node.end_lineno or with_node.lineno
+    lifetime_reported: set[str] = set()
+    for node in ast.walk(function):
+        if not isinstance(node, ast.Name) or node.id != conn_name:
+            continue
+        if node.lineno <= with_end:
+            continue
+        owned_elsewhere = any(
+            (other.lineno or 0) <= node.lineno <= (other.end_lineno or 0) for other in other_withs
+        )
+        if owned_elsewhere:
+            continue
+        if node.id in lifetime_reported:
+            continue
+        lifetime_reported.add(node.id)
+        rejections.append(
+            f"line {node.lineno}: {conn_name} used after its transaction/with context ended "
+            "without file-local keep-alive evidence"
+        )
     for alias in sorted(aliases):
         scan(scoped_statements, alias, function.name, 0)
     dml = sum(1 for binding in bindings if binding.sql.kind == "dml")
