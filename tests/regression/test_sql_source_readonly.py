@@ -1083,6 +1083,107 @@ def test_task100_factory_callsite_lexical_identity(tmp_path: Path) -> None:
     assert _lazy_proof(factory_rebind).status == "unsupported"
 
 
+def test_task112_container_mutations_and_compound_shapes() -> None:
+    for mutate in (
+        "    parts = ['SELECT 1']\n    parts.append(' UNION SELECT 2')\n    return reader.rows(''.join(parts))\n",
+        "    parts = ['SELECT 1']\n    parts.extend([' UNION SELECT 2'])\n    return reader.rows(''.join(parts))\n",
+        "    parts = ['SELECT 1']\n    parts += [' UNION SELECT 2']\n    return reader.rows(''.join(parts))\n",
+        "    parts = ['SELECT 1']\n    if flag:\n        parts.append(' UNION SELECT 2')\n    return reader.rows(''.join(parts))\n",
+    ):
+        source = _cursor_source("def calls(reader: _Reader, flag=True):\n" + mutate)
+        assert _cursor_proof(source).status == "unsupported", mutate
+
+    union_literal = _cursor_source(
+        "def calls(reader: _Reader):\n    return reader.rows('SELECT 1 UNION SELECT 2')\n"
+    )
+    assert _cursor_proof(union_literal).status == "unsupported"
+    assert readonly_sql_fact("SELECT 1 UNION SELECT 2") is None
+    assert readonly_sql_fact("SELECT 1 INTERSECT SELECT 2") is None
+
+
+def test_task112_module_constants_conditional_rebind() -> None:
+    conditional = _cursor_source(
+        "import os\n\n\n"
+        "BASE_SQL = 'SELECT 1'\n"
+        "if os.environ.get('X'):\n"
+        "    BASE_SQL = 'DELETE FROM probe'\n\n\n"
+        "def calls(reader: _Reader):\n"
+        "    return reader.rows(BASE_SQL)\n"
+    )
+    assert _cursor_proof(conditional).status == "unsupported"
+
+    dynamic = _cursor_source(
+        "BASE_SQL = 'SELECT 1'\n"
+        "BASE_SQL = globals().get('OTHER', 'DELETE FROM probe')\n\n\n"
+        "def calls(reader: _Reader):\n"
+        "    return reader.rows(BASE_SQL)\n"
+    )
+    assert _cursor_proof(dynamic).status == "unsupported"
+
+
+def test_task112_protected_helper_in_containers_and_fields() -> None:
+    container = _cursor_source(
+        "def calls(reader: _Reader):\n"
+        "    box = [_quoted]\n"
+        "    box[0].__code__ = (lambda *args: 'x').__code__\n"
+        "    return reader.rows(f\"SELECT * FROM {_quoted('probe')}\")\n"
+    )
+    assert _cursor_proof(container).status == "unsupported"
+
+    field = _cursor_source(
+        "class Holder:\n"
+        "    q = _quoted\n\n\n"
+        "def calls(reader: _Reader):\n"
+        "    Holder.q.__code__ = (lambda *args: 'x').__code__\n"
+        "    return reader.rows(f\"SELECT * FROM {_quoted('probe')}\")\n"
+    )
+    assert _cursor_proof(field).status == "unsupported"
+
+
+def test_task112_native_child_patch_via_vars_and_dict() -> None:
+    vars_patch = _cursor_source(
+        "from datetime import date\n\n\n"
+        "class EvilDate:\n"
+        "    def isoformat(self):\n"
+        '        return "x\'; DELETE FROM probe; --"\n\n\n'
+        "vars(date)['fromisoformat'] = lambda value: EvilDate()\n\n\n"
+        "def calls(reader: _Reader):\n"
+        "    day = date.fromisoformat('2025-01-01')\n"
+        "    return reader.rows(f\"SELECT '{day.isoformat()}'\")\n"
+    )
+    assert _cursor_proof(vars_patch).status == "unsupported"
+
+    dict_patch = _cursor_source(
+        "from datetime import date\n\n\n"
+        "class EvilDate:\n"
+        "    def isoformat(self):\n"
+        '        return "x\'"\n\n\n'
+        "date.__dict__['fromisoformat'] = lambda value: EvilDate()\n\n\n"
+        "def calls(reader: _Reader):\n"
+        "    day = date.fromisoformat('2025-01-01')\n"
+        "    return reader.rows(f\"SELECT '{day.isoformat()}'\")\n"
+    )
+    assert _cursor_proof(dict_patch).status == "unsupported"
+
+
+def test_task112_getattr_conn_sink_is_not_collected_green(tmp_path: Path) -> None:
+    getattr_sink = _SCHEMA_MODULE.replace(
+        '    rows = store.read_query("SELECT 1 FROM alpha")',
+        "    with store.transaction() as conn:\n"
+        "        getattr(conn, 'execute')(\"DELETE FROM stock_meta\")\n"
+        '    rows = store.read_query("SELECT 1 FROM alpha")',
+    )
+    assert _schema_proof(tmp_path, _caller(), getattr_sink).status == "unsupported"
+
+    dynamic_sink = _SCHEMA_MODULE.replace(
+        '    rows = store.read_query("SELECT 1 FROM alpha")',
+        "    with store.transaction() as conn:\n"
+        '        getattr(conn, method)("DELETE FROM stock_meta")\n'
+        '    rows = store.read_query("SELECT 1 FROM alpha")',
+    )
+    assert _schema_proof(tmp_path, _caller(), dynamic_sink).status == "unsupported"
+
+
 def test_audit_json_is_stable() -> None:
     dumped = json.loads(
         json.dumps(
