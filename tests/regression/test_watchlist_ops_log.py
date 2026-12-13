@@ -422,7 +422,10 @@ def test_ops_filters_by_limit_op_and_stock_code(sqlite_store: SQLiteStore) -> No
 
 
 def test_v22_migration_creates_table_and_index(sqlite_store: SQLiteStore) -> None:
-    assert SQLITE_SCHEMA_VERSION == 22
+    # `SQLITE_SCHEMA_VERSION` 是**当前**版本号，不是 v22 的版本号：v22 之后又加了
+    # v23（浮动黑名单，提交 87c3bf3），后来人再加 v24 也不该回头改这条断言。
+    # 本测试要钉的是「v22 已经包含在当前 schema 里」，所以是下界而不是等号。
+    assert SQLITE_SCHEMA_VERSION >= 22
     versions = {
         int(row["version"]) for row in sqlite_store.query("SELECT version FROM schema_migrations")
     }
@@ -438,7 +441,15 @@ def test_v22_migration_creates_table_and_index(sqlite_store: SQLiteStore) -> Non
         str(row["name"])
         for row in sqlite_store.query("PRAGMA index_list(watchlist_ops)")
     }
-    assert f"idx_{wo.OPS_TABLE}_created_at" in indexes
+    index_name = f"idx_{wo.OPS_TABLE}_created_at"
+    assert index_name in indexes
+    # 名字对还不够：v22 的索引语义是「按 created_at 排序/过滤」，必须真的建在这一列上。
+    assert [
+        str(row["name"]) for row in sqlite_store.query(f"PRAGMA index_info({index_name})")
+    ] == ["created_at"]
+    # 与 `_schemas_at_current_version()`（skip_if_current 快速启动）同一条不变量：
+    # 记账行的 MAX(version) 必须等于当前常量，否则启动会误判「已最新」而跳过迁移。
+    assert max(versions) == SQLITE_SCHEMA_VERSION
 
 
 def test_v22_migration_is_idempotent(sqlite_store: SQLiteStore) -> None:

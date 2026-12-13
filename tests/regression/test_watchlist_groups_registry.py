@@ -80,14 +80,31 @@ def test_v21_creates_default_group_and_backfills_existing_groups(
     sqlite_store: SQLiteStore,
 ) -> None:
     """迁移口径：默认组一定在；现有分组按「有规则来源 = rule」回填。"""
-    registry = _registry(sqlite_store)
-    assert registry[DEFAULT]["kind"] == "default"
+    # 直接读迁移产物，不先走 `wg.ensure_table()`：它也会补建表 + 补默认组，
+    # 只用 `_registry()` 断言的话，v21 迁移没跑也会被"自愈"掩盖，测不到迁移本身。
+    migrated = {
+        str(row["name"]): row
+        for row in sqlite_store.query("SELECT name, kind, rule_id FROM watchlist_groups")
+    }
+    assert migrated[DEFAULT]["kind"] == "default"
+    # v21 的建表口径（DDL 在 `storage/schema.py` 的 v21 块，四列都不是可有可无）。
+    columns = {
+        str(row["name"])
+        for row in sqlite_store.query("PRAGMA table_info(watchlist_groups)")
+    }
+    assert {"name", "kind", "rule_id", "created_at"} <= columns
     versions = {
         int(row["version"])
         for row in sqlite_store.query("SELECT version FROM schema_migrations")
     }
-    assert SQLITE_SCHEMA_VERSION == 22
+    # `SQLITE_SCHEMA_VERSION` 是**当前**版本号，不是 v21 的版本号：v22（自选操作日志）
+    # 与 v23（浮动黑名单）依次加入后，这里只该保证「v21 已包含在当前 schema 里」，
+    # 后来人再加 v24 也不该回头改这条断言。
+    assert SQLITE_SCHEMA_VERSION >= 21
     assert 21 in versions
+    # 与 `_schemas_at_current_version()`（skip_if_current 快速启动）同一条不变量：
+    # 记账行的 MAX(version) 必须等于当前常量，否则启动会误判「已最新」而跳过迁移。
+    assert max(versions) == SQLITE_SCHEMA_VERSION
 
     rule_id = _seed_rule(sqlite_store, "回填规则")
     seed = SeedSqlite(sqlite_store)
