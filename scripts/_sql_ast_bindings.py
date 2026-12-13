@@ -353,11 +353,13 @@ class _Collector:
         unproven: str | None = None,
     ) -> None:
         syntactic = scope_id or self._current_scope()
+        order = self.order
+        self.order += 1
         self.raw_bindings.append(
             _RawBinding(
                 name, kind, node, site, syntactic, value_binding, value_node,
                 import_source, imported_name, import_level,
-                _node_line(site), _node_column(site), self.order, unproven,
+                _node_line(site), _node_column(site), order, unproven,
             )
         )
 
@@ -577,27 +579,29 @@ class _Collector:
             if argument is not None and argument.annotation is not None:
                 self._visit_expr(argument.annotation)
 
-    def _bind_parameters(self, args: ast.arguments, owner: ast.AST) -> None:
+    def _bind_parameters(
+        self, args: ast.arguments, owner: ast.AST, kind: str = 'param',
+    ) -> None:
         positional = [*args.posonlyargs, *args.args]
         defaults: list[ast.expr | None] = [None] * (len(positional) - len(args.defaults))
         defaults.extend(args.defaults)
         for argument, default in zip(positional, defaults, strict=True):
             self._add_binding(
-                argument.arg, 'param', owner, argument, value_binding=True,
+                argument.arg, kind, owner, argument, value_binding=True,
                 value_node=default,
             )
         if args.vararg is not None:
             self._add_binding(
-                args.vararg.arg, 'param', owner, args.vararg, value_binding=True,
+                args.vararg.arg, kind, owner, args.vararg, value_binding=True,
             )
         for argument, default in zip(args.kwonlyargs, args.kw_defaults, strict=True):
             self._add_binding(
-                argument.arg, 'param', owner, argument, value_binding=True,
+                argument.arg, kind, owner, argument, value_binding=True,
                 value_node=default,
             )
         if args.kwarg is not None:
             self._add_binding(
-                args.kwarg.arg, 'param', owner, args.kwarg, value_binding=True,
+                args.kwarg.arg, kind, owner, args.kwarg, value_binding=True,
             )
 
     def _visit_comprehension(
@@ -668,7 +672,7 @@ class _Collector:
         if isinstance(node, ast.Lambda):
             self._visit_arguments_expressions(node.args)
             self._new_scope(node, 'lambda', '<lambda>')
-            self._bind_parameters(node.args, node)
+            self._bind_parameters(node.args, node, 'lambda_param')
             self._visit_expr(node.body)
             self._pop_scope()
             return
@@ -769,6 +773,8 @@ class BindingInventory:
     def _owner_id(self, owner: str | ast.AST | None) -> str | None:
         if owner is None:
             return None
+        if isinstance(owner, ast.Module):
+            return self.module_scope_id
         if isinstance(owner, str):
             if owner not in self._scopes:
                 raise KeyError(f'unknown scope id {owner!r}')
@@ -823,7 +829,15 @@ class BindingInventory:
             escape: str | None = None
             unproven = item.unproven
             declarations = self._declarations.get(item.syntactic_scope_id)
-            if item.kind not in ('global', 'nonlocal') and declarations is not None:
+            if item.kind in ('global', 'nonlocal'):
+                escape = item.kind
+                if item.kind == 'nonlocal':
+                    target = self._find_nonlocal_target(
+                        item.syntactic_scope_id, item.name, candidates,
+                    )
+                    if target is None:
+                        unproven = 'nonlocal_without_enclosing_binding'
+            elif declarations is not None:
                 if item.name in declarations['global']:
                     effective = self.module_scope_id
                     escape = 'global'
@@ -1291,8 +1305,12 @@ class BindingInventory:
         *,
         before: ast.AST | tuple[int, int] | None = None,
     ) -> tuple[BindingEvent, ...]:
-        '''The value-binding events if there is more than one, else empty.'''
-        history = self.bindings(name, owner, before=before, value_only=True)
+        '''Every state-changing binding (value bind or delete) when >1 exists.'''
+        history = tuple(
+            event
+            for event in self.bindings(name, owner, before=before)
+            if event.value_binding or event.kind == 'delete'
+        )
         return history if len(history) > 1 else ()
 
     def mutations(
