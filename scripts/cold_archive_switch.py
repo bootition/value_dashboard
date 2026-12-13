@@ -186,12 +186,13 @@ def _load_split_module() -> Any:
     ``sys.modules``：脚本里的 ``@dataclass`` 会在 exec 时通过
     ``sys.modules[cls.__module__]`` 取模块字典。
 
-    2026-12-13（task-94）：不再信任 ``sys.modules[name]`` 缓存。缓存条目可能被
-    测试隔离或其它加载器污染，直接返回它会绕过 ``SPLIT_SCRIPT`` 这个唯一事实来源。
-    只有「spec.origin 指回字面 SPLIT_SCRIPT、__file__ 一致、且按该文件 mtime 加载」的
-    条目才可复用；其它同名缓存一律丢弃并按字面路径重新构造+exec。这样既不盲信缓存
-    （污染/跨路径/文件已变都换新），又保持同一进程内 monkeypatch 所需的稳定模块身份。
-    登记只服务 dataclass 的 ``sys.modules[cls.__module__]`` 约束，不作为复用入口。
+    2026-12-13（task-94/97）：不再无条件信任 ``sys.modules[name]``。仅当缓存条目通过
+    下列有限校验时才复用：类型（module）、``spec.origin`` 与 ``__file__`` 都解析到字面
+    ``SPLIT_SCRIPT``、且记录的 mtime 与当前文件一致。missing/类型不符/origin 或 __file__
+    不符/文件已变/记录缺失或非法时，丢弃旧条目并按字面路径重新装配 module。
+    这是**加载器身份/新鲜度校验，不是 module 内容密码学认证**：不防 source 与 mtime
+    被同时伪造、不防进程内 monkeypatch 模块成员、也不消除 check-then-use 的 TOCTOU；
+    这些边界不允许被当作安全保证。登记只服务 dataclass 的 sys.modules 约束。
     """
     name = "vd_cold_archive_split"
     existing = sys.modules.get(name)

@@ -75,6 +75,17 @@ def _assert_unsupported(proof: ColdDdlProof, reason_fragment: str) -> None:
     assert any(reason_fragment in reason for reason in proof.unsupported), proof.unsupported
 
 
+def _assert_unsupported_any(proof: ColdDdlProof, *fragments: str) -> None:
+    assert proof.status == "unsupported"
+    assert not proof.proved
+    assert proof.descriptors == ()
+    assert any(
+        fragment in reason
+        for fragment in fragments
+        for reason in proof.unsupported
+    ), proof.unsupported
+
+
 _QUOTE = chr(39)
 _DQUOTE = chr(34)
 
@@ -427,7 +438,7 @@ def test_statements_list_alias_or_helper_escape_fails(tmp_path: Path) -> None:
             ),
         ),
     )
-    _assert_unsupported(alias, "statements_identity_escaped")
+    _assert_unsupported_any(alias, "statements_identity_escaped", "opaque_sql_escape")
 
     helper = _mutated_proof(
         tmp_path / "helper",
@@ -441,7 +452,7 @@ def test_statements_list_alias_or_helper_escape_fails(tmp_path: Path) -> None:
             ),
         ),
     )
-    _assert_unsupported(helper, "statements_identity_escaped")
+    _assert_unsupported_any(helper, "statements_identity_escaped", "opaque_sql_escape")
 
 
 def test_index_query_must_filter_and_bind_the_authorized_table(tmp_path: Path) -> None:
@@ -640,6 +651,72 @@ def test_line_shifts_do_not_change_the_proof(tmp_path: Path) -> None:
         tmp_path / "line-shift",
         switch_mutations=(("import argparse\n", "import argparse\n\n\n# shifted comment\n"),),
         split_mutations=(("import logging\n", "import logging\n\n\n# shifted comment\n"),),
+    )
+    assert proof.proved
+    assert len(proof.descriptors) == 4
+
+
+def test_opaque_external_capability_and_sql_escapes_fail(tmp_path: Path) -> None:
+    guard = "    if authorized is None:\n        return EXIT_REFUSED"
+    registry_escape = _mutated_proof(
+        tmp_path / "external-registry",
+        switch_mutations=(
+            (guard, guard + "\n    external_writer.apply(target, authorized)"),
+        ),
+    )
+    _assert_unsupported(registry_escape, "opaque_capability_escape")
+
+    connection_escape = _mutated_proof(
+        tmp_path / "external-connection",
+        switch_mutations=(
+            (
+                "    return offenders",
+                '    external_runner.purge(connection, "DELETE FROM stock_beta")\n    return offenders',
+            ),
+        ),
+    )
+    _assert_unsupported(connection_escape, "opaque_capability_escape")
+
+
+def test_execute_bound_method_alias_is_a_sink_not_a_name_shortcut(tmp_path: Path) -> None:
+    guard = "    if authorized is None:\n        return EXIT_REFUSED"
+    capability_alias = _mutated_proof(
+        tmp_path / "alias-capability",
+        switch_mutations=(
+            (
+                guard,
+                guard
+                + "\n    handler = target.execute\n"
+                + '    handler("DELETE FROM stock_beta")',
+            ),
+        ),
+    )
+    _assert_unsupported_any(capability_alias, "alias_execute_sink_unproven", "opaque_sql_escape")
+
+    unknown_receiver = _mutated_proof(
+        tmp_path / "alias-unknown",
+        switch_mutations=(
+            (
+                guard,
+                guard
+                + "\n    handler = model_name.execute\n"
+                + '    handler("DELETE FROM stock_beta")',
+            ),
+        ),
+    )
+    _assert_unsupported_any(unknown_receiver, "alias_execute_sink_unproven", "opaque_sql_escape")
+
+
+def test_pure_logging_with_derived_capability_arguments_stays_proved(tmp_path: Path) -> None:
+    guard = "    if authorized is None:\n        return EXIT_REFUSED"
+    proof = _mutated_proof(
+        tmp_path / "logging",
+        switch_mutations=(
+            (
+                guard,
+                guard + '\n    logger.info("authorized count: %d", len(authorized))',
+            ),
+        ),
     )
     assert proof.proved
     assert len(proof.descriptors) == 4

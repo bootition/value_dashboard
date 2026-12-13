@@ -2376,6 +2376,282 @@ def _verify_parser_and_args(
     )
 
 
+_WRITE_SQL_PREFIXES = frozenset(
+    {"CREATE", "ALTER", "DROP", "DELETE", "INSERT", "UPDATE", "TRUNCATE", "COPY", "ATTACH", "DETACH"}
+)
+_PURE_BUILTINS = frozenset(
+    {
+        "len",
+        "str",
+        "int",
+        "float",
+        "bool",
+        "tuple",
+        "list",
+        "dict",
+        "set",
+        "frozenset",
+        "sorted",
+        "min",
+        "max",
+        "sum",
+        "isinstance",
+        "repr",
+        "format",
+        "print",
+        "enumerate",
+        "zip",
+        "range",
+        "any",
+        "all",
+        "hasattr",
+    }
+)
+_READONLY_SQL_HEADS = frozenset({"SELECT", "WITH", "PRAGMA", "EXPLAIN", "SHOW", "VALUES"})
+_FACTORY_ATTRS = frozenset(
+    {
+        "connect",
+        "reader",
+        "writer",
+        "transaction",
+        "read_connection",
+        "write_connection",
+        "resolve_target_database",
+        "load_config",
+        "authorized_write_tables",
+        "verified_package",
+        "load_package",
+        "_require_valid_package",
+    }
+)
+_SAFE_CAPABILITY_ATTRS = frozenset(
+    {
+        "reader",
+        "writer",
+        "db_path",
+        "label",
+        "rows",
+        "parquet_path",
+        "entries",
+        "manifest",
+        "tables",
+        "by_name",
+        "switched_tables",
+        "pending_tables",
+        "version",
+        "source_cutoff",
+        "cursor",
+        "close",
+        "commit",
+        "rollback",
+        "begin",
+        "fetchone",
+        "fetchall",
+        "fetchmany",
+        "register",
+        "unregister",
+        "description",
+        "rowcount",
+        "transaction",
+        "read_connection",
+        "write_connection",
+        "path",
+        "pkg_dir",
+        "db",
+    }
+)
+
+
+def _capability_names(functions: dict[str, ast.FunctionDef], initial: set[str]) -> set[str]:
+    capabilities = set(initial)
+    changed = True
+    while changed:
+        changed = False
+        for function in functions.values():
+            for node in ast.walk(function):
+                if isinstance(node, (ast.With, ast.AsyncWith)):
+                    for item in node.items:
+                        context = item.context_expr
+                        if not isinstance(context, ast.Call) or not isinstance(item.optional_vars, ast.Name):
+                            continue
+                        name = (
+                            context.func.attr
+                            if isinstance(context.func, ast.Attribute)
+                            else context.func.id
+                            if isinstance(context.func, ast.Name)
+                            else ""
+                        )
+                        if name in _FACTORY_ATTRS and item.optional_vars.id not in capabilities:
+                            capabilities.add(item.optional_vars.id)
+                            changed = True
+                if not (
+                    isinstance(node, ast.Assign)
+                    and len(node.targets) == 1
+                    and isinstance(node.targets[0], ast.Name)
+                ):
+                    continue
+                target = node.targets[0].id
+                value = node.value
+                if isinstance(value, ast.Name) and value.id in capabilities and target not in capabilities:
+                    capabilities.add(target)
+                    changed = True
+                if isinstance(value, ast.Call):
+                    func = value.func
+                    name = (
+                        func.attr
+                        if isinstance(func, ast.Attribute)
+                        else func.id
+                        if isinstance(func, ast.Name)
+                        else ""
+                    )
+                    if name in _FACTORY_ATTRS and target not in capabilities:
+                        capabilities.add(target)
+                        changed = True
+            for node in ast.walk(function):
+                if not (isinstance(node, ast.Call) and isinstance(node.func, ast.Name) and node.func.id in functions):
+                    continue
+                callee = functions[node.func.id]
+                params = _positional_params(callee) + [arg.arg for arg in callee.args.kwonlyargs]
+                for index, argument in enumerate(node.args):
+                    if index < len(params) and isinstance(argument, ast.Name) and argument.id in capabilities and params[index] not in capabilities:
+                        capabilities.add(params[index])
+                        changed = True
+                for keyword in node.keywords:
+                    if keyword.arg and isinstance(keyword.value, ast.Name) and keyword.value.id in capabilities and keyword.arg not in capabilities:
+                        capabilities.add(keyword.arg)
+                        changed = True
+    return capabilities
+
+
+def _cross_capabilities(
+    switch_tree: ast.Module,
+    switch_functions: dict[str, ast.FunctionDef],
+    split_functions: dict[str, ast.FunctionDef],
+    namespace: str,
+) -> set[str]:
+    capabilities = _capability_names(switch_functions, set())
+    for node in ast.walk(switch_tree):
+        if (
+            isinstance(node, ast.Call)
+            and isinstance(node.func, ast.Attribute)
+            and isinstance(node.func.value, ast.Name)
+            and node.func.value.id == namespace
+            and node.func.attr in split_functions
+        ):
+            callee = split_functions[node.func.attr]
+            params = _positional_params(callee) + [arg.arg for arg in callee.args.kwonlyargs]
+            for index, argument in enumerate(node.args):
+                if index < len(params) and isinstance(argument, ast.Name) and argument.id in capabilities:
+                    capabilities.add(params[index])
+    return _capability_names(split_functions, capabilities)
+
+
+def _audit_opaque_escapes(
+    tree: ast.Module,
+    functions: dict[str, ast.FunctionDef],
+    sibling_functions: dict[str, ast.FunctionDef],
+    namespace: str,
+    capabilities: set[str],
+    constants: dict[str, str],
+) -> int:
+    audited = 0
+    for function in functions.values():
+        for node in ast.walk(function):
+            if not isinstance(node, ast.Call):
+                continue
+            func = node.func
+            if isinstance(func, ast.Name) and func.id in functions:
+                continue
+            if isinstance(func, ast.Name) and func.id in _PURE_BUILTINS:
+                continue
+            if (
+                isinstance(func, ast.Attribute)
+                and isinstance(func.value, ast.Name)
+                and func.value.id == namespace
+                and func.attr in sibling_functions
+            ):
+                continue
+            if _sink_sql_argument(node, frozenset()) is not None:
+                continue
+            if (
+                isinstance(func, ast.Attribute)
+                and isinstance(func.value, ast.Name)
+                and func.value.id in capabilities
+                and func.attr not in _SAFE_CAPABILITY_ATTRS
+            ):
+                raise _Unsupported(f"opaque_capability_escape:receiver:{func.attr}:line:{node.lineno}")
+            arguments = [*node.args, *(keyword.value for keyword in node.keywords if keyword.arg)]
+            for argument in arguments:
+                if isinstance(argument, ast.Name) and argument.id in capabilities:
+                    raise _Unsupported(f"opaque_capability_escape:arg:{argument.id}:line:{node.lineno}")
+                if isinstance(argument, ast.Constant) and isinstance(argument.value, str):
+                    text = argument.value
+                elif isinstance(argument, ast.Name) and argument.id in constants:
+                    text = constants[argument.id]
+                else:
+                    text = ""
+                words = text.strip().split()
+                if (
+                    len(words) >= 2
+                    and words[0].upper()
+                    in (_WRITE_SQL_PREFIXES | _READONLY_SQL_HEADS)
+                ):
+                    raise _Unsupported(f"opaque_sql_escape:line:{node.lineno}")
+            audited += 1
+    return audited
+
+
+def _audit_alias_execute_sinks(
+    tree: ast.Module,
+    functions: dict[str, ast.FunctionDef],
+    capabilities: set[str],
+    constants: dict[str, str],
+    duckdb_aliases: frozenset[str],
+) -> int:
+    audited = 0
+    cache: dict[int, tuple[str, str]] = {}
+    for function in functions.values():
+        aliases: dict[str, str] = {}
+        for node in ast.walk(function):
+            if not (
+                isinstance(node, ast.Assign)
+                and len(node.targets) == 1
+                and isinstance(node.targets[0], ast.Name)
+            ):
+                continue
+            target = node.targets[0].id
+            value = node.value
+            if (
+                isinstance(value, ast.Attribute)
+                and value.attr in _SINK_ATTRIBUTES
+            ):
+                aliases[target] = value.attr
+            elif isinstance(value, ast.Name) and value.id in aliases:
+                aliases[target] = aliases[value.id]
+            elif (
+                isinstance(value, ast.Call)
+                and isinstance(value.func, ast.Name)
+                and value.func.id == "getattr"
+                and len(value.args) == 2
+                and isinstance(value.args[0], ast.Name)
+                and isinstance(value.args[1], ast.Constant)
+                and value.args[1].value in _SINK_ATTRIBUTES
+            ):
+                aliases[target] = value.args[1].value
+        for node in ast.walk(function):
+            if not (isinstance(node, ast.Call) and isinstance(node.func, ast.Name)):
+                continue
+            if node.func.id not in aliases:
+                continue
+            if not node.args:
+                raise _Unsupported(f"alias_execute_sink_no_sql:line:{node.lineno}")
+            fact = _audit_sql_fact(node.args[0], functions, constants, cache)
+            if fact is None:
+                raise _Unsupported(f"alias_execute_sink_unproven:line:{node.lineno}")
+            audited += 1
+    return audited
+
+
 def _verify_execute_authority(
     tree: ast.Module,
     main: ast.FunctionDef,
@@ -2584,6 +2860,39 @@ def _prove(switch_file: Path) -> tuple[list[dict[str, Any]], Path]:
         f"main-reachable sibling ({len(reachable_sibling)} helper) definitions; only "
         "proven DDL loops or readonly_sql_fact SELECT/readonly PRAGMA"
     )
+    capabilities = _cross_capabilities(
+        switch_tree, functions, split_functions, namespace
+    )
+    reachable_sibling_functions = {
+        name: split_functions[name] for name in reachable_sibling
+    }
+    escape_checks = _audit_opaque_escapes(
+        switch_tree,
+        functions,
+        split_functions,
+        namespace,
+        capabilities,
+        switch_constants,
+    )
+    escape_checks += _audit_opaque_escapes(
+        split_tree,
+        reachable_sibling_functions,
+        {},
+        namespace,
+        capabilities,
+        split_constants,
+    )
+    alias_checks = _audit_alias_execute_sinks(
+        switch_tree, functions, capabilities, switch_constants, switch_duckdb
+    )
+    alias_checks += _audit_alias_execute_sinks(
+        split_tree, reachable_sibling_functions, capabilities, split_constants, split_duckdb
+    )
+    escape_evidence = (
+        f"capability provenance: {len(capabilities)} connection/store/registry names; "
+        f"{escape_checks} opaque callees checked for capability/SQL escape and "
+        f"{alias_checks} aliased execute sinks audited"
+    )
     drop_info = infos["drop"]
     drop_call = main_info["entry_calls"][drop_info["function"].name][1]
     execute_evidence = _verify_execute_authority(
@@ -2604,6 +2913,7 @@ def _prove(switch_file: Path) -> tuple[list[dict[str, Any]], Path]:
         + "; structured None guard at line " + none_line
         + " dominates every entrypoint call",
         sink_evidence,
+        escape_evidence,
         execute_evidence,
     ]
     descriptors: list[dict[str, Any]] = []
