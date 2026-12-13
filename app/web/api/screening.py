@@ -570,24 +570,39 @@ def _prepare_run_rule_and_locks(
     Saved references keep their immutable artifact locks. References introduced by
     the override use the latest published artifact, and locks for removed columns
     are left out. The effective pair must feed execution and the cache key alike.
+
+    历史行（锁功能上线前保存，或修复前“保存校验按基名通过、锁解析只认字面名”
+    存下的空锁）没有 immutable artifact 可保：对**缺失**的引用解析当前 published
+    版本，否则这些合法存下的规则永远跑不起来。已有锁永远优先 —— 运行时解析
+    只补空位，绝不把旧规则的 v1 锁升级成 v3。
     """
     if columns is None:
-        return rule, stored_locks
-    normalized = _normalized_result_columns(columns)
-    effective_rule = dict(rule)
-    effective_rule["columns"] = []
-    seen_columns: set[str] = set()
-    for raw_column, field in zip(columns, normalized, strict=True):
-        if field in seen_columns:
-            continue
-        seen_columns.add(field)
-        effective_rule["columns"].append(raw_column)
+        effective_rule = rule
+    else:
+        normalized = _normalized_result_columns(columns)
+        effective_rule = dict(rule)
+        effective_rule["columns"] = []
+        seen_columns: set[str] = set()
+        for raw_column, field in zip(columns, normalized, strict=True):
+            if field in seen_columns:
+                continue
+            seen_columns.add(field)
+            effective_rule["columns"].append(raw_column)
 
-    current_locks = resolve_rule_indicator_locks(sqlite, effective_rule, {})
-    effective_locks = {
-        name: stored_locks.get(name, current)
-        for name, current in current_locks.items()
-    }
+    # 已有锁名是身份证据：旧 `foo` 派生锁存在时，raw `foo_market_rank` 仍按
+    # `foo` 解析；发布同名 native 后也不改语义。补齐只发生在**缺失**的引用上。
+    current_locks = resolve_rule_indicator_locks(
+        sqlite, effective_rule, {}, lock_name_hints=set(stored_locks),
+    )
+    if columns is None:
+        effective_locks = dict(stored_locks)
+        for name, current in current_locks.items():
+            effective_locks.setdefault(name, current)
+    else:
+        effective_locks = {
+            name: stored_locks.get(name, current)
+            for name, current in current_locks.items()
+        }
     return effective_rule, effective_locks
 
 
@@ -1974,7 +1989,11 @@ def _validated_rule_payload(
         raise HTTPException(status_code=400, detail=str(error)) from error
 
     try:
-        locks = resolve_rule_indicator_locks(sqlite, rule_json, locked_indicators or {})
+        locks = resolve_rule_indicator_locks(
+            sqlite, rule_json, locked_indicators or {},
+            # 客户端带回来的锁是重存/编辑时的身份证据（旧 foo 派生 vs native）。
+            lock_name_hints=set(locked_indicators or {}),
+        )
     except ValueError as error:
         raise HTTPException(status_code=400, detail=str(error)) from error
 
@@ -2108,8 +2127,21 @@ def update_rule(rule_id: int, req: UpdateRuleRequest, request: Request) -> dict:
 
 
 def _collect_rule_fields(node: dict[str, Any]) -> set[str]:
+    """递归收集条件树里的原始字段名（`field` / `right_field`）。
+
+    坏形状必须显式报错而不是静默当成“没有引用”：正式库残留清理脚本靠这个
+    异常 fail-closed（无法证明未被引用就拒绝删除）。消息与保存/运行校验同口径，
+    走 `/run` 时由 `ValueError` → 400 的既有映射处理。
+    """
+    if not isinstance(node, dict):
+        raise ValueError("规则节点必须是对象")
+    rules = node.get("rules", [])
+    if not isinstance(rules, list):
+        raise ValueError("筛选条件必须是数组")
     fields: set[str] = set()
-    for rule in node.get("rules", []):
+    for rule in rules:
+        if not isinstance(rule, dict):
+            raise ValueError("筛选条件必须是对象")
         if "logic" in rule:
             fields.update(_collect_rule_fields(rule))
         elif rule.get("field"):
@@ -2123,20 +2155,21 @@ def resolve_rule_indicator_locks(
     sqlite: Any,
     rule: dict[str, Any],
     requested_locks: dict[str, Any],
+    *,
+    lock_name_hints: set[str] | frozenset[str] = frozenset(),
 ) -> dict[str, dict[str, Any]]:
-    """Resolve only current published DSL versions referenced by one rule."""
-    from app.core.screening.engine import normalize_columns
+    """Resolve only current published DSL versions referenced by one rule.
 
-    referenced = _collect_rule_fields(rule.get("conditions", {}))
-    referenced.update(item.get("field", "") for item in rule.get("sort", []))
-    raw_columns = rule.get("columns", [])
-    canonical_columns = normalize_columns(raw_columns)
-    # 锁解析必须看调用方选择的 DSL 基名；canonical 后缀名只用于结果与执行。
-    # 仍先走 normalize_columns 保留对象参数校验，且不把原规则 JSON 改写成字符串。
-    referenced.update(
-        raw.get("field", canonical) if isinstance(raw, dict) else canonical
-        for raw, canonical in zip(raw_columns or [], canonical_columns, strict=True)
+    `lock_name_hints` 是调用方已经持有的锁名（运行路径=stored 锁，保存路径=
+    客户端提交的锁）：身份解析优先按它们选 raw 名指向的 artifact，避免后来
+    发布的同名 native 指标改写旧 `foo` 派生引用的语义。它只影响**身份**，
+    不参与 version/hash 有效性判断 —— 旧 immutable 锁不会被这里刷新。
+    """
+    from app.core.screening.engine import (
+        normalize_columns,
+        published_indicator_reference,
     )
+
     published = {
         row["name"]: row
         for row in sqlite.query(
@@ -2150,6 +2183,51 @@ def resolve_rule_indicator_locks(
                ORDER BY name"""
         )
     }
+    published_names = set(published)
+    referenced: set[str] = set()
+
+    # 字段名的身份解析只有一条边界（literal-first + 排名后缀基名），三个来源
+    # 都必须走它：条件（含 right_field）、排序、结果列。结果列的对象写法
+    # `{field, rank_mode}` 由 field 显式声明 artifact 基名；展开后的 canonical
+    # 名只用于执行与结果键。
+    # 键存在时形状必须可解析：坏结构 → ValueError（保存/运行 400；残留清理
+    # fail-closed）。缺失键 = 没有条件/排序，不是坏结构。
+    if "conditions" in rule:
+        for field in _collect_rule_fields(rule["conditions"]):
+            name = published_indicator_reference(
+                field, published_names, prior_lock_names=lock_name_hints,
+            )
+            if name is not None:
+                referenced.add(name)
+
+    if "sort" in rule:
+        sort_spec = rule["sort"]
+        if not isinstance(sort_spec, list):
+            raise ValueError("排序项必须是对象")
+        for item in sort_spec:
+            if not isinstance(item, dict):
+                raise ValueError("排序项必须是对象")
+            name = published_indicator_reference(
+                item.get("field", ""), published_names,
+                prior_lock_names=lock_name_hints,
+            )
+            if name is not None:
+                referenced.add(name)
+
+    raw_columns = rule.get("columns", [])
+    canonical_columns = normalize_columns(raw_columns)
+    for raw, canonical in zip(raw_columns or [], canonical_columns, strict=True):
+        if isinstance(raw, dict) and raw.get("rank_mode"):
+            declared = raw.get("field")
+            if isinstance(declared, str) and declared in published_names:
+                referenced.add(declared)
+            continue
+        name = published_indicator_reference(
+            canonical, published_names, prior_lock_names=lock_name_hints,
+        )
+        if name is not None:
+            referenced.add(name)
+
     locks: dict[str, dict[str, Any]] = {}
     for name in referenced:
         if name not in published:

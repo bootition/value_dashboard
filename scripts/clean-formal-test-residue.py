@@ -264,7 +264,11 @@ def _parse_rule_json(rule_id: Any, raw: Any) -> dict[str, Any]:
 
 
 def _referenced_published_names(
-    run: Query, rule_id: Any, rule_json: dict[str, Any]
+    run: Query,
+    rule_id: Any,
+    rule_json: dict[str, Any],
+    *,
+    lock_names: Any = frozenset(),
 ) -> set[str]:
     """rule_json 逻辑引用的**已发布** DSL 指标名（复用规则保存/运行的同一实现）。
 
@@ -276,11 +280,19 @@ def _referenced_published_names(
     条件字段 extractor（`_collect_rule_fields`）、对象列归一
     （`normalize_columns`）与排序字段全部由它统一实现，这里不再写一份简化
     walker；它抛错（坏结构/解析失败）即视为「无法确定引用集」并拒绝。
+
+    `lock_names` 是**已解析的 stored 锁名**，原样作为身份 hints 传给共享
+    resolver：旧 `foo` 派生锁存在时，raw `foo_market_rank` 必须仍解析到
+    `foo`；否则后来发布的同名 native 会让引用集“看起来”指向 native，从而
+    放过正在被清理的 `foo` 版本。hints 只影响身份，不改 version/hash。
     """
     from app.web.api.screening import resolve_rule_indicator_locks
 
     try:
-        locks = resolve_rule_indicator_locks(_RuleReferenceLookup(run), rule_json, {})
+        locks = resolve_rule_indicator_locks(
+            _RuleReferenceLookup(run), rule_json, {},
+            lock_name_hints=lock_names,
+        )
     except Exception as error:  # noqa: BLE001 - 解析失败必须 fail closed
         raise ResidueGuardError(
             f"screening_rules id={rule_id!r} rule_json cannot be resolved to indicator "
@@ -311,28 +323,33 @@ def _require_rule_lock_refs(run: Query, expression_rows: list[dict[str, Any]]) -
     for row in rows:
         rule_id = row["id"]
         rule_json = _parse_rule_json(rule_id, row["rule_json"])
+        # 先把 stored 锁解析成身份 hints；格式错误仍是“无法证明”并拒绝
+        # （错误边界不变，只是提前到按名引用检查之前）。
+        raw = row["locked_indicators"]
+        locks: dict[str, Any] = {}
+        if raw is not None and not (isinstance(raw, str) and not raw.strip()):
+            try:
+                parsed_locks = json.loads(raw)
+            except (TypeError, ValueError) as error:
+                raise ResidueGuardError(
+                    f"screening_rules id={rule_id!r} has unparseable locked_indicators; "
+                    "cannot prove the residue expressions are unreferenced"
+                ) from error
+            if not isinstance(parsed_locks, dict):
+                raise ResidueGuardError(
+                    f"screening_rules id={rule_id!r} locked_indicators is not an object"
+                )
+            locks = parsed_locks
         published = sorted(
-            _referenced_published_names(run, rule_id, rule_json) & candidate_names
+            _referenced_published_names(
+                run, rule_id, rule_json, lock_names=set(locks),
+            ) & candidate_names
         )
         if published:
             raise ResidueGuardError(
                 f"screening_rules id={rule_id!r} rule_json references published residue "
                 f"indicator(s) {published}; locked_indicators={row['locked_indicators']!r} "
                 "does not exempt that reference; deleting them would break the saved rule"
-            )
-        raw = row["locked_indicators"]
-        if raw is None or (isinstance(raw, str) and not raw.strip()):
-            continue
-        try:
-            locks = json.loads(raw)
-        except (TypeError, ValueError) as error:
-            raise ResidueGuardError(
-                f"screening_rules id={rule_id!r} has unparseable locked_indicators; "
-                "cannot prove the residue expressions are unreferenced"
-            ) from error
-        if not isinstance(locks, dict):
-            raise ResidueGuardError(
-                f"screening_rules id={rule_id!r} locked_indicators is not an object"
             )
         for name, lock in locks.items():
             if not any(locked_name == name for locked_name, _ in candidate):

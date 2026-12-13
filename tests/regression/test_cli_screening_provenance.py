@@ -19,6 +19,7 @@
 
 from __future__ import annotations
 
+import csv
 import json
 from pathlib import Path
 from typing import Any
@@ -26,13 +27,19 @@ from typing import Any
 import pytest
 import typer
 
-from app.cli.main import screening_add_to_watchlist, screening_export_csv, screening_save
+from app.cli.main import (
+    screening_add_to_watchlist,
+    screening_export_csv,
+    screening_run,
+    screening_save,
+)
 from app.core.config import Config
 from app.core.storage.duckdb_store import DuckDBStore
 from app.core.storage.path_policy import DatabasePathSet
 from app.core.storage.sqlite_store import SQLiteStore
 from tests.conftest import insert_matching_trading_calendar, insert_minimum_screenable_data
-from tests.support.seed import Seed
+from tests.support.seed import CURRENT_TIMESTAMP, Seed
+from tests.support.seed_sqlite import SeedSqlite
 
 _RULE_JSON = json.dumps({"conditions": [], "logic": "and"}, ensure_ascii=False)
 # 真实锁定结构：`screening.run` 读它时会按 (version, content_hash) 校验。
@@ -293,3 +300,129 @@ def test_add_to_watchlist_keeps_the_rule_source_when_the_rule_exists(
     assert "rule_provenance" not in response["result"]["data"]
     rows = sqlite.query("SELECT source_rule_id, source_result_id FROM watchlist")
     assert [(row["source_rule_id"], row["source_result_id"]) for row in rows] == [(7, 7)]
+
+
+# ─── 旧空锁扁平 scalar 排名：CLI 真实 run → confidence → CSV/溯源 ──────
+
+
+def _seed_scalar_rank_market(duck: DuckDBStore) -> None:
+    """第二只可筛股票 + 不同收盘价，让 RANK() 的名次可观察。"""
+    seed = Seed(duck)
+    seed.stock(
+        "000002", name="second", exchange="SZSE", listing_date="2020-01-01",
+        is_listed=True, is_st=False, is_suspended=False,
+    )
+    insert_minimum_screenable_data(duck, "000002")
+    with duck.write_connection() as conn:
+        conn.execute(
+            "UPDATE indicator_snapshot SET latest_close = 30 WHERE stock_code = '000001'",
+        )
+        conn.execute(
+            "UPDATE indicator_snapshot SET latest_close = 20 WHERE stock_code = '000002'",
+        )
+    for code, value in (("000001", 30.0), ("000002", 20.0)):
+        seed.source_audit(
+            code, "custom_metric_market_rank", report_date="2025-12-31",
+            value=value, source="fixture_audit", fetch_batch_id="fixture",
+            fetch_time=CURRENT_TIMESTAMP, raw_response_hash="a" * 64,
+            confidence="strict",
+        )
+
+
+def test_screening_run_resolves_legacy_empty_lock_for_flat_rank(
+    screenable_cli: tuple[DuckDBStore, SQLiteStore],
+    tmp_path: Path,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    """修复前存下的合法空锁规则：CLI run 真跑排名、写 effective 锁、CSV 可溯源。"""
+    duck, sqlite = screenable_cli
+    _seed_scalar_rank_market(duck)
+    SeedSqlite(sqlite).dsl_expression(
+        "custom_metric", 2, "latest_close", status="published",
+        content_hash="hash-v2",
+    )
+    legacy_rule = {"columns": ["stock_code", "custom_metric_market_rank"]}
+    SeedSqlite(sqlite).screening_rule(
+        "空锁扁平排名", 1, json.dumps(legacy_rule), status="saved",
+    )
+    rule_id = int(sqlite.query(
+        "SELECT id FROM screening_rules WHERE name = ?", ["空锁扁平排名"],
+    )[0]["id"])
+    artifact = {"custom_metric": {"version": 2, "content_hash": "hash-v2"}}
+
+    screening_run(
+        rule_id=rule_id, version=1, include_st=False,
+        include_suspended=False, min_years=0, strict_only=False,
+    )
+    captured = capsys.readouterr()
+    _assert_no_traceback(captured.err)
+    # `screening run` 输出是 indent=2 的单个 JSON，不能按“最后一行”解析。
+    response = json.loads(captured.out)
+    assert response["result"]["status"] == "ok", response
+    data = response["result"]["data"]
+    assert data["locked_indicators"] == artifact
+    assert {row["stock_code"]: row["custom_metric_market_rank"] for row in data["results"]} == {
+        "000001": 2, "000002": 1,
+    }
+    run_row = sqlite.query(
+        "SELECT confidence_summary FROM screening_runs WHERE run_id = ?",
+        [data["run_id"]],
+    )[0]
+    assert json.loads(run_row["confidence_summary"])["locked_indicators"] == artifact
+    # 规则 raw JSON / stored 空锁不得被 CLI 运行时刷新。
+    rule_row = sqlite.query(
+        "SELECT rule_json, locked_indicators FROM screening_rules WHERE id = ?", [rule_id],
+    )[0]
+    assert json.loads(rule_row["rule_json"]) == legacy_rule
+    assert json.loads(rule_row["locked_indicators"]) == {}
+
+    screening_save(title="空锁扁平排名结果", run_id=data["run_id"])
+    saved = _response(capsys.readouterr().out)
+    assert saved["result"]["status"] == "ok", saved
+    result_id = saved["result"]["data"]["result_id"]
+
+    target = tmp_path / "legacy-scalar.csv"
+    screening_export_csv(result_id=result_id, output_file=str(target))
+    captured = capsys.readouterr()
+    _assert_no_traceback(captured.err)
+    assert _response(captured.out)["result"]["status"] == "ok"
+    rows = list(csv.reader(target.read_text(encoding="utf-8-sig").splitlines()))
+    header, body = rows[0], rows[1:]
+    assert "custom_metric_market_rank" in header
+    ranks = {
+        row[header.index("stock_code")]: row[header.index("custom_metric_market_rank")]
+        for row in body
+    }
+    assert ranks == {"000001": "2", "000002": "1"}
+    for row in body:
+        assert json.loads(row[header.index("_locked_indicators")]) == artifact
+        provenance = json.loads(row[header.index("_field_provenance")])
+        assert provenance["custom_metric_market_rank"]["source"] == "fixture_audit"
+
+
+@pytest.mark.parametrize("rule_json", [{"columns": "stock_code"}, {"columns": [" "]}])
+def test_screening_run_reports_errors_instead_of_skipping_bad_structures(
+    screenable_cli: tuple[DuckDBStore, SQLiteStore],
+    capsys: pytest.CaptureFixture[str],
+    rule_json: dict[str, Any],
+) -> None:
+    """坏规则结构（含一个空格字段）必须返回 E001 错误，不得静默跳过。"""
+    _, sqlite = screenable_cli
+    SeedSqlite(sqlite).screening_rule(
+        "坏结构规则", 1, json.dumps(rule_json), status="saved",
+    )
+    rule_id = int(sqlite.query(
+        "SELECT id FROM screening_rules WHERE name = ?", ["坏结构规则"],
+    )[0]["id"])
+
+    screening_run(
+        rule_id=rule_id, version=1, include_st=False,
+        include_suspended=False, min_years=0, strict_only=False,
+    )
+
+    captured = capsys.readouterr()
+    _assert_no_traceback(captured.err)
+    response = json.loads(captured.out)
+    assert response["result"]["status"] == "error", response
+    assert response["result"]["error_code"] == "E001"
+    assert sqlite.query("SELECT COUNT(*) AS c FROM screening_runs")[0]["c"] == 0

@@ -967,12 +967,17 @@ def _rule_snapshot(store: Any, rule_id: int) -> list[dict[str, Any]]:
         },
         {"columns": ["stock_code", {"field": "published_metric", "rank_mode": "market_rank"}]},
         {"columns": ["published_metric"]},
+        # 扁平 scalar（已展开成 `<base>_market_rank` 的旧写法）与对象列同一身份边界：
+        # 空锁不豁免，引用集必须是「识别出的排名后缀 + 实际已发布的基名」。
+        {"conditions": _condition_tree("published_metric_market_rank")},
+        {"sort": [{"field": "published_metric_market_rank", "direction": "desc"}]},
+        {"columns": ["stock_code", "published_metric_market_rank"]},
     ],
 )
 def test_rule_json_reference_sources_block_cleanup(
     isolated_store: Any, tmp_path: Path, rule_json: dict[str, Any]
 ) -> None:
-    """conditions（含 nested/right_field）、sort、对象列/纯字段列都必须拦住。"""
+    """conditions（含 nested/right_field）、sort、对象/纯字段/扁平排名 scalar 列都必须拦住。"""
     maintenance = _load_script()
     _seed_published_expression(isolated_store, "published_metric")
     serialized = json.dumps(rule_json)
@@ -1029,9 +1034,17 @@ def test_builtin_only_rule_does_not_block_unreferenced_published_deletion(
     _seed_published_expression(isolated_store, "unrelated_published")
     rule_json = json.dumps(
         {
-            "conditions": {"logic": "AND", "rules": [{"field": "pe_ttm", "op": "<", "value": 30}]},
-            "sort": [{"field": "roe", "direction": "desc"}],
-            "columns": ["stock_code", {"field": "pb_mrq", "rank_mode": "market_rank"}],
+            "conditions": {"logic": "AND", "rules": [
+                {"field": "pe_ttm", "op": "<", "value": 30},
+                # 内置可排名指标的扁平 scalar：基名不是已发布 DSL，不得误判成引用。
+                {"field": "pe_ttm_market_rank", "op": ">", "value": 0},
+            ]},
+            "sort": [{"field": "roe_market_rank", "direction": "desc"}],
+            "columns": [
+                "stock_code",
+                {"field": "pb_mrq", "rank_mode": "market_rank"},
+                "pe_ttm_market_rank",
+            ],
         }
     )
     _seed_rule(isolated_store, "builtin_rule", "{}", rule_json=rule_json)
@@ -1053,6 +1066,8 @@ def test_builtin_only_rule_does_not_block_unreferenced_published_deletion(
         '{"conditions": []}',
         '{"columns": {"field": "pe_ttm"}}',
         '{"sort": "desc"}',
+        '{"conditions": null}',
+        '{"sort": null}',
     ],
 )
 def test_unresolvable_rule_json_fails_closed(
@@ -1073,3 +1088,89 @@ def test_unresolvable_rule_json_fails_closed(
     assert _rule_snapshot(isolated_store, rule_id) == [
         {"rule_json": rule_json, "locked_indicators": "{}"}
     ]
+
+
+# ─── F3：后来发布的同名 native 不能改写旧派生锁的引用身份 ──────────────────
+
+
+_FOO_RULE_JSON = {"columns": ["stock_code", "foo_market_rank"]}
+_FOO_LOCKED = {"foo": {"version": 1, "content_hash": "hash-foo-v1"}}
+
+
+def test_reference_guard_uses_stored_lock_identity_when_native_namesake_outside_candidates(
+    isolated_store: Any,
+) -> None:
+    """候选只有旧 foo v2、native 不在候选集：无 hints 会误选 native 并放过 foo。"""
+    maintenance = _load_script()
+    # 规则锁的 foo v1 已不在库（历史版本），当前只剩旧 foo v2 作候选；
+    # native foo_market_rank 已发布但不在本次“候选”集合里。
+    _seed_expression(isolated_store, "foo", 2, status="published")
+    _seed_expression(isolated_store, "foo_market_rank", 1, status="published")
+    rule_id = _seed_rule(
+        isolated_store, "saved_rule", json.dumps(_FOO_LOCKED),
+        rule_json=json.dumps(_FOO_RULE_JSON),
+    )
+    run = maintenance._store_query(isolated_store)
+
+    # 旧行为（无 hints）：literal-first 解析成后来发布的 native，与候选 {foo}
+    # 不相交 —— 会放过正在被清理的 foo v2。
+    assert maintenance._referenced_published_names(
+        run, rule_id, _FOO_RULE_JSON,
+    ) == {"foo_market_rank"}
+    # 新行为：stored foo 锁作为身份 evidence -> 指向 foo，命中候选。
+    assert maintenance._referenced_published_names(
+        run, rule_id, _FOO_RULE_JSON, lock_names={"foo"},
+    ) == {"foo"}
+
+    with pytest.raises(
+        maintenance.ResidueGuardError,
+        match=r"references published residue indicator\(s\) \['foo'\]",
+    ):
+        maintenance._require_rule_lock_refs(run, [{"name": "foo", "version": 2}])
+
+    # 守卫本身只读：两行表达式和规则快照都原样。
+    assert _count_expression(isolated_store.db_path, "foo", 2) == 1
+    assert _count_expression(isolated_store.db_path, "foo_market_rank") == 1
+    assert _rule_snapshot(isolated_store, rule_id) == [{
+        "rule_json": json.dumps(_FOO_RULE_JSON),
+        "locked_indicators": json.dumps(_FOO_LOCKED),
+    }]
+
+
+def test_cleanup_names_derived_foo_not_later_native_namesake(
+    isolated_store: Any, tmp_path: Path,
+) -> None:
+    """公开清理路径也按 stored 锁指向 foo（而不是同名 native），拒绝且 DB 原样。"""
+    maintenance = _load_script()
+    _seed_expression(isolated_store, "foo", 2, status="published")
+    _seed_expression(isolated_store, "foo_market_rank", 1, status="published")
+    rule_id = _seed_rule(
+        isolated_store, "saved_rule", json.dumps(_FOO_LOCKED),
+        rule_json=json.dumps(_FOO_RULE_JSON),
+    )
+    events: list[str] = []
+    store = _RecordingStore(isolated_store, events)
+
+    preview = maintenance.clean_formal_test_residue(store)
+    assert preview["ready_to_execute"] is False
+    blockers = [
+        item for item in preview["blockers"]
+        if "rule_json references published residue" in item
+    ]
+    assert len(blockers) == 1
+    assert "['foo']" in blockers[0]
+    assert "foo_market_rank" not in blockers[0]
+
+    with pytest.raises(
+        maintenance.ResidueGuardError, match="rule_json references published residue",
+    ):
+        _run_confirmed(maintenance, store)
+
+    assert _delete_statements(events) == []
+    assert not (tmp_path / "maintenance_backups").exists()
+    assert _count_expression(isolated_store.db_path, "foo", 2) == 1
+    assert _count_expression(isolated_store.db_path, "foo_market_rank") == 1
+    assert _rule_snapshot(isolated_store, rule_id) == [{
+        "rule_json": json.dumps(_FOO_RULE_JSON),
+        "locked_indicators": json.dumps(_FOO_LOCKED),
+    }]

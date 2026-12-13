@@ -761,6 +761,24 @@ RANK_SUFFIXES = (
     "_industry_rank", "_industry_percentile",
     "_sw1_rank", "_sw1_percentile", "_sw2_rank", "_sw2_percentile",
 )
+
+
+def split_rank_field(field: str) -> str | None:
+    """把 `<base><rank 后缀>` 拆回基名；不是排名派生名 → `None`。
+
+    只做**结构拆分**，不做白名单判断：后缀清单的唯一来源是 `RANK_SUFFIXES`
+    （方案 C）。运行期字段判定（`_rank_base_for` / `unrankable_rank_base`）与
+    规则保存/运行的 artifact 身份解析（`published_indicator_reference`）
+    必须共用这一处拆分，禁止再各自写 `endswith`/`removesuffix` 的第二套实现。
+    """
+    if not isinstance(field, str):
+        return None
+    for suffix in RANK_SUFFIXES:
+        if field.endswith(suffix) and len(field) > len(suffix):
+            return field.removesuffix(suffix)
+    return None
+
+
 METADATA_COLUMNS = {
     "stock_code", "name", "exchange", "listing_date", "is_st", "is_suspended",
     "total_shares", "circ_shares", "sw_level1", "sw_level2", "csrc_l1", "csrc_l2",
@@ -2568,10 +2586,56 @@ LIMIT {MAX_RESULT_ROWS}
 
 def _rank_base_for(field: str, custom_fields: set[str]) -> str | None:
     """Module-level rank-field check shared by run-time and save-time validation."""
-    for suffix in RANK_SUFFIXES:
-        if field.endswith(suffix):
-            base = field.removesuffix(suffix)
-            return base if base in RANKABLE_INDICATORS or base in custom_fields else None
+    # literal-first：完整字段名本身就是已发布 DSL 指标时，它就是那个指标，
+    # 绝不再拆成 `<base>_market_rank`。与 `published_indicator_reference()`
+    # 共用同一条身份边界 —— 否则同名字符串在保存锁/执行 SQL 里会有两种含义。
+    if field in custom_fields:
+        return None
+    base = split_rank_field(field)
+    if base is None:
+        return None
+    return base if base in RANKABLE_INDICATORS or base in custom_fields else None
+
+
+def published_indicator_reference(
+    field: str,
+    published_names: set[str],
+    *,
+    prior_lock_names: set[str] | frozenset[str] = frozenset(),
+) -> str | None:
+    """一个 raw 字段引用所依赖的**已发布 DSL 指标名**（规则 artifact 身份边界）。
+
+    规则 JSON 里的字段名有两种真实来源：条件/排序/列的原样 `field` 字符串，
+    以及结果列对象展开后的 canonical 名（`{field: foo, rank_mode: market_rank}`
+    → `foo_market_rank`）。判断“这条规则依赖哪个已发布表达式”时必须用**同一条**
+    规则，否则会出现“保存校验按基名放行、锁解析却只认字面名”的分叉
+    （`reports/211` 同型：能存不能跑）。语义：
+
+    * **已有锁名优先**（`prior_lock_names`，来自 stored/客户端锁）：锁是“这条
+      规则当时实际引用过谁”的历史证据。旧 `foo` 派生锁存在时，raw
+      `foo_market_rank` 必须继续指向 `foo` —— 不能因为后来发布了同名
+      native 指标就改语义；反之已有 `foo_market_rank` 锁则按 native。
+    * **literal-first 只是无历史证据时的默认**：完整 raw 名本身已发布
+      （例如有人真的发布了 `foo_market_rank`）→ 就是它，不再重新解释成
+      `foo` 的排名；
+    * 否则，若是识别出的排名后缀、且基名 `foo` 实际已发布 → 依赖 `foo`
+      （扁平 scalar 旧写法 / 前端展开后的列名）；
+    * 其它（内置字段、未发布名字、未知名字）→ `None`。
+
+    这里**不放行未知字段**：名字合法性仍由 `_is_known_field_name()`
+    （运行期）与 `validate_rule_fields()`（保存期）那一份白名单决定。
+    """
+    if not isinstance(field, str) or not field:
+        return None
+    base = split_rank_field(field)
+    if field in prior_lock_names:
+        return field
+    if base is not None and base in prior_lock_names:
+        return base
+    if field in published_names:
+        return field
+    if base is not None and base in published_names:
+        return base
     return None
 
 
@@ -2585,17 +2649,15 @@ def unrankable_rank_base(field: str, custom_fields: set[str]) -> str | None:
 
     典型例子：`revenue_cagr3_market_rank`（CAGR 不在 RANKABLE_INDICATORS 里）。
     """
-    for suffix in RANK_SUFFIXES:
-        if not field.endswith(suffix):
-            continue
-        base = field.removesuffix(suffix)
-        if not base:
-            continue
-        if base in RANKABLE_INDICATORS or base in custom_fields:
-            return None          # 可排名 → 不是本函数的事
-        if base in SNAPSHOT_COLUMNS or base in NORMALIZED_FIELDS or base in custom_fields:
-            return base          # 基名真实存在，只是不可排名
+    if field in custom_fields:
+        return None              # literal-first：已发布名字不是“排名口径错误”
+    base = split_rank_field(field)
+    if base is None:
         return None
+    if base in RANKABLE_INDICATORS or base in custom_fields:
+        return None              # 可排名 → 不是本函数的事
+    if base in SNAPSHOT_COLUMNS or base in NORMALIZED_FIELDS:
+        return base              # 基名真实存在，只是不可排名
     return None
 
 
@@ -2639,7 +2701,17 @@ def validate_rule_fields(rule: dict, custom_fields: set[str] = frozenset()) -> N
     这一份白名单（依据 S7 §5.1 CB-09 / AGENTS R1），因此未知字段/排序/
     结果列在保存时就被拒，不会拖到运行才报错。Raises ValueError with the
     same messages the engine uses.
+
+    结构契约（I1 终审边界，与运行期 `resolve_rule_indicator_locks()` /
+    `_collect_rule_fields()` 及残留清理 guard 同口径）：**缺键 = 没写**
+    （`sort` 缺省、`columns` 缺省或显式 `null` 都是既有合法缺省）；键存在
+    但形状不可解析 = 客户端输入结构错误，必须抛 `ValueError`（save/update/
+    CLI 统一映射成 400 / E001），绝不能让 `TypeError` 漏成 500 / Traceback。
     """
+    # 顶层必须是 JSON 对象：Web 侧 Pydantic 已兜住，但 CLI `screening create`
+    # 直接 `json.loads` 用户文本，`null` / `[]` / `42` 会原样走到这里。
+    if not isinstance(rule, dict):
+        raise ValueError("规则必须是对象")
     # 方案 C（2026-11-16）：保存期也要先展开 `rank_mode`，否则
     # `{"field": "pe_ttm", "rank_mode": "market_rank"}` 校验时看到基名、
     # 运行期却是 `pe_ttm_market_rank`，又会变成「能跑不能存」。
@@ -2659,7 +2731,13 @@ def validate_rule_fields(rule: dict, custom_fields: set[str] = frozenset()) -> N
             raise ValueError("规则节点必须是对象")
         if level > 3:
             raise ValueError("规则嵌套超过3层限制 (PRD §12.2)")
-        for rule in node.get("rules", []):
+        # 缺 `rules` 键 = 没有条件（合法）；显式 null / 标量是坏结构。
+        # 这里与运行期 `_collect_rule_fields()` 的判定与文案一致 —— 保存期
+        # 不能先抛 TypeError，否则 save 500 而 /run 400（同一坏输入两条路）。
+        rules = node.get("rules", [])
+        if not isinstance(rules, list):
+            raise ValueError("筛选条件必须是数组")
+        for rule in rules:
             if not isinstance(rule, dict):
                 raise ValueError("筛选条件必须是对象")
             if "logic" in rule:
@@ -2672,10 +2750,13 @@ def validate_rule_fields(rule: dict, custom_fields: set[str] = frozenset()) -> N
             if right_field is not None and (not isinstance(right_field, str) or not _known(right_field)):
                 raise ValueError(f"未知比较字段: {right_field}")
 
-    conditions = rule.get("conditions")
-    if conditions is not None:
-        _walk(conditions)
-    for sort in rule.get("sort", []):
+    # 键存在就必须是可解析的条件树（`null`/数组都是坏结构），缺键才是没写。
+    if "conditions" in rule:
+        _walk(rule["conditions"])
+    sort_spec = rule.get("sort", [])
+    if not isinstance(sort_spec, list):
+        raise ValueError("排序项必须是对象")
+    for sort in sort_spec:
         if not isinstance(sort, dict):
             raise ValueError("排序项必须是对象")
         field = sort.get("field")
@@ -2683,6 +2764,10 @@ def validate_rule_fields(rule: dict, custom_fields: set[str] = frozenset()) -> N
             raise ValueError(f"未知排序字段: {field}")
         if field is not None and not isinstance(field, str):
             raise ValueError(f"未知排序字段: {field}")
+        # 显式 `field: null` 与"缺 field"在 `get()` 下同为 None，但运行期
+        # `_build_order()` 明确要求"排序字段必须是字符串"（不然就是能存不能跑）。
+        if "field" in sort and not isinstance(field, str):
+            raise ValueError("排序字段必须是字符串")
     # 结果列支持 `{field, rank_mode}` 对象（方案 C 第三块）：
     # 先归一化成字段名再校验，避免"能跑不能存"（CB-09）。
     for column in normalize_columns(columns):

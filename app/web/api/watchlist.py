@@ -477,6 +477,11 @@ def refresh_watchlist_group(req: RefreshGroupRequest, request: Request) -> dict:
         raise HTTPException(status_code=400, detail="该分组没有可刷新筛选来源")
 
     from app.core.screening.engine import ScreeningEngine
+    from app.web.api.screening import (
+        _attach_result_report_dates,
+        _normalized_result_columns,
+        _prepare_run_rule_and_locks,
+    )
 
     total_added = 0
     total_removed = 0
@@ -514,6 +519,9 @@ def refresh_watchlist_group(req: RefreshGroupRequest, request: Request) -> dict:
 
         engine = ScreeningEngine(duck=duck, sqlite=sqlite)
         try:
+            # 与 Web `/run`、CLI `screening run` 共用同一条执行准备：历史空锁
+            # 行补齐当前 published artifact；已有 immutable 锁优先，不刷新版本。
+            rule, locked = _prepare_run_rule_and_locks(sqlite, rule, locked, None)
             result = engine.run(
                 rule=rule,
                 include_st=include_st,
@@ -526,9 +534,20 @@ def refresh_watchlist_group(req: RefreshGroupRequest, request: Request) -> dict:
             raise HTTPException(status_code=400, detail=str(error)) from error
 
         results = result["results"]
+        # 与 Web `/run`、CLI `screening run` 同口径：把结果钉到生成本次结果的
+        # 快照报告期。CSV `_field_provenance` 依赖它，否则刷新出的结果无法导出
+        # 字段级溯源（历史行为是漏了这一步）。
+        _attach_result_report_dates(duck, results)
         columns = json.loads(old.get("columns_json") or "[]")
+        if not isinstance(columns, list):
+            columns = []
+        # 结果列对外统一 canonical：历史对象列 `{field, rank_mode}` 只在旧结果
+        # 读取时兼容，绝不再原样写成新结果的 columns_json。
+        columns = _normalized_result_columns(columns)
         if not columns and results:
-            columns = [key for key in results[0] if not key.startswith("_")]
+            columns = _normalized_result_columns([
+                key for key in results[0] if not key.startswith("_")
+            ])
 
         now = datetime.now(UTC)
         title = f"{group_name} 刷新 {now:%Y-%m-%d %H:%M}"
@@ -551,6 +570,9 @@ def refresh_watchlist_group(req: RefreshGroupRequest, request: Request) -> dict:
                         "total": result["total"],
                         "strict_only": False,
                         "truncated": bool(result.get("truncated")),
+                        # 运行冻结的**实际**锁（补齐后的 effective_locks），
+                        # 否则空锁历史规则刷新出的结果会丢掉 CSV/溯源依据。
+                        "locked_indicators": locked,
                     }, ensure_ascii=False),
                     json.dumps(base_pool, ensure_ascii=False),
                 ],

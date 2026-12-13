@@ -1901,7 +1901,10 @@ def screening_run(
     from app.cli.protocol import make_response
     from app.core.data_quality import screening_readiness
     from app.core.screening.engine import ScreeningEngine
-    from app.web.api.screening import _normalized_result_columns
+    from app.web.api.screening import (
+        _normalized_result_columns,
+        _prepare_run_rule_and_locks,
+    )
 
     _, duck, sqlite = _database_context()
     decision = screening_readiness(duck, sqlite)
@@ -1920,14 +1923,33 @@ def screening_run(
     engine = ScreeningEngine(duck=duck, sqlite=sqlite)
     rule_dict = json.loads(rows[0]["rule_json"])
     locked_indicators = json.loads(rows[0]["locked_indicators"] or "{}")
-    result = engine.run(
-        rule=rule_dict,
-        include_st=include_st,
-        include_suspended=include_suspended,
-        min_listing_years=min_years,
-        strict_only=strict_only,
-        locked_indicators=locked_indicators,
-    )
+    # 与 Web `/run` 共用同一条执行准备：空锁/非排名覆盖等历史行在这里补齐
+    # 当前 published artifact，已有 immutable 锁（version/hash）永远优先。
+    # 不在这里复制 suffix lookup 或空锁回退（R1）。
+    try:
+        rule_dict, locked_indicators = _prepare_run_rule_and_locks(
+            sqlite, rule_dict, locked_indicators, None,
+        )
+    except ValueError as error:
+        typer.echo(json.dumps(make_response(
+            "screening.run", error_code="E001", error_message=str(error),
+        ), ensure_ascii=False))
+        return
+    try:
+        result = engine.run(
+            rule=rule_dict,
+            include_st=include_st,
+            include_suspended=include_suspended,
+            min_listing_years=min_years,
+            strict_only=strict_only,
+            locked_indicators=locked_indicators,
+        )
+    except ValueError as error:
+        # 坏结构/未知字段照旧是错误：给可读 E001，不静默 skip 也不喷 traceback。
+        typer.echo(json.dumps(make_response(
+            "screening.run", error_code="E001", error_message=str(error),
+        ), ensure_ascii=False))
+        return
     for stock in result["results"]:
         stock["_entry_explanation"] = engine.generate_entry_explanation(stock, rule_dict.get("conditions", {}))
     from app.web.api.screening import _attach_result_report_dates
