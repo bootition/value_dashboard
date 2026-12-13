@@ -2,8 +2,9 @@
 
 ## 这个文件钉的是什么
 
-1. **`update.py` 行数只许降**。god class 拆分是长期工作，行数是唯一便宜的进度
-   指标；它一旦反弹，说明有人又把逻辑写回 `IncrementalUpdater` 里了。
+1. **联合结构预算只许收紧**。`update.py` 行数只是存量棘轮；`update.py`、
+   `flow.py`、`prices_step.py` 还必须一起接受最长函数、复杂度、owner 依赖与
+   薄委托数量检查，避免把同一个长函数搬来搬去就算完成解耦。
    ⚠️ 上限**只许下调**：拆走一块就把它调小；确需上调必须在 PR 说明里写清理由
    （比如搬回一段被别人误删的必要逻辑）。
 2. **`inspect.getsource` 调用点只许减**。这类断言防的不是行为，而是"代码写在
@@ -13,13 +14,15 @@
 3. **`_retry_failed_tasks` 必须还是薄委托**，且新模块不许反向 import
    `app.core.update`（循环依赖）。
 
-## 为什么还剩 1 处
+## 为什么还剩 2 处
 
 上一轮把 13 → 8；本轮把剩下的 7 处**全部**改成非文本断言，只剩
 `tests/support/source_guard.py` 里的 1 处 —— 它是**收敛层自身的唯一实现**：
 `resolve_body` / `assert_calls` 必须把函数体解析成 AST，绕不开
-`inspect.getsource`；全仓只有这一个调用点，而它自己就是「位置断言 → 结构断言」
-的降级实现。
+`inspect.getsource`；它自己就是「位置断言 → 结构断言」的降级实现。
+另 1 处是 `test_floating_blacklist_rules.py` 原有的**单一来源约束**：筛选基础池的
+`is_financial` 必须复用 `sector.is_financial_sql`，不能在筛选引擎里另写金融股判据。
+它不是本轮新增调用，此处补正此前漏掉的登记与总数基线，不改变该守卫的保护口径。
 
 本轮替换对照（7 处文本断言 → 0）：
 
@@ -58,19 +61,25 @@ UPDATE_PY_MAX_LINES = 5226
 
 # ── 棘轮 2：getsource 调用点（只许减，新增必须登记）──────────────────────
 # 键 = 相对仓库根的路径；值 = (允许的调用点数, 类别, 理由)
-#   类别 "保护约束" = 保护的是架构/契约约束（负向耦合），没有行为替身可写
+#   类别 "保护约束" = 保护的是架构/契约约束（单一来源或负向耦合）
 #   类别 "保护位置" = 保护的是"这段代码写在哪个函数体里"（反重构死结）
 #   类别 "收敛层"   = `tests/support/source_guard.py` 自身的唯一实现调用
 #
 # 2026-11-19（本轮）清账：剩 7 处中
 #   4 处 "保护约束" → `source_guard.assert_no_coupling()`（import 图 + AST 符号表）
 #   3 处 "保护位置" → 行为断言（真调 list_available_indicators / reason_distribution）
-# 于是登记表只剩下面这一条收敛层自身；总量上限同步下调 8 → 1。
+# 清理后只剩下面这一条收敛层自身；另补登记浮动黑名单测试原有的单一来源守卫。
+# 后者没有新增 getsource 调用，真实总量基线应为 2，而不是漏算后的 1。
 GETSOURCE_REGISTRY: dict[str, tuple[int, str, str]] = {
     "tests/support/source_guard.py": (
         1, "收敛层",
         "resolve_body/assert_calls 必须把函数体解析成 AST；全仓唯一合法调用点，"
         "它自己就是『位置断言 → 结构断言』的降级实现",
+    ),
+    "tests/regression/test_floating_blacklist_rules.py": (
+        1, "保护约束",
+        "筛选基础池的 is_financial 必须复用 sector.is_financial_sql 生成；"
+        "守的是金融股判据的单一来源，防止在筛选引擎另写一套，而非放宽黑名单阈值",
     ),
 }
 
@@ -129,10 +138,11 @@ def test_getsource_sites_match_registry() -> None:
     total = sum(found.values())
     cap = sum(allowed for allowed, *_ in GETSOURCE_REGISTRY.values())
     assert total <= cap, f"全仓 getsource 调用点 {total} > 棘轮上限 {cap}（只许减）"
-    # 交付时基线：**1 处**（只有 tests/support/source_guard.py 这个收敛层自身）。
+    # 交付时基线：**2 处**（收敛层自身 1 处 + 浮动黑名单单一来源约束 1 处）。
     # 演进：13 → 8（reports/140 §13.7 的行为化）→ 1（本轮把 4 处负向耦合改成
-    # import 图 + AST 符号表、3 处位置守卫改成行为断言）。这个数字只许往小改。
-    assert total == 1, f"全仓 getsource 调用点 {total} != 交付基线 1：棘轮只许往小改"
+    # import 图 + AST 符号表、3 处位置守卫改成行为断言）→ 2（补登记原有漏项，
+    # 未增加调用点）。后续这个数字只许往小改。
+    assert total == 2, f"全仓 getsource 调用点 {total} != 交付基线 2：棘轮只许往小改"
 
 
 def test_retry_failed_tasks_is_a_thin_delegate() -> None:
@@ -165,6 +175,190 @@ def test_retry_tasks_module_has_no_reverse_dependency() -> None:
     assert not offenders, (
         f"update_parts 反向 import 了 app.core.update（会成循环依赖）: {offenders}"
     )
+
+
+# ── 棘轮 4：三个更新入口联合接受职责与复杂度预算 ─────────────────────────
+# 值取自 c98e588 接线后的 AST 实测。这里不再给 flow/prices_step 单设文件行数
+# 棘轮：真正要阻止的是长函数和分支增加，而不是注释、类型契约或小步骤函数。
+# (最长函数行数, 最大圈复杂度, IncrementalUpdater 方法数, 单行 return 委托数)
+_JOINT_STRUCTURE_BUDGETS: dict[str, tuple[int, int, int | None, int | None]] = {
+    "app/core/update.py": (292, 47, 144, 31),
+    "app/core/update_parts/flow.py": (678, 64, None, None),
+    "app/core/update_parts/prices_step.py": (472, 62, None, None),
+}
+_MAIN_FLOW_MAX_OWNER_CALLS = 50
+
+
+def _cyclomatic_complexity(function: ast.FunctionDef | ast.AsyncFunctionDef) -> int:
+    """便宜且可复算的决策点计数；包括布尔短路、推导式过滤和异常分支。"""
+    score = 1
+    for node in ast.walk(function):
+        if isinstance(node, (ast.If, ast.For, ast.AsyncFor, ast.While, ast.IfExp, ast.Assert)):
+            score += 1
+        elif isinstance(node, ast.BoolOp):
+            score += len(node.values) - 1
+        elif isinstance(node, ast.comprehension):
+            score += len(node.ifs)
+        elif isinstance(node, ast.ExceptHandler):
+            score += 1
+        elif isinstance(node, ast.Match):
+            score += len(node.cases)
+    return score
+
+
+def _function_span(function: ast.FunctionDef | ast.AsyncFunctionDef) -> int:
+    return (function.end_lineno or function.lineno) - function.lineno + 1
+
+
+def _assert_function_budget(
+    function: ast.FunctionDef | ast.AsyncFunctionDef,
+    *,
+    label: str,
+    max_lines: int,
+    max_complexity: int,
+) -> None:
+    lines = _function_span(function)
+    complexity = _cyclomatic_complexity(function)
+    assert lines <= max_lines, f"{label} 长 {lines} 行 > 联合预算 {max_lines}"
+    assert complexity <= max_complexity, (
+        f"{label} 圈复杂度 {complexity} > 联合预算 {max_complexity}"
+    )
+
+
+def _thin_delegate_names(class_node: ast.ClassDef) -> set[str]:
+    """识别『docstring + return call(...)』壳，专门防止按文件拆分制造转发层。"""
+    found: set[str] = set()
+    for node in class_node.body:
+        if not isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef)):
+            continue
+        body = node.body[1:] if ast.get_docstring(node, clean=False) is not None else node.body
+        if (
+            len(body) == 1
+            and isinstance(body[0], ast.Return)
+            and isinstance(body[0].value, ast.Call)
+        ):
+            found.add(node.name)
+    return found
+
+
+def test_update_modules_share_one_structure_budget() -> None:
+    """三个热点文件联合防长函数/复杂度反弹，不能只把债搬到邻近模块。"""
+    for relative, (line_cap, complexity_cap, method_cap, delegate_cap) in (
+        _JOINT_STRUCTURE_BUDGETS.items()
+    ):
+        tree = ast.parse((REPO_ROOT / relative).read_text(encoding="utf-8"))
+        functions = [
+            node for node in ast.walk(tree)
+            if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef))
+        ]
+        for function in functions:
+            _assert_function_budget(
+                function,
+                label=f"{relative}::{function.name}:{function.lineno}",
+                max_lines=line_cap,
+                max_complexity=complexity_cap,
+            )
+        if method_cap is not None and delegate_cap is not None:
+            owner_class = next(
+                node for node in tree.body
+                if isinstance(node, ast.ClassDef) and node.name == "IncrementalUpdater"
+            )
+            methods = [
+                node for node in owner_class.body
+                if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef))
+            ]
+            assert len(methods) <= method_cap, "IncrementalUpdater 又新增了需要接手的实例方法"
+            assert len(_thin_delegate_names(owner_class)) <= delegate_cap, (
+                "update.py 的 return-call 委托壳增加；请迁移真实调用方，不要为行数加壳"
+            )
+
+
+def _main_flow_node(tree: ast.Module) -> ast.FunctionDef:
+    return next(
+        node for node in tree.body
+        if isinstance(node, ast.FunctionDef) and node.name == "run_incremental_update_flow"
+    )
+
+
+def _flow_progress_boundary_violations(tree: ast.Module) -> list[str]:
+    main = _main_flow_node(tree)
+    violations = [
+        f"nested:{node.name}"
+        for node in main.body
+        if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef))
+        and node.name in {"persist_step_progress", "report_step"}
+    ]
+    for node in ast.walk(main):
+        if (
+            isinstance(node, ast.Constant)
+            and isinstance(node.value, str)
+            and ("details_json" in node.value or "job_logs" in node.value)
+        ):
+            violations.append(f"persistence:{node.lineno}")
+    return violations
+
+
+def test_flow_delegates_progress_without_hiding_real_orchestration() -> None:
+    """主流程只保留 report_step 字面量序列；JSON/SQLite 细节在类型边界外。"""
+    tree = ast.parse((REPO_ROOT / "app/core/update_parts/flow.py").read_text(encoding="utf-8"))
+    main = _main_flow_node(tree)
+    assert not _flow_progress_boundary_violations(tree)
+    aliases = [
+        node for node in main.body
+        if isinstance(node, ast.Assign)
+        and any(isinstance(target, ast.Name) and target.id == "report_step" for target in node.targets)
+        and isinstance(node.value, ast.Attribute)
+        and node.value.attr == "record"
+    ]
+    assert len(aliases) == 1, "report_step 必须直接绑定 StepProgressReporter.record，不得再造壳"
+    owner_calls = {
+        node.func.attr for node in ast.walk(main)
+        if isinstance(node, ast.Call)
+        and isinstance(node.func, ast.Attribute)
+        and isinstance(node.func.value, ast.Name)
+        and node.func.value.id == "owner"
+    }
+    assert len(owner_calls) <= _MAIN_FLOW_MAX_OWNER_CALLS, (
+        "主流程又直接了解了更多 owner 方法；新增领域职责应使用窄协议而不是扩大 Any 依赖"
+    )
+
+
+def test_structure_budgets_go_red_on_long_branchy_and_proxy_mutants() -> None:
+    """反向用例：长函数/分支膨胀及重建 report_step 壳必须真的被判红。"""
+    import pytest
+
+    oversized = ast.parse("def sampled():\n" + "    value = 1\n" * 7)
+    with pytest.raises(AssertionError, match="长 8 行"):
+        _assert_function_budget(
+            next(node for node in oversized.body if isinstance(node, ast.FunctionDef)),
+            label="long-mutant", max_lines=5, max_complexity=100,
+        )
+    branchy = "def sampled(owner):\n" + "".join(
+        f"    if owner.flag_{index}:\n        owner.run()\n" for index in range(65)
+    )
+    with pytest.raises(AssertionError, match="圈复杂度"):
+        _assert_function_budget(
+            _main_flow_node(ast.parse(branchy.replace("def sampled", "def run_incremental_update_flow"))),
+            label="mutant", max_lines=1000, max_complexity=64,
+        )
+    nested_proxy = ast.parse(
+        "def run_incremental_update_flow(owner):\n"
+        "    def report_step(name, step):\n"
+        "        return step\n"
+    )
+    assert "nested:report_step" in _flow_progress_boundary_violations(nested_proxy)
+    persistence = ast.parse(
+        "def run_incremental_update_flow(owner):\n"
+        "    sql = 'UPDATE job_logs SET details_json = ?'\n"
+    )
+    assert _flow_progress_boundary_violations(persistence)
+    proxy_class = ast.parse(
+        "class IncrementalUpdater:\n"
+        "    def sample(self):\n"
+        "        return self.owner.run()\n"
+    ).body[0]
+    assert isinstance(proxy_class, ast.ClassDef)
+    assert _thin_delegate_names(proxy_class) == {"sample"}
 
 
 # ── 棘轮 3：替代品自身必须能红（变异自检）────────────────────────────────

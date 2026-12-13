@@ -28,7 +28,10 @@
 from __future__ import annotations
 
 import ast
+import json
+import logging
 import warnings
+from datetime import UTC, datetime
 from pathlib import Path
 from types import SimpleNamespace
 from typing import Any
@@ -37,6 +40,7 @@ import pytest
 
 from app.core import update as update_module
 from app.core.update_parts import announcement, source_result, step_status
+from app.core.update_parts.step_progress import StepProgressReporter
 
 REPO_ROOT = Path(__file__).resolve().parents[2]
 UPDATE_PY = REPO_ROOT / "app" / "core" / "update.py"
@@ -543,3 +547,139 @@ def test_reverse_import_guard_goes_red_on_lazy_import() -> None:
         "    return IncrementalUpdater is not None and owner\n"
     )
     assert _scan(mutant) == ["app.core.update"]
+
+
+# ── 8) 有类型的进度职责边界：回调/持久化顺序与异常方向逐字保持 ─────────
+class _ProgressStore:
+    def __init__(self, rows: list[dict[str, Any]]) -> None:
+        self.rows = rows
+        self.events: list[str] = []
+        self.executions: list[tuple[str, list[Any]]] = []
+        self.query_error: Exception | None = None
+        self.execute_error: Exception | None = None
+
+    def query(self, sql: str, params: list[Any] | None = None) -> list[dict[str, Any]]:
+        self.events.append("query")
+        if self.query_error is not None:
+            raise self.query_error
+        return self.rows
+
+    def execute(self, sql: str, params: list[Any] | None = None) -> None:
+        self.events.append("execute")
+        if self.execute_error is not None:
+            raise self.execute_error
+        self.executions.append((sql, params or []))
+
+
+def _progress_reporter(
+    store: _ProgressStore,
+    steps: dict[str, Any],
+    callback: Any = None,
+) -> StepProgressReporter:
+    return StepProgressReporter(
+        steps=steps,
+        job_id="job-current",
+        store=store,
+        registered_steps={"prices", "business_overview"},
+        progress_cb=callback,
+        logger=logging.getLogger("tests.step_progress"),
+        clock=lambda: datetime(2026, 12, 13, 4, 5, 6, tzinfo=UTC),
+    )
+
+
+def test_step_progress_record_preserves_identity_order_and_compact_payload() -> None:
+    store = _ProgressStore([
+        {"id": 7, "details_json": json.dumps({"job_id": "job-current", "max_stocks": 0})},
+        {"id": 8, "details_json": json.dumps({"job_id": "another-job"})},
+        {"id": 9, "details_json": "not-json"},
+        {"id": 10, "details_json": "[]"},
+    ])
+    steps: dict[str, Any] = {}
+
+    def callback(name: str, step: dict[str, Any]) -> None:
+        assert name == "prices"
+        assert steps[name] is step
+        store.events.append("callback")
+
+    reporter = _progress_reporter(store, steps, callback)
+    result = {
+        "status": "partial", "reason": "重试", "success": 3, "failed": 1,
+        "large_payload": [{"rows": "not persisted"}],
+    }
+
+    assert reporter.record("prices", result) is result
+    assert store.events == ["callback", "query", "execute"]
+    assert len(store.executions) == 1
+    sql, params = store.executions[0]
+    assert "status = 'running'" in sql
+    assert params[1] == 7
+    assert "重试" in params[0]
+    details = json.loads(params[0])
+    assert details["max_stocks"] == 0
+    assert details["current_step"] == "prices"
+    assert details["current_step_state"] == "finished"
+    assert details["progress_at"] == "2026-12-13T04:05:06+00:00"
+    assert details["steps"] == {
+        "prices": {
+            "status": "partial", "reason": "重试", "success": 3, "failed": 1,
+        }
+    }
+
+    # retry-only 等路径会直接写共享 steps；下一次 started 快照必须看见它。
+    steps["universe"] = {"status": "skipped", "skipped": 5, "hidden": "omit"}
+    reporter.persist("business_overview", state="started")
+    details = json.loads(store.executions[-1][1][0])
+    assert details["current_step_state"] == "started"
+    assert details["steps"]["universe"] == {"status": "skipped", "skipped": 5}
+
+
+@pytest.mark.parametrize("failure_point", ["query", "execute"])
+def test_step_progress_persistence_is_non_fatal(
+    failure_point: str, caplog: pytest.LogCaptureFixture,
+) -> None:
+    store = _ProgressStore([
+        {"id": 7, "details_json": json.dumps({"job_id": "job-current"})},
+    ])
+    setattr(store, f"{failure_point}_error", RuntimeError("sqlite unavailable"))
+    steps: dict[str, Any] = {}
+    reporter = _progress_reporter(store, steps)
+
+    with caplog.at_level(logging.WARNING, logger="tests.step_progress"):
+        result = reporter.record("prices", {"status": "success", "success": 1})
+
+    assert result == {"status": "success", "success": 1}
+    assert steps["prices"] is result
+    assert "步骤进度回写 job_logs 失败（不影响更新）" in caplog.text
+    assert "sqlite unavailable" in caplog.text
+
+
+def test_step_progress_callback_exception_still_precedes_and_skips_persistence() -> None:
+    store = _ProgressStore([
+        {"id": 7, "details_json": json.dumps({"job_id": "job-current"})},
+    ])
+    steps: dict[str, Any] = {}
+
+    def broken_callback(name: str, step: dict[str, Any]) -> None:
+        raise RuntimeError("consumer failed")
+
+    reporter = _progress_reporter(store, steps, broken_callback)
+    result = {"status": "success"}
+    with pytest.raises(RuntimeError, match="consumer failed"):
+        reporter.record("prices", result)
+
+    assert steps["prices"] is result
+    assert store.events == [], "旧流程中回调先于落盘；回调失败不得伪装成已完成持久化"
+
+
+def test_step_progress_unknown_name_is_still_only_a_warning(
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    store = _ProgressStore([])
+    steps: dict[str, Any] = {}
+    reporter = _progress_reporter(store, steps)
+
+    with caplog.at_level(logging.WARNING, logger="tests.step_progress"):
+        reporter.record("not_registered", {"status": "success"})
+
+    assert steps["not_registered"] == {"status": "success"}
+    assert "未登记在 app/core/update_steps.py::STEP_ORDER" in caplog.text

@@ -35,9 +35,9 @@
   `balance_sheet_ext` 102 只"每轮都 0 只更新、永远补不上"，根因是冷却态只有
   时间戳、每次失败都用 `now` 覆盖（自我续期）且没有降级出口；读写状态仍留在
   ``app/core/supplement.py``，本模块只管判定，故可脱离 DB/DuckDB 单测时间轴。
-- ``flow`` — ``_run_incremental_update_flow`` 的单次更新主流程编排（493 行，**不**
-  再切分：步骤顺序就是它的语义）。30 处 ``report_step`` 的首次出现顺序是
-  ``update_steps.STEP_ORDER`` 的运行时来源，故逐行平移搬运；``logger`` 与四个
-  ``update.py`` 私有依赖（``_announcement_step_result`` / ``_merge_indicator_steps`` /
-  ``classify_announcement`` / ``_ANNOUNCEMENT_DIVIDEND_CATEGORY``）经入参注入同一对象。
+- ``flow`` — ``_run_incremental_update_flow`` 的单次更新主流程编排。
+  ``report_step`` 的首次出现顺序由结构测试与 ``update_steps.STEP_ORDER`` 对拍,
+  进度回调与最佳努力落盘由 ``step_progress`` 承载。
+- ``step_progress`` — 步骤入册、回调与 running ``job_logs`` 持久化的内聚边界；
+  依赖窄 ``ProgressStore`` 协议而非巨型 updater，只有存储异常按原契约降级为日志。
 """

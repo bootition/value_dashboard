@@ -16,9 +16,11 @@
 
 ## 怎么切的
 
-没有切。`prices_step.py` 那种"选谁/怎么抓/怎么结算"的再切分在这里没有落点：这段代码
-本来就只有一层顺序编排，硬切成 3 个子函数只会把局部量的手工传递变成新的错误来源，而
-步骤顺序恰恰是最不能出错的东西。搬移是**纯机械变换**：
+首次搬移是纯机械变换；后续按职责解耦，而不是继续机械摘函数。现在
+`report_step` 的入册、原回调与 running `job_logs` 持久化由
+`step_progress.StepProgressReporter` 统一负责，编排不再理解详情 JSON 与 SQLite。
+真正的步骤序列仍留在这里，并用 `report_step = progress_reporter.record`
+保留可供 AST 核对的字面量调用点：
 
 * `self.` → `owner.`（同一个 `IncrementalUpdater` 实例，鸭子类型，不 import 它）；
 * 四个"只有一份实现"的依赖改成显式注入（见下）；
@@ -68,6 +70,7 @@ from app.core.update_parts.retry_tasks import (
     SUCCESS_WITH_RETRIES,
     retryable_failure_codes,
 )
+from app.core.update_parts.step_progress import StepProgressReporter
 from app.core.update_steps import STEP_NAMES, STEP_ORDER
 
 __all__ = [
@@ -185,68 +188,16 @@ def run_incremental_update_flow(
         "steps": {},
     }
 
-    def persist_step_progress(
-        name: str, step: dict[str, Any] | None = None, *, state: str = "finished",
-    ) -> None:
-        """把"跑到哪一步"落盘到 `job_logs` 的 running 行（崩溃可见性的唯一来源）。
-
-        背景（2026-11-25）：`job_logs` 原先只有"开始 running / 结束 update"两次
-        写库。更新子进程被**原生崩溃**打死时（实测 `business_overview` 的
-        DuckDB 内部 FATAL → 0xC0000409），行永远停在 `status='running'`、
-        `details_json` 里只有 `job_id/max_stocks` ——
-        ① 事后无从判断死在哪一步；② 下一轮只能靠"属主已死"把它结算成
-        `dead_update_lock_owner`，把**真因（写库崩溃）**误指成**症状（锁）**。
-
-        这里每步入册后回写一次紧凑摘要（只留 status/reason/success/failed 这类
-        小字段，绝不把整份 report 每步各写一遍）。定位方式是按 `details_json`
-        里的 `job_id` 匹配 running 行，**绝不动别的作业的行**；任何异常只记日志，
-        绝不阻断更新（监控只能观测，不许改变行为）。
-        """
-        sqlite = getattr(owner, "sqlite", None)
-        if sqlite is None:
-            return
-        updated_at = datetime.now(UTC).isoformat()
-        summary = {
-            key: {
-                field: value.get(field)
-                for field in ("status", "reason", "success", "failed", "skipped", "targeted")
-                if isinstance(value, dict) and field in value
-            }
-            for key, value in report["steps"].items()
-        }
-        try:
-            rows = sqlite.query(
-                "SELECT id, details_json FROM job_logs "
-                "WHERE job_type = 'incremental_update' AND status = 'running'"
-            )
-            for row in rows:
-                try:
-                    details = json.loads(row.get("details_json") or "{}")
-                except (json.JSONDecodeError, TypeError):
-                    continue
-                if not isinstance(details, dict) or details.get("job_id") != job_id:
-                    continue
-                details["current_step"] = name
-                details["current_step_state"] = state
-                details["progress_at"] = updated_at
-                details["steps"] = summary
-                sqlite.execute(
-                    "UPDATE job_logs SET details_json = ? WHERE id = ? AND status = 'running'",
-                    [json.dumps(details, ensure_ascii=False, default=str), row["id"]],
-                )
-        except Exception as error:  # noqa: BLE001 - 观测不许反噬更新
-            logger.warning("步骤进度回写 job_logs 失败（不影响更新）: %s", error)
-
-    def report_step(name: str, step: dict[str, Any]) -> dict[str, Any]:
-        # 步骤名必须登记在 update_steps.STEP_ORDER（更新步骤的唯一可读索引）；只告警不改行为。
-        if name not in STEP_NAMES:
-            logger.warning("步骤 %r 未登记在 app/core/update_steps.py::STEP_ORDER", name)
-        report["steps"][name] = step
-        if progress_cb is not None:
-            progress_cb(name, step)
-        # 每步结束立刻落盘一次：崩溃后"死在哪一步"必须查得到（见函数 docstring）。
-        persist_step_progress(name, step)
-        return step
+    progress_reporter = StepProgressReporter(
+        steps=report["steps"],
+        job_id=job_id,
+        store=getattr(owner, "sqlite", None),
+        registered_steps=STEP_NAMES,
+        progress_cb=progress_cb,
+        logger=logger,
+    )
+    # 保留字面量调用点：STEP_ORDER 的 AST 顺序护栏仍直接扫描真实编排。
+    report_step = progress_reporter.record
 
     def indicator_progress(info: dict[str, Any]) -> None:
         """把指标重算的细粒度进度转成状态页可展示的 live 进度。"""
@@ -812,7 +763,7 @@ def run_incremental_update_flow(
     #    （business_breakdown 索引 ↔ 堆失联，见 duckdb_store 模块注释）。
     #    因此**进入前**先落一次"begin"：崩溃后 `current_step` 必须指向它，
     #    否则现场只剩上一步的名字，等于又一次"无声"。
-    persist_step_progress("business_overview", state="started")
+    progress_reporter.persist("business_overview", state="started")
     report_step("business_overview", owner._refresh_business_overview(detail_cb=detail_cb))
 
     # 4. 国债曲线已提前到指标快照重算之前执行。
