@@ -8438,6 +8438,7 @@ _IMPORTED_SETATTR_LOCALS = frozenset({"setattr", "delattr"})
 _IMPORTED_MEMBER_BUDGET = 24
 _IMPORTED_MEMBER_DEPTH = 8
 _IMPORTED_MEMBER_VIOLATION = "canonical imported object/member is written"
+_MIXED_DATA = "container:mixed"
 
 
 class _ImportedMemberFacts:
@@ -9254,14 +9255,108 @@ def _imported_object_member_write(scope: _Scope) -> str | None:
                 return f"{ast.unparse(receiver)} (helper actual {ast.unparse(actual)})"
         return None
 
-    def _receiver_violation(receiver: ast.expr, node: ast.AST) -> str | None:
+    def _helper_call_bindings(
+        function: ast.FunctionDef | ast.AsyncFunctionDef,
+    ) -> list[dict[str, ast.expr]] | None:
+        mappings: list[dict[str, ast.expr]] = []
+        for call in ast.walk(scope.tree):
+            if not isinstance(call, ast.Call):
+                continue
+            if isinstance(call.func, ast.Name) and call.func.id == function.name:
+                skip_first = False
+            elif (
+                isinstance(call.func, ast.Attribute)
+                and call.func.attr == function.name
+            ):
+                skip_first = True
+            else:
+                continue
+            mapping = _call_argument_bindings(function, call, skip_first=skip_first)
+            if mapping is None:
+                return None
+            mappings.append(mapping)
+        return mappings
+
+    def _actual_is_data(expr: ast.expr) -> bool:
+        category = scoped_facts._value(
+            expr, scoped_facts._scope_key(expr), None, 0
+        )
+        if category is None or scoped_facts.flagged(category):
+            return False
+        if isinstance(expr, ast.Dict):
+            for value in expr.values:
+                if value is not None and not _actual_is_data(value):
+                    return False
+        elif isinstance(expr, (ast.List, ast.Tuple, ast.Set)):
+            for element in expr.elts:
+                if not _actual_is_data(element):
+                    return False
+        return True
+
+    def _param_slot_bounded(receiver: ast.expr, node: ast.AST) -> bool:
+        """helper 形参承载的容器 slot 写按真实 file-local 实参归因：全部实参为
+        plain/container data 才允许；无可归属 callsite 时保持既有 bounded 外部语义。"""
+        function = owner_of.get(id(node))
+        if function is None:
+            return False
+        params = parameter_names.get(id(function), set())
+        roots = {
+            item.id
+            for item in ast.walk(receiver)
+            if isinstance(item, ast.Name) and item.id in params
+        }
+        if not roots:
+            return False
+        mappings = _helper_call_bindings(function)
+        if mappings is None:
+            return False
+        if not mappings:
+            return True
+        for mapping in mappings:
+            for root in roots:
+                actual = mapping.get(root)
+                if actual is None or not _actual_is_data(actual):
+                    return False
+        return True
+
+    def _registry_owned(receiver: ast.expr) -> bool:
+        """sys.path/meta_path/modules 等 import-registry 成员由 F7 registry guard
+        单独负责；F8 不重复判定，也不把 canonical root bootstrap 误杀。"""
+        root = _attribute_root_name(receiver)
+        if root is None or facts.categories.get(root) != "module:sys":
+            return False
+        path = _identity_path(receiver)
+        if path is None:
+            return False
+        return any(
+            part in _IMPORT_REGISTRY_MEMBERS for part in path.split(".")[1:]
+        )
+
+    def _receiver_violation(
+        receiver: ast.expr,
+        node: ast.AST,
+        *,
+        slot: bool = False,
+        attribute_write: bool = False,
+    ) -> str | None:
         if facts.write_identity(facts.resolve(receiver)):
             return ast.unparse(receiver)
         found = _helper_param_identity(receiver, node)
         if found is not None:
             return found
+        if _registry_owned(receiver):
+            return None
         scoped = scoped_facts.category_of(receiver, node)
         if scoped is not None and scoped_facts.flagged(scoped):
+            # bounded：file-local 实参证明的 helper param slot；未知 bare receiver
+            # 的 mutator/slot 写按 caller-owned data；namespace attribute 写
+            # （m.Path = ... / setattr(unknown, ...)）不授权，必须 fail closed。
+            if (slot and _param_slot_bounded(receiver, node)) or (
+                isinstance(receiver, ast.Name)
+                and scoped.startswith("unknown:")
+                and ((isinstance(node, ast.Call) and not attribute_write) or slot)
+            ):
+                return None
             return f"{ast.unparse(receiver)} (local object/value source is {scoped})"
         return None
 
@@ -9292,7 +9387,7 @@ def _imported_object_member_write(scope: _Scope) -> str | None:
                             f"unknown value: {ast.unparse(item)}"
                         )
                     continue
-                found = _receiver_violation(item.value, node)
+                found = _receiver_violation(item.value, node, slot=True)
                 if found is not None:
                     return f"imported object entry is written: {found}"
         return None
@@ -9302,7 +9397,7 @@ def _imported_object_member_write(scope: _Scope) -> str | None:
         if isinstance(func, ast.Name) and func.id in facts.reflective_setters:
             if not call.args or any(isinstance(arg, ast.Starred) for arg in call.args):
                 return f"reflective setter shape is not audited: {ast.unparse(call)}"
-            found = _receiver_violation(call.args[0], call)
+            found = _receiver_violation(call.args[0], call, attribute_write=True)
             if found is not None:
                 return f"imported identity is rewritten via {func.id}(): {found}"
             return None
@@ -9363,6 +9458,15 @@ class _LocalObjectFacts:
         self.imported = imported
         self.parents = _parents(scope.tree)
         self._parent_scope: dict[object, object] = {}
+        self._scope_locals: dict[object, set[str]] = {}
+        self._global_names: dict[object, set[str]] = {}
+        self._nonlocal_names: dict[object, set[str]] = {}
+        self._local_imports: dict[object, dict[str, str]] = {}
+        self._module_names: set[str] = set()
+        self._method_receivers: dict[object, tuple[ast.ClassDef, str, bool]] = {}
+        self._dynamic_fields: set[str] = set()
+        self._decorated_fields: set[tuple[int, str]] = set()
+        self._call_match_active: set[int] = set()
         self._classes_by_id = {
             id(node): node for node in ast.walk(scope.tree) if isinstance(node, ast.ClassDef)
         }
@@ -9376,6 +9480,153 @@ class _LocalObjectFacts:
         self._pctx: _ProvenanceContext | None = None
         self._build()
 
+    def _own_scope_nodes(self, root: ast.AST):
+        """root 自身 scope 的节点（不下降嵌套 def/class/lambda 的 body）。"""
+        module_root = isinstance(root, ast.Module)
+        for node in ast.walk(root):
+            if node is root:
+                yield node
+                continue
+            current = self.parents.get(id(node))
+            while current is not None and not isinstance(
+                current,
+                (ast.FunctionDef, ast.AsyncFunctionDef, ast.Lambda, ast.ClassDef),
+            ):
+                current = self.parents.get(id(current))
+            if current is root or (module_root and current is None):
+                yield node
+
+    @staticmethod
+    def _target_names(target: ast.expr) -> set[str]:
+        return {item.id for item in ast.walk(target) if isinstance(item, ast.Name)}
+
+    @staticmethod
+    def _binding_names(target: ast.expr) -> set[str]:
+        """只把 Name/tuple/list/starred 解包目标算作 local binding；
+        h.field = ... / h[k] = ... 不绑定 h。"""
+        if isinstance(target, ast.Name):
+            return {target.id}
+        if isinstance(target, (ast.Tuple, ast.List)):
+            names: set[str] = set()
+            for item in target.elts:
+                names |= _LocalObjectFacts._binding_names(item)
+            return names
+        if isinstance(target, ast.Starred):
+            return _LocalObjectFacts._binding_names(target.value)
+        return set()
+
+    def _collect_scope_locals(self, root: ast.AST) -> set[str]:
+        names: set[str] = set()
+        if isinstance(root, (ast.FunctionDef, ast.AsyncFunctionDef, ast.Lambda)):
+            arguments = root.args
+            for argument in (
+                list(arguments.posonlyargs) + list(arguments.args) + list(arguments.kwonlyargs)
+            ):
+                names.add(argument.arg)
+            if arguments.vararg is not None:
+                names.add(arguments.vararg.arg)
+            if arguments.kwarg is not None:
+                names.add(arguments.kwarg.arg)
+        for node in self._own_scope_nodes(root):
+            if isinstance(node, (ast.Assign, ast.AnnAssign, ast.AugAssign)):
+                targets = node.targets if isinstance(node, ast.Assign) else [node.target]
+                for target in targets:
+                    names |= self._binding_names(target)
+            elif isinstance(node, (ast.For, ast.AsyncFor)):
+                names |= self._binding_names(node.target)
+            elif isinstance(node, (ast.With, ast.AsyncWith)):
+                for item in node.items:
+                    if item.optional_vars is not None:
+                        names |= self._binding_names(item.optional_vars)
+            elif isinstance(node, ast.ExceptHandler) and node.name is not None:
+                names.add(node.name)
+            elif isinstance(node, (ast.Import, ast.ImportFrom)):
+                for alias in node.names:
+                    names.add(alias.asname or alias.name.split(".", 1)[0])
+            elif isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef)):
+                names.add(node.name)
+            elif isinstance(node, ast.NamedExpr):
+                names |= self._binding_names(node.target)
+        return names
+
+    def _nearest_local_scope(self, scope_key: object, name: str) -> object | None:
+        key: object | None = self._parent_scope.get(scope_key)
+        seen: set[object] = set()
+        while key is not None and key not in seen:
+            seen.add(key)
+            if key[0] in ("f", "l"):
+                if name in self._global_names.get(key, ()):
+                    key = ("m", 0)
+                    continue
+                if name in self._nonlocal_names.get(key, ()):
+                    key = self._parent_scope.get(key)
+                    continue
+                if name in self._scope_locals.get(key, ()):
+                    return key
+            key = self._parent_scope.get(key)
+        return None
+
+    def _binding_scope_key(self, node: ast.AST, root: str) -> object:
+        key = self._scope_key(node)
+        if key[0] in ("f", "l"):
+            if root in self._global_names.get(key, ()):
+                return ("m", 0)
+            if root in self._nonlocal_names.get(key, ()):
+                target = self._nearest_local_scope(key, root)
+                return target if target is not None else ("z", id(key))
+            return key
+        if key[0] == "c" and root in self._global_names.get(key, ()):
+            return ("m", 0)
+        return key
+
+    @staticmethod
+    def _namespace_base(expr: ast.expr) -> bool:
+        if (
+            isinstance(expr, ast.Call)
+            and isinstance(expr.func, ast.Name)
+            and expr.func.id == "vars"
+            and len(expr.args) == 1
+        ):
+            return True
+        return isinstance(expr, ast.Attribute) and expr.attr == "__dict__"
+
+    def _collect_dynamic_fields(self) -> set[str]:
+        """vars(obj)/obj.__dict__/setattr 的 literal-key 写是未知 namespace 来源：
+        同名 class/instance field 之后再被 deep 访问必须 fail closed（taint）。"""
+        names: set[str] = set()
+        setters = set(self.imported.reflective_setters)
+        for node in ast.walk(self.tree):
+            if isinstance(node, ast.Call):
+                func = node.func
+                if (
+                    isinstance(func, ast.Name)
+                    and func.id in setters
+                    and len(node.args) >= 2
+                    and isinstance(node.args[1], ast.Constant)
+                    and isinstance(node.args[1].value, str)
+                ):
+                    names.add(node.args[1].value)
+                continue
+            if isinstance(node, ast.Assign):
+                targets = list(node.targets)
+            elif isinstance(node, (ast.AnnAssign, ast.AugAssign)):
+                targets = [node.target]
+            elif isinstance(node, ast.Delete):
+                targets = list(node.targets)
+            else:
+                continue
+            for target in targets:
+                if not isinstance(target, ast.Subscript):
+                    continue
+                key = target.slice
+                if (
+                    isinstance(key, ast.Constant)
+                    and isinstance(key.value, str)
+                    and self._namespace_base(target.value)
+                ):
+                    names.add(key.value)
+        return names
+
     # -- scope/AST identity --------------------------------------------------
     def _scope_key(self, node: ast.AST) -> object:
         current = self.parents.get(id(node))
@@ -9387,16 +9638,95 @@ class _LocalObjectFacts:
             current = self.parents.get(id(current))
         return ("m", 0)
 
-    def _lookup_class(self, scope_key: object, name: str) -> ast.ClassDef | None:
-        """按词法 scope 链查 file-local class；同名 ambiguous 即 None（不跨 scope 串）。"""
+    def _enclosing_scope_key(self, node: ast.AST) -> object:
+        """真实 Python lexical 父 scope：函数/类的作用域父链跳过 class body。"""
+        current = self.parents.get(id(node))
+        while current is not None:
+            if isinstance(current, (ast.FunctionDef, ast.AsyncFunctionDef)):
+                return ("f", id(current))
+            if isinstance(current, ast.Lambda):
+                return ("l", id(current))
+            current = self.parents.get(id(current))
+        return ("m", 0)
+
+    def _class_at(self, key: object, name: str) -> str | None:
+        klass = self.classes.get((key, name))
+        if klass is None:
+            return None
+        return f"class:{id(klass)}"
+
+    def _lexical_name(self, scope_key: object, name: str) -> str | None:
+        """按真实 Python binding 规则解析 Name：local 遮蔽 outer，global/nonlocal
+        跳转，method 不闭包 class body；无法证明的 local（param/for/comprehension）
+        一律 unknown，不借用外层同名 class/变量。"""
         key: object | None = scope_key
         seen: set[object] = set()
         while key is not None and key not in seen:
             seen.add(key)
-            if (key, name) in self.classes:
-                return self.classes[(key, name)]
-            key = self._parent_scope.get(key)
+            kind = key[0]
+            if kind in ("f", "l"):
+                if name in self._global_names.get(key, ()):
+                    key = ("m", 0)
+                    continue
+                if name in self._nonlocal_names.get(key, ()):
+                    target = self._nearest_local_scope(key, name)
+                    if target is None:
+                        return None
+                    key = target
+                    continue
+                receiver = self._method_receivers.get(key)
+                if receiver is not None and receiver[1] == name:
+                    klass, _receiver_name, is_class = receiver
+                    return f"class:{id(klass)}" if is_class else f"object:{id(klass)}:self"
+                local_import = self._local_imports.get(key, {}).get(name)
+                if local_import is not None:
+                    category = self.imported.categories.get(name)
+                    if category is not None:
+                        return category
+                category = self._class_at(key, name)
+                if category is not None:
+                    return category
+                if name in self._scope_locals.get(key, ()):
+                    return None
+                key = self._parent_scope.get(key)
+                continue
+            if kind == "c":
+                category = self._class_at(key, name)
+                if category is not None:
+                    return category
+                local_import = self._local_imports.get(key, {}).get(name)
+                if local_import is not None:
+                    category = self.imported.categories.get(name)
+                    if category is not None:
+                        return category
+                if name in self._scope_locals.get(key, ()):
+                    return None
+                key = self._parent_scope.get(key)
+                continue
+            if kind == "m":
+                category = self.imported.categories.get(name)
+                if category is not None:
+                    return category
+                return self._class_at(("m", 0), name)
+            return None
         return None
+
+    def _comprehension_shadows(self, expr: ast.expr, name: str) -> bool:
+        """comprehension/lambda target 是独立 binding；不得隐式归一成外层来源。"""
+        current = self.parents.get(id(expr))
+        while current is not None:
+            if isinstance(
+                current, (ast.ListComp, ast.SetComp, ast.DictComp, ast.GeneratorExp)
+            ):
+                for generator in current.generators:
+                    if name in self._target_names(generator.target):
+                        return True
+            if isinstance(
+                current, (ast.FunctionDef, ast.AsyncFunctionDef, ast.Lambda)
+            ):
+                return False
+            current = self.parents.get(id(current))
+        return False
 
     @staticmethod
     def _decorators(function: ast.AST) -> set[str]:
@@ -9410,16 +9740,69 @@ class _LocalObjectFacts:
 
     def _build(self) -> None:
         tree = self.tree
-        for node in ast.walk(tree):
+        scope_nodes = [
+            node
+            for node in ast.walk(tree)
+            if isinstance(
+                node, (ast.FunctionDef, ast.AsyncFunctionDef, ast.Lambda, ast.ClassDef)
+            )
+        ]
+
+        def own_key(node: ast.AST) -> object:
             if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef)):
-                self._parent_scope[("f", id(node))] = self._scope_key(node)
-            elif isinstance(node, ast.ClassDef):
-                self._parent_scope[("c", id(node))] = self._scope_key(node)
+                return ("f", id(node))
+            if isinstance(node, ast.Lambda):
+                return ("l", id(node))
+            return ("c", id(node))
+
+        for node in scope_nodes:
+            key = own_key(node)
+            self._parent_scope[key] = self._enclosing_scope_key(node)
+            self._scope_locals[key] = self._collect_scope_locals(node)
+            for item in self._own_scope_nodes(node):
+                if isinstance(item, (ast.Global, ast.Nonlocal)):
+                    target = (
+                        self._global_names
+                        if isinstance(item, ast.Global)
+                        else self._nonlocal_names
+                    )
+                    target.setdefault(key, set()).update(item.names)
+                elif isinstance(item, (ast.Import, ast.ImportFrom)):
+                    for alias in item.names:
+                        local = alias.asname or alias.name.split(".", 1)[0]
+                        self._local_imports.setdefault(key, {})[local] = alias.name
+        self._module_names = self._collect_scope_locals(tree)
+        self._module_names |= {
+            node.name
+            for node in tree.body
+            if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef))
+        }
+        for node in scope_nodes:
+            if not isinstance(node, ast.ClassDef):
+                continue
+            for item in node.body:
+                if not isinstance(item, (ast.FunctionDef, ast.AsyncFunctionDef)):
+                    continue
+                positional = item.args.posonlyargs + item.args.args
+                if not positional:
+                    continue
+                decorators = self._decorators(item)
+                if "staticmethod" in decorators:
+                    continue
+                self._method_receivers[("f", id(item))] = (
+                    node,
+                    positional[0].arg,
+                    "classmethod" in decorators,
+                )
         for node in ast.walk(tree):
             for target, source in _provenance_pairs(node):
                 path = _identity_path(target)
-                if path is not None:
-                    self.bindings.setdefault((self._scope_key(node), path), []).append(source)
+                if path is None:
+                    continue
+                root = path.split(".", 1)[0].split("[", 1)[0]
+                self.bindings.setdefault(
+                    (self._binding_scope_key(node, root), path), []
+                ).append(source)
         defined_functions = {
             (self._scope_key(node), node.name)
             for node in ast.walk(tree)
@@ -9463,21 +9846,15 @@ class _LocalObjectFacts:
                 elif isinstance(member, (ast.FunctionDef, ast.AsyncFunctionDef)):
                     self._index_method_fields(klass, member)
 
-    def _index_method_fields(
-        self, klass: ast.ClassDef, method: ast.FunctionDef | ast.AsyncFunctionDef
-    ) -> None:
-        positional = method.args.posonlyargs + method.args.args
-        decorators = self._decorators(method)
-        if not positional or "staticmethod" in decorators:
-            return
-        receiver = positional[0].arg
-        bucket = self.class_fields if "classmethod" in decorators else self.instance_fields
+    def _method_assigned_fields(
+        self, method: ast.FunctionDef | ast.AsyncFunctionDef, receiver: str
+    ) -> list[tuple[ast.Attribute, ast.expr]]:
+        pairs: list[tuple[ast.Attribute, ast.expr]] = []
         for node in _provenance_own_nodes(method):
-            pairs: list[tuple[ast.expr, ast.expr]] = []
             if isinstance(node, ast.Assign):
-                pairs = [(target, node.value) for target in node.targets]
+                candidates = [(target, node.value) for target in node.targets]
             elif isinstance(node, ast.AnnAssign) and node.value is not None:
-                pairs = [(node.target, node.value)]
+                candidates = [(node.target, node.value)]
             elif (
                 isinstance(node, ast.Expr)
                 and isinstance(node.value, ast.Call)
@@ -9489,7 +9866,7 @@ class _LocalObjectFacts:
                 and isinstance(node.value.args[1], ast.Constant)
                 and isinstance(node.value.args[1].value, str)
             ):
-                pairs = [
+                candidates = [
                     (
                         ast.Attribute(
                             value=ast.Name(id=receiver, ctx=ast.Load()),
@@ -9499,13 +9876,35 @@ class _LocalObjectFacts:
                         node.value.args[2],
                     )
                 ]
-            for target, source in pairs:
+            else:
+                continue
+            for target, source in candidates:
                 if (
                     isinstance(target, ast.Attribute)
                     and isinstance(target.value, ast.Name)
                     and target.value.id == receiver
                 ):
-                    bucket.setdefault((id(klass), target.attr), []).append((method, source))
+                    pairs.append((target, source))
+        return pairs
+
+    def _index_method_fields(
+        self, klass: ast.ClassDef, method: ast.FunctionDef | ast.AsyncFunctionDef
+    ) -> None:
+        positional = method.args.posonlyargs + method.args.args
+        decorators = self._decorators(method)
+        if not positional or "staticmethod" in decorators:
+            return
+        receiver = positional[0].arg
+        if decorators - {"classmethod", "staticmethod"}:
+            # property/descriptor/任意装饰器改变 attribute 语义：method 名与被赋值
+            # 字段都按 unknown field 处理，不能当 data attribute 授权。
+            self._decorated_fields.add((id(klass), method.name))
+            for target, _source in self._method_assigned_fields(method, receiver):
+                self._decorated_fields.add((id(klass), target.attr))
+            return
+        bucket = self.class_fields if "classmethod" in decorators else self.instance_fields
+        for target, source in self._method_assigned_fields(method, receiver):
+            bucket.setdefault((id(klass), target.attr), []).append((method, source))
 
     # -- value source resolution --------------------------------------------
     def _plain_context(self) -> _ProvenanceContext:
@@ -9528,11 +9927,15 @@ class _LocalObjectFacts:
         return _provenance_plain(expr, self._plain_context(), self._plain_env(env))
 
     def flagged(self, category: str) -> bool:
-        """deep member 写必须拒绝的来源类别；local object/plain/container/copy 例外。"""
-        return not category.startswith(
-            ("object:", "class:", "plain:", "container:", "copy:", "unknown:expr")
-        )
+        """authority chain 上任何非 caller-owned/非已证 data 来源都必须拒绝。
 
+        unknown:expr/field/container/object、unknown env/ns、unsupported ctor/return/
+        reflection 全部 fail closed；仅 caller-owned object/class 与已证 plain/
+        container/copy data 可以继续按 field/element 归因。
+        """
+        return not category.startswith(
+            ("plain:", "container:", "object:", "class:", "copy:")
+        )
     def category_of(self, expr: ast.expr, node: ast.AST) -> str | None:
         return self._value(expr, self._scope_key(node), None, 0)
 
@@ -9563,30 +9966,78 @@ class _LocalObjectFacts:
         env: dict[str, tuple[str, object]] | None,
         depth: int,
     ) -> str | None:
-        values = self.bindings.get((scope_key, path))
+        root = path.split(".", 1)[0].split("[", 1)[0]
+        key: object | None = scope_key
+        seen: set[object] = set()
+        while key is not None and key not in seen:
+            seen.add(key)
+            kind = key[0]
+            if kind in ("f", "l"):
+                if root in self._global_names.get(key, ()):
+                    key = ("m", 0)
+                    continue
+                if root in self._nonlocal_names.get(key, ()):
+                    target = self._nearest_local_scope(key, root)
+                    if target is None:
+                        return None
+                    key = target
+                    continue
+                found = self._binding_in(key, path, env, depth)
+                if found is not None:
+                    return found
+                if root in self._scope_locals.get(key, ()):
+                    return None
+                key = self._parent_scope.get(key)
+                continue
+            if kind == "c":
+                found = self._binding_in(key, path, env, depth)
+                if found is not None:
+                    return found
+                if root in self._scope_locals.get(key, ()):
+                    return None
+                key = self._parent_scope.get(key)
+                continue
+            if kind == "m":
+                return self._binding_in(key, path, env, depth)
+            return None
+        return None
+
+    def _binding_in(
+        self,
+        key: object,
+        path: str,
+        env: dict[str, tuple[str, object]] | None,
+        depth: int,
+    ) -> str | None:
+        values = self.bindings.get((key, path))
         if not values:
             return None
-        return self._combine([self._value(value, scope_key, env, depth + 1) for value in values])
+        return self._combine(
+            [self._value(value, key, env, depth + 1) for value in values]
+        )
+
+    @staticmethod
+    def _unsafe_category(category: str) -> bool:
+        return not category.startswith(
+            ("plain:", "container:", "copy:", "object:", "class:", _MIXED_DATA)
+        )
 
     def _combine(self, categories: list[str | None]) -> str | None:
+        """多来源 union：任一 imported/member/ns/unknown 即 unsafe（不能 first-wins）。"""
         present = [category for category in categories if category is not None]
         if not present:
             return None
-        identity = [
-            category
-            for category in present
-            if category.startswith(("module:", "member:", "ns:", "env"))
-            or category.startswith(
-                ("unknown:field", "unknown:env", "unknown:container", "unknown:object")
-            )
-        ]
-        if identity:
-            return identity[0]
+        for category in present:
+            if self._unsafe_category(category):
+                return category
         first = present[0]
         if all(category == first for category in present):
             return first
-        if all(category.startswith(("plain:", "container:", "copy:")) for category in present):
-            return "plain:data"
+        if all(
+            category.startswith(("plain:", "container:", "copy:"))
+            for category in present
+        ):
+            return _MIXED_DATA
         return "unknown:expr"
 
     def _resolve_expr(
@@ -9605,13 +10056,12 @@ class _LocalObjectFacts:
                 if kind in {"object", "class"}:
                     return str(payload)
                 return "unknown:env"
+            if self._comprehension_shadows(expr, expr.id):
+                return None
             bound = self._binding_value(scope_key, expr.id, env, depth)
             if bound is not None:
                 return bound
-            klass = self._lookup_class(scope_key, expr.id)
-            if klass is not None:
-                return f"class:{id(klass)}"
-            return self.imported.categories.get(expr.id)
+            return self._lexical_name(scope_key, expr.id)
         if isinstance(expr, ast.Attribute):
             path = _identity_path(expr)
             if path is not None:
@@ -9702,6 +10152,8 @@ class _LocalObjectFacts:
             return self._combine(
                 [self._value(item, scope_key, env, depth + 1) for item in expr.values]
             )
+        if isinstance(expr, ast.NamedExpr):
+            return self._resolve_expr(expr.value, scope_key, env, depth + 1)
         return None
 
     def _class_of(self, category: str) -> ast.ClassDef | None:
@@ -9712,66 +10164,76 @@ class _LocalObjectFacts:
         return self._classes_by_id.get(raw)
 
     def _attribute(self, base: str, attr: str, depth: int) -> str | None:
-        if base.startswith(("plain:", "container:")):
+        if base.startswith("plain:"):
             return "plain:data"
+        if base.startswith("container:"):
+            return "unknown:field"
         if base.startswith("object:"):
             return self._object_attribute(base, attr, depth)
         if base.startswith("class:"):
             return self._class_attribute(base, attr, depth)
         if base.startswith(("unknown:", "copy:")):
-            return None
+            return "unknown:field"
         return self.imported._attribute_of(base, attr)
 
-    def _object_attribute(self, category: str, attr: str, depth: int) -> str | None:
+    @staticmethod
+    def _class_raw(category: str) -> int | None:
         try:
-            raw = int(category.split(":")[1])
+            return int(category.split(":")[1])
         except (IndexError, ValueError):
             return None
+
+    def _object_attribute(self, category: str, attr: str, depth: int) -> str | None:
+        raw = self._class_raw(category)
         klass = self._classes_by_id.get(raw)
-        sources = self.instance_fields.get((raw, attr))
+        if klass is None or raw is None:
+            return "unknown:field"
+        if (raw, attr) in self._decorated_fields or attr in self._dynamic_fields:
+            return "unknown:field"
+        sources = list(self.instance_fields.get((raw, attr), [])) + list(
+            self.class_fields.get((raw, attr), [])
+        )
         if not sources:
-            sources = self.class_fields.get((raw, attr))
-        if klass is None or not sources:
             return "unknown:field"
         categories = [
-            self._field_value(klass, owner, source, category, depth + 1)
+            self._field_value(klass, owner, source, depth + 1)
             for owner, source in sources
         ]
         return self._combine_field(categories)
 
     def _class_attribute(self, category: str, attr: str, depth: int) -> str | None:
-        try:
-            raw = int(category.split(":")[1])
-        except (IndexError, ValueError):
-            return None
+        raw = self._class_raw(category)
         klass = self._classes_by_id.get(raw)
-        sources = self.class_fields.get((raw, attr))
-        if klass is None or not sources:
+        if klass is None or raw is None:
+            return "unknown:field"
+        if (raw, attr) in self._decorated_fields or attr in self._dynamic_fields:
+            return "unknown:field"
+        sources = list(self.class_fields.get((raw, attr), []))
+        if not sources:
             return "unknown:field"
         categories = [
-            self._field_value(klass, owner, source, None, depth + 1)
+            self._field_value(klass, owner, source, depth + 1)
             for owner, source in sources
         ]
         return self._combine_field(categories)
 
     def _combine_field(self, categories: list[str | None]) -> str | None:
+        """字段来源取全部候选 union：任一 imported/member/ns/unknown 即 unsafe；
+        plain/container/copy 只有在全部同源时才可作为稳定 data/selector 来源。"""
         present = [category for category in categories if category is not None]
         if not present:
             return "unknown:field"
-        identity = [
-            category
+        for category in present:
+            if self._unsafe_category(category):
+                return category
+        first = present[0]
+        if all(category == first for category in present):
+            return first
+        if all(
+            category.startswith(("plain:", "container:", "copy:"))
             for category in present
-            if self.imported.write_identity(category) and not category.startswith("copy:")
-        ]
-        if identity:
-            return identity[0]
-        if all(category.startswith(("plain:", "container:")) for category in present):
-            return "plain:data"
-        if all(category.startswith(("object:", "class:")) for category in present):
-            first = present[0]
-            if all(category == first for category in present):
-                return first
-            return "unknown:expr"
+        ):
+            return _MIXED_DATA
         return "unknown:field"
 
     def _field_value(
@@ -9779,117 +10241,138 @@ class _LocalObjectFacts:
         klass: ast.ClassDef,
         owner: ast.AST,
         source: ast.expr,
-        object_category: str | None,
         depth: int,
     ) -> str | None:
+        if depth > 12:
+            return "unknown:field"
         if isinstance(owner, ast.ClassDef):
             return self._value(source, ("c", id(klass)), None, depth + 1, field=True)
         if not isinstance(owner, (ast.FunctionDef, ast.AsyncFunctionDef)):
             return "unknown:field"
-        env = self._method_env(klass, owner, object_category, depth + 1)
-        if env is None:
+        envs = self._method_envs(klass, owner)
+        if not envs:
             return "unknown:field"
-        return self._value(source, ("f", id(owner)), env, depth + 1, field=True)
+        # 每个真实调用/构造候选都要纳入 union：任一候选 imported/unknown 即 unsafe。
+        categories = [
+            self._value(source, ("f", id(owner)), env, depth + 1, field=True)
+            for env in envs
+        ]
+        return self._combine_field(categories)
 
-    def _method_env(
+    def _method_envs(
         self,
         klass: ast.ClassDef,
         method: ast.FunctionDef | ast.AsyncFunctionDef,
-        object_category: str | None,
-        depth: int,
-    ) -> dict[str, tuple[str, object]] | None:
-        if depth > 10:
-            return None
+    ) -> list[dict[str, tuple[str, object]]]:
         positional = method.args.posonlyargs + method.args.args
         if not positional:
-            return None
+            return []
         receiver = positional[0].arg
         decorators = self._decorators(method)
-        if "classmethod" in decorators:
-            return {receiver: ("class", f"class:{id(klass)}")}
-        env: dict[str, tuple[str, object]] = {
-            receiver: ("object", object_category)
-            if object_category is not None
-            else ("unknown", None)
-        }
+        if "staticmethod" in decorators:
+            return []
         params = [argument.arg for argument in positional[1:]] + [
             argument.arg for argument in method.args.kwonlyargs
         ]
-        if method.args.vararg is not None or method.args.kwarg is not None:
-            for name in params:
-                env[name] = ("unknown", None)
-            return env
-        if object_category is None:
-            for name in params:
-                env[name] = ("unknown", None)
-            return env
-        if method.name == "__init__":
-            record = self.objects.get(object_category)
-            call = record[1] if record is not None else None
-            mapping = (
-                _call_argument_bindings(method, call, skip_first=True)
-                if call is not None
-                else None
-            )
-            if mapping is None:
-                for name in params:
-                    env[name] = ("unknown", None)
-            else:
-                for name in params:
-                    actual = mapping.get(name)
-                    env[name] = ("expr", actual) if actual is not None else ("unknown", None)
-            return env
-        calls: list[dict[str, ast.expr | None]] = []
-        for call in ast.walk(self.tree):
-            if not (
-                isinstance(call, ast.Call)
+        base_env: dict[str, tuple[str, object]] = {}
+        if "classmethod" in decorators:
+            base_env[receiver] = ("class", f"class:{id(klass)}")
+            calls = [
+                call
+                for call in ast.walk(self.tree)
+                if isinstance(call, ast.Call)
                 and isinstance(call.func, ast.Attribute)
                 and call.func.attr == method.name
-            ):
-                continue
-            receiver_category = self._value(call.func.value, self._scope_key(call), None, 0)
-            if receiver_category != object_category:
-                continue
-            mapping = _call_argument_bindings(method, call, skip_first=True)
-            if mapping is not None:
-                calls.append(mapping)
-        if not calls:
+                and self._call_callee_matches(call.func.value, klass)
+            ]
+        elif method.name == "__init__":
+            base_env[receiver] = ("object", f"object:{id(klass)}:self")
+            calls = [
+                call
+                for call in ast.walk(self.tree)
+                if isinstance(call, ast.Call)
+                and self._call_callee_matches(call.func, klass)
+            ]
+        else:
+            base_env[receiver] = ("object", f"object:{id(klass)}:self")
+            calls = [
+                call
+                for call in ast.walk(self.tree)
+                if isinstance(call, ast.Call)
+                and isinstance(call.func, ast.Attribute)
+                and call.func.attr == method.name
+                and self._call_receiver_matches(call.func.value, klass)
+            ]
+        if method.args.vararg is not None or method.args.kwarg is not None:
+            env = dict(base_env)
             for name in params:
                 env[name] = ("unknown", None)
-            return env
-        for name in params:
-            actuals = [mapping.get(name) for mapping in calls]
-            first = actuals[0]
-            same = all(
-                (first is None and item is None)
-                or (
-                    first is not None
-                    and item is not None
-                    and ast.dump(first) == ast.dump(item)
-                )
-                for item in actuals
+            return [env]
+        envs: list[dict[str, tuple[str, object]]] = []
+        for call in calls:
+            env = dict(base_env)
+            mapping = _call_argument_bindings(method, call, skip_first=True)
+            for name in params:
+                actual = mapping.get(name) if mapping is not None else None
+                env[name] = ("expr", actual) if actual is not None else ("unknown", None)
+            envs.append(env)
+        if not envs:
+            env = dict(base_env)
+            for name in params:
+                env[name] = ("unknown", None)
+            envs.append(env)
+        return envs
+
+    def _call_callee_matches(self, callee: ast.expr, klass: ast.ClassDef) -> bool:
+        if not isinstance(callee, ast.Name):
+            return False
+        return self._class_identity_of(callee, klass)
+
+    def _call_receiver_matches(self, receiver: ast.expr, klass: ast.ClassDef) -> bool:
+        if not isinstance(
+            receiver, (ast.Name, ast.Attribute, ast.Subscript, ast.Call)
+        ):
+            return False
+        if id(receiver) in self._call_match_active:
+            return False
+        self._call_match_active.add(id(receiver))
+        try:
+            category = self._resolve_expr(
+                receiver, self._scope_key(receiver), None, 0
             )
-            env[name] = ("expr", first) if same and first is not None else ("unknown", None)
-        return env
+        finally:
+            self._call_match_active.discard(id(receiver))
+        return isinstance(category, str) and category.startswith(f"object:{id(klass)}:")
+
+    def _class_identity_of(self, expr: ast.expr, klass: ast.ClassDef) -> bool:
+        if id(expr) in self._call_match_active:
+            return False
+        self._call_match_active.add(id(expr))
+        try:
+            category = self._resolve_expr(expr, self._scope_key(expr), None, 0)
+        finally:
+            self._call_match_active.discard(id(expr))
+        return category == f"class:{id(klass)}"
 
     def _select(self, base: str, key: ast.expr, depth: int) -> str | None:
         if base.startswith("container:"):
             try:
                 raw = int(base.split(":", 1)[1])
             except ValueError:
-                return None
+                return "unknown:field"
             container = self._containers.get(raw)
             if container is None:
-                return None
+                return "unknown:field"
             element, env, scope_key = container
             return self._element(element, key, env, scope_key, depth + 1)
-        if base.startswith(("plain:", "copy:")):
+        if base.startswith("plain:"):
             return "plain:data"
-        if base.startswith(("object:", "class:")):
+        if base.startswith(("object:", "class:", "copy:", "unknown:")):
             return "unknown:field"
-        if base.startswith("unknown:"):
-            return None
-        return self.imported._selection(base, key, depth + 1)
+        category = self.imported._selection(base, key, depth + 1)
+        if category is not None and category.startswith("unknown:"):
+            return "unknown:field"
+        return category
 
     def _element(
         self,
@@ -9929,10 +10412,18 @@ class _LocalObjectFacts:
         if klass.decorator_list or klass.keywords or klass.bases:
             nominal = False
         if nominal:
+            blocked = {
+                "__new__",
+                "__getattribute__",
+                "__getattr__",
+                "__setattr__",
+                "__delattr__",
+                "__init_subclass__",
+            }
             for member in klass.body:
                 if (
                     isinstance(member, (ast.FunctionDef, ast.AsyncFunctionDef))
-                    and member.name == "__new__"
+                    and member.name in blocked
                 ):
                     nominal = False
                     break
@@ -9941,7 +10432,7 @@ class _LocalObjectFacts:
                         member.targets if isinstance(member, ast.Assign) else [member.target]
                     )
                     if member.value is not None and any(
-                        isinstance(target, ast.Name) and target.id == "__new__"
+                        isinstance(target, ast.Name) and target.id in blocked
                         for target in targets
                     ):
                         nominal = False

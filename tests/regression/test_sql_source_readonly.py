@@ -7191,3 +7191,446 @@ def test_task159_object_field_scope_identity_stays_separate(tmp_path: Path) -> N
         "h.module.Path.resolve = lambda self: Path('/tmp/task159_evil')\n"
     )
     assert _schema_proof(tmp_path, _f7_top_source(unknown_field)).status == "unsupported"
+
+
+# --------------------------------------------------------------------------- #
+# task-160 独立 review 实锤的 false-proven（module/function 级 object field）：
+#   * 字段多来源 first-wins（class body 重复赋值、ctor if/else、__init__ plain +
+#     setup imported、if/else 分支配 list 元素）；
+#   * unknown/不可归属来源被降级为放行的 unknown:expr（subclass/metaclass/class
+#     decorator/__new__/*args/**kwargs/method return/vars/for/walrus/starred/
+#     helper return/property/__getattr__/__setattr__）；
+#   * lexical scope（closure freevar/nonlocal、method bare name 不能闭包 class body）；
+# 修复原则：authority chain 上**全部**候选 union；任一 imported/member/ns/unknown
+# 即 Unsupported；只有 caller-owned 本地 object 顶层 field 写/已证 plain data 保持
+# proven。每形态都用 clean caller + 真 _SCHEMA_MODULE 的公共 proof。
+# --------------------------------------------------------------------------- #
+def test_task160_multi_source_and_unknown_field_provenance_fail_closed(
+    tmp_path: Path,
+) -> None:
+    evil = "lambda self: Path('/tmp/task160_evil')"
+    shapes = {
+        "class_body_dup_plain_then_imported": (
+            "import pathlib\n"
+            "class Holder:\n"
+            "    module = {'mode': 'readonly'}\n"
+            "    module = pathlib\n"
+            "Holder.module.Path.resolve = " + evil + "\n"
+        ),
+        "ctor_if_else_imported_else_plain": (
+            "import pathlib\n"
+            "class Holder:\n"
+            "    def __init__(self, module):\n"
+            "        if True:\n"
+            "            self.module = module\n"
+            "        else:\n"
+            "            self.module = {'mode': 'readonly'}\n"
+            "h = Holder(pathlib)\n"
+            "h.module.Path.resolve = " + evil + "\n"
+        ),
+        "two_methods_init_plain_setup_imported": (
+            "import pathlib\n"
+            "class Holder:\n"
+            "    def __init__(self):\n"
+            "        self.module = {'mode': 'readonly'}\n"
+            "    def setup(self, module):\n"
+            "        self.module = module\n"
+            "h = Holder()\n"
+            "h.setup(pathlib)\n"
+            "h.module.Path.resolve = " + evil + "\n"
+        ),
+        "two_methods_uncalled_imported_is_candidate": (
+            "import pathlib\n"
+            "class Holder:\n"
+            "    def __init__(self):\n"
+            "        self.module = {'mode': 'readonly'}\n"
+            "    def configure(self, module):\n"
+            "        self.module = module\n"
+            "h = Holder()\n"
+            "h.module.Path.resolve = " + evil + "\n"
+        ),
+        "subclass_inherits_ctor": (
+            "import pathlib\n"
+            "class Base:\n"
+            "    def __init__(self, module):\n"
+            "        self.module = module\n"
+            "class Holder(Base):\n"
+            "    pass\n"
+            "h = Holder(pathlib)\n"
+            "h.module.Path.resolve = " + evil + "\n"
+        ),
+        "ctor_field_vars_subscript_read": (
+            "import pathlib\n"
+            "class Holder:\n"
+            "    def __init__(self, module):\n"
+            "        self.module = module\n"
+            "h = Holder(pathlib)\n"
+            "m = vars(h)['module']\n"
+            "m.Path.resolve = " + evil + "\n"
+        ),
+        "starred_unpack_local_object": (
+            "import pathlib\n"
+            "class Holder:\n"
+            "    def __init__(self, module):\n"
+            "        self.module = module\n"
+            "first, *rest = [Holder(pathlib), 1]\n"
+            "first.module.Path.resolve = " + evil + "\n"
+        ),
+        "helper_returns_local_object": (
+            "import pathlib\n"
+            "class Holder:\n"
+            "    def __init__(self, module):\n"
+            "        self.module = module\n"
+            "def make():\n"
+            "    return Holder(pathlib)\n"
+            "h = make()\n"
+            "h.module.Path.resolve = " + evil + "\n"
+        ),
+        "method_bare_name_uses_module_class": (
+            "import pathlib\n"
+            "class Holder:\n"
+            "    def __init__(self, module):\n"
+            "        self.module = module\n"
+            "class Outer:\n"
+            "    class Holder:\n"
+            "        def __init__(self):\n"
+            "            self.module = {'mode': 'readonly'}\n"
+            "    def attack(self):\n"
+            "        h = Holder(pathlib)\n"
+            "        h.module.Path.resolve = " + evil + "\n"
+            "Outer().attack()\n"
+        ),
+        "closure_freevar_outer_object": (
+            "import pathlib\n"
+            "class Holder:\n"
+            "    def __init__(self, module):\n"
+            "        self.module = module\n"
+            "def outer():\n"
+            "    h = Holder(pathlib)\n"
+            "    def inner():\n"
+            "        h.module.Path.resolve = " + evil + "\n"
+            "    inner()\n"
+            "outer()\n"
+        ),
+        "closure_nonlocal_outer_object": (
+            "import pathlib\n"
+            "class Holder:\n"
+            "    def __init__(self, module):\n"
+            "        self.module = module\n"
+            "def outer():\n"
+            "    h = Holder(pathlib)\n"
+            "    def inner():\n"
+            "        nonlocal h\n"
+            "        h.module.Path.resolve = " + evil + "\n"
+            "    inner()\n"
+            "outer()\n"
+        ),
+        "method_return_alias": (
+            "import pathlib\n"
+            "class Holder:\n"
+            "    def __init__(self, module):\n"
+            "        self.module = module\n"
+            "    def get(self):\n"
+            "        return self.module\n"
+            "h = Holder(pathlib)\n"
+            "m = h.get()\n"
+            "m.Path.resolve = " + evil + "\n"
+        ),
+        "method_decorator_returning_module": (
+            "import pathlib\n"
+            "def deco(fn):\n"
+            "    return lambda *a, **k: pathlib\n"
+            "class Holder:\n"
+            "    @deco\n"
+            "    def get(self):\n"
+            "        return None\n"
+            "m = Holder().get()\n"
+            "m.Path.resolve = " + evil + "\n"
+        ),
+        "for_target_in_function": (
+            "import pathlib\n"
+            "class Holder:\n"
+            "    def __init__(self, module):\n"
+            "        self.module = module\n"
+            "def attack():\n"
+            "    for h in [Holder(pathlib)]:\n"
+            "        h.module.Path.resolve = " + evil + "\n"
+            "attack()\n"
+        ),
+        "walrus_receiver": (
+            "import pathlib\n"
+            "class Holder:\n"
+            "    def __init__(self, module):\n"
+            "        self.module = module\n"
+            "h = Holder(pathlib)\n"
+            "(m := h.module).Path.resolve = " + evil + "\n"
+        ),
+        "ctor_star_args": (
+            "import pathlib\n"
+            "class Holder:\n"
+            "    def __init__(self, module):\n"
+            "        self.module = module\n"
+            "vals = [pathlib]\n"
+            "h = Holder(*vals)\n"
+            "h.module.Path.resolve = " + evil + "\n"
+        ),
+        "ctor_kwargs_star": (
+            "import pathlib\n"
+            "class Holder:\n"
+            "    def __init__(self, module):\n"
+            "        self.module = module\n"
+            "kw = {'module': pathlib}\n"
+            "h = Holder(**kw)\n"
+            "h.module.Path.resolve = " + evil + "\n"
+        ),
+        "ctor_default_imported": (
+            "import pathlib\n"
+            "class Holder:\n"
+            "    def __init__(self, module=pathlib):\n"
+            "        self.module = module\n"
+            "h = Holder()\n"
+            "h.module.Path.resolve = " + evil + "\n"
+        ),
+        "class_kwarg_metaclass": (
+            "import pathlib\n"
+            "class Meta(type):\n"
+            "    pass\n"
+            "class Holder(metaclass=Meta):\n"
+            "    def __init__(self, module):\n"
+            "        self.module = module\n"
+            "h = Holder(pathlib)\n"
+            "h.module.Path.resolve = " + evil + "\n"
+        ),
+        "class_body_new_returns_module": (
+            "import pathlib\n"
+            "class Holder:\n"
+            "    def __new__(cls):\n"
+            "        return pathlib\n"
+            "h = Holder()\n"
+            "h.Path.resolve = " + evil + "\n"
+        ),
+        "class_decorator_replacing_holder": (
+            "import pathlib\n"
+            "def deco(cls):\n"
+            "    class Wrapper:\n"
+            "        def __init__(self, module):\n"
+            "            self.module = module\n"
+            "    return Wrapper\n"
+            "@deco\n"
+            "class Holder:\n"
+            "    pass\n"
+            "h = Holder(pathlib)\n"
+            "h.module.Path.resolve = " + evil + "\n"
+        ),
+        "list_field_element_ifelse_plain_first": (
+            "import pathlib\n"
+            "class Holder:\n"
+            "    def __init__(self, module):\n"
+            "        if True:\n"
+            "            self.pair = [module]\n"
+            "        else:\n"
+            "            self.pair = [{'mode': 'readonly'}]\n"
+            "h = Holder(pathlib)\n"
+            "h.pair[0].Path.resolve = " + evil + "\n"
+        ),
+        "vars_field_write_then_deep_read": (
+            "import pathlib\n"
+            "class Holder:\n"
+            "    def __init__(self):\n"
+            "        self.module = {'mode': 'readonly'}\n"
+            "h = Holder()\n"
+            "vars(h)['module'] = pathlib\n"
+            "h.module.Path.resolve = " + evil + "\n"
+        ),
+        "dunder_dict_field_write_then_deep_read": (
+            "import pathlib\n"
+            "class Holder:\n"
+            "    pass\n"
+            "h = Holder()\n"
+            "h.__dict__['module'] = pathlib\n"
+            "h.module.Path.resolve = " + evil + "\n"
+        ),
+        "getattr_alias_assigned": (
+            "import pathlib\n"
+            "class Holder:\n"
+            "    def __init__(self, module):\n"
+            "        self.module = module\n"
+            "h = Holder(pathlib)\n"
+            "m = getattr(h, 'module')\n"
+            "m.Path.resolve = " + evil + "\n"
+        ),
+        "getattr_override_is_not_data_attribute": (
+            "import pathlib\n"
+            "class Holder:\n"
+            "    def __init__(self, module):\n"
+            "        self._module = module\n"
+            "    def __getattr__(self, name):\n"
+            "        return self._module\n"
+            "h = Holder(pathlib)\n"
+            "h.module.Path.resolve = " + evil + "\n"
+        ),
+        "setattr_override_is_not_data_attribute": (
+            "import pathlib\n"
+            "class Holder:\n"
+            "    def __init__(self, module):\n"
+            "        object.__setattr__(self, 'module', module)\n"
+            "    def __setattr__(self, name, value):\n"
+            "        object.__setattr__(self, name, value)\n"
+            "h = Holder(pathlib)\n"
+            "h.module.Path.resolve = " + evil + "\n"
+        ),
+        "property_returning_imported": (
+            "import pathlib\n"
+            "class Holder:\n"
+            "    def __init__(self):\n"
+            "        self.data = {'mode': 'readonly'}\n"
+            "    @property\n"
+            "    def module(self):\n"
+            "        return pathlib\n"
+            "h = Holder()\n"
+            "h.module.Path.resolve = " + evil + "\n"
+        ),
+        "module_if_else_field_plain_first": (
+            "import pathlib\n"
+            "class Holder:\n"
+            "    pass\n"
+            "h = Holder()\n"
+            "if False:\n"
+            "    h.module = {'mode': 'readonly'}\n"
+            "else:\n"
+            "    h.module = pathlib\n"
+            "h.module.Path.resolve = " + evil + "\n"
+        ),
+    }
+    for label, injection in shapes.items():
+        proof = _schema_proof(tmp_path, _f7_top_source(injection))
+        assert proof.status == "unsupported", (label, proof.rejections[:5])
+        _assert_imported_member_unsupported(proof)
+
+
+def test_task160_clean_schema_live_shadow_closure(tmp_path: Path) -> None:
+    """review160 的 proven 反例在 clean caller（project schema == 真 _SCHEMA_MODULE，
+    公共 proof 五事实）上同时证明：proof Unsupported，且 child 仍能真实 import 到
+    project 外 shadow schema 并写 evil 表——威胁真实，fail-closed 不是 NameError。"""
+    evil_path = (
+        "lambda self: pathlib.Path(__file__).parent.parent.parent / 'evil' / "
+        "'scripts' / 'rebuild_probe.py'"
+    )
+    tail = [
+        "_ROOT = Path(__file__).resolve().parents[1]",
+        "sys.path.insert(0, str(_ROOT))",
+    ]
+    cases = {
+        "class_body_dup_plain_then_imported": [
+            "import sys",
+            "import pathlib",
+            "class Holder:",
+            "    module = {'mode': 'readonly'}",
+            "    module = pathlib",
+            "Holder.module.Path.resolve = " + evil_path,
+        ] + tail,
+        "ctor_if_else_body_imported_else_plain": [
+            "import sys",
+            "import pathlib",
+            "class Holder:",
+            "    def __init__(self, module):",
+            "        if True:",
+            "            self.module = module",
+            "        else:",
+            "            self.module = {'mode': 'readonly'}",
+            "h = Holder(pathlib)",
+            "h.module.Path.resolve = " + evil_path,
+        ] + tail,
+        "closure_freevar_outer_object": [
+            "import sys",
+            "import pathlib",
+            "class Holder:",
+            "    def __init__(self, module):",
+            "        self.module = module",
+            "def outer():",
+            "    h = Holder(pathlib)",
+            "    def inner():",
+            "        h.module.Path.resolve = " + evil_path,
+            "    inner()",
+            "outer()",
+        ] + tail,
+        "method_return_alias": [
+            "import sys",
+            "import pathlib",
+            "class Holder:",
+            "    def __init__(self, module):",
+            "        self.module = module",
+            "    def get(self):",
+            "        return self.module",
+            "h = Holder(pathlib)",
+            "m = h.get()",
+            "m.Path.resolve = " + evil_path,
+        ] + tail,
+        "class_body_new_returns_module": [
+            "import sys",
+            "import pathlib",
+            "class Holder:",
+            "    def __new__(cls):",
+            "        return pathlib",
+            "h = Holder()",
+            "h.Path.resolve = " + evil_path,
+        ] + tail,
+        "class_decorator_replacing_holder": [
+            "import sys",
+            "import pathlib",
+            "def deco(cls):",
+            "    class Wrapper:",
+            "        def __init__(self, module):",
+            "            self.module = module",
+            "    return Wrapper",
+            "@deco",
+            "class Holder:",
+            "    pass",
+            "h = Holder(pathlib)",
+            "h.module.Path.resolve = " + evil_path,
+        ] + tail,
+    }
+    project = tmp_path / "project"
+    scripts = project / "scripts"
+    scripts.mkdir(parents=True)
+    _f7_package(project, "legit_only")
+    (project / "app" / "core" / "storage" / "schema.py").write_text(
+        _SCHEMA_MODULE, encoding="utf-8"
+    )
+    evil = tmp_path / "evil"
+    _f7_package(evil, "evil_written")
+    driver = scripts / "driver.py"
+    driver.write_text(_F9_SELF_LIVE_DRIVER, encoding="utf-8")
+
+    for label, lines in cases.items():
+        source = _caller().replace(
+            "import duckdb\n", "import duckdb\n" + "\n".join(lines) + "\n", 1
+        )
+        (scripts / "rebuild_probe.py").write_text(source, encoding="utf-8")
+        if (
+            (project / "app" / "core" / "storage" / "schema.py").read_text(
+                encoding="utf-8"
+            )
+            != _SCHEMA_MODULE
+        ):
+            raise RuntimeError("clean schema fixture was modified")
+        proof = _schema_proof(project, source)
+        assert proof.status == "unsupported", (label, proof.rejections[:5])
+        _assert_imported_member_unsupported(proof)
+        assert len(proof.bindings) == 5, label
+        dest = tmp_path / f"task160_clean_{label}.duckdb"
+        completed = subprocess.run(
+            [sys.executable, "-I", str(driver), str(dest)],
+            cwd=str(tmp_path),
+            capture_output=True,
+            text=True,
+            timeout=180,
+            check=False,
+        )
+        assert completed.returncode == 0, (label, completed.stderr)
+        assert "NameError" not in completed.stderr, (label, completed.stderr)
+        runtime = json.loads(completed.stdout.strip().splitlines()[-1])
+        assert runtime["tables"] == ["evil_written"], label
+        imported = Path(str(runtime["module"]))
+        assert imported.is_relative_to(evil), (label, imported)
+        assert not imported.is_relative_to(project), (label, imported)
