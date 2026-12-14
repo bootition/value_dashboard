@@ -36,7 +36,7 @@ from collections.abc import Iterable
 from dataclasses import dataclass, field
 from pathlib import Path
 
-from scripts._sql_ast_bindings import BindingInventory
+from scripts._sql_ast_bindings import _MUTATING_METHODS, BindingInventory
 
 STATUS_PROVEN = "proven"
 STATUS_UNSUPPORTED = "unsupported"
@@ -1286,6 +1286,13 @@ _PURE_BUILTIN_CALLS = frozenset(
     }
 )
 
+# canonical 纯数据 provider 构造：产生本地数据对象（如 hashlib digest），
+# 不是 module/function identity namespace。其数据 mutator（digest.update）不改写
+# 已审计源码身份；只按 canonical import 模块+成员识别，未知/伪装构造仍按 unknown。
+_PROVENANCE_DATA_FACTORY_MEMBERS = {
+    "hashlib": frozenset({"sha256", "sha1", "sha512", "md5", "blake2b", "new"}),
+}
+
 
 @dataclass
 class _ProvenanceContext:
@@ -1300,6 +1307,7 @@ class _ProvenanceContext:
     json_modules: set[str]
     json_loaders: set[str]
     identity_names: set[str]
+    data_factory_locals: dict[str, tuple[str, str]] = field(default_factory=dict)
     identity_paths: set[str] = field(default_factory=set)
     plain_paths: set[str] = field(default_factory=set)
     copy_paths: set[str] = field(default_factory=set)
@@ -1408,6 +1416,18 @@ def _provenance_context(scope: _Scope) -> _ProvenanceContext:
             json_modules.add(local)
         else:
             json_loaders.add(local)
+    data_factory_locals: dict[str, tuple[str, str]] = {}
+    for local, entry in scope.imports.items():
+        factory_members = _PROVENANCE_DATA_FACTORY_MEMBERS.get(entry.module)
+        if factory_members is None:
+            continue
+        imported_name = entry.name if entry.name is not None else entry.module
+        if not _module_import_event(scope, local, entry.module, imported_name):
+            continue
+        if entry.name is None:
+            data_factory_locals[local] = (entry.module, "")
+        elif entry.name in factory_members:
+            data_factory_locals[local] = (entry.module, entry.name)
     return _ProvenanceContext(
         tree=scope.tree,
         imports=scope.imports,
@@ -1420,6 +1440,7 @@ def _provenance_context(scope: _Scope) -> _ProvenanceContext:
         json_modules=json_modules,
         json_loaders=json_loaders,
         identity_names=set(scope.functions) | set(scope.classes) | set(scope.imports),
+        data_factory_locals=data_factory_locals,
     )
 
 
@@ -1687,6 +1708,18 @@ def _provenance_plain(
         if isinstance(func, ast.Name):
             if func.id in ctx.json_loaders:
                 return True
+            factory = ctx.data_factory_locals.get(func.id)
+            if factory is not None and factory[1] in _PROVENANCE_DATA_FACTORY_MEMBERS.get(
+                factory[0], frozenset()
+            ):
+                return all(
+                    _provenance_plain(argument, ctx, env, depth + 1)
+                    for argument in expr.args
+                ) and all(
+                    keyword.arg is not None
+                    and _provenance_plain(keyword.value, ctx, env, depth + 1)
+                    for keyword in expr.keywords
+                )
             if func.id in ctx.helpers:
                 helper = ctx.helpers[func.id]
                 return False if helper is None else _provenance_helper_plain(
@@ -1721,6 +1754,26 @@ def _provenance_plain(
                 and func.value.id in ctx.json_modules
             ):
                 return True
+            factory = (
+                ctx.data_factory_locals.get(func.value.id)
+                if isinstance(func.value, ast.Name)
+                else None
+            )
+            if (
+                factory is not None
+                and factory[1] == ""
+                and func.attr in _PROVENANCE_DATA_FACTORY_MEMBERS.get(
+                    factory[0], frozenset()
+                )
+            ):
+                return all(
+                    _provenance_plain(argument, ctx, env, depth + 1)
+                    for argument in expr.args
+                ) and all(
+                    keyword.arg is not None
+                    and _provenance_plain(keyword.value, ctx, env, depth + 1)
+                    for keyword in expr.keywords
+                )
             # plain data 上的 selector/method 结果仍是数据（不改变 receiver 身份）。
             return _provenance_plain(func.value, ctx, env, depth + 1)
         return False
@@ -2006,6 +2059,17 @@ def _function_identity_pollution(scope: _Scope) -> str | None:
             ):
                 return (
                     f"function identity slot {mutation.name!r} is written/deleted: "
+                    f"{mutation.target}"
+                )
+            method = target.func.attr
+            if method in _MUTATING_METHODS and not _provenance_plain(receiver, ctx):
+                # 未知 receiver 的 mapping/list mutator 可能实际运行在 module
+                # globals/function namespace 上（本地 class 的 __new__ 可返回真实
+                # globals）。not plain-data 即 fail closed；literal/json/canonical
+                # 纯数据 provider 构造仍是已证 plain data。
+                return (
+                    "container mutator call has no proven plain-data provenance "
+                    "(receiver may alias module/function identity namespace): "
                     f"{mutation.target}"
                 )
         elif isinstance(target, ast.Attribute):
@@ -3787,6 +3851,88 @@ def _compute_native_patched_tree(
         name: {member.name for member in klass.body if isinstance(member, ast.FunctionDef)}
         for name, klass in local_class_defs.items()
     }
+
+    # 构造来源：class(...) 得到的 receiver 只有在 __new__ 可证返回同类实例时，
+    # 才能把方法调用当本地方法体信任。Python __new__ 可返回 native dict/真实
+    # globals()/helper forward 的 __globals__；此时运行期 receiver 不是该 class
+    # 实例，本地 method body 不成立。只认 trivial super()/object().__new__(cls)；
+    # 未知赋值、lambda 返回、globals/dict 返回一律按构造不可证保守拒绝。
+    def _nominal_new_return(value: ast.expr | None) -> bool:
+        if not isinstance(value, ast.Call) or not isinstance(value.func, ast.Attribute):
+            return False
+        if value.func.attr != "__new__" or len(value.args) != 1 or value.keywords:
+            return False
+        argument = value.args[0]
+        if not isinstance(argument, ast.Name) or argument.id != "cls":
+            return False
+        owner = value.func.value
+        if isinstance(owner, ast.Name) and owner.id == "object":
+            return True
+        return (
+            isinstance(owner, ast.Call)
+            and isinstance(owner.func, ast.Name)
+            and owner.func.id == "super"
+            and not owner.args
+            and not owner.keywords
+        )
+
+    def _new_method_returns_nominal(method: ast.FunctionDef) -> bool:
+        positional = method.args.posonlyargs + method.args.args
+        if (
+            method.args.vararg is not None
+            or method.args.kwarg is not None
+            or method.args.kwonlyargs
+            or not positional
+            or positional[0].arg != "cls"
+        ):
+            return False
+        returns = [
+            node
+            for node in _provenance_own_nodes(method)
+            if isinstance(node, ast.Return)
+        ]
+        if not returns:
+            return False
+        return all(_nominal_new_return(node.value) for node in returns)
+
+    def _new_expression_returns_nominal(value: ast.expr) -> bool:
+        if isinstance(value, ast.Lambda):
+            return _nominal_new_return(value.body)
+        if isinstance(value, ast.Name) and value.id in local_functions:
+            return _new_method_returns_nominal(local_functions[value.id])
+        return False
+
+    def _class_constructor_nominal(class_name: str, depth: int = 0) -> bool:
+        """class 的构造是否可证仍返回该类实例（__new__ 未返回别的 native 对象）。"""
+        if depth > 4:
+            return False
+        klass = local_class_defs.get(class_name)
+        if klass is None:
+            return False
+        new_values: list[ast.expr] = []
+        for member in klass.body:
+            if isinstance(member, ast.FunctionDef) and member.name == "__new__":
+                return _new_method_returns_nominal(member)
+            if isinstance(member, (ast.Assign, ast.AnnAssign)):
+                targets = (
+                    member.targets if isinstance(member, ast.Assign) else [member.target]
+                )
+                if member.value is not None and any(
+                    isinstance(target, ast.Name) and target.id == "__new__"
+                    for target in targets
+                ):
+                    new_values.append(member.value)
+        if new_values:
+            return all(_new_expression_returns_nominal(value) for value in new_values)
+        for base in klass.bases:
+            if isinstance(base, ast.Name) and base.id in local_class_defs:
+                if not _class_constructor_nominal(base.id, depth + 1):
+                    return False
+                continue
+            # 外部/表达式基类可能覆盖 __new__；构造来源不可证时保守拒绝。
+            return False
+        return True
+
     method_owner: dict[str, str] = {}
     for class_name, method_names in class_method_names.items():
         for method_name in method_names:
@@ -6575,6 +6721,8 @@ def _compute_native_patched_tree(
         class_name = _enclosing_class_name(receiver)
         if not class_name:
             return False
+        if not _class_constructor_nominal(class_name):
+            return False
         target = _method_defs(class_name).get(func.attr)
         if target is None:
             return False
@@ -6731,6 +6879,10 @@ def _compute_native_patched_tree(
         if class_name:
             target = _method_defs(class_name).get(func.attr)
             if target is None:
+                return False
+            if not _class_constructor_nominal(class_name):
+                # 构造来源不可证（__new__ 可返回 native dict/globals）：运行时
+                # receiver 未必是该 class 实例，不能按本地 method body 放行。
                 return False
             return None
         role = _call_role(call, enclosing_function_by_node.get(id(call)), 1)
