@@ -267,13 +267,40 @@ def _split_statements(tokens: list[_Token]) -> list[list[_Token]]:
     return statements
 
 
+def _skip_ddl_if_exists(tokens: list[_Token], start: int) -> int:
+    """跳过 DDL objecttype 后的语法噪声 if exists / if not exists。
+
+    只在真实 token phase 生效：if/not/exists 必须是未加引号的 word；
+    引号 identifier（如字面表名 "if"）不是语法关键字，绝不跳过。
+    """
+    if start >= len(tokens) or tokens[start].kind != "word" or tokens[start].value != "if":
+        return start
+    if start + 1 >= len(tokens) or tokens[start + 1].kind != "word":
+        return start
+    if tokens[start + 1].value == "exists":
+        return start + 2
+    if (
+        tokens[start + 1].value == "not"
+        and start + 2 < len(tokens)
+        and tokens[start + 2].kind == "word"
+        and tokens[start + 2].value == "exists"
+    ):
+        return start + 3
+    return start
+
+
 def _has_schema_qualifier(tokens: list[_Token]) -> bool:
     """FROM/JOIN/INTO/UPDATE/TABLE 后出现的 x.y 才可能是 ATTACH 的其它 schema。"""
     anchors = {"from", "join", "into", "update", "table", "references", "using"}
-    for index in range(len(tokens) - 3):
-        head, name, dot, table = tokens[index : index + 4]
+    for index, head in enumerate(tokens):
         if head.kind != "word" or head.value not in anchors:
             continue
+        start = index + 1
+        if head.value in _DDL_OBJECTS:
+            start = _skip_ddl_if_exists(tokens, start)
+        if start + 2 >= len(tokens):
+            continue
+        name, dot, table = tokens[start : start + 3]
         if name.kind not in {"word", "ident"} or dot.kind != "punct" or dot.value != ".":
             continue
         if table.kind not in {"word", "ident"}:
@@ -379,8 +406,24 @@ def _statement_targets(tokens: list[_Token], head: str) -> tuple[str, ...]:
         target = after("from")
         return (target,) if target else ()
     if head in {"create", "alter", "drop"}:
-        target = after("table") or after("index") or after("view") or after("sequence")
-        return (target,) if target else ()
+        for index, token in enumerate(tokens):
+            if token.kind != "word" or token.value not in _DDL_OBJECTS:
+                continue
+            start = _skip_ddl_if_exists(tokens, index + 1)
+            if start >= len(tokens):
+                return ()
+            first = tokens[start]
+            if first.kind not in {"word", "ident"}:
+                return ()
+            if (
+                start + 2 < len(tokens)
+                and tokens[start + 1].kind == "punct"
+                and tokens[start + 1].value == "."
+                and tokens[start + 2].kind in {"word", "ident"}
+            ):
+                return (f"{first.value}.{tokens[start + 2].value}",)
+            return (first.value,)
+        return ()
     if head in {"select", "with"}:
         target = after("from")
         return (target,) if target else ()
@@ -949,8 +992,9 @@ def _function_iso_producer(
     stack: tuple[int, ...] = (),
 ) -> bool:
     """结构证明：任意（含类方法）函数只返回 None / isoformat() / ISO producer。"""
-    if id(function) in scope.iso_cache:
-        return scope.iso_cache[id(function)]
+    key = (id(function), _exemption_context(scope.tree))
+    if key in scope.iso_cache:
+        return scope.iso_cache[key]
     if id(function) in stack:
         return False
     returns = [node for node in ast.walk(function) if isinstance(node, ast.Return)]
@@ -986,8 +1030,19 @@ def _function_iso_producer(
                 continue
             return False
         return False
-    scope.iso_cache[id(function)] = True
+    scope.iso_cache[key] = True
     return True
+
+
+_NATIVE_PATCHED_CACHE_BUDGET = 64
+_NativePatchedCacheKey = tuple[
+    frozenset[str],
+    frozenset[str],
+    bool,
+    frozenset[int],
+    frozenset[int],
+    frozenset[int],
+]
 
 
 @dataclass
@@ -1001,8 +1056,16 @@ class _Scope:
     classes: dict[str, ast.ClassDef]
     imports: dict[str, _Import]
     inventory: BindingInventory = field(default=None)  # type: ignore[assignment]
-    iso_cache: dict[int, bool] = field(default_factory=dict)
-    loop_cache: dict[int, dict[str, list[str]]] = field(default_factory=dict)
+    iso_cache: dict[
+        tuple[int, tuple[frozenset[int], frozenset[int]]], bool
+    ] = field(default_factory=dict)
+    loop_cache: dict[
+        tuple[int, tuple[frozenset[int], frozenset[int]]], dict[str, list[str]]
+    ] = field(default_factory=dict)
+    # native 判断只依赖本 _Scope 的 AST/inventory snapshot + module_names/members/
+    # force_closure + 当前 tree 豁免上下文；键含豁免上下文，candidate/restore 阶段
+    # 不会互相复用。每 _Scope 有界，超限只停止新增，不复用 partial/删除条目。
+    native_cache: dict[_NativePatchedCacheKey, bool] = field(default_factory=dict)
 
     @classmethod
     def build(cls, tree: ast.Module, module: str) -> _Scope:
@@ -1409,8 +1472,62 @@ def _native_patched_tree(
     module_names: set[str],
     members: frozenset[str] = _NATIVE_MEMBERS,
     force_closure: bool = False,
+    cache: dict[_NativePatchedCacheKey, bool] | None = None,
+) -> bool:
+    """同一次 proof 内按 _Scope snapshot + 豁免上下文复用 native 判断。
+
+    cache 只由持有相应 AST/inventory snapshot 的 _Scope 传入；raw 异构调用
+    （不同 inventory/source）不共用。键含 module_names/members/force_closure 与
+    _readonly_chain_call_ids/_file_export_call_ids，candidate 临时豁免阶段的结果
+    不会在 restore/final 阶段被重放。每 _Scope 有界：超限后继续计算但不新增条目。
+    """
+    if cache is None:
+        return _compute_native_patched_tree(
+            tree, inventory, imports, module_names, members, force_closure
+        )
+    chain_ids, export_ids, write_connect_ids = _exemption_context(tree)
+    key: _NativePatchedCacheKey = (
+        frozenset(module_names),
+        frozenset(members),
+        force_closure,
+        chain_ids,
+        export_ids,
+        write_connect_ids,
+    )
+    cached = cache.get(key)
+    if cached is not None:
+        return cached
+    result = _compute_native_patched_tree(
+        tree, inventory, imports, module_names, members, force_closure
+    )
+    if len(cache) < _NATIVE_PATCHED_CACHE_BUDGET:
+        cache[key] = result
+    return result
+
+
+def _compute_native_patched_tree(
+    tree: ast.Module,
+    inventory: BindingInventory,
+    imports: dict[str, _Import],
+    module_names: set[str],
+    members: frozenset[str] = _NATIVE_MEMBERS,
+    force_closure: bool = False,
 ) -> bool:
     """真实 native source：只从 literal import 的名字及其 vars()/__dict__ alias 出发。"""
+    # 已证 readonly query chain 的具体 call 节点（SQL 文本事实逐值证明为
+    # select/readonly_pragma、单句、main only；receiver 只读性仍 caller-owned）。
+    # 只有 prove_strict_select_cursor/_readonly_chain_facts 全部事实成立时才登记，
+    # 任何未知 binding/hole 都不会进入这个集合（fail closed）。
+    # 两个独立的有界豁免集合：query chain 的临时/最终事实 + 文件 artifact 的已证事实。
+    # 二者不共享写入路径，避免 chain 临时计算覆盖/清除 export 已证 IDs。
+    chain_exempt = frozenset(
+        getattr(tree, "_readonly_chain_call_ids", frozenset())
+    ) | frozenset(getattr(tree, "_file_export_call_ids", frozenset()))
+    # 只豁免由 prove_schema_init_fresh_store 逐节点证明过的 fresh destination
+    # duckdb.connect 调用；不按模块名/成员名整体放行 connect。
+    chain_exempt = chain_exempt | frozenset(
+        getattr(tree, "_write_connect_call_ids", frozenset())
+    )
     names = {
         local
         for local, entry in imports.items()
@@ -2264,17 +2381,15 @@ def _native_patched_tree(
         root_name = root.id if isinstance(root, ast.Name) else ""
         dotted = _dotted(func)
         for item in ast.walk(tree):
-            if not isinstance(item, (ast.Assign, ast.AnnAssign, ast.AugAssign, ast.Delete)):
+            if isinstance(item, (ast.Assign, ast.Delete)):
+                targets = item.targets
+            elif isinstance(item, (ast.AnnAssign, ast.AugAssign)):
+                targets = [item.target]
+            else:
                 continue
-            targets = item.targets if isinstance(item, ast.Assign) else [item.target]
             for target in targets:
                 if root_name and isinstance(target, ast.Name) and target.id == root_name:
                     return False
-        for item in ast.walk(tree):
-            if not isinstance(item, (ast.Assign, ast.AnnAssign, ast.AugAssign, ast.Delete)):
-                continue
-            targets = item.targets if isinstance(item, ast.Assign) else [item.target]
-            for target in targets:
                 if isinstance(target, ast.Attribute) and _dotted(target) == dotted:
                     return False
         return True
@@ -3117,8 +3232,10 @@ def _native_patched_tree(
     _ROLE_PARSER = "parser"
     _ROLE_FILE = "file"
     _ROLE_HASH = "hash"
+    _ROLE_FILEMETA = "filemeta"
     _ROLE_DUCKSTORE = "duckstore"
     _ROLE_DUCKCONN = "duckconn"
+    _ROLE_SQLITESTORE = "sqlitestore"
     _ROLE_PATHSET = "pathset"
     _SAFE_DATA_ROLES = frozenset({_ROLE_DATA, _ROLE_DATAFRAME})
     # 资源对象角色：foreign/unknown callee 收到这些值时默认 Unsupported。
@@ -3131,6 +3248,7 @@ def _native_patched_tree(
             _ROLE_FILE,
             _ROLE_DUCKSTORE,
             _ROLE_DUCKCONN,
+            _ROLE_SQLITESTORE,
             _ROLE_PATHSET,
         }
     )
@@ -3144,8 +3262,10 @@ def _native_patched_tree(
             _ROLE_PARSER,
             _ROLE_FILE,
             _ROLE_HASH,
+            _ROLE_FILEMETA,
             _ROLE_DUCKSTORE,
             _ROLE_DUCKCONN,
+            _ROLE_SQLITESTORE,
             _ROLE_PATHSET,
         }
     )
@@ -3372,6 +3492,10 @@ def _native_patched_tree(
         "pathlib": _ROLE_PATH,
         "datetime": _ROLE_DATA,
         "json": _ROLE_DATA,
+        # canonical stdlib 数值模块：成员按显式 API 表给角色。
+        "math": _ROLE_DATA,
+        # canonical pyarrow parquet metadata（只读文件/数据元信息，不是文件或 DB 能力）
+        "pyarrow.parquet": _ROLE_FILEMETA,
     }
     # 显式 provider API：import 名只是定位，逐成员给出 typed 返回/副作用契约；
     # 未列出的成员一律 Unsupported（不再按 import 名整体放行）。
@@ -3425,6 +3549,9 @@ def _native_patched_tree(
             "timedelta": _ROLE_DATA,
         },
         "json": {"dumps": _ROLE_DATA, "loads": _ROLE_DATA},
+        # canonical stdlib 数值 provider：纯数值比较，不写任何 native namespace。
+        "math": {"isclose": _ROLE_DATA},
+        "pyarrow.parquet": {"ParquetFile": _ROLE_FILEMETA},
     }
     # import 的 app/外部 API：显式 typed 契约；未列出的 import 调用一律 Unsupported。
     _FOREIGN_NAME_API: dict[str, str] = {
@@ -3438,7 +3565,11 @@ def _native_patched_tree(
     }
     _FOREIGN_TYPE_ROLES: dict[str, str] = {
         "app.core.storage.duckdb_store.DuckDBStore": _ROLE_DUCKSTORE,
+        "app.core.storage.sqlite_store.SQLiteStore": _ROLE_SQLITESTORE,
         "app.core.storage.path_policy.DatabasePathSet": _ROLE_PATHSET,
+        # 真实 provider 类型：DuckDB 原生连接 handle（annotation 身份，不是
+        # duckdb.connect/read_only/execute 的授权；SQL sink 仍由各自证明审计）。
+        "duckdb.DuckDBPyConnection": _ROLE_DUCKCONN,
         "datetime.date": _ROLE_DATA,
         "datetime.datetime": _ROLE_DATA,
         "datetime.timedelta": _ROLE_DATA,
@@ -3450,6 +3581,8 @@ def _native_patched_tree(
             entry = imports.get(expr.id)
             if entry is None:
                 return "", ""
+            if entry.module in _PROVIDER_MODULE_ROLES:
+                return entry.module, entry.name or ""
             root = entry.module.split(".", 1)[0]
             if root in _PROVIDER_MODULE_ROLES:
                 return root, entry.name or ""
@@ -3461,6 +3594,8 @@ def _native_patched_tree(
             if isinstance(root, ast.Name) and isinstance(expr.value, ast.Name):
                 entry = imports.get(root.id)
                 if entry is not None:
+                    if entry.module in _PROVIDER_MODULE_ROLES:
+                        return entry.module, expr.attr
                     module_root = entry.module.split(".", 1)[0]
                     if module_root in _PROVIDER_MODULE_ROLES:
                         return module_root, expr.attr
@@ -3519,8 +3654,11 @@ def _native_patched_tree(
             return ""
         if isinstance(annotation, ast.BinOp) and isinstance(annotation.op, ast.BitOr):
             roles = {_annotation_role(annotation.left), _annotation_role(annotation.right)} - {""}
-            if len(roles) == 1 and next(iter(roles)) == _ROLE_DATA:
-                return _ROLE_DATA
+            if len(roles) == 1 and next(iter(roles)) in (
+                _SAFE_DATA_ROLES | _TYPED_VALUE_ROLES
+            ):
+                # Optional[T] 只收窄为仍带同一 typed role；None 分支不新增角色。
+                return next(iter(roles))
         return ""
 
 
@@ -3624,7 +3762,22 @@ def _native_patched_tree(
             return ""
         helper_names = [key for key, value in local_functions.items() if value is owner]
         positional = list(owner.args.posonlyargs) + list(owner.args.args)
-        skip_first = bool(positional and positional[0].arg in {"self", "cls"})
+        owner_class = _enclosing_class_name(owner)
+        owner_klass = local_class_defs.get(owner_class) if owner_class else None
+        # owner 必须真是 class body 的直接成员：bare 自由函数首参数叫 self/cls 也不能
+        # 自动 skip_first（不能只按形参名判定 receiver 绑定）。
+        owner_is_class_member = (
+            owner_klass is not None
+            and isinstance(owner, (ast.FunctionDef, ast.AsyncFunctionDef))
+            and any(
+                member is owner
+                and isinstance(member, (ast.FunctionDef, ast.AsyncFunctionDef))
+                for member in owner_klass.body
+            )
+        )
+        skip_first = bool(
+            owner_is_class_member and positional and positional[0].arg in {"self", "cls"}
+        )
         roles: set[str] = set()
         for helper_name in helper_names:
             for call in ast.walk(tree):
@@ -3641,6 +3794,47 @@ def _native_patched_tree(
                 roles.add(
                     _expr_role(actual, enclosing_function_by_node.get(id(call)), depth + 1)
                 )
+        # attribute method call（reader.columns(spec.table)）：owner 必须确知属于某个
+        # file-local class，且调用点 receiver 的 class 与之一致；不能只按方法名同名吻合，
+        # 也不能把 self/cls 绑定按位置实参处理（skip_first=True）。
+        if owner_class and isinstance(owner, (ast.FunctionDef, ast.AsyncFunctionDef)):
+            decorators = list(owner.decorator_list)
+            # 只允许 canonical bare @classmethod 或无装饰 method；@foo.classmethod
+            # （ast.Attribute）、@staticmethod、@property、其它未知装饰、多装饰、functor
+            # 一律 fail closed（receiver 是否占形参无法静态证明）。
+            only_bare_classmethod = (
+                len(decorators) == 1
+                and isinstance(decorators[0], ast.Name)
+                and decorators[0].id == "classmethod"
+            )
+            method_bindable = owner_is_class_member and (not decorators or only_bare_classmethod)
+            for call in ast.walk(tree):
+                if not (isinstance(call, ast.Call) and isinstance(call.func, ast.Attribute)):
+                    continue
+                if call.func.attr != owner.name:
+                    continue
+                call_owner = enclosing_function_by_node.get(id(call))
+                receiver_class = _local_class_of(call.func.value, call_owner)
+                if receiver_class != owner_class:
+                    # 未知/ambiguous receiver、继承、monkeypatch、另一个没有同名方法的
+                    # class：不能因为方法名相同就认为类型匹配 -> fail closed（不计入绑定）。
+                    other_klass = local_class_defs.get(receiver_class) if receiver_class else None
+                    if other_klass is not None and any(
+                        isinstance(member, (ast.FunctionDef, ast.AsyncFunctionDef))
+                        and member.name == owner.name
+                        for member in other_klass.body
+                    ):
+                        continue
+                    return ""
+                if not method_bindable:
+                    return ""
+                mapping = _call_argument_bindings(owner, call, skip_first=True)
+                if mapping is None:
+                    return ""
+                actual = mapping.get(name)
+                if actual is None:
+                    return ""
+                roles.add(_expr_role(actual, call_owner, depth + 1))
         if len(roles) == 1:
             only = next(iter(roles))
             if only in _SAFE_DATA_ROLES | _TYPED_VALUE_ROLES | {
@@ -3664,7 +3858,7 @@ def _native_patched_tree(
                     continue
                 context = item.context_expr
                 role = _call_role(context, owner, depth + 1) if isinstance(context, ast.Call) else ""
-                if role in {_ROLE_FILE, _ROLE_DUCKCONN, _ROLE_CURSOR}:
+                if role in {_ROLE_FILE, _ROLE_CONN, _ROLE_DUCKCONN, _ROLE_CURSOR}:
                     return role
         return ""
 
@@ -3692,187 +3886,495 @@ def _native_patched_tree(
             return ""
         return _provider_member_role(provider, member)
 
-    def _capability_argument(
-        expr: ast.expr, owner: ast.AST | None, depth: int = 0
-    ) -> bool:
-        """实参是否携带 module/class/reader/conn/cursor 等真实 capability。
+    def _merge_states(states: list[str]) -> str:
+        """cap > unknown > data：容器/选择里出现 capability 即 join 为 cap。"""
+        if any(state == "cap" for state in states):
+            return "cap"
+        if any(state == "unknown" for state in states):
+            return "unknown"
+        return "data"
 
-        递归穿透 Starred、**kwargs dict、list/tuple/set/dict 容器、Name binding/
-        alias/field 内容；comprehension/generator 与无法枚举内容的容器（loop 更新、
-        复杂 partial mutation）按 unresolved capability 处理。纯 literal 数据与已证
-        readonly DataFrame/scalar/data 不因此被禁。
-        """
+    def _selected_state(
+        container: ast.expr,
+        key: ast.expr | None,
+        owner: ast.AST | None,
+        depth: int = 0,
+        default: ast.expr | None = None,
+    ) -> str | None:
+        """literal/单绑定容器按 key 选出元素状态；不可枚举选择返回 None。"""
         if depth > 4:
+            return "unknown"
+        candidates: list[ast.expr] = []
+        if isinstance(container, (ast.List, ast.Tuple)):
+            candidates = list(container.elts)
+        elif isinstance(container, ast.Dict):
+            if isinstance(key, ast.Constant) and isinstance(key.value, str):
+                for item_key, item_value in zip(container.keys, container.values, strict=False):
+                    if (
+                        isinstance(item_key, ast.Constant)
+                        and item_key.value == key.value
+                    ):
+                        return _state(item_value, owner, depth + 1)
+                return _state(default, owner, depth + 1) if default is not None else "unknown"
+            return _merge_states([_state(value, owner, depth + 1) for value in container.values])
+        elif isinstance(container, ast.Name):
+            values = _assigned_values(owner, container.id)
+            if len(values) != 1 or not isinstance(values[0], (ast.List, ast.Tuple, ast.Dict)):
+                return "unknown"
+            return _selected_state(values[0], key, owner, depth + 1, default)
+        elif isinstance(container, ast.Attribute):
+            class_name = _local_class_of(container.value, owner)
+            if not class_name:
+                return "unknown"
+            values = _class_field_values(class_name).get(container.attr) or []
+            if len(values) != 1 or not isinstance(values[0], (ast.List, ast.Tuple, ast.Dict)):
+                return "unknown"
+            return _selected_state(values[0], key, owner, depth + 1, default)
+        else:
+            return None
+        if isinstance(key, ast.Constant) and isinstance(key.value, int):
+            if 0 <= key.value < len(candidates):
+                return _state(candidates[key.value], owner, depth + 1)
+            return _state(default, owner, depth + 1) if default is not None else "unknown"
+        return _merge_states([_state(item, owner, depth + 1) for item in candidates])
+
+    def _alias_names(name: str, depth: int = 0) -> set[str]:
+        """alias graph：容器/字段的共享引用与 unpack target 归到同一 owner。"""
+        if depth > 4:
+            return {name}
+        aliases: set[str] = {name}
+        changed = True
+        while changed:
+            changed = False
+            for node in ast.walk(tree):
+                target: ast.expr | None = None
+                value: ast.expr | None = None
+                if isinstance(node, ast.Assign) and len(node.targets) == 1:
+                    target, value = node.targets[0], node.value
+                elif isinstance(node, ast.AnnAssign) and node.value is not None:
+                    target, value = node.target, node.value
+                if target is None or value is None:
+                    continue
+                target_text = ast.unparse(target)
+                value_text = ast.unparse(value)
+                if isinstance(target, (ast.Tuple, ast.List)) and isinstance(value, ast.Name):
+                    if value.id in aliases:
+                        for element in target.elts:
+                            if isinstance(element, ast.Name) and element.id not in aliases:
+                                aliases.add(element.id)
+                                changed = True
+                    continue
+                if value_text in aliases and target_text not in aliases:
+                    aliases.add(target_text)
+                    changed = True
+                if (
+                    isinstance(value, (ast.Tuple, ast.List))
+                    and any(ast.unparse(element) in aliases for element in value.elts)
+                    and target_text not in aliases
+                ):
+                    aliases.add(target_text)
+                    changed = True
+                if isinstance(target, ast.Attribute) and isinstance(target.value, ast.Name):
+                    target_class = _local_class_of(target.value, None)
+                    if target_class and f"{target_class}.{target.attr}" not in aliases:
+                        aliases.add(f"{target_class}.{target.attr}")
+                        changed = True
+                if isinstance(value, ast.Attribute) and isinstance(value.value, ast.Name):
+                    value_class = _local_class_of(value.value, None)
+                    if value_class and f"{value_class}.{value.attr}" in aliases:
+                        if target_text not in aliases:
+                            aliases.add(target_text)
+                            changed = True
+                        kind = f"{value_class}.{value.attr}"
+                        if kind not in aliases:
+                            aliases.add(kind)
+                            changed = True
+        return aliases
+
+    def _alias_matches(expr: ast.expr, aliases: set[str]) -> bool:
+        text = ast.unparse(expr)
+        if text in aliases:
             return True
-        if _module_like(expr) or _is_module(expr) or _is_reflection(expr):
-            return True
-        if isinstance(expr, ast.Starred):
-            return _capability_argument(expr.value, owner, depth + 1)
-        if isinstance(expr, ast.Name):
-            if expr.id in local_class_defs:
-                return True
-            entry = imports.get(expr.id)
-            if entry is not None and entry.name is None:
-                return True
-            full_name = _imported_entry_name(expr)
-            if full_name and full_name in _FOREIGN_TYPE_ROLES:
-                return True
-            for value in _assigned_values(owner, expr.id):
-                if _capability_argument(value, owner, depth + 1):
-                    return True
-            for value in instance_values.get(expr.id) or []:
-                if _capability_argument(value, owner, depth + 1):
-                    return True
-            if _container_binding_mutated(expr.id, owner, depth):
-                return True
-            if _local_class_of(expr, owner):
-                return True
-            return _expr_role(expr, owner, depth + 1) in _RESOURCE_ROLES
         if isinstance(expr, ast.Attribute):
-            class_name = _local_class_of(expr.value, owner)
-            if class_name:
-                for value in _class_field_values(class_name).get(expr.attr) or []:
-                    if _capability_argument(value, owner, depth + 1):
-                        return True
-                return _class_field_mutated(class_name, expr.attr, depth)
-            root: ast.expr = expr
-            while isinstance(root, ast.Attribute):
-                root = root.value
-            if isinstance(root, ast.Name) and root.id in imports:
+            class_name = _local_class_of(expr.value, None)
+            if class_name and f"{class_name}.{expr.attr}" in aliases:
                 return True
-            role = _expr_role(expr, owner, depth + 1)
-            return role in _RESOURCE_ROLES
-        if isinstance(expr, (ast.List, ast.Tuple, ast.Set)):
-            return any(
-                _capability_argument(element, owner, depth + 1)
-                for element in expr.elts
-            )
-        if isinstance(expr, ast.Dict):
-            if any(
-                key is not None and _capability_argument(key, owner, depth + 1)
-                for key in expr.keys
+            if (
+                isinstance(expr.value, ast.Name)
+                and expr.value.id in local_class_defs
+                and f"{expr.value.id}.{expr.attr}" in aliases
             ):
                 return True
-            return any(
-                _capability_argument(value, owner, depth + 1)
-                for value in expr.values
-            )
-        if isinstance(expr, (ast.ListComp, ast.SetComp, ast.GeneratorExp, ast.DictComp)):
-            return True
-        if isinstance(expr, ast.Call):
-            role = _expr_role(expr, owner, depth + 1)
-            if role in _RESOURCE_ROLES:
-                instance_class = _expr_instance_class(expr)
-                if instance_class:
-                    # local data class 实例（TableSpec 等）不是 DB/reader capability；
-                    # 只有已证 reader 实例才携带可被改写的能力。
-                    return instance_class in verified_readers
-                return True
-            if role in _SAFE_DATA_ROLES | _TYPED_VALUE_ROLES:
-                return False
-            return bool(
-                any(
-                    _capability_argument(argument, owner, depth + 1)
-                    for argument in expr.args
-                    if not isinstance(argument, ast.Starred)
-                )
-                or any(
-                    _capability_argument(keyword.value, owner, depth + 1)
-                    for keyword in expr.keywords
-                )
-            )
-        role = _expr_role(expr, owner, depth + 1)
-        return role in _RESOURCE_ROLES
+        return False
 
-    def _container_binding_mutated(
-        name: str, owner: ast.AST | None, depth: int = 0
+    def _helper_param_unsafe(
+        helper: ast.FunctionDef, param: str, depth: int = 0
     ) -> bool:
-        """Name bound container 在文件内被 loop/partial/mutation 更新：内容不枚举。"""
+        """本 scope helper 形参被改造成 capability/mutable container 或转发出去。"""
         if depth > 4:
             return True
-        root: ast.AST = owner if owner is not None else tree
-        for node in ast.walk(root):
+        for node in ast.walk(helper):
+            if (
+                isinstance(node, ast.AugAssign)
+                and isinstance(node.target, ast.Name)
+                and node.target.id == param
+                and _state(node.value, helper, depth + 1) != "data"
+            ):
+                return True
+            if isinstance(node, ast.Assign):
+                for target in node.targets:
+                    if (
+                        isinstance(target, ast.Name)
+                        and target.id == param
+                        and _state(node.value, helper, depth + 1) != "data"
+                    ):
+                        return True
+                    if (
+                        isinstance(target, ast.Subscript)
+                        and isinstance(target.value, ast.Name)
+                        and target.value.id == param
+                        and _state(node.value, helper, depth + 1) != "data"
+                    ):
+                        return True
             if isinstance(node, ast.Call) and isinstance(node.func, ast.Attribute):
                 if not (
-                    isinstance(node.func.value, ast.Name) and node.func.value.id == name
+                    isinstance(node.func.value, ast.Name) and node.func.value.id == param
                 ):
                     continue
                 if node.func.attr not in _CONTAINER_MUTATORS:
                     continue
                 if any(isinstance(arg, ast.Starred) for arg in node.args):
                     return True
-                if any(
-                    _capability_argument(arg, owner, depth + 1) for arg in node.args
+                if any(_state(arg, helper, depth + 1) != "data" for arg in node.args):
+                    return True
+            if isinstance(node, ast.Call):
+                callee = node.func
+                if (
+                    isinstance(callee, ast.Attribute)
+                    and isinstance(callee.value, ast.Name)
+                    and callee.value.id == param
+                    and callee.attr not in _DATA_METHODS
                 ):
                     return True
-                for arg in node.args:
-                    if (
-                        isinstance(arg, ast.Name)
-                        and arg.id not in imports
-                        and arg.id not in local_class_defs
-                        and not _assigned_values(owner, arg.id)
-                    ):
-                        # loop item/partial update 等无法枚举来源的容器内容
-                        return True
-                if any(
-                    _capability_argument(keyword.value, owner, depth + 1)
-                    for keyword in node.keywords
+                if (
+                    isinstance(callee, ast.Name)
+                    and callee.id not in local_functions
+                    and callee.id not in _PURE_BUILTINS
+                    and callee.id not in _BUILTIN_CALLABLE_NAMES
+                    and any(
+                        isinstance(arg, ast.Name) and arg.id == param
+                        for arg in node.args
+                    )
                 ):
                     return True
-            if isinstance(node, (ast.Assign, ast.AugAssign, ast.AnnAssign)):
-                targets = node.targets if isinstance(node, ast.Assign) else [node.target]
-                for target in targets:
-                    if not isinstance(target, ast.Subscript):
-                        continue
-                    if not (
-                        isinstance(target.value, ast.Name) and target.value.id == name
-                    ):
-                        continue
-                    value = getattr(node, "value", None)
-                    if value is None or _capability_argument(value, owner, depth + 1):
-                        return True
         return False
+
+    def _alias_mutation_scan(
+        aliases: set[str], owner: ast.AST | None, depth: int = 0
+    ) -> bool:
+        """沿 alias graph 与 scope 看全部 mutation（含非 literal infix/AugAssign/unpack）。"""
+        if depth > 4:
+            return True
+        expanded = _alias_names(next(iter(aliases))) if len(aliases) == 1 else set(aliases)
+        for candidate in list(aliases):
+            expanded |= _alias_names(candidate)
+        scan_root: ast.AST = owner if owner is not None else tree
+        for node in ast.walk(scan_root):
+            if owner is not None and not _owned_by_loop(node, owner):
+                continue
+            if (
+                isinstance(node, ast.AugAssign)
+                and _alias_matches(node.target, expanded)
+                and _state(node.value, owner, depth + 1) != "data"
+            ):
+                return True
+            if isinstance(node, ast.Assign):
+                for target in node.targets:
+                    if isinstance(target, ast.Subscript) and _alias_matches(
+                        target.value, expanded
+                    ):
+                        if _state(node.value, owner, depth + 1) != "data":
+                            return True
+                    elif _alias_matches(target, expanded) and _state(
+                        node.value, owner, depth + 1
+                    ) != "data":
+                        return True
+            if not isinstance(node, ast.Call) or not isinstance(node.func, ast.Attribute):
+                continue
+            if node.func.attr not in _CONTAINER_MUTATORS:
+                continue
+            if not _alias_matches(node.func.value, expanded):
+                continue
+            if any(isinstance(arg, ast.Starred) for arg in node.args):
+                return True
+            if any(_state(arg, owner, depth + 1) != "data" for arg in node.args):
+                return True
+            if any(
+                _state(keyword.value, owner, depth + 1) != "data"
+                for keyword in node.keywords
+            ):
+                return True
+            for arg in node.args:
+                if isinstance(arg, ast.Name) and not _assigned_values(owner, arg.id) and arg.id not in imports and arg.id not in local_class_defs:
+                    return True
+        for node in ast.walk(tree):
+            if not isinstance(node, ast.Call) or not isinstance(node.func, ast.Name):
+                continue
+            helper = local_functions.get(node.func.id)
+            if helper is None:
+                continue
+            params = [argument.arg for argument in helper.args.posonlyargs + helper.args.args]
+            for index, arg in enumerate(node.args):
+                if index >= len(params) or not isinstance(arg, ast.Name):
+                    continue
+                if arg.id in expanded and _helper_param_unsafe(helper, params[index], depth + 1):
+                    return True
+        return False
+
+    def _state(expr: ast.expr, owner: ast.AST | None, depth: int = 0) -> str:
+        """shared value-resolution：cap / unknown / data 三态（unknown 按 unresolved）。"""
+        if depth > 4:
+            return "unknown"
+        if isinstance(expr, ast.Constant):
+            # None 不是 resource；optional 参数/值按 data 处理，是否可为空由调用契约判定。
+            return "data"
+        if isinstance(expr, ast.JoinedStr):
+            return _merge_states(
+                [
+                    _state(value.value, owner, depth + 1)
+                    for value in expr.values
+                    if isinstance(value, ast.FormattedValue)
+                ]
+            )
+        if isinstance(expr, ast.Starred):
+            return _state(expr.value, owner, depth + 1)
+        if isinstance(expr, (ast.List, ast.Tuple, ast.Set)):
+            return _merge_states([_state(element, owner, depth + 1) for element in expr.elts])
+        if isinstance(expr, ast.Dict):
+            return _merge_states(
+                [_state(value, owner, depth + 1) for value in expr.values]
+                + [_state(key, owner, depth + 1) for key in expr.keys if key is not None]
+            )
+        if isinstance(expr, (ast.ListComp, ast.SetComp, ast.GeneratorExp, ast.DictComp)):
+            return "unknown"
+        if isinstance(expr, ast.IfExp):
+            return _merge_states(
+                [_state(expr.body, owner, depth + 1), _state(expr.orelse, owner, depth + 1)]
+            )
+        if isinstance(expr, ast.BoolOp):
+            return _merge_states([_state(value, owner, depth + 1) for value in expr.values])
+        if isinstance(expr, ast.BinOp) and isinstance(expr.op, (ast.Add, ast.Mult)):
+            left = _state(expr.left, owner, depth + 1)
+            right = _state(expr.right, owner, depth + 1)
+            if "cap" in {left, right}:
+                return "cap"
+            if "unknown" in {left, right}:
+                return "unknown"
+            return "data"
+        if isinstance(expr, ast.Name):
+            if expr.id in local_class_defs:
+                return "cap"
+            entry = imports.get(expr.id)
+            if entry is not None and entry.name is None:
+                return "cap"
+            full_name = _imported_entry_name(expr)
+            if full_name and full_name in _FOREIGN_TYPE_ROLES:
+                return "cap"
+            if _local_class_of(expr, owner):
+                return "cap"
+            role = _expr_role(expr, owner, depth + 1)
+            states = [
+                _state(value, owner, depth + 1)
+                for value in _assigned_values(owner, expr.id)
+            ]
+            states.extend(
+                _state(value, owner, depth + 1)
+                for value in instance_values.get(expr.id) or []
+            )
+            if role in _RESOURCE_ROLES:
+                return "cap"
+            if _container_binding_mutated(expr.id, owner, depth + 1):
+                return "unknown"
+            if states:
+                merged = _merge_states(states)
+                if role in _SAFE_DATA_ROLES | _TYPED_VALUE_ROLES and merged == "unknown":
+                    return "unknown"
+                return merged
+            if role in _SAFE_DATA_ROLES | _TYPED_VALUE_ROLES:
+                return "data"
+            # 无 binding/无 owner 来源的 Name 不是 data 证明（未知值可能是 resource）。
+            return "unknown"
+        if isinstance(expr, ast.Attribute):
+            class_name = _local_class_of(expr.value, owner)
+            if class_name:
+                states = [
+                    _state(value, owner, depth + 1)
+                    for value in _class_field_values(class_name).get(expr.attr) or []
+                ]
+                role = _field_value_role(class_name, expr.attr, depth + 1)
+                if role in _RESOURCE_ROLES:
+                    return "cap"
+                if _class_field_mutated(class_name, expr.attr, depth + 1):
+                    return "unknown"
+                if states:
+                    return _merge_states(states)
+                if role in _SAFE_DATA_ROLES | _TYPED_VALUE_ROLES:
+                    return "data"
+                klass = local_class_defs.get(class_name)
+                if klass is not None and _class_field_data(klass, expr.attr):
+                    # dataclass/AnnAssign 类字段是 owner-local 的真实数据定义（不是任意
+                    # .validate 同名 API）：TableSpec.table 之类按数据值处理。
+                    return "data"
+                return "unknown"
+            root: ast.expr = expr
+            while isinstance(root, ast.Attribute):
+                root = root.value
+            role = _expr_role(expr, owner, depth + 1)
+            if isinstance(root, ast.Name) and root.id in imports:
+                return "cap" if role in _RESOURCE_ROLES else ("data" if role in _SAFE_DATA_ROLES | _TYPED_VALUE_ROLES else "unknown")
+            return "cap" if role in _RESOURCE_ROLES else ("data" if role in _SAFE_DATA_ROLES | _TYPED_VALUE_ROLES else "unknown")
+        if isinstance(expr, ast.Subscript):
+            selected = _selected_state(expr.value, expr.slice, owner, depth + 1)
+            if selected is not None:
+                return selected
+            base_state = _state(expr.value, owner, depth + 1)
+            if base_state == "data":
+                return "data"
+            return "unknown" if base_state == "unknown" else "cap"
+        if isinstance(expr, ast.Call):
+            callee = expr.func
+            if isinstance(callee, ast.Attribute) and callee.attr in {
+                "get",
+                "pop",
+                "setdefault",
+                "__getitem__",
+            }:
+                key = expr.args[0] if expr.args else None
+                default = expr.args[1] if len(expr.args) > 1 else None
+                selected = _selected_state(callee.value, key, owner, depth + 1, default)
+                if selected is not None:
+                    return selected
+                return "unknown"
+            role = _expr_role(expr, owner, depth + 1)
+            if role in _RESOURCE_ROLES:
+                instance_class = _expr_instance_class(expr)
+                if instance_class:
+                    return "cap" if instance_class in verified_readers else "data"
+                return "cap"
+            if role in _SAFE_DATA_ROLES | _TYPED_VALUE_ROLES:
+                return "data"
+            states = [
+                _state(argument, owner, depth + 1)
+                for argument in expr.args
+                if not isinstance(argument, ast.Starred)
+            ] + [_state(keyword.value, owner, depth + 1) for keyword in expr.keywords]
+            # 未声明逃逸契约的 callee：实参全是 data 时结果按 data 处理（纯文本/数据
+            # helper 的 BinOp/f-string 结果）；出现 capability/未证实参才按 unresolved。
+            if any(state == "cap" for state in states):
+                return "cap"
+            if any(state == "unknown" for state in states):
+                return "unknown"
+            return "data"
+        return "unknown"
+
+    def _capability_argument(
+        expr: ast.expr, owner: ast.AST | None, depth: int = 0
+    ) -> bool:
+        """capability = shared value-resolution 结果不是 raw data。"""
+        return _state(expr, owner, depth) != "data"
+
+    def _container_binding_mutated(
+        name: str, owner: ast.AST | None, depth: int = 0
+    ) -> bool:
+        """沿 alias graph 与 scope 看容器 mutation（含非 literal infix/AugAssign）。"""
+        return _alias_mutation_scan({name}, owner, depth)
 
     def _class_field_mutated(
         class_name: str, field: str, depth: int = 0
     ) -> bool:
-        """file-local class 字段被非 literal/未知更新：无法枚举内容。"""
+        """file-local class 字段被 owner-scoped 的类内/类外写入才 taint。
+
+        不能用整树 alias graph 的裸文本匹配：其它 scope 里同名字段/局部变量写入
+        （例如把 TableSpec.table 读进 local var 后再赋值）不能搅混 owner 身份。
+        """
         if depth > 4:
             return True
         klass = local_class_defs.get(class_name)
         if klass is None:
             return True
         for node in ast.walk(klass):
-            if isinstance(node, (ast.Assign, ast.AugAssign, ast.AnnAssign)):
+            value = getattr(node, "value", None)
+            if isinstance(node, (ast.Assign, ast.AnnAssign, ast.AugAssign, ast.Delete)):
                 targets = node.targets if isinstance(node, ast.Assign) else [node.target]
-                for target in targets:
-                    if not (
-                        isinstance(target, ast.Attribute)
-                        and isinstance(target.value, ast.Name)
-                        and target.value.id in {"self", "cls"}
-                        and target.attr == field
-                    ):
-                        continue
-                    value = getattr(node, "value", None)
-                    if value is None or _capability_argument(value, None, depth + 1):
-                        return True
-            if isinstance(node, ast.Call) and isinstance(node.func, ast.Attribute):
-                if not (
-                    isinstance(node.func.value, ast.Attribute)
-                    and isinstance(node.func.value.value, ast.Name)
-                    and node.func.value.value.id in {"self", "cls"}
-                    and node.func.value.attr == field
+            else:
+                continue
+            for target in targets:
+                root = target
+                while isinstance(root, (ast.Subscript, ast.Starred)):
+                    root = root.value
+                if (
+                    isinstance(root, ast.Attribute)
+                    and root.attr == field
+                    and isinstance(root.value, ast.Name)
+                    and root.value.id in {"self", "cls"}
+                    and (value is None or _state(value, None, depth + 1) != "data")
                 ):
+                    return True
+        for node in ast.walk(tree):
+            value = getattr(node, "value", None)
+            targets: list[ast.expr] = []
+            if isinstance(node, ast.Assign):
+                targets = list(node.targets)
+            elif isinstance(node, (ast.AnnAssign, ast.AugAssign, ast.Delete)):
+                targets = [node.target]
+            for target in targets:
+                root = target
+                while isinstance(root, (ast.Subscript, ast.Starred)):
+                    root = root.value
+                if not (isinstance(root, ast.Attribute) and root.attr == field):
                     continue
+                base = root.value
+                owner_class = _local_class_of(base, None)
+                class_object = isinstance(base, ast.Name) and base.id == class_name
+                if (owner_class == class_name or class_object) and (
+                    value is None or _state(value, None, depth + 1) != "data"
+                ):
+                    return True
+            if isinstance(node, ast.Call) and isinstance(node.func, ast.Attribute):
                 if node.func.attr not in _CONTAINER_MUTATORS:
                     continue
-                if any(isinstance(arg, ast.Starred) for arg in node.args):
-                    return True
-                if any(_capability_argument(arg, None, depth + 1) for arg in node.args):
+                root = node.func.value
+                while isinstance(root, (ast.Subscript, ast.Starred)):
+                    root = root.value
+                if not (isinstance(root, ast.Attribute) and root.attr == field):
+                    continue
+                base = root.value
+                if _local_class_of(base, None) == class_name or (
+                    isinstance(base, ast.Name) and base.id == class_name
+                ):
                     return True
         return False
 
+    def _sqlite_store_path_ctor(node: ast.Call) -> bool:
+        """真实 app.core.storage.sqlite_store.SQLiteStore(paths=<DatabasePathSet>)。
+
+        只认 canonical constructor + 唯一 keyword paths 且实参是已证 PathSet
+        locator；普通 str/dict/object/FakePaths.validate() 都不成立，也不把
+        SQLiteStore 当任意 capability sink 或 readonly 工厂 fall through。
+        """
+        if _call_name(node.func, imports) != "app.core.storage.sqlite_store.SQLiteStore":
+            return False
+        if node.args or len(node.keywords) != 1:
+            return False
+        keyword = node.keywords[0]
+        if keyword.arg != "paths" or isinstance(keyword.value, ast.Starred):
+            return False
+        owner = enclosing_function_by_node.get(id(node))
+        return _expr_role(keyword.value, owner, 1) == _ROLE_PATHSET
+
     def _proven_argument_api(node: ast.Call) -> bool:
+        if _sqlite_store_path_ctor(node):
+            return True
         if isinstance(node.func, ast.Name):
             if node.func.id in _PURE_BUILTINS or node.func.id in _BUILTIN_CALLABLE_NAMES:
                 return True
@@ -3945,7 +4447,22 @@ def _native_patched_tree(
         if _is_reflection(expr):
             return _ROLE_UNKNOWN
         receiver_role = _expr_role(expr.value, owner, depth + 1)
-        if receiver_role in {_ROLE_DATA, _ROLE_PATHSET}:
+        if receiver_role == _ROLE_FILEMETA:
+            # pyarrow ParquetFile 只暴露只读元信息/数据属性；文件句柄或 DB 能力都不从这里来。
+            if expr.attr in {"metadata", "schema"}:
+                return _ROLE_FILEMETA
+            if expr.attr in {"num_rows", "num_columns", "num_row_groups"}:
+                return _ROLE_DATA
+            return _ROLE_UNKNOWN
+        if receiver_role == _ROLE_PATHSET:
+            # DatabasePathSet 只是路径 locator：字段仍是 Path/环境枚举，不是
+            # 任意 DB 控制权限；未知成员不能按 data 放行。
+            if expr.attr in {"duckdb_path", "sqlite_path", "run_root"}:
+                return _ROLE_PATH
+            if expr.attr == "env":
+                return _ROLE_DATA
+            return _ROLE_UNKNOWN
+        if receiver_role == _ROLE_DATA:
             return _ROLE_DATA
         if receiver_role == _ROLE_PATH:
             if expr.attr in {"parent", "anchor"}:
@@ -3979,6 +4496,9 @@ def _native_patched_tree(
             return _ROLE_UNKNOWN
         callee = expr.func
         if isinstance(callee, ast.Name):
+            if callee.id == "object":
+                # object() 是 bare instance，不是 data；它不能作为 value-role 证据。
+                return _ROLE_UNKNOWN
             if callee.id in _PURE_BUILTINS:
                 if callee.id in {"str", "repr", "format", "len", "bool"}:
                     return _ROLE_DATA
@@ -3997,6 +4517,8 @@ def _native_patched_tree(
             provider_role = _provider_call_role(callee)
             if provider_role:
                 return provider_role
+            if _sqlite_store_path_ctor(expr):
+                return _ROLE_SQLITESTORE
             return _ROLE_UNKNOWN
         if not isinstance(callee, ast.Attribute):
             return _ROLE_UNKNOWN
@@ -4016,6 +4538,12 @@ def _native_patched_tree(
                 return _return_role_of(method, depth + 1)
             return _ROLE_UNKNOWN
         receiver_role = _expr_role(callee.value, owner, depth + 1)
+        if receiver_role == _ROLE_PATHSET:
+            # 真实 owner 契约 app/core/storage/path_policy.py::DatabasePathSet.validate
+            # 返回 DatabasePathSet；只认无参 validate()，其它同名方法不授角色。
+            if callee.attr == "validate" and not expr.args and not expr.keywords:
+                return _ROLE_PATHSET
+            return _ROLE_UNKNOWN
         if receiver_role == _ROLE_CONN:
             if callee.attr in {"execute", "cursor"}:
                 return _ROLE_CURSOR
@@ -4064,10 +4592,65 @@ def _native_patched_tree(
                 return _ROLE_DUCKCONN
             if callee.attr in {"close"}:
                 return _ROLE_NONE
+            # 真实 DuckDBStore typed 接口：SQL 文本仍由 schema 证明逐条审计，
+            # 这里只给返回角色/非 namespace 写身份，不等于 SQL 授权。
+            if callee.attr == "read_query":
+                return _ROLE_DATA
+            if callee.attr == "_assert_simple_identifier":
+                if len(expr.args) == 1 and not expr.keywords:
+                    return _ROLE_DATA
+                return _ROLE_UNKNOWN
+            if callee.attr in {"transaction", "write_connection"}:
+                return _ROLE_DUCKCONN
+            if callee.attr == "execute_script":
+                return _ROLE_NONE
+        if receiver_role == _ROLE_SQLITESTORE:
+            # 真实 SQLiteStore typed 接口；SQL 文本仍由具体证明逐条审计。
+            if callee.attr in {"transaction", "connection"}:
+                return _ROLE_CONN
+            if callee.attr == "execute":
+                return _ROLE_NONE
+            if callee.attr == "query":
+                return _ROLE_DATA
+            if callee.attr == "db_path":
+                return _ROLE_PATH
+            if callee.attr == "paths":
+                return _ROLE_PATHSET
         if receiver_role == _ROLE_PATH:
-            if callee.attr in {"read_text", "read_bytes", "exists", "is_file", "is_dir", "stat"}:
+            if callee.attr in {"is_file", "is_dir", "exists", "stat"}:
+                if expr.args or expr.keywords:
+                    return _ROLE_UNKNOWN
+                return _ROLE_DATA
+            if callee.attr in {"read_text", "read_bytes"}:
+                # Path.read_text/read_bytes 只有无位置参数、仅有 literal encoding/errors
+                # 才是真实只读文本读取；未知 kwargs 不能因 receiver 是 Path 就放行。
+                if expr.args:
+                    return _ROLE_UNKNOWN
+                for keyword in expr.keywords:
+                    if keyword.arg not in {"encoding", "errors"} or not (
+                        isinstance(keyword.value, ast.Constant)
+                        and isinstance(keyword.value.value, str)
+                    ):
+                        return _ROLE_UNKNOWN
                 return _ROLE_DATA
             if callee.attr == "open":
+                # 只认 literal 只读 mode（默认 r）；open("w") 不是只读文件打开。
+                mode = "r"
+                if expr.args:
+                    if len(expr.args) > 1 or not (
+                        isinstance(expr.args[0], ast.Constant)
+                        and isinstance(expr.args[0].value, str)
+                    ):
+                        return _ROLE_UNKNOWN
+                    mode = expr.args[0].value
+                if not mode or any(character not in "rbt" for character in mode):
+                    return _ROLE_UNKNOWN
+                for keyword in expr.keywords:
+                    if keyword.arg not in {"encoding", "errors"} or not (
+                        isinstance(keyword.value, ast.Constant)
+                        and isinstance(keyword.value.value, str)
+                    ):
+                        return _ROLE_UNKNOWN
                 return _ROLE_FILE
             if callee.attr in {"unlink", "mkdir", "touch", "rmdir", "rename", "replace"}:
                 return _ROLE_NONE
@@ -4415,7 +4998,11 @@ def _native_patched_tree(
             return False
         for node in ast.walk(function):
             if isinstance(node, (ast.Assign, ast.AnnAssign, ast.AugAssign, ast.Delete)):
-                targets = node.targets if isinstance(node, ast.Assign) else [node.target]
+                targets = (
+                    node.targets
+                    if isinstance(node, (ast.Assign, ast.Delete))
+                    else [node.target]
+                )
                 assigned = getattr(node, "value", None)
                 for target in targets:
                     if isinstance(target, ast.Attribute):
@@ -4545,7 +5132,11 @@ def _native_patched_tree(
                 if not class_name:
                     return False
                 target = _method_defs(class_name).get(call_func.attr)
-                if target is None or not _native_effect_free(target, depth + 1):
+                if target is None:
+                    if _call_role(node, function_owner, 1) == _ROLE_UNKNOWN:
+                        return False
+                    continue
+                if not _native_effect_free(target, depth + 1):
                     return False
                 continue
             if (
@@ -4558,7 +5149,11 @@ def _native_patched_tree(
             class_name = _local_class_of(receiver, function_owner)
             if class_name:
                 target = _method_defs(class_name).get(call_func.attr)
-                if target is None or not _native_effect_free(target, depth + 1):
+                if target is None:
+                    if _call_role(node, function_owner, 1) == _ROLE_UNKNOWN:
+                        return False
+                    continue
+                if not _native_effect_free(target, depth + 1):
                     return False
                 continue
             if capability_args and not _proven_argument_api(node):
@@ -4580,7 +5175,10 @@ def _native_patched_tree(
             return _ROLE_UNKNOWN
         _return_role_computing.add(key)
         try:
-            if not _native_effect_free(function, depth + 1):
+            connector_role = _local_connector_role(function)
+            if connector_role:
+                role = connector_role
+            elif not _native_effect_free(function, depth + 1):
                 role = _ROLE_UNKNOWN
             else:
                 returns = [
@@ -4589,6 +5187,31 @@ def _native_patched_tree(
                 if not returns:
                     role = _ROLE_NONE
                 else:
+                    class_name = _enclosing_class_name(function)
+                    klass = local_class_defs.get(class_name) if class_name else None
+                    class_member = klass is not None and any(
+                        member is function for member in klass.body
+                    )
+                    params = {
+                        argument.arg
+                        for argument in function.args.posonlyargs
+                        + function.args.args
+                        + function.args.kwonlyargs
+                    }
+                    direct_param_return = any(
+                        isinstance(value, ast.Name)
+                        and value.id in params
+                        and _param_annotation(function, value.id) is None
+                        for value in returns
+                        if value is not None
+                    )
+                    # 未证 reader 类方法直接 return 未注解参数：callsite actual
+                    # 不能把该返回值升级为 data（foreign reader result 洞）。
+                    unproven_direct_param_return = bool(
+                        direct_param_return
+                        and class_member
+                        and class_name not in verified_readers
+                    )
                     roles: set[str] = set()
                     for value in returns:
                         if value is None:
@@ -4596,7 +5219,9 @@ def _native_patched_tree(
                         value_role = _expr_role(value, function, 1)
                         if value_role != _ROLE_NONE:
                             roles.add(value_role)
-                    if not roles:
+                    if unproven_direct_param_return:
+                        role = _ROLE_UNKNOWN
+                    elif not roles:
                         role = _ROLE_NONE
                     elif len(roles) == 1 and next(iter(roles)) in (
                         _SAFE_DATA_ROLES
@@ -4752,6 +5377,61 @@ def _native_patched_tree(
                 ):
                     return _ROLE_CONN
         return _ROLE_UNKNOWN
+
+    def _local_connector_role(function: ast.FunctionDef | ast.AsyncFunctionDef) -> str:
+        """单 return canonical duckdb.connect 的 file-local connector -> 连接 handle。
+
+        只识别结构，不证明 read_only 语义：fresh destination/read_only 仍由
+        prove_schema_init_fresh_store 单独证明；这里不给 connect/read_only 授权。
+        """
+        statements = [
+            statement
+            for statement in function.body
+            if not (
+                isinstance(statement, ast.Expr)
+                and isinstance(statement.value, ast.Constant)
+            )
+        ]
+        returns = [node for node in statements if isinstance(node, ast.Return)]
+        if len(returns) != 1 or not isinstance(returns[0].value, ast.Call):
+            return ""
+        for statement in statements:
+            if isinstance(statement, ast.Return):
+                continue
+            if isinstance(statement, ast.Assign) and all(
+                isinstance(target, ast.Name) for target in statement.targets
+            ):
+                continue
+            return ""
+        connect = returns[0].value
+        if _call_name(connect.func, imports) != "duckdb.connect":
+            return ""
+        parameters = [
+            argument.arg
+            for argument in function.args.posonlyargs + function.args.args
+        ]
+        if not parameters:
+            return ""
+        first = connect.args[0] if connect.args else None
+        if isinstance(first, ast.Call) and isinstance(first.func, ast.Name):
+            first = first.args[0] if first.args else None
+        if not (isinstance(first, ast.Name) and first.id in parameters):
+            return ""
+        for keyword in connect.keywords:
+            if keyword.arg == "read_only":
+                if isinstance(keyword.value, ast.Constant) and isinstance(
+                    keyword.value.value, bool
+                ):
+                    continue
+                if isinstance(keyword.value, ast.Name) and keyword.value.id in parameters:
+                    continue
+                return ""
+            if keyword.arg == "config":
+                if isinstance(keyword.value, (ast.Dict, ast.Name)):
+                    continue
+                return ""
+            return ""
+        return _ROLE_DUCKCONN
 
     def _interface_creation(
         expr: ast.expr, call: ast.AST | None, depth: int = 0
@@ -4966,6 +5646,48 @@ def _native_patched_tree(
         if len(returns) == 1 and returns[0] is not None:
             return _expr_role(returns[0], target, 1) in {_ROLE_CONN, _ROLE_CURSOR}
         return False
+    def _literal_builtin_import_unshadowed(call: ast.Call) -> bool:
+        """literal __import__ 必须是真实 builtin，而不是文件内被劫持的同名 binding。
+
+        只沿 call 的真实词法父链检查（module/enclosing function/class body）：
+        任何 def/import/assign/conditional/别名/rebind 都让 builtin identity 不可证；
+        native namespace（globals()/vars()/builtins）上的 __import__ 显式或动态
+        key 写入同样不可证。无关函数里的同名局部函数不在父链上，不会误伤本文件
+        其它合法 literal import。
+        """
+        chain: list[str] = []
+        node: ast.AST | None = role_parents.get(id(call))
+        while node is not None:
+            scope_id = inventory.scope_id_of(node)
+            if scope_id is not None:
+                chain.append(scope_id)
+            node = role_parents.get(id(node))
+        if not chain:
+            return False
+        for index, scope_id in enumerate(chain):
+            scope = inventory.scope(scope_id)
+            if scope.kind == "class" and index > 0:
+                # class body 的命名空间只在类体自身执行时可见；方法/嵌套作用域
+                # 的 Name 查找跳过 class scope，不能把类体内的定义当成劫持。
+                continue
+            if inventory.bindings("__import__", scope_id, value_only=False):
+                return False
+            # exec/eval 或 star import 可以不可枚举地改写当前词法作用域的
+            # global namespace（exec("__import__ = fake") / from x import *），
+            # 这种“无法证明的上层 globalns 修改”条件下 builtin identity 不成立。
+            if any(
+                item.reason in {"dynamic_execution", "star_import"}
+                for item in inventory.unproven(scope_id)
+            ):
+                return False
+        for mutation in inventory.mutations(name="__import__"):
+            # globals()/vars()/builtins 这类 native namespace 对 __import__ 的显式
+            # 或动态 key 写入都可能替换真实 builtin；普通 dict 的 "__import__" key
+            # 不是 builtin 劫持，不能因此误伤合法文件。
+            if mutation.native and mutation.name in {None, "__import__"}:
+                return False
+        return True
+
     def _literal_import_module(expr: ast.expr) -> str:
         """__import__("pkg").attr 链的精确 module 路径；非字面/带 kwargs 返回 ""。"""
         if (
@@ -5035,7 +5757,11 @@ def _native_patched_tree(
             )
             # literal __import__ 不能单独豁免其所有方法：先解析精确 module 路径，
             # 只有 canonical provider 模块/成员给 typed 角色时才放行，且不接受
-            # capability 实参。
+            # capability 实参。builtin identity 必须先被证明：文件内同名 def/
+            # import/assign/conditional/rebind 或 native namespace 写入都会让
+            # __import__("datetime") 实际调用 fake module，typed 角色不成立。
+            if not _literal_builtin_import_unshadowed(imported_root):
+                return False
             module_path = _literal_import_module(receiver)
             provider = module_path.split(".", 1)[0] if module_path else ""
             member = module_path.rsplit(".", 1)[-1] if "." in module_path else ""
@@ -5054,17 +5780,27 @@ def _native_patched_tree(
             target = _method_defs(class_name).get(func.attr)
             if target is None:
                 return False
-            return _native_effect_free(target, 1)
+            # 本地类方法 body 已在同一棵树的整树扫描里逐调用审计；这里不能再用
+            # 弱化前的 _native_effect_free 把内部实现（self._cursor(...).fetchall()）
+            # 当成 native namespace 写。owner 身份成立即交由整树调用图判。
+            return None
         class_name = _local_class_of(receiver, enclosing_function_by_node.get(id(call)))
         if class_name:
             target = _method_defs(class_name).get(func.attr)
             if target is None:
                 return False
-            return _native_effect_free(target, 1)
+            return None
         role = _call_role(call, enclosing_function_by_node.get(id(call)), 1)
         if role != _ROLE_UNKNOWN:
             # 同一 value-role 模型已证明语义（纯数据/provider/连接方法）→ 非 namespace 写。
             return None
+        if _expr_role(
+            receiver, enclosing_function_by_node.get(id(call)), 1
+        ) in _TYPED_VALUE_ROLES:
+            # typed receiver 上未分类的方法不是“接口对象万能方法”：
+            # Path.open("w")、read_text(mode=...)、filemeta.get/read_text/execute
+            # 都不能因为 receiver 有真实类型就被当作只读/接口放行。
+            return False
         if _is_member(receiver) or _module_dict_ref(receiver):
             return False
         if _module_like(receiver) or _value_tainted(receiver):
@@ -5326,6 +6062,10 @@ def _native_patched_tree(
         if _is_member(func):
             return True
         if isinstance(func, ast.Attribute):
+            # 已证的有界文件 artifact 调用点（_Reader.export / COPY）由
+            # _file_export_facts 单独证明；它不是任意 local method effect。
+            if id(item) in chain_exempt:
+                continue
             local_effect = _local_method_effect(item, func)
             if local_effect is False:
                 return True
@@ -5453,6 +6193,7 @@ def _native_patched_tree(
             capability_actual
             and _call_role(item, function_owner, 1) == _ROLE_UNKNOWN
             and not _proven_argument_api(item)
+            and id(item) not in chain_exempt
         ):
             return True
         if isinstance(func, ast.Attribute):
@@ -5460,11 +6201,15 @@ def _native_patched_tree(
                 func.value, enclosing_function_by_node.get(id(item))
             )
             method_target = _method_defs(method_class).get(func.attr) if method_class else None
-            if method_target is not None and not _helper_actuals_ok(
-                method_target,
-                item,
-                enclosing_function_by_node.get(id(item)),
-                skip_first=True,
+            if (
+                method_target is not None
+                and id(item) not in chain_exempt
+                and not _helper_actuals_ok(
+                    method_target,
+                    item,
+                    enclosing_function_by_node.get(id(item)),
+                    skip_first=True,
+                )
             ):
                 return True
             if _call_role(item, enclosing_function_by_node.get(id(item)), 1) != _ROLE_UNKNOWN:
@@ -5487,6 +6232,12 @@ def _native_patched_tree(
                 or func.id in bound_callables
             ):
                 continue
+            if _call_name(func, imports) == "app.core.storage.sqlite_store.SQLiteStore":
+                # 只允许真实 SQLiteStore(paths=<已证 PathSet>)；FakePaths.validate()/
+                # str/dict/object 等其它实参形状按 unknown capability fail closed。
+                if not _sqlite_store_path_ctor(item):
+                    return True
+                continue
             if func.id in imports and (
                 _foreign_call_role(func) or _provider_call_role(func)
             ):
@@ -5503,7 +6254,14 @@ def _native_patched_scope(
     module_names: set[str],
     members: frozenset[str] = _NATIVE_MEMBERS,
 ) -> bool:
-    return _native_patched_tree(scope.tree, scope.inventory, scope.imports, module_names, members)
+    return _native_patched_tree(
+        scope.tree,
+        scope.inventory,
+        scope.imports,
+        module_names,
+        members,
+        cache=scope.native_cache,
+    )
 
 
 def _attribute_patched(scope: _Scope, base: str, attrs: set[str]) -> bool:
@@ -5648,6 +6406,7 @@ def _tree_effect_preflight(scope: _Scope) -> list[str]:
         scope.imports,
         module_names,
         force_closure=True,
+        cache=scope.native_cache,
     ):
         return [
             "tree contains unproven native effect/unknown callee (entry preflight, "
@@ -5810,7 +6569,7 @@ def _loop_values(
 ) -> dict[str, list[str]]:
     if owner is None:
         return {}
-    key = id(owner)
+    key = (id(owner), _exemption_context(scope.tree))
     if key not in scope.loop_cache:
         scope.loop_cache[key] = _loop_bindings(owner)
     return scope.loop_cache[key]
@@ -7067,11 +7826,27 @@ def prove_sqlite_lazy_readonly(
     class_name: str,
     property_name: str,
     project_root: Path | None = None,
+    chain_facts: _ReadonlyChainFacts | None = None,
 ) -> Proof:
     """证明惰性属性实际返回的连接是 mode=ro 主库连接；任何 fallback/重绑失败。"""
     scope = _Scope.build(tree, module)
     owner_name = f"{module}::{class_name}.{property_name}"
+    # 同一棵树的 whole-tree preflight 必须复用调用方已证的 query chain 事实，
+    # 而不是在这里重跑一份无 context 的预检。
+    export_facts = _file_export_facts(scope)
+    _register_file_export_facts(tree, export_facts)
+    if chain_facts is None:
+        chain_facts = _readonly_chain_facts(
+            scope,
+            module=module,
+            class_name=class_name,
+            method_name="_cursor",
+            connection_property=property_name,
+        )
+    _register_readonly_chain_facts(tree, chain_facts)
     rejections: list[str] = _tree_effect_preflight(scope)
+    if export_facts is not None and not export_facts.proven:
+        rejections.extend(export_facts.rejections)
     evidence: list[str] = [
         "lazy getter：唯一 Return 返回 self.<field>；field 的 non-None 赋值只在 getter 内",
         "scope=primary_database_only：mode=ro 只保护主库，ATTACH/跨 schema 查询不在覆盖内",
@@ -7348,6 +8123,388 @@ def _sql_chain_methods(
     return chain, rejections
 
 
+@dataclass(frozen=True)
+class _ReadonlyChainFacts:
+    """已证 readonly query chain 的有界事实（供 whole-tree preflight 复用）。
+
+    只记录「链方法调用点 + 链方法内终结 execute(param)」这些具体 AST call 节点；
+    receiver 的只读性仍然未知（caller-owned），这里只把 SQL 文本事实接进 preflight，
+    不给 unknown generic receiver 开任何新权限。
+    """
+
+    class_name: str
+    method_name: str
+    connection_property: str
+    call_ids: frozenset[int]
+    proven_calls: int
+    chain: dict[str, tuple[ast.FunctionDef, str, str]]
+    records: tuple[tuple[ast.Call, str, ast.FunctionDef, str, str, SqlFact, str], ...]
+    chain_rejections: tuple[str, ...]
+    rejections: tuple[str, ...]
+
+    @property
+    def proven(self) -> bool:
+        return bool(self.call_ids) and self.proven_calls > 0
+
+
+def _set_chain_exemption(tree: ast.Module, call_ids: frozenset[int] | None) -> None:
+    if call_ids is None:
+        if hasattr(tree, "_readonly_chain_call_ids"):
+            delattr(tree, "_readonly_chain_call_ids")
+    else:
+        tree._readonly_chain_call_ids = call_ids  # type: ignore[attr-defined]
+
+
+def _exemption_context(
+    tree: ast.Module,
+) -> tuple[frozenset[int], frozenset[int], frozenset[int]]:
+    """当前整树豁免上下文（chain, file_export, write_connect）：cache 必须按它隔离。
+
+    同一 function/owner 在不同豁免上下文里 native 判断结果可能不同，缓存键不能
+    只用 function id，否则 candidate 临时豁免阶段的 native 结果会在 restore/final
+    阶段被重放。
+    """
+    return (
+        frozenset(getattr(tree, "_readonly_chain_call_ids", frozenset())),
+        frozenset(getattr(tree, "_file_export_call_ids", frozenset())),
+        frozenset(getattr(tree, "_write_connect_call_ids", frozenset())),
+    )
+
+
+def _set_write_connect_exemption(
+    tree: ast.Module, call_ids: frozenset[int] | None
+) -> None:
+    """fresh destination connector 的精确调用节点豁免；只由 schema 证明登记。"""
+    if call_ids is None:
+        if hasattr(tree, "_write_connect_call_ids"):
+            delattr(tree, "_write_connect_call_ids")
+    else:
+        tree._write_connect_call_ids = call_ids  # type: ignore[attr-defined]
+
+
+def _proven_store_internal_call_ids(
+    scope: _Scope, class_name: str, store_field: str
+) -> frozenset[int]:
+    """已证 _RawStore 类内部 self.<conn_field>.<method>() 的精确调用节点。
+
+    仅限严格审计过的 store 方法 body（execute_script/read_query/transaction/
+    write_connection），且 receiver 是 self.<proven field>；未审计方法 body
+    （如 __del__）里的调用节点绝不能进入豁免集合。
+    """
+    klass = _class_lookup(scope).get(class_name)
+    if klass is None:
+        return frozenset()
+    ids: set[int] = set()
+    for method in klass.body:
+        if not isinstance(method, ast.FunctionDef):
+            continue
+        if method.name not in _STORE_METHOD_NAMES or method.name == "__init__":
+            continue
+        for node in ast.walk(method):
+            if not isinstance(node, ast.Call) or not isinstance(node.func, ast.Attribute):
+                continue
+            receiver = node.func.value
+            if not isinstance(receiver, ast.Attribute) or receiver.attr != store_field:
+                continue
+            if not isinstance(receiver.value, ast.Name) or receiver.value.id not in {
+                "self",
+                "cls",
+            }:
+                continue
+            ids.add(id(node))
+    return frozenset(ids)
+
+
+def _register_readonly_chain_facts(
+    tree: ast.Module, facts: _ReadonlyChainFacts | None
+) -> None:
+    """把已证 chain 事实挂到同一棵树对象上（preflight 的所有入口共享同一份）。"""
+    # 只写 chain 部分；file_export 有独立 attr，绝不在这里合并/清除。
+    _set_chain_exemption(
+        tree,
+        facts.call_ids if facts is not None and facts.proven else frozenset(),
+    )
+
+
+def _readonly_subclass_closure(
+    scope: _Scope, class_name: str
+) -> tuple[tuple[str, int], ...]:
+    """file-local ClassDef 中可解析为 class_name 的派生类（含 indirect 继承链）。
+
+    readonly query 证明只覆盖 class_name 自己的方法体；任何 file-local 派生类都可能
+    override cursor 或分派到不同 sink（也包括用父类 annotation 接收子类实例时的动态
+    dispatch），因此整条继承链按 unproven call graph 处理。base 只认真实唯一的
+    file-local ClassDef；base 名在 file-local 有非 import 绑定时可能是目标类的
+    alias -> 同样 fail closed（用 "<unresolved>" 标注）。
+    """
+    module_scope = scope.inventory.module_scope_id
+    class_defs: dict[str, ast.ClassDef] = {}
+    for node in ast.walk(scope.tree):
+        if isinstance(node, ast.ClassDef):
+            class_defs.setdefault(node.name, node)
+    resolvable = {
+        name: node for name, node in class_defs.items() if _class_unique(scope, name) is node
+    }
+    edges: dict[str, list[str]] = {}
+    unresolved: list[tuple[str, int]] = []
+    for name, node in class_defs.items():
+        if name not in resolvable:
+            # 条件定义/同名多定义的 class 身份不唯一：base 指向 file-local 类名即 fail closed。
+            for base in node.bases:
+                base_name = (
+                    base.id
+                    if isinstance(base, ast.Name)
+                    else base.attr
+                    if isinstance(base, ast.Attribute)
+                    else ""
+                )
+                if base_name and (base_name in class_defs or base_name == class_name):
+                    unresolved.append((name, node.lineno))
+            continue
+        for base in node.bases:
+            if isinstance(base, ast.Name):
+                base_name = base.id
+            elif isinstance(base, ast.Attribute):
+                base_name = base.attr
+            else:
+                if any(
+                    isinstance(item, ast.Name)
+                    and (item.id in class_defs or item.id == class_name)
+                    for item in ast.walk(base)
+                ):
+                    unresolved.append((name, node.lineno))
+                continue
+            if base_name in resolvable:
+                edges.setdefault(name, []).append(base_name)
+            elif base_name in class_defs or base_name == class_name:
+                unresolved.append((name, node.lineno))
+            else:
+                events = scope.inventory.bindings(base_name, module_scope, value_only=True)
+                if any(event.kind not in {"import", "import_from"} for event in events):
+                    # Base = _Reader 这类 file-local alias 无法排除 -> fail closed。
+                    unresolved.append((name, node.lineno))
+    derived: dict[str, tuple[str, ...]] = {}
+    changed = True
+    while changed:
+        changed = False
+        for name, bases in edges.items():
+            if name == class_name or name in derived:
+                continue
+            inherited = [base for base in bases if base == class_name or base in derived]
+            if inherited:
+                derived[name] = tuple(inherited)
+                changed = True
+    info: list[tuple[str, int]] = [
+        (name, class_defs[name].lineno)
+        for name in sorted(derived, key=lambda item: class_defs[item].lineno)
+    ]
+    info.extend(unresolved)
+    return tuple(info)
+
+
+def _readonly_chain_facts(
+    scope: _Scope,
+    *,
+    module: str,
+    class_name: str,
+    method_name: str,
+    connection_property: str,
+) -> _ReadonlyChainFacts | None:
+    """无副作用：从真实类内转发链收集已证 strict SELECT/readonly PRAGMA 的调用点。
+
+    任何一处不确定（未知 receiver、非单值/未知 SQL、非 select/readonly_pragma、
+    多语句、跨 schema、方法被当值传递/反射/重绑、executemany/executescript）
+    一律返回 None —— 调用方继续跑无 context 的整树 preflight（fail closed）。
+    """
+    tree = scope.tree
+    parents = _parents(tree)
+    empty = _ReadonlyChainFacts(
+        class_name=class_name,
+        method_name=method_name,
+        connection_property=connection_property,
+        call_ids=frozenset(),
+        proven_calls=0,
+        chain={},
+        records=(),
+        chain_rejections=(),
+        rejections=(),
+    )
+    klass = _class_unique(scope, class_name)
+    if klass is None:
+        return empty
+    chain, chain_rejections = _sql_chain_methods(scope, klass)
+    structure_rejections: list[str] = []
+    # 继承链是 unproven call graph：派生类可以 override cursor sink、row/rows 或连接属性，
+    # 也可能通过父类 annotation 接收子类实际值触发动态 dispatch。只要 file-local 能解析
+    # 出派生关系或无法排除 alias，就不给任何 preflight 豁免（fail closed）。
+    subclass_closure = _readonly_subclass_closure(scope, class_name)
+    derived_names = {name for name, _line in subclass_closure}
+    for name, line in subclass_closure:
+        structure_rejections.append(
+            f"line {line}: class {name} resolves to a subclass/alias of {class_name}; "
+            "inheritance chain is an unproven cursor call graph"
+        )
+    if method_name not in chain or chain[method_name][2]:
+        structure_rejections.append(f"{method_name} is not a terminal execute() sink")
+    # 方法作为值传递 / 反射访问 / 重绑：调用点不可枚举 -> 不给任何 preflight 豁免。
+    for node in ast.walk(tree):
+        if isinstance(node, ast.Attribute) and node.attr in chain:
+            parent = parents.get(id(node))
+            if not (isinstance(parent, ast.Call) and parent.func is node):
+                structure_rejections.append(
+                    f"line {node.lineno}: {node.attr} passed as a value "
+                    "(call sites not enumerable)"
+                )
+            elif isinstance(node.ctx, ast.Store):
+                structure_rejections.append(f"line {node.lineno}: {node.attr} rebound")
+        if (
+            isinstance(node, ast.Call)
+            and isinstance(node.func, ast.Name)
+            and node.func.id == "getattr"
+            and len(node.args) >= 2
+            and isinstance(node.args[1], ast.Constant)
+            and node.args[1].value in chain
+        ):
+            structure_rejections.append(
+                f"line {node.lineno}: getattr resolves {node.args[1].value} dynamically"
+            )
+        if (
+            isinstance(node, ast.Attribute)
+            and node.attr == connection_property
+            and isinstance(node.ctx, ast.Store)
+        ):
+            structure_rejections.append(
+                f"line {node.lineno}: {connection_property} property/attribute rebound"
+            )
+    candidate_ids: set[int] = set()
+    for function, parameter, _target in chain.values():
+        for node in ast.walk(function):
+            if (
+                isinstance(node, ast.Call)
+                and isinstance(node.func, ast.Attribute)
+                and node.func.attr == "execute"
+                and node.args
+                and isinstance(node.args[0], ast.Name)
+                and node.args[0].id == parameter
+            ):
+                candidate_ids.add(id(node))
+    # 链方法自身的调用点（reader.row(sql) / self.row(sql)）：SQL 实参是否成立由下面
+    # 的逐值分类决定；这里只是让同树 helper 解析（_resolve_patterns/_iso_producers
+    # 内部会再跑一次整树 native 扫描）不被自己这条链挡住。任何未知 hole 都会让
+    # 最终 facts 不可证 -> 豁免集合被撤销（fail closed）。
+    for node in ast.walk(tree):
+        if not isinstance(node, ast.Call) or not isinstance(node.func, ast.Attribute):
+            continue
+        if node.func.attr not in chain:
+            continue
+        if _receiver_class(node.func.value, scope, _enclosing_function(tree, node.lineno)) != (
+            class_name
+        ):
+            continue
+        candidate_ids.add(id(node))
+    structural_ok = not chain_rejections and not structure_rejections
+    call_ids: set[int] = set()
+    records: list[tuple[ast.Call, str, ast.FunctionDef, str, str, SqlFact, str]] = []
+    rejections: list[str] = []
+    previous = getattr(tree, "_readonly_chain_call_ids", None)
+    if structural_ok:
+        # 同树已证的文件 artifact 调用点（_Reader.export）也必须让本轮的
+        # ISO/date 解析看到；它由 _file_export_facts 独立证明，不是这里创建的权限。
+        _set_chain_exemption(tree, frozenset(candidate_ids) | frozenset(previous or ()))
+    try:
+        for node in ast.walk(tree):
+            if not isinstance(node, ast.Call) or not isinstance(node.func, ast.Attribute):
+                continue
+            name = node.func.attr
+            if name not in chain:
+                continue
+            caller = _enclosing_function(tree, node.lineno)
+            receiver_class = _receiver_class(node.func.value, scope, caller)
+            if receiver_class is not None and receiver_class != class_name:
+                if receiver_class in derived_names:
+                    # 派生类继承的 sink 不是 class_name 自己的已证方法体；不能按方法名
+                    # 与父类同名就当作同一个 readonly 调用图。
+                    rejections.append(
+                        f"line {node.lineno}: {name}() receiver {receiver_class} derives from "
+                        f"{class_name}; inherited cursor sink is not proven readonly"
+                    )
+                    continue
+                # 兄弟类同名方法不是目标类的 SELECT，不能混入事实；直接忽略。
+                continue
+            if receiver_class is None:
+                rejections.append(
+                    f"line {node.lineno}: {name}() receiver identity unknown "
+                    f"(not {class_name})"
+                )
+                continue
+            if len(node.args) != 1 or node.keywords or isinstance(node.args[0], ast.Starred):
+                rejections.append(
+                    f"line {node.lineno}: {name}() takes exactly one positional SQL arg here"
+                )
+                continue
+            function, parameter, _target = chain[name]
+            if (
+                caller is not None
+                and caller.name in chain
+                and isinstance(node.args[0], ast.Name)
+                and node.args[0].id == chain[caller.name][1]
+            ):
+                # 类内转发边已由外层真实调用点覆盖。
+                call_ids.add(id(node))
+                continue
+            patterns = _resolve_patterns(node.args[0], scope, caller)
+            if patterns is None:
+                rejections.append(
+                    f"line {node.lineno}: SQL argument of {name}() is not resolvable"
+                )
+                continue
+            if len(patterns) > 4:
+                rejections.append(
+                    f"line {node.lineno}: {name}() has {len(patterns)} candidate SQL values"
+                )
+                continue
+            caller_owner = _owner_name(module, _enclosing_class(tree, node.lineno), caller)
+            for pattern in patterns:
+                fact = _classify_pattern(pattern)
+                if fact.kind not in {"select", "readonly_pragma"}:
+                    rejections.append(
+                        f"line {node.lineno}: {name}() SQL kind={fact.kind} "
+                        f"({fact.evidence}) is not strict SELECT/readonly PRAGMA"
+                    )
+                    continue
+                if fact.statements != 1:
+                    rejections.append(
+                        f"line {node.lineno}: {name}() passes {fact.statements} statements"
+                    )
+                    continue
+                if not fact.main_only:
+                    rejections.append(
+                        f"line {node.lineno}: {name}() SQL may target a non-main schema "
+                        "(mode=ro protects the primary database only)"
+                    )
+                    continue
+                records.append(
+                    (node, name, function, parameter, caller_owner, fact, pattern)
+                )
+                call_ids.add(id(node))
+    finally:
+        _set_chain_exemption(tree, previous)
+    if not records:
+        rejections.append("no proven SQL argument reached the cursor sink")
+    exempt = structural_ok and not rejections and bool(records)
+    return _ReadonlyChainFacts(
+        class_name=class_name,
+        method_name=method_name,
+        connection_property=connection_property,
+        call_ids=frozenset(candidate_ids | call_ids) if exempt else frozenset(),
+        proven_calls=len(records),
+        chain=chain,
+        records=tuple(records),
+        chain_rejections=tuple(chain_rejections) + tuple(structure_rejections),
+        rejections=tuple(rejections),
+    )
+
+
 def prove_strict_select_cursor(
     tree: ast.Module,
     *,
@@ -7356,11 +8513,25 @@ def prove_strict_select_cursor(
     method_name: str = "_cursor",
     connection_property: str = "sqlite",
     project_root: Path | None = None,
+    chain_facts: _ReadonlyChainFacts | None = None,
 ) -> Proof:
     """沿真实类内转发链收集 _cursor 的实际 SQL 参数并分类。"""
     scope = _Scope.build(tree, module)
     owner_name = f"{module}::{class_name}.{method_name}"
+    export_facts = _file_export_facts(scope)
+    _register_file_export_facts(tree, export_facts)
+    if chain_facts is None:
+        chain_facts = _readonly_chain_facts(
+            scope,
+            module=module,
+            class_name=class_name,
+            method_name=method_name,
+            connection_property=connection_property,
+        )
+    _register_readonly_chain_facts(tree, chain_facts)
     rejections: list[str] = _tree_effect_preflight(scope)
+    if export_facts is not None and not export_facts.proven:
+        rejections.extend(export_facts.rejections)
     evidence: list[str] = [
         "collect call sites：_cursor 及其文件内转发方法（self.row/rows/scalar）的全部实际参数",
         "每个实际参数必须解析为单条 SELECT 或只读 PRAGMA，且只引用主 schema；未知/多值/ATTACH 全拒绝",
@@ -7378,139 +8549,70 @@ def prove_strict_select_cursor(
             tuple(rejections),
             _PROOF_BOUNDARIES_COMMON,
         )
-    chain, chain_rejections = _sql_chain_methods(scope, klass)
-    rejections.extend(chain_rejections)
-    if method_name not in chain or chain[method_name][2]:
-        rejections.append(f"{method_name} is not a terminal execute() sink")
+    chain = chain_facts.chain
+    rejections.extend(chain_facts.chain_rejections)
     cursor_param = chain.get(method_name, (None, "", ""))[1]
-    parents = _parents(scope.tree)
     call_count = 0
-    for node in ast.walk(tree):
-        if not isinstance(node, ast.Call) or not isinstance(node.func, ast.Attribute):
-            continue
-        name = node.func.attr
-        if name not in chain:
-            continue
-        receiver_class = _receiver_class(
-            node.func.value, scope, _enclosing_function(tree, node.lineno)
+    rejections.extend(chain_facts.rejections)
+    for node, name, function, parameter, caller_owner, fact, pattern in chain_facts.records:
+        if _QID in pattern:
+            evidence.append(
+                f"line {node.lineno}: {name}() identifier hole comes from a structurally "
+                "proven quoting helper (quote + doubled embedded quotes)"
+            )
+        if _ISO in pattern:
+            evidence.append(
+                f"line {node.lineno}: {name}() value hole comes from isoformat()/"
+                "structurally proven ISO producer"
+            )
+        bindings.append(
+            Binding(
+                callee=f"{module}::{class_name}.{name}",
+                callee_line=function.lineno,
+                parameter=parameter,
+                parameter_owner=f"{owner_name}.{cursor_param}",
+                caller_line=node.lineno,
+                via=(caller_owner, f"self.{name}" if name != method_name else name),
+                sql=fact,
+            )
         )
-        if receiver_class is not None and receiver_class != class_name:
-            # 兄弟类同名方法不是目标类的 SELECT，不能混入事实；直接忽略。
-            continue
-        if receiver_class is None:
-            rejections.append(
-                f"line {node.lineno}: {name}() receiver identity unknown (not {class_name})"
-            )
-            continue
-        if len(node.args) != 1 or node.keywords or isinstance(node.args[0], ast.Starred):
-            rejections.append(
-                f"line {node.lineno}: {name}() takes exactly one positional SQL arg here"
-            )
-            continue
-        function, parameter, _target = chain[name]
-        caller = _enclosing_function(tree, node.lineno)
-        if (
-            caller is not None
-            and caller.name in chain
-            and isinstance(node.args[0], ast.Name)
-            and node.args[0].id == chain[caller.name][1]
-        ):
-            # 类内转发边（self.row(sql) -> self._cursor(sql)）已由外层真实
-            # 调用点覆盖；这里再记一次既重复又把参数误判成未知。
-            continue
-        patterns = _resolve_patterns(node.args[0], scope, caller)
-        if patterns is None:
-            rejections.append(f"line {node.lineno}: SQL argument of {name}() is not resolvable")
-            continue
-        if len(patterns) > 4:
-            rejections.append(
-                f"line {node.lineno}: {name}() has {len(patterns)} candidate SQL values"
-            )
-            continue
-        for pattern in patterns:
-            fact = _classify_pattern(pattern)
-            caller_owner = _owner_name(module, _enclosing_class(tree, node.lineno), caller)
-            allowed = fact.kind in {"select", "readonly_pragma"}
-            if not allowed:
-                rejections.append(
-                    f"line {node.lineno}: {name}() SQL kind={fact.kind} "
-                    f"({fact.evidence}) is not strict SELECT/readonly PRAGMA"
-                )
-                continue
-            if fact.statements != 1:
-                rejections.append(
-                    f"line {node.lineno}: {name}() passes {fact.statements} statements"
-                )
-                continue
-            if not fact.main_only:
-                rejections.append(
-                    f"line {node.lineno}: {name}() SQL may target a non-main schema "
-                    "(mode=ro protects the primary database only)"
-                )
-                continue
-            if _QID in pattern:
-                evidence.append(
-                    f"line {node.lineno}: {name}() identifier hole comes from a structurally "
-                    "proven quoting helper (quote + doubled embedded quotes)"
-                )
-            if _ISO in pattern:
-                evidence.append(
-                    f"line {node.lineno}: {name}() value hole comes from isoformat()/"
-                    "structurally proven ISO producer"
-                )
-            bindings.append(
-                Binding(
-                    callee=f"{module}::{class_name}.{name}",
-                    callee_line=function.lineno,
-                    parameter=parameter,
-                    parameter_owner=f"{owner_name}.{cursor_param}",
-                    caller_line=node.lineno,
-                    via=(caller_owner, f"self.{name}" if name != method_name else name),
-                    sql=fact,
-                )
-            )
-            call_count += 1
+        call_count += 1
     if call_count == 0:
         rejections.append("no proven SQL argument reached the cursor sink")
-    # 方法作为值传递 / 反射访问 / 重绑：都不能声称覆盖全部调用点。
-    for node in ast.walk(tree):
-        if isinstance(node, ast.Attribute) and node.attr in chain:
-            parent = parents.get(id(node))
-            if not (isinstance(parent, ast.Call) and parent.func is node):
-                rejections.append(
-                    f"line {node.lineno}: {node.attr} passed as a value (call sites not enumerable)"
-                )
-        if (
-            isinstance(node, ast.Call)
-            and isinstance(node.func, ast.Name)
-            and node.func.id == "getattr"
-            and len(node.args) >= 2
-            and isinstance(node.args[1], ast.Constant)
-            and node.args[1].value in chain
-        ):
-            rejections.append(
-                f"line {node.lineno}: getattr resolves {node.args[1].value} dynamically"
+    if export_facts is not None and export_facts.proven and export_facts.select_fact is not None:
+        evidence.extend(export_facts.evidence)
+        export_caller = _enclosing_function(tree, export_facts.caller_line)
+        export_caller_owner = (
+            f"{module}::{export_caller.name}"
+            if export_caller is not None
+            else f"{module}::_export_one"
+        )
+        bindings.append(
+            Binding(
+                callee=f"{module}::{class_name}.export",
+                callee_line=export_facts.callee_line,
+                # 真实 artifact source 是 export(table, temporary) 的 table 形参；
+                # 不能冒充 _cursor 链的 sql 形参/owner。
+                parameter="table",
+                parameter_owner=f"{module}::{class_name}.export.table",
+                caller_line=export_facts.caller_line,
+                via=(export_caller_owner, "reader.export"),
+                sql=export_facts.select_fact,
             )
-        if (
-            isinstance(node, ast.Attribute)
-            and node.attr in chain
-            and isinstance(node.ctx, ast.Store)
-        ):
-            rejections.append(f"line {node.lineno}: {node.attr} rebound")
-        if (
-            isinstance(node, ast.Attribute)
-            and node.attr == connection_property
-            and isinstance(node.ctx, ast.Store)
-        ):
-            rejections.append(
-                f"line {node.lineno}: {connection_property} property/attribute rebound"
-            )
+        )
+        evidence.append(
+            f"line {export_facts.caller_line}: independent pandas-export SELECT from real "
+            f"{module}::{class_name}.export.table bound at terminal caller "
+            f"{export_caller_owner}; it is not part of the _cursor SELECT/PRAGMA chain "
+            "and COPY stays a controlled file artifact (not a SQL fact)"
+        )
     lazy = prove_sqlite_lazy_readonly(
         tree,
         module=module,
         class_name=class_name,
         property_name=connection_property,
         project_root=project_root,
+        chain_facts=chain_facts,
     )
     if lazy.ok:
         evidence.extend(lazy.evidence)
@@ -7829,10 +8931,278 @@ def _class_lookup(scope: _Scope) -> dict[str, ast.ClassDef]:
     return {name: nodes[0] for name, nodes in raw.items() if len(nodes) == 1}
 
 
+_STORE_METHOD_NAMES = frozenset(
+    {"__init__", "execute_script", "read_query", "transaction", "write_connection"}
+)
+_STORE_CONTEXT_METHOD_NAMES = frozenset({"transaction", "write_connection"})
+
+
+def _plain_store_field_literal(value: ast.expr | None) -> bool:
+    """类体里额外允许的只有 literal data field / annotation，不是运行期逻辑。"""
+    if value is None:
+        return True
+    return isinstance(value, ast.Constant) and (
+        isinstance(value.value, (str, int, float, bool)) or value.value is None
+    )
+
+
+# canonical contextmanager 的身份不仅由装饰器 import 事件决定：写/删下面这些
+# namespace/function/class slot 都能替换运行期真实 decorator，证明必须失效。
+_CONTEXTMANAGER_WRITE_SLOTS = frozenset(
+    {
+        "__dict__",
+        "__code__",
+        "__defaults__",
+        "__kwdefaults__",
+        "__globals__",
+        "__closure__",
+        "__wrapped__",
+        "__func__",
+        "__self__",
+        "__module__",
+        "__qualname__",
+    }
+)
+
+
+def _contextlib_namespace_source(expr: ast.expr, aliases: set[str]) -> bool:
+    """受控 namespace 值形状：alias 本身 / alias.__dict__ / vars(alias) / getattr(alias, "__dict__")。"""
+    if isinstance(expr, ast.Name):
+        return expr.id in aliases
+    if (
+        isinstance(expr, ast.Attribute)
+        and expr.attr == "__dict__"
+        and isinstance(expr.value, ast.Name)
+    ):
+        return expr.value.id in aliases
+    if not (isinstance(expr, ast.Call) and isinstance(expr.func, ast.Name)):
+        return False
+    if not expr.args or expr.keywords:
+        return False
+    if expr.func.id == "vars" and len(expr.args) == 1:
+        root = expr.args[0]
+        return isinstance(root, ast.Name) and root.id in aliases
+    if expr.func.id == "getattr" and len(expr.args) == 2:
+        root, slot = expr.args
+        return (
+            isinstance(root, ast.Name)
+            and root.id in aliases
+            and isinstance(slot, ast.Constant)
+            and slot.value == "__dict__"
+        )
+    return False
+
+
+def _contextlib_namespace_aliases(scope: _Scope, root: str) -> set[str]:
+    """root 及其受控 alias（整树唯一、非条件、非 unproven 的 Name 赋值）。
+
+    只接受 module alias 与 vars()/__dict__ alias 的传递闭包；不做通用 Python
+    形式证明，也不把普通 data mapping 的别名并入（避免误杀正常 dict 写）。
+    """
+    aliases = {root}
+    changed = True
+    while changed:
+        changed = False
+        for node in ast.walk(scope.tree):
+            targets: list[ast.expr] = []
+            value: ast.expr | None = None
+            if isinstance(node, ast.Assign):
+                targets, value = list(node.targets), node.value
+            elif isinstance(node, ast.AnnAssign) and node.value is not None:
+                targets, value = [node.target], node.value
+            if value is None or not _contextlib_namespace_source(value, aliases):
+                continue
+            for target in targets:
+                if not isinstance(target, ast.Name) or target.id in aliases:
+                    continue
+                events = scope.inventory.bindings(target.id, value_only=True)
+                if (
+                    len(events) == 1
+                    and not events[0].conditional
+                    and events[0].unproven is None
+                    and events[0].value_node is not None
+                    and _contextlib_namespace_source(events[0].value_node, aliases)
+                ):
+                    aliases.add(target.id)
+                    changed = True
+    return aliases
+
+
+def _contextlib_namespace_pollution(scope: _Scope, roots: set[str]) -> str | None:
+    """任一 contextlib namespace 成员写/删/未知 key 都让 canonical decorator 失效。
+
+    mutation.base 可能是 import 名、受控 alias、__dict__/vars() slot，也可能是
+    已被替换的 contextmanager 成员本身；写/删 "contextmanager" 成员时即使 receiver
+    provenance 丢失（dynamic/unknown）也不可证（B1 型别名）。普通 data mapping
+    （literal_collection）的其它字段写不受影响。
+    """
+    aliases: set[str] = set()
+    for root in roots:
+        aliases |= _contextlib_namespace_aliases(scope, root)
+    slots = set(aliases)
+    for alias in aliases:
+        slots |= {
+            f"{alias}.__dict__",
+            f"vars({alias})",
+            f'getattr({alias}, "__dict__")',
+        }
+
+    def rooted(base: str) -> bool:
+        if base in slots:
+            return True
+        for alias in aliases:
+            if base.startswith(alias + ".") or base.startswith(alias + "["):
+                return True
+            if base.startswith(f"vars({alias})") or base.startswith(f"getattr({alias},"):
+                return True
+        return False
+
+    for mutation in scope.inventory.mutations():
+        # 1) member 名本身：任何对 contextmanager 的写/删/更新都不可证，
+        #    不依赖 base 仍可归因（B1 的 alias 已丢 source provenance）。
+        if mutation.name == "contextmanager":
+            return f"contextlib.contextmanager member is written/deleted: {mutation.target}"
+        controlled = rooted(mutation.base)
+        if not controlled and mutation.receiver_kind in {"import_module", "native_namespace"}:
+            controlled = (mutation.source_kind or "").split(".")[0] == "contextlib"
+        if not controlled:
+            continue
+        # 2) 未知 key（setattr/动态下标/update payload）可能命中 contextmanager。
+        if mutation.name is None:
+            return f"unknown-key namespace write can target contextmanager: {mutation.target}"
+        # 3) 替换 namespace/函数/类描述符会改变真实 decorator 的调用身份。
+        if mutation.name in _CONTEXTMANAGER_WRITE_SLOTS:
+            return f"contextlib namespace slot {mutation.name!r} is written: {mutation.target}"
+    return None
+
+
+def _canonical_contextmanager_decorator(
+    scope: _Scope, decorator: ast.expr
+) -> tuple[bool, str]:
+    """只认真实 contextlib.contextmanager（module attribute 或 from-import alias）。
+
+    装饰器由运行期调用，函数 body 的 yield 形态不能证明装饰器身份：call 形态、
+    composed decorator、fake import、rebind、namespace patch 一律 Unsupported。
+    """
+    if isinstance(decorator, ast.Name):
+        if _sys_modules_mutated(scope):
+            return False, f"decorator @{decorator.id} contextlib source is mutated"
+        if not _module_import_event(scope, decorator.id, "contextlib", "contextmanager"):
+            return False, (
+                f"decorator @{decorator.id} is not the real from-import "
+                "contextlib.contextmanager"
+            )
+        pollution = _contextlib_namespace_pollution(scope, {decorator.id})
+        if pollution is not None:
+            return False, f"decorator @{decorator.id}: {pollution}"
+        return True, ""
+    if isinstance(decorator, ast.Attribute):
+        if decorator.attr != "contextmanager" or not isinstance(decorator.value, ast.Name):
+            return False, (
+                f"decorator @{ast.unparse(decorator)} is not canonical "
+                "contextlib.contextmanager"
+            )
+        root = decorator.value.id
+        if not _module_import_event(scope, root, "contextlib", "contextlib"):
+            return False, (
+                f"decorator @{root}.contextmanager root is not a literal contextlib import"
+            )
+        if _sys_modules_mutated(scope):
+            return False, "contextlib.contextmanager namespace is patched/unknown"
+        pollution = _contextlib_namespace_pollution(scope, {root})
+        if pollution is not None:
+            return False, f"decorator @{root}.contextmanager: {pollution}"
+        return True, ""
+    return False, (
+        f"decorator {ast.unparse(decorator)!r} is not canonical contextlib.contextmanager"
+    )
+
+
+def _audit_store_class_body(
+    scope: _Scope, klass: ast.ClassDef, class_name: str
+) -> list[str]:
+    """强 ClassSpec：只允许已审计方法 + literal data fields/annotations。
+
+    额外方法（含 destructor/dunder/async）都能携带真实 RW SQL 或替换运行时
+    行为，禁止进入 pass-through 证明；装饰器只允许 transaction/write_connection
+    上唯一的 canonical contextlib.contextmanager。
+    """
+    rejections: list[str] = []
+    seen: set[str] = set()
+    for node in klass.body:
+        if isinstance(node, ast.Expr) and isinstance(node.value, ast.Constant):
+            continue
+        if isinstance(node, ast.FunctionDef):
+            name = node.name
+            if name not in _STORE_METHOD_NAMES:
+                rejections.append(
+                    f"{class_name}.{name} is not an audited pass-through method"
+                )
+                continue
+            if name in seen:
+                rejections.append(f"{class_name}.{name} is defined more than once")
+            seen.add(name)
+            if name in _STORE_CONTEXT_METHOD_NAMES:
+                decorators = list(node.decorator_list)
+                if not decorators:
+                    continue
+                if len(decorators) != 1:
+                    rejections.append(
+                        f"{class_name}.{name} has {len(decorators)} decorators; only one "
+                        "canonical contextlib.contextmanager is audited"
+                    )
+                    continue
+                ok, note = _canonical_contextmanager_decorator(scope, decorators[0])
+                if not ok:
+                    rejections.append(f"{class_name}.{name}: {note}")
+                continue
+            if node.decorator_list:
+                rejections.append(
+                    f"{class_name}.{name} is decorated; only undecorated pass-through "
+                    "is audited"
+                )
+            continue
+        if isinstance(node, ast.AsyncFunctionDef):
+            rejections.append(
+                f"{class_name}.{node.name} is async; store method runtime behavior not audited"
+            )
+            continue
+        if isinstance(node, ast.AnnAssign):
+            if not isinstance(node.target, ast.Name) or not _plain_store_field_literal(
+                node.value
+            ):
+                rejections.append(
+                    f"{class_name} body {ast.unparse(node)!r} is not a plain literal "
+                    "data field/annotation"
+                )
+            continue
+        if isinstance(node, ast.Assign):
+            if (
+                len(node.targets) != 1
+                or not isinstance(node.targets[0], ast.Name)
+                or not _plain_store_field_literal(node.value)
+            ):
+                rejections.append(
+                    f"{class_name} body {ast.unparse(node)!r} is not a plain literal data field"
+                )
+            continue
+        rejections.append(
+            f"{class_name} body node {type(node).__name__} is not an audited method "
+            "or literal data field"
+        )
+    return rejections
+
+
 def _audit_store_class(
     scope: _Scope, class_name: str, module: str
 ) -> tuple[_StoreClassSpec | None, list[str]]:
-    """实际 store 类必须是纯 pass-through：__init__ 只存 conn，方法不改写 SQL。"""
+    """实际 store 类必须是纯 pass-through：__init__ 只存 conn，方法不改写 SQL。
+
+    方法集合严格限定为 __init__/execute_script/read_query/transaction/
+    write_connection；额外方法/dunder/async、field rebind、非 literal 类体节点
+    一律 Unsupported。transaction/write_connection 的装饰器必须是唯一 canonical
+    contextlib.contextmanager（或为空），函数 body 本身不是运行时行为证明。
+    """
     rejections: list[str] = []
     klass = _class_lookup(scope).get(class_name)
     if klass is None:
@@ -7841,17 +9211,23 @@ def _audit_store_class(
         rejections.append(
             f"{class_name} inherits {[ast.unparse(base) for base in klass.bases]}; inheritance not audited"
         )
-    for reserved in {"__getattr__", "__getattribute__", "__setattr__"}:
-        if any(isinstance(node, ast.FunctionDef) and node.name == reserved for node in klass.body):
-            rejections.append(
-                f"{class_name}.{reserved} can synthesize methods; store proof impossible"
-            )
+    rejections.extend(_audit_store_class_body(scope, klass, class_name))
     field_spec = _init_field(klass)
     if field_spec is None:
         return None, rejections + [
             f"{class_name}.__init__ is not a single self.<field> = conn binding"
         ]
     field_name, _param = field_spec
+    for node in klass.body:
+        targets: list[ast.expr] = []
+        if isinstance(node, ast.Assign):
+            targets = list(node.targets)
+        elif isinstance(node, ast.AnnAssign):
+            targets = [node.target]
+        if any(isinstance(target, ast.Name) and target.id == field_name for target in targets):
+            rejections.append(
+                f"{class_name} class body rebinds the pass-through field {field_name}"
+            )
     methods = {
         node.name: node
         for node in klass.body
@@ -7975,8 +9351,146 @@ def _audit_store_class(
     return _StoreClassSpec(class_name, field_name, methods, sql_params), []
 
 
+def _proven_env_get(scope: _Scope, expr: ast.expr) -> tuple[bool, list[str]]:
+    """有界 environment retrieval：os.environ.get / os.getenv 的 literal key。
+
+    只证明返回值是非 capability 的环境字符串/已证常量 default；不做
+    os.environ 别名/handoff，不把任意 env map 当 data。canonical module/alias
+    literal import、无 rebind、无 environ/getenv member 写入才成立。
+    """
+    evidence: list[str] = []
+    if not isinstance(expr, ast.Call):
+        return False, ["environment retrieval is not a call"]
+    func = expr.func
+    getter = ""
+    root: ast.expr | None = None
+    imported_getenv = ""
+    if (
+        isinstance(func, ast.Attribute)
+        and func.attr == "get"
+        and isinstance(func.value, ast.Attribute)
+        and func.value.attr == "environ"
+    ):
+        root = func.value.value
+        getter = "os.environ.get"
+    elif isinstance(func, ast.Attribute) and func.attr == "getenv":
+        root = func.value
+        getter = "os.getenv"
+    elif isinstance(func, ast.Name):
+        imported_getenv = func.id
+        getter = "os.getenv"
+    if not getter:
+        return False, ["environment retrieval is not os.environ.get/os.getenv"]
+    if imported_getenv:
+        entry = scope.imports.get(imported_getenv)
+        if not (
+            entry is not None
+            and entry.module == "os"
+            and entry.name == "getenv"
+            and _module_import_event(scope, imported_getenv, "os", "getenv")
+        ):
+            return False, [
+                f"environment getter {imported_getenv!r} is not a clean literal os.getenv import"
+            ]
+        env_root = imported_getenv
+    else:
+        assert isinstance(root, ast.Name)
+        if not _module_import_event(scope, root.id, "os", "os"):
+            return False, [
+                f"environment source {root.id!r} is not a clean literal os import"
+            ]
+        env_root = root.id
+    for mutation in scope.inventory.mutations():
+        if mutation.base == env_root and mutation.name in {None, "environ", "getenv"}:
+            return False, [f"environment source {env_root!r} is rebound/patched"]
+    if expr.keywords or not expr.args:
+        return False, [f"{getter} argument shape is not literal positional key"]
+    key = expr.args[0]
+    if not (isinstance(key, ast.Constant) and isinstance(key.value, str)):
+        return False, [f"{getter} key is not a literal string"]
+    if len(expr.args) > 2:
+        return False, [f"{getter} has unexpected extra positional arguments"]
+    if len(expr.args) == 2:
+        default = expr.args[1]
+        if not (
+            isinstance(default, ast.Constant)
+            and isinstance(default.value, (str, int, float, bool))
+        ) and not (isinstance(default, ast.Constant) and default.value is None):
+            return False, [f"{getter} default is not a proven non-capability constant"]
+        default_note = f" default {ast.unparse(default)} is a literal non-capability constant"
+    else:
+        default_note = " missing key yields non-capability None"
+    evidence.append(
+        f"{getter}({key.value!r}) literal environment key; returned value is an "
+        f"environment string or non-capability{default_note}"
+    )
+    return True, evidence
+
+
+def _connect_config_non_capability(
+    scope: _Scope, function: ast.FunctionDef | ast.AsyncFunctionDef | None, value: ast.expr
+) -> tuple[bool, list[str]]:
+    """duckdb.connect(config=...) 的有限证明：只允许 env 字符串/常量组成的 dict。"""
+    evidence: list[str] = []
+    rejections: list[str] = []
+
+    def non_capability(expr: ast.expr, depth: int) -> bool:
+        if depth > 4:
+            rejections.append("connect config value alias depth exceeded")
+            return False
+        if isinstance(expr, ast.Constant) and (
+            isinstance(expr.value, (str, int, float, bool)) or expr.value is None
+        ):
+            return True
+        if isinstance(expr, ast.Call):
+            ok, env_evidence = _proven_env_get(scope, expr)
+            if ok:
+                evidence.extend(env_evidence)
+                return True
+            rejections.extend(env_evidence)
+            return False
+        if isinstance(expr, ast.Name):
+            events = _name_events(scope, expr.id, function)
+            if len(events) != 1 or events[0].value_node is None:
+                rejections.append(
+                    f"connect config value {expr.id!r} binding is not unique/known"
+                )
+                return False
+            if events[0].conditional or events[0].unproven:
+                rejections.append(
+                    f"connect config value {expr.id!r} binding is conditional/unproven"
+                )
+                return False
+            return non_capability(events[0].value_node, depth + 1)
+        rejections.append(
+            f"connect config value {ast.unparse(expr)!r} is not env/constant data"
+        )
+        return False
+
+    if isinstance(value, ast.Name):
+        events = _name_events(scope, value.id, function)
+        if len(events) != 1 or events[0].value_node is None:
+            return False, [f"connect config {value.id!r} binding is not unique/known"]
+        if events[0].conditional or events[0].unproven:
+            return False, [f"connect config {value.id!r} binding is conditional/unproven"]
+        value = events[0].value_node
+    if not isinstance(value, ast.Dict):
+        return False, ["connect config is not a literal dict"]
+    for key, entry in zip(value.keys, value.values, strict=False):
+        if not (isinstance(key, ast.Constant) and isinstance(key.value, str)):
+            rejections.append("connect config key is not a literal string")
+            continue
+        if not non_capability(entry, 0):
+            rejections.append(f"connect config key {key.value!r} is capability/unknown")
+    return (not rejections), _dedupe(evidence)
+
+
 def _resolve_write_connect(
-    scope: _Scope, conn_expr: ast.expr, call_line: int, caller_module: str
+    scope: _Scope,
+    conn_expr: ast.expr,
+    call_line: int,
+    caller_module: str,
+    extra_exempt_ids: frozenset[int] = frozenset(),
 ) -> tuple[bool, list[str], list[str]]:
     """证明 conn 来自只写 fresh destination：read_only=False 且 dest.exists() 先抛错。"""
     rejections: list[str] = []
@@ -7988,8 +9502,6 @@ def _resolve_write_connect(
             [],
             ["store construction is not inside a function; fresh destination unproven"],
         )
-    if _attribute_patched(scope, "duckdb", {"connect"}) or _sys_modules_mutated(scope):
-        return False, [], ["duckdb.connect / sys.modules native identity is patched"]
     if _name_events(scope, "Path", function):
         return False, [], ["caller function locally shadows/redefines Path"]
     if isinstance(conn_expr, ast.Name):
@@ -8008,13 +9520,44 @@ def _resolve_write_connect(
     read_only_ok = False
     connect_line = conn_expr.lineno
     connector_body_line = 0
+    connect_node: ast.Call | None = None
     if isinstance(conn_expr, ast.Call) and isinstance(conn_expr.func, ast.Name):
         if _name_events(scope, conn_expr.func.id, function):
             return False, [], [f"caller function locally shadows connector {conn_expr.func.id}"]
         local = scope.functions.get(conn_expr.func.id)
         if local is not None:
-            parameters = [argument.arg for argument in local.args.args]
-            if len(parameters) != 2 or local.args.vararg or local.args.kwarg:
+            parameters = [
+                argument.arg for argument in local.args.posonlyargs + local.args.args
+            ]
+            if isinstance(local, ast.AsyncFunctionDef):
+                rejections.append(
+                    f"{local.name} is async; connector runtime behavior not audited"
+                )
+            if local.decorator_list:
+                rejections.append(
+                    f"{local.name} is decorated "
+                    f"{[ast.unparse(item) for item in local.decorator_list]}; "
+                    "connector runtime behavior is not its bare body"
+                )
+            definition_events = [
+                event
+                for event in _name_events(scope, local.name, None)
+                if event.kind == "def"
+            ]
+            if len(definition_events) != 1 or definition_events[0].node is not local:
+                rejections.append(f"{local.name} definition identity is not unique/unpatched")
+            for parameter in parameters:
+                events = _name_events(scope, parameter, local)
+                if len(events) != 1 or events[0].kind != "param":
+                    rejections.append(
+                        f"{local.name} parameter {parameter} is rebound/not a plain parameter"
+                    )
+            if (
+                len(parameters) != 2
+                or local.args.vararg
+                or local.args.kwarg
+                or local.args.kwonlyargs
+            ):
                 rejections.append(f"{local.name} signature is not (path, read_only)")
             else:
                 if conn_expr.args and isinstance(conn_expr.args[0], ast.Name):
@@ -8037,6 +9580,7 @@ def _resolve_write_connect(
                     rejections.append(f"{local.name} is not a single duckdb.connect return")
                 else:
                     connect = returns[0].value
+                    connect_node = connect
                     connector_body_line = connect.lineno
                     if _call_name(connect.func, scope.imports) != "duckdb.connect":
                         rejections.append(f"{local.name} does not call duckdb.connect")
@@ -8063,12 +9607,31 @@ def _resolve_write_connect(
                         path_name = first.args[0].id
                     if path_name != parameters[0]:
                         rejections.append(f"{local.name} connect path is not its path parameter")
+                    if connect_node is not None:
+                        for keyword in connect_node.keywords:
+                            if keyword.arg == "read_only":
+                                continue
+                            if keyword.arg == "config":
+                                ok, config_evidence = _connect_config_non_capability(
+                                    scope, local, keyword.value
+                                )
+                                evidence.extend(config_evidence)
+                                if not ok:
+                                    rejections.append(
+                                        f"{local.name} connect config is capability/unknown"
+                                    )
+                                continue
+                            rejections.append(
+                                f"{local.name} connect has unexpected keyword "
+                                f"{keyword.arg!r}"
+                            )
     elif isinstance(conn_expr, ast.Call) and isinstance(conn_expr.func, ast.Attribute):
         if _call_name(conn_expr.func, scope.imports) != "duckdb.connect":
             rejections.append("conn is not duckdb.connect")
         elif not _unpatched_call(conn_expr.func, scope, "duckdb.connect"):
             rejections.append("duckdb.connect native identity is patched")
         else:
+            connect_node = conn_expr
             connector_body_line = conn_expr.lineno
             if conn_expr.args and isinstance(conn_expr.args[0], ast.Name):
                 dest_node = conn_expr.args[0]
@@ -8078,6 +9641,17 @@ def _resolve_write_connect(
                 and isinstance(keyword.value, ast.Constant)
                 and keyword.value.value is False
             )
+            for item in conn_expr.keywords:
+                if item.arg in {"read_only", "config"}:
+                    if item.arg == "config":
+                        ok, config_evidence = _connect_config_non_capability(
+                            scope, function, item.value
+                        )
+                        evidence.extend(config_evidence)
+                        if not ok:
+                            rejections.append("conn connect config is capability/unknown")
+                    continue
+                rejections.append(f"conn connect has unexpected keyword {item.arg!r}")
     else:
         rejections.append("conn expression is not a local connector/duckdb.connect")
     if not read_only_ok:
@@ -8156,6 +9730,31 @@ def _resolve_write_connect(
     ]
     if deletes:
         rejections.append(f"destination {dest_node.id} deleted before connect: {deletes}")
+    if connect_node is not None and not rejections:
+        # native identity 只在精确 connector 调用节点已知且其余形状已证后检查：
+        # 该节点的 capability 实参（env config）不构成 duckdb.connect 被 patch 的
+        # 证据；豁免仅限这一个 node，其它 duckdb.connect 写入/重绑仍会失败。
+        previous = getattr(scope.tree, "_write_connect_call_ids", None)
+        trial = (
+            frozenset(previous or frozenset())
+            | extra_exempt_ids
+            | {id(connect_node)}
+        )
+        _set_write_connect_exemption(scope.tree, trial)
+        try:
+            patched = _attribute_patched(
+                scope, "duckdb", {"connect"}
+            ) or _sys_modules_mutated(scope)
+        finally:
+            _set_write_connect_exemption(scope.tree, previous)
+        if patched:
+            rejections.append("duckdb.connect / sys.modules native identity is patched")
+        else:
+            _set_write_connect_exemption(scope.tree, trial)
+            evidence.append(
+                f"duckdb.connect native identity checked with only the proven call node "
+                f"line {connect_node.lineno} exempted"
+            )
     if not rejections:
         evidence.append(
             f"fresh_destination: line {guard_line} 'if {dest_node.id}.exists(): raise' dominates "
@@ -8417,7 +10016,7 @@ def prove_schema_init_fresh_store(
 ) -> Proof:
     """字面 import + real module source + fresh-only destination 的 schema 初始化证明。"""
     caller_scope = _Scope.build(caller_tree, caller_module)
-    rejections: list[str] = _tree_effect_preflight(caller_scope)
+    rejections: list[str] = []
     target = f"{schema_module}.{function_name}"
     owners = (f"{schema_module}::{function_name}",)
     evidence: list[str] = []
@@ -8503,14 +10102,22 @@ def prove_schema_init_fresh_store(
     connect_events = [
         event for event in _name_events(caller_scope, "_connect", None) if event.kind == "def"
     ]
-    if len(connect_events) != 1 or _name_tainted(caller_scope, "_connect"):
+    undecorated_connect = (
+        len(connect_events) == 1
+        and isinstance(connect_events[0].node, ast.FunctionDef)
+        and not connect_events[0].node.decorator_list
+    )
+    if not undecorated_connect or _name_tainted(caller_scope, "_connect"):
         return Proof(
             "fresh_only_schema_init",
             STATUS_UNSUPPORTED,
             owners,
             (),
             (),
-            ("local _connect function identity is not unique/unpatched",),
+            (
+                "local _connect function identity is not a unique/unpatched bare function "
+                "(decorated/async/rebound connectors are not their source body)",
+            ),
             tuple(boundaries),
         )
     call_sites = [
@@ -8602,22 +10209,37 @@ def prove_schema_init_fresh_store(
                     f"line {call.lineno}: {class_name}() constructor shape not audited"
                 )
                 continue
-            fresh_ok, fresh_evidence, fresh_rejections = _resolve_write_connect(
-                caller_scope, argument.args[0], call.lineno, caller_module
-            )
-            rejections.extend(fresh_rejections)
-            evidence.extend(fresh_evidence)
-            if not fresh_ok:
-                continue
             class_spec, class_rejections = _audit_store_class(
                 caller_scope, class_name, caller_module
             )
             rejections.extend(class_rejections)
             if class_spec is None:
                 continue
+            store_call_ids = _proven_store_internal_call_ids(
+                caller_scope, class_name, class_spec.field
+            )
+            fresh_ok, fresh_evidence, fresh_rejections = _resolve_write_connect(
+                caller_scope,
+                argument.args[0],
+                call.lineno,
+                caller_module,
+                store_call_ids,
+            )
+            rejections.extend(fresh_rejections)
+            evidence.extend(fresh_evidence)
+            if not fresh_ok:
+                continue
             evidence.append(
                 f"store class {caller_module}::{class_name}: __init__ stores conn; "
                 f"execute_script/read_query/transaction pass through self.{class_spec.field}"
+            )
+            previous = getattr(caller_tree, "_write_connect_call_ids", None)
+            _set_write_connect_exemption(
+                caller_tree,
+                frozenset(previous or ())
+                | _proven_store_internal_call_ids(
+                    caller_scope, class_name, class_spec.field
+                ),
             )
             node_bindings, node_rejections, node_evidence, node_boundaries = _audit_schema_function(
                 schema_scope, schema_function, store_param, class_spec, caller_module
@@ -8626,6 +10248,9 @@ def prove_schema_init_fresh_store(
             rejections.extend(node_rejections)
             evidence.extend(node_evidence)
             boundaries.extend(node_boundaries)
+    # 整树 preflight 在精确 fresh destination connector 节点已证后才运行：只豁免
+    # 该节点，未知 native effect/其它 duckdb.connect 重绑仍在入口失败。
+    rejections.extend(_tree_effect_preflight(caller_scope))
     script_bindings = [
         binding for binding in bindings if binding.callee.endswith("store.execute_script")
     ]
@@ -9659,3 +11284,586 @@ def audit_repository(project_root: Path) -> tuple[Proof, ...]:
             project_root=project_root,
         ),
     )
+# --------------------------------------------------------------------------- #
+# 真实导出文件副作用的有界证明（task-149）
+#
+# _Reader.export 是真实文件 artifact 写：SQLite 分支用 pandas 读一次 strict
+# SELECT 再写 parquet；DuckDB 分支用 COPY (SELECT ...) 写临时文件。COPY 不是
+# readonly_sql_fact（永不进入 strict SELECT/PRAGMA 事实），所以这里只给
+# 「固定方法体 + 受控 caller 新建 artifact 路径」同时成立的那一个真实
+# reader.export(...) 调用点开 whole-tree effect 豁免；任何额外 SQL、裸路径、
+# 未转义目的地、未知 receiver、任意 Path 目的地、写库调用一律拒绝。
+# --------------------------------------------------------------------------- #
+@dataclass(frozen=True)
+class _FileExportFacts:
+    """有界文件导出事实：唯一 export 调用点 + SQLite strict SELECT + 证据。"""
+
+    call_ids: frozenset[int]
+    select_fact: SqlFact | None
+    callee_line: int
+    caller_line: int
+    evidence: tuple[str, ...]
+    rejections: tuple[str, ...]
+
+    @property
+    def proven(self) -> bool:
+        return not self.rejections and self.select_fact is not None
+
+
+def _export_attr(node: ast.expr | None, base: str, attr: str) -> bool:
+    return (
+        isinstance(node, ast.Attribute)
+        and node.attr == attr
+        and isinstance(node.value, ast.Name)
+        and node.value.id == base
+    )
+
+
+def _export_name(node: ast.expr | None, value: str) -> bool:
+    return isinstance(node, ast.Name) and node.id == value
+
+
+def _export_constant(node: ast.expr | None, value: object) -> bool:
+    return isinstance(node, ast.Constant) and node.value == value
+
+
+def _export_method_statements(method: ast.FunctionDef) -> list[ast.stmt]:
+    body = list(method.body)
+    if (
+        body
+        and isinstance(body[0], ast.Expr)
+        and isinstance(body[0].value, ast.Constant)
+        and isinstance(body[0].value.value, str)
+    ):
+        body = body[1:]
+    return body
+
+
+def _export_sqlite_select(
+    node: ast.expr, scope: _Scope, param: str
+) -> tuple[SqlFact | None, str]:
+    """SQLite 分支必须是 pd.read_sql_query(f"SELECT * FROM {_quoted(table)}", self.sqlite)。"""
+    if not isinstance(node, ast.Call) or node.keywords:
+        return None, "read_sql_query is not a positional-only call"
+    if _call_name(node.func, scope.imports) != "pandas.read_sql_query":
+        return None, "SQLite export reader is not canonical pandas.read_sql_query"
+    if len(node.args) != 2 or not _export_attr(node.args[1], "self", "sqlite"):
+        return None, "SQLite export connection is not exactly self.sqlite"
+    query = node.args[0]
+    if not isinstance(query, ast.JoinedStr) or len(query.values) != 2:
+        return None, "SQLite export query is not a two-part f-string"
+    prefix, hole = query.values
+    if not isinstance(prefix, ast.Constant) or not isinstance(prefix.value, str):
+        return None, "SQLite export query has a non-literal prefix"
+    if prefix.value != "SELECT * FROM ":
+        return None, "SQLite export query is not exactly SELECT * FROM <quoted table>"
+    if not (
+        isinstance(hole, ast.FormattedValue)
+        and hole.format_spec is None
+        and isinstance(hole.value, ast.Call)
+        and len(hole.value.args) == 1
+        and not hole.value.keywords
+        and isinstance(hole.value.func, ast.Name)
+        and hole.value.func.id in scope.quoted
+        and _export_name(hole.value.args[0], param)
+    ):
+        return None, "SQLite export table hole is not the proven quote helper on the table parameter"
+    return _classify_pattern(prefix.value + _QID), ""
+def _export_duck_copy(
+    assign: ast.stmt,
+    call: ast.stmt,
+    scope: _Scope,
+    table_param: str,
+    path_param: str,
+) -> tuple[ast.Call | None, str]:
+    """DuckDB 分支必须是 escaped temp path + 单句 COPY (SELECT * FROM quoted)。"""
+    if (
+        not isinstance(assign, ast.Assign)
+        or len(assign.targets) != 1
+        or not isinstance(assign.targets[0], ast.Name)
+    ):
+        return None, "DuckDB export temp path is not a single assignment"
+    escaped = assign.targets[0].id
+    value = assign.value
+    if not (
+        isinstance(value, ast.Call)
+        and isinstance(value.func, ast.Attribute)
+        and value.func.attr == "replace"
+        and len(value.args) == 2
+        and not value.keywords
+        and _export_constant(value.args[0], "'")
+        and _export_constant(value.args[1], "''")
+        and isinstance(value.func.value, ast.Call)
+        and isinstance(value.func.value.func, ast.Name)
+        and value.func.value.func.id == "str"
+        and len(value.func.value.args) == 1
+        and not value.func.value.keywords
+        and _export_name(value.func.value.args[0], path_param)
+    ):
+        return None, "DuckDB COPY destination is not a single-quote-doubling escape of temporary"
+    if not (
+        isinstance(call, ast.Expr)
+        and isinstance(call.value, ast.Call)
+        and not call.value.keywords
+        and len(call.value.args) == 1
+        and isinstance(call.value.func, ast.Attribute)
+        and call.value.func.attr == "execute"
+        and _export_attr(call.value.func.value, "self", "_duck")
+    ):
+        return None, "DuckDB export sink is not exactly self.execute(<single f-string>)"
+    fstring = call.value.args[0]
+    if not isinstance(fstring, ast.JoinedStr) or len(fstring.values) != 5:
+        return None, "DuckDB COPY statement is not exactly five structural parts"
+    expected_literals = (
+        "COPY (SELECT * FROM ",
+        ") TO '",
+        "' (FORMAT PARQUET, COMPRESSION ZSTD)",
+    )
+    parts = fstring.values
+    for index, literal in enumerate(expected_literals):
+        if not _export_constant(parts[index * 2], literal):
+            return None, "DuckDB COPY literal part is not the audited COPY skeleton"
+        if ";" in str(literal):
+            return None, "DuckDB COPY literal may add extra statements"
+    table_hole, path_hole = parts[1], parts[3]
+    if not (
+        isinstance(table_hole, ast.FormattedValue)
+        and table_hole.format_spec is None
+        and isinstance(table_hole.value, ast.Call)
+        and len(table_hole.value.args) == 1
+        and not table_hole.value.keywords
+        and isinstance(table_hole.value.func, ast.Name)
+        and table_hole.value.func.id in scope.quoted
+        and _export_name(table_hole.value.args[0], table_param)
+    ):
+        return None, "DuckDB COPY table hole is not the proven quote helper on the table parameter"
+    if not (
+        isinstance(path_hole, ast.FormattedValue)
+        and path_hole.format_spec is None
+        and _export_name(path_hole.value, escaped)
+    ):
+        return None, "DuckDB COPY destination is not the escaped temporary path"
+    inner = _classify_pattern("SELECT * FROM " + _QID)
+    if inner.kind != "select" or inner.statements != 1 or not inner.main_only:
+        return None, "DuckDB COPY inner statement is not a single main-only SELECT"
+    return call.value, ""
+def _export_method_facts(
+    method: ast.FunctionDef, scope: _Scope, rejections: list[str]
+) -> tuple[SqlFact, ast.Call] | None:
+    parameters = list(method.args.posonlyargs) + list(method.args.args)
+    if (
+        [argument.arg for argument in parameters] != ["self", "table", "temporary"]
+        or method.args.vararg
+        or method.args.kwarg
+        or method.args.kwonlyargs
+        or method.args.defaults
+    ):
+        rejections.append(
+            "_Reader.export signature is not exactly (self, table: str, temporary: Path)"
+        )
+        return None
+    if not (
+        isinstance(parameters[1].annotation, ast.Name)
+        and parameters[1].annotation.id == "str"
+        and isinstance(parameters[2].annotation, ast.Name)
+        and parameters[2].annotation.id == "Path"
+    ):
+        rejections.append("_Reader.export parameters are not annotated str/Path")
+        return None
+    statements = _export_method_statements(method)
+    if (
+        len(statements) != 3
+        or not isinstance(statements[0], ast.If)
+        or statements[0].orelse
+        or not isinstance(statements[1], ast.Assign)
+        or not isinstance(statements[2], ast.Expr)
+    ):
+        rejections.append(
+            "_Reader.export body is not exactly [sqlite branch, escaped path, duck COPY]"
+        )
+        return None
+    branch = statements[0]
+    condition = branch.test
+    if not (
+        isinstance(condition, ast.Compare)
+        and len(condition.ops) == 1
+        and isinstance(condition.ops[0], ast.Eq)
+        and _export_attr(condition.left, "self", "backend")
+        and _export_constant(condition.comparators[0], "sqlite")
+    ):
+        rejections.append("_Reader.export does not branch on exactly self.backend == 'sqlite'")
+        return None
+    sqlite_body = list(branch.body)
+    if not (
+        sqlite_body
+        and isinstance(sqlite_body[0], ast.Import)
+        and len(sqlite_body[0].names) == 1
+        and sqlite_body[0].names[0].name == "pandas"
+        and sqlite_body[0].names[0].asname == "pd"
+        and len(sqlite_body) == 4
+        and isinstance(sqlite_body[1], ast.Assign)
+        and isinstance(sqlite_body[2], ast.Expr)
+        and isinstance(sqlite_body[3], ast.Return)
+        and sqlite_body[3].value is None
+    ):
+        rejections.append(
+            "_Reader.export sqlite branch is not exactly [import pandas, read, to_parquet, return]"
+        )
+        return None
+    read_assign = sqlite_body[1]
+    if (
+        len(read_assign.targets) != 1
+        or not isinstance(read_assign.targets[0], ast.Name)
+        or not isinstance(sqlite_body[2].value, ast.Call)
+    ):
+        rejections.append("_Reader.export sqlite read/parquet shape is not the bounded form")
+        return None
+    frame = read_assign.targets[0].id
+    select_fact, problem = _export_sqlite_select(read_assign.value, scope, "table")
+    if problem:
+        rejections.append("_Reader.export sqlite read rejected: " + problem)
+        return None
+    parquet = sqlite_body[2].value
+    keyword_map = {keyword.arg: keyword.value for keyword in parquet.keywords}
+    if not (
+        _export_attr(parquet.func, frame, "to_parquet")
+        and len(parquet.args) == 1
+        and _export_name(parquet.args[0], "temporary")
+        and set(keyword_map) == {"compression", "index"}
+        and _export_constant(keyword_map["compression"], "zstd")
+        and _export_constant(keyword_map["index"], False)
+    ):
+        rejections.append(
+            "_Reader.export parquet write is not frame.to_parquet(temporary, zstd, index=False)"
+        )
+        return None
+    duck_call, problem = _export_duck_copy(
+        statements[1], statements[2], scope, "table", "temporary"
+    )
+    if duck_call is None:
+        rejections.append("_Reader.export duck COPY rejected: " + problem)
+        return None
+    return select_fact, duck_call
+def _export_caller_destination_facts(
+    function: ast.FunctionDef,
+    scope: _Scope,
+    rejections: list[str],
+) -> tuple[ast.Call, str, ast.Call, tuple[ast.Call, ...]] | None:
+    parameters = list(function.args.posonlyargs) + list(function.args.args)
+    if (
+        [argument.arg for argument in parameters] != ["reader", "spec", "root"]
+        or function.args.vararg
+        or function.args.kwarg
+        or function.args.kwonlyargs
+        or function.args.defaults
+    ):
+        rejections.append(
+            "_export_one signature is not exactly (reader: _Reader, spec: TableSpec, root: Path)"
+        )
+        return None
+    annotations = [
+        argument.annotation.id
+        for argument in parameters
+        if isinstance(argument.annotation, ast.Name)
+    ]
+    table_spec = _class_unique(scope, "TableSpec")
+    if annotations != ["_Reader", "TableSpec", "Path"] or table_spec is None:
+        rejections.append("_export_one parameters are not annotated _Reader/TableSpec/Path")
+        return None
+    for field_name in ("layer", "output", "table"):
+        if not _class_field_data(table_spec, field_name):
+            rejections.append("TableSpec." + field_name + " is not a native data field")
+            return None
+    statements = _export_method_statements(function)
+    assignments: dict[str, ast.expr] = {}
+    export_call: ast.Call | None = None
+    cleanup_ok = False
+    replace_ok = False
+    mkdir_ok = False
+    for statement in statements:
+        if (
+            isinstance(statement, ast.Assign)
+            and len(statement.targets) == 1
+            and isinstance(statement.targets[0], ast.Name)
+        ):
+            assignments[statement.targets[0].id] = statement.value
+        if (
+            isinstance(statement, ast.Expr)
+            and isinstance(statement.value, ast.Call)
+            and _export_attr(statement.value.func, "layer_dir", "mkdir")
+        ):
+            mkdir_ok = True
+        if isinstance(statement, ast.Try):
+            if statement.handlers or statement.orelse:
+                rejections.append("_export_one export try has except/else branches")
+                return None
+            for item in statement.body:
+                if isinstance(item, ast.Expr) and isinstance(item.value, ast.Call):
+                    if _export_attr(item.value.func, "reader", "export"):
+                        export_call = item.value
+                    if _export_attr(item.value.func, "temporary", "replace"):
+                        replace_ok = True
+            for item in statement.finalbody:
+                if (
+                    isinstance(item, ast.Expr)
+                    and isinstance(item.value, ast.Call)
+                    and _export_attr(item.value.func, "temporary", "unlink")
+                    and len(item.value.keywords) == 1
+                    and item.value.keywords[0].arg == "missing_ok"
+                    and _export_constant(item.value.keywords[0].value, True)
+                ):
+                    cleanup_ok = True
+    if not mkdir_ok:
+        rejections.append("_export_one does not create the layer directory first")
+        return None
+    for name in ("layer_dir", "target", "temporary"):
+        if name not in assignments:
+            rejections.append("_export_one does not define local " + name)
+            return None
+    layer_dir = assignments["layer_dir"]
+    if not (
+        isinstance(layer_dir, ast.BinOp)
+        and isinstance(layer_dir.op, ast.Div)
+        and _export_name(layer_dir.left, "root")
+        and _export_attr(layer_dir.right, "spec", "layer")
+    ):
+        rejections.append("_export_one layer_dir is not root / spec.layer")
+        return None
+    target = assignments["target"]
+    if not (
+        isinstance(target, ast.BinOp)
+        and isinstance(target.op, ast.Div)
+        and _export_name(target.left, "layer_dir")
+        and isinstance(target.right, ast.JoinedStr)
+        and len(target.right.values) == 2
+        and isinstance(target.right.values[0], ast.FormattedValue)
+        and _export_attr(target.right.values[0].value, "spec", "output")
+        and _export_constant(target.right.values[1], ".parquet")
+    ):
+        rejections.append("_export_one target is not layer_dir / f'{spec.output}.parquet'")
+        return None
+    temporary = assignments["temporary"]
+    if not (
+        isinstance(temporary, ast.BinOp)
+        and isinstance(temporary.op, ast.Div)
+        and _export_name(temporary.left, "layer_dir")
+        and isinstance(temporary.right, ast.JoinedStr)
+        and len(temporary.right.values) == 5
+        and _export_constant(temporary.right.values[0], ".")
+        and isinstance(temporary.right.values[1], ast.FormattedValue)
+        and _export_attr(temporary.right.values[1].value, "spec", "output")
+        and _export_constant(temporary.right.values[2], ".")
+        and isinstance(temporary.right.values[3], ast.FormattedValue)
+        and isinstance(temporary.right.values[3].value, ast.Attribute)
+        and temporary.right.values[3].value.attr == "hex"
+        and isinstance(temporary.right.values[3].value.value, ast.Call)
+        and _export_attr(temporary.right.values[3].value.value.func, "uuid", "uuid4")
+        and not temporary.right.values[3].value.value.args
+        and _export_constant(temporary.right.values[4], ".tmp")
+    ):
+        rejections.append(
+            "_export_one temporary is not layer_dir / f'.{spec.output}.{uuid.uuid4().hex}.tmp'"
+        )
+        return None
+    if not replace_ok or not cleanup_ok:
+        rejections.append(
+            "_export_one does not atomically replace and finally unlink the temp artifact"
+        )
+        return None
+    if not (
+        isinstance(export_call, ast.Call)
+        and len(export_call.args) == 2
+        and not export_call.keywords
+        and _export_attr(export_call.func, "reader", "export")
+        and _export_attr(export_call.args[0], "spec", "table")
+        and _export_name(export_call.args[1], "temporary")
+    ):
+        rejections.append(
+            "_export_one does not call exactly reader.export(spec.table, temporary)"
+        )
+        return None
+    allowed_ids = {id(export_call)}
+    for statement in statements:
+        if isinstance(statement, ast.Expr) and isinstance(statement.value, ast.Call):
+            allowed_ids.add(id(statement.value))
+        if isinstance(statement, ast.Try):
+            for item in statement.body + statement.finalbody:
+                if isinstance(item, ast.Expr) and isinstance(item.value, ast.Call):
+                    allowed_ids.add(id(item.value))
+    forbidden = {
+        "write_text",
+        "write_bytes",
+        "open",
+        "unlink",
+        "replace",
+        "rename",
+        "rmdir",
+        "remove",
+        "touch",
+        "mkdir",
+        "export",
+        "to_parquet",
+        "to_csv",
+        "to_sql",
+        "execute",
+        "executemany",
+        "executescript",
+        "connect",
+        "copy",
+        "copyfile",
+        "write",
+    }
+    parquet_call: ast.Call | None = None
+    reader_calls: list[ast.Call] = []
+    allowed_attrs = {
+        "mkdir",
+        "export",
+        "replace",
+        "unlink",
+        "stat",
+        "columns",
+        "latest_date",
+        "period_coverage",
+    }
+    allowed_names = {"_sha256", "pick_date_column", "int"}
+    for node in ast.walk(function):
+        if not isinstance(node, ast.Call):
+            continue
+        if isinstance(node.func, ast.Attribute):
+            attr = node.func.attr
+            if attr in forbidden and id(node) not in allowed_ids:
+                rejections.append(
+                    "line "
+                    + str(node.lineno)
+                    + ": _export_one performs an unbounded file/db operation "
+                    + attr
+                    + "()"
+                )
+                return None
+            if _call_name(node.func, scope.imports) == "pyarrow.parquet.ParquetFile":
+                if not (
+                    len(node.args) == 1
+                    and not node.keywords
+                    and _export_name(node.args[0], "target")
+                ):
+                    rejections.append(
+                        "line "
+                        + str(node.lineno)
+                        + ": _export_one ParquetFile does not read exactly target"
+                    )
+                    return None
+                parquet_call = node
+                continue
+            if _export_attr(node.func, "uuid", "uuid4") and not node.args and not node.keywords:
+                # _export_one temporary 的 uuid 工厂：上方已结构性证明其用法。
+                continue
+            if _export_attr(node.func, "reader", attr) and attr in {
+                "columns",
+                "latest_date",
+                "period_coverage",
+            }:
+                if node.keywords or any(
+                    isinstance(arg, ast.Starred) for arg in node.args
+                ):
+                    rejections.append(
+                        "line "
+                        + str(node.lineno)
+                        + ": _export_one reader metadata call is not positional data"
+                    )
+                    return None
+                reader_calls.append(node)
+                continue
+            if attr not in allowed_attrs:
+                rejections.append(
+                    "line "
+                    + str(node.lineno)
+                    + ": _export_one calls an unbounded method "
+                    + attr
+                    + "()"
+                )
+                return None
+        else:
+            name = node.func.id if isinstance(node.func, ast.Name) else ""
+            if name not in allowed_names:
+                rejections.append(
+                    "line "
+                    + str(node.lineno)
+                    + ": _export_one calls an unbounded function "
+                    + (name or "<dynamic>")
+                    + "()"
+                )
+                return None
+    if parquet_call is None:
+        rejections.append("_export_one does not read the new artifact via ParquetFile(target)")
+        return None
+    return export_call, "uuid", parquet_call, tuple(reader_calls)
+def _file_export_facts(scope: _Scope) -> _FileExportFacts | None:
+    """有限证明 _Reader.export（真实文件 artifact）+ 真 caller 的受控新建路径。
+
+    只在该模块同时定义 _Reader.export 与 _export_one 时生效；其它模块返回 None
+    （不引入新的通用豁免）。任何结构偏差都返回带 rejections 的事实，由调用方
+    计入 proof 的 Unsupported，而不是默认放行。
+    """
+    klass = _class_unique(scope, "_Reader")
+    if klass is None:
+        return None
+    methods = [
+        member
+        for member in klass.body
+        if isinstance(member, ast.FunctionDef) and member.name == "export"
+    ]
+    caller = scope.functions.get("_export_one")
+    if not methods and caller is None:
+        return None
+    rejections: list[str] = []
+    if len(methods) != 1:
+        rejections.append("expected exactly one file-local _Reader.export method")
+    if caller is None:
+        rejections.append("_Reader.export has no bounded _export_one caller")
+    if rejections:
+        return _FileExportFacts(frozenset(), None, 0, 0, (), tuple(rejections))
+    method = methods[0]
+    method_facts = _export_method_facts(method, scope, rejections)
+    destination = _export_caller_destination_facts(caller, scope, rejections)
+    if method_facts is None or destination is None:
+        return _FileExportFacts(frozenset(), None, method.lineno, 0, (), tuple(rejections))
+    select_fact, copy_call = method_facts
+    export_call, _uuid_name, parquet_call, reader_calls = destination
+    uuid_import = scope.imports.get("uuid")
+    if uuid_import is None or uuid_import.module != "uuid" or uuid_import.name is not None:
+        rejections.append("_export_one temporary uses an unimported uuid factory")
+        return _FileExportFacts(
+            frozenset(), None, method.lineno, export_call.lineno, (), tuple(rejections)
+        )
+    evidence = (
+        "line "
+        + str(method.lineno)
+        + ": _Reader.export 是受控文件 artifact sink：SQLite -> pandas strict SELECT + "
+        "to_parquet(temporary, zstd, index=False)；DuckDB -> COPY (SELECT * FROM quoted) "
+        "TO escaped temporary path (FORMAT PARQUET, COMPRESSION ZSTD)",
+        "line "
+        + str(export_call.lineno)
+        + ": _export_one 拥有目的地：root/spec.layer + uuid 临时名 + 原子 replace 到 "
+        "<spec.output>.parquet，finally unlink；无 DB 写、无 artifact 之外的路径写",
+        "COPY 是受控文件 artifact 写，不是 readonly_sql_fact：不进入 strict SELECT/PRAGMA "
+        "绑定，也不改变 fresh schema DML 权限",
+    )
+    return _FileExportFacts(
+        frozenset(
+            {id(export_call), id(copy_call), id(parquet_call)}
+            | {id(call) for call in reader_calls}
+        ),
+        select_fact,
+        method.lineno,
+        export_call.lineno,
+        evidence,
+        (),
+    )
+
+
+def _register_file_export_facts(
+    tree: ast.Module, facts: _FileExportFacts | None
+) -> None:
+    """把已证的唯一文件 artifact 调用点登记给整树 preflight（失败即清空）。"""
+    call_ids = facts.call_ids if facts is not None and facts.proven else frozenset()
+    tree._file_export_call_ids = call_ids  # type: ignore[attr-defined]

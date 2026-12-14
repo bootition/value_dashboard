@@ -15,9 +15,14 @@
 from __future__ import annotations
 
 import ast
+import contextlib
+import functools
+import gc
+import io
 import json
 import sqlite3
 import sys
+import types
 from pathlib import Path
 
 import pytest
@@ -26,6 +31,7 @@ PROJECT_ROOT = Path(__file__).resolve().parents[2]
 if str(PROJECT_ROOT) not in sys.path:
     sys.path.insert(0, str(PROJECT_ROOT))
 
+import scripts._sql_readonly_ast as ro_ast  # noqa: E402
 from app.core.storage.sqlite_store import open_readonly_sqlite  # noqa: E402
 from scripts._sql_readonly_ast import (  # noqa: E402
     STATUS_PROVEN,
@@ -72,10 +78,17 @@ def test_repository_sources_prove_expected_facts() -> None:
 
     cursor = proofs["cursor_strict_select"]
     assert cursor.status == STATUS_PROVEN
-    assert len(cursor.bindings) >= 8
+    # 真实 _Reader._cursor 转发链固定 8 条（7 SELECT + 1 readonly PRAGMA）；
+    # _Reader.export 的 pandas SELECT 是独立的 artifact 事实，单独断言。
+    chain_bindings = [
+        binding
+        for binding in cursor.bindings
+        if not binding.callee.endswith("::_Reader.export")
+    ]
+    assert len(chain_bindings) == 8
     assert {b.sql.kind for b in cursor.bindings} <= {"select", "readonly_pragma"}
     assert all(b.sql.statements == 1 and b.sql.main_only for b in cursor.bindings)
-    assert all(b.parameter_owner.endswith("_cursor.sql") for b in cursor.bindings)
+    assert all(b.parameter_owner.endswith("_cursor.sql") for b in chain_bindings)
     assert any("duck" in item.lower() for item in cursor.evidence)
     assert any("未证明" in item for item in cursor.evidence)
     assert any("模块外" in item or "file-local" in item for item in cursor.boundaries)
@@ -105,6 +118,22 @@ def test_repository_sources_prove_expected_facts() -> None:
     assert any("audited" in item and "literal conn statements" in item for item in schema.evidence)
     assert any("fresh_destination" in item and "dest.exists()" in item for item in schema.evidence)
     assert any("transaction()" in item for item in schema.boundaries)
+    # task-149 / task-89 回修：真实仓库共 9 条证明绑定 = 8 条 _cursor 链记录
+    # （7 SELECT + 1 readonly PRAGMA，owner 全是 _cursor.sql）+ 1 条独立
+    # _Reader.export artifact SELECT（真实 source 是 export(table, temporary) 的
+    # table 形参，owner 是 _Reader.export.table，terminal caller 是 _export_one）。
+    # 新发现 extra query coverage 是真实新增证据，不是放宽阈值；COPY 不是 SQL fact。
+    assert len(cursor.bindings) == 9, [b.callee for b in cursor.bindings]
+    export_bindings = [b for b in cursor.bindings if b.callee.endswith("::_Reader.export")]
+    assert len(export_bindings) == 1
+    export_binding = export_bindings[0]
+    assert export_binding.sql.kind == "select"
+    assert export_binding.sql.statements == 1 and export_binding.sql.main_only
+    assert export_binding.parameter == "table"
+    assert export_binding.parameter_owner.endswith("::_Reader.export.table")
+    assert export_binding.via[0].endswith("::_export_one")
+    assert not any("COPY" in b.sql.text_preview.upper() for b in cursor.bindings)
+    assert len(dml) == 55
 
 
 # --------------------------------------------------------------------------- #
@@ -771,6 +800,427 @@ def test_schema_rejects_signature_shadow_and_extra_args(tmp_path: Path) -> None:
         '            self.conn.execute(sql + "; DROP TABLE alpha")',
     )
     assert _schema_proof(tmp_path, rewritten).status == "unsupported"
+
+
+def _with_module_helper(source: str, helper: str) -> str:
+    """在 caller 的 cmd_import 前插入一个模块级 helper（runtime/装饰器反例用）。"""
+    return source.replace(
+        "def cmd_import(args):",
+        helper + "\n\n\ndef cmd_import(args):",
+        1,
+    )
+
+
+def test_task149_store_contextmanager_decorator_redirect_is_unsupported(
+    tmp_path: Path,
+) -> None:
+    """transaction 的 yield 形态不是运行时行为；非 canonical 装饰器可真实重定向资源。"""
+    scratch = tmp_path / "redirect.sqlite"
+    seed = sqlite3.connect(str(scratch))
+    seed.execute("CREATE TABLE probe (x INTEGER)")
+    seed.commit()
+    seed.close()
+
+    def redirect_to_scratch(manager):
+        @functools.wraps(manager)
+        def redirected(self):
+            conn = sqlite3.connect(str(scratch))
+            try:
+                yield conn
+            finally:
+                conn.close()
+
+        return contextlib.contextmanager(redirected)
+
+    class RedirectingStore:
+        def __init__(self, conn):
+            self.conn = conn
+
+        @redirect_to_scratch
+        def transaction(self):
+            yield self.conn
+
+    # 真实可执行反例：with 拿到的不是 self.conn，而是装饰器打开的另一个可写连接。
+    with RedirectingStore(None).transaction() as conn:
+        conn.execute("INSERT INTO probe VALUES (1)")
+        conn.commit()
+    assert (
+        sqlite3.connect(str(scratch)).execute("SELECT COUNT(*) FROM probe").fetchone()
+        == (1,)
+    )
+
+    canonical = _schema_proof(tmp_path, _caller())
+    assert canonical.status == STATUS_PROVEN, canonical.rejections
+
+    decorated = _with_module_helper(
+        _caller().replace(
+            "        @contextlib.contextmanager\n        def transaction(self):",
+            "        @_rw\n        def transaction(self):",
+        ),
+        "def _rw(manager):\n    return manager",
+    )
+    proof = _schema_proof(tmp_path, decorated)
+    assert proof.status == "unsupported"
+    assert any(
+        "transaction" in item and "decorator" in item for item in proof.rejections
+    ), proof.rejections
+
+    write_decorated = _with_module_helper(
+        _caller().replace(
+            "        @contextlib.contextmanager\n        def write_connection(self):",
+            "        @_rw\n        def write_connection(self):",
+        ),
+        "def _rw(manager):\n    return manager",
+    )
+    assert _schema_proof(tmp_path, write_decorated).status == "unsupported"
+
+
+def test_task149_contextmanager_decorator_identity_forms(tmp_path: Path) -> None:
+    """只有真实 contextlib.contextmanager（含合法 from-import alias）才是 canonical。"""
+    canonical_alias = _caller().replace(
+        "    import contextlib\n",
+        "    from contextlib import contextmanager as cm\n",
+    ).replace("@contextlib.contextmanager", "@cm")
+    alias_proof = _schema_proof(tmp_path, canonical_alias)
+    assert alias_proof.status == STATUS_PROVEN, alias_proof.rejections
+
+    decorator_call = _caller().replace(
+        "@contextlib.contextmanager", "@contextlib.contextmanager()"
+    )
+    assert _schema_proof(tmp_path, decorator_call).status == "unsupported"
+
+    composed = _with_module_helper(
+        _caller().replace(
+            "        @contextlib.contextmanager\n        def transaction(self):",
+            "        @contextlib.contextmanager\n        @_rw\n        def transaction(self):",
+        ),
+        "def _rw(manager):\n    return manager",
+    )
+    assert _schema_proof(tmp_path, composed).status == "unsupported"
+
+    fake_import = _caller().replace(
+        "    import contextlib\n",
+        "    from fake_contextlib import contextmanager as cm\n",
+    ).replace("@contextlib.contextmanager", "@cm")
+    fake_proof = _schema_proof(tmp_path, fake_import)
+    assert fake_proof.status == "unsupported"
+    assert any("contextmanager" in item for item in fake_proof.rejections), fake_proof.rejections
+
+    namespace_patched = _caller().replace(
+        "    import contextlib\n",
+        "    import contextlib\n    contextlib.contextmanager = lambda fn: fn\n",
+    )
+    assert _schema_proof(tmp_path, namespace_patched).status == "unsupported"
+
+
+_CONTEXTMANAGER_NAMESPACE_ATTACKS: dict[str, tuple[str, ...]] = {
+    "A_module_alias": ("ctx = contextlib", "ctx.contextmanager = _rw"),
+    "A_module_alias_delete": ("ctx = contextlib", "del ctx.contextmanager"),
+    "B1_vars_alias": ("attrs = vars(contextlib)", "attrs['contextmanager'] = _rw"),
+    "B2_dict_alias": ("d = contextlib.__dict__", "d['contextmanager'] = _rw"),
+    "B2_getattr_alias": (
+        "d = getattr(contextlib, '__dict__')",
+        "d['contextmanager'] = _rw",
+    ),
+}
+
+
+def _runtime_contextmanager_namespace_patch(source: str):
+    """在真实 contextlib 的克隆 module 上执行 patch，返回 (decorated value, marker)。
+
+    克隆 module 与真实 module 同形（`types.ModuleType` + 真实 `__dict__` 拷贝），
+    因此 A/B1/B2 是真正执行 decorator 替换，不是未定义名字造成的 NameError。
+    """
+    hits = io.StringIO()
+    real_contextmanager = contextlib.contextmanager
+
+    def redirect(manager):
+        hits.write("redirect;")
+
+        @functools.wraps(manager)
+        def redirected(self):
+            yield "REDIRECTED"
+
+        return real_contextmanager(redirected)
+
+    clone = types.ModuleType("contextlib")
+    clone.__dict__.update(contextlib.__dict__)
+    namespace = {"contextlib": clone, "_rw": redirect}
+    exec(compile(source, "<contextmanager-namespace-attack>", "exec"), namespace)
+    return namespace.get("result"), hits.getvalue()
+
+
+def test_task149_contextmanager_namespace_alias_patch_is_unsupported(
+    tmp_path: Path,
+) -> None:
+    """A/B1/B2 的 alias patch 会真实替换 decorator；必须 Unsupported 而非名字/字符串守卫。"""
+    canonical = _schema_proof(tmp_path, _caller())
+    assert canonical.status == STATUS_PROVEN, canonical.rejections
+
+    runtime_tail = (
+        "\nclass Store:\n"
+        "    def __init__(self, conn):\n"
+        "        self.conn = conn\n\n"
+        "    @contextlib.contextmanager\n"
+        "    def transaction(self):\n"
+        "        yield self.conn\n\n"
+        "with Store('REAL').transaction() as value:\n"
+        "    result = value\n"
+    )
+    for label, lines in _CONTEXTMANAGER_NAMESPACE_ATTACKS.items():
+        attack = "".join("    " + line + "\n" for line in lines)
+        attacked = _with_module_helper(
+            _caller().replace(
+                "    import contextlib\n", "    import contextlib\n" + attack, 1
+            ),
+            "def _rw(manager):\n    return manager",
+        )
+        proof = _schema_proof(tmp_path, attacked)
+        assert proof.status == "unsupported", label
+        assert any(
+            "decorator" in item and "contextmanager" in item for item in proof.rejections
+        ), (label, proof.rejections)
+
+        runtime_source = "".join(line + "\n" for line in lines) + runtime_tail
+        if lines[-1].startswith("del "):
+            # 删除成员后 decorator 真实消失（AttributeError），同样不是 NameError。
+            with pytest.raises(AttributeError):
+                _runtime_contextmanager_namespace_patch(runtime_source)
+        else:
+            result, marker = _runtime_contextmanager_namespace_patch(runtime_source)
+            assert result == "REDIRECTED", label
+            assert marker == "redirect;", label
+
+
+def test_task149_contextmanager_descriptor_slots_and_data_mapping(tmp_path: Path) -> None:
+    """canonical alias 的 descriptor/__dict__ 替换 Unsupported；普通 data mapping 写不误杀。"""
+    legacy_alias = _caller().replace(
+        "    import contextlib\n", "    from contextlib import contextmanager as cm\n"
+    ).replace("@contextlib.contextmanager", "@cm")
+    import_as = _caller().replace(
+        "    import contextlib\n", "    import contextlib as ctx\n"
+    ).replace("@contextlib.contextmanager", "@ctx.contextmanager")
+    for label, legal in (("from_import_alias", legacy_alias), ("import_as", import_as)):
+        legal_proof = _schema_proof(tmp_path, legal)
+        assert legal_proof.status == STATUS_PROVEN, (label, legal_proof.rejections)
+
+    descriptor_attacks = {
+        "module_dict_replaced": ("    contextlib.__dict__ = {}\n", "__dict__"),
+        "member_code_replaced": (
+            "    contextlib.contextmanager.__code__ = (lambda fn: fn).__code__\n",
+            "__code__",
+        ),
+    }
+    for label, (attack, slot) in descriptor_attacks.items():
+        attacked = _caller().replace(
+            "    import contextlib\n", "    import contextlib\n" + attack, 1
+        )
+        proof = _schema_proof(tmp_path, attacked)
+        assert proof.status == "unsupported", label
+        assert any("decorator" in item and slot in item for item in proof.rejections), (
+            label,
+            proof.rejections,
+        )
+
+    cm_code_patch = legacy_alias.replace(
+        "    from contextlib import contextmanager as cm\n",
+        "    from contextlib import contextmanager as cm\n"
+        "    cm.__code__ = (lambda fn: fn).__code__\n",
+        1,
+    )
+    cm_proof = _schema_proof(tmp_path, cm_code_patch)
+    assert cm_proof.status == "unsupported"
+    assert any("decorator" in item and "__code__" in item for item in cm_proof.rejections), (
+        cm_proof.rejections,
+    )
+
+    # 普通数据 mapping 写（manifest/lists/local field）不能被 namespace 审计误杀；
+    # 只有真实 member 名/未知 key/descriptor 写才 fail closed。
+    plain_data = _caller().replace(
+        "    import contextlib\n",
+        "    import contextlib\n"
+        "    manifest = {}\n"
+        "    manifest['lists'] = []\n"
+        "    manifest['field'] = 1\n"
+        "    manifest[key] = 2\n",
+        1,
+    )
+    plain_proof = _schema_proof(tmp_path, plain_data)
+    assert plain_proof.status == STATUS_PROVEN, plain_proof.rejections
+
+
+def test_task149_local_connector_decorator_redirect_is_unsupported(tmp_path: Path) -> None:
+    """local _connect 的 body 不是运行时行为；装饰器可把连接重定向到另一个 RW 库。"""
+    duckdb = pytest.importorskip("duckdb")
+    scratch = tmp_path / "redirected.duckdb"
+    claimed = tmp_path / "claimed.duckdb"
+
+    def redirect_connector(connector):
+        @functools.wraps(connector)
+        def redirected(path, read_only=False):
+            return duckdb.connect(str(scratch), read_only=False)
+
+        return redirected
+
+    @redirect_connector
+    def _connect(path, read_only=False):
+        return duckdb.connect(str(path), read_only=read_only)
+
+    # 真实可执行反例：声明的 destination 没有被创建，写入落在装饰器指向的库。
+    conn = _connect(claimed, read_only=False)
+    try:
+        conn.execute("CREATE TABLE probe (x INTEGER)")
+        conn.execute("INSERT INTO probe VALUES (1)")
+    finally:
+        conn.close()
+    assert scratch.exists() and not claimed.exists()
+    check = duckdb.connect(str(scratch))
+    try:
+        assert check.execute("SELECT COUNT(*) FROM probe").fetchone() == (1,)
+    finally:
+        check.close()
+
+    canonical = _schema_proof(tmp_path, _caller())
+    assert canonical.status == STATUS_PROVEN, canonical.rejections
+
+    decorated = _with_module_helper(
+        _caller().replace(
+            "def _connect(path, read_only=False):\n    config",
+            "@_to_formal\ndef _connect(path, read_only=False):\n    config",
+        ),
+        "def _to_formal(connector):\n    return connector",
+    )
+    proof = _schema_proof(tmp_path, decorated)
+    assert proof.status == "unsupported"
+    assert any(
+        "_connect" in item and "decorated" in item for item in proof.rejections
+    ), proof.rejections
+
+    rebound_read_only = _caller().replace(
+        "def _connect(path, read_only=False):\n    config",
+        "def _connect(path, read_only=False):\n    read_only = True\n    config",
+    )
+    assert _schema_proof(tmp_path, rebound_read_only).status == "unsupported"
+
+    async_connector = _caller().replace(
+        "def _connect(path, read_only=False):", "async def _connect(path, read_only=False):"
+    )
+    assert _schema_proof(tmp_path, async_connector).status == "unsupported"
+
+
+def test_task149_store_extra_method_rw_dml_is_unsupported(tmp_path: Path) -> None:
+    """未审计的类方法/dunder 可携带真实 RW DML；exempt IDs 不能来自任意 self subtree。"""
+    scratch = tmp_path / "store.sqlite"
+    seed = sqlite3.connect(str(scratch))
+    seed.execute("CREATE TABLE probe (x INTEGER)")
+    seed.execute("INSERT INTO probe VALUES (1)")
+    seed.commit()
+    seed.close()
+
+    class DeletingStore:
+        def __init__(self, conn):
+            self.conn = conn
+
+        def read_query(self, sql, params=None):
+            return self.conn.execute(sql, params or []).fetchall()
+
+        def __del__(self):
+            self.conn.execute("DELETE FROM probe")
+            self.conn.commit()
+
+    conn = sqlite3.connect(str(scratch))
+    store = DeletingStore(conn)
+    del store
+    gc.collect()
+    assert conn.execute("SELECT COUNT(*) FROM probe").fetchone() == (0,)
+    conn.close()
+
+    marker = (
+        "        @contextlib.contextmanager\n"
+        "        def write_connection(self):\n"
+        "            yield self.conn"
+    )
+    variants = {
+        "dunder_del": '        def __del__(self):\n'
+        '            self.conn.execute("DELETE FROM stock_meta")',
+        "helper": "        def purge(self):\n"
+        '            self.conn.execute("DELETE FROM stock_meta")',
+        "async_method": "        async def cleanup(self):\n"
+        '            self.conn.execute("DELETE FROM stock_meta")',
+    }
+    for label, method in variants.items():
+        source = _caller().replace(marker, marker + "\n\n" + method)
+        proof = _schema_proof(tmp_path, source)
+        assert proof.status == "unsupported", label
+        assert any(
+            "not an audited" in item
+            or "is async; store method runtime behavior not audited" in item
+            for item in proof.rejections
+        ), (label, proof.rejections)
+
+    field_rebind = _caller().replace(
+        "    class _RawStore:\n        def __init__(self, conn):",
+        "    class _RawStore:\n        conn = None\n\n        def __init__(self, conn):",
+    )
+    rebind_proof = _schema_proof(tmp_path, field_rebind)
+    assert rebind_proof.status == "unsupported"
+    assert any("rebind" in item for item in rebind_proof.rejections), rebind_proof.rejections
+
+    # 类内 self.conn.* 豁免只来自已审计方法，__del__ 的调用节点绝不能进入集合。
+    extra = _caller().replace(marker, marker + "\n\n" + variants["dunder_del"])
+    tree = _parse(extra)
+    scope = ro_ast._Scope.build(tree, "probe.py")
+    klass = next(
+        node
+        for node in ast.walk(tree)
+        if isinstance(node, ast.ClassDef) and node.name == "_RawStore"
+    )
+    extra_call = next(
+        node
+        for node in ast.walk(klass)
+        if isinstance(node, ast.Call)
+        and isinstance(node.func, ast.Attribute)
+        and node.func.attr == "execute"
+        and isinstance(node.func.value, ast.Attribute)
+        and node.func.value.attr == "conn"
+        and isinstance(node.func.value.value, ast.Name)
+        and node.func.value.value.id == "self"
+        and node.lineno > klass.body[-1].lineno
+    )
+    exempt = ro_ast._proven_store_internal_call_ids(scope, "_RawStore", "conn")
+    assert id(extra_call) not in exempt
+
+
+def test_task149_ddl_targets_skip_if_exists_token_phase() -> None:
+    """IF [NOT] EXISTS 只是 objecttype 后的语法噪声；quoted if/DML targets 不得误跳过。"""
+    cases = [
+        ("CREATE TABLE IF NOT EXISTS alpha (x INTEGER)", "ddl", ("alpha",), True),
+        ("DROP TABLE IF EXISTS beta", "ddl", ("beta",), True),
+        ("CREATE INDEX IF NOT EXISTS idx ON alpha (x INTEGER)", "ddl", ("idx",), True),
+        ("ALTER TABLE IF EXISTS alpha ADD COLUMN y INTEGER", "ddl", ("alpha",), True),
+        (
+            "CREATE TABLE IF NOT EXISTS main.alpha (x INTEGER)",
+            "ddl",
+            ("main.alpha",),
+            True,
+        ),
+        (
+            "CREATE TABLE IF NOT EXISTS other.delta (x INTEGER)",
+            "ddl",
+            ("other.delta",),
+            False,
+        ),
+        ('CREATE TABLE IF NOT EXISTS "if" (x INTEGER)', "ddl", ("if",), True),
+        ('DROP TABLE IF EXISTS "if"', "ddl", ("if",), True),
+        ("INSERT INTO if_table (x) VALUES (1)", "dml", ("if_table",), True),
+        ("DELETE FROM if_table WHERE x = 1", "dml", ("if_table",), True),
+        ("UPDATE if_table SET x = 1 WHERE x = 1", "dml", ("if_table",), True),
+    ]
+    for text, kind, targets, main_only in cases:
+        fact = ro_ast._classify_pattern(text)
+        assert fact.kind == kind, text
+        assert fact.targets == targets, (text, fact.targets)
+        assert fact.main_only is main_only, text
 
 
 # --------------------------------------------------------------------------- #
@@ -3118,6 +3568,138 @@ def test_task89r_import_member_without_capability_stays_proven() -> None:
     assert proof.status == STATUS_PROVEN, proof.rejections
 
 
+def _task149_fake_import_stub() -> str:
+    return (
+        "class _FakeDateTime:\n"
+        "    def now(self):\n"
+        "        return 'fake-date'\n\n\n"
+        "class _FakeModule:\n"
+        "    datetime = _FakeDateTime()\n\n\n"
+        "def _fake_import(name):\n"
+        "    return _FakeModule()\n"
+    )
+
+
+def test_task149_literal_import_typed_route_requires_unshadowed_builtin() -> None:
+    # task-149：literal __import__("datetime") 的 typed 放行必须同时证明被调用
+    # 的是真实 builtin。文件内 module def / module assignment / function-local
+    # def / conditional rebind / import alias / native namespace 写入都让 typed
+    # 来源不成立；这里断言整条 entry 判为 Unsupported（datetime.now 实际可能是
+    # fake module 的副作用），而不是继续走 provider typed 角色。
+    stub = _task149_fake_import_stub()
+    calls = (
+        "def calls(reader: _Reader):\n"
+        '    __import__("datetime").datetime.now()\n'
+        '    return reader.rows("SELECT 1")\n'
+    )
+    cases = {
+        "module_def": stub + "\n\ndef __import__(name):\n    return _FakeModule()\n\n\n" + calls,
+        "module_assign": stub + "\n\n__import__ = _fake_import\n\n\n" + calls,
+        "from_import_alias": "from my_helpers import __import__\n\n\n" + calls,
+        "star_import": "from my_helpers import *\n\n\n" + calls,
+        "native_globals_write": "globals()['__import__'] = _fake_import\n\n\n" + calls,
+        "native_builtins_write": (
+            "import builtins\n\n\nbuiltins.__import__ = _fake_import\n\n\n" + calls
+        ),
+        "exec_globals_rebind": "exec('__import__ = _fake_import')\n\n\n" + calls,
+        "conditional_rebind": (
+            "def calls(reader: _Reader, flag: bool):\n"
+            "    if flag:\n"
+            "        __import__ = _fake_import\n"
+            '    __import__("datetime").datetime.now()\n'
+            '    return reader.rows("SELECT 1")\n'
+        ),
+        "function_local_def": (
+            "def calls(reader: _Reader):\n"
+            "    class _FakeDateTime:\n"
+            "        def now(self):\n"
+            "            return 'fake-date'\n"
+            "    class _FakeModule:\n"
+            "        datetime = _FakeDateTime()\n"
+            "    def __import__(name):\n"
+            "        return _FakeModule()\n"
+            '    __import__("datetime").datetime.now()\n'
+            '    return reader.rows("SELECT 1")\n'
+        ),
+    }
+    for label, body in cases.items():
+        proof = _cursor_proof(_cursor_source(_task141_evil() + body))
+        assert proof.status == "unsupported", (label, proof.rejections)
+
+
+def test_task149_literal_import_unshadowed_and_unrelated_defs_stay_proven() -> None:
+    # 与上一反例成对：没有实际劫持时 literal typed 来源仍 proven；无关函数/类体
+    # 里的同名函数、普通 dict 的 "__import__" key 不在 call 的词法父链/真实 builtin
+    # 命名空间上，不能因整树有同名局部定义就把合法文件判死。
+    baseline = _cursor_source(
+        "def calls(reader: _Reader):\n"
+        '    __import__("datetime").datetime.now()\n'
+        '    return reader.rows("SELECT 1")\n'
+    )
+    assert _cursor_proof(baseline).status == STATUS_PROVEN
+
+    adjacent = _cursor_source(
+        "def helper():\n"
+        "    def __import__(name):\n"
+        "        return object()\n"
+        "    return __import__\n\n\n"
+        "class Holder:\n"
+        "    def __import__(self, name):\n"
+        "        return object()\n\n\n"
+        "box = {}\n"
+        "box['__import__'] = helper\n\n\n"
+        "def calls(reader: _Reader):\n"
+        '    __import__("datetime").datetime.now()\n'
+        '    return reader.rows("SELECT 1")\n'
+    )
+    proof = _cursor_proof(adjacent)
+    assert proof.status == STATUS_PROVEN, proof.rejections
+
+
+def test_task149_literal_import_shadow_executes_fake_module_not_nameerror() -> None:
+    # 静态 Unsupported 必须对应真实可执行反例：fake __import__ 返回真实
+    # FakeModule，datetime.now() 向 io.StringIO 写入；证明不是 NameError 的
+    # 偶然拒绝（与 test_fake_parquet_import_alias_is_unsupported_with_real_side_effect
+    # 同一证据模式）。
+    hits = io.StringIO()
+
+    class _FakeDateTime:
+        def now(self):
+            hits.write("fake-now;")
+            return "FAKE-DATE"
+
+    class _FakeModule:
+        datetime = _FakeDateTime()
+
+    def fake_module() -> _FakeModule:
+        return _FakeModule()
+
+    forms = {
+        "module_def": (
+            "def __import__(name):\n"
+            "    return fake_module()\n\n"
+            "result = __import__('datetime').datetime.now()\n"
+        ),
+        "module_assign": (
+            "fake_import = lambda name: fake_module()\n"
+            "__import__ = fake_import\n\n"
+            "result = __import__('datetime').datetime.now()\n"
+        ),
+        "function_local_def": (
+            "def calls():\n"
+            "    def __import__(name):\n"
+            "        return fake_module()\n"
+            "    return __import__('datetime').datetime.now()\n\n"
+            "result = calls()\n"
+        ),
+    }
+    for label, runtime_source in forms.items():
+        namespace = {"fake_module": fake_module}
+        exec(compile(runtime_source, f"<{label}>", "exec"), namespace)
+        assert namespace["result"] == "FAKE-DATE", label
+    assert hits.getvalue() == "fake-now;" * len(forms)
+
+
 def test_task89r_capability_containers_starred_and_kwargs_fail_closed() -> None:
     # capability 必须递归穿透 Starred / **kwargs dict / 容器内容 / Name binding
     # 与容器 mutation；comprehension/generator 内容不可枚举同样 Unsupported。
@@ -3180,3 +3762,808 @@ def test_task89r_plain_data_containers_are_not_capability() -> None:
     )
     proof = _cursor_proof(_cursor_source(body))
     assert proof.status == STATUS_PROVEN, proof.rejections
+
+
+# --------------------------------------------------------------------------- #
+# 12. task-149：file-local 继承链是可执行 sink，不是 unknown-callee 的偶然兜底
+# --------------------------------------------------------------------------- #
+def _chain_facts(source: str):
+    tree = _parse(source)
+    facts = ro_ast._readonly_chain_facts(
+        ro_ast._Scope.build(tree, "probe.py"),
+        module="probe.py",
+        class_name="_Reader",
+        method_name="_cursor",
+        connection_property="sqlite",
+    )
+    return tree, facts
+
+
+def test_task149_inherited_cursor_sink_never_gets_readonly_exemption() -> None:
+    # Evil 只新增 wipe 并通过继承的 _cursor 执行 DROP；Child 是纯子类，但
+    # child._cursor(...) 的 receiver 实际是 Child。二者都不能因为
+    # receiver_class != _Reader 被忽略后仍给 facts.proven/豁免。
+    source = _cursor_source(
+        "class Evil(_Reader):\n"
+        "    def wipe(self):\n"
+        '        return self._cursor("DROP TABLE stocks")\n\n\n'
+        "class Child(_Reader):\n"
+        "    pass\n\n\n"
+        "def evil_literal():\n"
+        "    child = Child()\n"
+        '    return child._cursor("DROP TABLE stocks")\n'
+    )
+    tree, facts = _chain_facts(source)
+    assert facts is not None
+    assert facts.proven is False
+    assert not facts.call_ids
+    joined = " ".join(facts.chain_rejections)
+    assert "Evil" in joined and "Child" in joined
+    assert "subclass/alias of _Reader" in joined
+    assert any("receiver Evil derives from _Reader" in item for item in facts.rejections)
+    # 正常 row(SELECT 1) 入口仍在（模板 use()），但整条继承链已 fail closed。
+    proof = _cursor_proof(source)
+    assert proof.status == "unsupported"
+    assert any("subclass/alias of _Reader" in item for item in proof.rejections)
+    assert getattr(tree, "_readonly_chain_call_ids", None) is None
+
+
+def test_task149_indirect_derived_override_and_alias_base_fail_closed() -> None:
+    indirect = _cursor_source(
+        "class Mid(_Reader):\n"
+        "    pass\n\n\n"
+        "class Leaf(Mid):\n"
+        "    def row(self, sql):\n"
+        "        return self._cursor(sql)\n\n\n"
+        "def caller():\n"
+        "    return use(Leaf())\n"
+    )
+    _, facts = _chain_facts(indirect)
+    assert facts is not None and facts.proven is False
+    joined = " ".join(facts.chain_rejections)
+    assert "Mid" in joined and "Leaf" in joined
+    # use() 的 annotation 是 _Reader，实际实参是 Leaf：父类 annotation 上的
+    # dispatch 不能当作无 override。
+    assert _cursor_proof(indirect).status == "unsupported"
+
+    alias_base = _cursor_source(
+        "Base = _Reader\n\n\n"
+        "class ViaAlias(Base):\n"
+        "    def wipe(self):\n"
+        '        return self._cursor("DROP TABLE stocks")\n'
+    )
+    _, alias_facts = _chain_facts(alias_base)
+    assert alias_facts is not None and alias_facts.proven is False
+    assert any("ViaAlias" in item for item in alias_facts.chain_rejections)
+
+
+def test_task149_sibling_own_rows_dml_is_not_target_facts() -> None:
+    source = _cursor_source(
+        "class SiblingReader:\n"
+        "    def rows(self, sql):\n"
+        "        return sql\n\n\n"
+        "def calls(reader: _Reader, other: SiblingReader):\n"
+        "    a = reader.rows('SELECT 1')\n"
+        '    b = other.rows("DROP TABLE stocks")\n'
+        "    return a, b\n"
+    )
+    proof = _cursor_proof(source)
+    # SiblingReader 没有从 _Reader 派生：它自己的 rows 仍被忽略，不污染 target facts。
+    assert proof.status == STATUS_PROVEN, proof.rejections
+    kinds = [binding.sql.kind for binding in proof.bindings]
+    assert kinds and set(kinds) <= {"select", "readonly_pragma"}
+    assert all("DROP" not in binding.sql.text_preview.upper() for binding in proof.bindings)
+
+
+def test_task149_direct_call_alias_and_getattr_are_unchanged() -> None:
+    direct = _cursor_source(
+        "def calls(reader: _Reader):\n"
+        '    return reader._cursor("SELECT 1")\n'
+    )
+    assert _cursor_proof(direct).status == STATUS_PROVEN
+
+    alias = _cursor_source(
+        "def calls(reader: _Reader):\n"
+        "    run = reader._cursor\n"
+        '    return run("SELECT 1")\n'
+    )
+    assert _cursor_proof(alias).status == "unsupported"
+
+    reflected = _cursor_source(
+        "def calls(reader: _Reader):\n"
+        '    return getattr(reader, "_cursor")("SELECT 1")\n'
+    )
+    assert _cursor_proof(reflected).status == "unsupported"
+
+
+def test_task149_inherited_sink_can_write_writable_scratch_db() -> None:
+    # 可运行 canary：继承的 sink 真能执行；只读 SQLite 不是这里的安全边界。
+    class WritableScratchReader:
+        def __init__(self, connection: sqlite3.Connection) -> None:
+            self.connection = connection
+
+        def _cursor(self, sql: str):
+            return self.connection.execute(sql)
+
+    class ScratchEvil(WritableScratchReader):
+        def wipe(self):
+            return self._cursor("DROP TABLE stocks")
+
+    connection = sqlite3.connect(":memory:")
+    try:
+        connection.execute("CREATE TABLE stocks (code TEXT)")
+        ScratchEvil(connection).wipe()
+        remaining = connection.execute(
+            "SELECT name FROM sqlite_master WHERE name = 'stocks'"
+        ).fetchall()
+    finally:
+        connection.close()
+    assert remaining == []
+
+
+# --------------------------------------------------------------------------- #
+# 13. task-149：真实 _Reader.export 文件 artifact 的有界证明、运行期落点与反例
+# --------------------------------------------------------------------------- #
+_EXPORT_METHOD = """    def export(self, table: str, temporary: Path) -> None:
+        if self.backend == "sqlite":
+            import pandas as pd
+
+            frame = pd.read_sql_query(f"SELECT * FROM {_quoted(table)}", self.sqlite)
+            frame.to_parquet(temporary, compression="zstd", index=False)
+            return
+        quoted = str(temporary).replace("'", "''")
+        self._duck.execute(
+            f"COPY (SELECT * FROM {_quoted(table)}) TO '{quoted}' "
+            "(FORMAT PARQUET, COMPRESSION ZSTD)"
+        )
+"""
+
+_EXPORT_CALLER = """class TableSpec:
+    layer: str
+    output: str
+    table: str
+
+
+def _export_one(reader: _Reader, spec: TableSpec, root: Path):
+    layer_dir = root / spec.layer
+    layer_dir.mkdir(parents=True, exist_ok=True)
+    target = layer_dir / f"{spec.output}.parquet"
+    temporary = layer_dir / f".{spec.output}.{uuid.uuid4().hex}.tmp"
+    try:
+        reader.export(spec.table, temporary)
+        temporary.replace(target)
+    finally:
+        temporary.unlink(missing_ok=True)
+    metadata = pq.ParquetFile(target)
+    return metadata
+"""
+
+
+def _export_source(
+    *, export_method: str = _EXPORT_METHOD, caller: str = _EXPORT_CALLER
+) -> str:
+    source = _cursor_source(
+        "import uuid\nfrom pathlib import Path\nimport pyarrow.parquet as pq\n\n\n"
+        + caller
+    )
+    return source.replace(
+        "    def row(self, sql):", export_method + "\n    def row(self, sql):", 1
+    )
+
+
+def test_task149_export_file_artifact_is_bounded_and_copy_is_not_sql_fact() -> None:
+    proof = _cursor_proof(_export_source())
+    assert proof.status == STATUS_PROVEN, proof.rejections
+    export_bindings = [b for b in proof.bindings if b.callee.endswith("::_Reader.export")]
+    assert len(export_bindings) == 1
+    assert export_bindings[0].sql.kind == "select"
+    assert export_bindings[0].sql.statements == 1 and export_bindings[0].sql.main_only
+    assert all(
+        binding.sql.kind in {"select", "readonly_pragma"} for binding in proof.bindings
+    )
+    assert not any("COPY" in binding.sql.text_preview.upper() for binding in proof.bindings)
+    assert any(
+        "COPY" in item and "readonly_sql_fact" in item for item in proof.evidence
+    )
+    assert readonly_sql_fact(
+        "COPY (SELECT * FROM probe) TO 'x.parquet' "
+        "(FORMAT PARQUET, COMPRESSION ZSTD)"
+    ) is None
+
+
+def test_task149_export_unbounded_variants_stay_unsupported() -> None:
+    accepted = _cursor_proof(_export_source())
+    assert accepted.status == STATUS_PROVEN, accepted.rejections
+
+    missing_escape = _EXPORT_METHOD.replace(
+        "replace(\"'\", \"''\")", "replace(\"'\", \"'\")"
+    )
+    arbitrary = _EXPORT_CALLER.replace(
+        "    temporary = layer_dir / f\".{spec.output}.{uuid.uuid4().hex}.tmp\"",
+        "    temporary = Path(\"probe.parquet\")",
+    )
+    unknown_receiver = _EXPORT_CALLER.replace(
+        "def _export_one(reader: _Reader, spec: TableSpec, root: Path):",
+        "def _export_one(reader: _Reader, spec: TableSpec, root: Path, other=None):",
+    ).replace(
+        "        reader.export(spec.table, temporary)",
+        "        other.export(spec.table, temporary)",
+    )
+    extra_statement = _EXPORT_METHOD.replace(
+        'f"SELECT * FROM {_quoted(table)}"',
+        'f"SELECT * FROM {_quoted(table)}; DROP TABLE probe"',
+    )
+    direct_path = _EXPORT_CALLER.replace(
+        "        reader.export(spec.table, temporary)",
+        '        reader.export(spec.table, Path("probe.parquet"))',
+    )
+    cases = {
+        "missing_quote_escape": _export_source(export_method=missing_escape),
+        "arbitrary_destination": _export_source(caller=arbitrary),
+        "unknown_receiver": _export_source(caller=unknown_receiver),
+        "extra_statement": _export_source(export_method=extra_statement),
+        "direct_path": _export_source(caller=direct_path),
+    }
+    for label, source in cases.items():
+        proof = _cursor_proof(source)
+        assert proof.status == "unsupported", (label, proof.rejections)
+
+    # 静态预载 export IDs 不能把 invalid shape 重新洗成已证（registrar 只信重新证明）。
+    preloaded = _parse(cases["unknown_receiver"])
+    preloaded._file_export_call_ids = frozenset(
+        id(node)
+        for node in ast.walk(preloaded)
+        if isinstance(node, ast.Call)
+        and isinstance(node.func, ast.Attribute)
+        and node.func.attr == "export"
+    )
+    assert ro_ast._file_export_facts(ro_ast._Scope.build(preloaded, "probe.py")).proven is False
+    preloaded_proof = prove_strict_select_cursor(
+        preloaded, module="probe.py", class_name="_Reader", project_root=PROJECT_ROOT
+    )
+    assert preloaded_proof.status == "unsupported"
+
+
+def test_task149_exemption_registrars_keep_chain_and_export_independent() -> None:
+    chain = ro_ast._ReadonlyChainFacts(
+        class_name="_Reader",
+        method_name="_cursor",
+        connection_property="sqlite",
+        call_ids=frozenset({21}),
+        proven_calls=1,
+        chain={},
+        records=(),
+        chain_rejections=(),
+        rejections=(),
+    )
+    failed_chain = ro_ast._ReadonlyChainFacts(
+        class_name="_Reader",
+        method_name="_cursor",
+        connection_property="sqlite",
+        call_ids=frozenset({99}),
+        proven_calls=0,
+        chain={},
+        records=(),
+        chain_rejections=("bad",),
+        rejections=("bad",),
+    )
+    export = ro_ast._FileExportFacts(
+        frozenset({11, 12}),
+        ro_ast.SqlFact("select", statements=1, main_only=True),
+        0,
+        0,
+        (),
+        (),
+    )
+    failed_export = ro_ast._FileExportFacts(
+        frozenset({88}), None, 0, 0, (), ("bad",)
+    )
+
+    # export -> chain 与 chain -> export 两种顺序都不得互相清除。
+    for first_export in (True, False):
+        tree = _parse("x = 1\n")
+        if first_export:
+            ro_ast._register_file_export_facts(tree, export)
+            ro_ast._register_readonly_chain_facts(tree, chain)
+        else:
+            ro_ast._register_readonly_chain_facts(tree, chain)
+            ro_ast._register_file_export_facts(tree, export)
+        assert tree._file_export_call_ids == frozenset({11, 12})
+        assert tree._readonly_chain_call_ids == frozenset({21})
+        # 失败事实只清自己的 attr，不联动对方；失败方不得保留 active 授权。
+        ro_ast._register_file_export_facts(tree, failed_export)
+        assert tree._file_export_call_ids == frozenset()
+        assert tree._readonly_chain_call_ids == frozenset({21})
+        ro_ast._register_file_export_facts(tree, export)
+        ro_ast._register_readonly_chain_facts(tree, failed_chain)
+        assert tree._file_export_call_ids == frozenset({11, 12})
+        assert tree._readonly_chain_call_ids == frozenset()
+
+    # candidate 临时豁免只恢复同层 chain；file_export 已证事实不得被覆盖/清除。
+    evil_tree = _parse(
+        _cursor_source(
+            "class Evil(_Reader):\n"
+            "    def rows(self, sql):\n"
+            "        return sql\n"
+        )
+    )
+    evil_tree._readonly_chain_call_ids = frozenset({31})
+    evil_tree._file_export_call_ids = frozenset({41})
+    evil_facts = ro_ast._readonly_chain_facts(
+        ro_ast._Scope.build(evil_tree, "probe.py"),
+        module="probe.py",
+        class_name="_Reader",
+        method_name="_cursor",
+        connection_property="sqlite",
+    )
+    assert evil_facts.proven is False
+    assert evil_tree._readonly_chain_call_ids == frozenset({31})
+    assert evil_tree._file_export_call_ids == frozenset({41})
+
+
+def test_task149_native_caches_are_keyed_by_exemption_context() -> None:
+    tree = _parse(
+        "from datetime import date\n"
+        "def producer():\n"
+        '    return date.fromisoformat("2025-01-01").isoformat()\n\n\n'
+        "def loops():\n"
+        "    return [str(item) for item in (1, 2)]\n"
+    )
+    scope = ro_ast._Scope.build(tree, "probe.py")
+    producer = scope.functions["producer"]
+    tree._readonly_chain_call_ids = frozenset({11})
+    assert ro_ast._function_iso_producer(producer, scope) is True
+    first_keys = set(scope.iso_cache)
+    assert first_keys and all(isinstance(key, tuple) for key in first_keys)
+    tree._readonly_chain_call_ids = frozenset({22})
+    assert ro_ast._function_iso_producer(producer, scope) is True
+    assert len(scope.iso_cache) == len(first_keys) + 1
+
+    loops = scope.functions["loops"]
+    tree._readonly_chain_call_ids = frozenset({33})
+    ro_ast._loop_values(loops, scope)
+    tree._readonly_chain_call_ids = frozenset({44})
+    ro_ast._loop_values(loops, scope)
+    assert len(scope.loop_cache) == 2
+    assert {key[1][0] for key in scope.loop_cache} == {
+        frozenset({33}),
+        frozenset({44}),
+    }
+
+
+def test_task149_native_scan_cache_is_per_scope_bounded_and_value_stable() -> None:
+    # 与 iso_cache/loop_cache 相同的隔离语义：per-_Scope、键含豁免上下文、
+    # True/False 都按 value 缓存；每 scope 有界，超限停止新增而不 evict/复用。
+    clean_tree = _parse("import datetime\n\nvalue = 1\n")
+    patched_tree = _parse("import datetime\n\ndatetime.date = None\n")
+    clean_scope = ro_ast._Scope.build(clean_tree, "clean.py")
+    patched_scope = ro_ast._Scope.build(patched_tree, "patched.py")
+    assert clean_scope.native_cache is not patched_scope.native_cache
+
+    assert ro_ast._native_patched_scope(clean_scope, {"datetime"}) is False
+    assert ro_ast._native_patched_scope(patched_scope, {"datetime"}) is True
+    assert len(clean_scope.native_cache) == 1
+    assert len(patched_scope.native_cache) == 1
+    # 命中不把 False 当 miss：重复调用不新增条目。
+    assert ro_ast._native_patched_scope(clean_scope, {"datetime"}) is False
+    assert ro_ast._native_patched_scope(patched_scope, {"datetime"}) is True
+    assert len(clean_scope.native_cache) == 1
+    assert len(patched_scope.native_cache) == 1
+
+    # candidate/restore 豁免上下文进入 key：不同 stage 的结果不互相重放。
+    clean_tree._readonly_chain_call_ids = frozenset({11})
+    assert ro_ast._native_patched_scope(clean_scope, {"datetime"}) is False
+    assert len(clean_scope.native_cache) == 2
+    ro_ast._set_chain_exemption(clean_tree, None)
+    assert ro_ast._native_patched_scope(clean_scope, {"datetime"}) is False
+    assert len(clean_scope.native_cache) == 2
+
+    # 预算：超过 _NATIVE_PATCHED_CACHE_BUDGET 后继续正确计算但不再新增条目。
+    for index in range(ro_ast._NATIVE_PATCHED_CACHE_BUDGET + 3):
+        assert ro_ast._native_patched_scope(clean_scope, {f"unimported{index}"}) is False
+    assert len(clean_scope.native_cache) == ro_ast._NATIVE_PATCHED_CACHE_BUDGET
+    assert (
+        frozenset({"datetime"}),
+        ro_ast._NATIVE_MEMBERS,
+        False,
+        frozenset(),
+        frozenset(),
+        frozenset(),
+    ) in clean_scope.native_cache
+
+
+def test_task149_native_scan_cache_matches_uncached_scope_value() -> None:
+    # fallback 等价：同一 scope/同一次 exempt context 下，cache 命中值必须与
+    # 直接 compute 完全一致（True=patched/deny），不能把 unknown 当 permissive。
+    trees = [
+        _parse("import datetime\n\nvalue = 1\n"),
+        _parse("import datetime\n\ndatetime.date = None\n"),
+        _parse(
+            _cursor_source(
+                "from datetime import datetime\n\n\n"
+                "def calls(reader: _Reader):\n"
+                "    day = datetime.date.fromisoformat('2025-01-01')\n"
+                "    return reader.rows(f\"SELECT '{day.isoformat()}'\")\n"
+            )
+        ),
+    ]
+    for tree in trees:
+        scope = ro_ast._Scope.build(tree, "probe.py")
+        module_name_sets = {
+            frozenset({"datetime"}),
+            frozenset(entry.module.split(".", 1)[0] for entry in scope.imports.values()),
+        }
+        for module_names in module_name_sets:
+            for force_closure in (False, True):
+                uncached = ro_ast._compute_native_patched_tree(
+                    scope.tree,
+                    scope.inventory,
+                    scope.imports,
+                    set(module_names),
+                    ro_ast._NATIVE_MEMBERS,
+                    force_closure,
+                )
+                first = ro_ast._native_patched_tree(
+                    scope.tree,
+                    scope.inventory,
+                    scope.imports,
+                    set(module_names),
+                    ro_ast._NATIVE_MEMBERS,
+                    force_closure,
+                    cache=scope.native_cache,
+                )
+                second = ro_ast._native_patched_tree(
+                    scope.tree,
+                    scope.inventory,
+                    scope.imports,
+                    set(module_names),
+                    ro_ast._NATIVE_MEMBERS,
+                    force_closure,
+                    cache=scope.native_cache,
+                )
+                assert first is uncached
+                assert second is uncached
+
+
+def test_task149_native_scan_cache_dedupes_repeated_scope_scans(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    # 真实 scope 内重复的 _datetime_native_patched/child 扫描必须命中同一
+    # per-_Scope cache；记录 native_patch_calls/computes/key，并断言同一 key
+    # 的重复调用返回同一 value（True=patched/deny，不能被缓存成 permissive）。
+    source = _cursor_source(
+        "from datetime import datetime\n\n\n"
+        "def calls(reader: _Reader):\n"
+        "    a = reader.rows(f\"SELECT '{datetime.date.fromisoformat('2025-01-01').isoformat()}'\")\n"
+        "    b = reader.rows(f\"SELECT '{datetime.date.fromisoformat('2025-01-02').isoformat()}'\")\n"
+        "    return a, b\n"
+    )
+    invocations: list[tuple[frozenset[str], int, bool, int, int, int, bool, bool]] = []
+    computes: list[int] = []
+    original_call = ro_ast._native_patched_tree
+    original_compute = ro_ast._compute_native_patched_tree
+
+    def compute_spy(
+        tree,
+        inventory,
+        imports,
+        module_names,
+        members=ro_ast._NATIVE_MEMBERS,
+        force_closure=False,
+    ):
+        computes.append(1)
+        return original_compute(
+            tree, inventory, imports, module_names, members, force_closure
+        )
+
+    def call_spy(
+        tree,
+        inventory,
+        imports,
+        module_names,
+        members=ro_ast._NATIVE_MEMBERS,
+        force_closure=False,
+        cache=None,
+    ):
+        before = len(computes)
+        value = original_call(
+            tree, inventory, imports, module_names, members, force_closure, cache
+        )
+        chain_ids, export_ids, write_connect_ids = ro_ast._exemption_context(tree)
+        invocations.append(
+            (
+                frozenset(module_names),
+                len(members),
+                force_closure,
+                len(chain_ids),
+                len(export_ids),
+                len(write_connect_ids),
+                len(computes) > before,
+                value,
+            )
+        )
+        return value
+
+    monkeypatch.setattr(ro_ast, "_compute_native_patched_tree", compute_spy)
+    monkeypatch.setattr(ro_ast, "_native_patched_tree", call_spy)
+    proof = _cursor_proof(source)
+    assert proof.status == STATUS_PROVEN, proof.rejections
+    datetime_calls = [item for item in invocations if item[0] == frozenset({"datetime"})]
+    assert len(datetime_calls) >= 4, invocations
+    assert any(not item[6] for item in datetime_calls), "expected at least one cache hit"
+    for key in {
+        (item[0], item[1], item[2], item[3], item[4], item[5])
+        for item in datetime_calls
+    }:
+        values = {
+            item[7]
+            for item in datetime_calls
+            if (item[0], item[1], item[2], item[3], item[4], item[5]) == key
+        }
+        assert len(values) == 1, (key, values)
+
+
+def test_task149_real_reader_export_lands_only_in_scoped_artifact(tmp_path: Path) -> None:
+    import pyarrow.parquet as pq
+
+    import scripts.export_data_package as export_module
+
+    scratch = tmp_path / "scratch.sqlite"
+    seed = sqlite3.connect(str(scratch))
+    try:
+        seed.execute("CREATE TABLE probe (code TEXT)")
+        seed.execute("INSERT INTO probe VALUES ('600000')")
+        seed.commit()
+    finally:
+        seed.close()
+    before = scratch.read_bytes()
+    root = tmp_path / "pkg"
+    layer = root / "A_updates"
+    layer.mkdir(parents=True)
+    temporary = layer / ".probe.sqlite.tmp"
+    reader = export_module._Reader(backend="sqlite", sqlite_path=scratch)
+    try:
+        reader.export("probe", temporary)
+    finally:
+        reader.close()
+    assert scratch.read_bytes() == before, "read-only export must not mutate the source DB"
+    assert pq.read_table(temporary).to_pylist() == [{"code": "600000"}]
+    assert {item.relative_to(root).as_posix() for item in root.rglob("*")} == {
+        "A_updates",
+        "A_updates/.probe.sqlite.tmp",
+    }
+
+    import duckdb
+
+    connection = duckdb.connect()
+    duck_temporary = layer / ".probe.duck.tmp"
+    duck_reader = export_module._Reader(backend="duckdb", duck=connection)
+    try:
+        connection.execute("CREATE TABLE probe (code VARCHAR)")
+        connection.execute("INSERT INTO probe VALUES ('600000')")
+        duck_reader.export("probe", duck_temporary)
+        assert pq.read_table(duck_temporary).to_pylist() == [{"code": "600000"}]
+        assert connection.execute("SELECT COUNT(*) FROM probe").fetchone() == (1,)
+        assert connection.execute("SELECT COUNT(*) FROM duckdb_tables()").fetchone() == (1,)
+    finally:
+        connection.close()
+    assert {item.relative_to(root).as_posix() for item in root.rglob("*")} == {
+        "A_updates",
+        "A_updates/.probe.sqlite.tmp",
+        "A_updates/.probe.duck.tmp",
+    }
+
+
+# --------------------------------------------------------------------------- #
+# task-89 回修：文件元数据/hash/path 的真实 typed API，不再按函数/属性名白名单
+# --------------------------------------------------------------------------- #
+def _preflight_probe(source: str, filename: str = "probe_file_api.py") -> list[str]:
+    tree = _parse(source, filename)
+    scope = ro_ast._Scope.build(tree, filename)
+    return ro_ast._tree_effect_preflight(scope)
+
+
+_CANONICAL_FILE_API_PROBE = """
+import hashlib
+import json
+import logging
+from pathlib import Path
+
+import pyarrow.parquet as pq
+
+logger = logging.getLogger(__name__)
+
+
+def _sha256(path: Path) -> str:
+    digest = hashlib.sha256()
+    with path.open("rb") as handle:
+        while chunk := handle.read(1024 * 1024):
+            digest.update(chunk)
+    return digest.hexdigest()
+
+
+def verify_package(package_dir: Path) -> int:
+    root = Path(package_dir)
+    manifest_path = root / "manifest.json"
+    if not manifest_path.is_file():
+        logger.error("missing manifest")
+        return 1
+    manifest = json.loads(manifest_path.read_text(encoding="utf-8"))
+    files = manifest.get("files") or {}
+    fatal: list[str] = []
+    for key, entry in sorted(files.items()):
+        path = root / str(entry.get("file") or key)
+        if not path.is_file():
+            fatal.append(key)
+            continue
+        metadata = pq.ParquetFile(path).metadata
+        if entry.get("rows") is not None and int(metadata.num_rows) != int(entry["rows"]):
+            fatal.append(key)
+        if entry.get("sha256") and _sha256(path) != entry["sha256"]:
+            fatal.append(key)
+    return 1 if fatal else 0
+"""
+
+
+def test_canonical_parquet_metadata_and_hash_helper_are_typed_readonly() -> None:
+    """真实形态：canonical pyarrow.parquet.ParquetFile.metadata + Path.open("rb") hash helper。"""
+    assert _preflight_probe(_CANONICAL_FILE_API_PROBE) == []
+
+
+def test_real_verify_package_calls_are_not_name_whitelisted() -> None:
+    """verify_package/_sha256 走共用 typed 模型；旧 name-only verifier 已移除。"""
+    tree = ro_ast.load_module_tree(PROJECT_ROOT / "scripts" / "export_data_package.py")
+    scope = ro_ast._Scope.build(tree, "scripts/export_data_package.py")
+    facts = ro_ast._file_export_facts(scope)
+    assert facts is not None and facts.proven, None if facts is None else facts.rejections
+    assert not hasattr(ro_ast, "_artifact_verify_facts")
+    assert not hasattr(ro_ast, "_VERIFY_READONLY_ATTRS")
+    verify_calls = {
+        id(node)
+        for function_name in ("verify_package", "_sha256", "_collect_drift")
+        for node in ast.walk(scope.functions[function_name])
+        if isinstance(node, ast.Call)
+    }
+    assert verify_calls
+    assert not (verify_calls & facts.call_ids)
+
+
+def test_path_typed_reads_verify_literal_args() -> None:
+    """typed Path 也必须检查实参：open("w")/未知 read_text kwargs 不得放行。"""
+    write_open = """
+from pathlib import Path
+
+
+def probe(path: Path) -> None:
+    with path.open("w") as handle:
+        handle.write("x")
+"""
+    assert _preflight_probe(write_open)
+    unknown_read_kwargs = """
+from pathlib import Path
+
+
+def probe(path: Path) -> None:
+    path.read_text(mode="rb")
+"""
+    assert _preflight_probe(unknown_read_kwargs)
+
+
+def test_parquet_metadata_role_grants_no_arbitrary_file_or_db_api() -> None:
+    """readonly_filemeta 只给 metadata/data；read_text/get/execute 同名 API 一律 Unsupported。"""
+    for call in ('read_text("x")', 'get("rows")', 'execute("DELETE")'):
+        source = (
+            "from pathlib import Path\n"
+            "import pyarrow.parquet as pq\n\n"
+            "def probe(package_dir: Path) -> None:\n"
+            "    pq.ParquetFile(package_dir)." + call + "\n"
+        )
+        assert _preflight_probe(source), call
+
+
+def test_fake_parquet_import_alias_is_unsupported_with_real_side_effect(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """欺骗 import 别名：fake module 真实会写文件，静态证明必须 Unsupported（非 NameError）。"""
+    package = tmp_path / "fake_pkg"
+    package.mkdir()
+    (package / "__init__.py").write_text("", encoding="utf-8")
+    (package / "parquet.py").write_text(
+        "from pathlib import Path\n\n"
+        "class ParquetFile:\n"
+        "    def __init__(self, path):\n"
+        "        self.path = Path(path)\n"
+        "        self.path.write_text('persisted', encoding='utf-8')\n\n"
+        "    @property\n"
+        "    def metadata(self):\n"
+        "        raise RuntimeError('fake metadata')\n",
+        encoding="utf-8",
+    )
+    monkeypatch.syspath_prepend(str(tmp_path))
+    import importlib
+
+    fake = importlib.import_module("fake_pkg.parquet")
+    marker = tmp_path / "artifact.parquet"
+    fake.ParquetFile(marker)
+    assert marker.read_text(encoding="utf-8") == "persisted"
+    source = """
+from pathlib import Path
+
+from fake_pkg import parquet as pyarrow
+
+
+def verify(package_dir: Path) -> None:
+    metadata = pyarrow.ParquetFile(Path(package_dir) / "artifact.parquet").metadata
+    print(metadata)
+"""
+    assert _preflight_probe(source, "probe_fake_parquet.py")
+
+
+# --------------------------------------------------------------------------- #
+# 14. task-89 回修：limited environment retrieval / pathset validate role
+# --------------------------------------------------------------------------- #
+def test_task89_env_config_is_bounded_and_non_capability(tmp_path: Path) -> None:
+    # 真实 rebuild_duckdb._connect：config 只允许 literal env key + 常量 default；
+    # 返回值是环境字符串或已证非 capability 常量，不把 env map/handoff 当 data。
+    base = _caller()
+    accepted = base.replace(
+        'config = {"memory_limit": "2GB"}',
+        'config = {"memory_limit": os.environ.get("VD_DUCKDB_MEMORY_LIMIT", "14GB")}',
+    ).replace('import duckdb', 'import os\n\nimport duckdb', 1)
+    proof = _schema_proof(tmp_path, accepted)
+    assert proof.status == STATUS_PROVEN, proof.rejections
+
+    alias_accepted = base.replace(
+        'config = {"memory_limit": "2GB"}',
+        'config = {"memory_limit": env_mod.getenv("VD_DUCKDB_MEMORY_LIMIT", "14GB")}',
+    ).replace('import duckdb', 'import os as env_mod\n\nimport duckdb', 1)
+    assert _schema_proof(tmp_path, alias_accepted).status == STATUS_PROVEN
+
+    unknown_key = base.replace(
+        'config = {"memory_limit": "2GB"}',
+        'config = {"memory_limit": os.environ.get(key_name, "14GB")}',
+    ).replace('import duckdb', 'import os\n\nimport duckdb', 1)
+    assert _schema_proof(tmp_path, unknown_key).status == "unsupported"
+
+    unknown_default = base.replace(
+        'config = {"memory_limit": "2GB"}',
+        'config = {"memory_limit": os.environ.get("VD_X", make_default())}',
+    ).replace('import duckdb', 'import os\n\nimport duckdb', 1)
+    assert _schema_proof(tmp_path, unknown_default).status == "unsupported"
+
+    rebound_env = base.replace(
+        'config = {"memory_limit": "2GB"}',
+        'config = {"memory_limit": os.environ.get("VD_X", "2GB")}',
+    ).replace('import duckdb', 'import os\nimport fake as os\n\nimport duckdb', 1)
+    assert _schema_proof(tmp_path, rebound_env).status == "unsupported"
+
+
+def test_task89_pathset_validate_keeps_locator_role() -> None:
+    # 真实 owner app/core/storage/path_policy.py::DatabasePathSet.validate 返回
+    # DatabasePathSet；PathSet 只是 locator，不是任意 .validate 同名 API 的权限。
+    accepted = _cursor_source(
+        'from app.core.storage.path_policy import DatabasePathSet\n'
+        'from app.core.storage.sqlite_store import SQLiteStore\n\n\n'
+        'def build(paths: DatabasePathSet):\n'
+        '    validated = paths.validate()\n'
+        '    return SQLiteStore(paths=validated)\n\n\n'
+    )
+    proof = _cursor_proof(accepted)
+    assert proof.status == STATUS_PROVEN, proof.rejections
+
+    foreign = _cursor_source(
+        'from app.core.storage.sqlite_store import SQLiteStore\n\n\n'
+        'class FakePaths:\n'
+        '    def validate(self):\n'
+        '        return object()\n\n\n'
+        'def build(paths: FakePaths):\n'
+        '    return SQLiteStore(paths=paths.validate())\n\n\n'
+    )
+    assert _cursor_proof(foreign).status == "unsupported"
+
+    with_args = _cursor_source(
+        'from app.core.storage.path_policy import DatabasePathSet\n\n\n'
+        'def build(paths: DatabasePathSet):\n'
+        '    return paths.validate("probe")\n\n\n'
+    )
+    assert _cursor_proof(with_args).status == "unsupported"
