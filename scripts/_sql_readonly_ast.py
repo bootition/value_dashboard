@@ -8722,6 +8722,7 @@ class _ImportedMemberFacts:
 def _imported_object_member_write(scope: _Scope) -> str | None:
     """canonical imported 对象/深层 member 的写必须 fail closed（入口 preflight）。"""
     facts = _ImportedMemberFacts(scope.tree, scope.imports)
+    scoped_facts = _LocalObjectFacts(scope, facts)
     owner_of: dict[int, ast.FunctionDef | ast.AsyncFunctionDef] = {}
     parameter_names: dict[int, set[str]] = {}
     method_class: dict[int, ast.ClassDef] = {}
@@ -9256,7 +9257,13 @@ def _imported_object_member_write(scope: _Scope) -> str | None:
     def _receiver_violation(receiver: ast.expr, node: ast.AST) -> str | None:
         if facts.write_identity(facts.resolve(receiver)):
             return ast.unparse(receiver)
-        return _helper_param_identity(receiver, node)
+        found = _helper_param_identity(receiver, node)
+        if found is not None:
+            return found
+        scoped = scoped_facts.category_of(receiver, node)
+        if scoped is not None and scoped_facts.flagged(scoped):
+            return f"{ast.unparse(receiver)} (local object/value source is {scoped})"
+        return None
 
     def _env_scalar_write(value: ast.expr | None, key: ast.expr) -> bool:
         return (
@@ -9341,6 +9348,612 @@ def _imported_object_member_write(scope: _Scope) -> str | None:
             if violation is not None:
                 return violation
     return None
+
+
+class _LocalObjectFacts:
+    """有界 object/value-path source 归因（module/function/class body/method 同一字段语义）。
+
+    只用 AST/scope identity（函数/类节点 id）做 key：同名 local 变量或类在不同 scope
+    不共享 cache。字段值来源 unknown 不默认 plain；deep member 写由调用方 fail closed。
+    """
+
+    def __init__(self, scope: _Scope, imported: _ImportedMemberFacts) -> None:
+        self.scope = scope
+        self.tree = scope.tree
+        self.imported = imported
+        self.parents = _parents(scope.tree)
+        self._parent_scope: dict[object, object] = {}
+        self._classes_by_id = {
+            id(node): node for node in ast.walk(scope.tree) if isinstance(node, ast.ClassDef)
+        }
+        self.bindings: dict[tuple[object, str], list[ast.expr]] = {}
+        self.classes: dict[tuple[object, str], ast.ClassDef | None] = {}
+        self.class_fields: dict[tuple[int, str], list[tuple[ast.AST, ast.expr]]] = {}
+        self.instance_fields: dict[tuple[int, str], list[tuple[ast.AST, ast.expr]]] = {}
+        self.objects: dict[str, tuple[ast.ClassDef, ast.Call]] = {}
+        self._containers: dict[int, tuple[ast.expr, dict, object]] = {}
+        self._nominal_cache: dict[int, bool] = {}
+        self._pctx: _ProvenanceContext | None = None
+        self._build()
+
+    # -- scope/AST identity --------------------------------------------------
+    def _scope_key(self, node: ast.AST) -> object:
+        current = self.parents.get(id(node))
+        while current is not None:
+            if isinstance(current, (ast.FunctionDef, ast.AsyncFunctionDef)):
+                return ("f", id(current))
+            if isinstance(current, ast.ClassDef):
+                return ("c", id(current))
+            current = self.parents.get(id(current))
+        return ("m", 0)
+
+    def _lookup_class(self, scope_key: object, name: str) -> ast.ClassDef | None:
+        """按词法 scope 链查 file-local class；同名 ambiguous 即 None（不跨 scope 串）。"""
+        key: object | None = scope_key
+        seen: set[object] = set()
+        while key is not None and key not in seen:
+            seen.add(key)
+            if (key, name) in self.classes:
+                return self.classes[(key, name)]
+            key = self._parent_scope.get(key)
+        return None
+
+    @staticmethod
+    def _decorators(function: ast.AST) -> set[str]:
+        names: set[str] = set()
+        for decorator in function.decorator_list:
+            if isinstance(decorator, ast.Name):
+                names.add(decorator.id)
+            elif isinstance(decorator, ast.Attribute):
+                names.add(decorator.attr)
+        return names
+
+    def _build(self) -> None:
+        tree = self.tree
+        for node in ast.walk(tree):
+            if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef)):
+                self._parent_scope[("f", id(node))] = self._scope_key(node)
+            elif isinstance(node, ast.ClassDef):
+                self._parent_scope[("c", id(node))] = self._scope_key(node)
+        for node in ast.walk(tree):
+            for target, source in _provenance_pairs(node):
+                path = _identity_path(target)
+                if path is not None:
+                    self.bindings.setdefault((self._scope_key(node), path), []).append(source)
+        defined_functions = {
+            (self._scope_key(node), node.name)
+            for node in ast.walk(tree)
+            if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef))
+        }
+        for node in ast.walk(tree):
+            if not isinstance(node, ast.ClassDef):
+                continue
+            key = (self._scope_key(node), node.name)
+            if key in self.classes:
+                self.classes[key] = None
+            else:
+                self.classes[key] = node
+        for key in list(self.classes):
+            klass = self.classes[key]
+            if klass is None:
+                continue
+            scope_key, name = key
+            if (
+                (scope_key, name) in self.bindings
+                or (scope_key, name) in defined_functions
+                or (scope_key == ("m", 0) and name in self.imported.imports)
+            ):
+                self.classes[key] = None
+        for klass in self._classes_by_id.values():
+            for member in klass.body:
+                if isinstance(member, ast.Assign):
+                    for target in member.targets:
+                        if isinstance(target, ast.Name):
+                            self.class_fields.setdefault((id(klass), target.id), []).append(
+                                (klass, member.value)
+                            )
+                elif (
+                    isinstance(member, ast.AnnAssign)
+                    and member.value is not None
+                    and isinstance(member.target, ast.Name)
+                ):
+                    self.class_fields.setdefault((id(klass), member.target.id), []).append(
+                        (klass, member.value)
+                    )
+                elif isinstance(member, (ast.FunctionDef, ast.AsyncFunctionDef)):
+                    self._index_method_fields(klass, member)
+
+    def _index_method_fields(
+        self, klass: ast.ClassDef, method: ast.FunctionDef | ast.AsyncFunctionDef
+    ) -> None:
+        positional = method.args.posonlyargs + method.args.args
+        decorators = self._decorators(method)
+        if not positional or "staticmethod" in decorators:
+            return
+        receiver = positional[0].arg
+        bucket = self.class_fields if "classmethod" in decorators else self.instance_fields
+        for node in _provenance_own_nodes(method):
+            pairs: list[tuple[ast.expr, ast.expr]] = []
+            if isinstance(node, ast.Assign):
+                pairs = [(target, node.value) for target in node.targets]
+            elif isinstance(node, ast.AnnAssign) and node.value is not None:
+                pairs = [(node.target, node.value)]
+            elif (
+                isinstance(node, ast.Expr)
+                and isinstance(node.value, ast.Call)
+                and isinstance(node.value.func, ast.Name)
+                and node.value.func.id == "setattr"
+                and len(node.value.args) == 3
+                and isinstance(node.value.args[0], ast.Name)
+                and node.value.args[0].id == receiver
+                and isinstance(node.value.args[1], ast.Constant)
+                and isinstance(node.value.args[1].value, str)
+            ):
+                pairs = [
+                    (
+                        ast.Attribute(
+                            value=ast.Name(id=receiver, ctx=ast.Load()),
+                            attr=str(node.value.args[1].value),
+                            ctx=ast.Store(),
+                        ),
+                        node.value.args[2],
+                    )
+                ]
+            for target, source in pairs:
+                if (
+                    isinstance(target, ast.Attribute)
+                    and isinstance(target.value, ast.Name)
+                    and target.value.id == receiver
+                ):
+                    bucket.setdefault((id(klass), target.attr), []).append((method, source))
+
+    # -- value source resolution --------------------------------------------
+    def _plain_context(self) -> _ProvenanceContext:
+        if self._pctx is None:
+            self._pctx = _provenance_context(self.scope)
+        return self._pctx
+
+    @staticmethod
+    def _plain_env(env: dict[str, tuple[str, object]] | None) -> dict[str, ast.expr | None]:
+        if not env:
+            return {}
+        plain: dict[str, ast.expr | None] = {}
+        for name, (kind, payload) in env.items():
+            plain[name] = payload if kind == "expr" else None
+        return plain
+
+    def _plain(self, expr: ast.expr | None, env: dict[str, tuple[str, object]] | None) -> bool:
+        if expr is None:
+            return False
+        return _provenance_plain(expr, self._plain_context(), self._plain_env(env))
+
+    def flagged(self, category: str) -> bool:
+        """deep member 写必须拒绝的来源类别；local object/plain/container/copy 例外。"""
+        return not category.startswith(
+            ("object:", "class:", "plain:", "container:", "copy:", "unknown:expr")
+        )
+
+    def category_of(self, expr: ast.expr, node: ast.AST) -> str | None:
+        return self._value(expr, self._scope_key(node), None, 0)
+
+    def _value(
+        self,
+        expr: ast.expr | None,
+        scope_key: object,
+        env: dict[str, tuple[str, object]] | None,
+        depth: int,
+        *,
+        field: bool = False,
+    ) -> str | None:
+        if expr is None:
+            return "unknown:field" if field else None
+        if depth > 10:
+            return "unknown:field" if field else "unknown:expr"
+        category = self._resolve_expr(expr, scope_key, env, depth)
+        if category is not None:
+            return category
+        if self._plain(expr, env):
+            return "plain:data"
+        return "unknown:field" if field else "unknown:expr"
+
+    def _binding_value(
+        self,
+        scope_key: object,
+        path: str,
+        env: dict[str, tuple[str, object]] | None,
+        depth: int,
+    ) -> str | None:
+        values = self.bindings.get((scope_key, path))
+        if not values:
+            return None
+        return self._combine([self._value(value, scope_key, env, depth + 1) for value in values])
+
+    def _combine(self, categories: list[str | None]) -> str | None:
+        present = [category for category in categories if category is not None]
+        if not present:
+            return None
+        identity = [
+            category
+            for category in present
+            if category.startswith(("module:", "member:", "ns:", "env"))
+            or category.startswith(
+                ("unknown:field", "unknown:env", "unknown:container", "unknown:object")
+            )
+        ]
+        if identity:
+            return identity[0]
+        first = present[0]
+        if all(category == first for category in present):
+            return first
+        if all(category.startswith(("plain:", "container:", "copy:")) for category in present):
+            return "plain:data"
+        return "unknown:expr"
+
+    def _resolve_expr(
+        self,
+        expr: ast.expr,
+        scope_key: object,
+        env: dict[str, tuple[str, object]] | None,
+        depth: int,
+    ) -> str | None:
+        if isinstance(expr, ast.Name):
+            if env is not None and expr.id in env:
+                kind, payload = env[expr.id]
+                if kind == "expr":
+                    assert isinstance(payload, ast.expr)
+                    return self._value(payload, scope_key, None, depth + 1)
+                if kind in {"object", "class"}:
+                    return str(payload)
+                return "unknown:env"
+            bound = self._binding_value(scope_key, expr.id, env, depth)
+            if bound is not None:
+                return bound
+            klass = self._lookup_class(scope_key, expr.id)
+            if klass is not None:
+                return f"class:{id(klass)}"
+            return self.imported.categories.get(expr.id)
+        if isinstance(expr, ast.Attribute):
+            path = _identity_path(expr)
+            if path is not None:
+                bound = self._binding_value(scope_key, path, env, depth)
+                if bound is not None:
+                    return bound
+            base = self._resolve_expr(expr.value, scope_key, env, depth + 1)
+            if base is None:
+                return None
+            return self._attribute(base, expr.attr, depth + 1)
+        if isinstance(expr, ast.Subscript):
+            path = _identity_path(expr)
+            if path is not None:
+                bound = self._binding_value(scope_key, path, env, depth)
+                if bound is not None:
+                    return bound
+            base = self._resolve_expr(expr.value, scope_key, env, depth + 1)
+            if base is not None:
+                return self._select(base, expr.slice, depth + 1)
+            container = self.imported._container(expr.value)
+            if container is not None:
+                return self._element(container, expr.slice, {}, scope_key, depth + 1)
+            return None
+        if isinstance(expr, ast.Call):
+            callee = self._resolve_expr(expr.func, scope_key, env, depth + 1)
+            if callee is not None and callee.startswith("class:"):
+                klass = self._class_of(callee)
+                if klass is None or not self._nominal(klass):
+                    return None
+                category = f"object:{id(klass)}:{id(expr)}"
+                self.objects[category] = (klass, expr)
+                return category
+            func = expr.func
+            if isinstance(func, ast.Name):
+                if func.id == "vars" and len(expr.args) == 1 and not expr.keywords:
+                    inner = self._resolve_expr(expr.args[0], scope_key, env, depth + 1)
+                    return self.imported._namespace_of(inner)
+                if (
+                    func.id in _COPY_CONSTRUCTOR_NAMES
+                    and len(expr.args) == 1
+                    and not expr.keywords
+                ):
+                    return self.imported._copy_of(
+                        self._resolve_expr(expr.args[0], scope_key, env, depth + 1)
+                    )
+                if func.id == "getattr" and len(expr.args) >= 2 and not expr.keywords:
+                    base = self._resolve_expr(expr.args[0], scope_key, env, depth + 1)
+                    slot = expr.args[1]
+                    if (
+                        isinstance(slot, ast.Constant)
+                        and isinstance(slot.value, str)
+                        and base is not None
+                    ):
+                        return self._attribute(base, slot.value, depth + 1)
+                    return None
+                return self.imported.helper_returns.get(func.id)
+            if isinstance(func, ast.Attribute):
+                base = self._resolve_expr(func.value, scope_key, env, depth + 1)
+                if func.attr == "copy" and not expr.args and not expr.keywords:
+                    return self.imported._copy_of(base)
+                parsed = self.imported._split(base) if base is not None else None
+                if parsed is not None:
+                    kind, module, chain = parsed
+                    if (
+                        kind == "module"
+                        and not chain
+                        and func.attr in _PROVENANCE_DATA_FACTORY_MEMBERS.get(module, frozenset())
+                    ):
+                        return "plain:data"
+                return None
+            return None
+        if isinstance(expr, (ast.List, ast.Tuple, ast.Set, ast.Dict)):
+            category = f"container:{id(expr)}"
+            self._containers[id(expr)] = (expr, dict(env or {}), scope_key)
+            return category
+        if isinstance(expr, ast.Constant):
+            return "plain:data"
+        if isinstance(expr, ast.Starred):
+            return self._resolve_expr(expr.value, scope_key, env, depth + 1)
+        if isinstance(expr, ast.IfExp):
+            return self._combine(
+                [
+                    self._value(expr.body, scope_key, env, depth + 1),
+                    self._value(expr.orelse, scope_key, env, depth + 1),
+                ]
+            )
+        if isinstance(expr, ast.BoolOp):
+            return self._combine(
+                [self._value(item, scope_key, env, depth + 1) for item in expr.values]
+            )
+        return None
+
+    def _class_of(self, category: str) -> ast.ClassDef | None:
+        try:
+            raw = int(category.split(":")[1])
+        except (IndexError, ValueError):
+            return None
+        return self._classes_by_id.get(raw)
+
+    def _attribute(self, base: str, attr: str, depth: int) -> str | None:
+        if base.startswith(("plain:", "container:")):
+            return "plain:data"
+        if base.startswith("object:"):
+            return self._object_attribute(base, attr, depth)
+        if base.startswith("class:"):
+            return self._class_attribute(base, attr, depth)
+        if base.startswith(("unknown:", "copy:")):
+            return None
+        return self.imported._attribute_of(base, attr)
+
+    def _object_attribute(self, category: str, attr: str, depth: int) -> str | None:
+        try:
+            raw = int(category.split(":")[1])
+        except (IndexError, ValueError):
+            return None
+        klass = self._classes_by_id.get(raw)
+        sources = self.instance_fields.get((raw, attr))
+        if not sources:
+            sources = self.class_fields.get((raw, attr))
+        if klass is None or not sources:
+            return "unknown:field"
+        categories = [
+            self._field_value(klass, owner, source, category, depth + 1)
+            for owner, source in sources
+        ]
+        return self._combine_field(categories)
+
+    def _class_attribute(self, category: str, attr: str, depth: int) -> str | None:
+        try:
+            raw = int(category.split(":")[1])
+        except (IndexError, ValueError):
+            return None
+        klass = self._classes_by_id.get(raw)
+        sources = self.class_fields.get((raw, attr))
+        if klass is None or not sources:
+            return "unknown:field"
+        categories = [
+            self._field_value(klass, owner, source, None, depth + 1)
+            for owner, source in sources
+        ]
+        return self._combine_field(categories)
+
+    def _combine_field(self, categories: list[str | None]) -> str | None:
+        present = [category for category in categories if category is not None]
+        if not present:
+            return "unknown:field"
+        identity = [
+            category
+            for category in present
+            if self.imported.write_identity(category) and not category.startswith("copy:")
+        ]
+        if identity:
+            return identity[0]
+        if all(category.startswith(("plain:", "container:")) for category in present):
+            return "plain:data"
+        if all(category.startswith(("object:", "class:")) for category in present):
+            first = present[0]
+            if all(category == first for category in present):
+                return first
+            return "unknown:expr"
+        return "unknown:field"
+
+    def _field_value(
+        self,
+        klass: ast.ClassDef,
+        owner: ast.AST,
+        source: ast.expr,
+        object_category: str | None,
+        depth: int,
+    ) -> str | None:
+        if isinstance(owner, ast.ClassDef):
+            return self._value(source, ("c", id(klass)), None, depth + 1, field=True)
+        if not isinstance(owner, (ast.FunctionDef, ast.AsyncFunctionDef)):
+            return "unknown:field"
+        env = self._method_env(klass, owner, object_category, depth + 1)
+        if env is None:
+            return "unknown:field"
+        return self._value(source, ("f", id(owner)), env, depth + 1, field=True)
+
+    def _method_env(
+        self,
+        klass: ast.ClassDef,
+        method: ast.FunctionDef | ast.AsyncFunctionDef,
+        object_category: str | None,
+        depth: int,
+    ) -> dict[str, tuple[str, object]] | None:
+        if depth > 10:
+            return None
+        positional = method.args.posonlyargs + method.args.args
+        if not positional:
+            return None
+        receiver = positional[0].arg
+        decorators = self._decorators(method)
+        if "classmethod" in decorators:
+            return {receiver: ("class", f"class:{id(klass)}")}
+        env: dict[str, tuple[str, object]] = {
+            receiver: ("object", object_category)
+            if object_category is not None
+            else ("unknown", None)
+        }
+        params = [argument.arg for argument in positional[1:]] + [
+            argument.arg for argument in method.args.kwonlyargs
+        ]
+        if method.args.vararg is not None or method.args.kwarg is not None:
+            for name in params:
+                env[name] = ("unknown", None)
+            return env
+        if object_category is None:
+            for name in params:
+                env[name] = ("unknown", None)
+            return env
+        if method.name == "__init__":
+            record = self.objects.get(object_category)
+            call = record[1] if record is not None else None
+            mapping = (
+                _call_argument_bindings(method, call, skip_first=True)
+                if call is not None
+                else None
+            )
+            if mapping is None:
+                for name in params:
+                    env[name] = ("unknown", None)
+            else:
+                for name in params:
+                    actual = mapping.get(name)
+                    env[name] = ("expr", actual) if actual is not None else ("unknown", None)
+            return env
+        calls: list[dict[str, ast.expr | None]] = []
+        for call in ast.walk(self.tree):
+            if not (
+                isinstance(call, ast.Call)
+                and isinstance(call.func, ast.Attribute)
+                and call.func.attr == method.name
+            ):
+                continue
+            receiver_category = self._value(call.func.value, self._scope_key(call), None, 0)
+            if receiver_category != object_category:
+                continue
+            mapping = _call_argument_bindings(method, call, skip_first=True)
+            if mapping is not None:
+                calls.append(mapping)
+        if not calls:
+            for name in params:
+                env[name] = ("unknown", None)
+            return env
+        for name in params:
+            actuals = [mapping.get(name) for mapping in calls]
+            first = actuals[0]
+            same = all(
+                (first is None and item is None)
+                or (
+                    first is not None
+                    and item is not None
+                    and ast.dump(first) == ast.dump(item)
+                )
+                for item in actuals
+            )
+            env[name] = ("expr", first) if same and first is not None else ("unknown", None)
+        return env
+
+    def _select(self, base: str, key: ast.expr, depth: int) -> str | None:
+        if base.startswith("container:"):
+            try:
+                raw = int(base.split(":", 1)[1])
+            except ValueError:
+                return None
+            container = self._containers.get(raw)
+            if container is None:
+                return None
+            element, env, scope_key = container
+            return self._element(element, key, env, scope_key, depth + 1)
+        if base.startswith(("plain:", "copy:")):
+            return "plain:data"
+        if base.startswith(("object:", "class:")):
+            return "unknown:field"
+        if base.startswith("unknown:"):
+            return None
+        return self.imported._selection(base, key, depth + 1)
+
+    def _element(
+        self,
+        container: ast.expr,
+        key: ast.expr,
+        env: dict[str, tuple[str, object]],
+        scope_key: object,
+        depth: int,
+    ) -> str | None:
+        if isinstance(container, ast.Dict):
+            if isinstance(key, ast.Constant):
+                for item_key, item_value in zip(container.keys, container.values, strict=False):
+                    if (
+                        isinstance(item_key, ast.Constant)
+                        and item_key.value == key.value
+                        and item_value is not None
+                    ):
+                        return self._value(item_value, scope_key, env, depth + 1, field=True)
+            return "unknown:field"
+        if isinstance(container, (ast.List, ast.Tuple)):
+            if (
+                isinstance(key, ast.Constant)
+                and type(key.value) is int
+                and 0 <= key.value < len(container.elts)
+            ):
+                return self._value(
+                    container.elts[key.value], scope_key, env, depth + 1, field=True
+                )
+            return "unknown:field"
+        return "unknown:field"
+
+    def _nominal(self, klass: ast.ClassDef) -> bool:
+        cached = self._nominal_cache.get(id(klass))
+        if cached is not None:
+            return cached
+        nominal = True
+        if klass.decorator_list or klass.keywords or klass.bases:
+            nominal = False
+        if nominal:
+            for member in klass.body:
+                if (
+                    isinstance(member, (ast.FunctionDef, ast.AsyncFunctionDef))
+                    and member.name == "__new__"
+                ):
+                    nominal = False
+                    break
+                if isinstance(member, (ast.Assign, ast.AnnAssign)):
+                    targets = (
+                        member.targets if isinstance(member, ast.Assign) else [member.target]
+                    )
+                    if member.value is not None and any(
+                        isinstance(target, ast.Name) and target.id == "__new__"
+                        for target in targets
+                    ):
+                        nominal = False
+                        break
+        if nominal:
+            for key, value in self.classes.items():
+                if value is klass:
+                    if (key[0], key[1]) in self.bindings:
+                        nominal = False
+                    break
+        self._nominal_cache[id(klass)] = nominal
+        return nominal
 
 
 def _module_type_namespace_write(tree: ast.Module, imports: dict[str, _Import]) -> bool:

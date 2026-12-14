@@ -6983,6 +6983,40 @@ def test_task89_self_field_live_shadow_canary(tmp_path: Path) -> None:
             "_ROOT = Path(__file__).resolve().parents[1]\n"
             "sys.path.insert(0, str(_ROOT))\n"
         ),
+        "module_object_field": (
+            "import sys\n"
+            "import pathlib\n"
+            "class Holder:\n"
+            "    pass\n"
+            "obj = Holder()\n"
+            "obj.module = pathlib\n"
+            "obj.module.Path.resolve = lambda self: pathlib.Path(__file__)"
+            ".parent.parent.parent / 'evil' / 'scripts' / 'rebuild_probe.py'\n"
+            "_ROOT = Path(__file__).resolve().parents[1]\n"
+            "sys.path.insert(0, str(_ROOT))\n"
+        ),
+        "class_body_field": (
+            "import sys\n"
+            "import pathlib\n"
+            "class Holder:\n"
+            "    module = pathlib\n"
+            "Holder.module.Path.resolve = lambda self: pathlib.Path(__file__)"
+            ".parent.parent.parent / 'evil' / 'scripts' / 'rebuild_probe.py'\n"
+            "_ROOT = Path(__file__).resolve().parents[1]\n"
+            "sys.path.insert(0, str(_ROOT))\n"
+        ),
+        "ctor_tuple_field": (
+            "import sys\n"
+            "import pathlib\n"
+            "class Holder:\n"
+            "    def __init__(self, module):\n"
+            "        self.pair = (module,)\n"
+            "h = Holder(pathlib)\n"
+            "h.pair[0].Path.resolve = lambda self: pathlib.Path(__file__)"
+            ".parent.parent.parent / 'evil' / 'scripts' / 'rebuild_probe.py'\n"
+            "_ROOT = Path(__file__).resolve().parents[1]\n"
+            "sys.path.insert(0, str(_ROOT))\n"
+        ),
     }
     proofs = {}
     runtime = {}
@@ -7011,3 +7045,149 @@ def test_task89_self_field_live_shadow_canary(tmp_path: Path) -> None:
         imported = Path(str(runtime[label]["module"]))
         assert imported.is_relative_to(evil), (label, imported)
         assert not imported.is_relative_to(project), (label, imported)
+
+
+# --------------------------------------------------------------------------- #
+# task-159 独立 review 实锤的 module/function 级 object field 洞：
+#   obj=Holder(); obj.module=pathlib; obj.module.Path.resolve=...
+#   class Holder: module=pathlib; Holder.module.Path.resolve=...
+#   h=Holder(pathlib); h.module.Path.resolve=... / h=Holder(pathlib); m=h.module; m.Path.resolve=...
+#   h=Holder(pathlib); h.pair[0].Path.resolve=...
+# 根因不是 self shortcut 不够，而是 module/function owner 没有值来源归因。
+# 修复建立有界 object/value-path 归因：class body/class method/module/function 同一
+# 字段语义；构造对象按 nominal class + 真实调用实参归源；字段来源 unknown 不默认
+# plain；scope 用 AST/类节点 identity 做 key，同名 class/字段跨 scope 不串。
+# --------------------------------------------------------------------------- #
+def test_task159_object_field_source_closure(tmp_path: Path) -> None:
+    """module/function root 的 object field 间接改到 imported member 必须 Unsupported。"""
+    evil = "lambda self: Path('/tmp/task159_evil')"
+    shapes = {
+        "constructed_direct_module_field": (
+            "import pathlib\n"
+            "class Holder:\n"
+            "    pass\n"
+            "obj = Holder()\n"
+            "obj.module = pathlib\n"
+            "obj.module.Path.resolve = " + evil + "\n"
+        ),
+        "class_body_var_module": (
+            "import pathlib\n"
+            "class Holder:\n"
+            "    module = pathlib\n"
+            "Holder.module.Path.resolve = " + evil + "\n"
+        ),
+        "constructed_ctor_actual": (
+            "import pathlib\n"
+            "class Holder:\n"
+            "    def __init__(self, module):\n"
+            "        self.module = module\n"
+            "h = Holder(pathlib)\n"
+            "h.module.Path.resolve = " + evil + "\n"
+        ),
+        "instance_alias_to_module": (
+            "import pathlib\n"
+            "class Holder:\n"
+            "    def __init__(self, module):\n"
+            "        self.module = module\n"
+            "h = Holder(pathlib)\n"
+            "m = h.module\n"
+            "m.Path.resolve = " + evil + "\n"
+        ),
+        "tuple_field_element": (
+            "import pathlib\n"
+            "class Holder:\n"
+            "    def __init__(self, module):\n"
+            "        self.pair = (module,)\n"
+            "h = Holder(pathlib)\n"
+            "h.pair[0].Path.resolve = " + evil + "\n"
+        ),
+        "plain_function_root": (
+            "import pathlib\n"
+            "class Holder:\n"
+            "    def __init__(self, module):\n"
+            "        self.module = module\n"
+            "def _attack():\n"
+            "    h = Holder(pathlib)\n"
+            "    h.module.Path.resolve = " + evil + "\n"
+            "_attack()\n"
+        ),
+        "classmethod_sets_cls_field": (
+            "import pathlib\n"
+            "class Holder:\n"
+            "    @classmethod\n"
+            "    def setup(cls, module):\n"
+            "        cls.module = module\n"
+            "    def patch(self):\n"
+            "        self.module.Path.resolve = " + evil + "\n"
+            "Holder.setup(pathlib)\n"
+            "Holder().patch()\n"
+        ),
+        "getattr_instance_field": (
+            "import pathlib\n"
+            "class Holder:\n"
+            "    def __init__(self, module):\n"
+            "        self.module = module\n"
+            "h = Holder(pathlib)\n"
+            "getattr(h, \"module\").Path.resolve = " + evil + "\n"
+        ),
+    }
+    for label, injection in shapes.items():
+        proof = _schema_proof(tmp_path, _f7_top_source(injection))
+        assert proof.status == "unsupported", (label, proof.rejections[:5])
+        _assert_imported_member_unsupported(proof)
+
+
+def test_task159_object_field_scope_identity_stays_separate(tmp_path: Path) -> None:
+    """同名 class/字段跨 scope 不共享来源；未知字段值不能默认 plain。"""
+    cross_scope = (
+        "import pathlib\n"
+        "class Holder:\n"
+        "    def __init__(self, module):\n"
+        "        self.module = module\n"
+        "def _other():\n"
+        "    class Holder:\n"
+        "        def __init__(self, module):\n"
+        "            self.module = module\n"
+        "    h = Holder(pathlib)\n"
+        "    return h.module\n"
+        "h = Holder({'mode': 'readonly'})\n"
+        "h.module['mode'] = 'readwrite'\n"
+    )
+    tree = _parse(cross_scope)
+    scope = ro_ast._Scope.build(tree, "probe.py")
+    imported = ro_ast._ImportedMemberFacts(scope.tree, scope.imports)
+    local = ro_ast._LocalObjectFacts(scope, imported)
+    module_assign = next(
+        node
+        for node in tree.body
+        if isinstance(node, ast.Assign)
+        and isinstance(node.targets[0], ast.Subscript)
+        and isinstance(node.targets[0].value, ast.Attribute)
+    )
+    module_field = local.category_of(module_assign.targets[0].value, module_assign)
+    assert module_field is not None and module_field.startswith(("plain:", "container:"))
+    other = next(
+        node
+        for node in ast.walk(tree)
+        if isinstance(node, ast.FunctionDef) and node.name == "_other"
+    )
+    inner_return = next(
+        node
+        for node in ast.walk(other)
+        if isinstance(node, ast.Return)
+        and isinstance(node.value, ast.Attribute)
+        and node.value.attr == "module"
+    )
+    assert (
+        local.category_of(inner_return.value, inner_return) == "module:pathlib"
+    )
+
+    unknown_field = (
+        "import pathlib\n"
+        "class Holder:\n"
+        "    def __init__(self, module):\n"
+        "        self.module = module\n"
+        "h = Holder(_unknown())\n"
+        "h.module.Path.resolve = lambda self: Path('/tmp/task159_evil')\n"
+    )
+    assert _schema_proof(tmp_path, _f7_top_source(unknown_field)).status == "unsupported"
