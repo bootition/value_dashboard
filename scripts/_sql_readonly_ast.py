@@ -9477,6 +9477,8 @@ class _LocalObjectFacts:
         self.objects: dict[str, tuple[ast.ClassDef, ast.Call]] = {}
         self._containers: dict[int, tuple[ast.expr, dict, object]] = {}
         self._nominal_cache: dict[int, bool] = {}
+        self._precomputed_field_categories: dict[tuple[int, str], list[str]] = {}
+        self._dynamic_object_classes: set[int] = set()
         self._pctx: _ProvenanceContext | None = None
         self._build()
 
@@ -9845,6 +9847,9 @@ class _LocalObjectFacts:
                     )
                 elif isinstance(member, (ast.FunctionDef, ast.AsyncFunctionDef)):
                     self._index_method_fields(klass, member)
+        # lvalue/field-write coverage：module/function/method/nested closure 的
+        # object field 写都按真实 receiver 对象身份归入同一 class field source。
+        self._index_object_field_writes()
 
     def _method_assigned_fields(
         self, method: ast.FunctionDef | ast.AsyncFunctionDef, receiver: str
@@ -9907,6 +9912,393 @@ class _LocalObjectFacts:
             bucket.setdefault((id(klass), target.attr), []).append((method, source))
 
     # -- value source resolution --------------------------------------------
+    # -- lvalue/field-write provenance -------------------------------------
+    def _nearest_scope_owner(self, node: ast.AST):
+        """写语句的最近 lexical owner：Function/Class body，模块级返回 None。"""
+        current = self.parents.get(id(node))
+        while current is not None:
+            if isinstance(current, (ast.FunctionDef, ast.AsyncFunctionDef)):
+                return current
+            if isinstance(current, ast.ClassDef):
+                return current
+            current = self.parents.get(id(current))
+        return None
+
+    def _nearest_method_owner(self, node: ast.AST, raw: int) -> ast.FunctionDef | None:
+        """写语句外层最近的、属于该类的方法（ctor 内 nested closure 归源用）。"""
+        klass = self._classes_by_id.get(raw)
+        if klass is None:
+            return None
+        current = self.parents.get(id(node))
+        while current is not None:
+            if isinstance(current, (ast.FunctionDef, ast.AsyncFunctionDef)):
+                receiver = self._method_receivers.get(("f", id(current)))
+                if receiver is not None and receiver[0] is klass:
+                    return current
+            current = self.parents.get(id(current))
+        return None
+
+    @staticmethod
+    def _unpack_write_pairs(
+        target: ast.expr, source: ast.expr | None
+    ) -> list[tuple[ast.expr, ast.expr | None]]:
+        """tuple/list 解包目标与实际来源按位置配对；starred/形状不符按 unknown。"""
+        if isinstance(target, ast.Starred):
+            target = target.value
+        if isinstance(target, (ast.Tuple, ast.List)):
+            pairs: list[tuple[ast.expr, ast.expr | None]] = []
+            if (
+                isinstance(source, (ast.Tuple, ast.List))
+                and len(source.elts) == len(target.elts)
+                and not any(isinstance(item, ast.Starred) for item in target.elts)
+                and not any(isinstance(item, ast.Starred) for item in source.elts)
+            ):
+                for item_target, item_source in zip(
+                    target.elts, source.elts, strict=True
+                ):
+                    pairs.extend(
+                        _LocalObjectFacts._unpack_write_pairs(item_target, item_source)
+                    )
+                return pairs
+            for item_target in target.elts:
+                pairs.extend(_LocalObjectFacts._unpack_write_pairs(item_target, None))
+            return pairs
+        if isinstance(target, ast.Attribute):
+            return [(target, source)]
+        if isinstance(target, ast.Subscript):
+            return [(target, source)]
+        return []
+
+    @staticmethod
+    def _iterable_write_sources(
+        target: ast.expr, iterable: ast.expr
+    ) -> list[tuple[ast.expr, ast.expr | None]]:
+        """for target 来源：literal 可枚举 iterable 逐元素归源，其它按 unknown。"""
+        items: list[ast.expr] = []
+        if isinstance(iterable, (ast.List, ast.Tuple, ast.Set)):
+            items = [item for item in iterable.elts if not isinstance(item, ast.Starred)]
+        elif isinstance(iterable, ast.Dict):
+            items = [value for value in iterable.values if value is not None]
+        if not items:
+            return _LocalObjectFacts._unpack_write_pairs(target, None)
+        pairs: list[tuple[ast.expr, ast.expr | None]] = []
+        for item in items:
+            pairs.extend(_LocalObjectFacts._unpack_write_pairs(target, item))
+        return pairs
+
+    def _context_enter_source(self, context_expr: ast.expr, node: ast.AST):
+        """with target 来源：只有可证 __enter__ return 才归源，否则 unknown。"""
+        category = self._resolve_expr(
+            context_expr, self._scope_key(node), None, 0
+        )
+        raw = self._class_raw(category) if isinstance(category, str) else None
+        if raw is None or (
+            not category.startswith(("object:", "class:"))  # type: ignore[union-attr]
+        ):
+            return None, None
+        klass = self._classes_by_id.get(raw)
+        if klass is None:
+            return None, None
+        for member in klass.body:
+            if not (
+                isinstance(member, (ast.FunctionDef, ast.AsyncFunctionDef))
+                and member.name == "__enter__"
+            ):
+                continue
+            if self._decorators(member) - {"classmethod", "staticmethod"}:
+                return None, None
+            for item in _provenance_own_nodes(member):
+                if isinstance(item, ast.Return) and item.value is not None:
+                    return item.value, member
+            return None, None
+        return None, None
+
+    def _helper_param_write_categories(
+        self, receiver: ast.expr, node: ast.AST
+    ) -> list[str] | None:
+        """helper 形参承载的 receiver 写：按文件内真实 callsite 实参 source 归因。"""
+        owner = self._nearest_scope_owner(node)
+        if not isinstance(owner, (ast.FunctionDef, ast.AsyncFunctionDef)):
+            return None
+        parameters = {
+            argument.arg
+            for argument in owner.args.posonlyargs
+            + owner.args.args
+            + owner.args.kwonlyargs
+        }
+        if owner.args.vararg is not None:
+            parameters.add(owner.args.vararg.arg)
+        if owner.args.kwarg is not None:
+            parameters.add(owner.args.kwarg.arg)
+        aliases = _helper_parameter_alias_roots(owner, parameters)
+        if not any(
+            isinstance(item, ast.Name)
+            and (item.id in parameters or item.id in aliases)
+            for item in ast.walk(receiver)
+        ):
+            return None
+        categories: list[str] = []
+        found = False
+        for call in ast.walk(self.tree):
+            if not isinstance(call, ast.Call):
+                continue
+            if isinstance(call.func, ast.Name) and call.func.id == owner.name:
+                skip_first = False
+            elif isinstance(call.func, ast.Attribute) and call.func.attr == owner.name:
+                skip_first = True
+            else:
+                continue
+            mapping = _call_argument_bindings(owner, call, skip_first=skip_first)
+            if mapping is None:
+                return None
+            sources = _bound_source_exprs(receiver, mapping, self.tree, aliases)
+            if sources is None:
+                return None
+            for source in sources:
+                category = self._resolve_expr(
+                    source, self._scope_key(call), None, 0
+                )
+                if isinstance(category, str) and category.startswith(
+                    ("object:", "class:")
+                ):
+                    categories.append(category)
+            found = True
+        if not found:
+            return None
+        return categories or None
+
+    def _record_field_source(
+        self,
+        category: str,
+        attr: str,
+        source: ast.expr | None,
+        node: ast.AST,
+        *,
+        owner: ast.AST | None = None,
+        use_owner: bool = True,
+    ) -> None:
+        """把一次 field 写归入同一 class 的 field source（object/class 按 receiver 身份）。"""
+        raw = self._class_raw(category)
+        if raw is None:
+            return
+        klass = self._classes_by_id.get(raw)
+        if klass is None or not self._nominal(klass):
+            return
+        entries: list[tuple[ast.AST | None, ast.expr | None]] = []
+        if use_owner:
+            resolved_owner = owner if owner is not None else self._nearest_scope_owner(node)
+            entries.append((resolved_owner, source))
+        elif owner is not None:
+            entries.append((owner, source))
+        method_owner = self._nearest_method_owner(node, raw)
+        if method_owner is not None and method_owner is not owner:
+            # nested closure 写优先带外层 method 的真实实参归因（更具体）；nested
+            # scope 的 unknown 候选仍保留在 union 里，任一 uncertain 仍 fail closed。
+            entries.insert(0, (method_owner, source))
+        if not entries:
+            entries.append((None, source))
+        if category.startswith("class:") and owner is None and method_owner is None:
+            self.class_fields.setdefault((raw, attr), []).extend(entries)
+        else:
+            self.instance_fields.setdefault((raw, attr), []).extend(entries)
+
+    def _record_namespace_write(
+        self, target: ast.Subscript, source: ast.expr | None, node: ast.AST
+    ) -> None:
+        """vars(obj)/obj.__dict__ 是 same-object live namespace：literal key 写归入 field。"""
+        namespace = target.value
+        if isinstance(namespace, ast.Call) and isinstance(namespace.func, ast.Name) and (
+            namespace.func.id == "vars"
+            and len(namespace.args) == 1
+        ):
+            base = namespace.args[0]
+        elif isinstance(namespace, ast.Attribute) and namespace.attr == "__dict__":
+            base = namespace.value
+        else:
+            return
+        category = self._resolve_expr(base, self._scope_key(node), None, 0)
+        raw = self._class_raw(category) if isinstance(category, str) else None
+        if raw is None or not isinstance(category, str) or not category.startswith(
+            ("object:", "class:")
+        ):
+            return
+        key = target.slice
+        if isinstance(key, ast.Constant) and isinstance(key.value, str):
+            self._record_field_source(category, key.value, source, node)
+        else:
+            self._dynamic_object_classes.add(raw)
+
+    def _record_namespace_update(
+        self, call: ast.Call, node: ast.AST
+    ) -> None:
+        namespace = call.func.value
+        if isinstance(namespace, ast.Call) and isinstance(namespace.func, ast.Name) and (
+            namespace.func.id == "vars"
+            and len(namespace.args) == 1
+        ):
+            base = namespace.args[0]
+        elif isinstance(namespace, ast.Attribute) and namespace.attr == "__dict__":
+            base = namespace.value
+        else:
+            return
+        category = self._resolve_expr(base, self._scope_key(node), None, 0)
+        raw = self._class_raw(category) if isinstance(category, str) else None
+        if raw is None or not isinstance(category, str) or not category.startswith(
+            ("object:", "class:")
+        ):
+            return
+        literal: dict[str, ast.expr] = {}
+        if call.args:
+            if len(call.args) != 1 or not isinstance(call.args[0], ast.Dict):
+                self._dynamic_object_classes.add(raw)
+                return
+            for key, value in zip(
+                call.args[0].keys, call.args[0].values, strict=False
+            ):
+                if not (
+                    isinstance(key, ast.Constant)
+                    and isinstance(key.value, str)
+                    and value is not None
+                ):
+                    self._dynamic_object_classes.add(raw)
+                    return
+                literal[key.value] = value
+        for keyword in call.keywords:
+            if keyword.arg is None:
+                self._dynamic_object_classes.add(raw)
+                return
+            literal[keyword.arg] = keyword.value
+        for key, value in literal.items():
+            self._record_field_source(category, key, value, node)
+
+    def _record_attribute_write(
+        self, receiver: ast.expr, attr: str, source: ast.expr | None, node: ast.AST
+    ) -> None:
+        category = self._resolve_expr(receiver, self._scope_key(node), None, 0)
+        if not (isinstance(category, str) and category.startswith(("object:", "class:"))):
+            categories = self._helper_param_write_categories(receiver, node)
+            if not categories:
+                return
+            for helper_category in categories:
+                self._record_field_source(helper_category, attr, source, node)
+            return
+        if attr == "__dict__":
+            raw = self._class_raw(category)
+            if raw is None:
+                return
+            if isinstance(source, ast.Dict):
+                for key, value in zip(source.keys, source.values, strict=False):
+                    if (
+                        isinstance(key, ast.Constant)
+                        and isinstance(key.value, str)
+                        and value is not None
+                    ):
+                        self._record_field_source(
+                            category, key.value, value, node
+                        )
+                    else:
+                        self._dynamic_object_classes.add(raw)
+                return
+            self._dynamic_object_classes.add(raw)
+            return
+        self._record_field_source(category, attr, source, node)
+
+    def _record_target_write(
+        self, target: ast.expr, source: ast.expr | None, node: ast.AST
+    ) -> None:
+        for item, item_source in self._unpack_write_pairs(target, source):
+            if isinstance(item, ast.Attribute):
+                self._record_attribute_write(item.value, item.attr, item_source, node)
+            elif isinstance(item, ast.Subscript):
+                self._record_namespace_write(item, item_source, node)
+
+    def _index_object_field_writes(self) -> None:
+        """全树 field 写事实：post-ctor/container alias/解包/for/with/closure/vars 写。"""
+        for node in ast.walk(self.tree):
+            if isinstance(node, ast.Assign):
+                for target, source in _provenance_pairs(node):
+                    self._record_target_write(target, source, node)
+            elif (
+                isinstance(node, (ast.AnnAssign, ast.AugAssign, ast.NamedExpr))
+                and node.value is not None
+            ):
+                self._record_target_write(node.target, node.value, node)
+            elif isinstance(node, ast.Delete):
+                for target in node.targets:
+                    self._record_target_write(target, None, node)
+            elif isinstance(node, (ast.For, ast.AsyncFor)):
+                for target, source in self._iterable_write_sources(
+                    node.target, node.iter
+                ):
+                    self._record_target_write(target, source, node)
+            elif isinstance(node, (ast.With, ast.AsyncWith)):
+                for item in node.items:
+                    if item.optional_vars is None:
+                        continue
+                    enter_source, enter_owner = self._context_enter_source(
+                        item.context_expr, node
+                    )
+                    for target, source in self._unpack_write_pairs(
+                        item.optional_vars, enter_source
+                    ):
+                        if isinstance(target, ast.Attribute):
+                            category = self._resolve_expr(
+                                target.value, self._scope_key(node), None, 0
+                            )
+                            if isinstance(category, str) and category.startswith(
+                                ("object:", "class:")
+                            ):
+                                self._record_field_source(
+                                    category,
+                                    target.attr,
+                                    source,
+                                    node,
+                                    owner=enter_owner,
+                                    use_owner=enter_owner is not None,
+                                )
+            elif isinstance(node, ast.Expr) and isinstance(node.value, ast.Call):
+                call = node.value
+                if (
+                    isinstance(call.func, ast.Name)
+                    and call.func.id in _IMPORTED_SETATTR_LOCALS
+                    and call.args
+                ):
+                    receiver = call.args[0]
+                    category = self._resolve_expr(
+                        receiver, self._scope_key(node), None, 0
+                    )
+                    if not (
+                        isinstance(category, str)
+                        and category.startswith(("object:", "class:"))
+                    ):
+                        categories = self._helper_param_write_categories(receiver, node)
+                        if not categories:
+                            continue
+                        categories_iter = categories
+                    else:
+                        categories_iter = [category]
+                    if (
+                        call.func.id == "setattr"
+                        and len(call.args) >= 2
+                        and isinstance(call.args[1], ast.Constant)
+                        and isinstance(call.args[1].value, str)
+                        and len(call.args) == 3
+                    ):
+                        for helper_category in categories_iter:
+                            self._record_field_source(
+                                helper_category,
+                                str(call.args[1].value),
+                                call.args[2],
+                                node,
+                            )
+                    else:
+                        for helper_category in categories_iter:
+                            raw = self._class_raw(helper_category)
+                            if raw is not None:
+                                self._dynamic_object_classes.add(raw)
+                elif isinstance(call.func, ast.Attribute) and call.func.attr == "update":
+                    self._record_namespace_update(call, node)
+
     def _plain_context(self) -> _ProvenanceContext:
         if self._pctx is None:
             self._pctx = _provenance_context(self.scope)
@@ -10188,17 +10580,25 @@ class _LocalObjectFacts:
         klass = self._classes_by_id.get(raw)
         if klass is None or raw is None:
             return "unknown:field"
-        if (raw, attr) in self._decorated_fields or attr in self._dynamic_fields:
+        if attr == "__class__":
+            return f"class:{raw}"
+        if (
+            (raw, attr) in self._decorated_fields
+            or attr in self._dynamic_fields
+            or raw in self._dynamic_object_classes
+        ):
             return "unknown:field"
         sources = list(self.instance_fields.get((raw, attr), [])) + list(
             self.class_fields.get((raw, attr), [])
         )
-        if not sources:
+        precomputed = list(self._precomputed_field_categories.get((raw, attr), []))
+        if not sources and not precomputed:
             return "unknown:field"
         categories = [
             self._field_value(klass, owner, source, depth + 1)
             for owner, source in sources
         ]
+        categories.extend(precomputed)
         return self._combine_field(categories)
 
     def _class_attribute(self, category: str, attr: str, depth: int) -> str | None:
@@ -10206,15 +10606,21 @@ class _LocalObjectFacts:
         klass = self._classes_by_id.get(raw)
         if klass is None or raw is None:
             return "unknown:field"
-        if (raw, attr) in self._decorated_fields or attr in self._dynamic_fields:
+        if (
+            (raw, attr) in self._decorated_fields
+            or attr in self._dynamic_fields
+            or raw in self._dynamic_object_classes
+        ):
             return "unknown:field"
         sources = list(self.class_fields.get((raw, attr), []))
-        if not sources:
+        precomputed = list(self._precomputed_field_categories.get((raw, attr), []))
+        if not sources and not precomputed:
             return "unknown:field"
         categories = [
             self._field_value(klass, owner, source, depth + 1)
             for owner, source in sources
         ]
+        categories.extend(precomputed)
         return self._combine_field(categories)
 
     def _combine_field(self, categories: list[str | None]) -> str | None:
@@ -10239,25 +10645,31 @@ class _LocalObjectFacts:
     def _field_value(
         self,
         klass: ast.ClassDef,
-        owner: ast.AST,
-        source: ast.expr,
+        owner: ast.AST | None,
+        source: ast.expr | None,
         depth: int,
     ) -> str | None:
-        if depth > 12:
+        if depth > 14 or source is None:
             return "unknown:field"
+        if owner is None or isinstance(owner, ast.Module):
+            return self._value(source, ("m", 0), None, depth + 1, field=True)
         if isinstance(owner, ast.ClassDef):
-            return self._value(source, ("c", id(klass)), None, depth + 1, field=True)
+            return self._value(source, ("c", id(owner)), None, depth + 1, field=True)
         if not isinstance(owner, (ast.FunctionDef, ast.AsyncFunctionDef)):
             return "unknown:field"
-        envs = self._method_envs(klass, owner)
-        if not envs:
-            return "unknown:field"
-        # 每个真实调用/构造候选都要纳入 union：任一候选 imported/unknown 即 unsafe。
-        categories = [
-            self._value(source, ("f", id(owner)), env, depth + 1, field=True)
-            for env in envs
-        ]
-        return self._combine_field(categories)
+        registered = self._method_receivers.get(("f", id(owner)))
+        # owner 是某类真实方法（含 ctor/setup/__enter__）时按真实调用实参归因；
+        # nested closure 的写同时带上外层 method owner 候选（union 保守）。
+        envs = (
+            self._method_envs(registered[0], owner) if registered is not None else []
+        )
+        if envs:
+            categories = [
+                self._value(source, ("f", id(owner)), env, depth + 1, field=True)
+                for env in envs
+            ]
+            return self._combine_field(categories)
+        return self._value(source, ("f", id(owner)), None, depth + 1, field=True)
 
     def _method_envs(
         self,

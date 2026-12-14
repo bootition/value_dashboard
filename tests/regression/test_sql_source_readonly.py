@@ -7634,3 +7634,278 @@ def test_task160_clean_schema_live_shadow_closure(tmp_path: Path) -> None:
         imported = Path(str(runtime["module"]))
         assert imported.is_relative_to(evil), (label, imported)
         assert not imported.is_relative_to(project), (label, imported)
+
+
+# --------------------------------------------------------------------------- #
+# task-161 独立 review 实锤的 field-write lvalue/alias 洞：
+#   * alias 写/读双向（g=h; g.module=pathlib; h.module.Path...）；
+#   * container selector 写（box=[h]; box[0].module=... / dict selector）；
+#   * ctor lvalue 形态（tuple 解包、for target、nested closure、with target）；
+#   * class default None 同样会 mask write；
+#   * freevar closure 写。
+# 修复原则：field read 从同一 object identity 的全部 field source union（module/
+# function/method/nested closure），任一 imported 即 fail closed；不重造 readonly
+# role type universe，也不改既有 F1-F10/native/import-registry guard。
+# --------------------------------------------------------------------------- #
+def test_task161_alias_and_lvalue_field_write_closure(tmp_path: Path) -> None:
+    """alias/container/ctor-lvalue/closure field 写必须归入同一 instance field source。"""
+    evil = "lambda self: Path('/tmp/task161_evil')"
+    tail = (
+        "h.module.Path.resolve = " + evil + "\n"
+    )
+    shapes = {
+        "alias_write_read": (
+            "import pathlib\n"
+            "class Holder:\n"
+            "    module = 'readonly'\n"
+            "h = Holder()\n"
+            "g = h\n"
+            "g.module = pathlib\n" + tail
+        ),
+        "direct_write_alias_read": (
+            "import pathlib\n"
+            "class Holder:\n"
+            "    module = 'readonly'\n"
+            "h = Holder()\n"
+            "g = h\n"
+            "h.module = pathlib\n"
+            "g.module.Path.resolve = " + evil + "\n"
+        ),
+        "list_box_write_read": (
+            "import pathlib\n"
+            "class Holder:\n"
+            "    module = 'readonly'\n"
+            "h = Holder()\n"
+            "box = [h]\n"
+            "box[0].module = pathlib\n" + tail
+        ),
+        "dict_selector_write_read": (
+            "import pathlib\n"
+            "class Holder:\n"
+            "    module = 'readonly'\n"
+            "h = Holder()\n"
+            "box = {'x': h}\n"
+            "box['x'].module = pathlib\n" + tail
+        ),
+        "ctor_tuple_unpack": (
+            "import pathlib\n"
+            "class Holder:\n"
+            "    module = 'readonly'\n"
+            "    def __init__(self, m):\n"
+            "        self.module, self.other = m, 1\n"
+            "h = Holder(pathlib)\n" + tail
+        ),
+        "ctor_for_target": (
+            "import pathlib\n"
+            "class Holder:\n"
+            "    module = 'readonly'\n"
+            "    def __init__(self, m):\n"
+            "        for self.module in [m]:\n"
+            "            pass\n"
+            "h = Holder(pathlib)\n" + tail
+        ),
+        "ctor_closure_write": (
+            "import pathlib\n"
+            "class Holder:\n"
+            "    module = 'readonly'\n"
+            "    def __init__(self, m):\n"
+            "        def setter():\n"
+            "            self.module = m\n"
+            "        setter()\n"
+            "h = Holder(pathlib)\n" + tail
+        ),
+        "ctor_with_target": (
+            "import pathlib\n"
+            "class Ctx:\n"
+            "    def __enter__(self):\n"
+            "        return pathlib\n"
+            "    def __exit__(self, *a):\n"
+            "        return False\n"
+            "class Holder:\n"
+            "    module = 'readonly'\n"
+            "    def __init__(self):\n"
+            "        with Ctx() as self.module:\n"
+            "            pass\n"
+            "h = Holder()\n" + tail
+        ),
+        "alias_write_read_none": (
+            "import pathlib\n"
+            "class Holder:\n"
+            "    module = None\n"
+            "h = Holder()\n"
+            "g = h\n"
+            "g.module = pathlib\n" + tail
+        ),
+        "ctor_tuple_unpack_none": (
+            "import pathlib\n"
+            "class Holder:\n"
+            "    module = None\n"
+            "    def __init__(self, m):\n"
+            "        self.module, self.other = m, 1\n"
+            "h = Holder(pathlib)\n" + tail
+        ),
+        "freevar_closure_write": (
+            "import pathlib\n"
+            "class Holder:\n"
+            "    module = 'readonly'\n"
+            "def outer():\n"
+            "    h = Holder()\n"
+            "    def inner():\n"
+            "        h.module = pathlib\n"
+            "    inner()\n"
+            "    h.module.Path.resolve = " + evil + "\n"
+            "outer()\n"
+        ),
+        "setattr_literal_field": (
+            "import pathlib\n"
+            "class Holder:\n"
+            "    module = 'readonly'\n"
+            "h = Holder()\n"
+            "setattr(h, 'module', pathlib)\n" + tail
+        ),
+        "vars_literal_field": (
+            "import pathlib\n"
+            "class Holder:\n"
+            "    module = 'readonly'\n"
+            "h = Holder()\n"
+            "vars(h)['module'] = pathlib\n" + tail
+        ),
+        "dict_namespace_literal_field": (
+            "import pathlib\n"
+            "class Holder:\n"
+            "    module = 'readonly'\n"
+            "h = Holder()\n"
+            "h.__dict__['module'] = pathlib\n" + tail
+        ),
+        "variable_for_target_unknown_iterable": (
+            "import pathlib\n"
+            "class Holder:\n"
+            "    module = 'readonly'\n"
+            "h = Holder()\n"
+            "for h.module in _unknown_values():\n"
+            "    pass\n" + tail
+        ),
+    }
+    for label, injection in shapes.items():
+        proof = _schema_proof(tmp_path, _f7_top_source(injection))
+        assert proof.status == "unsupported", (label, proof.rejections[:5])
+        _assert_imported_member_unsupported(proof)
+        # 前 11 个是 review-161 的 clean proven 形态：guard 之后仍应保留 5 个事实；
+        # 附加形态（setattr/vars/动态 iterable）只要求 fail closed。
+        if label not in {
+            "setattr_literal_field",
+            "vars_literal_field",
+            "dict_namespace_literal_field",
+            "variable_for_target_unknown_iterable",
+        }:
+            assert len(proof.bindings) == 5, label
+
+
+def test_task161_alias_field_plain_data_controls_stay_proven() -> None:
+    """alias/container/tuple/for 的已证 plain data 字段写不被误杀；vars 沿用有限边界。"""
+    controls = {
+        "alias_plain_field": (
+            "class Holder:\n"
+            "    pass\n"
+            "h = Holder()\n"
+            "g = h\n"
+            "g.rows = []\n"
+            "h.rows.append(1)\n"
+        ),
+        "ctor_plain_tuple_and_for": (
+            "class Holder:\n"
+            "    def __init__(self, m):\n"
+            "        self.rows, self.count = m, 0\n"
+            "        for self.flag in [True]:\n"
+            "            pass\n"
+            "h = Holder({'a': 1})\n"
+            "h.rows['b'] = 2\n"
+            "h.flag = False\n"
+        ),
+    }
+    for label, snippet in controls.items():
+        scope = ro_ast._Scope.build(_parse(snippet), "probe.py")
+        assert ro_ast._imported_object_member_write(scope) is None, label
+
+
+def test_task161_clean_schema_alias_live_shadow_closure(tmp_path: Path) -> None:
+    """alias/lvalue field 写的 clean caller live canary：proof Unsupported，child 真实
+    导入 project 外 shadow schema 并写 evil 表（不是 NameError）。"""
+    evil_path = (
+        "lambda self: pathlib.Path(__file__).parent.parent.parent / 'evil' / "
+        "'scripts' / 'rebuild_probe.py'"
+    )
+    tail = [
+        "_ROOT = Path(__file__).resolve().parents[1]",
+        "sys.path.insert(0, str(_ROOT))",
+    ]
+    cases = {
+        "alias_write_read": [
+            "import sys",
+            "import pathlib",
+            "class Holder:",
+            "    module = 'readonly'",
+            "h = Holder()",
+            "g = h",
+            "g.module = pathlib",
+            "h.module.Path.resolve = " + evil_path,
+        ] + tail,
+        "dict_selector_write_read": [
+            "import sys",
+            "import pathlib",
+            "class Holder:",
+            "    module = 'readonly'",
+            "h = Holder()",
+            "box = {'x': h}",
+            "box['x'].module = pathlib",
+            "h.module.Path.resolve = " + evil_path,
+        ] + tail,
+        "ctor_closure_write": [
+            "import sys",
+            "import pathlib",
+            "class Holder:",
+            "    module = 'readonly'",
+            "    def __init__(self, m):",
+            "        def setter():",
+            "            self.module = m",
+            "        setter()",
+            "h = Holder(pathlib)",
+            "h.module.Path.resolve = " + evil_path,
+        ] + tail,
+    }
+    project = tmp_path / "project"
+    scripts = project / "scripts"
+    scripts.mkdir(parents=True)
+    _f7_package(project, "legit_only")
+    (project / "app" / "core" / "storage" / "schema.py").write_text(
+        _SCHEMA_MODULE, encoding="utf-8"
+    )
+    evil = tmp_path / "evil"
+    _f7_package(evil, "evil_written")
+    driver = scripts / "driver.py"
+    driver.write_text(_F9_SELF_LIVE_DRIVER, encoding="utf-8")
+    for label, lines in cases.items():
+        source = _caller().replace(
+            "import duckdb\n", "import duckdb\n" + "\n".join(lines) + "\n", 1
+        )
+        (scripts / "rebuild_probe.py").write_text(source, encoding="utf-8")
+        proof = _schema_proof(project, source)
+        assert proof.status == "unsupported", (label, proof.rejections[:5])
+        _assert_imported_member_unsupported(proof)
+        assert len(proof.bindings) == 5, label
+        dest = tmp_path / f"task161_clean_{label}.duckdb"
+        completed = subprocess.run(
+            [sys.executable, "-I", str(driver), str(dest)],
+            cwd=str(tmp_path),
+            capture_output=True,
+            text=True,
+            timeout=180,
+            check=False,
+        )
+        assert completed.returncode == 0, (label, completed.stderr)
+        assert "NameError" not in completed.stderr, (label, completed.stderr)
+        runtime = json.loads(completed.stdout.strip().splitlines()[-1])
+        assert runtime["tables"] == ["evil_written"], label
+        imported = Path(str(runtime["module"]))
+        assert imported.is_relative_to(evil), (label, imported)
+        assert not imported.is_relative_to(project), (label, imported)
