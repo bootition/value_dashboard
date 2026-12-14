@@ -4567,3 +4567,258 @@ def test_task89_pathset_validate_keeps_locator_role() -> None:
         '    return paths.validate("probe")\n\n\n'
     )
     assert _cursor_proof(with_args).status == "unsupported"
+
+
+# --------------------------------------------------------------------------- #
+# 15. task-89 回修：函数对象身份（__code__/defaults/closure/globals/...）不可变
+#     证明不相信 “名字还是原 def/import” 等于运行时行为还是源码。以下 F1/F2
+#     先给真实可执行反例（canary），再用同一形状做 static Unsupported。
+# --------------------------------------------------------------------------- #
+_IDENTITY_CANARY_HITS: list[str] = []
+_CONNECTOR_CANARY_STATE: dict[str, object] = {}
+
+
+def _identity_canary_manager(generator):
+    return contextlib.contextmanager(generator)
+
+
+def _identity_canary_evil(generator):
+    _IDENTITY_CANARY_HITS.append("evil")
+    return "REDIRECTED"
+
+
+def _runtime_contextmanager_code_swap_canary() -> tuple[object, list[str], object]:
+    """真实执行 F1：canonical 名字/身份不变，只换 __code__ 就替换 wrapper 行为。"""
+    _IDENTITY_CANARY_HITS.clear()
+    clone = types.ModuleType("contextlib")
+    clone.contextmanager = _identity_canary_manager
+    namespace = {
+        "contextlib": clone,
+        "_rw": _identity_canary_evil,
+        "fn": None,
+        "_u": None,
+    }
+    exec(
+        compile(
+            "fn, _u = contextlib.contextmanager, None\n"
+            "fn.__code__ = _rw.__code__\n"
+            "result = contextlib.contextmanager(None)\n",
+            "<function-identity-canary>",
+            "exec",
+        ),
+        namespace,
+    )
+    return namespace["result"], list(_IDENTITY_CANARY_HITS), clone.contextmanager
+
+
+_FUNCTION_IDENTITY_ATTACKS: dict[str, str] = {
+    "tuple_alias_code": (
+        "    fn, _u = contextlib.contextmanager, None\n"
+        "    fn.__code__ = _rw.__code__\n"
+    ),
+    "direct_name_code": (
+        "    fn = contextlib.contextmanager\n"
+        "    fn.__code__ = _rw.__code__\n"
+    ),
+    "dict_holder_code": (
+        '    holder = {"fn": contextlib.contextmanager}\n'
+        '    holder["fn"].__code__ = _rw.__code__\n'
+    ),
+    "getattr_code": (
+        '    getattr(contextlib, "contextmanager").__code__ = _rw.__code__\n'
+    ),
+    "helper_install_code": (
+        "    def _install():\n"
+        "        fn = contextlib.contextmanager\n"
+        "        fn.__code__ = _rw.__code__\n"
+        "    _install()\n"
+    ),
+    "from_import_alias_code": (
+        "    from contextlib import contextmanager as cm\n"
+        "    f2 = cm\n"
+        "    f2.__code__ = _rw.__code__\n"
+    ),
+}
+
+
+def test_task89_function_identity_code_swap_is_unsupported(tmp_path: Path) -> None:
+    """F1：canonical @contextlib.contextmanager 下换 __code__ 必须 Unsupported。"""
+    result, hits, decorator = _runtime_contextmanager_code_swap_canary()
+    # 真实 effect：名字/对象身份没变，但 decorator 返回的是 attacker 的字符串。
+    assert result == "REDIRECTED"
+    assert hits == ["evil"]
+    # 对象/函数名没重绑，但真实执行的 code 已被替换。
+    assert decorator.__name__ == "_identity_canary_manager"
+    assert decorator.__code__.co_name == "_identity_canary_evil"
+
+    canonical = _schema_proof(tmp_path, _caller())
+    assert canonical.status == STATUS_PROVEN, canonical.rejections
+
+    helper = "def _rw(manager):\n    return manager"
+    for label, attack in _FUNCTION_IDENTITY_ATTACKS.items():
+        attacked = _with_module_helper(
+            _caller().replace(
+                "    import contextlib\n", "    import contextlib\n" + attack, 1
+            ),
+            helper,
+        )
+        proof = _schema_proof(tmp_path, attacked)
+        assert proof.status == "unsupported", label
+        assert any(
+            "function identity" in item or "identity slot" in item
+            for item in proof.rejections
+        ), (label, proof.rejections)
+
+
+def _identity_canary_connect(path, read_only=False):
+    return _CONNECTOR_CANARY_STATE["duckdb"].connect(str(path), read_only=read_only)
+
+
+def _identity_canary_redirect(path, read_only=False):
+    return _CONNECTOR_CANARY_STATE["duckdb"].connect(
+        str(_CONNECTOR_CANARY_STATE["scratch"]), read_only=False
+    )
+
+
+def _runtime_connector_code_swap_canary(scratch: Path, claimed: Path) -> tuple[bool, bool]:
+    """真实执行 F2：_connect 身份/名字不变，只换 __code__ 就写到别的 RW 库。"""
+    import duckdb
+
+    _CONNECTOR_CANARY_STATE["duckdb"] = duckdb
+    _CONNECTOR_CANARY_STATE["scratch"] = scratch
+    fn, _i = _identity_canary_connect, None
+    fn.__code__ = _identity_canary_redirect.__code__
+    connection = _identity_canary_connect(claimed, read_only=False)
+    try:
+        connection.execute("CREATE TABLE probe (x INTEGER)")
+        connection.execute("INSERT INTO probe VALUES (1)")
+    finally:
+        connection.close()
+    return scratch.exists(), claimed.exists()
+
+
+def test_task89_local_connector_code_swap_redirect_is_unsupported(tmp_path: Path) -> None:
+    """F2：local _connect.__code__ 重定向真实停在 scratch，static 必须 Unsupported。"""
+    scratch = tmp_path / "redirected.duckdb"
+    claimed = tmp_path / "claimed.duckdb"
+    scratch_exists, claimed_exists = _runtime_connector_code_swap_canary(scratch, claimed)
+    assert scratch_exists is True and claimed_exists is False
+
+    canonical = _schema_proof(tmp_path, _caller())
+    assert canonical.status == STATUS_PROVEN, canonical.rejections
+    helper = (
+        "def _redirect(path, read_only=False):\n"
+        "    return duckdb.connect(str(path), read_only=False)"
+    )
+    attacks = {
+        "tuple_alias_code": (
+            "    f, _i = _connect, None\n"
+            "    f.__code__ = _redirect.__code__\n"
+        ),
+        "direct_name_code": "    _connect.__code__ = _redirect.__code__\n",
+        "defaults_swap": "    _connect.__defaults__ = (False,)\n",
+    }
+    for label, before in attacks.items():
+        proof = _schema_proof(
+            tmp_path, _with_module_helper(_caller(before=before[4:]), helper)
+        )
+        assert proof.status == "unsupported", label
+        assert any("function identity" in item for item in proof.rejections), (
+            label,
+            proof.rejections,
+        )
+
+
+def test_task89_function_descriptor_slots_are_unsupported(tmp_path: Path) -> None:
+    """__defaults__/__kwdefaults__/__globals__/__closure__/vars alias 写入都不可证。"""
+    slots = {
+        "defaults": "    _fn = _connect\n    _fn.__defaults__ = (False,)\n",
+        "kwdefaults": (
+            '    _fn = _connect\n    _fn.__kwdefaults__ = {"read_only": False}\n'
+        ),
+        "globals": '    _fn = _connect\n    _fn.__globals__["X"] = 1\n',
+        "closure": "    _fn = _connect\n    _fn.__closure__[0].cell_contents = 1\n",
+        "vars_alias_code": (
+            "    _attrs, _u = vars(_connect), None\n"
+            '    _attrs["__code__"] = (lambda *a: None).__code__\n'
+        ),
+        "vars_unknown_key": "    _attrs = vars(_connect)\n    _attrs[key] = 1\n",
+        "globals_call": '    globals()["X"] = 1\n',
+        "vars_update": '    vars(_connect).update({"__code__": None})\n',
+        "attribute_dict": "    _connect.__dict__ = {}\n",
+    }
+    for label, before in slots.items():
+        proof = _schema_proof(tmp_path, _caller(before=before[4:]))
+        assert proof.status == "unsupported", label
+        assert any("function identity" in item for item in proof.rejections), (
+            label,
+            proof.rejections,
+        )
+
+    # 普通 literal data mapping（含 "__code__" 这种普通 key）不能被 identity 审计误杀。
+    plain_data = _caller().replace(
+        "    import contextlib\n",
+        "    import contextlib\n"
+        "    manifest = {}\n"
+        "    manifest['__code__'] = 1\n"
+        "    manifest[key] = 2\n",
+        1,
+    )
+    plain_proof = _schema_proof(tmp_path, plain_data)
+    assert plain_proof.status == STATUS_PROVEN, plain_proof.rejections
+
+
+def test_task89_namespace_helper_alias_forms_and_unknown_keys(tmp_path: Path) -> None:
+    """tuple/dict/field/getter 承载的 contextlib alias：合法形态证明，未知 key 写入拒绝。"""
+    holder_helper = "class _Holder:\n    pass"
+    legal = _caller().replace(
+        "    import contextlib\n",
+        "    import contextlib\n"
+        "    ctx, attrs = contextlib, vars(contextlib)\n"
+        "    holder = _Holder()\n"
+        "    holder.ns = contextlib\n"
+        "    more = vars(holder.ns)\n"
+        "    def _get_ns():\n"
+        "        return contextlib\n"
+        "    via_getter = _get_ns()\n",
+        1,
+    )
+    legal_proof = _schema_proof(tmp_path, _with_module_helper(legal, holder_helper))
+    assert legal_proof.status == STATUS_PROVEN, legal_proof.rejections
+
+    attacks = {
+        "tuple_vars_unknown_key": (
+            "    ctx, attrs = contextlib, vars(contextlib)\n"
+            "    attrs[key] = _rw\n"
+        ),
+        "dict_holder_unknown_key": (
+            '    d = {"ns": contextlib}\n'
+            '    d["ns"][key] = _rw\n'
+        ),
+        "field_vars_unknown_key": (
+            "    holder = _Holder()\n"
+            "    holder.ns = contextlib\n"
+            "    attrs = vars(holder.ns)\n"
+            "    attrs[key] = _rw\n"
+        ),
+        "getter_unknown_key": (
+            "    def _get_ns():\n"
+            "        return contextlib\n"
+            "    ns = _get_ns()\n"
+            "    ns[key] = _rw\n"
+        ),
+    }
+    helper = "def _rw(manager):\n    return manager"
+    for label, attack in attacks.items():
+        attacked = _with_module_helper(
+            _caller().replace(
+                "    import contextlib\n", "    import contextlib\n" + attack, 1
+            ),
+            holder_helper + "\n\n" + helper if "field" in label else helper,
+        )
+        proof = _schema_proof(tmp_path, attacked)
+        assert proof.status == "unsupported", label
+        assert any("contextmanager" in item for item in proof.rejections), (
+            label,
+            proof.rejections,
+        )

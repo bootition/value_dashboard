@@ -1123,6 +1123,207 @@ def _scope_id_of(scope: _Scope, owner: ast.AST | None) -> str | None:
     return scope.inventory.scope_id_of(owner)
 
 
+# 运行期函数身份 = 函数对象本身（__code__/defaults/closure/globals/...）。
+# 名字仍是原 def/import 不等于行为仍是源码：这些 slot 的写/删都能把已审计
+# body 换掉。只按结构（target 路径/值来源）判定，不按函数名白名单；普通
+# literal data mapping（manifest/list/JSON metadata）的字段写不在此列。
+_FUNCTION_IDENTITY_SLOTS = frozenset(
+    {
+        "__code__",
+        "__defaults__",
+        "__kwdefaults__",
+        "__globals__",
+        "__closure__",
+        "__dict__",
+        "__wrapped__",
+        "__func__",
+        "__self__",
+        "__module__",
+        "__qualname__",
+        "__class__",
+        "cell_contents",
+    }
+)
+
+
+def _identity_path(expr: ast.expr) -> str | None:
+    """Name / Attribute / literal-key Subscript 的精确路径；动态下标返回 None。"""
+    if isinstance(expr, ast.Name):
+        return expr.id
+    if isinstance(expr, ast.Attribute):
+        base = _identity_path(expr.value)
+        return f"{base}.{expr.attr}" if base is not None else None
+    if isinstance(expr, ast.Subscript):
+        base = _identity_path(expr.value)
+        if (
+            base is not None
+            and isinstance(expr.slice, ast.Constant)
+            and isinstance(expr.slice.value, str)
+        ):
+            return f"{base}[{expr.slice.value!r}]"
+    return None
+
+
+def _identity_receiver(expr: ast.expr, aliases: set[str]) -> bool:
+    """可写 receiver 是否来自函数对象身份（函数或其 __dict__/globals 等 namespace）。"""
+    path = _identity_path(expr)
+    if path is not None and path in aliases:
+        return True
+    if isinstance(expr, ast.Attribute):
+        if expr.attr in _FUNCTION_IDENTITY_SLOTS:
+            return True
+        return _identity_receiver(expr.value, aliases)
+    if isinstance(expr, ast.Subscript):
+        return _identity_receiver(expr.value, aliases)
+    if isinstance(expr, ast.Call):
+        func = expr.func
+        if (
+            isinstance(func, ast.Name)
+            and func.id in {"vars", "globals", "locals"}
+            and expr.args
+        ):
+            return True
+        if (
+            isinstance(func, ast.Name)
+            and func.id == "getattr"
+            and len(expr.args) >= 2
+            and isinstance(expr.args[1], ast.Constant)
+            and expr.args[1].value in _FUNCTION_IDENTITY_SLOTS
+        ):
+            return True
+    return False
+
+
+def _identity_alias_closure(tree: ast.Module) -> set[str]:
+    """函数身份 namespace/函数的可写 alias（含精确 tuple 解包位置），有界不动点。"""
+    aliases: set[str] = set()
+    changed = True
+    while changed:
+        changed = False
+        for node in ast.walk(tree):
+            targets: list[ast.expr] = []
+            value: ast.expr | None = None
+            if isinstance(node, ast.Assign):
+                targets, value = list(node.targets), node.value
+            elif isinstance(node, (ast.AnnAssign, ast.NamedExpr)) and node.value is not None:
+                targets, value = [node.target], node.value
+            if value is None:
+                continue
+            pairs: list[tuple[ast.expr, ast.expr]] = []
+            if (
+                len(targets) == 1
+                and isinstance(targets[0], (ast.Tuple, ast.List))
+                and isinstance(value, (ast.Tuple, ast.List))
+                and len(targets[0].elts) == len(value.elts)
+                and not any(isinstance(item, ast.Starred) for item in targets[0].elts)
+            ):
+                pairs = list(zip(targets[0].elts, value.elts, strict=True))
+            else:
+                pairs = [(target, value) for target in targets]
+            for target, source in pairs:
+                path = _identity_path(target)
+                if path is None or path in aliases:
+                    continue
+                if _identity_receiver(source, aliases):
+                    aliases.add(path)
+                    changed = True
+    return aliases
+
+
+def _identity_target_slot(target: ast.expr) -> str | None:
+    """写/删目标自身的 identity slot（含 cell_contents 与 subscript slot receiver）。"""
+    node = target
+    while True:
+        if isinstance(node, ast.Attribute):
+            if node.attr in _FUNCTION_IDENTITY_SLOTS:
+                return node.attr
+            node = node.value
+            continue
+        if isinstance(node, ast.Subscript):
+            inner = node.value
+            if isinstance(inner, ast.Attribute) and inner.attr in _FUNCTION_IDENTITY_SLOTS:
+                return inner.attr
+            if (
+                isinstance(inner, ast.Call)
+                and isinstance(inner.func, ast.Name)
+                and inner.func.id in {"vars", "globals", "locals"}
+            ):
+                return f"{inner.func.id}()"
+            node = inner
+            continue
+        return None
+
+
+def _function_identity_pollution(scope: _Scope) -> str | None:
+    """任何函数身份 slot 写/删、未知 setattr slot 或身份 namespace mapping 写都 Unsupported。
+
+    覆盖 Name/import member/tuple/dict/field/getattr 承载的 receiver：receiver 的
+    值来源只要可能是函数对象或其 namespace，就不再相信 “名字未 rebind”。普通
+    literal data mapping（receiver_kind=literal_collection）的字段写保持安全。
+    """
+    aliases = _identity_alias_closure(scope.tree)
+    for mutation in scope.inventory.mutations():
+        if (
+            mutation.receiver_kind == "literal_collection"
+            and mutation.source_kind == "literal"
+        ):
+            continue
+        if mutation.kind == "setattr":
+            return f"setattr write may replace function identity: {mutation.target}"
+        if mutation.name in _FUNCTION_IDENTITY_SLOTS:
+            return (
+                f"function identity slot {mutation.name!r} is written/deleted: "
+                f"{mutation.target}"
+            )
+        target = mutation.node
+        if isinstance(target, ast.Subscript) and _identity_receiver(target.value, aliases):
+            return f"function identity namespace is written via mapping: {mutation.target}"
+        if (
+            isinstance(target, ast.Call)
+            and isinstance(target.func, ast.Attribute)
+            and _identity_receiver(target.func.value, aliases)
+        ):
+            return f"function identity namespace is mutated: {mutation.target}"
+    # 结构兜底：inventory 未记录的目标形态（如嵌套 subscript/attribute 链）。
+    for node in ast.walk(scope.tree):
+        targets: list[ast.expr] = []
+        if isinstance(node, ast.Assign):
+            targets = list(node.targets)
+        elif isinstance(node, (ast.AnnAssign, ast.AugAssign)):
+            targets = [node.target]
+        elif isinstance(node, ast.Delete):
+            targets = list(node.targets)
+        for target in targets:
+            slot = _identity_target_slot(target)
+            if slot is not None:
+                verb = "deleted" if isinstance(node, ast.Delete) else "written"
+                return f"function identity slot {slot!r} is {verb}: {ast.unparse(target)}"
+    return None
+
+
+def _rooted_identity_mutated(
+    scope: _Scope, name: str, owner: ast.AST | None = None
+) -> bool:
+    """name 的属性/下标 store（如 _connect.__code__=...）也污染该名字的运行期身份。"""
+    owner_scope = _scope_id_of(scope, owner)
+    for mutation in scope.inventory.mutations():
+        base = mutation.base or ""
+        if not (
+            base == name
+            or base.startswith(name + ".")
+            or base.startswith(name + "[")
+        ):
+            continue
+        if owner_scope is not None and owner_scope not in (
+            mutation.scope_id,
+            mutation.affected_scope_id,
+        ):
+            continue
+        if mutation.name in _FUNCTION_IDENTITY_SLOTS or mutation.kind == "setattr":
+            return True
+    return False
+
+
 def _name_events(
     scope: _Scope, name: str, owner: ast.AST | None = None, *, value_only: bool = True
 ) -> tuple:
@@ -1155,6 +1356,8 @@ def _name_tainted(scope: _Scope, name: str, owner: ast.AST | None = None) -> boo
     if event.kind in {"import", "import_from"} and event.import_source is None:
         return True
     if _name_mutated(scope, name, owner):
+        return True
+    if _rooted_identity_mutated(scope, name, owner):
         return True
     owner_scope = _scope_id_of(scope, owner)
     if owner_scope is not None:
@@ -1212,7 +1415,7 @@ def _module_import_event(scope: _Scope, local: str, module: str, name: str | Non
     for mutation in scope.inventory.mutations(name=local):
         if mutation.name in {None, local} and mutation.native:
             return False
-    return True
+    return not _rooted_identity_mutated(scope, local)
 
 
 def _import_patched(scope: _Scope, *locals_: str) -> bool:
@@ -6371,8 +6574,10 @@ def _module_type_namespace_write(tree: ast.Module, imports: dict[str, _Import]) 
         targets: list[ast.expr] = []
         if isinstance(node, ast.Assign):
             targets = list(node.targets)
-        elif isinstance(node, (ast.AnnAssign, ast.AugAssign, ast.Delete)):
+        elif isinstance(node, (ast.AnnAssign, ast.AugAssign)):
             targets = [node.target]
+        elif isinstance(node, ast.Delete):
+            targets = list(node.targets)
         for target in targets:
             if isinstance(target, (ast.Subscript, ast.Attribute)) and _namespace_expr(
                 target.value
@@ -6400,6 +6605,7 @@ def _tree_effect_preflight(scope: _Scope) -> list[str]:
     file-local helper 若内部仍是 unknown effect 也按 Unsupported。
     """
     module_names = {entry.module.split(".", 1)[0] for entry in scope.imports.values()}
+    rejections: list[str] = []
     if _native_patched_tree(
         scope.tree,
         scope.inventory,
@@ -6408,16 +6614,22 @@ def _tree_effect_preflight(scope: _Scope) -> list[str]:
         force_closure=True,
         cache=scope.native_cache,
     ):
-        return [
+        rejections.append(
             "tree contains unproven native effect/unknown callee (entry preflight, "
             "independent of datetime/ISO proof)"
-        ]
+        )
     if _module_type_namespace_write(scope.tree, scope.imports) or _sys_modules_mutated(scope):
-        return [
+        rejections.append(
             "tree writes a ModuleType/importlib namespace or sys.modules (entry preflight, "
             "independent of datetime/ISO proof)"
-        ]
-    return []
+        )
+    identity = _function_identity_pollution(scope)
+    if identity is not None:
+        rejections.append(
+            f"tree rewrites function identity ({identity}); runtime behavior is not the "
+            "audited source body (entry preflight, independent of datetime/ISO proof)"
+        )
+    return rejections
 
 
 _CONTAINER_MUTATORS = frozenset(
@@ -8948,58 +9160,102 @@ def _plain_store_field_literal(value: ast.expr | None) -> bool:
 
 # canonical contextmanager 的身份不仅由装饰器 import 事件决定：写/删下面这些
 # namespace/function/class slot 都能替换运行期真实 decorator，证明必须失效。
-_CONTEXTMANAGER_WRITE_SLOTS = frozenset(
-    {
-        "__dict__",
-        "__code__",
-        "__defaults__",
-        "__kwdefaults__",
-        "__globals__",
-        "__closure__",
-        "__wrapped__",
-        "__func__",
-        "__self__",
-        "__module__",
-        "__qualname__",
-    }
-)
+_CONTEXTMANAGER_WRITE_SLOTS = _FUNCTION_IDENTITY_SLOTS
 
 
-def _contextlib_namespace_source(expr: ast.expr, aliases: set[str]) -> bool:
-    """受控 namespace 值形状：alias 本身 / alias.__dict__ / vars(alias) / getattr(alias, "__dict__")。"""
+def _contextlib_path(expr: ast.expr, subst: dict[str, ast.expr] | None = None) -> str | None:
+    """精确 receiver 路径；helper 形参按实际实参替换（有界）。"""
+    if subst and isinstance(expr, ast.Name) and expr.id in subst:
+        return _contextlib_path(subst[expr.id], None)
     if isinstance(expr, ast.Name):
-        return expr.id in aliases
-    if (
-        isinstance(expr, ast.Attribute)
-        and expr.attr == "__dict__"
-        and isinstance(expr.value, ast.Name)
-    ):
-        return expr.value.id in aliases
-    if not (isinstance(expr, ast.Call) and isinstance(expr.func, ast.Name)):
+        return expr.id
+    if isinstance(expr, ast.Attribute):
+        base = _contextlib_path(expr.value, subst)
+        return f"{base}.{expr.attr}" if base is not None else None
+    if isinstance(expr, ast.Subscript):
+        base = _contextlib_path(expr.value, subst)
+        if (
+            base is not None
+            and isinstance(expr.slice, ast.Constant)
+            and isinstance(expr.slice.value, str)
+        ):
+            return f"{base}[{expr.slice.value!r}]"
+    return None
+
+
+def _contextlib_namespace_helpers(tree: ast.Module) -> dict[str, tuple[list[str], ast.expr]]:
+    """file-local getter：唯一 Return 且无其它语句的函数 -> (形参, 返回表达式)。"""
+    helpers: dict[str, tuple[list[str], ast.expr]] = {}
+    for node in ast.walk(tree):
+        if not isinstance(node, ast.FunctionDef) or node.decorator_list:
+            continue
+        if node.args.vararg or node.args.kwarg or node.args.kwonlyargs:
+            continue
+        params = [argument.arg for argument in node.args.posonlyargs + node.args.args]
+        returns = [item for item in node.body if isinstance(item, ast.Return)]
+        others = [
+            item
+            for item in node.body
+            if not isinstance(item, (ast.Return, ast.Expr))
+        ]
+        if len(returns) == 1 and not others and isinstance(returns[0].value, ast.expr):
+            helpers[node.name] = (params, returns[0].value)
+    return helpers
+
+
+def _contextlib_namespace_value(
+    expr: ast.expr,
+    aliases: set[str],
+    helpers: dict[str, tuple[list[str], ast.expr]],
+    subst: dict[str, ast.expr] | None = None,
+    depth: int = 0,
+) -> bool:
+    """表达式是否受控 contextlib namespace（module / __dict__ / vars / helper 返回）。"""
+    if depth > 4:
         return False
-    if not expr.args or expr.keywords:
-        return False
-    if expr.func.id == "vars" and len(expr.args) == 1:
-        root = expr.args[0]
-        return isinstance(root, ast.Name) and root.id in aliases
-    if expr.func.id == "getattr" and len(expr.args) == 2:
-        root, slot = expr.args
-        return (
-            isinstance(root, ast.Name)
-            and root.id in aliases
-            and isinstance(slot, ast.Constant)
-            and slot.value == "__dict__"
+    if subst and isinstance(expr, ast.Name) and expr.id in subst:
+        return _contextlib_namespace_value(expr, aliases, helpers, None, depth)
+    path = _contextlib_path(expr, subst)
+    if path is not None and path in aliases:
+        return True
+    if isinstance(expr, ast.Attribute):
+        return expr.attr == "__dict__" and _contextlib_namespace_value(
+            expr.value, aliases, helpers, subst, depth + 1
         )
-    return False
+    if not isinstance(expr, ast.Call) or expr.keywords:
+        return False
+    func = expr.func
+    if not isinstance(func, ast.Name):
+        return False
+    if func.id == "vars" and len(expr.args) == 1:
+        return _contextlib_namespace_value(
+            expr.args[0], aliases, helpers, subst, depth + 1
+        )
+    if func.id == "getattr" and len(expr.args) == 2:
+        slot = expr.args[1]
+        return (
+            isinstance(slot, ast.Constant)
+            and slot.value == "__dict__"
+            and _contextlib_namespace_value(
+                expr.args[0], aliases, helpers, subst, depth + 1
+            )
+        )
+    helper = helpers.get(func.id)
+    if helper is None or len(expr.args) != len(helper[0]):
+        return False
+    merged = dict(subst or {})
+    merged.update(zip(helper[0], expr.args, strict=True))
+    return _contextlib_namespace_value(helper[1], aliases, helpers, merged, depth + 1)
 
 
 def _contextlib_namespace_aliases(scope: _Scope, root: str) -> set[str]:
-    """root 及其受控 alias（整树唯一、非条件、非 unproven 的 Name 赋值）。
+    """root 及其受控 alias（Name / tuple 位置 / dict 字面量 / attribute field / getter）。
 
-    只接受 module alias 与 vars()/__dict__ alias 的传递闭包；不做通用 Python
-    形式证明，也不把普通 data mapping 的别名并入（避免误杀正常 dict 写）。
+    只沿 “module namespace / __dict__ / vars()/getattr() / file-local getter”
+    的值来源做有界不动点；普通 data mapping（literal dict 等）不并入，避免误杀。
     """
     aliases = {root}
+    helpers = _contextlib_namespace_helpers(scope.tree)
     changed = True
     while changed:
         changed = False
@@ -9010,20 +9266,41 @@ def _contextlib_namespace_aliases(scope: _Scope, root: str) -> set[str]:
                 targets, value = list(node.targets), node.value
             elif isinstance(node, ast.AnnAssign) and node.value is not None:
                 targets, value = [node.target], node.value
-            if value is None or not _contextlib_namespace_source(value, aliases):
+            if value is None:
                 continue
-            for target in targets:
-                if not isinstance(target, ast.Name) or target.id in aliases:
+            if (
+                len(targets) == 1
+                and isinstance(targets[0], (ast.Tuple, ast.List))
+                and isinstance(value, (ast.Tuple, ast.List))
+                and len(targets[0].elts) == len(value.elts)
+                and not any(isinstance(item, ast.Starred) for item in value.elts)
+            ):
+                pairs = list(zip(targets[0].elts, value.elts, strict=True))
+            else:
+                pairs = [(target, value) for target in targets]
+            for target, source in pairs:
+                if isinstance(source, ast.Dict):
+                    base = _contextlib_path(target)
+                    if base is None:
+                        continue
+                    for key, item in zip(source.keys, source.values, strict=True):
+                        if (
+                            isinstance(key, ast.Constant)
+                            and isinstance(key.value, str)
+                            and _contextlib_namespace_value(
+                                item, aliases, helpers
+                            )
+                        ):
+                            path = f"{base}[{key.value!r}]"
+                            if path not in aliases:
+                                aliases.add(path)
+                                changed = True
                     continue
-                events = scope.inventory.bindings(target.id, value_only=True)
-                if (
-                    len(events) == 1
-                    and not events[0].conditional
-                    and events[0].unproven is None
-                    and events[0].value_node is not None
-                    and _contextlib_namespace_source(events[0].value_node, aliases)
-                ):
-                    aliases.add(target.id)
+                path = _contextlib_path(target)
+                if path is None or path in aliases:
+                    continue
+                if _contextlib_namespace_value(source, aliases, helpers):
+                    aliases.add(path)
                     changed = True
     return aliases
 
@@ -9039,6 +9316,7 @@ def _contextlib_namespace_pollution(scope: _Scope, roots: set[str]) -> str | Non
     aliases: set[str] = set()
     for root in roots:
         aliases |= _contextlib_namespace_aliases(scope, root)
+    helpers = _contextlib_namespace_helpers(scope.tree)
     slots = set(aliases)
     for alias in aliases:
         slots |= {
@@ -9065,6 +9343,18 @@ def _contextlib_namespace_pollution(scope: _Scope, roots: set[str]) -> str | Non
         controlled = rooted(mutation.base)
         if not controlled and mutation.receiver_kind in {"import_module", "native_namespace"}:
             controlled = (mutation.source_kind or "").split(".")[0] == "contextlib"
+        if not controlled and mutation.name is None:
+            # 未知 key 经 dict/attribute 字面路径承载的 namespace alias（base 已失去
+            # source provenance）也按 source expression 的真实结构判定。
+            target = mutation.node
+            controlled = (
+                isinstance(target, ast.Subscript)
+                and _contextlib_namespace_value(target.value, aliases, helpers)
+            ) or (
+                isinstance(target, ast.Call)
+                and isinstance(target.func, ast.Attribute)
+                and _contextlib_namespace_value(target.func.value, aliases, helpers)
+            )
         if not controlled:
             continue
         # 2) 未知 key（setattr/动态下标/update payload）可能命中 contextmanager。
