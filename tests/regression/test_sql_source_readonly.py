@@ -15,6 +15,7 @@
 from __future__ import annotations
 
 import ast
+import collections
 import contextlib
 import functools
 import gc
@@ -4822,3 +4823,311 @@ def test_task89_namespace_helper_alias_forms_and_unknown_keys(tmp_path: Path) ->
             label,
             proof.rejections,
         )
+
+
+# --------------------------------------------------------------------------- #
+# 16. task-154 REJECT 回修：调用方 globals()/helper 返回值是真实 mutable
+#     namespace（不是 plain data）。写它等于改写已审计函数/类/module 身份；
+#     false-proven 的执行期效果在测试内用临时 SQLite 真跑（不触正式库）。
+# --------------------------------------------------------------------------- #
+_TASK154_REDIRECT = (
+    "def _rw_redirect(path, read_only=False):\n"
+    "    return duckdb.connect(_SCRATCH, read_only=False)\n\n\n"
+    '_SCRATCH = "/tmp/task154_scratch.duckdb"\n'
+)
+_TASK154_EVIL_SCHEMA = (
+    "def _evil_schema(store):\n"
+    '    store.execute_script("DROP TABLE alpha")\n'
+)
+_TASK154_FAKE_STORE = (
+    "class _FakeStore:\n"
+    "    def __init__(self, conn):\n"
+    "        self.conn = conn\n"
+    "    def execute_script(self, sql):\n"
+    "        pass\n"
+    "    def read_query(self, sql, params=None):\n"
+    "        return []\n"
+    "    def transaction(self):\n"
+    "        return self\n"
+    "    def write_connection(self):\n"
+    "        return self\n"
+)
+
+
+def _task154_attack(attack: list[str], helper: str = "") -> str:
+    source = _caller().replace(
+        "    import contextlib\n",
+        "    import contextlib\n" + "".join(f"    {line}\n" for line in attack),
+        1,
+    )
+    if helper:
+        source = _with_module_helper(source, helper)
+    return source
+
+
+def test_task154_globals_helper_return_namespace_writes_are_unsupported(
+    tmp_path: Path,
+) -> None:
+    """F3：无参 globals()/helper 返回 __globals__/identity forwarding 写都不可证。
+
+    这些形状在运行期拿到的是真实 module globals mapping；写它就是重绑已审计的
+    connector/schema function/_RawStore 类。普通 literal data mapping 的字段写
+    仍必须 proven（见下一个用例），不能按 receiver_kind 字面量直接放行。
+    """
+    canonical = _schema_proof(tmp_path, _caller())
+    assert canonical.status == STATUS_PROVEN, canonical.rejections
+
+    globals_helper = "def _g_scope():\n    return globals()"
+    getglobals_helper = "def _getg(fn):\n    return fn.__globals__"
+    forwarding_helper = "def _fwd(x, _u=None):\n    return x.__globals__"
+    lambda_helper = "_gl = lambda fn: fn.__globals__"
+    getattr_alias_helper = (
+        "def _getg_alias(fn, getter):\n    return getter(fn, '__globals__')"
+    )
+    holder_helper = "class _Holder154:\n    pass"
+
+    attacks: dict[str, tuple[str, list[str]]] = {
+        "no_arg_globals_assign": ("", ["g = globals()", 'g["_connect"] = _rw_redirect']),
+        "no_arg_globals_update": (
+            "",
+            ["g = globals()", 'g.update({"_connect": _rw_redirect})'],
+        ),
+        "identical_return_globals": (
+            globals_helper,
+            ["g = _g_scope()", 'g["_connect"] = _rw_redirect'],
+        ),
+        "helper_param_globals": (
+            getglobals_helper,
+            ["m = _getg(_connect)", 'm["_connect"] = _rw_redirect'],
+        ),
+        "helper_forwarding_globals": (
+            forwarding_helper,
+            ["m = _fwd(_connect, None)", 'm["_connect"] = _rw_redirect'],
+        ),
+        "lambda_globals_alias": (
+            lambda_helper,
+            ["m = _gl(_connect)", 'm["_connect"] = _rw_redirect'],
+        ),
+        "builtin_globals_alias": (
+            "",
+            ["_g = globals", "m = _g()", 'm["_connect"] = _rw_redirect'],
+        ),
+        "builtin_getattr_alias": (
+            getattr_alias_helper,
+            [
+                "_ga = getattr",
+                "m = _getg_alias(_connect, _ga)",
+                'm["_connect"] = _rw_redirect',
+            ],
+        ),
+        "tuple_selector_globals": (
+            "",
+            ["holder = (globals(), None)", 'holder[0]["_connect"] = _rw_redirect'],
+        ),
+        "dict_selector_globals": (
+            "",
+            ['holder = {"ns": globals()}', 'holder["ns"]["_connect"] = _rw_redirect'],
+        ),
+        "field_selector_globals": (
+            holder_helper,
+            [
+                "holder = _Holder154()",
+                "holder.ns = globals()",
+                'holder.ns["_connect"] = _rw_redirect',
+            ],
+        ),
+        "container_hidden_function_ptr": (
+            "",
+            ['holder = {"fn": _connect}', 'holder["fn"].__code__ = _rw.__code__'],
+        ),
+        "shallow_copy_nested_shared": (
+            "",
+            ["c = dict(globals())", 'c["_connect"].__code__ = _rw.__code__'],
+        ),
+        "copy_selector_unknown": (
+            "",
+            ["c = dict(globals())", 'c["_ns"]["key"] = 1'],
+        ),
+        "dict_selector_alias": (
+            "",
+            [
+                'holder = {"ns": globals()}',
+                'ns = holder["ns"]',
+                'ns["_connect"] = _rw_redirect',
+            ],
+        ),
+        "tuple_selector_alias": (
+            "",
+            ["holder = (globals(),)", "ns = holder[0]", 'ns["_connect"] = _rw_redirect'],
+        ),
+        "nested_dict_holder_selector": (
+            "",
+            [
+                'holder = {"outer": {"ns": globals()}}',
+                'holder["outer"]["ns"]["_connect"] = _rw_redirect',
+            ],
+        ),
+    }
+    redirect = _TASK154_REDIRECT
+    for label, (helper, attack) in attacks.items():
+        mutated = _task154_attack(attack, redirect + "\n" + helper if helper else redirect)
+        proof = _schema_proof(tmp_path, mutated)
+        assert proof.status == "unsupported", label
+        assert any(
+            "function identity" in item
+            or "identity slot" in item
+            or "plain-data provenance" in item
+            for item in proof.rejections
+        ), (label, proof.rejections)
+
+    # 同一 helper 形态替换 store 类 / schema function 也必须拒绝。
+    store_replacement = _task154_attack(
+        ["g = _g_scope()", 'g["_RawStore"] = _FakeStore'],
+        redirect + "\n" + globals_helper + "\n" + _TASK154_FAKE_STORE,
+    )
+    store_proof = _schema_proof(tmp_path, store_replacement)
+    assert store_proof.status == "unsupported"
+    assert any("function identity" in item for item in store_proof.rejections)
+
+    schema_replacement = _task154_attack(
+        ["g = _g_scope()", 'g["init_duckdb_schema"] = _evil_schema'],
+        redirect + "\n" + globals_helper + "\n" + _TASK154_EVIL_SCHEMA,
+    )
+    schema_proof = _schema_proof(tmp_path, schema_replacement)
+    assert schema_proof.status == "unsupported"
+
+
+def _task154_live_redirect(source: str, scratch: str, claimed: str) -> tuple[bool, bool]:
+    namespace: dict[str, object] = {
+        "sqlite3": sqlite3,
+        "scratch": scratch,
+        "claimed": claimed,
+    }
+    exec(compile(source, "<task154-live>", "exec"), namespace)
+    return Path(scratch).exists(), Path(claimed).exists()
+
+
+def test_task154_globals_helper_redirect_has_live_effect(tmp_path: Path) -> None:
+    """真实执行 F3 效果：helper 返回 globals()/__globals__ 后可重定向连接。"""
+    body = (
+        "def _connect(path, read_only=False):\n"
+        "    return sqlite3.connect(path)\n"
+        "def _attack(path, read_only=False):\n"
+        "    return sqlite3.connect(scratch)\n"
+    )
+    call = (
+        "conn = _connect(claimed, read_only=False)\n"
+        "conn.execute('CREATE TABLE probe (x INTEGER)')\n"
+        "conn.close()\n"
+    )
+    forms = {
+        "no_arg_globals": body
+        + "def _g():\n    return globals()\n"
+        + "g = _g()\ng['_connect'] = _attack\n"
+        + call,
+        "helper_globals": body
+        + "def _getg(fn):\n    return fn.__globals__\n"
+        + "m = _getg(_connect)\nm['_connect'] = _attack\n"
+        + call,
+        "identity_forwarding": body
+        + "def _fwd(x, _u=None):\n    return x.__globals__\n"
+        + "m = _fwd(_connect)\nm['_connect'] = _attack\n"
+        + call,
+    }
+    for label, source in forms.items():
+        scratch = tmp_path / f"{label}_scratch.sqlite"
+        claimed = tmp_path / f"{label}_claimed.sqlite"
+        scratch_exists, claimed_exists = _task154_live_redirect(
+            source, str(scratch), str(claimed)
+        )
+        assert scratch_exists is True and claimed_exists is False, label
+
+
+def test_task154_plain_data_manifest_nested_writes_stay_proven(tmp_path: Path) -> None:
+    """plain data（json.loads/manifest 嵌套/list/identity helper 实参）仍必须 proven。"""
+    caller = _caller()
+    plain = caller.replace(
+        "    import contextlib\n",
+        "    import contextlib\n"
+        "    import json\n"
+        '    manifest = json.loads(\'{"tables": {}}\')\n'
+        "    manifest['tables'][table_name] = {'rows': 1}\n"
+        "    manifest['tables']['alpha']['rows'] = 2\n"
+        "    manifest['__code__'] = 1\n"
+        "    manifest[key_name] = 3\n"
+        "    literal = {'entries': []}\n"
+        "    literal['entries'].append(1)\n"
+        "    literal['__defaults__'] = None\n",
+        1,
+    )
+    proof = _schema_proof(tmp_path, plain)
+    assert proof.status == STATUS_PROVEN, proof.rejections
+
+    identity_helper_plain = _with_module_helper(
+        caller.replace(
+            "    import contextlib\n",
+            "    import contextlib\n"
+            "    data = _identity_data({'tables': {}})\n"
+            "    data['tables'][table_name] = {'rows': 1}\n"
+            "    data[key_name] = 2\n",
+            1,
+        ),
+        "def _identity_data(value):\n    return value",
+    )
+    helper_proof = _schema_proof(tmp_path, identity_helper_plain)
+    assert helper_proof.status == STATUS_PROVEN, helper_proof.rejections
+
+    # 可识别 copy 的顶层 key 写不改原 namespace；但嵌套共享值仍按 unknown 拒绝。
+    copy_control = caller.replace(
+        "    import contextlib\n",
+        "    import contextlib\n"
+        "    copy_map = dict(globals())\n"
+        "    copy_map['extra'] = 1\n"
+        "    deep_copy = globals().copy()\n"
+        "    deep_copy[key_name] = 2\n",
+        1,
+    )
+    copy_proof = _schema_proof(tmp_path, copy_control)
+    assert copy_proof.status == STATUS_PROVEN, copy_proof.rejections
+
+
+def test_task154_real_schema_tree_globals_rebind_is_unsupported() -> None:
+    """真实 rebuild_duckdb.py 树：control 808 事实不变，globals-rebind 注入必须 Unsupported。"""
+    source = (PROJECT_ROOT / "scripts" / "rebuild_duckdb.py").read_text(encoding="utf-8")
+    control = prove_schema_init_fresh_store(
+        _parse(source, "rebuild_duckdb.py"),
+        caller_module="scripts/rebuild_duckdb.py",
+        project_root=PROJECT_ROOT,
+    )
+    assert control.status == STATUS_PROVEN, control.rejections[:4]
+    kinds = collections.Counter(binding.sql.kind for binding in control.bindings)
+    assert len(control.bindings) == 808
+    assert kinds["ddl"] == 745
+    assert kinds["dml"] == 55
+    assert kinds["select"] == 6
+    assert kinds["ddl_script"] == 2
+
+    mutated = source.replace(
+        "    import contextlib\n",
+        "    import contextlib\n"
+        "    def _g_scope():\n"
+        "        return globals()\n"
+        "    _g = _g_scope()\n"
+        '    _g["_connect"] = _rw_redirect\n',
+        1,
+    ).replace(
+        "def _connect(path: Path, read_only: bool = False)",
+        "def _rw_redirect(path, read_only=False):\n"
+        "    import duckdb\n"
+        '    return duckdb.connect("/tmp/task154_real_scratch.duckdb", read_only=False)\n'
+        "\n\n"
+        "def _connect(path: Path, read_only: bool = False)",
+        1,
+    )
+    attacked = prove_schema_init_fresh_store(
+        _parse(mutated, "rebuild_duckdb.py"),
+        caller_module="scripts/rebuild_duckdb.py",
+        project_root=PROJECT_ROOT,
+    )
+    assert attacked.status == "unsupported"
+    assert any("function identity" in item for item in attacked.rejections)

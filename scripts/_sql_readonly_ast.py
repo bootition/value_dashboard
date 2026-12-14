@@ -1254,36 +1254,776 @@ def _identity_target_slot(target: ast.expr) -> str | None:
         return None
 
 
+# --------------------------------------------------------------------------- #
+# task-154 回修：函数/模块身份 namespace 的有界值来源
+#   - plain data：literal dict/list/tuple/set、canonical json.loads raw data、
+#     构造/selector/identity-forwarding helper 实参归因后的可证数据；
+#   - identity：globals()/locals()/vars()/getattr(slot)/__globals__/__dict__、
+#     函数/类/import 对象本身、它们的 alias、tuple/dict/field/selector 承载、
+#     file-local helper/lambda 的实际实参归因返回值；
+#   - 其它 = unknown（调用方必须 fail closed）。
+# 只沿 AST 结构与 BindingInventory 事实求值，不按函数名/表达式 kwargs 白名单。
+# --------------------------------------------------------------------------- #
+_PROVENANCE_BUDGET = 32
+_COPY_CONSTRUCTOR_NAMES = frozenset({"dict", "list", "set", "tuple", "frozenset"})
+_NAMESPACE_BUILTIN_KINDS = frozenset({"globals", "locals", "vars", "getattr"})
+_PURE_BUILTIN_CALLS = frozenset(
+    {
+        "sorted",
+        "reversed",
+        "enumerate",
+        "zip",
+        "range",
+        "str",
+        "int",
+        "float",
+        "len",
+        "sum",
+        "max",
+        "min",
+        "abs",
+        "round",
+    }
+)
+
+
+@dataclass
+class _ProvenanceContext:
+    tree: ast.Module
+    imports: dict[str, _Import]
+    functions: dict[str, ast.FunctionDef | ast.AsyncFunctionDef]
+    classes: dict[str, ast.ClassDef]
+    consts: dict[str, object]
+    helpers: dict[str, ast.FunctionDef | ast.AsyncFunctionDef | ast.Lambda | None]
+    lambdas: dict[str, ast.Lambda | None]
+    builtin_kinds: dict[str, str]
+    json_modules: set[str]
+    json_loaders: set[str]
+    identity_names: set[str]
+    identity_paths: set[str] = field(default_factory=set)
+    plain_paths: set[str] = field(default_factory=set)
+    copy_paths: set[str] = field(default_factory=set)
+
+
+def _provenance_own_nodes(root: ast.AST):
+    """该函数/lambda 自身作用域的节点（不下降嵌套 def/class/lambda）。"""
+    stack: list[ast.AST] = [root]
+    while stack:
+        node = stack.pop()
+        yield node
+        for child in ast.iter_child_nodes(node):
+            if isinstance(
+                child, (ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef, ast.Lambda)
+            ):
+                continue
+            stack.append(child)
+
+
+def _provenance_callables(
+    tree: ast.Module,
+) -> tuple[
+    dict[str, ast.FunctionDef | ast.AsyncFunctionDef | ast.Lambda | None],
+    dict[str, ast.Lambda | None],
+]:
+    helpers: dict[str, ast.FunctionDef | ast.AsyncFunctionDef | ast.Lambda | None] = {}
+    for node in ast.walk(tree):
+        if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef)):
+            helpers[node.name] = None if node.name in helpers else node
+    lambdas: dict[str, ast.Lambda | None] = {}
+    for node in ast.walk(tree):
+        if not isinstance(node, ast.Assign):
+            continue
+        for target in node.targets:
+            if isinstance(target, ast.Name) and isinstance(node.value, ast.Lambda):
+                lambdas[target.id] = None if target.id in lambdas else node.value
+    return helpers, lambdas
+
+
+def _provenance_builtin_kinds(
+    tree: ast.Module, imports: dict[str, _Import]
+) -> dict[str, str]:
+    """namespace builtin（globals/locals/vars/getattr）的名字 alias（literal import / Name 链）。"""
+    kinds: dict[str, str] = {}
+    defined = {
+        node.name
+        for node in ast.walk(tree)
+        if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef))
+    }
+    for name in _NAMESPACE_BUILTIN_KINDS:
+        entry = imports.get(name)
+        if name in defined:
+            continue
+        if entry is not None and not (entry.module == "builtins" and entry.name == name):
+            continue
+        kinds[name] = name
+    builtins_refs = {
+        local
+        for local, entry in imports.items()
+        if entry.module == "builtins" and entry.name is None
+    }
+    budget = _PROVENANCE_BUDGET
+    changed = True
+    while changed and budget:
+        budget -= 1
+        changed = False
+        for node in ast.walk(tree):
+            targets: list[ast.expr] = []
+            value: ast.expr | None = None
+            if isinstance(node, ast.Assign):
+                targets, value = list(node.targets), node.value
+            elif isinstance(node, (ast.AnnAssign, ast.NamedExpr)) and node.value is not None:
+                targets, value = [node.target], node.value
+            if value is None:
+                continue
+            kind: str | None = None
+            if isinstance(value, ast.Name) and value.id in kinds:
+                kind = kinds[value.id]
+            elif (
+                isinstance(value, ast.Attribute)
+                and value.attr in _NAMESPACE_BUILTIN_KINDS
+                and isinstance(value.value, ast.Name)
+                and (value.value.id in builtins_refs or value.value.id in kinds)
+            ):
+                kind = value.attr
+            if kind is None:
+                continue
+            for target in targets:
+                if isinstance(target, ast.Name) and target.id not in kinds:
+                    kinds[target.id] = kind
+                    changed = True
+    return kinds
+
+
+def _provenance_context(scope: _Scope) -> _ProvenanceContext:
+    helpers, lambdas = _provenance_callables(scope.tree)
+    json_modules: set[str] = set()
+    json_loaders: set[str] = set()
+    for local, entry in scope.imports.items():
+        if entry.module != "json" or entry.name not in (None, "loads", "load"):
+            continue
+        imported_name = entry.name if entry.name is not None else "json"
+        if not _module_import_event(scope, local, "json", imported_name):
+            continue
+        if entry.name is None:
+            json_modules.add(local)
+        else:
+            json_loaders.add(local)
+    return _ProvenanceContext(
+        tree=scope.tree,
+        imports=scope.imports,
+        functions=dict(scope.functions),
+        classes=dict(scope.classes),
+        consts=dict(scope.consts),
+        helpers=helpers,
+        lambdas=lambdas,
+        builtin_kinds=_provenance_builtin_kinds(scope.tree, scope.imports),
+        json_modules=json_modules,
+        json_loaders=json_loaders,
+        identity_names=set(scope.functions) | set(scope.classes) | set(scope.imports),
+    )
+
+
+def _provenance_helper_env(
+    helper: ast.FunctionDef | ast.AsyncFunctionDef,
+    call: ast.Call,
+    *,
+    skip_first: bool = False,
+) -> tuple[dict[str, ast.expr | None], list[ast.Return]] | None:
+    """file-local helper 的形参 -> 实际实参 source + 本地单值赋值环境。"""
+    if helper.args.vararg is not None or helper.args.kwarg is not None:
+        return None
+    mapping = _call_argument_bindings(helper, call, skip_first=skip_first)
+    if mapping is None:
+        return None
+    params = [argument.arg for argument in helper.args.posonlyargs + helper.args.args]
+    if skip_first:
+        params = params[1:]
+    params += [argument.arg for argument in helper.args.kwonlyargs]
+    env: dict[str, ast.expr | None] = {name: mapping.get(name) for name in params}
+    if any(value is None for value in env.values()):
+        return None
+    assignments: dict[str, list[ast.expr]] = {}
+    for node in _provenance_own_nodes(helper):
+        if isinstance(node, ast.Assign):
+            targets, value = list(node.targets), node.value
+        elif isinstance(node, (ast.AnnAssign, ast.NamedExpr)) and node.value is not None:
+            targets, value = [node.target], node.value
+        else:
+            continue
+        for target in targets:
+            if isinstance(target, ast.Name):
+                assignments.setdefault(target.id, []).append(value)
+    for name, values in assignments.items():
+        # body 内重绑：唯一赋值就是该名字的值来源，多次赋值即 lost provenance。
+        env[name] = values[0] if len(values) == 1 else None
+    returns = [node for node in _provenance_own_nodes(helper) if isinstance(node, ast.Return)]
+    if not returns:
+        return None
+    return env, returns
+
+
+def _provenance_helper_identity(
+    helper: ast.FunctionDef | ast.AsyncFunctionDef | ast.Lambda,
+    call: ast.Call,
+    ctx: _ProvenanceContext,
+    depth: int,
+) -> bool:
+    if depth > 6:
+        return True
+    if isinstance(helper, ast.Lambda):
+        mapping = _call_argument_bindings(helper, call)
+        if mapping is None:
+            return True
+        return _provenance_identity(helper.body, ctx, mapping, depth + 1)
+    bound = _provenance_helper_env(helper, call)
+    if bound is None:
+        return True
+    env, returns = bound
+    return any(
+        _provenance_identity(item.value, ctx, env, depth + 1)
+        for item in returns
+        if item.value is not None
+    )
+
+
+def _provenance_helper_plain(
+    helper: ast.FunctionDef | ast.AsyncFunctionDef | ast.Lambda,
+    call: ast.Call,
+    ctx: _ProvenanceContext,
+    depth: int,
+) -> bool:
+    if depth > 6:
+        return False
+    if isinstance(helper, ast.Lambda):
+        mapping = _call_argument_bindings(helper, call)
+        if mapping is None:
+            return False
+        return _provenance_plain(helper.body, ctx, mapping, depth + 1)
+    bound = _provenance_helper_env(helper, call)
+    if bound is None:
+        return False
+    env, returns = bound
+    return all(
+        _provenance_plain(item.value, ctx, env, depth + 1)
+        for item in returns
+        if item.value is not None
+    )
+
+
+def _provenance_copy(
+    expr: ast.expr | None,
+    ctx: _ProvenanceContext,
+    env: dict[str, ast.expr | None] | None = None,
+    depth: int = 0,
+) -> bool:
+    """表达式是否是一个可识别的 copy（顶层写不改原 namespace，嵌套值仍共享）。
+
+    只认结构明确的 copy：dict(ns)/list(ns)/...、ns.copy()、{**ns}。copy 的
+    顶层 key 写是安全的；通过 selector 取出的值来源未知，仍按 unknown 处理
+    （不能借 copy 语法洗白共享嵌套对象）。
+    """
+    if expr is None or depth > 6:
+        return False
+    if isinstance(expr, ast.Name):
+        if env is not None and expr.id in env:
+            actual = env[expr.id]
+            return False if actual is None else _provenance_copy(actual, ctx, env, depth + 1)
+        return expr.id in ctx.copy_paths
+    if isinstance(expr, ast.Attribute):
+        path = _identity_path(expr)
+        return bool(path is not None and path in ctx.copy_paths)
+    if isinstance(expr, ast.Subscript):
+        path = _identity_path(expr)
+        return bool(path is not None and path in ctx.copy_paths)
+    if isinstance(expr, ast.Call):
+        func = expr.func
+        if isinstance(func, ast.Name) and func.id in _COPY_CONSTRUCTOR_NAMES and expr.args:
+            return any(
+                _provenance_identity(argument, ctx, env, depth + 1)
+                for argument in expr.args
+            )
+        if isinstance(func, ast.Attribute) and func.attr == "copy":
+            return _provenance_identity(func.value, ctx, env, depth + 1)
+        return False
+    if isinstance(expr, ast.Dict):
+        return any(
+            key is None
+            and value is not None
+            and _provenance_identity(value, ctx, env, depth + 1)
+            for key, value in zip(expr.keys, expr.values, strict=True)
+        )
+    return False
+
+
+def _provenance_identity(
+    expr: ast.expr | None,
+    ctx: _ProvenanceContext,
+    env: dict[str, ast.expr | None] | None = None,
+    depth: int = 0,
+) -> bool:
+    """表达式是否可能求值为函数/类/module namespace 或它的 mutable mapping。"""
+    if expr is None:
+        return False
+    if depth > 6:
+        return True
+    if isinstance(expr, ast.Name):
+        if env is not None and expr.id in env:
+            actual = env[expr.id]
+            return True if actual is None else _provenance_identity(actual, ctx, env, depth + 1)
+        return expr.id in ctx.identity_paths or expr.id in ctx.identity_names
+    if isinstance(expr, ast.Attribute):
+        if expr.attr in _FUNCTION_IDENTITY_SLOTS:
+            return True
+        path = _identity_path(expr)
+        # 不沿任意 Attribute 递归：sys.path / os.environ 这类 module 成员的
+        # 普通对象写不是函数身份改写；命名空间值的来源已在 assignment 路径里跟踪。
+        return bool(path is not None and path in ctx.identity_paths)
+    if isinstance(expr, ast.Subscript):
+        path = _identity_path(expr)
+        if path is not None and path in ctx.identity_paths:
+            return True
+        return _provenance_identity(expr.value, ctx, env, depth + 1)
+    if isinstance(expr, ast.Call):
+        func = expr.func
+        if isinstance(func, ast.Name):
+            kind = ctx.builtin_kinds.get(func.id)
+            if kind in {"globals", "locals"} and not expr.args and not expr.keywords:
+                return True
+            if kind == "vars":
+                return True
+            if kind == "getattr":
+                return _provenance_getattr_identity(expr, ctx, env, depth)
+            if func.id in ctx.helpers:
+                helper = ctx.helpers[func.id]
+                return True if helper is None else _provenance_helper_identity(
+                    helper, expr, ctx, depth + 1
+                )
+            if func.id in ctx.lambdas:
+                helper = ctx.lambdas[func.id]
+                return True if helper is None else _provenance_helper_identity(
+                    helper, expr, ctx, depth + 1
+                )
+            return False
+        if isinstance(func, ast.Attribute):
+            # namespace 上的 mapping selector（.get/.setdefault/...）仍返回同一
+            # namespace 的值；.copy() 是显式 copy，不并入 identity。其它方法
+            # （如 hashlib.sha256()）返回普通对象，不自动算身份 namespace。
+            if func.attr in {"get", "setdefault", "pop", "items", "values", "keys"}:
+                return _provenance_identity(func.value, ctx, env, depth + 1)
+            return False
+        return False
+    if isinstance(expr, (ast.List, ast.Tuple, ast.Set)):
+        return any(_provenance_identity(item, ctx, env, depth + 1) for item in expr.elts)
+    if isinstance(expr, ast.Dict):
+        return any(
+            value is not None and _provenance_identity(value, ctx, env, depth + 1)
+            for value in expr.values
+        )
+    if isinstance(expr, ast.Starred):
+        return _provenance_identity(expr.value, ctx, env, depth + 1)
+    if isinstance(expr, ast.IfExp):
+        return _provenance_identity(expr.body, ctx, env, depth + 1) or _provenance_identity(
+            expr.orelse, ctx, env, depth + 1
+        )
+    if isinstance(expr, ast.BoolOp):
+        return any(
+            _provenance_identity(value, ctx, env, depth + 1) for value in expr.values
+        )
+    return False
+
+
+def _provenance_getattr_identity(
+    call: ast.Call,
+    ctx: _ProvenanceContext,
+    env: dict[str, ast.expr | None] | None,
+    depth: int,
+) -> bool:
+    if len(call.args) < 2:
+        return False
+    slot = call.args[1]
+    if isinstance(slot, ast.Constant) and isinstance(slot.value, str):
+        if slot.value in _FUNCTION_IDENTITY_SLOTS:
+            return True
+        return _provenance_identity(call.args[0], ctx, env, depth + 1)
+    # 动态 slot：只有 base 本身可能是身份对象/namespace 时才锁定为 identity。
+    return _provenance_identity(call.args[0], ctx, env, depth + 1)
+
+
+def _provenance_plain(
+    expr: ast.expr | None,
+    ctx: _ProvenanceContext,
+    env: dict[str, ast.expr | None] | None = None,
+    depth: int = 0,
+) -> bool:
+    """表达式是否可证为 plain data（不含任何函数/模块身份 namespace）。"""
+    if expr is None:
+        return False
+    if depth > 6:
+        return False
+    if isinstance(expr, ast.Constant):
+        return True
+    if isinstance(expr, ast.Name):
+        if env is not None and expr.id in env:
+            actual = env[expr.id]
+            return False if actual is None else _provenance_plain(actual, ctx, env, depth + 1)
+        if expr.id in ctx.identity_paths or expr.id in ctx.identity_names:
+            return False
+        if expr.id in ctx.plain_paths:
+            return True
+        return expr.id in ctx.consts
+    if isinstance(expr, ast.Attribute):
+        path = _identity_path(expr)
+        return bool(path is not None and path in ctx.plain_paths)
+    if isinstance(expr, ast.Subscript):
+        path = _identity_path(expr)
+        if path is not None:
+            if path in ctx.identity_paths:
+                return False
+            if path in ctx.plain_paths:
+                return True
+        return _provenance_plain(expr.value, ctx, env, depth + 1)
+    if isinstance(expr, ast.Call):
+        func = expr.func
+        if isinstance(func, ast.Name):
+            if func.id in ctx.json_loaders:
+                return True
+            if func.id in ctx.helpers:
+                helper = ctx.helpers[func.id]
+                return False if helper is None else _provenance_helper_plain(
+                    helper, expr, ctx, depth + 1
+                )
+            if func.id in ctx.lambdas:
+                helper = ctx.lambdas[func.id]
+                return False if helper is None else _provenance_helper_plain(
+                    helper, expr, ctx, depth + 1
+                )
+            if func.id in _COPY_CONSTRUCTOR_NAMES:
+                if any(
+                    not _provenance_plain(argument, ctx, env, depth + 1)
+                    for argument in expr.args
+                ):
+                    return False
+                return all(
+                    keyword.arg is not None
+                    and _provenance_plain(keyword.value, ctx, env, depth + 1)
+                    for keyword in expr.keywords
+                )
+            if func.id in _PURE_BUILTIN_CALLS:
+                return all(
+                    _provenance_plain(argument, ctx, env, depth + 1)
+                    for argument in expr.args
+                )
+            return False
+        if isinstance(func, ast.Attribute):
+            if (
+                func.attr in {"loads", "load"}
+                and isinstance(func.value, ast.Name)
+                and func.value.id in ctx.json_modules
+            ):
+                return True
+            # plain data 上的 selector/method 结果仍是数据（不改变 receiver 身份）。
+            return _provenance_plain(func.value, ctx, env, depth + 1)
+        return False
+    if isinstance(expr, (ast.List, ast.Tuple, ast.Set)):
+        return all(_provenance_plain(item, ctx, env, depth + 1) for item in expr.elts)
+    if isinstance(expr, ast.Dict):
+        return all(
+            value is None or _provenance_plain(value, ctx, env, depth + 1)
+            for value in expr.values
+        )
+    if isinstance(expr, ast.Starred):
+        return _provenance_plain(expr.value, ctx, env, depth + 1)
+    if isinstance(expr, ast.IfExp):
+        return _provenance_plain(expr.body, ctx, env, depth + 1) and _provenance_plain(
+            expr.orelse, ctx, env, depth + 1
+        )
+    if isinstance(expr, ast.BoolOp):
+        return all(
+            _provenance_plain(value, ctx, env, depth + 1) for value in expr.values
+        )
+    if isinstance(expr, (ast.BinOp, ast.UnaryOp, ast.Compare)):
+        return all(
+            _provenance_plain(child, ctx, env, depth + 1)
+            for child in ast.iter_child_nodes(expr)
+            if isinstance(child, ast.expr)
+        )
+    if isinstance(expr, (ast.DictComp, ast.ListComp, ast.SetComp, ast.GeneratorExp)):
+        return all(
+            _provenance_plain(generator.iter, ctx, env, depth + 1)
+            for generator in expr.generators
+        )
+    return False
+
+
+def _provenance_pairs(node: ast.AST) -> list[tuple[ast.expr, ast.expr]]:
+    targets: list[ast.expr] = []
+    value: ast.expr | None = None
+    if isinstance(node, ast.Assign):
+        targets, value = list(node.targets), node.value
+    elif isinstance(node, (ast.AnnAssign, ast.NamedExpr)) and node.value is not None:
+        targets, value = [node.target], node.value
+    if value is None:
+        return []
+    if (
+        len(targets) == 1
+        and isinstance(targets[0], (ast.Tuple, ast.List))
+        and isinstance(value, (ast.Tuple, ast.List))
+        and len(targets[0].elts) == len(value.elts)
+        and not any(isinstance(item, ast.Starred) for item in targets[0].elts)
+        and not any(isinstance(item, ast.Starred) for item in value.elts)
+    ):
+        return list(zip(targets[0].elts, value.elts, strict=True))
+    return [(target, value) for target in targets]
+
+
+def _provenance_container_paths(
+    ctx: _ProvenanceContext, base: str, node: ast.expr
+) -> None:
+    """容器字面量元素的可写 selector 路径来源（identity 优先，plain 次之）。"""
+    if isinstance(node, ast.Dict):
+        for key, value in zip(node.keys, node.values, strict=True):
+            if value is None or not (
+                isinstance(key, ast.Constant) and isinstance(key.value, (str, int))
+            ):
+                continue
+            path = f"{base}[{key.value!r}]"
+            if _provenance_identity(value, ctx):
+                ctx.identity_paths.add(path)
+            elif _provenance_plain(value, ctx):
+                ctx.plain_paths.add(path)
+    elif isinstance(node, (ast.List, ast.Tuple, ast.Set)):
+        for index, value in enumerate(node.elts):
+            if isinstance(value, ast.Starred):
+                continue
+            path = f"{base}[{index}]"
+            if _provenance_identity(value, ctx):
+                ctx.identity_paths.add(path)
+            elif _provenance_plain(value, ctx):
+                ctx.plain_paths.add(path)
+
+
+def _provenance_sets(scope: _Scope) -> tuple[_ProvenanceContext, set[str], set[str]]:
+    """有界不动点：identity 路径集合先收敛，plain data 路径集合再收敛。"""
+    ctx = _provenance_context(scope)
+    tree = scope.tree
+    budget = _PROVENANCE_BUDGET
+    changed = True
+    while changed and budget:
+        budget -= 1
+        changed = False
+        for node in ast.walk(tree):
+            for target, source in _provenance_pairs(node):
+                path = _identity_path(target)
+                if path is None or path in ctx.identity_paths:
+                    continue
+                if isinstance(source, ast.Dict):
+                    _provenance_container_paths(ctx, path, source)
+                if isinstance(source, (ast.List, ast.Tuple, ast.Set)):
+                    _provenance_container_paths(ctx, path, source)
+                if _provenance_copy(source, ctx):
+                    ctx.copy_paths.add(path)
+                if _provenance_identity(source, ctx):
+                    ctx.identity_paths.add(path)
+                    changed = True
+            if isinstance(node, ast.For):
+                iterable = node.iter
+                source_items: list[ast.expr] = []
+                if isinstance(iterable, (ast.List, ast.Tuple, ast.Set)):
+                    source_items = list(iterable.elts)
+                elif isinstance(iterable, ast.Dict):
+                    source_items = [value for value in iterable.values if value is not None]
+                for item in source_items:
+                    if not _provenance_identity(item, ctx):
+                        continue
+                    for target in ast.walk(node.target):
+                        if isinstance(target, ast.Name):
+                            text = target.id
+                            if text not in ctx.identity_paths:
+                                ctx.identity_paths.add(text)
+                                changed = True
+    budget = _PROVENANCE_BUDGET
+    changed = True
+    while changed and budget:
+        budget -= 1
+        changed = False
+        for node in ast.walk(tree):
+            for target, source in _provenance_pairs(node):
+                path = _identity_path(target)
+                if path is None or path in ctx.identity_paths or path in ctx.plain_paths:
+                    continue
+                if isinstance(source, ast.Dict):
+                    _provenance_container_paths(ctx, path, source)
+                if isinstance(source, (ast.List, ast.Tuple, ast.Set)):
+                    _provenance_container_paths(ctx, path, source)
+                if _provenance_plain(source, ctx):
+                    ctx.plain_paths.add(path)
+                    changed = True
+            if isinstance(node, ast.For):
+                iterable = node.iter
+                source_items: list[ast.expr] = []
+                if isinstance(iterable, (ast.List, ast.Tuple, ast.Set)):
+                    source_items = list(iterable.elts)
+                elif isinstance(iterable, ast.Dict):
+                    source_items = [value for value in iterable.values if value is not None]
+                if source_items and all(_provenance_plain(item, ctx) for item in source_items):
+                    for target in ast.walk(node.target):
+                        if isinstance(target, ast.Name) and target.id not in ctx.plain_paths:
+                            ctx.plain_paths.add(target.id)
+                            changed = True
+    return ctx, ctx.identity_paths, ctx.plain_paths
+
+
+def _provenance_helper_actual_sources(
+    tree: ast.Module,
+    owner: ast.FunctionDef | ast.AsyncFunctionDef,
+    receiver: ast.expr,
+) -> list[ast.expr] | None:
+    """helper 形参 derived receiver 的实际实参 source；不可归属返回 None。"""
+    sources: list[ast.expr] = []
+    found = False
+    for call in ast.walk(tree):
+        if not isinstance(call, ast.Call):
+            continue
+        skip_first = False
+        if isinstance(call.func, ast.Name) and call.func.id == owner.name:
+            skip_first = False
+        elif isinstance(call.func, ast.Attribute) and call.func.attr == owner.name:
+            skip_first = True
+        else:
+            continue
+        mapping = _call_argument_bindings(owner, call, skip_first=skip_first)
+        if mapping is None:
+            return None
+        resolved = _bound_source_exprs(receiver, mapping, tree)
+        if resolved is None:
+            return None
+        sources.extend(resolved)
+        found = True
+    return sources if found else []
+
+
 def _function_identity_pollution(scope: _Scope) -> str | None:
     """任何函数身份 slot 写/删、未知 setattr slot 或身份 namespace mapping 写都 Unsupported。
 
-    覆盖 Name/import member/tuple/dict/field/getattr 承载的 receiver：receiver 的
-    值来源只要可能是函数对象或其 namespace，就不再相信 “名字未 rebind”。普通
-    literal data mapping（receiver_kind=literal_collection）的字段写保持安全。
+    覆盖 Name/import member/tuple/dict/field/getattr/helper return 承载的
+    receiver：receiver 的值来源只要可能是函数对象、module globals/locals 或
+    function __globals__/__dict__ 等 mutable namespace，就不再相信 “名字未
+    rebind”。可证 plain data（literal / canonical json.loads raw data / 有界
+    helper 实参归因 / 明确 copy 的顶层 key 写）保持安全；unknown mutable
+    mapping 不默认安全。receiver_kind 的字面量标记本身不是豁免。
     """
     aliases = _identity_alias_closure(scope.tree)
+    ctx, _identity_paths, _plain_paths = _provenance_sets(scope)
+    # helper 形参 derived 的 writable receiver 按调用点实际实参 source 归属
+    # （_bound_source_exprs + 本模块 data/identity/unknown 分类）；不可归属即
+    # Unsupported，不因“逻辑在 helper 里”就跳过 namespace 检查。
+    owner_of: dict[int, ast.FunctionDef | ast.AsyncFunctionDef] = {}
+    for function in ctx.functions.values():
+        for own in _provenance_own_nodes(function):
+            owner_of[id(own)] = function
+    parameter_names: dict[int, set[str]] = {}
+    for function in ctx.functions.values():
+        names = {
+            argument.arg
+            for argument in function.args.posonlyargs
+            + function.args.args
+            + function.args.kwonlyargs
+        }
+        if function.args.vararg is not None:
+            names.add(function.args.vararg.arg)
+        if function.args.kwarg is not None:
+            names.add(function.args.kwarg.arg)
+        parameter_names[id(function)] = names
     for mutation in scope.inventory.mutations():
-        if (
-            mutation.receiver_kind == "literal_collection"
-            and mutation.source_kind == "literal"
-        ):
-            continue
+        target = mutation.node
+        owner = owner_of.get(id(target))
+        owner_params = parameter_names.get(id(owner)) if owner is not None else None
+        if owner_params:
+            if isinstance(target, ast.Subscript):
+                receiver_node: ast.expr | None = target.value
+            elif isinstance(target, ast.Call) and isinstance(target.func, ast.Attribute):
+                receiver_node = target.func.value
+            else:
+                receiver_node = None
+            if receiver_node is not None and any(
+                isinstance(node, ast.Name) and node.id in owner_params
+                for node in ast.walk(receiver_node)
+            ):
+                actuals = _provenance_helper_actual_sources(
+                    scope.tree, owner, receiver_node
+                )
+                if actuals is None:
+                    return (
+                        "helper parameter receiver actual source is not attributable "
+                        f"(may alias module/function identity namespace): {mutation.target}"
+                    )
+                for actual in actuals:
+                    if _provenance_identity(actual, ctx):
+                        return (
+                            "helper parameter receiver actual aliases module/function "
+                            f"identity namespace: {mutation.target}"
+                        )
+                    if _provenance_copy(actual, ctx):
+                        continue
+                    if not _provenance_plain(actual, ctx):
+                        return (
+                            "helper parameter receiver actual is not proven plain data: "
+                            f"{mutation.target}"
+                        )
+                continue
         if mutation.kind == "setattr":
+            obj = target.args[0] if isinstance(target, ast.Call) and target.args else None
+            if (
+                obj is not None
+                and _provenance_plain(obj, ctx)
+                and not _provenance_identity(obj, ctx)
+            ):
+                continue
             return f"setattr write may replace function identity: {mutation.target}"
-        if mutation.name in _FUNCTION_IDENTITY_SLOTS:
+        if isinstance(target, ast.Subscript):
+            receiver = target.value
+            if _identity_receiver(receiver, aliases) or _provenance_identity(receiver, ctx):
+                return (
+                    f"function identity namespace is written via mapping: {mutation.target}"
+                )
+            if _provenance_copy(receiver, ctx):
+                # 明确 copy 的顶层 key 写不改原 namespace；嵌套共享值仍另有 guard。
+                continue
+            if not _provenance_plain(receiver, ctx):
+                return (
+                    "mutable mapping write has no proven plain-data provenance "
+                    f"(receiver may alias module/function identity namespace): "
+                    f"{mutation.target}"
+                )
+        elif isinstance(target, ast.Call) and isinstance(target.func, ast.Attribute):
+            receiver = target.func.value
+            if _identity_receiver(receiver, aliases) or _provenance_identity(receiver, ctx):
+                return f"function identity namespace is mutated: {mutation.target}"
+            if _provenance_copy(receiver, ctx):
+                continue
+            if mutation.name in _FUNCTION_IDENTITY_SLOTS and not _provenance_plain(
+                receiver, ctx
+            ):
+                return (
+                    f"function identity slot {mutation.name!r} is written/deleted: "
+                    f"{mutation.target}"
+                )
+        elif isinstance(target, ast.Attribute):
+            if mutation.name in _FUNCTION_IDENTITY_SLOTS:
+                return (
+                    f"function identity slot {mutation.name!r} is written/deleted: "
+                    f"{mutation.target}"
+                )
+            if _provenance_identity(target.value, ctx):
+                return (
+                    "member of a function/module identity object is written: "
+                    f"{mutation.target}"
+                )
+        elif mutation.name in _FUNCTION_IDENTITY_SLOTS:
             return (
                 f"function identity slot {mutation.name!r} is written/deleted: "
                 f"{mutation.target}"
             )
-        target = mutation.node
-        if isinstance(target, ast.Subscript) and _identity_receiver(target.value, aliases):
-            return f"function identity namespace is written via mapping: {mutation.target}"
-        if (
-            isinstance(target, ast.Call)
-            and isinstance(target.func, ast.Attribute)
-            and _identity_receiver(target.func.value, aliases)
-        ):
-            return f"function identity namespace is mutated: {mutation.target}"
     # 结构兜底：inventory 未记录的目标形态（如嵌套 subscript/attribute 链）。
     for node in ast.walk(scope.tree):
         targets: list[ast.expr] = []
