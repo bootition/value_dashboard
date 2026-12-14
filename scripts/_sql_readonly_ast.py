@@ -841,6 +841,11 @@ def _pure_record_definition(
     唯一未 rebind literal import；class identity、__new__/__init__/base 等 slot 写
     一律拒绝；class body 只允许 docstring/字段/literal 常量/inert 方法。
     """
+    # class 关键字（metaclass=/**kwargs）在 class 创建时就执行任意 callable，
+    # 是 record body/字段来源之外的 live behavior；bounded 证明不建模它，
+    # 任意 keyword 一律拒绝（不虚构曾观测到的 live bypass，仅 defense in depth）。
+    if klass.keywords:
+        return False
     module = inventory.module_scope_id
     events = inventory.bindings(klass.name, module, value_only=True)
     if (
@@ -8523,7 +8528,11 @@ def _import_registry_pollution(scope: _Scope) -> str | None:
     # bootstrap 例外只锚定“真实 caller/module 相对 project_root 的层数 + canonical
     # Path/str/__file__”；parents[0]/上级/动态 index 或 fake 构造一律不豁免。
     expected_root_parents = _expected_root_parent_index(scope.module)
-    canonical_bootstrap = _canonical_bootstrap_symbols(scope.tree, scope.imports)
+    # star import 等不可枚举 module source 可在运行期重绑 Path/str，bootstrap
+    # 例外必须先消费 module source unproven，不能只信字面 import 语法。
+    canonical_bootstrap = _canonical_bootstrap_symbols(
+        scope.tree, scope.imports
+    ) and not _module_source_unproven(scope.inventory, scope.inventory.module_scope_id)
 
     def _root_consistent_bootstrap(call: ast.Call) -> bool:
         if expected_root_parents is None or not canonical_bootstrap:
@@ -10574,6 +10583,50 @@ class _LocalObjectFacts:
                     self._record_namespace_update(call, node)
 
     # -- review-162: field container in-place mutations ----------------------
+    def _field_mutation_alias_values(
+        self, scope_key: object, name: str
+    ) -> list[ast.expr] | None:
+        """alias Name 的词法 binding 值（与 `_binding_value` 同一条真实作用域链）。
+
+        Name alias 必须按 Python 真实作用域解析：local 遮蔽/rebind、global/nonlocal
+        跳转都走 `_parent_scope`，不能只在当前 scope 查 bindings 后直接放弃（否则
+        函数内引用 module alias 会被漏归因）。inner scope 已有同名 binding 时只认
+        它；values 不唯一（rebind/conditional）返回 None，绝不回退外层同名 alias。"""
+        key: object | None = scope_key
+        seen: set[object] = set()
+        while key is not None and key not in seen:
+            seen.add(key)
+            kind = key[0]
+            if kind in ("f", "l"):
+                if name in self._global_names.get(key, ()):
+                    key = ("m", 0)
+                    continue
+                if name in self._nonlocal_names.get(key, ()):
+                    target = self._nearest_local_scope(key, name)
+                    if target is None:
+                        return None
+                    key = target
+                    continue
+                values = self.bindings.get((key, name))
+                if values is not None:
+                    return values
+                if name in self._scope_locals.get(key, ()):
+                    return None
+                key = self._parent_scope.get(key)
+                continue
+            if kind == "c":
+                values = self.bindings.get((key, name))
+                if values is not None:
+                    return values
+                if name in self._scope_locals.get(key, ()):
+                    return None
+                key = self._parent_scope.get(key)
+                continue
+            if kind == "m":
+                return self.bindings.get((key, name))
+            return None
+        return None
+
     def _field_mutation_receiver(
         self, receiver: ast.expr, node: ast.AST, depth: int = 0
     ) -> tuple[str, str, bool] | None:
@@ -10605,7 +10658,9 @@ class _LocalObjectFacts:
             category, attr, _nested = nested
             return category, attr, True
         if isinstance(receiver, ast.Name):
-            values = self.bindings.get((self._scope_key(node), receiver.id))
+            values = self._field_mutation_alias_values(
+                self._scope_key(node), receiver.id
+            )
             if values is not None and len(values) == 1:
                 return self._field_mutation_receiver(values[0], node, depth + 1)
         return None
@@ -10672,11 +10727,13 @@ class _LocalObjectFacts:
         seen_comprehensions: set[int] = set()
         for mutation in self.scope.inventory.mutations():
             scope = self.scope.inventory.scope(mutation.scope_id)
-            if scope.kind == "comprehension":
-                if id(scope.node) not in seen_comprehensions:
-                    seen_comprehensions.add(id(scope.node))
-                    self._record_comprehension_targets(scope.node)
-                continue
+            if scope.kind == "comprehension" and id(scope.node) not in seen_comprehensions:
+                # implicit target store facts 与 comp body 的 mutator call 是同一
+                # comprehension scope 的两类事实：target 每个 comp 只归因一次，
+                # body call 继续按下面的 field-container 语义消费；不能因 comp
+                # scope 直接 continue 而漏掉 direct Call method mutation。
+                seen_comprehensions.add(id(scope.node))
+                self._record_comprehension_targets(scope.node)
             if mutation.kind not in _MUTATING_METHODS:
                 continue
             node = mutation.node

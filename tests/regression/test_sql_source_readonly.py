@@ -8212,3 +8212,286 @@ def test_task162_pure_record_requires_canonical_sources_and_inert_methods() -> N
         assert _pure_record(definition) is True, label
     for label, definition in rejected.items():
         assert _pure_record(definition) is False, label
+
+def test_task163_comprehension_and_cross_scope_alias_mutations_are_unsupported(
+    tmp_path: Path,
+) -> None:
+    """review-163 REJECT 主证：comprehension scope 内 Call method mutation 与
+    module alias 在 function 内 mutation 在 c18bd03 上 proof proven / facts5，
+    同一 source 的隔离 child 真实导入 project 外 evil schema 并建 evil_written。
+
+    修复后必须 fail close（imported-member/identity preflight + field taint），
+    且 facts 仍是 project 的 5 个事实；child 仍 rc=0 写 evil_written，证明形状
+    本身可 live 利用、不是 NameError/child 失败。"""
+    evil_target = (
+        "lambda self: pathlib.Path(__file__).parent.parent.parent / 'evil' / "
+        "'scripts' / 'rebuild_probe.py'"
+    )
+    tail = [
+        "_ROOT = Path(__file__).resolve().parents[1]",
+        "sys.path.insert(0, str(_ROOT))",
+    ]
+
+    def injection(*lines: str) -> str:
+        return "\n".join(["import sys", "import pathlib", *lines, *tail]) + "\n"
+
+    attacks = {
+        "N1e_comp_reverse": injection(
+            "class Holder:",
+            "    rows = [1, pathlib]",
+            "h = Holder()",
+            "[h.rows.reverse() for _ in [0]]",
+            "h.rows[0].Path.resolve = " + evil_target,
+        ),
+        "N1f_comp_remove": injection(
+            "class Holder:",
+            "    rows = [1, pathlib]",
+            "h = Holder()",
+            "[h.rows.remove(1) for _ in [0]]",
+            "h.rows[0].Path.resolve = " + evil_target,
+        ),
+        "N1g_comp_reverse_in_func": injection(
+            "class Holder:",
+            "    rows = [1, pathlib]",
+            "h = Holder()",
+            "def run():",
+            "    [h.rows.reverse() for _ in [0]]",
+            "run()",
+            "h.rows[0].Path.resolve = " + evil_target,
+        ),
+        "N2b_cross_scope_reverse": injection(
+            "class Holder:",
+            "    rows = [1, pathlib]",
+            "h = Holder()",
+            "rows_alias = h.rows",
+            "def run():",
+            "    rows_alias.reverse()",
+            "run()",
+            "h.rows[0].Path.resolve = " + evil_target,
+        ),
+        "N2d_cross_scope_remove": injection(
+            "class Holder:",
+            "    rows = [1, pathlib]",
+            "h = Holder()",
+            "rows_alias = h.rows",
+            "def run():",
+            "    rows_alias.remove(1)",
+            "run()",
+            "h.rows[0].Path.resolve = " + evil_target,
+        ),
+    }
+    project, evil, driver = _task162_package(tmp_path)
+    for label, injection_source in attacks.items():
+        source = _caller().replace("import duckdb\n", "import duckdb\n" + injection_source, 1)
+        (project / "scripts" / "rebuild_probe.py").write_text(source, encoding="utf-8")
+        proof = _schema_proof(project, source)
+        assert proof.status == "unsupported", (label, proof.rejections[:5])
+        _assert_imported_member_unsupported(proof)
+        assert len(proof.bindings) == 5, label
+        runtime = _task162_live(driver, tmp_path / f"task163_attack_{label}.duckdb")
+        assert runtime["tables"] == ["evil_written"], (label, runtime["tables"])
+        imported = Path(str(runtime["module"]))
+        assert imported.is_relative_to(evil), (label, imported)
+        assert not imported.is_relative_to(project), (label, imported)
+
+
+def test_task163_mutation_control_aliases_stay_proven(tmp_path: Path) -> None:
+    """修复不能靠无差别拒绝：comp-scope 的 plain method call、合法 module alias
+    在 function 内的 plain mutation、inner scope shadow/rebind 的普通 runtime
+    control 都保持 proven，且 live schema 仍是 project 四表（不是 evil）。"""
+    controls = {
+        "B3d_listfield_plain_insert": [
+            "class Holder:",
+            "    rows = [1]",
+            "h = Holder()",
+            "h.rows.insert(0, 2)",
+            "assert h.rows[0] == 2",
+        ],
+        "C2f_comp_plain_target": [
+            "class Holder:",
+            "    rows = [1]",
+            "h = Holder()",
+            "[None for h.rows in [[2]]]",
+            "assert h.rows[0] == 2",
+        ],
+        "C3_comp_plain_insert": [
+            "class Holder:",
+            "    rows = [1]",
+            "h = Holder()",
+            "[h.rows.insert(0, 2) for _ in [0]]",
+            "assert h.rows[0] == 2",
+        ],
+        "C4_global_alias_plain_insert": [
+            "class Holder:",
+            "    rows = [1]",
+            "h = Holder()",
+            "rows_alias = h.rows",
+            "def run():",
+            "    rows_alias.insert(0, 2)",
+            "run()",
+            "assert h.rows[0] == 2",
+        ],
+        "C5_inner_alias_shadow": [
+            "class Holder:",
+            "    rows = [1]",
+            "h = Holder()",
+            "rows_alias = h.rows",
+            "def run():",
+            "    rows_alias = [2]",
+            "    rows_alias.insert(0, 3)",
+            "    return rows_alias",
+            "assert run() == [3, 2]",
+        ],
+        "C6_inner_alias_rebind_field": [
+            "class Holder:",
+            "    rows = [1]",
+            "h = Holder()",
+            "def run():",
+            "    rows = h.rows",
+            "    rows.insert(0, 2)",
+            "    return rows",
+            "assert run() == [2, 1]",
+        ],
+    }
+    project, evil, driver = _task162_package(tmp_path)
+    for label, lines in controls.items():
+        injection_source = "\n".join(["import sys", *lines,
+            "_ROOT = Path(__file__).resolve().parents[1]",
+            "sys.path.insert(0, str(_ROOT))", ""])
+        source = _caller().replace("import duckdb\n", "import duckdb\n" + injection_source, 1)
+        (project / "scripts" / "rebuild_probe.py").write_text(source, encoding="utf-8")
+        proof = _schema_proof(project, source)
+        assert proof.status == STATUS_PROVEN, (label, proof.rejections[:5])
+        assert len(proof.bindings) == 5, label
+        runtime = _task162_live(driver, tmp_path / f"task163_control_{label}.duckdb")
+        assert runtime["tables"] == [
+            "alpha",
+            "beta",
+            "schema_migrations",
+            "stock_meta",
+        ], (label, runtime["tables"])
+        imported = Path(str(runtime["module"]))
+        assert imported.is_relative_to(project), (label, imported)
+        assert not imported.is_relative_to(evil), (label, imported)
+
+
+def test_task163_alias_binding_never_retreats_to_global_field() -> None:
+    """inner scope shadow/rebind 时 alias 归因必须停在真实 local binding。
+
+    只断言谓词层：module 级 alias 归因到 h.rows；function 内同名 shadow（本地
+    literal）与 global 声明后的重绑（binding 不唯一）都不回退到 module alias。
+    这些形状不是攻击（本地 rebind 不触及 h.rows，单独跑是普通运行时），故不编造
+    live evil 结果。"""
+    def found_for(source: str):
+        tree = _parse(source)
+        scope = ro_ast._Scope.build(tree, "probe.py")
+        facts = ro_ast._LocalObjectFacts(
+            scope, ro_ast._ImportedMemberFacts(tree, scope.imports)
+        )
+        mutations = [
+            mutation
+            for mutation in scope.inventory.mutations()
+            if mutation.kind == "insert"
+        ]
+        return [
+            facts._field_mutation_receiver(mutation.node.func.value, mutation.node)
+            for mutation in mutations
+            if isinstance(mutation.node, ast.Call)
+            and isinstance(mutation.node.func, ast.Attribute)
+        ]
+
+    module_alias = found_for(
+        "class Holder:\n"
+        "    rows = [1]\n"
+        "h = Holder()\n"
+        "rows_alias = h.rows\n"
+        "rows_alias.insert(0, 2)\n"
+    )
+    assert module_alias == [(module_alias[0][0], "rows", False)]
+
+    shadowed = found_for(
+        "class Holder:\n"
+        "    rows = [1]\n"
+        "h = Holder()\n"
+        "rows_alias = h.rows\n"
+        "def shadowed():\n"
+        "    rows_alias = [3]\n"
+        "    rows_alias.insert(0, 4)\n"
+    )
+    assert shadowed == [None]
+
+    rebound = found_for(
+        "class Holder:\n"
+        "    rows = [1]\n"
+        "h = Holder()\n"
+        "rows_alias = h.rows\n"
+        "def rebound():\n"
+        "    global rows_alias\n"
+        "    rows_alias = h.rows\n"
+        "    rows_alias.insert(0, 5)\n"
+    )
+    assert rebound == [None]
+
+
+def test_task163_pure_record_rejects_class_keywords() -> None:
+    """class keyword（metaclass=/**kwargs）在 class 创建时执行 callable，pure
+    record 谓词必须显式拒绝。bounded defense in depth：不宣称 M1-M4 有 live
+    bypass（它们已被 imported-member/native identity preflight 拒绝），但 record
+    白名单不能只检查 decorator/base 而放过 class 创建期行为。"""
+    accepted = {
+        "canonical_dataclass_frozen": (
+            "from dataclasses import dataclass\n"
+            "@dataclass(frozen=True)\n"
+            "class TableSpec:\n"
+            "    table: str\n"
+            "    backend: str = 'duckdb'\n"
+        ),
+        "canonical_namedtuple": (
+            "from typing import NamedTuple\n"
+            "class Row(NamedTuple):\n"
+            "    name: str\n"
+        ),
+    }
+    rejected = {
+        "metaclass_keyword": (
+            "from dataclasses import dataclass\n"
+            "@dataclass(frozen=True)\n"
+            "class Record(metaclass=type):\n"
+            "    name: str\n"
+        ),
+        "init_subclass_keyword": (
+            "from dataclasses import dataclass\n"
+            "class Base:\n"
+            "    def __init_subclass__(cls, **kwargs):\n"
+            "        pass\n"
+            "@dataclass\n"
+            "class Record(Base, mode='plain'):\n"
+            "    name: str\n"
+        ),
+    }
+    for label, definition in accepted.items():
+        assert _pure_record(definition) is True, label
+    for label, definition in rejected.items():
+        assert _pure_record(definition) is False, label
+
+
+def test_task163_star_import_invalidates_canonical_bootstrap(tmp_path: Path) -> None:
+    """canonical bootstrap 例外必须消费 star import 的不可枚举 module source。
+
+    bounded/limited：from os import * 可把未知名称带进 module globals（理论可
+    重绑 Path/str），现状未取得 live evil（-I child 不能 import temp star 模块），
+    因此只证明“解析 bootstrap 前先拒绝不可枚举 global 来源”，不宣称 live exploit。
+    """
+    bootstrap = (
+        "import sys\n"
+        "_ROUT = Path(__file__).resolve().parents[1]\n"
+        "sys.path.insert(0, str(_ROUT))\n"
+    )
+    baseline = _caller().replace("import duckdb\n", "import duckdb\n" + bootstrap, 1)
+    assert _schema_proof(tmp_path, baseline).status == STATUS_PROVEN
+    star_source = baseline.replace("import sys\n", "import sys\nfrom os import *\n", 1)
+    proof = _schema_proof(tmp_path, star_source)
+    assert proof.status == "unsupported"
+    assert any("import-resolution registry is mutated" in item for item in proof.rejections), (
+        proof.rejections[:5]
+    )
