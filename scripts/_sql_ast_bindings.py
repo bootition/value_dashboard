@@ -160,6 +160,12 @@ _MUTATING_METHODS = frozenset(
         'pop',
         'popitem',
         'clear',
+        'append',
+        'extend',
+        'insert',
+        'remove',
+        'reverse',
+        'sort',
         '__setitem__',
         '__delitem__',
     }
@@ -2013,6 +2019,26 @@ class BindingInventory:
                     )
                 )
             return results
+        if method in {'append', 'extend', 'insert', 'remove', 'reverse', 'sort'}:
+            expected_args = 2 if method == 'insert' else (0 if method in {'reverse', 'sort'} else 1)
+            signature_ok = (
+                len(call.args) == expected_args
+                and not call.keywords
+                and not any(isinstance(argument, ast.Starred) for argument in call.args)
+            )
+            unproven = base_unproven
+            if not signature_ok and unproven is None:
+                unproven = 'unsupported_sequence_call_signature'
+            return [
+                self._make_mutation(
+                    raw, method, namespace, f'{base}.{method}(...)', base,
+                    None, base_dynamic, base_native, unproven=unproven,
+                    conditional=receiver.conditional,
+                    via_getattr=receiver.via_getattr,
+                    receiver_kind=receiver.kind,
+                    source_kind=receiver.source_kind,
+                )
+            ]
         if method in ('setdefault', 'pop', 'popitem', 'clear', '__setitem__', '__delitem__'):
             if method in ('popitem', 'clear'):
                 return [

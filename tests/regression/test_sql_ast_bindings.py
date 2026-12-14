@@ -1249,3 +1249,37 @@ def test_receiver_kind_contract_is_documented() -> None:
     assert BindingEvent.__dataclass_fields__['simple_target'].default is False
     assert NamespaceMutation.__dataclass_fields__['receiver_kind'].default == 'unknown'
     assert NamespaceMutation.__dataclass_fields__['source_kind'].default is None
+
+
+def test_sequence_mutation_inventory_preserves_receiver_and_signature() -> None:
+    '''Sequence mutators are facts, never a claim about receiver permissions.'''
+    tree, inventory = _analyze('''
+rows = [1]
+rows.append(2)
+rows.extend([3])
+rows.insert(0, 4)
+rows.remove(2)
+rows.reverse()
+rows.sort()
+rows.pop(0)
+rows.clear()
+''')
+    events = inventory.mutations(owner=tree)
+    assert {event.kind for event in events} == {
+        'append', 'extend', 'insert', 'remove', 'reverse', 'sort', 'pop', 'clear'
+    }
+    assert all(event.native is False for event in events)
+    assert all(event.unproven is None for event in events)
+    assert all(event.name is None for event in events)
+
+    _tree, unknown_inventory = _analyze('get_holder().insert(0, value)')
+    unknown = unknown_inventory.mutations()[0]
+    assert unknown.kind == 'insert'
+    assert unknown.native is False
+    assert unknown.dynamic is True
+    assert unknown.unproven is not None
+
+    _tree, malformed_inventory = _analyze('rows = [1]\nrows.insert(0)')
+    malformed = malformed_inventory.mutations()[0]
+    assert malformed.kind == 'insert'
+    assert malformed.unproven == 'unsupported_sequence_call_signature'
