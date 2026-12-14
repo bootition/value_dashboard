@@ -2088,6 +2088,56 @@ def _function_identity_pollution(scope: _Scope) -> str | None:
                 f"function identity slot {mutation.name!r} is written/deleted: "
                 f"{mutation.target}"
             )
+    # AugAssign 不是普通名字 rebind：`m |= x` / `m += x` 等就地 operator 会改写
+    # lvalue 当前指向的对象。inventory 只把 Name 目标记成 binding，不看它运行期
+    # 实际指向（helper 返回的 globals()/__globals__、unknown shared mapping 都在
+    # 此列）。按 target 的真实值来源判定：identity -> Unsupported；已证 copy 的
+    # 顶层合并不改原 namespace；literal/json/纯数据 -> 安全；其余 fail closed。
+    for node in ast.walk(scope.tree):
+        if not isinstance(node, ast.AugAssign):
+            continue
+        target = node.target
+        receiver: ast.expr = target if isinstance(target, ast.Name) else target.value
+        owner = owner_of.get(id(node))
+        owner_params = parameter_names.get(id(owner)) if owner is not None else None
+        if owner_params and any(
+            isinstance(item, ast.Name) and item.id in owner_params
+            for item in ast.walk(receiver)
+        ):
+            actuals = _provenance_helper_actual_sources(scope.tree, owner, receiver)
+            if not actuals:
+                return (
+                    "in-place operator target helper actual source is not attributable "
+                    "(may alias module/function identity namespace): "
+                    f"{ast.unparse(target)}"
+                )
+            for actual in actuals:
+                if _provenance_identity(actual, ctx):
+                    return (
+                        "in-place operator rewrites module/function identity namespace: "
+                        f"{ast.unparse(target)}"
+                    )
+                if _provenance_copy(actual, ctx):
+                    continue
+                if not _provenance_plain(actual, ctx):
+                    return (
+                        "in-place operator target helper actual has no proven "
+                        f"plain-data provenance: {ast.unparse(target)}"
+                    )
+            continue
+        if _provenance_identity(target, ctx):
+            return (
+                "in-place operator rewrites module/function identity namespace: "
+                f"{ast.unparse(target)}"
+            )
+        if _provenance_copy(target, ctx):
+            continue
+        if not _provenance_plain(target, ctx):
+            return (
+                "in-place operator target has no proven plain-data provenance "
+                "(may alias module/function identity namespace): "
+                f"{ast.unparse(target)}"
+            )
     # 结构兜底：inventory 未记录的目标形态（如嵌套 subscript/attribute 链）。
     for node in ast.walk(scope.tree):
         targets: list[ast.expr] = []
@@ -3908,6 +3958,11 @@ def _compute_native_patched_tree(
             return False
         klass = local_class_defs.get(class_name)
         if klass is None:
+            return False
+        # class 声明期语义：decorator 与 metaclass/class keywords 都能在运行期把
+        # 整个类对象替换成别的工厂（如 class _Meta(type): __call__ -> _EvilStore）。
+        # 只审计 bare class：decorated / metaclass / 其它 class keyword 均不可证。
+        if klass.decorator_list or klass.keywords:
             return False
         new_values: list[ast.expr] = []
         for member in klass.body:
@@ -10389,6 +10444,19 @@ def _audit_store_class(
     klass = _class_lookup(scope).get(class_name)
     if klass is None:
         return None, [f"store class {class_name} not found in {module}"]
+    # class 声明期语义：metaclass/class keywords 会让 `_RawStore(conn)` 实际调用
+    # 自定义 __call__ 返回另一个对象（可携带未审计的 DML/DDL）；class decorator
+    # 同样能把类对象整体替换。当前合法 store 只有 bare class，全部不建模即拒绝。
+    if klass.keywords:
+        rejections.append(
+            f"{class_name} class keywords/metaclass are not audited: "
+            f"{[ast.unparse(keyword) for keyword in klass.keywords]}"
+        )
+    if klass.decorator_list:
+        rejections.append(
+            f"{class_name} class decorators may replace the class object: "
+            f"{[ast.unparse(decorator) for decorator in klass.decorator_list]}"
+        )
     if klass.bases:
         rejections.append(
             f"{class_name} inherits {[ast.unparse(base) for base in klass.bases]}; inheritance not audited"

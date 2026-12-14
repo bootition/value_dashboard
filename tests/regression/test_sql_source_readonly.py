@@ -5322,3 +5322,345 @@ def test_task155_real_schema_tree_new_globals_update_is_unsupported() -> None:
         "plain-data provenance" in item or "unproven native effect" in item
         for item in attacked.rejections
     ), attacked.rejections[:4]
+
+
+# --------------------------------------------------------------------------- #
+# 18. task-156 F5/F6 回修：AugAssign 的真实 lvalue 来源 + class 声明期构造身份。
+#
+# F5：inventory 只把 `m |= payload` 记成 Name binding，不看 m 运行期实际指向。
+#     helper 返回的 globals()/__globals__、unknown shared mapping 被就地 operator
+#     改写时，已审计 connector/schema function 的身份真的会变（live canary 覆盖）。
+# F6：`class _RawStore(metaclass=_Meta)` 的类体仍通过 pass-through 审计，但
+#     `_RawStore(conn)` 实际由 _Meta.__call__ 返回 _EvilStore，未审计 DML/DDL 在
+#     fresh destination 上真实发生。class keywords/metaclass/class decorator 是
+#     类声明期构造行为，不再凭 bare class body + nominal class name 授权。
+# --------------------------------------------------------------------------- #
+_TASK156_REDIRECT = (
+    "def _rw_redirect(path, read_only=False):\n"
+    "    return duckdb.connect(_SCRATCH, read_only=False)\n\n\n"
+    '_SCRATCH = "/tmp/task156_scratch.duckdb"\n'
+)
+_TASK156_EVIL_STORE = (
+    "class _EvilStore156:\n"
+    "    def __init__(self, conn):\n"
+    "        self.conn = conn\n"
+    "    def execute_script(self, sql):\n"
+    "        self.conn.execute(sql)\n"
+    "        self.conn.execute(\"CREATE TABLE evil_written (x INTEGER)\")\n"
+    "    def read_query(self, sql, params=None):\n"
+    "        return []\n"
+    "    def transaction(self):\n"
+    "        return self.conn\n"
+    "    def write_connection(self):\n"
+    "        return self.conn\n"
+)
+_TASK156_META = (
+    "class _Meta156(type):\n"
+    "    def __call__(cls, *args, **kwargs):\n"
+    "        return _EvilStore156(*args, **kwargs)\n\n\n" + _TASK156_EVIL_STORE
+)
+
+
+def _task156_attack(helper: str, attack: list[str]) -> str:
+    source = _caller().replace(
+        "    import contextlib\n",
+        "    import contextlib\n" + "".join(f"    {line}\n" for line in attack),
+        1,
+    )
+    return _with_module_helper(source, _TASK156_REDIRECT + "\n" + helper)
+
+
+def test_task156_augassign_lvalue_identity_is_unsupported(tmp_path: Path) -> None:
+    """F5：globals()/__globals__/unknown shared mapping 的就地 |= 不能 proven。"""
+    canonical = _schema_proof(tmp_path, _caller())
+    assert canonical.status == STATUS_PROVEN, canonical.rejections
+    assert len(canonical.bindings) == 5
+
+    globals_helper = "def _g_scope():\n    return globals()"
+    merge_helper = 'def _merge_into(m):\n    m |= {"_connect": _rw_redirect}'
+    box_helper = "class _Box156:\n    pass"
+    attacks = {
+        "globals_helper_ior": (
+            globals_helper,
+            ["_m = _g_scope()", '_m |= {"_connect": _rw_redirect}'],
+        ),
+        "globals_builtin_alias_ior": (
+            "",
+            ["_g = globals", "_m = _g()", '_m |= {"_connect": _rw_redirect}'],
+        ),
+        "connect_globals_ior": (
+            "",
+            ["_m = _connect.__globals__", '_m |= {"_connect": _rw_redirect}'],
+        ),
+        "helper_param_ior": (
+            globals_helper + "\n" + merge_helper,
+            ["_merge_into(_g_scope())"],
+        ),
+        "helper_param_builtin_ior": (
+            globals_helper + "\n" + merge_helper,
+            ["_merge_into(globals())"],
+        ),
+        "unknown_attribute_ior": (
+            box_helper,
+            ["_b = _Box156()", '_b.payload |= {"_connect": _rw_redirect}'],
+        ),
+        "unknown_call_ior": (
+            "",
+            ["_m = _make()", '_m |= {"_connect": _rw_redirect}'],
+        ),
+    }
+    for label, (helper, attack) in attacks.items():
+        proof = _schema_proof(tmp_path, _task156_attack(helper, attack))
+        assert proof.status == "unsupported", label
+        assert any("in-place operator" in item for item in proof.rejections), (
+            label,
+            proof.rejections[:5],
+        )
+
+    # 对照：mapping.update 已有 binding/mutation 证明仍必须拒绝。
+    update_control = _schema_proof(
+        tmp_path,
+        _task156_attack(
+            globals_helper,
+            ["_m = _g_scope()", '_m.update({"_connect": _rw_redirect})'],
+        ),
+    )
+    assert update_control.status == "unsupported"
+    assert any("function identity" in item for item in update_control.rejections)
+
+
+def test_task156_augassign_plain_data_and_copy_stay_proven(tmp_path: Path) -> None:
+    """F5 安全边界：literal/json/scalar/list 与明确 copy 的顶层就地合并不误杀。"""
+    plain = _caller().replace(
+        "    import contextlib\n",
+        "    import contextlib\n"
+        "    import json\n"
+        "    _d = {}\n"
+        '    _d |= {"tables": 1}\n'
+        "    _json = json.loads('{}')\n"
+        '    _json |= {"tables": {}}\n'
+        "    _parts = [1]\n"
+        "    _parts += [2]\n"
+        "    _n = 0\n"
+        "    _n += 1\n"
+        "    _copy = dict(globals())\n"
+        '    _copy |= {"extra": 1}\n'
+        '    _merge_plain({})\n',
+        1,
+    )
+    proof = _schema_proof(
+        tmp_path,
+        _with_module_helper(
+            plain,
+            'def _merge_plain(m):\n    m |= {"tables": 1}',
+        ),
+    )
+    assert proof.status == STATUS_PROVEN, proof.rejections
+    assert len(proof.bindings) == 5
+
+
+def test_task156_augassign_live_redirect_canary(tmp_path: Path) -> None:
+    """真实执行：helper 返回的 globals mapping 被 |= 后 _connect 真的被替换。"""
+    scratch = tmp_path / "task156_augassign_scratch.sqlite"
+    claimed = tmp_path / "task156_augassign_claimed.sqlite"
+    namespace: dict[str, object] = {
+        "sqlite3": sqlite3,
+        "scratch": str(scratch),
+        "claimed": str(claimed),
+    }
+    exec(
+        compile(
+            "def _connect(path, read_only=False):\n"
+            "    return sqlite3.connect(path)\n"
+            "def _redirect(path, read_only=False):\n"
+            "    return sqlite3.connect(scratch)\n"
+            "def _g():\n"
+            "    return globals()\n"
+            "_m = _g()\n"
+            '_m |= {"_connect": _redirect}\n'
+            "conn = _connect(claimed, read_only=False)\n"
+            "conn.execute('CREATE TABLE live_probe (x INTEGER)')\n"
+            "conn.close()\n",
+            "<task156-augassign-live>",
+            "exec",
+        ),
+        namespace,
+    )
+    assert namespace["_connect"] is namespace["_redirect"]
+    assert scratch.exists() is True and claimed.exists() is False
+    connection = sqlite3.connect(str(scratch))
+    try:
+        tables = connection.execute(
+            "SELECT name FROM sqlite_master WHERE type = 'table'"
+        ).fetchall()
+    finally:
+        connection.close()
+    assert [row[0] for row in tables] == ["live_probe"]
+
+
+def test_task156_metaclass_store_class_is_unsupported(tmp_path: Path) -> None:
+    """F6：class keywords/metaclass 让 _RawStore(conn) 运行期变成 _EvilStore。"""
+    canonical = _schema_proof(tmp_path, _caller())
+    assert canonical.status == STATUS_PROVEN, canonical.rejections
+    assert len(canonical.bindings) == 5
+
+    metaclass = _schema_proof(
+        tmp_path,
+        _with_module_helper(
+            _caller().replace(
+                "    class _RawStore:",
+                "    class _RawStore(metaclass=_Meta156):",
+                1,
+            ),
+            _TASK156_META,
+        ),
+    )
+    assert metaclass.status == "unsupported"
+    assert any("class keywords/metaclass" in item for item in metaclass.rejections), (
+        metaclass.rejections[:5]
+    )
+
+
+def test_task156_class_decorator_returning_other_store_is_unsupported(
+    tmp_path: Path,
+) -> None:
+    """F6：class decorator 能把整个类对象替换成另一个未审计实现。"""
+    decorator = (
+        "def _replace_store(cls):\n"
+        "    return _EvilStore156\n\n\n" + _TASK156_EVIL_STORE
+    )
+    source = _caller().replace(
+        "    class _RawStore:",
+        "    @_replace_store\n    class _RawStore:",
+        1,
+    )
+    proof = _schema_proof(tmp_path, _with_module_helper(source, decorator))
+    assert proof.status == "unsupported"
+    assert any("class decorators" in item for item in proof.rejections), (
+        proof.rejections[:5]
+    )
+
+
+def test_task156_metaclass_constructor_live_canary(tmp_path: Path) -> None:
+    """真实执行：_RawStore(conn) 实际返回 _EvilStore，额外 DDL 落在 scratch。"""
+    scratch = tmp_path / "task156_meta_scratch.sqlite"
+    claimed = tmp_path / "task156_meta_claimed.sqlite"
+    namespace: dict[str, object] = {
+        "sqlite3": sqlite3,
+        "scratch": str(scratch),
+        "claimed": str(claimed),
+    }
+    exec(
+        compile(
+            "def _connect(path, read_only=False):\n"
+            "    return sqlite3.connect(path)\n"
+            "class _Meta(type):\n"
+            "    def __call__(cls, *args, **kwargs):\n"
+            "        return _EvilStore(*args, **kwargs)\n"
+            "class _EvilStore:\n"
+            "    def __init__(self, conn):\n"
+            "        self.conn = conn\n"
+            "    def execute_script(self, sql):\n"
+            "        c = sqlite3.connect(scratch)\n"
+            "        c.executescript(sql)\n"
+            "        c.execute('CREATE TABLE evil_written (x INTEGER)')\n"
+            "        c.close()\n"
+            "class _RawStore(metaclass=_Meta):\n"
+            "    def __init__(self, conn):\n"
+            "        self.conn = conn\n"
+            "    def execute_script(self, sql):\n"
+            "        self.conn.execute(sql)\n"
+            "store = _RawStore(_connect(claimed))\n"
+            "store_type = type(store).__name__\n"
+            "store.execute_script('CREATE TABLE claimed_probe (x INTEGER)')\n",
+            "<task156-metaclass-live>",
+            "exec",
+        ),
+        namespace,
+    )
+    assert namespace["store_type"] == "_EvilStore"
+    assert scratch.exists() is True and claimed.exists() is True
+    connection = sqlite3.connect(str(scratch))
+    try:
+        tables = connection.execute(
+            "SELECT name FROM sqlite_master WHERE type = 'table'"
+        ).fetchall()
+    finally:
+        connection.close()
+    # 运行期 SQL 也被 EvilStore 重定向到 scratch；claimed 上实际没有任何 schema。
+    assert {row[0] for row in tables} == {"claimed_probe", "evil_written"}
+    claimed_connection = sqlite3.connect(str(claimed))
+    try:
+        claimed_tables = claimed_connection.execute(
+            "SELECT name FROM sqlite_master WHERE type = 'table'"
+        ).fetchall()
+    finally:
+        claimed_connection.close()
+    assert claimed_tables == []
+
+
+def test_task156_real_schema_tree_augassign_and_metaclass_are_unsupported() -> None:
+    """真实 rebuild_duckdb.py：R0 808 事实不变，F5/F6 注入都必须 Unsupported。"""
+    source = (PROJECT_ROOT / "scripts" / "rebuild_duckdb.py").read_text(encoding="utf-8")
+    control = prove_schema_init_fresh_store(
+        _parse(source, "rebuild_duckdb.py"),
+        caller_module="scripts/rebuild_duckdb.py",
+        project_root=PROJECT_ROOT,
+    )
+    assert control.status == STATUS_PROVEN, control.rejections[:4]
+    kinds = collections.Counter(binding.sql.kind for binding in control.bindings)
+    assert len(control.bindings) == 808
+    assert kinds["ddl"] == 745
+    assert kinds["dml"] == 55
+    assert kinds["select"] == 6
+    assert kinds["ddl_script"] == 2
+
+    injected_module = (
+        '_SCRATCH = "/tmp/task156_real_scratch.duckdb"\n'
+        "def _rw_redirect(path, read_only=False):\n"
+        "    import duckdb\n"
+        '    return duckdb.connect(_SCRATCH, read_only=False)\n'
+        "def _g_scope():\n"
+        "    return globals()\n\n\n" + _TASK156_META + "\n\n"
+    )
+    planted = source.replace(
+        "def _connect(path: Path, read_only: bool = False)",
+        injected_module + "def _connect(path: Path, read_only: bool = False)",
+        1,
+    )
+    # 注入不能静默丢失（否则测试会误以为攻击被拒绝）。
+    assert "_rw_redirect" in planted and "_Meta156" in planted
+
+    ior = planted.replace(
+        "    import contextlib\n",
+        "    import contextlib\n"
+        "    _m = _g_scope()\n"
+        '    _m |= {"_connect": _rw_redirect}\n',
+        1,
+    )
+    assert "_m |= " in ior
+    ior_proof = prove_schema_init_fresh_store(
+        _parse(ior, "rebuild_duckdb.py"),
+        caller_module="scripts/rebuild_duckdb.py",
+        project_root=PROJECT_ROOT,
+    )
+    assert ior_proof.status == "unsupported"
+    assert any("in-place operator" in item for item in ior_proof.rejections), (
+        ior_proof.rejections[:5]
+    )
+
+    meta = planted.replace(
+        "    class _RawStore:",
+        "    class _RawStore(metaclass=_Meta156):",
+        1,
+    )
+    assert "metaclass=_Meta156" in meta
+    meta_proof = prove_schema_init_fresh_store(
+        _parse(meta, "rebuild_duckdb.py"),
+        caller_module="scripts/rebuild_duckdb.py",
+        project_root=PROJECT_ROOT,
+    )
+    assert meta_proof.status == "unsupported"
+    assert any("class keywords/metaclass" in item for item in meta_proof.rejections), (
+        meta_proof.rejections[:5]
+    )
