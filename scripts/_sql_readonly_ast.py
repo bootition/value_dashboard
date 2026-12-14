@@ -1934,6 +1934,13 @@ def _provenance_helper_actual_sources(
     """helper 形参 derived receiver 的实际实参 source；不可归属返回 None。"""
     sources: list[ast.expr] = []
     found = False
+    parameters = {argument.arg for argument in owner.args.posonlyargs + owner.args.args}
+    parameters |= {argument.arg for argument in owner.args.kwonlyargs}
+    if owner.args.vararg is not None:
+        parameters.add(owner.args.vararg.arg)
+    if owner.args.kwarg is not None:
+        parameters.add(owner.args.kwarg.arg)
+    aliases = _helper_parameter_alias_roots(owner, parameters)
     for call in ast.walk(tree):
         if not isinstance(call, ast.Call):
             continue
@@ -1947,12 +1954,120 @@ def _provenance_helper_actual_sources(
         mapping = _call_argument_bindings(owner, call, skip_first=skip_first)
         if mapping is None:
             return None
-        resolved = _bound_source_exprs(receiver, mapping, tree)
+        resolved = _bound_source_exprs(receiver, mapping, tree, aliases)
         if resolved is None:
             return None
         sources.extend(resolved)
         found = True
     return sources if found else []
+
+
+def _helper_parameter_alias_roots(
+    owner: ast.FunctionDef | ast.AsyncFunctionDef,
+    parameters: set[str],
+) -> dict[str, str]:
+    """helper 内形参的 Name/Attribute alias -> 根形参名（bounded fixpoint）。
+
+    只沿“局部名 = 形参名 / 形参属性链”的有界 shape 传播：alias、字段承载和
+    helper 内部子路径（mod = module; mod.Path.resolve）都按实参 source 归因。
+    其它可能吞掉形参的 shape 不在这里猜语义；调用方对不可归属保持 fail closed。
+    """
+    roots = {name: name for name in parameters}
+    budget = 8
+    changed = True
+    while changed and budget:
+        budget -= 1
+        changed = False
+        for node in _provenance_own_nodes(owner):
+            if isinstance(node, ast.Assign):
+                targets, value = node.targets, node.value
+            elif isinstance(node, ast.AnnAssign) and node.value is not None:
+                targets, value = [node.target], node.value
+            else:
+                continue
+            root = _attribute_root_name(value)
+            if root is None or root not in roots:
+                continue
+            for target in targets:
+                if isinstance(target, ast.Name) and target.id not in roots:
+                    roots[target.id] = roots[root]
+                    changed = True
+    return {name: root for name, root in roots.items() if name not in parameters}
+
+
+def _attribute_root_name(expr: ast.expr) -> str | None:
+    """Name / Attribute 链的根 Name；其它 shape 返回 None。"""
+    while isinstance(expr, ast.Attribute):
+        expr = expr.value
+    return expr.id if isinstance(expr, ast.Name) else None
+
+
+def _environment_scalar_config_write(
+    tree: ast.Module, imports: dict[str, _Import], target: ast.Subscript
+) -> bool:
+    """`os.environ[literal str] = literal str` 是受限 config data 写，不是 identity 写。
+
+    只认 canonical os module / from-import environ / 有界 Name alias 上的 literal
+    string key + literal string value；动态 key、非字符串 value、del/update 等
+    namespace/mode 操作仍由上层 guard fail closed。bounded：不枚举模块外 caller。
+    """
+    roots = {
+        local for local, entry in imports.items() if entry.module == "os" and entry.name is None
+    }
+    aliases = {
+        local
+        for local, entry in imports.items()
+        if entry.module == "os" and entry.name == "environ"
+    }
+    if not roots and not aliases:
+        return False
+    if not (isinstance(target.slice, ast.Constant) and isinstance(target.slice.value, str)):
+        return False
+    budget = 8
+    changed = True
+    while changed and budget:
+        budget -= 1
+        changed = False
+        for node in ast.walk(tree):
+            for assign_target, value in _provenance_pairs(node):
+                if not isinstance(assign_target, ast.Name):
+                    continue
+                if assign_target.id in aliases:
+                    continue
+                source = value
+                if (
+                    isinstance(source, ast.Name)
+                    and source.id in aliases
+                ) or (
+                    isinstance(source, ast.Attribute)
+                    and source.attr == "environ"
+                    and isinstance(source.value, ast.Name)
+                    and source.value.id in roots
+                ):
+                    aliases.add(assign_target.id)
+                    changed = True
+    namespace = target.value
+    if isinstance(namespace, ast.Name):
+        is_environment = namespace.id in aliases
+    else:
+        is_environment = (
+            isinstance(namespace, ast.Attribute)
+            and namespace.attr == "environ"
+            and isinstance(namespace.value, ast.Name)
+            and namespace.value.id in roots
+        )
+    if not is_environment:
+        return False
+    for node in ast.walk(tree):
+        if isinstance(node, ast.Assign):
+            for assign_target in node.targets:
+                if assign_target is target:
+                    return isinstance(node.value, ast.Constant) and isinstance(
+                        node.value.value, str
+                    )
+        elif isinstance(node, ast.AnnAssign) and node.target is target and node.value is not None:
+            return isinstance(node.value, ast.Constant) and isinstance(node.value.value, str)
+    return False
 
 
 def _function_identity_pollution(scope: _Scope) -> str | None:
@@ -2035,6 +2150,8 @@ def _function_identity_pollution(scope: _Scope) -> str | None:
             return f"setattr write may replace function identity: {mutation.target}"
         if isinstance(target, ast.Subscript):
             receiver = target.value
+            if _environment_scalar_config_write(scope.tree, scope.imports, target):
+                continue
             if _identity_receiver(receiver, aliases) or _provenance_identity(receiver, ctx):
                 return (
                     f"function identity namespace is written via mapping: {mutation.target}"
@@ -2458,12 +2575,29 @@ def _bound_literal_sources(
 
 
 def _bound_source_exprs(
-    expr: ast.expr, mapping: dict[str, ast.expr], tree: ast.Module
+    expr: ast.expr,
+    mapping: dict[str, ast.expr],
+    tree: ast.Module,
+    aliases: dict[str, str] | None = None,
 ) -> list[ast.expr] | None:
-    """在形参绑定 map 上把表达式解释成实际实参 source 表达式；不可证则 None。"""
+    """在形参绑定 map 上把表达式解释成实际实参 source 表达式；不可证则 None。
+
+    aliases 是 helper 内形参 alias -> 根形参名；Attribute 链按根形参实参
+    重建 source（module.Path.resolve 之类深 member 也归因到真实实参）。
+    """
     if isinstance(expr, ast.Name):
         actual = mapping.get(expr.id)
-        return [actual] if actual is not None else None
+        if actual is not None:
+            return [actual]
+        root = (aliases or {}).get(expr.id)
+        if root is not None and root in mapping:
+            return [mapping[root]]
+        return None
+    if isinstance(expr, ast.Attribute):
+        bases = _bound_source_exprs(expr.value, mapping, tree, aliases)
+        if bases is None:
+            return None
+        return [ast.Attribute(value=base, attr=expr.attr, ctx=expr.ctx) for base in bases]
     if (
         isinstance(expr, ast.Call)
         and isinstance(expr.func, ast.Attribute)
@@ -2471,7 +2605,7 @@ def _bound_source_exprs(
         and expr.args
     ):
         # dict.get(literal_key[, default])：同 literal key 读取 + 真实 default source。
-        bases = _bound_source_exprs(expr.func.value, mapping, tree)
+        bases = _bound_source_exprs(expr.func.value, mapping, tree, aliases)
         keys = _bound_literal_sources(expr.args[0], mapping, tree)
         if bases is None or keys is None:
             return None
@@ -2493,7 +2627,7 @@ def _bound_source_exprs(
                 result.append(default_expr)
         return result or None
     if isinstance(expr, ast.Subscript):
-        bases = _bound_source_exprs(expr.value, mapping, tree)
+        bases = _bound_source_exprs(expr.value, mapping, tree, aliases)
         if bases is None:
             return None
         keys = _bound_literal_sources(expr.slice, mapping, tree)
@@ -2514,8 +2648,8 @@ def _bound_source_exprs(
                 return None
         return result
     if isinstance(expr, ast.IfExp):
-        left = _bound_source_exprs(expr.body, mapping, tree)
-        right = _bound_source_exprs(expr.orelse, mapping, tree)
+        left = _bound_source_exprs(expr.body, mapping, tree, aliases)
+        right = _bound_source_exprs(expr.orelse, mapping, tree, aliases)
         if left is None or right is None:
             return None
         return left + right
@@ -7493,14 +7627,22 @@ _IMPORT_REGISTRY_VIOLATION = "import-resolution registry is mutated"
 
 
 def _expected_root_parent_index(module: str) -> int | None:
-    """由真实 caller/module 标识推出 `parents[N]` 里 N 才是 project_root 的那个 N。
+    r"""由真实 caller/module 标识推出 `parents[N]` 里 N 才是 project_root 的那个 N。
 
     readonly 证明的 caller 是 project_root 相对路径（`scripts/x.py`）或点分模块
     （`app.core.storage.schema`）；文件相对 project_root 的目录层数就是唯一
-    正确的 parent index。绝对路径、`..`、未知/空模块一律 None，保持 bootstrap
-    Unsupported，不从常量名猜。
+    正确的 parent index。Posix 绝对路径、Windows drive 绝对/ drive-relative
+    （`C:/...`、`C:\...`、`C:relative`）、UNC（`\\server\share\...`）、
+    `..`、未知/空模块一律 None，保持 bootstrap Unsupported，不从常量名猜
+    （也不臆造绝对路径与 project_root 的对应关系；bounded 契约只覆盖相对模块）。
     """
     normalized = module.strip().replace("\\", "/")
+    if not normalized or normalized.startswith("/"):
+        return None
+    # Windows drive（绝对或 drive-relative）与 UNC 形态在 real project_root 相对
+    # 层级里没有定义；保守按 unknown 拒绝，不把 "C:" 当普通目录名数层数。
+    if ":" in normalized.split("/", 1)[0]:
+        return None
     if normalized.endswith(".py"):
         stem = normalized[: -len(".py")]
         if not stem or stem.startswith("/"):
@@ -8247,6 +8389,960 @@ def _import_registry_pollution(scope: _Scope) -> str | None:
     return None
 
 
+# --------------------------------------------------------------------------- #
+# task-158 回修：canonical imported object / nested member write 防护。
+#
+# 审计对象是 project_root 里的字面模块源码；caller/helper 在 import 之后改写
+# **已导入对象本身或它的深层 member**（pathlib.Path.resolve、
+# pathlib.Path.__str__、os.path.realpath、Path.__new__ ...）时，运行期行为
+# 不再是已审计源码——即使 `Path(__file__).resolve().parents[1]` 的语法与绑定
+# 仍"看着合法"。身份不是名字：module namespace、from-import 的 class /
+# function / path alias、getattr/vars/__dict__ selector、literal container
+# 元素、helper 形参/返回值转发都归因到同一个 imported 对象；只按 AST 结构与
+# import 事实求值，不白名单 resolve/Path 名字。
+#
+# 边界（bounded，不是完整 Python type system）：
+# * 只拒绝**写**（Assign/AnnAssign/AugAssign/Del/For 目标、reflective
+#   setattr/delattr、namespace mutator、copy selector 上的嵌套写）；
+#   attribute 读/call 不受影响：Path(__file__) 仍是 path data instance，
+#   json/pandas/duckdb 等已证返回值仍是 plain data；
+# * copy 的**顶层** key/slice 写不改原 namespace/对象，保持安全；copy
+#   selector 取出原 class/function 再改其 member 仍是 shared identity
+#   mutation，必须拒绝；
+# * os.environ 是受限 string config data namespace：literal str key/value
+#   subscript 读写保持可证；environ 对象/attribute/handle 替换不是 string data；
+# * sys.path/meta_path/... 等 registry 成员由 F7 registry guard 负责，这里不
+#   重复判定，也不改写它的 root bootstrap 例外。
+# --------------------------------------------------------------------------- #
+_IMPORTED_ENV_NAMESPACES = frozenset({("os", "environ")})
+_IMPORTED_MEMBER_MUTATORS = frozenset(
+    {
+        "update",
+        "setdefault",
+        "pop",
+        "popitem",
+        "clear",
+        "__setitem__",
+        "__delitem__",
+        "__setattr__",
+        "__delattr__",
+        "append",
+        "extend",
+        "insert",
+        "remove",
+        "sort",
+        "reverse",
+    }
+)
+_IMPORTED_SETATTR_LOCALS = frozenset({"setattr", "delattr"})
+_IMPORTED_MEMBER_BUDGET = 24
+_IMPORTED_MEMBER_DEPTH = 8
+_IMPORTED_MEMBER_VIOLATION = "canonical imported object/member is written"
+
+
+class _ImportedMemberFacts:
+    """有界不动点：import 对象/成员/namespace/copy 的 AST 来源归因。"""
+
+    def __init__(self, tree: ast.Module, imports: dict[str, _Import]) -> None:
+        self.tree = tree
+        self.imports = imports
+        self.categories: dict[str, str] = {}
+        self.containers: dict[str, ast.expr] = {}
+        self.helper_returns: dict[str, str] = {}
+        self.reflective_setters: set[str] = set(_IMPORTED_SETATTR_LOCALS)
+        for local, entry in imports.items():
+            if entry.module == "builtins" and entry.name in _IMPORTED_SETATTR_LOCALS:
+                self.reflective_setters.add(local)
+            if entry.name is None:
+                root = entry.module.split(".", 1)[0]
+                bound = root if local == root else entry.module
+                self.categories[local] = f"module:{bound}"
+            else:
+                category = self._member_category(entry.module, entry.name)
+                if category is not None:
+                    self.categories[local] = category
+        self._evolve()
+
+    @staticmethod
+    def _member_category(module: str, chain: str) -> str | None:
+        if module == "sys" and chain.split(".", 1)[0] in _IMPORT_REGISTRY_MEMBERS:
+            return None
+        if (module, chain) in _IMPORTED_ENV_NAMESPACES:
+            return "env"
+        return f"member:{module}:{chain}"
+
+    @staticmethod
+    def _split(category: str | None) -> tuple[str, str, str] | None:
+        if category is None:
+            return None
+        kind, _, rest = category.partition(":")
+        if kind not in {"module", "member", "ns"}:
+            return None
+        module, _, chain = rest.partition(":")
+        return kind, module, chain
+
+    @staticmethod
+    def write_identity(category: str | None) -> bool:
+        """receiver 的 member 写是否改到 canonical imported 对象（copy 顶层除外）。"""
+        if category is None:
+            return False
+        return not category.startswith("copy:")
+
+    # -- value resolution ---------------------------------------------------
+    def _combined_candidates(
+        self, candidates: tuple[ast.expr, ...], depth: int
+    ) -> str | None:
+        """多个候选 source：任一 mutable identity 就必须 Unsupported。
+
+        只有全部候选都是已证 copy / plain data（resolve None）时才保留 copy；
+        不能用 first-non-None 让 copy 遮住共享 mutable identity（conditional /
+        BoolOp 里 copy 与 imported member 混用时 member 胜出）。
+        """
+        copy_candidate: str | None = None
+        for candidate in candidates:
+            found = self.resolve(candidate, depth + 1)
+            if found is None:
+                continue
+            if not self.write_identity(found):
+                if copy_candidate is None:
+                    copy_candidate = found
+                continue
+            return found
+        return copy_candidate
+
+    def resolve(self, expr: ast.expr | None, depth: int = 0) -> str | None:
+        if expr is None or depth > _IMPORTED_MEMBER_DEPTH:
+            return None
+        if isinstance(expr, ast.Name):
+            return self.categories.get(expr.id)
+        if isinstance(expr, ast.Attribute):
+            base = self.resolve(expr.value, depth + 1)
+            if base is None:
+                return None
+            if expr.attr == "__dict__":
+                return self._namespace_of(base)
+            return self._attribute_of(base, expr.attr)
+        if isinstance(expr, ast.Subscript):
+            container = self._container(expr.value)
+            if container is not None:
+                return self._container_element(container, expr.slice, depth + 1)
+            base = self.resolve(expr.value, depth + 1)
+            return self._selection(base, expr.slice, depth + 1)
+        if isinstance(expr, ast.Call):
+            func = expr.func
+            if isinstance(func, ast.Name):
+                if func.id == "vars" and len(expr.args) == 1 and not expr.keywords:
+                    return self._namespace_of(self.resolve(expr.args[0], depth + 1))
+                if (
+                    func.id in _COPY_CONSTRUCTOR_NAMES
+                    and len(expr.args) == 1
+                    and not expr.keywords
+                ):
+                    return self._copy_of(self.resolve(expr.args[0], depth + 1))
+                if func.id == "getattr" and len(expr.args) >= 2 and not expr.keywords:
+                    return self._getattr_category(expr, depth)
+                return self.helper_returns.get(func.id)
+            if isinstance(func, ast.Attribute):
+                base = self.resolve(func.value, depth + 1)
+                if func.attr == "copy" and not expr.args and not expr.keywords:
+                    return self._copy_of(base)
+                if func.attr == "get" and len(expr.args) == 1 and not expr.keywords:
+                    return self._selection(base, expr.args[0], depth + 1)
+                return None
+            return None
+        if isinstance(expr, ast.Starred):
+            return self.resolve(expr.value, depth + 1)
+        if isinstance(expr, ast.IfExp):
+            return self._combined_candidates((expr.body, expr.orelse), depth)
+        if isinstance(expr, ast.BoolOp):
+            return self._combined_candidates(tuple(expr.values), depth)
+        return None
+
+    def _namespace_of(self, category: str | None) -> str | None:
+        if category is None:
+            return None
+        if category == "env":
+            return "env"
+        parsed = self._split(category)
+        if parsed is None:
+            return None
+        kind, module, chain = parsed
+        if kind == "module":
+            return f"ns:{module}:"
+        return f"ns:{module}:{chain}"
+
+    def _attribute_of(self, category: str, attr: str) -> str | None:
+        parsed = self._split(category)
+        if parsed is None:
+            if category == "env":
+                return "unknown:env"
+            return None
+        kind, module, chain = parsed
+        if kind == "module":
+            return self._member_category(module, attr)
+        if kind == "member":
+            return f"member:{module}:{chain}.{attr}"
+        return f"unknown:ns:{module}:{chain}.{attr}"
+
+    def _copy_of(self, category: str | None) -> str | None:
+        if category is None or category == "env":
+            return None
+        if category.startswith("copy:"):
+            return category
+        if self._split(category) is not None or category.startswith("unknown:"):
+            return f"copy:{category}"
+        return None
+
+    def _selection(
+        self, category: str | None, key: ast.expr, depth: int
+    ) -> str | None:
+        if category is None or category == "env":
+            return None
+        if category.startswith("copy:"):
+            return self._copy_element(category[len("copy:") :], key, depth)
+        parsed = self._split(category)
+        if parsed is None:
+            return f"unknown:{category}"
+        kind, module, chain = parsed
+        if kind == "ns":
+            if isinstance(key, ast.Constant) and isinstance(key.value, str):
+                if chain:
+                    return f"member:{module}:{chain}.{key.value}"
+                return self._member_category(module, key.value)
+            return f"unknown:{category}"
+        return f"unknown:{category}"
+
+    def _copy_element(self, inner: str, key: ast.expr, depth: int) -> str | None:
+        parsed = self._split(inner)
+        if parsed is None:
+            return "unknown:copy"
+        kind, module, chain = parsed
+        if kind == "ns" and isinstance(key, ast.Constant) and isinstance(key.value, str):
+            if chain:
+                return f"member:{module}:{chain}.{key.value}"
+            return self._member_category(module, key.value)
+        return "unknown:copy"
+
+    def _getattr_category(self, call: ast.Call, depth: int) -> str | None:
+        base = self.resolve(call.args[0], depth + 1)
+        slot = call.args[1]
+        if isinstance(slot, ast.Constant) and isinstance(slot.value, str):
+            if base is None:
+                return None
+            if slot.value == "__dict__":
+                return self._namespace_of(base)
+            if self._split(base) is not None:
+                return self._attribute_of(base, slot.value)
+            return "unknown:env" if base == "env" else None
+        if base is not None:
+            return f"unknown:{base}"
+        return None
+
+    def _container(self, expr: ast.expr) -> ast.expr | None:
+        if isinstance(expr, (ast.List, ast.Tuple, ast.Set, ast.Dict)):
+            return expr
+        path = _identity_path(expr)
+        if path is None:
+            return None
+        return self.containers.get(path)
+
+    def _container_element(
+        self, container: ast.expr, key: ast.expr, depth: int
+    ) -> str | None:
+        if isinstance(container, ast.Dict):
+            if not (
+                isinstance(key, ast.Constant) and isinstance(key.value, (str, int))
+            ):
+                return "unknown:container"
+            for item_key, item_value in zip(
+                container.keys, container.values, strict=False
+            ):
+                if (
+                    isinstance(item_key, ast.Constant)
+                    and item_key.value == key.value
+                    and item_value is not None
+                ):
+                    return self.resolve(item_value, depth + 1)
+            return "unknown:container"
+        if (
+            isinstance(container, (ast.List, ast.Tuple))
+            and isinstance(key, ast.Constant)
+            and type(key.value) is int
+            and 0 <= key.value < len(container.elts)
+        ):
+            return self.resolve(container.elts[key.value], depth + 1)
+        return "unknown:container"
+
+    # -- facts evolution ----------------------------------------------------
+    def _evolve(self) -> None:
+        budget = _IMPORTED_MEMBER_BUDGET
+        changed = True
+        while changed and budget:
+            budget -= 1
+            changed = False
+            for node in ast.walk(self.tree):
+                for target, source in _provenance_pairs(node):
+                    path = _identity_path(target)
+                    if path is None:
+                        continue
+                    if isinstance(source, ast.Lambda) and isinstance(target, ast.Name):
+                        category = self.resolve(source.body)
+                        if category is not None and path not in self.helper_returns:
+                            self.helper_returns[path] = category
+                            changed = True
+                        continue
+                    if isinstance(source, ast.Name) and source.id in self.containers:
+                        current = self.containers.get(path)
+                        if current is not self.containers[source.id]:
+                            self.containers[path] = self.containers[source.id]
+                        continue
+                    if isinstance(source, (ast.List, ast.Tuple, ast.Set, ast.Dict)):
+                        self.containers[path] = source
+                        continue
+                    category = self.resolve(source)
+                    if category is not None and self.categories.get(path) != category:
+                        self.categories[path] = category
+                        changed = True
+            for function in (
+                node
+                for node in ast.walk(self.tree)
+                if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef))
+            ):
+                if function.name in self.helper_returns:
+                    continue
+                for item in ast.walk(function):
+                    if isinstance(item, ast.Return) and item.value is not None:
+                        category = self.resolve(item.value)
+                        if category is not None:
+                            self.helper_returns[function.name] = category
+                            changed = True
+                            break
+
+
+def _imported_object_member_write(scope: _Scope) -> str | None:
+    """canonical imported 对象/深层 member 的写必须 fail closed（入口 preflight）。"""
+    facts = _ImportedMemberFacts(scope.tree, scope.imports)
+    owner_of: dict[int, ast.FunctionDef | ast.AsyncFunctionDef] = {}
+    parameter_names: dict[int, set[str]] = {}
+    method_class: dict[int, ast.ClassDef] = {}
+    class_defs: dict[str, ast.ClassDef] = {}
+    functions = [
+        node
+        for node in ast.walk(scope.tree)
+        if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef))
+    ]
+    for container in ast.walk(scope.tree):
+        if isinstance(container, ast.ClassDef):
+            class_defs.setdefault(container.name, container)
+            for item in container.body:
+                if isinstance(item, (ast.FunctionDef, ast.AsyncFunctionDef)):
+                    method_class[id(item)] = container
+    for function in functions:
+        for node in _provenance_own_nodes(function):
+            owner_of[id(node)] = function
+        names = {
+            argument.arg
+            for argument in function.args.posonlyargs
+            + function.args.args
+            + function.args.kwonlyargs
+        }
+        if function.args.vararg is not None:
+            names.add(function.args.vararg.arg)
+        if function.args.kwarg is not None:
+            names.add(function.args.kwarg.arg)
+        parameter_names[id(function)] = names
+
+    # receiver 不按字面参数名授权：只有 class body 里的实例方法/classmethod 的第一个
+    # 位置形参是 receiver；staticmethod 与普通 helper 一律走既有实参归因。
+    def _positional(function: ast.FunctionDef | ast.AsyncFunctionDef):
+        return function.args.posonlyargs + function.args.args
+
+    def _decorator_names(function: ast.FunctionDef | ast.AsyncFunctionDef) -> set[str]:
+        names: set[str] = set()
+        for decorator in function.decorator_list:
+            if isinstance(decorator, ast.Name):
+                names.add(decorator.id)
+            elif isinstance(decorator, ast.Attribute):
+                names.add(decorator.attr)
+        return names
+
+    self_param_of: dict[int, str] = {}
+    class_param_of: dict[int, str] = {}
+    for function in functions:
+        positional = _positional(function)
+        if not positional or id(function) not in method_class:
+            continue
+        decorators = _decorator_names(function)
+        if "staticmethod" in decorators:
+            continue
+        if "classmethod" in decorators:
+            class_param_of[id(function)] = positional[0].arg
+        else:
+            self_param_of[id(function)] = positional[0].arg
+
+    def _direct_receiver_roots(function, name: str) -> set[str]:
+        """receiver 的直接 Name alias（h = self / h = cls），有界不动点。"""
+        roots = {name}
+        changed = True
+        while changed:
+            changed = False
+            for node in _provenance_own_nodes(function):
+                if isinstance(node, ast.Assign):
+                    targets, value = list(node.targets), node.value
+                elif isinstance(node, ast.AnnAssign) and node.value is not None:
+                    targets, value = [node.target], node.value
+                else:
+                    continue
+                if isinstance(value, ast.Name) and value.id in roots:
+                    for target in targets:
+                        if isinstance(target, ast.Name) and target.id not in roots:
+                            roots.add(target.id)
+                            changed = True
+        return roots
+
+    receiver_roots_of: dict[int, set[str]] = {}
+    for function in functions:
+        receiver = self_param_of.get(id(function)) or class_param_of.get(id(function))
+        if receiver is not None:
+            receiver_roots_of[id(function)] = _direct_receiver_roots(function, receiver)
+
+    field_assignments_cache: dict[
+        int,
+        dict[str, list[tuple[ast.FunctionDef | ast.AsyncFunctionDef, ast.expr]]],
+    ] = {}
+
+    def _field_target_name(target: ast.expr, receiver: str) -> str | None:
+        if (
+            isinstance(target, ast.Attribute)
+            and isinstance(target.value, ast.Name)
+            and target.value.id == receiver
+        ):
+            return target.attr
+        return None
+
+    def _class_field_assignments(klass: ast.ClassDef):
+        """class 内所有 receiver.field = value / setattr(receiver, 'field', value) 来源。"""
+        cached = field_assignments_cache.get(id(klass))
+        if cached is not None:
+            return cached
+        result: dict[
+            str, list[tuple[ast.FunctionDef | ast.AsyncFunctionDef, ast.expr]]
+        ] = {}
+        for method in klass.body:
+            if not isinstance(method, (ast.FunctionDef, ast.AsyncFunctionDef)):
+                continue
+            receiver = self_param_of.get(id(method)) or class_param_of.get(id(method))
+            if receiver is None:
+                continue
+            for node in _provenance_own_nodes(method):
+                if isinstance(node, ast.Assign):
+                    targets, value = list(node.targets), node.value
+                elif isinstance(node, ast.AnnAssign) and node.value is not None:
+                    targets, value = [node.target], node.value
+                elif (
+                    isinstance(node, ast.Expr)
+                    and isinstance(node.value, ast.Call)
+                    and isinstance(node.value.func, ast.Name)
+                    and node.value.func.id == "setattr"
+                    and len(node.value.args) == 3
+                    and isinstance(node.value.args[0], ast.Name)
+                    and node.value.args[0].id == receiver
+                    and isinstance(node.value.args[1], ast.Constant)
+                    and isinstance(node.value.args[1].value, str)
+                ):
+                    result.setdefault(node.value.args[1].value, []).append(
+                        (method, node.value.args[2])
+                    )
+                    continue
+                else:
+                    continue
+                pairs: list[tuple[ast.expr, ast.expr]] = []
+                if (
+                    len(targets) == 1
+                    and isinstance(targets[0], (ast.Tuple, ast.List))
+                    and isinstance(value, (ast.Tuple, ast.List))
+                    and len(targets[0].elts) == len(value.elts)
+                ):
+                    pairs = list(zip(targets[0].elts, value.elts, strict=False))
+                else:
+                    pairs = [(target, value) for target in targets]
+                for target, source in pairs:
+                    field = _field_target_name(target, receiver)
+                    if field is not None:
+                        result.setdefault(field, []).append((method, source))
+        field_assignments_cache[id(klass)] = result
+        return result
+
+    construction_nominal_cache: dict[int, bool] = {}
+
+    def _construction_is_nominal(klass: ast.ClassDef) -> bool:
+        """class 构造仍返回该类实例（无 decorator/metaclass/base/__new__ 替换）。"""
+        cached = construction_nominal_cache.get(id(klass))
+        if cached is not None:
+            return cached
+        nominal = True
+        if klass.decorator_list or klass.keywords or klass.bases:
+            nominal = False
+        if nominal:
+            for member in klass.body:
+                if (
+                    isinstance(member, (ast.FunctionDef, ast.AsyncFunctionDef))
+                    and member.name == "__new__"
+                ):
+                    nominal = False
+                    break
+                if isinstance(member, (ast.Assign, ast.AnnAssign)):
+                    targets = (
+                        member.targets if isinstance(member, ast.Assign) else [member.target]
+                    )
+                    if member.value is not None and any(
+                        isinstance(target, ast.Name) and target.id == "__new__"
+                        for target in targets
+                    ):
+                        nominal = False
+                        break
+        if nominal:
+            for node in ast.walk(scope.tree):
+                if isinstance(node, (ast.Assign, ast.AnnAssign)):
+                    targets = node.targets if isinstance(node, ast.Assign) else [node.target]
+                    if any(
+                        isinstance(target, ast.Name) and target.id == klass.name
+                        for target in targets
+                    ):
+                        nominal = False
+                        break
+                if (
+                    isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef))
+                    and node.name == klass.name
+                ):
+                    nominal = False
+                    break
+                if isinstance(node, (ast.Import, ast.ImportFrom)):
+                    for alias in node.names:
+                        local = alias.asname or alias.name.split(".", 1)[0]
+                        if local == klass.name:
+                            nominal = False
+                            break
+                    if not nominal:
+                        break
+        construction_nominal_cache[id(klass)] = nominal
+        return nominal
+
+    def _value_sources(function, value: ast.expr) -> list[ast.expr] | None:
+        """字段 value 的真实来源；形参承载必须追到文件内 callsite 的真实实参。"""
+        params = parameter_names.get(id(function), set())
+        aliases = _helper_parameter_alias_roots(function, params)
+        if not any(
+            isinstance(item, ast.Name) and (item.id in params or item.id in aliases)
+            for item in ast.walk(value)
+        ):
+            return [value]
+        klass = method_class.get(id(function))
+        if klass is not None and function.name == "__init__" and _positional(function):
+            if not _construction_is_nominal(klass):
+                return None
+            sources: list[ast.expr] = []
+            found = False
+            for call in ast.walk(scope.tree):
+                if not (
+                    isinstance(call, ast.Call)
+                    and isinstance(call.func, ast.Name)
+                    and call.func.id == klass.name
+                ):
+                    continue
+                # class 调用构造时 receiver 由解释器隐式绑定，实参对应 self 之后形参。
+                mapping = _call_argument_bindings(function, call, skip_first=True)
+                if mapping is None:
+                    return None
+                resolved = _bound_source_exprs(value, mapping, scope.tree, aliases)
+                if resolved is None:
+                    return None
+                sources.extend(resolved)
+                found = True
+            # 文件内没有构造点：字段真实值未知，不能当 caller-owned plain 洗白。
+            return sources if found else None
+        actuals = _provenance_helper_actual_sources(scope.tree, function, value)
+        if not actuals:
+            return None
+        return actuals
+
+    field_values_cache: dict[tuple[int, str], list[ast.expr] | None] = {}
+
+    def _field_value_exprs(function, field: str) -> list[ast.expr] | None:
+        klass = method_class.get(id(function))
+        if klass is None:
+            return None
+        key = (id(klass), field)
+        if key in field_values_cache:
+            return field_values_cache[key]
+        field_values_cache[key] = None
+        assignments = _class_field_assignments(klass).get(field)
+        if not assignments:
+            return None
+        values: list[ast.expr] = []
+        for owner, value in assignments:
+            expanded = _value_sources(owner, value)
+            if expanded is None:
+                return None
+            values.extend(expanded)
+        result = values or None
+        field_values_cache[key] = result
+        return result
+
+    marker = object()
+
+    def _self_chain(expr: ast.expr, roots: set[str]):
+        """receiver 必须是纯 receiver.attr/subscript(字面) 链；否则不按 self 归因。"""
+        segments: list[tuple[str, str, ast.expr | None]] = []
+        node = expr
+        while True:
+            if isinstance(node, ast.Attribute):
+                segments.append(("attr", node.attr, None))
+                node = node.value
+            elif isinstance(node, ast.Subscript):
+                segments.append(("item", "", node.slice))
+                node = node.value
+            elif isinstance(node, ast.Name) and node.id in roots:
+                segments.reverse()
+                return segments
+            else:
+                return None
+
+    def _expand_self(function, expr: ast.expr):
+        """receiver 展开成真实 value source；None 表示 self 字段来源不可归属。"""
+        roots = receiver_roots_of.get(id(function))
+        if roots is None:
+            return (False, [])
+        segments = _self_chain(expr, roots)
+        if segments is None:
+            return (False, [])
+        candidates: list[object] = [marker]
+        for kind, attr, slice_expr in segments:
+            expanded: list[object] = []
+            for candidate in candidates:
+                if candidate is marker:
+                    if kind != "attr":
+                        return (True, None)
+                    values = _field_value_exprs(function, attr)
+                    if values is None:
+                        return (True, None)
+                    expanded.extend(values)
+                elif kind == "attr":
+                    expanded.append(
+                        ast.Attribute(value=candidate, attr=attr, ctx=ast.Load())
+                    )
+                else:
+                    expanded.append(
+                        ast.Subscript(value=candidate, slice=slice_expr, ctx=ast.Load())
+                    )
+            if not expanded:
+                return (True, None)
+            candidates = expanded
+        return (True, candidates)
+
+    def _register_receiver_aliases() -> None:
+        """self 字段局部 alias / method return alias 也归因，防止换 receiver 形态。"""
+        for function in functions:
+            if id(function) not in receiver_roots_of:
+                continue
+            for node in _provenance_own_nodes(function):
+                target: ast.expr | None = None
+                value: ast.expr | None = None
+                if isinstance(node, ast.Assign) and len(node.targets) == 1:
+                    target, value = node.targets[0], node.value
+                elif isinstance(node, ast.AnnAssign) and node.value is not None:
+                    target, value = node.target, node.value
+                if not (isinstance(target, ast.Name) and value is not None):
+                    continue
+                rooted, candidates = _expand_self(function, value)
+                if not rooted or candidates is None:
+                    continue
+                categories = [
+                    facts.resolve(candidate)
+                    for candidate in candidates
+                    if candidate is not marker
+                ]
+                imported = next(
+                    (
+                        category
+                        for category in categories
+                        if category is not None and facts.write_identity(category)
+                    ),
+                    None,
+                )
+                if imported is not None:
+                    facts.categories.setdefault(target.id, imported)
+            for value in (
+                node.value
+                for node in _provenance_own_nodes(function)
+                if isinstance(node, ast.Return) and node.value is not None
+            ):
+                rooted, candidates = _expand_self(function, value)
+                if not rooted:
+                    continue
+                if candidates is None:
+                    facts.helper_returns.setdefault(function.name, "unknown:self")
+                    continue
+                categories = [
+                    facts.resolve(candidate)
+                    for candidate in candidates
+                    if candidate is not marker
+                ]
+                imported = next(
+                    (
+                        category
+                        for category in categories
+                        if category is not None and facts.write_identity(category)
+                    ),
+                    None,
+                )
+                if imported is not None:
+                    facts.helper_returns.setdefault(function.name, imported)
+
+    class_alias_of: dict[str, str] = {}
+    for node in ast.walk(scope.tree):
+        if (
+            isinstance(node, ast.Assign)
+            and len(node.targets) == 1
+            and isinstance(node.targets[0], ast.Name)
+            and isinstance(node.value, ast.Name)
+            and node.value.id in class_defs
+        ):
+            class_alias_of[node.targets[0].id] = node.value.id
+    unbound_method_aliases: set[str] = set()
+    for node in ast.walk(scope.tree):
+        if not (
+            isinstance(node, ast.Assign)
+            and len(node.targets) == 1
+            and isinstance(node.targets[0], ast.Name)
+            and isinstance(node.value, ast.Attribute)
+        ):
+            continue
+        base = node.value.value
+        if isinstance(base, ast.Name) and (
+            base.id in class_defs or base.id in class_alias_of
+        ):
+            unbound_method_aliases.add(node.targets[0].id)
+
+    module_bound_names = {
+        node.name
+        for node in scope.tree.body
+        if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef))
+    }
+    for node in scope.tree.body:
+        if isinstance(node, (ast.Assign, ast.AnnAssign)):
+            targets = node.targets if isinstance(node, ast.Assign) else [node.target]
+            module_bound_names.update(
+                target.id for target in targets if isinstance(target, ast.Name)
+            )
+        elif isinstance(node, (ast.Import, ast.ImportFrom)):
+            module_bound_names.update(
+                alias.asname or alias.name.split(".", 1)[0] for alias in node.names
+            )
+
+    unbound_cache: dict[int, str | None] = {}
+
+    def _unbound_self_violation(function, self_name: str) -> str | None:
+        """Class.method(imported_module, ...) 把 imported 对象当 self：必须拒绝。"""
+        if id(function) in unbound_cache:
+            return unbound_cache[id(function)]
+        klass = method_class.get(id(function))
+        class_name = klass.name if klass is not None else ""
+        result: str | None = None
+        for call in ast.walk(scope.tree):
+            if not isinstance(call, ast.Call):
+                continue
+            callee = call.func
+            unbound = False
+            if isinstance(callee, ast.Name) and callee.id == function.name:
+                # 只有该名字不是模块级 def/class/import/赋值时，裸名调用才可能是
+                # “把 self 当普通实参”的 unbound class method 调用。
+                unbound = function.name not in module_bound_names
+            elif isinstance(callee, ast.Attribute) and callee.attr == function.name:
+                base = callee.value
+                if isinstance(base, ast.Name) and (
+                    base.id in class_defs
+                    or base.id in class_alias_of
+                    or base.id in unbound_method_aliases
+                ):
+                    unbound = True
+            if not unbound:
+                continue
+            mapping = _call_argument_bindings(function, call, skip_first=False)
+            actual = mapping.get(self_name) if mapping is not None else None
+            if actual is None:
+                result = (
+                    f"{class_name}.{function.name} is called unbound with an "
+                    "unattributable self actual"
+                )
+                break
+            if facts.write_identity(facts.resolve(actual)):
+                result = (
+                    f"{class_name}.{function.name}(...) unbound call passes imported "
+                    f"object as self ({ast.unparse(actual)})"
+                )
+                break
+            if isinstance(actual, ast.Name):
+                call_owner = owner_of.get(id(call))
+                if call_owner is not None and actual.id in parameter_names.get(
+                    id(call_owner), set()
+                ):
+                    result = (
+                        f"{class_name}.{function.name}(...) unbound call passes "
+                        f"unknown external self {actual.id!r}"
+                    )
+                    break
+        unbound_cache[id(function)] = result
+        return result
+
+    def _self_receiver_violation(
+        function, receiver: ast.expr, candidates: list[object] | None
+    ) -> str | None:
+        self_name = self_param_of.get(id(function)) or class_param_of.get(
+            id(function)
+        )
+        if self_name is None:
+            return None
+        if id(function) in self_param_of:
+            unbound = _unbound_self_violation(function, self_name)
+            if unbound is not None:
+                return f"{ast.unparse(receiver)} ({unbound})"
+        if candidates is None:
+            return (
+                f"{ast.unparse(receiver)} (self field provenance is not attributable: "
+                "field value source is dynamic/parameter/helper/return alias)"
+            )
+        for candidate in candidates:
+            if candidate is marker:
+                return None
+            if facts.write_identity(facts.resolve(candidate)):
+                return (
+                    f"{ast.unparse(receiver)} (self field resolves to imported "
+                    f"object {ast.unparse(candidate)})"
+                )
+        return None
+
+    _register_receiver_aliases()
+
+    def _helper_param_identity(receiver: ast.expr, node: ast.AST) -> str | None:
+        function = owner_of.get(id(node))
+        if function is None:
+            return None
+        rooted, candidates = _expand_self(function, receiver)
+        if rooted:
+            return _self_receiver_violation(function, receiver, candidates)
+        params = parameter_names.get(id(function), set())
+        aliases = _helper_parameter_alias_roots(function, params)
+        if not any(
+            isinstance(item, ast.Name)
+            and (item.id in params or item.id in aliases)
+            for item in ast.walk(receiver)
+        ):
+            return None
+        actuals = _provenance_helper_actual_sources(scope.tree, function, receiver)
+        if actuals is None:
+            return (
+                f"{ast.unparse(receiver)} (helper actual source is not "
+                "attributable: starred/dynamic/unsupported argument shape)"
+            )
+        if not actuals:
+            # 文件内没有调用点：模型只覆盖本树 caller，bounded 不宣称外部安全。
+            return None
+        for actual in actuals:
+            if facts.write_identity(facts.resolve(actual)):
+                return f"{ast.unparse(receiver)} (helper actual {ast.unparse(actual)})"
+        return None
+
+    def _receiver_violation(receiver: ast.expr, node: ast.AST) -> str | None:
+        if facts.write_identity(facts.resolve(receiver)):
+            return ast.unparse(receiver)
+        return _helper_param_identity(receiver, node)
+
+    def _env_scalar_write(value: ast.expr | None, key: ast.expr) -> bool:
+        return (
+            isinstance(key, ast.Constant)
+            and isinstance(key.value, str)
+            and isinstance(value, ast.Constant)
+            and isinstance(value.value, str)
+        )
+
+    def _target_violation(
+        target: ast.expr, node: ast.AST, value: ast.expr | None
+    ) -> str | None:
+        items = target.elts if isinstance(target, (ast.Tuple, ast.List)) else [target]
+        for item in items:
+            if isinstance(item, ast.Starred):
+                item = item.value
+            if isinstance(item, ast.Attribute):
+                found = _receiver_violation(item.value, node)
+                if found is not None:
+                    return f"imported object member {item.attr!r} is written: {found}"
+            elif isinstance(item, ast.Subscript):
+                if facts.resolve(item.value) == "env":
+                    if not _env_scalar_write(value, item.slice):
+                        return (
+                            "environment namespace is written with non-string/"
+                            f"unknown value: {ast.unparse(item)}"
+                        )
+                    continue
+                found = _receiver_violation(item.value, node)
+                if found is not None:
+                    return f"imported object entry is written: {found}"
+        return None
+
+    def _call_violation(call: ast.Call) -> str | None:
+        func = call.func
+        if isinstance(func, ast.Name) and func.id in facts.reflective_setters:
+            if not call.args or any(isinstance(arg, ast.Starred) for arg in call.args):
+                return f"reflective setter shape is not audited: {ast.unparse(call)}"
+            found = _receiver_violation(call.args[0], call)
+            if found is not None:
+                return f"imported identity is rewritten via {func.id}(): {found}"
+            return None
+        if isinstance(func, ast.Attribute) and func.attr in _IMPORTED_MEMBER_MUTATORS:
+            category = facts.resolve(func.value)
+            if category == "env":
+                return (
+                    "environment namespace handle is mutated via "
+                    f".{func.attr}(): {ast.unparse(call)}"
+                )
+            found = _receiver_violation(func.value, call)
+            if found is not None:
+                return f"imported object member is mutated via .{func.attr}(): {found}"
+            return None
+        if isinstance(func, ast.Name):
+            category = facts.resolve(func)
+            if (
+                category is not None
+                and category.startswith("member:")
+                and category.rsplit(".", 1)[-1] in _IMPORTED_MEMBER_MUTATORS
+            ):
+                return f"stored imported member mutator is called: {ast.unparse(call)}"
+        return None
+
+    for node in ast.walk(scope.tree):
+        if isinstance(node, ast.Assign):
+            targets, value = list(node.targets), node.value
+        elif isinstance(node, (ast.AnnAssign, ast.AugAssign)):
+            targets, value = [node.target], node.value
+        elif isinstance(node, ast.Delete):
+            targets, value = list(node.targets), None
+        elif isinstance(node, ast.For):
+            targets, value = [node.target], None
+        elif isinstance(node, ast.Call):
+            violation = _call_violation(node)
+            if violation is not None:
+                return violation
+            continue
+        else:
+            continue
+        for target in targets:
+            violation = _target_violation(target, node, value)
+            if violation is not None:
+                return violation
+    return None
+
+
 def _module_type_namespace_write(tree: ast.Module, imports: dict[str, _Import]) -> bool:
     """types.ModuleType()/importlib.import_module() 得到的可变 namespace 被写入。
 
@@ -8398,6 +9494,13 @@ def _tree_effect_preflight(scope: _Scope) -> list[str]:
         rejections.append(
             f"tree rewrites function identity ({identity}); runtime behavior is not the "
             "audited source body (entry preflight, independent of datetime/ISO proof)"
+        )
+    imported_member = _imported_object_member_write(scope)
+    if imported_member is not None:
+        rejections.append(
+            f"{_IMPORTED_MEMBER_VIOLATION} ({imported_member}); runtime behavior may no "
+            "longer be the audited imported module/member source (entry preflight, "
+            "independent of datetime/ISO proof)"
         )
     return rejections
 
@@ -10829,6 +11932,9 @@ def prove_duckdb_read_connection(
         _PROOF_BOUNDARIES_COMMON
         + (
             "只审计 read_connection 及其文件内 helper 的 connect 参数；不枚举调用方",
+            "caller AST 只用于定位字面 import；caller 的 import 解析注册表/整树 source "
+            "identity 不在本 proof 内（这是目标类方法的 readonly-sql fact，不是 "
+            "whole-caller source proof）",
             "只有 read_only 字面 True 才算只读；变量/取反/异常回退都不算",
         ),
     )

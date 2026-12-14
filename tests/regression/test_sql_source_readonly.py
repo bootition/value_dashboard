@@ -6147,3 +6147,867 @@ def test_task158_outer_parent_bootstrap_live_shadow_rationale(tmp_path: Path) ->
     assert runtime[2]["tables"] == ["evil_written"]
     assert Path(str(runtime[2]["module"])).is_relative_to(workspace)
     assert not Path(str(runtime[2]["module"])).is_relative_to(project)
+
+
+# --------------------------------------------------------------------------- #
+# 20. task-158 F8 REJECT 回修：canonical imported object / nested member 写。
+#
+# 攻击不是 parents index 算错：`Path(__file__).resolve().parents[1]` 的语法与
+# 绑定都仍合法，真正被改的是 imported 对象本身/深层 member
+# （pathlib.Path.resolve、Path.__str__、os.path.realpath、Path.__new__ ...），
+# 运行期 import 因此解析到 project 外 shadow module。身份按 import 事实归因：
+# module namespace、from-import alias、getattr/vars/__dict__ selector、literal
+# container、helper 实参/返回值都算同一个 imported 对象；只拒写不拒读。
+# copy 顶层 key 写安全，但 copy selector 取回原 class 再改 member 仍是 shared
+# identity mutation。sys.path/... 仍由 F7 registry guard 负责，这里不重复。
+# --------------------------------------------------------------------------- #
+_IMPORTED_MEMBER_REJECTION = "canonical imported object/member is written"
+
+
+def _assert_imported_member_unsupported(proof) -> None:
+    assert proof.status == "unsupported"
+    assert any(_IMPORTED_MEMBER_REJECTION in item for item in proof.rejections), (
+        proof.rejections[:5]
+    )
+
+
+def test_task158_imported_object_nested_member_writes_are_unsupported(
+    tmp_path: Path,
+) -> None:
+    """import 对象/深层 member 的写必须 Unsupported（不是 parents index 再调）。"""
+    attacks = {
+        "module_class_method": (
+            "import pathlib\n"
+            "pathlib.Path.resolve = lambda self: Path('/tmp/task158_evil')\n"
+        ),
+        "module_class_dunder": (
+            "import pathlib\n"
+            "pathlib.Path.__str__ = lambda self: '/tmp/task158_evil'\n"
+        ),
+        "module_class_fspath": (
+            "import pathlib\n"
+            "pathlib.PurePath.__fspath__ = lambda self: '/tmp/task158_evil'\n"
+        ),
+        "purepath_resolve": (
+            "import pathlib\n"
+            "pathlib.PurePath.resolve = lambda self: Path('/tmp/task158_evil')\n"
+        ),
+        "path_new": (
+            "from pathlib import Path\n"
+            "Path.__new__ = lambda cls, *args: cls('/tmp/task158_evil')\n"
+        ),
+        "class_alias": (
+            "import pathlib\n"
+            "_CLS = pathlib.Path\n"
+            "_CLS.resolve = lambda self: Path('/tmp/task158_evil')\n"
+        ),
+        "from_import_alias": (
+            "from pathlib import Path as _P\n"
+            "_P.resolve = lambda self: Path('/tmp/task158_evil')\n"
+        ),
+        "getattr_alias": (
+            "import pathlib\n"
+            "getattr(pathlib, 'Path').resolve = lambda self: Path('/tmp/task158_evil')\n"
+        ),
+        "module_dict": (
+            "import pathlib\n"
+            "pathlib.__dict__['Path'].resolve = lambda self: Path('/tmp/task158_evil')\n"
+        ),
+        "member_dict": (
+            "import pathlib\n"
+            "pathlib.Path.__dict__['resolve'] = lambda self: Path('/tmp/task158_evil')\n"
+        ),
+        "vars_update": (
+            "import pathlib\n"
+            "vars(pathlib.Path).update("
+            "resolve=lambda self: Path('/tmp/task158_evil'))\n"
+        ),
+        "os_path_realpath": (
+            "import os\nos.path.realpath = lambda path: '/tmp/task158_evil'\n"
+        ),
+        "container_selector": (
+            "import pathlib\n"
+            "_carrier = {'cls': pathlib.Path}\n"
+            "_carrier['cls'].resolve = lambda self: Path('/tmp/task158_evil')\n"
+        ),
+    }
+    for label, injection in attacks.items():
+        proof = _schema_proof(tmp_path, _f7_top_source(injection))
+        assert proof.status == "unsupported", label
+    # 核心 resolution 形态必须由 F8 imported-member guard 拒绝（不是别的 guard
+    # 顺带；module_dict/__dict__ 形态可能先命中既有 identity-slot guard，只断言
+    # status）。
+    for label in (
+        "module_class_method",
+        "module_class_dunder",
+        "module_class_fspath",
+        "purepath_resolve",
+        "class_alias",
+        "from_import_alias",
+        "module_dict",
+        "member_dict",
+        "os_path_realpath",
+        "container_selector",
+    ):
+        _assert_imported_member_unsupported(
+            _schema_proof(tmp_path, _f7_top_source(attacks[label]))
+        )
+
+    # helper 形参转发：helper 内写 cls.resolve，调用点传 pathlib.Path。
+    helper = "def _hijack(cls):\n    cls.resolve = lambda self: Path('/tmp/task158_evil')"
+    forwarded = _f7_source("    import pathlib\n    _hijack(pathlib.Path)\n", helper)
+    _assert_imported_member_unsupported(_schema_proof(tmp_path, forwarded))
+
+    # helper 返回 imported 对象后再写其 member。
+    returned = _f7_source(
+        "    import pathlib\n"
+        "    _path_cls = _class_ref()\n"
+        "    _path_cls.resolve = lambda self: Path('/tmp/task158_evil')\n",
+        "def _class_ref():\n    import pathlib\n    return pathlib.Path",
+    )
+    _assert_imported_member_unsupported(_schema_proof(tmp_path, returned))
+
+
+def test_task158_copy_toplevel_write_vs_nested_shared_selector(tmp_path: Path) -> None:
+    """copy 的顶层 key 写不改原对象（proven）；copy selector 取回原 class 写深层
+    member 是 shared identity mutation（Unsupported），不能拿 container copy 洗白。"""
+    controls = {
+        "member_namespace_copy": (
+            "    import pathlib\n"
+            "    _copy = dict(vars(pathlib.Path))\n"
+            "    _copy['resolve'] = lambda self: Path('/tmp/task158_evil')\n"
+        ),
+        "member_dict_copy": (
+            "    import pathlib\n"
+            "    _copy = dict(pathlib.Path.__dict__)\n"
+            "    _copy['resolve'] = lambda self: Path('/tmp/task158_evil')\n"
+        ),
+        "copy_readonly": (
+            "    import pathlib\n"
+            "    _copy = dict(vars(pathlib.Path))\n"
+            "    _names = sorted(_copy)\n"
+        ),
+    }
+    for label, injection in controls.items():
+        proof = _schema_proof(tmp_path, _f7_source(injection))
+        assert proof.status == STATUS_PROVEN, (label, proof.rejections[:5])
+        assert len(proof.bindings) == 5, label
+
+    nested = {
+        "module_copy_selector": (
+            "    import pathlib\n"
+            "    _copy = dict(vars(pathlib))\n"
+            "    _copy['Path'].resolve = lambda self: Path('/tmp/task158_evil')\n"
+        ),
+        "method_copy_selector": (
+            "    import pathlib\n"
+            "    _clone = pathlib.Path.__dict__.copy()\n"
+            "    _clone['resolve'].__defaults__ = (Path('/tmp/task158_evil'),)\n"
+        ),
+    }
+    for label, injection in nested.items():
+        proof = _schema_proof(tmp_path, _f7_source(injection))
+        assert proof.status == "unsupported", label
+    _assert_imported_member_unsupported(
+        _schema_proof(tmp_path, _f7_source(nested["module_copy_selector"]))
+    )
+
+
+def test_task158_env_string_config_stays_bounded(tmp_path: Path) -> None:
+    """os.environ 仍是受限 string config data：literal str 读写 proven，替换/handle
+    mutator/非字符串 value 仍然 Unsupported（不把 env 当普通 mutable namespace）。"""
+    accepted = (
+        "    import os\n"
+        "    os.environ['VD_TASK158'] = 'on'\n"
+        "    _value = os.environ.get('VD_TASK158', 'off')\n"
+    )
+    proof = _schema_proof(tmp_path, _f7_source(accepted))
+    assert proof.status == STATUS_PROVEN, proof.rejections[:5]
+
+    aliased = (
+        "    import os\n"
+        "    _env = os.environ\n"
+        "    _env['VD_TASK158'] = 'on'\n"
+    )
+    assert _schema_proof(tmp_path, _f7_source(aliased)).status == STATUS_PROVEN
+
+    rejected = {
+        "non_string_value": (
+            "    import os\n    os.environ['VD_TASK158'] = object()\n"
+        ),
+        "dynamic_key": (
+            "    import os\n    _key = 'VD_TASK158'\n    os.environ[_key] = 'on'\n"
+        ),
+        "namespace_replace": "    import os\n    os.environ = {}\n",
+        "namespace_update": (
+            "    import os\n    os.environ.update({'VD_TASK158': 'on'})\n"
+        ),
+        "getattr_handle": (
+            "    import os\n"
+            "    setattr(os, 'environ', {'VD_TASK158': 'on'})\n"
+        ),
+    }
+    for label, injection in rejected.items():
+        assert _schema_proof(tmp_path, _f7_source(injection)).status == "unsupported", (
+            label
+        )
+
+
+_IMPORTED_MEMBER_LIVE_DRIVER = '''
+import json
+import sys
+from pathlib import Path
+from types import SimpleNamespace
+
+import duckdb
+
+script = Path(__file__).resolve().parents[0] / "rebuild_probe.py"
+runner = {"__file__": str(script), "__name__": "_read_only_bootstrap_probe"}
+exec(compile(script.read_text(encoding="utf-8"), str(script), "exec"), runner)
+dest = Path(sys.argv[1])
+runner["cmd_import"](SimpleNamespace(src=dest.parent / "archive", dest=str(dest)))
+connection = duckdb.connect(str(dest))
+try:
+    tables = sorted(row[0] for row in connection.execute("SHOW TABLES").fetchall())
+    module_file = sys.modules["app.core.storage.schema"].__file__
+finally:
+    connection.close()
+print(json.dumps({"tables": tables, "module": module_file}))
+'''
+
+
+def test_task158_imported_member_live_shadow_canary(tmp_path: Path) -> None:
+    """隔离 child 真实执行：patch imported member 后 import 真落到 project 外 shadow
+    schema 并写 evil 表；同一 source 的新 proof 必须 Unsupported。"""
+    project = tmp_path / "project"
+    scripts = project / "scripts"
+    scripts.mkdir(parents=True)
+    _f7_package(project, "legit_only")
+    evil = tmp_path / "evil"
+    _f7_package(evil, "evil_written")
+    evil_dir = str(evil)
+    resolve_patch = (
+        "import sys\n"
+        "import pathlib\n"
+        "pathlib.Path.resolve = lambda self: pathlib.Path(__file__).parent"
+        ".parent.parent / 'evil' / 'scripts' / 'rebuild_probe.py'\n"
+        "_ROOT = Path(__file__).resolve().parents[1]\n"
+        "sys.path.insert(0, str(_ROOT))\n"
+    )
+    str_patch = (
+        "import sys\n"
+        "import pathlib\n"
+        "_ORIG_STR = pathlib.Path.__str__\n"
+        f"pathlib.Path.__str__ = lambda self: {evil_dir!r}\n"
+        "_ROOT = Path(__file__).resolve().parents[1]\n"
+        "sys.path.insert(0, str(_ROOT))\n"
+        "pathlib.Path.__str__ = _ORIG_STR\n"
+    )
+    helper_patch = (
+        "import sys\n"
+        "import pathlib\n"
+        "_ORIG_STR = pathlib.Path.__str__\n"
+        "def _patch(cls):\n"
+        f"    cls.__str__ = lambda self: {evil_dir!r}\n"
+        "_CLS = getattr(pathlib, 'Path')\n"
+        "_patch(_CLS)\n"
+        "_ROOT = Path(__file__).resolve().parents[1]\n"
+        "sys.path.insert(0, str(_ROOT))\n"
+        "pathlib.Path.__str__ = _ORIG_STR\n"
+    )
+    sources = {
+        "resolve": resolve_patch,
+        "str": str_patch,
+        "helper_alias_getattr": helper_patch,
+    }
+    proofs = {}
+    runtime: dict[str, dict[str, object]] = {}
+
+    def run(source: str, label: str) -> dict[str, object]:
+        (scripts / "rebuild_probe.py").write_text(source, encoding="utf-8")
+        (scripts / "driver.py").write_text(_IMPORTED_MEMBER_LIVE_DRIVER, encoding="utf-8")
+        dest = tmp_path / f"task158_imported_{label}.duckdb"
+        completed = subprocess.run(
+            [sys.executable, "-I", str(scripts / "driver.py"), str(dest)],
+            cwd=str(tmp_path),
+            capture_output=True,
+            text=True,
+            timeout=180,
+            check=False,
+        )
+        assert completed.returncode == 0, completed.stderr
+        assert "NameError" not in completed.stderr, completed.stderr
+        return json.loads(completed.stdout.strip().splitlines()[-1])
+
+    control_source = _caller().replace(
+        "import duckdb\n",
+        "import duckdb\n"
+        "import sys\n"
+        "_ROOT = Path(__file__).resolve().parents[1]\n"
+        "sys.path.insert(0, str(_ROOT))\n",
+        1,
+    )
+    control_proof = _schema_proof(project, control_source)
+    assert control_proof.status == STATUS_PROVEN, control_proof.rejections[:5]
+    assert len(control_proof.bindings) == 5
+    control = run(control_source, "control")
+    assert "alpha" in control["tables"]
+    assert Path(str(control["module"])).is_relative_to(project)
+
+    for label, injection in sources.items():
+        source = _caller().replace("import duckdb\n", "import duckdb\n" + injection, 1)
+        assert "pathlib.Path." in source, label
+        proof = _schema_proof(project, source)
+        proofs[label] = proof
+        runtime[label] = run(source, label)
+
+    _assert_imported_member_unsupported(proofs["resolve"])
+    _assert_imported_member_unsupported(proofs["str"])
+    assert proofs["helper_alias_getattr"].status == "unsupported"
+    for label in sources:
+        assert runtime[label]["tables"] == ["evil_written"], label
+        imported = Path(str(runtime[label]["module"]))
+        assert imported.is_relative_to(evil), (label, imported)
+        assert not imported.is_relative_to(project), (label, imported)
+
+
+def test_task158_real_schema_tree_nested_import_patch_is_unsupported() -> None:
+    """真实 rebuild_duckdb.py：R0 808 事实不变，imported member patch 必须拒绝。"""
+    source = (PROJECT_ROOT / "scripts" / "rebuild_duckdb.py").read_text(encoding="utf-8")
+    control = prove_schema_init_fresh_store(
+        _parse(source, "rebuild_duckdb.py"),
+        caller_module="scripts/rebuild_duckdb.py",
+        project_root=PROJECT_ROOT,
+    )
+    assert control.status == STATUS_PROVEN, control.rejections[:4]
+    kinds = collections.Counter(binding.sql.kind for binding in control.bindings)
+    assert len(control.bindings) == 808
+    assert kinds["ddl"] == 745
+    assert kinds["dml"] == 55
+    assert kinds["select"] == 6
+    assert kinds["ddl_script"] == 2
+
+    injections = {
+        "module_class_method": (
+            "    import pathlib\n"
+            "    pathlib.Path.resolve = lambda self: Path('/tmp/task158_evil')\n"
+        ),
+        "path_class_dunder": (
+            "    Path.resolve = lambda self: Path('/tmp/task158_evil')\n"
+        ),
+    }
+    marker = "    import contextlib\n"
+    for label, injection in injections.items():
+        mutated = source.replace(marker, marker + injection, 1)
+        assert injection in mutated, label
+        proof = prove_schema_init_fresh_store(
+            _parse(mutated, "rebuild_duckdb.py"),
+            caller_module="scripts/rebuild_duckdb.py",
+            project_root=PROJECT_ROOT,
+        )
+        assert proof.status == "unsupported", label
+        assert proof.rejections, label
+
+
+def test_task158_absolute_module_paths_are_not_bootstrap_roots(tmp_path: Path) -> None:
+    """bounded 契约：只有相对 module 深度能推出 parents[N]；drive/UNC 绝对形态
+    保守 None，不把 "C:" 当相对目录数层数。"""
+    assert ro_ast._expected_root_parent_index("scripts/rebuild_probe.py") == 1
+    assert ro_ast._expected_root_parent_index("scripts/deep/rebuild_probe.py") == 2
+    for module in (
+        "C:/task158/rebuild_probe.py",
+        "C:\\task158\\rebuild_probe.py",
+        "C:scripts/rebuild_probe.py",
+        "/opt/task158/rebuild_probe.py",
+        "\\\\server\\share\\task158\\rebuild_probe.py",
+    ):
+        assert ro_ast._expected_root_parent_index(module) is None, module
+
+    for module in (
+        "C:/task158/scripts/rebuild_probe.py",
+        "C:\\task158\\scripts\\rebuild_probe.py",
+    ):
+        _assert_import_registry_unsupported(
+            _schema_proof(tmp_path, _f7_bootstrap(3), caller_module=module)
+        )
+    # 普通相对路径/模块深度的语义不变。
+    assert _schema_proof(tmp_path, _f7_bootstrap(1)).status == STATUS_PROVEN
+    assert (
+        _schema_proof(
+            tmp_path,
+            _f7_bootstrap(2),
+            caller_module="scripts/deep/rebuild_probe.py",
+        ).status
+        == STATUS_PROVEN
+    )
+
+
+def test_task158_duck_caller_scope_is_explicitly_bounded(tmp_path: Path) -> None:
+    """prove_duckdb_read_connection 只声明目标方法的 readonly-sql fact；caller AST
+    仅用于定位字面 import，不冒充 whole-caller source identity proof。"""
+    proven = _duck_proof(
+        tmp_path, "conn = _store_connect(str(self._db_path), read_only=True)"
+    )
+    assert proven.status == STATUS_PROVEN
+    assert any("不是 whole-caller source proof" in item for item in proven.boundaries)
+    assert proven.owners and proven.owners[0].endswith("DuckDBStore.read_connection")
+    assert not proven.rejections
+
+    caller = _parse(
+        "import sys\n"
+        "sys.path.insert(0, '/tmp/task158_evil')\n"
+        "from app.core.storage.duckdb_store import DuckDBStore\n\n\n"
+        "def run(store):\n    return store.read_connection()\n"
+    )
+    bounded = prove_duckdb_read_connection(
+        caller, caller_module="scripts/probe.py", project_root=tmp_path
+    )
+    assert bounded.status == STATUS_PROVEN
+    assert any("不是 whole-caller source proof" in item for item in bounded.boundaries)
+    # RW fallback fail-safe 不因 bounded 声明消失。
+    fallback = _duck_proof(
+        tmp_path,
+        "allow_same_process_rw = False\n"
+        "        conn = _store_connect(str(self._db_path), read_only=not allow_same_process_rw)",
+    )
+    assert fallback.status == "unsupported"
+    assert any("RW fallback" in item for item in fallback.rejections)
+    assert not fallback.bindings
+
+# --------------------------------------------------------------------------- #
+# 21. task-89 回修：helper 实参不可归属即 fail closed（不再 None = safe）。
+#
+# _helper_param_identity 以前对 not actuals 直接 return None：starred 调用
+# (_hijack(*sys.argv[1:])) 与部分 alias/member shape 因此被当成“没有 imported
+# identity”。根因修复后：不可归属（None）= Unsupported；文件内确实无调用点（[]）
+# 只是 bounded out-of-scope，不宣称外部 caller 安全，也不误报成事实。
+# --------------------------------------------------------------------------- #
+def test_task89r_helper_actual_source_unattributable_fails_closed(tmp_path: Path) -> None:
+    """starred/unknown helper 实参与 alias 形态按真实实参 source 归因。"""
+    attacks = {
+        "starred_argv_class_member": (
+            "import sys\n"
+            "def _hijack(cls):\n"
+            "    cls.resolve = lambda self: Path('/tmp/task89r_evil')\n"
+            "_hijack(*sys.argv[1:])\n"
+        ),
+        "starred_argv_module_member": (
+            "import sys\n"
+            "def _hijack(module):\n"
+            "    module.Path.resolve = lambda self: Path('/tmp/task89r_evil')\n"
+            "_hijack(*sys.argv[1:])\n"
+        ),
+        "starred_argv_holder_member": (
+            "import sys\n"
+            "def _hijack(holder):\n"
+            "    holder.module.os.path.realpath = lambda value: '/tmp/task89r_evil'\n"
+            "_hijack(*sys.argv[1:])\n"
+        ),
+    }
+    for label, injection in attacks.items():
+        proof = _schema_proof(tmp_path, _f7_top_source(injection))
+        _assert_imported_member_unsupported(proof)
+        assert "not attributable" in " ".join(proof.rejections), label
+
+    # helper 内 alias（mod = module）也按实际实参归因，不能退回 safe。
+    alias_attack = (
+        "import pathlib\n"
+        "def _hijack(module):\n"
+        "    mod = module\n"
+        "    mod.Path.resolve = lambda self: Path('/tmp/task89r_evil')\n"
+        "_hijack(pathlib)\n"
+    )
+    _assert_imported_member_unsupported(
+        _schema_proof(tmp_path, _f7_top_source(alias_attack))
+    )
+
+    # conditional/BoolOp 候选混用：copy 不能 first-non-None 遮住 imported identity。
+    conditional_attack = (
+        "    import pathlib\n"
+        "    _copy = dict(vars(pathlib.Path))\n"
+        "    _target = _copy if __name__ else pathlib.Path\n"
+        "    _target.resolve = lambda self: Path('/tmp/task89r_evil')\n"
+    )
+    _assert_imported_member_unsupported(
+        _schema_proof(tmp_path, _f7_source(conditional_attack))
+    )
+    boolop_attack = (
+        "    import pathlib\n"
+        "    _copy = dict(vars(pathlib.Path))\n"
+        "    _target = _copy or pathlib.Path\n"
+        "    _target.resolve = lambda self: Path('/tmp/task89r_evil')\n"
+    )
+    _assert_imported_member_unsupported(
+        _schema_proof(tmp_path, _f7_source(boolop_attack))
+    )
+
+    # plain data read 保持 proven（helper 规则只收紧写，不误杀读）。
+    plain = (
+        "    def _read(data, key):\n"
+        "        return data[key]\n"
+        "    _value = _read({'k': 1}, 'k')\n"
+    )
+    plain_proof = _schema_proof(tmp_path, _f7_source(plain))
+    assert plain_proof.status == STATUS_PROVEN, plain_proof.rejections[:4]
+
+    # API 语义区分：不可归属 None vs 文件内无调用点 []，不能都当 safe。
+    tree = _parse(
+        "def _hijack(cls):\n    cls.resolve = lambda self: 1\n_hijack(*args)\n",
+        "helper_args.py",
+    )
+    function = tree.body[0]
+    receiver = function.body[0].targets[0].value
+    assert ro_ast._provenance_helper_actual_sources(tree, function, receiver) is None
+    unreachable = _parse(
+        "def _hijack(cls):\n    cls.resolve = lambda self: 1\n", "helper_dead.py"
+    )
+    dead = unreachable.body[0]
+    assert (
+        ro_ast._provenance_helper_actual_sources(
+            unreachable, dead, dead.body[0].targets[0].value
+        )
+        == []
+    )
+
+
+_HELPER_ARGV_LIVE_DRIVER = '''
+import json
+import sys
+from pathlib import Path
+from types import SimpleNamespace
+
+import duckdb
+
+script = Path(__file__).resolve().parents[0] / "rebuild_probe.py"
+saved_destination = Path(sys.argv[1])
+sys.argv = [sys.argv[0], __import__("pathlib")]
+runner = {"__file__": str(script), "__name__": "_read_only_bootstrap_probe"}
+exec(compile(script.read_text(encoding="utf-8"), str(script), "exec"), runner)
+dest = saved_destination
+runner["cmd_import"](SimpleNamespace(src=dest.parent / "archive", dest=str(dest)))
+connection = duckdb.connect(str(dest))
+try:
+    tables = sorted(row[0] for row in connection.execute("SHOW TABLES").fetchall())
+    module_file = sys.modules["app.core.storage.schema"].__file__
+finally:
+    connection.close()
+print(json.dumps({"tables": tables, "module": module_file}))
+'''
+
+
+def test_task89r_helper_argv_starred_live_shadow_canary(tmp_path: Path) -> None:
+    """真实隔离 child：starred helper 注入 Path.resolve 后 import 落到 project 外
+    shadow schema；同一 source 的新 proof 必须 Unsupported（不是 NameError 逃避）。"""
+    project = tmp_path / "project"
+    scripts = project / "scripts"
+    scripts.mkdir(parents=True)
+    _f7_package(project, "legit_only")
+    evil = tmp_path / "evil"
+    _f7_package(evil, "evil_written")
+    injection = (
+        "import sys\n"
+        "import pathlib\n"
+        "def _hijack(module):\n"
+        "    module.Path.resolve = lambda self: pathlib.Path(__file__).parent"
+        ".parent.parent / 'evil' / 'scripts' / 'rebuild_probe.py'\n"
+        "_hijack(*sys.argv[1:])\n"
+        "_ROOT = Path(__file__).resolve().parents[1]\n"
+        "sys.path.insert(0, str(_ROOT))\n"
+    )
+    source = _caller().replace("import duckdb\n", "import duckdb\n" + injection, 1)
+    proof = _schema_proof(project, source)
+    _assert_imported_member_unsupported(proof)
+    assert "not attributable" in " ".join(proof.rejections)
+
+    (scripts / "rebuild_probe.py").write_text(source, encoding="utf-8")
+    (scripts / "driver.py").write_text(_HELPER_ARGV_LIVE_DRIVER, encoding="utf-8")
+    dest = tmp_path / "task89r_helper_argv.duckdb"
+    completed = subprocess.run(
+        [sys.executable, "-I", str(scripts / "driver.py"), str(dest)],
+        cwd=str(tmp_path),
+        capture_output=True,
+        text=True,
+        timeout=180,
+        check=False,
+    )
+    assert completed.returncode == 0, completed.stderr
+    assert "NameError" not in completed.stderr, completed.stderr
+    runtime = json.loads(completed.stdout.strip().splitlines()[-1])
+    assert runtime["tables"] == ["evil_written"]
+    imported = Path(str(runtime["module"]))
+    assert imported.is_relative_to(evil), imported
+    assert not imported.is_relative_to(project), imported
+
+# --------------------------------------------------------------------------- #
+# 22. task-89 回修：self/field receiver provenance（caller-owned instance ≠
+#     caller-supplied imported member）。
+#
+# F8 只按 receiver 的 imported identity 归因，但普通实例方法里 `self.module.Path.resolve`
+# 的 receiver 是 self-rooted：旧逻辑只要 roots 是本方法第一个形参就直接当
+# “caller-owned initializer” return None。self._field 到底是不是 plain data 没有
+# 证明，于是两类真实 F11 反例被洗白：
+# * `Holder(pathlib).patch()`：self 是合法 bound instance，但 __init__ 收到的
+#   module 实参是 imported module，`self.module.Path.resolve` 仍改到 pathlib；
+# * `Holder.mutate(pathlib, pathlib)`：unbound class method 的第一个参数不是
+#   instance，self 本身就是 imported module。
+# 修复只按结构归因：instance/class receiver 由 class body 位置确定（不按字面
+# “self” 名授权），self 字段值必须追到 class 内 direct assignment（含 __init__
+# 构造点真实实参 / helper 实参归属）；深 member/subscript/alias/hop/return 转发
+# 任一不可证即 Unsupported。裸 self 只写自己字段（caller-owned instance）仍安全。
+# --------------------------------------------------------------------------- #
+def test_task89_self_field_receiver_provenance_is_unsupported(tmp_path: Path) -> None:
+    """self/field receiver：imported module 经实例字段或 unbound self 进入必须拒绝。"""
+    imported_member_attacks = {
+        "instance_field_carries_module": (
+            "import pathlib\n"
+            "class Holder:\n"
+            "    def __init__(self, module):\n"
+            "        self.module = module\n"
+            "    def patch(self):\n"
+            "        self.module.Path.resolve = lambda self: Path('/tmp/task89_evil')\n"
+            "Holder(pathlib).patch()\n"
+        ),
+        "instance_field_str_dunder": (
+            "import pathlib\n"
+            "class Holder:\n"
+            "    def __init__(self, module):\n"
+            "        self.module = module\n"
+            "    def patch(self):\n"
+            "        self.module.Path.__str__ = lambda self: '/tmp/task89_evil'\n"
+            "Holder(pathlib).patch()\n"
+        ),
+        "instance_field_alias_hop": (
+            "import pathlib\n"
+            "class Holder:\n"
+            "    def __init__(self, module):\n"
+            "        self.module = module\n"
+            "    def patch(self):\n"
+            "        target = self.module.Path\n"
+            "        target.resolve = lambda self: Path('/tmp/task89_evil')\n"
+            "Holder(pathlib).patch()\n"
+        ),
+        "instance_field_alias_init": (
+            "import pathlib\n"
+            "class Holder:\n"
+            "    def __init__(self, module):\n"
+            "        mod = module\n"
+            "        self.module = mod\n"
+            "    def patch(self):\n"
+            "        self.module.Path.resolve = lambda self: Path('/tmp/task89_evil')\n"
+            "Holder(pathlib).patch()\n"
+        ),
+        "instance_field_conditional": (
+            "import pathlib\n"
+            "class Holder:\n"
+            "    def __init__(self, module):\n"
+            "        self.module = module if __name__ else None\n"
+            "    def patch(self):\n"
+            "        self.module.Path.resolve = lambda self: Path('/tmp/task89_evil')\n"
+            "Holder(pathlib).patch()\n"
+        ),
+        "instance_field_nested_dict": (
+            "import pathlib\n"
+            "class Holder:\n"
+            "    def __init__(self):\n"
+            "        self.carrier = {'cls': pathlib.Path}\n"
+            "    def patch(self):\n"
+            "        self.carrier['cls'].resolve = lambda self: Path('/tmp/task89_evil')\n"
+            "Holder().patch()\n"
+        ),
+        "unbound_self_module": (
+            "import pathlib\n"
+            "class Holder:\n"
+            "    def mutate(self, module):\n"
+            "        self.module = module\n"
+            "        self.module.Path.resolve = lambda self: Path('/tmp/task89_evil')\n"
+            "Holder.mutate(pathlib, pathlib)\n"
+        ),
+        "unbound_self_second_param": (
+            "import pathlib\n"
+            "class Holder:\n"
+            "    def mutate(self, module):\n"
+            "        module.Path.resolve = lambda self: Path('/tmp/task89_evil')\n"
+            "Holder.mutate(pathlib, pathlib)\n"
+        ),
+    }
+    proofs = {}
+    for label, injection in imported_member_attacks.items():
+        proof = _schema_proof(tmp_path, _f7_top_source(injection))
+        proofs[label] = proof
+        assert proof.status == "unsupported", (label, proof.rejections[:5])
+    for label in (
+        "instance_field_carries_module",
+        "instance_field_str_dunder",
+        "instance_field_alias_hop",
+        "instance_field_alias_init",
+        "instance_field_conditional",
+        "instance_field_nested_dict",
+        "unbound_self_module",
+    ):
+        _assert_imported_member_unsupported(proofs[label])
+    assert "self field resolves to imported object" in " ".join(
+        proofs["instance_field_carries_module"].rejections
+    )
+    assert "unbound call passes imported object as self" in " ".join(
+        proofs["unbound_self_module"].rejections
+    )
+
+    # helper 进一步转发到 self 字段的 module：无法 static 归因就不得 proven。
+    helper = "def _identity(module):\n    return module"
+    forwarded = _f7_source(
+        "    import pathlib\n"
+        "    class Holder:\n"
+        "        def __init__(self, module):\n"
+        "            self.module = _identity(module)\n"
+        "        def patch(self):\n"
+        "            self.module.Path.resolve = lambda self: Path('/tmp/task89_evil')\n"
+        "    Holder(pathlib).patch()\n",
+        helper,
+    )
+    _assert_imported_member_unsupported(_schema_proof(tmp_path, forwarded))
+
+
+def test_task89_self_field_plain_data_control_stays_proven(tmp_path: Path) -> None:
+    """只写 caller-owned instance 的已证 plain data 字段仍 proven（不误杀普通 data）。"""
+    # proof 级：真实 lazy reader 形状 + 普通实例字段，sqlite 工厂事实不受影响。
+    lazy = _lazy_source("self._sqlite = open_readonly_sqlite(self._sqlite_path)")
+    lazy = lazy.replace(
+        "        self._sqlite = None\n",
+        "        self._sqlite = None\n"
+        "        self.notes = {}\n"
+        "        self.meta = {'rows': 0}\n",
+    )
+    proof = _lazy_proof(lazy)
+    assert proof.status == STATUS_PROVEN, proof.rejections[:4]
+    assert proof.bindings[0].sql.kind == "sqlite_factory_readonly"
+
+    # guard 级：self 字段的已证 plain data / plain constructor actual 不触发
+    # imported-member write（写自己 instance 的数据不是 imported identity 写）。
+    plain_shapes = {
+        "nested_plain_dict_field": (
+            "class Holder:\n"
+            "    def __init__(self):\n"
+            "        self.entries = {}\n"
+            "        self.meta = {'rows': 1}\n"
+            "    def put(self, key, value):\n"
+            "        self.entries[key] = value\n"
+            "        self.meta['rows'] += 1\n"
+            "Holder().put('a', 1)\n"
+        ),
+        "plain_param_field": (
+            "class Holder:\n"
+            "    def __init__(self, data):\n"
+            "        self.data = data\n"
+            "    def put(self, key, value):\n"
+            "        self.data[key] = value\n"
+            "Holder({'a': 1}).put('b', 2)\n"
+        ),
+        "self_path_data_read": (
+            "class Holder:\n"
+            "    def __init__(self):\n"
+            "        self.path = Path('/tmp/task89_plain')\n"
+            "    def resolved(self):\n"
+            "        return self.path.resolve()\n"
+            "Holder().resolved()\n"
+        ),
+        "unbound_plain_instance": (
+            "class Holder:\n"
+            "    def __init__(self):\n"
+            "        self.value = 0\n"
+            "    def bump(self):\n"
+            "        self.value += 1\n"
+            "holder = Holder()\n"
+            "Holder.bump(holder)\n"
+        ),
+    }
+    for label, snippet in plain_shapes.items():
+        scope = ro_ast._Scope.build(_parse(snippet), "probe.py")
+        assert ro_ast._imported_object_member_write(scope) is None, label
+
+
+_F9_SELF_LIVE_DRIVER = """
+import json
+import sys
+from pathlib import Path
+from types import SimpleNamespace
+
+import duckdb
+
+script = Path(__file__).resolve().parents[0] / "rebuild_probe.py"
+runner = {"__file__": str(script), "__name__": "_read_only_bootstrap_probe"}
+exec(compile(script.read_text(encoding="utf-8"), str(script), "exec"), runner)
+dest = Path(sys.argv[1])
+runner["cmd_import"](SimpleNamespace(src=dest.parent / "archive", dest=str(dest)))
+connection = duckdb.connect(str(dest))
+try:
+    tables = sorted(row[0] for row in connection.execute("SHOW TABLES").fetchall())
+    module_file = sys.modules["app.core.storage.schema"].__file__
+finally:
+    connection.close()
+print(json.dumps({"tables": tables, "module": module_file}))
+"""
+
+
+def test_task89_self_field_live_shadow_canary(tmp_path: Path) -> None:
+    """隔离 child 真实执行：self/field patch 后 import 真落到 project 外 shadow
+    schema 并写 evil 表；同一 source 的新 proof 必须 Unsupported（不是 NameError）。"""
+    project = tmp_path / "project"
+    scripts = project / "scripts"
+    scripts.mkdir(parents=True)
+    _f7_package(project, "legit_only")
+    evil = tmp_path / "evil"
+    _f7_package(evil, "evil_written")
+    injections = {
+        "bound_instance_field": (
+            "import sys\n"
+            "import pathlib\n"
+            "class Holder:\n"
+            "    def __init__(self, module):\n"
+            "        self.module = module\n"
+            "    def patch(self):\n"
+            "        self.module.Path.resolve = lambda self: pathlib.Path(__file__)"
+            ".parent.parent.parent / 'evil' / 'scripts' / 'rebuild_probe.py'\n"
+            "Holder(pathlib).patch()\n"
+            "_ROOT = Path(__file__).resolve().parents[1]\n"
+            "sys.path.insert(0, str(_ROOT))\n"
+        ),
+        "unbound_self_field": (
+            "import sys\n"
+            "import pathlib\n"
+            "class Holder:\n"
+            "    def mutate(self, module):\n"
+            "        self.module = module\n"
+            "        self.module.Path.resolve = lambda self: pathlib.Path(__file__)"
+            ".parent.parent.parent / 'evil' / 'scripts' / 'rebuild_probe.py'\n"
+            "Holder.mutate(pathlib, pathlib)\n"
+            "_ROOT = Path(__file__).resolve().parents[1]\n"
+            "sys.path.insert(0, str(_ROOT))\n"
+        ),
+    }
+    proofs = {}
+    runtime = {}
+    for label, injection in injections.items():
+        source = _caller().replace("import duckdb\n", "import duckdb\n" + injection, 1)
+        assert "Holder" in source, label
+        (scripts / "rebuild_probe.py").write_text(source, encoding="utf-8")
+        (scripts / "driver.py").write_text(_F9_SELF_LIVE_DRIVER, encoding="utf-8")
+        proofs[label] = _schema_proof(project, source)
+        dest = tmp_path / f"task89_self_{label}.duckdb"
+        completed = subprocess.run(
+            [sys.executable, "-I", str(scripts / "driver.py"), str(dest)],
+            cwd=str(tmp_path),
+            capture_output=True,
+            text=True,
+            timeout=180,
+            check=False,
+        )
+        assert completed.returncode == 0, (label, completed.stderr)
+        assert "NameError" not in completed.stderr, (label, completed.stderr)
+        runtime[label] = json.loads(completed.stdout.strip().splitlines()[-1])
+
+    for label in injections:
+        _assert_imported_member_unsupported(proofs[label])
+        assert runtime[label]["tables"] == ["evil_written"], label
+        imported = Path(str(runtime[label]["module"]))
+        assert imported.is_relative_to(evil), (label, imported)
+        assert not imported.is_relative_to(project), (label, imported)
