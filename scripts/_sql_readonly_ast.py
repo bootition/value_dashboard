@@ -736,6 +736,180 @@ def _is_quote_body(node: ast.expr) -> str | None:
     return first
 
 
+_DANGEROUS_MODULE_UNPROVEN = frozenset(
+    {
+        "dynamic_execution",
+        "dynamic_import",
+        "star_import",
+        "star_import_unknown_names",
+        "unproven_object_namespace",
+        "conditional_binding_unresolved",
+        "fast_locals_not_rebinding",
+    }
+)
+
+
+def _module_source_unproven(inventory: BindingInventory, module: str) -> bool:
+    """module source 可能被不可枚举改写：只统计能改写 source/binding 的 unproven。
+
+    import-registry/attribute-identity 等具体 mutation unproven 由对应 guard 负责，
+    不能在这里当作“整个 module source 不可信”（否则 canonical bootstrap 会误伤）。
+    """
+    return any(
+        item.reason in _DANGEROUS_MODULE_UNPROVEN
+        for item in inventory.unproven(module)
+    )
+
+_PURE_RECORD_ANNOTATIONS = frozenset(
+    {"str", "int", "float", "bool", "bytes", "bytearray", "dict", "list", "tuple", "set", "frozenset"}
+)
+_PURE_RECORD_IDENTITY_SLOTS = frozenset(
+    {"__new__", "__init__", "__bases__", "__base__", "__mro__", "__dict__", "__class__"}
+)
+
+
+def _pure_record_value(expr: ast.expr | None) -> bool:
+    if isinstance(expr, ast.Constant):
+        return True
+    if isinstance(expr, ast.UnaryOp) and isinstance(expr.op, (ast.USub, ast.UAdd)):
+        return isinstance(expr.operand, ast.Constant)
+    if isinstance(expr, (ast.List, ast.Tuple, ast.Set)):
+        return all(_pure_record_value(item) for item in expr.elts)
+    if isinstance(expr, ast.Dict):
+        return all(
+            key is not None and _pure_record_value(key) and _pure_record_value(value)
+            for key, value in zip(expr.keys, expr.values, strict=False)
+        )
+    return False
+
+
+def _inert_record_method(method: ast.FunctionDef | ast.AsyncFunctionDef) -> bool:
+    """record 方法只能惰性：docstring / pass / return None；任何调用/导入/属性写都拒绝。"""
+    if isinstance(method, ast.AsyncFunctionDef):
+        return False
+    body = list(method.body)
+    if (
+        body
+        and isinstance(body[0], ast.Expr)
+        and isinstance(body[0].value, ast.Constant)
+        and isinstance(body[0].value.value, str)
+    ):
+        body = body[1:]
+    for statement in body:
+        if isinstance(statement, ast.Pass):
+            continue
+        if isinstance(statement, ast.Expr) and isinstance(statement.value, ast.Constant):
+            continue
+        if isinstance(statement, ast.Return) and (
+            statement.value is None
+            or (isinstance(statement.value, ast.Constant) and statement.value.value is None)
+        ):
+            continue
+        return False
+    return True
+
+
+def _canonical_import_member(
+    inventory: BindingInventory, imports: dict[str, _Import], local: str, module: str, name: str
+) -> bool:
+    """local 名字必须是唯一、未被 rebind 的 literal import member（防 fake 同名）。"""
+    entry = imports.get(local)
+    if entry is None or entry.module != module or entry.name != name:
+        return False
+    events = inventory.bindings(local, inventory.module_scope_id, value_only=True)
+    if (
+        len(events) != 1
+        or events[0].kind not in {"import", "import_from"}
+        or events[0].conditional
+        or events[0].unproven
+    ):
+        return False
+    for mutation in inventory.mutations(name=local):
+        if mutation.kind in _SEQUENCE_MUTATION_KINDS:
+            continue
+        if mutation.name in {None, local} and mutation.native:
+            return False
+    return True
+
+
+def _pure_record_definition(
+    klass: ast.ClassDef, inventory: BindingInventory, imports: dict[str, _Import]
+) -> bool:
+    """bounded pure data record：canonical dataclass/NamedTuple + literal fields + inert。
+
+    decorator/base 必须是 canonical dataclasses.dataclass / typing.NamedTuple 的
+    唯一未 rebind literal import；class identity、__new__/__init__/base 等 slot 写
+    一律拒绝；class body 只允许 docstring/字段/literal 常量/inert 方法。
+    """
+    module = inventory.module_scope_id
+    events = inventory.bindings(klass.name, module, value_only=True)
+    if (
+        len(events) != 1
+        or events[0].kind != "class"
+        or events[0].node is not klass
+        or events[0].conditional
+        or events[0].unproven
+    ):
+        return False
+    for mutation in inventory.mutations():
+        base = mutation.base or ""
+        if base != klass.name and not base.startswith(klass.name + "."):
+            continue
+        if mutation.kind == "setattr" or mutation.name in _PURE_RECORD_IDENTITY_SLOTS:
+            return False
+    if not klass.decorator_list and not klass.bases:
+        # 未声明 dataclass/NamedTuple 的普通 class 不是 pure record：保持
+        # INSTANCE/capability 语义，不给空 class 当 data 的捷径。
+        return False
+    for decorator in klass.decorator_list:
+        target = decorator.func if isinstance(decorator, ast.Call) else decorator
+        if not (
+            isinstance(target, ast.Name)
+            and _canonical_import_member(
+                inventory, imports, target.id, "dataclasses", "dataclass"
+            )
+        ):
+            return False
+    for base in klass.bases:
+        if not (
+            isinstance(base, ast.Name)
+            and _canonical_import_member(
+                inventory, imports, base.id, "typing", "NamedTuple"
+            )
+        ):
+            return False
+    body = list(klass.body)
+    if (
+        body
+        and isinstance(body[0], ast.Expr)
+        and isinstance(body[0].value, ast.Constant)
+        and isinstance(body[0].value.value, str)
+    ):
+        body = body[1:]
+    for statement in body:
+        if isinstance(statement, ast.AnnAssign):
+            if not isinstance(statement.target, ast.Name):
+                return False
+            if statement.value is not None:
+                if not _pure_record_value(statement.value):
+                    return False
+            elif not (
+                isinstance(statement.annotation, ast.Name)
+                and statement.annotation.id in _PURE_RECORD_ANNOTATIONS
+            ):
+                return False
+        elif isinstance(statement, ast.Assign):
+            if len(statement.targets) != 1 or not isinstance(statement.targets[0], ast.Name):
+                return False
+            if not _pure_record_value(statement.value):
+                return False
+        elif isinstance(statement, (ast.FunctionDef, ast.AsyncFunctionDef)):
+            if not _inert_record_method(statement):
+                return False
+        else:
+            return False
+    return True
+
 def _quoted_identifier_helpers(tree: ast.Module) -> dict[str, str]:
     """结构证明：module def 无 decorator、唯一绑定，wrap quote == escape quote。"""
     helpers: dict[str, str] = {}
@@ -752,10 +926,11 @@ def _quoted_identifier_helpers(tree: ast.Module) -> dict[str, str]:
             continue
         mutated = any(
             mutation.name in {None, name}
+            and mutation.kind not in _SEQUENCE_MUTATION_KINDS
             and module in (mutation.scope_id, mutation.affected_scope_id)
             for mutation in inventory.mutations(name=name)
         )
-        if mutated or inventory.unproven(module):
+        if mutated or _module_source_unproven(inventory, module):
             continue
         if len(node.args.args) != 1 or node.args.vararg or node.args.kwarg:
             continue
@@ -860,7 +1035,9 @@ def _helper_shadowed(
     events = scope.inventory.bindings(name, module, value_only=True)
     if len(events) != 1 or events[0].kind != "def":
         return True
-    if _name_mutated(scope, name, None) or scope.inventory.unproven(module):
+    if _name_mutated(scope, name, None) or _module_source_unproven(
+        scope.inventory, module
+    ):
         return True
     if owner is not None:
         if _name_events(scope, name, owner):
@@ -892,6 +1069,7 @@ def _iso_producers(tree: ast.Module) -> dict[str, str]:
             return False
         if any(
             mutation.name in {None, root.id}
+            and mutation.kind not in _SEQUENCE_MUTATION_KINDS
             and module in (mutation.scope_id, mutation.affected_scope_id)
             and mutation.native
             for mutation in inventory.mutations(name=root.id)
@@ -2102,6 +2280,26 @@ def _function_identity_pollution(scope: _Scope) -> str | None:
         if function.args.kwarg is not None:
             names.add(function.args.kwarg.arg)
         parameter_names[id(function)] = names
+    scoped_fields: _LocalObjectFacts | None = None
+    registry_facts: _ImportRegistryFacts | None = None
+
+    def _caller_owned_container(receiver: ast.expr, node: ast.AST) -> bool:
+        """receiver 是已证 caller-owned data/object field → 由 field source 归因。"""
+        nonlocal scoped_fields
+        if scoped_fields is None:
+            scoped_fields = _LocalObjectFacts(
+                scope, _ImportedMemberFacts(scope.tree, scope.imports)
+            )
+        category = scoped_fields.category_of(receiver, node)
+        return isinstance(category, str) and not scoped_fields.flagged(category)
+
+    def _registry_receiver(receiver: ast.expr) -> bool:
+        """import-resolution registry 由 F7 registry guard 负责，不在此重复拒绝。"""
+        nonlocal registry_facts
+        if registry_facts is None:
+            registry_facts = _ImportRegistryFacts(scope.tree)
+        return registry_facts.resolve(receiver) is not None
+
     for mutation in scope.inventory.mutations():
         target = mutation.node
         owner = owner_of.get(id(target))
@@ -2180,10 +2378,14 @@ def _function_identity_pollution(scope: _Scope) -> str | None:
                 )
             method = target.func.attr
             if method in _MUTATING_METHODS and not _provenance_plain(receiver, ctx):
-                # 未知 receiver 的 mapping/list mutator 可能实际运行在 module
-                # globals/function namespace 上（本地 class 的 __new__ 可返回真实
-                # globals）。not plain-data 即 fail closed；literal/json/canonical
-                # 纯数据 provider 构造仍是已证 plain data。
+                # 共享 catalog 新增 append/extend/insert/remove/reverse/sort 后，
+                # caller-owned 字段容器由 field source 归因（B3d plain control 保持
+                # proven），import registry 由 F7 负责；其余 unknown receiver 仍
+                # fail closed（可能实际运行在 module globals/function namespace）。
+                if _registry_receiver(receiver):
+                    continue
+                if _caller_owned_container(receiver, target):
+                    continue
                 return (
                     "container mutator call has no proven plain-data provenance "
                     "(receiver may alias module/function identity namespace): "
@@ -2301,10 +2503,28 @@ def _name_events(
     return scope.inventory.bindings(name, _scope_id_of(scope, owner), value_only=value_only)
 
 
+_SEQUENCE_MUTATION_KINDS = frozenset(
+    {"append", "extend", "insert", "remove", "reverse", "sort"}
+)
+
+
+def _rebinding_mutations(scope: _Scope, name: str) -> tuple:
+    """name-filtered mutation facts that can rebind/rewrite the name itself.
+
+    shared ``mutations(name=...)`` always returns name=None facts (native
+    namespace dynamic-key writes).  sequence mutators (append/extend/insert/
+    remove/reverse/sort) only change list contents of their receiver base; they
+    never rebind a name, so they must not be read as “name was rebound."""
+    return tuple(
+        mutation
+        for mutation in scope.inventory.mutations(name=name)
+        if mutation.kind not in _SEQUENCE_MUTATION_KINDS
+    )
+
 def _name_mutated(scope: _Scope, name: str, owner: ast.AST | None = None) -> bool:
     """inventory mutation 事实：任何 namespace 写入（含 unknown key）都算污染。"""
     owner_scope = _scope_id_of(scope, owner)
-    for mutation in scope.inventory.mutations(name=name):
+    for mutation in _rebinding_mutations(scope, name):
         if mutation.name is not None and mutation.name != name:
             continue
         if mutation.name is None and not mutation.native:
@@ -2383,7 +2603,7 @@ def _module_import_event(scope: _Scope, local: str, module: str, name: str | Non
         return False
     if event.conditional or event.unproven:
         return False
-    for mutation in scope.inventory.mutations(name=local):
+    for mutation in _rebinding_mutations(scope, local):
         if mutation.name in {None, local} and mutation.native:
             return False
     return not _rooted_identity_mutated(scope, local)
@@ -2864,9 +3084,23 @@ def _compute_native_patched_tree(
                     break
     extra_slots.update(text for text in tainted if "." in text)
     slots = aliases | source_slots | extra_slots | tainted
+    registry_facts: _ImportRegistryFacts | None = None
     for mutation in inventory.mutations():
         if mutation.base not in slots:
             continue
+        # sys.path/meta_path 等 import-resolution registry 由 F7 guard（含 canonical
+        # bootstrap 例外）负责；它不是 native module member 的 patch。
+        node = mutation.node
+        receiver: ast.expr | None = None
+        if isinstance(node, ast.Call) and isinstance(node.func, ast.Attribute):
+            receiver = node.func.value
+        elif isinstance(node, ast.Attribute):
+            receiver = node.value
+        if receiver is not None:
+            if registry_facts is None:
+                registry_facts = _ImportRegistryFacts(tree)
+            if registry_facts.resolve(receiver) is not None:
+                continue
         if mutation.name is None or mutation.name in members:
             return True
 
@@ -4402,24 +4636,23 @@ def _compute_native_patched_tree(
         return False
 
     def _data_class(class_name: str) -> bool:
+        """file-local 纯 data record：canonical source + 实际 plain 字段 + inert。
+
+        `_pure_record_definition` 已证明 decorator/base 的 canonical import 来源、
+        class identity slot 未被改写、字段只有 literal/明确 annotation、所有显式
+        方法（含 __post_init__/record method）都是惰性语句。这里再叠加真人字段
+        kind 必须 plain；opaque/fake/带行为 class 仍是 INSTANCE/unknown。
+        """
         if class_name in verified_readers:
+            return False
+        klass = local_class_defs.get(class_name)
+        if klass is None:
+            return False
+        if not _pure_record_definition(klass, inventory, imports):
             return False
         for field in _class_field_values(class_name):
             if _class_field_kind(class_name, field) not in {"plain", ""}:
                 return False
-        for member in local_class_defs[class_name].body:
-            if not isinstance(member, ast.FunctionDef):
-                continue
-            if any(
-                isinstance(node, ast.Return) and node.value is not None
-                for node in ast.walk(member)
-            ):
-                return False
-            for node in ast.walk(member):
-                if isinstance(node, ast.Assign):
-                    for target in node.targets:
-                        if isinstance(target, ast.Attribute):
-                            return False
         return True
 
     def _value_role(expr: ast.expr, depth: int = 0) -> str:
@@ -5799,8 +6032,24 @@ def _compute_native_patched_tree(
                 roles = {_expr_role(argument, owner, depth + 1) for argument in expr.args}
                 return _ROLE_DATA if roles <= _SAFE_DATA_ROLES else _ROLE_UNKNOWN
             if callee.id in local_class_defs:
-                # file-local 类构造是显式 INSTANCE；字段/方法必须由 class owner
-                # 解析，不能把实例含糊地当 DATA（custom .replace 不是 native string）。
+                # 已证 dataclass/NamedTuple 纯 data 类构造是 DATA，但构造实参必须
+                # 全部是已证 data（不能把 connection/resource 藏进 data record）；
+                # opaque class 仍是 INSTANCE，不做任意 class identity replacement。
+                if (
+                    _data_class(callee.id)
+                    and all(
+                        _expr_role(argument, owner, depth + 1)
+                        in _SAFE_DATA_ROLES | {_ROLE_NONE}
+                        for argument in expr.args
+                    )
+                    and all(
+                        keyword.arg is not None
+                        and _expr_role(keyword.value, owner, depth + 1)
+                        in _SAFE_DATA_ROLES | {_ROLE_NONE}
+                        for keyword in expr.keywords
+                    )
+                ):
+                    return _ROLE_DATA
                 return _ROLE_INSTANCE
             helper = local_functions.get(callee.id)
             if helper is not None:
@@ -7908,6 +8157,16 @@ class _ImportRegistryFacts:
                         and value is not None
                     ):
                         return self.resolve(value, depth + 1)
+            if isinstance(expr.slice, ast.Slice):
+                # ns[:] 是显式 outer shallow copy：顶层 mutation 不改原 registry
+                # （共享元素仍由 registry provenance 处理）。
+                if base in {
+                    *_IMPORT_REGISTRY_MEMBERS,
+                    "sys_dict",
+                    "package_path",
+                }:
+                    return f"copy:{base}"
+                return None
             base_path = _identity_path(expr.value)
             container = (
                 self.container_exprs.get(base_path) if base_path is not None else None
@@ -8439,6 +8698,17 @@ _IMPORTED_MEMBER_BUDGET = 24
 _IMPORTED_MEMBER_DEPTH = 8
 _IMPORTED_MEMBER_VIOLATION = "canonical imported object/member is written"
 _MIXED_DATA = "container:mixed"
+
+# review-162: field container in-place mutation facts come from the shared
+# BindingInventory catalog (_MUTATING_METHODS + mapping-call facts). readonly
+# keeps only semantics, never a second method-name catalog: append/extend/insert
+# ADD content (added value exprs enter the field source union), while
+# remove/reverse/sort/pop/clear/... delete or reorder and taint the whole field.
+_CONTAINER_ADD_CALL_METHODS = frozenset({"append", "extend", "insert"})
+# unbound literal builtin dispatch shape: list.insert(h.rows, 0, pathlib) has the
+# same semantics as h.rows.insert(0, pathlib); only the receiver shape is inferred
+# here, the method catalog is still _MUTATING_METHODS.
+_LITERAL_CONTAINER_BUILTINS = frozenset({"list", "dict", "set"})
 
 
 class _ImportedMemberFacts:
@@ -9721,7 +9991,7 @@ class _LocalObjectFacts:
                 current, (ast.ListComp, ast.SetComp, ast.DictComp, ast.GeneratorExp)
             ):
                 for generator in current.generators:
-                    if name in self._target_names(generator.target):
+                    if name in self._binding_names(generator.target):
                         return True
             if isinstance(
                 current, (ast.FunctionDef, ast.AsyncFunctionDef, ast.Lambda)
@@ -9850,6 +10120,9 @@ class _LocalObjectFacts:
         # lvalue/field-write coverage：module/function/method/nested closure 的
         # object field 写都按真实 receiver 对象身份归入同一 class field source。
         self._index_object_field_writes()
+        # review-162：字段容器 in-place mutation 读取时不能回落到 class body/ctor
+        # 初值；新增内容并集，删除/重排整体 fail closed。
+        self._index_field_container_mutations()
 
     def _method_assigned_fields(
         self, method: ast.FunctionDef | ast.AsyncFunctionDef, receiver: str
@@ -10231,6 +10504,7 @@ class _LocalObjectFacts:
                     node.target, node.iter
                 ):
                     self._record_target_write(target, source, node)
+
             elif isinstance(node, (ast.With, ast.AsyncWith)):
                 for item in node.items:
                     if item.optional_vars is None:
@@ -10298,6 +10572,145 @@ class _LocalObjectFacts:
                                 self._dynamic_object_classes.add(raw)
                 elif isinstance(call.func, ast.Attribute) and call.func.attr == "update":
                     self._record_namespace_update(call, node)
+
+    # -- review-162: field container in-place mutations ----------------------
+    def _field_mutation_receiver(
+        self, receiver: ast.expr, node: ast.AST, depth: int = 0
+    ) -> tuple[str, str, bool] | None:
+        """in-place mutator field target: single-level obj.field -> (category, field, nested).
+
+        alias (l = h.rows) follows a unique same-scope binding; deeper attribute/
+        subscript chains (h.a.b, h.rows[0]) mutate a shared container inside the
+        field, so the whole field is tainted.
+        """
+        if depth > 6:
+            return None
+        if isinstance(receiver, ast.Subscript):
+            nested = self._field_mutation_receiver(receiver.value, node, depth + 1)
+            if nested is None:
+                return None
+            category, attr, _nested = nested
+            return category, attr, True
+        if isinstance(receiver, ast.Attribute):
+            category = self._resolve_expr(
+                receiver.value, self._scope_key(node), None, 0
+            )
+            if isinstance(category, str) and category.startswith(
+                ("object:", "class:")
+            ):
+                return category, receiver.attr, False
+            nested = self._field_mutation_receiver(receiver.value, node, depth + 1)
+            if nested is None:
+                return None
+            category, attr, _nested = nested
+            return category, attr, True
+        if isinstance(receiver, ast.Name):
+            values = self.bindings.get((self._scope_key(node), receiver.id))
+            if values is not None and len(values) == 1:
+                return self._field_mutation_receiver(values[0], node, depth + 1)
+        return None
+
+    @staticmethod
+    def _field_mutation_added_values(
+        method: str, args: list[ast.expr]
+    ) -> list[ast.expr] | None:
+        """added-content sources for shared catalog kinds; None = reorder -> taint."""
+        if method not in _CONTAINER_ADD_CALL_METHODS:
+            return None
+        if any(isinstance(argument, ast.Starred) for argument in args):
+            return None
+        if method == "insert":
+            return [args[1]] if len(args) >= 2 else None
+        if method == "append":
+            return [args[0]] if args else None
+        argument = args[0] if args else None
+        if isinstance(argument, (ast.List, ast.Tuple, ast.Set)):
+            return [
+                item for item in argument.elts if not isinstance(item, ast.Starred)
+            ]
+        return None
+
+    def _taint_field_container(self, category: str, attr: str) -> None:
+        raw = self._class_raw(category)
+        if raw is None:
+            return
+        self._precomputed_field_categories.setdefault((raw, attr), []).append(
+            "unknown:field"
+        )
+
+    def _record_comprehension_targets(self, node: ast.AST) -> None:
+        """Implicit comprehension target 的 STORE_ATTR/STORE_SUBSCR 归因。
+
+        Comprehension scopes 来自共享 BindingInventory（`ast.comprehension` 不是
+        `ast.For`）；只有显式 Attribute/Subscript target 才需要字段归因。
+        """
+        if not isinstance(
+            node, (ast.ListComp, ast.SetComp, ast.DictComp, ast.GeneratorExp)
+        ):
+            return
+        for generator in node.generators:
+            if not any(
+                isinstance(item, (ast.Attribute, ast.Subscript))
+                for item in ast.walk(generator.target)
+            ):
+                continue
+            for target, source in self._iterable_write_sources(
+                generator.target, generator.iter
+            ):
+                self._record_target_write(target, source, node)
+
+    def _index_field_container_mutations(self) -> None:
+        """Consume shared BindingInventory mutation facts for field containers.
+
+        Catalog is shared: `_MUTATING_METHODS` (append/extend/insert/remove/
+        reverse/sort + existing mapping calls) and comprehension-scope target
+        stores. readonly derives only content semantics: append/extend/insert
+        added value exprs join the field source union; any dynamic/unproven fact,
+        deeper shared container, remove/reverse/sort/pop/clear reorder or delete
+        taints the whole field. pop() without index stays the shared bounded
+        fact (no extra authorization here). """
+        seen_comprehensions: set[int] = set()
+        for mutation in self.scope.inventory.mutations():
+            scope = self.scope.inventory.scope(mutation.scope_id)
+            if scope.kind == "comprehension":
+                if id(scope.node) not in seen_comprehensions:
+                    seen_comprehensions.add(id(scope.node))
+                    self._record_comprehension_targets(scope.node)
+                continue
+            if mutation.kind not in _MUTATING_METHODS:
+                continue
+            node = mutation.node
+            if not isinstance(node, ast.Call) or not isinstance(node.func, ast.Attribute):
+                continue
+            method = node.func.attr
+            if method not in _MUTATING_METHODS:
+                continue
+            receiver: ast.expr = node.func.value
+            args: list[ast.expr] = list(node.args)
+            if (
+                isinstance(receiver, ast.Name)
+                and receiver.id in _LITERAL_CONTAINER_BUILTINS
+            ):
+                if not node.args:
+                    continue
+                receiver = node.args[0]
+                args = list(node.args[1:])
+            found = self._field_mutation_receiver(receiver, node)
+            if found is None:
+                continue
+            category, attr, nested = found
+            # shared fact 的 dynamic/unproven 描述 receiver namespace；caller-owned
+            # field 容器按新增 value 的真实 source 归因（未知 value 自己就是 unknown）。
+            added = (
+                None
+                if nested
+                else self._field_mutation_added_values(method, args)
+            )
+            if added is None:
+                self._taint_field_container(category, attr)
+                continue
+            for source in added:
+                self._record_field_source(category, attr, source, node)
 
     def _plain_context(self) -> _ProvenanceContext:
         if self._pctx is None:
@@ -12047,9 +12460,40 @@ def _class_unique(scope: _Scope, class_name: str) -> ast.ClassDef | None:
         or events[0].conditional
         or events[0].unproven
         or _name_mutated(scope, class_name, None)
-        or scope.inventory.unproven(module)
     ):
         return None
+    # class identity 与 whole-tree effect preflight 分开：只有能重写 class 定义
+    # 来源的 unproven（exec/star import/dynamic global/conditional 等）才拒绝；
+    # 普通 import-registry mutation（如 canonical sys.path.insert）不是 class 变更。
+    dangerous = {
+        "dynamic_execution",
+        "dynamic_import",
+        "star_import",
+        "star_import_unknown_names",
+        "unproven_object_namespace",
+        "conditional_binding_unresolved",
+        "fast_locals_not_rebinding",
+    }
+    if any(item.reason in dangerous for item in scope.inventory.unproven(module)):
+        return None
+    # decorator/base/metaclass/__new__/class-body member 改写必须保守拒绝。
+    class_slots = _FUNCTION_IDENTITY_SLOTS | {
+        "__new__",
+        "__init__",
+        "__bases__",
+        "__base__",
+        "__mro__",
+        "__init_subclass__",
+        "__setattr__",
+        "__getattribute__",
+        "__subclasshook__",
+    }
+    for mutation in scope.inventory.mutations():
+        base = mutation.base or ""
+        if not (base == class_name or base.startswith(class_name + ".")):
+            continue
+        if mutation.kind == "setattr" or mutation.name in class_slots:
+            return None
     return matches[0]
 
 

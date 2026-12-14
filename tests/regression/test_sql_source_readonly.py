@@ -7909,3 +7909,306 @@ def test_task161_clean_schema_alias_live_shadow_closure(tmp_path: Path) -> None:
         imported = Path(str(runtime["module"]))
         assert imported.is_relative_to(evil), (label, imported)
         assert not imported.is_relative_to(project), (label, imported)
+
+def _task162_package(tmp_path: Path) -> tuple[Path, Path, Path]:
+    project = tmp_path / "project"
+    scripts = project / "scripts"
+    scripts.mkdir(parents=True)
+    _f7_package(project, "legit_only")
+    (project / "app" / "core" / "storage" / "schema.py").write_text(
+        _SCHEMA_MODULE, encoding="utf-8"
+    )
+    evil = tmp_path / "evil"
+    _f7_package(evil, "evil_written")
+    driver = scripts / "driver.py"
+    driver.write_text(_F9_SELF_LIVE_DRIVER, encoding="utf-8")
+    return project, evil, driver
+
+
+def _task162_live(driver: Path, destination: Path) -> dict:
+    completed = subprocess.run(
+        [sys.executable, "-I", str(driver), str(destination)],
+        cwd=str(destination.parent),
+        capture_output=True,
+        text=True,
+        timeout=180,
+        check=False,
+    )
+    assert completed.returncode == 0, completed.stderr
+    assert "NameError" not in completed.stderr, completed.stderr
+    return json.loads(completed.stdout.strip().splitlines()[-1])
+
+
+def test_task162_field_mutations_and_comprehension_targets_are_unsupported(
+    tmp_path: Path,
+) -> None:
+    """review-162 false-proven：in-place list 字段 mutation + implicit comprehension
+    target 在 632a1a7 上 proof proven 且 child 真实导入 project 外 evil schema。修复
+    后同一 source 必须 imported-member 拒绝并保留 5 facts；child 仍真实写入
+    evil_written，证明这些形状本身仍可 live 利用、不是 NameError。"""
+    evil_target = (
+        "lambda self: pathlib.Path(__file__).parent.parent.parent / 'evil' / "
+        "'scripts' / 'rebuild_probe.py'"
+    )
+    tail = [
+        "_ROOT = Path(__file__).resolve().parents[1]",
+        "sys.path.insert(0, str(_ROOT))",
+    ]
+
+    def injection(*lines: str) -> str:
+        return "\n".join(["import sys", "import pathlib", *lines, *tail]) + "\n"
+
+    attacks = {
+        "B3_field_insert": injection(
+            "class Holder:",
+            "    rows = [1]",
+            "h = Holder()",
+            "h.rows.insert(0, pathlib)",
+            "h.rows[0].Path.resolve = " + evil_target,
+        ),
+        "B3b_classvar_insert": injection(
+            "class Holder:",
+            "    rows = [1]",
+            "Holder.rows.insert(0, pathlib)",
+            "Holder.rows[0].Path.resolve = " + evil_target,
+        ),
+        "B3c_ctor_insert": injection(
+            "class Holder:",
+            "    def __init__(self):",
+            "        self.rows = [1]",
+            "h = Holder()",
+            "h.rows.insert(0, pathlib)",
+            "h.rows[0].Path.resolve = " + evil_target,
+        ),
+        "B3e_alias_insert": injection(
+            "class Holder:",
+            "    rows = [1]",
+            "h = Holder()",
+            "rows_alias = h.rows",
+            "rows_alias.insert(0, pathlib)",
+            "h.rows[0].Path.resolve = " + evil_target,
+        ),
+        "B3f_unbound_builtin_insert": injection(
+            "class Holder:",
+            "    rows = [1]",
+            "h = Holder()",
+            "list.insert(h.rows, 0, pathlib)",
+            "h.rows[0].Path.resolve = " + evil_target,
+        ),
+        "B4_field_reverse": injection(
+            "class Holder:",
+            "    rows = [1, pathlib]",
+            "h = Holder()",
+            "h.rows.reverse()",
+            "h.rows[0].Path.resolve = " + evil_target,
+        ),
+        "B4b_field_remove": injection(
+            "class Holder:",
+            "    rows = [1, pathlib]",
+            "h = Holder()",
+            "h.rows.remove(1)",
+            "h.rows[0].Path.resolve = " + evil_target,
+        ),
+        "C2_comp_target": injection(
+            "class Holder:",
+            "    module = 'readonly'",
+            "h = Holder()",
+            "[None for h.module in [pathlib]]",
+            "h.module.Path.resolve = " + evil_target,
+        ),
+        "C2b_comp_in_func": injection(
+            "class Holder:",
+            "    module = 'readonly'",
+            "h = Holder()",
+            "def run():",
+            "    [None for h.module in [pathlib]]",
+            "run()",
+            "h.module.Path.resolve = " + evil_target,
+        ),
+        "C2c_comp_tuple_target": injection(
+            "class Holder:",
+            "    module = 'readonly'",
+            "h = Holder()",
+            "[None for h.module, h.other in [(pathlib, 1)]]",
+            "h.module.Path.resolve = " + evil_target,
+        ),
+        "C2d_setcomp_target": injection(
+            "class Holder:",
+            "    module = 'readonly'",
+            "h = Holder()",
+            "{h.module for h.module in [pathlib]}",
+            "h.module.Path.resolve = " + evil_target,
+        ),
+        "C2e_genexp_target": injection(
+            "class Holder:",
+            "    module = 'readonly'",
+            "h = Holder()",
+            "list(h.module for h.module in [pathlib])",
+            "h.module.Path.resolve = " + evil_target,
+        ),
+    }
+    project, evil, driver = _task162_package(tmp_path)
+    for label, injection_source in attacks.items():
+        source = _caller().replace("import duckdb\n", "import duckdb\n" + injection_source, 1)
+        (project / "scripts" / "rebuild_probe.py").write_text(source, encoding="utf-8")
+        proof = _schema_proof(project, source)
+        assert proof.status == "unsupported", (label, proof.rejections[:5])
+        _assert_imported_member_unsupported(proof)
+        # 7 个 review-162 形态保留 facts=5；alias/unbound builtin 附加形态被 native
+        # preflight 额外拒绝时 bindings 可为 0，但同样不得 proven。
+        if label not in {"B3e_alias_insert", "B3f_unbound_builtin_insert"}:
+            assert len(proof.bindings) == 5, label
+        runtime = _task162_live(driver, tmp_path / f"task162_attack_{label}.duckdb")
+        assert runtime["tables"] == ["evil_written"], (label, runtime["tables"])
+        imported = Path(str(runtime["module"]))
+        assert imported.is_relative_to(evil), (label, imported)
+        assert not imported.is_relative_to(project), (label, imported)
+
+
+def test_task162_mutation_and_comprehension_plain_controls_stay_proven(
+    tmp_path: Path,
+) -> None:
+    """修复不能靠无差别拒绝：plain insert / comprehension target 保持 proven，
+    且 live runtime schema 仍是 project（不是 evil），证明正例语义没被偷换。"""
+    controls = {
+        "B3d_listfield_plain_insert": (
+            "import sys\n"
+            "class Holder:\n"
+            "    rows = [1]\n"
+            "h = Holder()\n"
+            "h.rows.insert(0, 2)\n"
+            "x = h.rows[0]\n"
+            "assert x == 2\n"
+            "_ROOT = Path(__file__).resolve().parents[1]\n"
+            "sys.path.insert(0, str(_ROOT))\n"
+        ),
+        "C2f_comp_plain_target": (
+            "import sys\n"
+            "class Holder:\n"
+            "    rows = [1]\n"
+            "h = Holder()\n"
+            "[None for h.rows in [[2]]]\n"
+            "assert h.rows[0] == 2\n"
+            "_ROOT = Path(__file__).resolve().parents[1]\n"
+            "sys.path.insert(0, str(_ROOT))\n"
+        ),
+    }
+    project, evil, driver = _task162_package(tmp_path)
+    for label, injection_source in controls.items():
+        source = _caller().replace("import duckdb\n", "import duckdb\n" + injection_source, 1)
+        (project / "scripts" / "rebuild_probe.py").write_text(source, encoding="utf-8")
+        proof = _schema_proof(project, source)
+        assert proof.status == STATUS_PROVEN, (label, proof.rejections[:5])
+        assert len(proof.bindings) == 5, label
+        runtime = _task162_live(driver, tmp_path / f"task162_control_{label}.duckdb")
+        assert runtime["tables"] == [
+            "alpha",
+            "beta",
+            "schema_migrations",
+            "stock_meta",
+        ], (label, runtime["tables"])
+        imported = Path(str(runtime["module"]))
+        assert imported.is_relative_to(project), (label, imported)
+        assert not imported.is_relative_to(evil), (label, imported)
+
+def _pure_record(definition: str) -> bool:
+    tree = _parse(definition)
+    klass = next(node for node in tree.body if isinstance(node, ast.ClassDef))
+    return ro_ast._pure_record_definition(
+        klass, ro_ast.BindingInventory(tree), ro_ast._imports(tree)
+    )
+
+
+def test_task162_pure_record_requires_canonical_sources_and_inert_methods() -> None:
+    """pure data record 必须是 canonical dataclasses/typing 来源且没有 user behavior。
+
+    frozen dataclass 会自动调用 __post_init__，普通 record method 也可被点用：任何
+    call/import/path patch 都不能因为 class body shape 被当作 data safety；fake
+    同名 decorator/base 与普通 class 也不能走 data 捷径。"""
+    accepted = {
+        "dataclass_literal_fields": (
+            "from dataclasses import dataclass\n"
+            "@dataclass(frozen=True)\n"
+            "class TableSpec:\n"
+            "    table: str\n"
+            "    backend: str = 'duckdb'\n"
+        ),
+        "namedtuple_scalar_fields": (
+            "from typing import NamedTuple\n"
+            "class Row(NamedTuple):\n"
+            "    name: str\n"
+            "    count: int = 0\n"
+        ),
+        "inert_post_init": (
+            "from dataclasses import dataclass\n"
+            "@dataclass\n"
+            "class Record:\n"
+            "    name: str\n"
+            "    def __post_init__(self):\n"
+            "        pass\n"
+        ),
+    }
+    rejected = {
+        "fake_local_dataclass": (
+            "def dataclass(*args, **kwargs):\n"
+            "    return lambda klass: klass\n"
+            "@dataclass\n"
+            "class Record:\n"
+            "    name: str\n"
+        ),
+        "fake_imported_dataclass": (
+            "from fake_dataclasses import dataclass\n"
+            "@dataclass\n"
+            "class Record:\n"
+            "    name: str\n"
+        ),
+        "post_init_calls_unknown": (
+            "from dataclasses import dataclass\n"
+            "def _side_effect():\n"
+            "    return 1\n"
+            "@dataclass\n"
+            "class Record:\n"
+            "    name: str\n"
+            "    def __post_init__(self):\n"
+            "        _side_effect()\n"
+        ),
+        "post_init_path_patch": (
+            "from dataclasses import dataclass\n"
+            "import pathlib\n"
+            "@dataclass\n"
+            "class Record:\n"
+            "    name: str\n"
+            "    def __post_init__(self):\n"
+            "        pathlib.Path.resolve = lambda self: self\n"
+        ),
+        "record_method_returns_value": (
+            "from dataclasses import dataclass\n"
+            "@dataclass\n"
+            "class Record:\n"
+            "    name: str\n"
+            "    def total(self):\n"
+            "        return 1\n"
+        ),
+        "class_body_statement": (
+            "from dataclasses import dataclass\n"
+            "@dataclass\n"
+            "class Record:\n"
+            "    name: str\n"
+            "    if True:\n"
+            "        pass\n"
+        ),
+        "fake_namedtuple_base": (
+            "class NamedTuple:\n"
+            "    pass\n"
+            "class Row(NamedTuple):\n"
+            "    name: str\n"
+        ),
+        "plain_class_not_record": (
+            "class Holder:\n"
+            "    name: str\n"
+        ),
+    }
+    for label, definition in accepted.items():
+        assert _pure_record(definition) is True, label
+    for label, definition in rejected.items():
+        assert _pure_record(definition) is False, label
