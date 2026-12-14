@@ -2656,11 +2656,27 @@ def _compute_native_patched_tree(
             return True
         if ast.unparse(expr) in tainted:
             return True
-        if isinstance(expr, (ast.Subscript, ast.Attribute)):
+        if isinstance(expr, ast.Subscript):
+            # 明确 slice copy（ns[:]）产生新容器，改写 copy 本身不改原 namespace。
+            if isinstance(expr.slice, ast.Slice):
+                return False
+            return _value_tainted(expr.value)
+        if isinstance(expr, ast.Attribute):
             return _value_tainted(expr.value)
         if isinstance(expr, ast.Call):
             if isinstance(expr.func, ast.Name) and expr.func.id in helper_returns:
                 return True
+            # 明确 outer copy（list(ns)/ns.copy()/sorted(ns)）是本地新容器；只有
+            # copy 自身被改写才是安全的，共享元素另由 registry provenance 处理。
+            if (
+                isinstance(expr.func, ast.Name)
+                and expr.func.id in {"list", "tuple", "set", "frozenset", "dict", "sorted", "reversed"}
+                and len(expr.args) == 1
+                and not expr.keywords
+            ):
+                return False
+            if isinstance(expr.func, ast.Attribute) and expr.func.attr == "copy" and not expr.args:
+                return False
             return any(_value_tainted(argument) for argument in expr.args)
         if isinstance(expr, (ast.List, ast.Tuple, ast.Set)):
             return any(_value_tainted(element) for element in expr.elts)
@@ -7431,6 +7447,806 @@ def _sys_modules_mutated(scope: _Scope) -> bool:
     return False
 
 
+# --------------------------------------------------------------------------- #
+# task-157 F7：导入解析注册表不变式。
+#
+# 分析器审计的是 project_root 里字面模块源码；caller 在 import 之前改动
+# sys.path / sys.meta_path / sys.path_hooks / sys.path_importer_cache /
+# sys.modules 或 package.__path__，运行期 import 就可能解析到另一份未被审计的
+# 模块（live canary：shadow app/core/storage/schema.py 真实执行 evil DDL）。
+# registry 是运行期 import capability，不是普通 list/dict 数据：assignment/
+# delete/subscript/slice/append/insert/extend/remove/sort/reverse/pop/clear/
+# update/setdefault、sequence |= / += / __iadd__、getattr/vars/__dict__ 载体、
+# tuple/dict/field 承载、bound mutator、unbound list.insert(sys.path,...) 以及
+# file-local helper 实参全部纳入；只有“文件自身 root 的 bootstrap”和显式
+# outer copy（copy 自身被改写）保持可证。
+# --------------------------------------------------------------------------- #
+_IMPORT_REGISTRY_MEMBERS = frozenset(
+    {"path", "meta_path", "path_hooks", "path_importer_cache", "modules"}
+)
+_IMPORT_FINDER_MEMBERS = frozenset({"meta_path", "path_hooks", "path_importer_cache"})
+_IMPORT_REGISTRY_READ_METHODS = frozenset(
+    {
+        "count",
+        "index",
+        "copy",
+        "get",
+        "keys",
+        "values",
+        "items",
+        "__len__",
+        "__getitem__",
+        "__iter__",
+        "__contains__",
+        "__eq__",
+        "__ne__",
+        "__repr__",
+        "__str__",
+        "__bool__",
+        "__hash__",
+    }
+)
+_IMPORT_REGISTRY_COPY_CALLS = frozenset(
+    {"list", "tuple", "set", "frozenset", "dict", "sorted", "reversed"}
+)
+_IMPORT_REGISTRY_VIOLATION = "import-resolution registry is mutated"
+
+
+def _expected_root_parent_index(module: str) -> int | None:
+    """由真实 caller/module 标识推出 `parents[N]` 里 N 才是 project_root 的那个 N。
+
+    readonly 证明的 caller 是 project_root 相对路径（`scripts/x.py`）或点分模块
+    （`app.core.storage.schema`）；文件相对 project_root 的目录层数就是唯一
+    正确的 parent index。绝对路径、`..`、未知/空模块一律 None，保持 bootstrap
+    Unsupported，不从常量名猜。
+    """
+    normalized = module.strip().replace("\\", "/")
+    if normalized.endswith(".py"):
+        stem = normalized[: -len(".py")]
+        if not stem or stem.startswith("/"):
+            return None
+        if any(part in {"", ".", ".."} for part in stem.split("/")):
+            return None
+        return stem.count("/")
+    parts = normalized.split(".") if normalized else []
+    if not parts or any(not part.isidentifier() for part in parts):
+        return None
+    return len(parts) - 1
+
+
+def _canonical_bootstrap_symbols(tree: ast.Module, imports: dict[str, _Import]) -> bool:
+    """bootstrap 例外只信未被 shadow/replace 的 canonical `Path`、`str` 与 `__file__`。
+
+    `Path` 必须且只能由一次 `from pathlib import Path` 绑定；`str` 必须是未
+    rebind/未 import 的内建；`__file__` 是模块调用文件锚，任何赋值/删除/映射写都
+    使该例外失效（其余 guard 仍独立拒绝这类写）。bounded：只认这一种构造来源，
+    不从别名/显式 Path(...) 调用字面量扩宽。
+    """
+    if "Path" not in imports or imports["Path"].module != "pathlib" or imports["Path"].name != "Path":
+        return False
+    path_bindings = [
+        alias
+        for node in ast.walk(tree)
+        if isinstance(node, ast.ImportFrom) and node.module == "pathlib" and node.level == 0
+        for alias in node.names
+        if (alias.asname or alias.name) == "Path"
+    ]
+    if len(path_bindings) != 1:
+        return False
+    binding = path_bindings[0]
+    if binding.name != "Path" or binding.asname is not None:
+        return False
+    for item in ast.walk(tree):
+        if isinstance(item, ast.Import):
+            for alias in item.names:
+                if (alias.asname or alias.name.split(".")[0]) in {"Path", "str", "builtins"}:
+                    return False
+        elif isinstance(item, ast.ImportFrom):
+            for alias in item.names:
+                if alias.asname is None and alias.name in {"str", "builtins"}:
+                    return False
+        elif isinstance(item, ast.Name) and isinstance(item.ctx, (ast.Store, ast.Del)):
+            if item.id in {"Path", "str", "__file__"}:
+                return False
+        elif isinstance(item, (ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef)):
+            if item.name in {"Path", "str", "__file__"}:
+                return False
+        elif isinstance(item, (ast.Assign, ast.AnnAssign, ast.AugAssign, ast.Delete)):
+            targets = (
+                list(item.targets)
+                if isinstance(item, ast.Assign)
+                else ([item.target] if hasattr(item, "target") else list(item.targets))
+            )
+            if any(
+                isinstance(target, ast.Attribute) and target.attr == "__file__"
+                for target in targets
+            ):
+                return False
+        elif (
+            isinstance(item, ast.Subscript)
+            and isinstance(item.slice, ast.Constant)
+            and item.slice.value == "__file__"
+        ) or (
+            isinstance(item, ast.Call)
+            and isinstance(item.func, ast.Name)
+            and item.func.id in {"setattr", "delattr"}
+            and len(item.args) >= 2
+            and isinstance(item.args[1], ast.Constant)
+            and item.args[1].value == "__file__"
+        ):
+            return False
+    return True
+
+
+def _unique_module_root_binding(tree: ast.Module, name: str) -> ast.expr | None:
+    """bootstrap 的 root 辅助变量必须全树唯一绑定到 module body 的单次普通赋值。"""
+    if not name.isidentifier():
+        return None
+    stores = [
+        node
+        for node in ast.walk(tree)
+        if isinstance(node, ast.Name)
+        and node.id == name
+        and isinstance(node.ctx, (ast.Store, ast.Del))
+    ]
+    assignments = [
+        node
+        for node in tree.body
+        if isinstance(node, ast.Assign)
+        and len(node.targets) == 1
+        and isinstance(node.targets[0], ast.Name)
+        and node.targets[0].id == name
+    ]
+    if len(stores) != 1 or len(assignments) != 1 or assignments[0].targets[0] is not stores[0]:
+        return None
+    for item in ast.walk(tree):
+        if isinstance(item, ast.Import):
+            if any((alias.asname or alias.name.split(".")[0]) == name for alias in item.names):
+                return None
+        elif isinstance(item, ast.ImportFrom):
+            if any((alias.asname or alias.name) == name for alias in item.names):
+                return None
+        elif isinstance(item, (ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef)):
+            if item.name == name:
+                return None
+        elif (
+            isinstance(item, ast.Subscript)
+            and isinstance(item.slice, ast.Constant)
+            and item.slice.value == name
+        ) or (
+            isinstance(item, ast.Call)
+            and isinstance(item.func, ast.Name)
+            and item.func.id in {"setattr", "delattr"}
+            and len(item.args) >= 2
+            and isinstance(item.args[1], ast.Constant)
+            and item.args[1].value == name
+        ):
+            return None
+    return assignments[0].value
+
+
+def _is_file_root_path_expr(expr: ast.expr | None, expected_parents: int) -> bool:
+    """仅认 `Path(__file__).resolve().parents[N]` 且 N 等于真实 project_root 层数。"""
+    if not isinstance(expr, ast.Subscript):
+        return False
+    if not isinstance(expr.slice, ast.Constant):
+        return False
+    if type(expr.slice.value) is not int or expr.slice.value != expected_parents:
+        return False
+    parent = expr.value
+    if not (isinstance(parent, ast.Attribute) and parent.attr == "parents"):
+        return False
+    resolved = parent.value
+    if not isinstance(resolved, ast.Call) or resolved.args or resolved.keywords:
+        return False
+    if not (isinstance(resolved.func, ast.Attribute) and resolved.func.attr == "resolve"):
+        return False
+    path_call = resolved.func.value
+    return (
+        isinstance(path_call, ast.Call)
+        and len(path_call.args) == 1
+        and not path_call.keywords
+        and isinstance(path_call.func, ast.Name)
+        and path_call.func.id == "Path"
+        and isinstance(path_call.args[0], ast.Name)
+        and path_call.args[0].id == "__file__"
+    )
+
+
+class _ImportRegistryFacts:
+    """有界不动点：sys alias / registry alias / __dict__ / copy / bound mutator。"""
+
+    def __init__(self, tree: ast.Module) -> None:
+        self.tree = tree
+        self.imports = _imports(tree)
+        self.sys_aliases = {
+            local
+            for local, entry in self.imports.items()
+            if entry.module == "sys" and entry.name is None
+        }
+        self.importlib_aliases = {
+            local
+            for local, entry in self.imports.items()
+            if entry.module == "importlib" and entry.name is None
+        }
+        self.reload_locals = {
+            local
+            for local, entry in self.imports.items()
+            if entry.module == "importlib" and entry.name == "reload"
+        }
+        self.operator_aliases = {
+            local
+            for local, entry in self.imports.items()
+            if entry.module == "operator" and entry.name is None
+        }
+        self.operator_rw_locals = {
+            local
+            for local, entry in self.imports.items()
+            if entry.module == "operator"
+            and entry.name in {"setitem", "delitem", "iadd", "ior", "imul"}
+        }
+        self.paths: dict[str, str] = {}
+        self.copy_paths: set[str] = set()
+        self.finder_forks: set[str] = set()
+        self.bound_mutators: set[str] = set()
+        self.registry_helpers: dict[str, str] = {}
+        self.container_exprs: dict[str, ast.expr] = {}
+        self._function_ids = {
+            id(node)
+            for function in ast.walk(tree)
+            if isinstance(function, (ast.FunctionDef, ast.AsyncFunctionDef))
+            for node in ast.walk(function)
+        }
+        self._evolve()
+
+    # -- value resolution ---------------------------------------------------
+    def resolve(self, expr: ast.expr | None, depth: int = 0) -> str | None:
+        """表达式若可能指向 import registry，返回 registry 种类；不可证返回 None。"""
+        if expr is None or depth > 6:
+            return None
+        if isinstance(expr, ast.Name):
+            if expr.id in self.paths:
+                return self.paths[expr.id]
+            if expr.id in self.finder_forks:
+                return "finder_fork"
+            if expr.id in self.copy_paths:
+                return "copy"
+            return None
+        if isinstance(expr, ast.Attribute):
+            if expr.attr == "__path__":
+                return "package_path"
+            path = _identity_path(expr)
+            if path is not None and path in self.paths:
+                return self.paths[path]
+            base = self.resolve(expr.value, depth + 1)
+            if base == "sys" and expr.attr in _IMPORT_REGISTRY_MEMBERS:
+                return expr.attr
+            if base == "sys" and expr.attr == "__dict__":
+                return "sys_dict"
+            if base in {"finder_element", "module_element"}:
+                return "finder_element"
+            if base == "sys_dict" and expr.attr in _IMPORT_REGISTRY_MEMBERS:
+                return expr.attr
+            if base in _IMPORT_FINDER_MEMBERS and expr.attr not in _IMPORT_REGISTRY_READ_METHODS:
+                return f"bound:{base}"
+            if base in {*_IMPORT_REGISTRY_MEMBERS, "sys_dict", "package_path"}:
+                if expr.attr in _IMPORT_REGISTRY_READ_METHODS:
+                    return f"bound_read:{base}"
+                return f"bound:{base}"
+            return None
+        if isinstance(expr, ast.Subscript):
+            path = _identity_path(expr)
+            if path is not None and path in self.paths:
+                return self.paths[path]
+            base = self.resolve(expr.value, depth + 1)
+            if base == "sys_dict":
+                if isinstance(expr.slice, ast.Constant) and isinstance(expr.slice.value, str):
+                    key = expr.slice.value
+                    return key if key in _IMPORT_REGISTRY_MEMBERS else None
+                return "registry_unknown_key"
+            if base in _IMPORT_FINDER_MEMBERS:
+                return "finder_element"
+            if base in {"modules", "path_importer_cache"}:
+                return "module_element"
+            if base == "finder_fork":
+                return "finder_element"
+            if isinstance(expr.slice, ast.Constant) and isinstance(expr.slice.value, int):
+                index = expr.slice.value
+                if isinstance(expr.value, (ast.List, ast.Tuple)) and 0 <= index < len(
+                    expr.value.elts
+                ):
+                    return self.resolve(expr.value.elts[index], depth + 1)
+            if isinstance(expr.slice, ast.Constant) and isinstance(
+                expr.slice.value, str
+            ) and isinstance(expr.value, ast.Dict):
+                for key, value in zip(expr.value.keys, expr.value.values, strict=False):
+                    if (
+                        isinstance(key, ast.Constant)
+                        and key.value == expr.slice.value
+                        and value is not None
+                    ):
+                        return self.resolve(value, depth + 1)
+            base_path = _identity_path(expr.value)
+            container = (
+                self.container_exprs.get(base_path) if base_path is not None else None
+            )
+            if container is not None:
+                if (
+                    isinstance(container, (ast.List, ast.Tuple))
+                    and isinstance(expr.slice, ast.Constant)
+                    and isinstance(expr.slice.value, int)
+                ):
+                    index = expr.slice.value
+                    if 0 <= index < len(container.elts):
+                        return self.resolve(container.elts[index], depth + 1)
+                elif (
+                    isinstance(container, ast.Dict)
+                    and isinstance(expr.slice, ast.Constant)
+                    and isinstance(expr.slice.value, str)
+                ):
+                    for key, value in zip(container.keys, container.values, strict=False):
+                        if (
+                            isinstance(key, ast.Constant)
+                            and key.value == expr.slice.value
+                            and value is not None
+                        ):
+                            return self.resolve(value, depth + 1)
+            return None
+        if isinstance(expr, ast.Call):
+            func = expr.func
+            if isinstance(func, ast.Name):
+                if func.id in _IMPORT_REGISTRY_COPY_CALLS and len(expr.args) == 1 and not expr.keywords:
+                    inner = self.resolve(expr.args[0], depth + 1)
+                    if inner in {*_IMPORT_REGISTRY_MEMBERS, "sys_dict", "package_path"}:
+                        return f"copy:{inner}"
+                    return None
+                if func.id == "vars" and len(expr.args) == 1:
+                    return "sys_dict" if self.resolve(expr.args[0], depth + 1) == "sys" else None
+                if (
+                    func.id == "getattr"
+                    and len(expr.args) >= 2
+                    and isinstance(expr.args[1], ast.Constant)
+                    and isinstance(expr.args[1].value, str)
+                ):
+                    slot = expr.args[1].value
+                    base = self.resolve(expr.args[0], depth + 1)
+                    if slot == "__path__":
+                        return "package_path"
+                    if base == "sys" and slot in _IMPORT_REGISTRY_MEMBERS:
+                        return slot
+                    if base == "sys" and slot == "__dict__":
+                        return "sys_dict"
+                    if base == "sys_dict" and slot in _IMPORT_REGISTRY_MEMBERS:
+                        return slot
+                    if base in {"finder_element", "module_element"}:
+                        return "finder_element"
+                    return None
+                if func.id in self.registry_helpers:
+                    return self.registry_helpers[func.id]
+                return None
+            if isinstance(func, ast.Attribute):
+                base = self.resolve(func.value, depth + 1)
+                if func.attr == "copy" and not expr.args:
+                    if base in {*_IMPORT_REGISTRY_MEMBERS, "sys_dict", "package_path"}:
+                        return f"copy:{base}"
+                    return None
+                if func.attr == "get" and base == "sys_dict" and expr.args:
+                    if isinstance(expr.args[0], ast.Constant) and isinstance(
+                        expr.args[0].value, str
+                    ):
+                        key = expr.args[0].value
+                        return key if key in _IMPORT_REGISTRY_MEMBERS else None
+                    return "registry_unknown_key"
+                if base == "sys" and func.attr in _IMPORT_REGISTRY_MEMBERS:
+                    return func.attr
+                return None
+            return None
+        if isinstance(expr, ast.IfExp):
+            return self._merge(self.resolve(expr.body, depth + 1), self.resolve(expr.orelse, depth + 1))
+        if isinstance(expr, ast.BoolOp):
+            result: str | None = None
+            for value in expr.values:
+                result = self._merge(result, self.resolve(value, depth + 1))
+            return result
+        if isinstance(expr, ast.Starred):
+            return self.resolve(expr.value, depth + 1)
+        return None
+
+    @staticmethod
+    def _merge(first: str | None, second: str | None) -> str | None:
+        if first is None:
+            return second
+        if second is None:
+            return first
+        if first == second:
+            return first
+        return "registry"
+
+    # -- facts evolution ----------------------------------------------------
+    def _evolve(self) -> None:
+        for alias in self.sys_aliases:
+            self.paths.setdefault(alias, "sys")
+        for local, entry in self.imports.items():
+            if entry.module == "sys" and entry.name in _IMPORT_REGISTRY_MEMBERS:
+                self.paths.setdefault(local, entry.name)
+            elif entry.module not in {"sys", "importlib"} and entry.name is None:
+                self.paths.setdefault(local, "module")
+        budget = 24
+        while budget:
+            budget -= 1
+            changed = False
+            for node in ast.walk(self.tree):
+                for target, source in _provenance_pairs(node):
+                    if isinstance(target, ast.Name) and isinstance(source, ast.Name) and (
+                        source.id in self.sys_aliases and target.id not in self.sys_aliases
+                    ):
+                        self.sys_aliases.add(target.id)
+                        self.paths.setdefault(target.id, "sys")
+                        changed = True
+                    path = _identity_path(target)
+                    if path is None:
+                        continue
+                    if isinstance(source, (ast.List, ast.Tuple, ast.Dict)):
+                        self.container_exprs.setdefault(path, source)
+                    kind = self.resolve(source)
+                    if kind is None:
+                        continue
+                    if kind in {*_IMPORT_REGISTRY_MEMBERS, "sys_dict", "package_path"}:
+                        if self.paths.get(path) != kind:
+                            self.paths[path] = kind
+                            changed = True
+                        self.copy_paths.discard(path)
+                    elif kind == "finder_element":
+                        if self.paths.get(path) != kind:
+                            self.paths[path] = kind
+                            changed = True
+                    elif isinstance(kind, str) and kind.startswith("copy:"):
+                        inner = kind.split(":", 1)[1]
+                        if inner in _IMPORT_FINDER_MEMBERS and path not in self.finder_forks:
+                            self.finder_forks.add(path)
+                            changed = True
+                        if path not in self.copy_paths:
+                            self.copy_paths.add(path)
+                            changed = True
+                        self.paths.pop(path, None)
+                    elif isinstance(kind, str) and kind.startswith("bound:") and not kind.startswith(
+                        "bound_read:"
+                    ):
+                        if path not in self.bound_mutators:
+                            self.bound_mutators.add(path)
+                            changed = True
+            for function in ast.walk(self.tree):
+                if not isinstance(function, (ast.FunctionDef, ast.AsyncFunctionDef)):
+                    continue
+                if function.name in self.registry_helpers:
+                    continue
+                for item in ast.walk(function):
+                    if isinstance(item, ast.Return) and item.value is not None:
+                        kind = self.resolve(item.value)
+                        if kind in {*_IMPORT_REGISTRY_MEMBERS, "sys_dict", "package_path", "finder_element"}:
+                            self.registry_helpers[function.name] = kind
+                            changed = True
+                            break
+            if not changed:
+                break
+    # -- mutation judgement -------------------------------------------------
+    def target_violation(self, target: ast.expr) -> str | None:
+        if isinstance(target, (ast.Tuple, ast.List)):
+            for item in target.elts:
+                found = self.target_violation(
+                    item.value if isinstance(item, ast.Starred) else item
+                )
+                if found is not None:
+                    return found
+            return None
+        if isinstance(target, ast.Starred):
+            return self.target_violation(target.value)
+        if isinstance(target, ast.Attribute):
+            if target.attr == "__path__":
+                return "package __path__ is written"
+            base = self.resolve(target.value)
+            if base == "sys" and target.attr in _IMPORT_REGISTRY_MEMBERS:
+                return f"sys.{target.attr} is written"
+            if base == "sys_dict" and target.attr in _IMPORT_REGISTRY_MEMBERS:
+                return f"sys.__dict__.{target.attr} is written"
+            if base in {"finder_element", "module_element"}:
+                return "shared finder/module object member is written"
+            return None
+        if isinstance(target, ast.Subscript):
+            base = self.resolve(target.value)
+            if base in _IMPORT_REGISTRY_MEMBERS:
+                return f"import registry {base} entry/slice is written"
+            if base == "sys_dict":
+                if isinstance(target.slice, ast.Constant) and isinstance(
+                    target.slice.value, str
+                ):
+                    key = target.slice.value
+                    if key in _IMPORT_REGISTRY_MEMBERS:
+                        return f"sys.__dict__[{key!r}] is written"
+                    return None
+                return "sys.__dict__ entry is written with unproven key"
+            if base == "finder_element":
+                return "shared finder object entry is written"
+            return None
+        return None
+
+    def augassign_violation(self, target: ast.expr) -> str | None:
+        if isinstance(target, ast.Name):
+            kind = self.resolve(target)
+            if kind in {*_IMPORT_REGISTRY_MEMBERS, "sys_dict", "finder_element", "package_path"}:
+                return f"in-place operator rewrites import registry {kind}"
+            return None
+        return self.target_violation(target)
+
+    def call_violation(self, call: ast.Call) -> str | None:
+        func = call.func
+        if isinstance(func, ast.Attribute):
+            kind = self.resolve(func.value)
+            method = func.attr
+            if kind in {"sys_dict", "finder_element", "module_element", "package_path"}:
+                if kind == "sys_dict" and method in _IMPORT_REGISTRY_READ_METHODS:
+                    return None
+                if kind == "package_path" and method in {
+                    "count",
+                    "index",
+                    "copy",
+                    "__len__",
+                    "__getitem__",
+                    "__iter__",
+                    "__contains__",
+                }:
+                    return None
+                return f"{kind} is mutated via .{method}()"
+            if kind in _IMPORT_REGISTRY_MEMBERS:
+                if method in _IMPORT_REGISTRY_READ_METHODS:
+                    return None
+                return f"import registry {kind} is mutated via .{method}()"
+            if kind == "finder_fork" and method not in _IMPORT_REGISTRY_READ_METHODS:
+                return f"shallow finder copy is mutated via .{method}()"
+            if (
+                isinstance(func.value, ast.Name)
+                and func.value.id in {"list", "dict", "set", "frozenset"}
+                and func.value.id not in self.imports
+                and method not in _IMPORT_REGISTRY_READ_METHODS
+                and call.args
+            ):
+                inner = self.resolve(call.args[0])
+                if inner in {
+                    *_IMPORT_REGISTRY_MEMBERS,
+                    "sys_dict",
+                    "finder_element",
+                    "module_element",
+                    "package_path",
+                }:
+                    return f"unbound {func.value.id}.{method}() rewrites import registry"
+            if (
+                isinstance(func.value, ast.Name)
+                and func.value.id in self.operator_aliases
+                and method in {"setitem", "delitem", "iadd", "ior", "imul"}
+                and call.args
+            ) or (
+                isinstance(func.value, ast.Name)
+                and func.value.id in self.operator_rw_locals
+                and call.args
+            ):
+                inner = self.resolve(call.args[0])
+                if inner in {*_IMPORT_REGISTRY_MEMBERS, "sys_dict", "finder_element", "package_path"}:
+                    return "operator module rewrites import registry"
+            if (
+                method == "reload"
+                and isinstance(func.value, ast.Name)
+                and func.value.id in self.importlib_aliases
+            ):
+                return "module identity is reloaded"
+            return None
+        if isinstance(func, ast.Name):
+            if func.id in self.bound_mutators:
+                return "stored import-registry mutator is called"
+            if func.id in self.reload_locals:
+                return "module identity is reloaded"
+            if func.id in {"setattr", "delattr"} and call.args:
+                base = self.resolve(call.args[0])
+                if len(call.args) >= 2 and isinstance(call.args[1], ast.Constant) and isinstance(
+                    call.args[1].value, str
+                ):
+                    slot = call.args[1].value
+                    if slot == "__path__" or (
+                        base in {"sys", "sys_dict", "package_path", "finder_element", "module_element"}
+                        and slot in _IMPORT_REGISTRY_MEMBERS
+                    ):
+                        return f"setattr/delattr rewrites {slot}"
+                    if base in {"package_path", "finder_element", "module_element"}:
+                        return "setattr/delattr rewrites package/finder identity"
+                    return None
+                if base in {"sys", "sys_dict", "package_path", "finder_element", "module_element"}:
+                    return "setattr/delattr rewrites import identity with unproven member"
+            return None
+        return None
+
+
+def _import_registry_pollution(scope: _Scope) -> str | None:
+    """caller/local helper 对 import 解析注册表的任何静默改动都返回拒绝原因。"""
+    facts = _ImportRegistryFacts(scope.tree)
+    owner_of: dict[int, ast.FunctionDef | ast.AsyncFunctionDef] = {}
+    parameter_names: dict[int, set[str]] = {}
+    for function in (
+        node
+        for node in ast.walk(scope.tree)
+        if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef))
+    ):
+        for node in _provenance_own_nodes(function):
+            owner_of[id(node)] = function
+        names = {
+            argument.arg
+            for argument in function.args.posonlyargs
+            + function.args.args
+            + function.args.kwonlyargs
+        }
+        if function.args.vararg is not None:
+            names.add(function.args.vararg.arg)
+        if function.args.kwarg is not None:
+            names.add(function.args.kwarg.arg)
+        parameter_names[id(function)] = names
+
+    def _helper_actuals(
+        receiver: ast.expr, node: ast.AST, *, fail_closed: bool = False
+    ) -> str | None:
+        function = owner_of.get(id(node))
+        if function is None:
+            return None
+        params = parameter_names.get(id(function), set())
+        if not any(
+            isinstance(item, ast.Name) and item.id in params for item in ast.walk(receiver)
+        ):
+            return None
+        actuals = _provenance_helper_actual_sources(scope.tree, function, receiver)
+        if actuals is None:
+            if fail_closed:
+                return (
+                    "helper parameter actual source is not attributable "
+                    "(may alias import registry)"
+                )
+            return None
+        for actual in actuals:
+            kind = facts.resolve(actual)
+            if kind in {
+                *_IMPORT_REGISTRY_MEMBERS,
+                "sys_dict",
+                "finder_element",
+                "module_element",
+                "package_path",
+            }:
+                return f"helper parameter actual is import registry ({kind})"
+        return None
+
+    # bootstrap 例外只锚定“真实 caller/module 相对 project_root 的层数 + canonical
+    # Path/str/__file__”；parents[0]/上级/动态 index 或 fake 构造一律不豁免。
+    expected_root_parents = _expected_root_parent_index(scope.module)
+    canonical_bootstrap = _canonical_bootstrap_symbols(scope.tree, scope.imports)
+
+    def _root_consistent_bootstrap(call: ast.Call) -> bool:
+        if expected_root_parents is None or not canonical_bootstrap:
+            return False
+        if id(call) in facts._function_ids:
+            return False
+        if not isinstance(call.func, ast.Attribute):
+            return False
+        if facts.resolve(call.func.value) != "path":
+            return False
+        if call.keywords or any(isinstance(arg, ast.Starred) for arg in call.args):
+            return False
+        if call.func.attr == "insert":
+            if len(call.args) != 2:
+                return False
+            index = call.args[0]
+            if not (
+                isinstance(index, ast.Constant)
+                and type(index.value) is int
+                and index.value == 0
+            ):
+                return False
+            argument = call.args[1]
+        elif call.func.attr == "append":
+            if len(call.args) != 1:
+                return False
+            argument = call.args[0]
+        else:
+            return False
+        if not (
+            isinstance(argument, ast.Call)
+            and isinstance(argument.func, ast.Name)
+            and argument.func.id == "str"
+            and len(argument.args) == 1
+            and not argument.keywords
+        ):
+            return False
+        root = argument.args[0]
+        if not isinstance(root, ast.Name):
+            return False
+        binding = _unique_module_root_binding(scope.tree, root.id)
+        return binding is not None and _is_file_root_path_expr(
+            binding, expected_root_parents
+        )
+
+    for node in ast.walk(scope.tree):
+        if isinstance(node, (ast.Assign, ast.Delete)):
+            for target in node.targets:
+                violation = facts.target_violation(target)
+                if violation is not None:
+                    return violation
+                if isinstance(target, ast.Attribute):
+                    violation = _helper_actuals(
+                        target.value,
+                        node,
+                        fail_closed=target.attr in _IMPORT_REGISTRY_MEMBERS
+                        or target.attr == "__path__",
+                    )
+                    if violation is not None:
+                        return violation
+                elif isinstance(target, ast.Subscript):
+                    violation = _helper_actuals(target.value, node)
+                    if violation is not None:
+                        return violation
+        elif isinstance(node, ast.AnnAssign):
+            violation = facts.target_violation(node.target)
+            if violation is not None:
+                return violation
+            if isinstance(node.target, ast.Attribute):
+                violation = _helper_actuals(
+                    node.target.value,
+                    node,
+                    fail_closed=node.target.attr in _IMPORT_REGISTRY_MEMBERS
+                    or node.target.attr == "__path__",
+                )
+                if violation is not None:
+                    return violation
+            elif isinstance(node.target, ast.Subscript):
+                violation = _helper_actuals(node.target.value, node)
+                if violation is not None:
+                    return violation
+        elif isinstance(node, ast.AugAssign):
+            violation = facts.augassign_violation(node.target)
+            if violation is not None:
+                return violation
+            receiver = (
+                node.target.value
+                if isinstance(node.target, (ast.Attribute, ast.Subscript))
+                else node.target
+            )
+            violation = _helper_actuals(receiver, node, fail_closed=True)
+            if violation is not None:
+                return violation
+        elif isinstance(node, ast.For):
+            if facts.resolve(node.iter) in _IMPORT_REGISTRY_MEMBERS:
+                for target in ast.walk(node.target):
+                    if isinstance(target, ast.Name):
+                        facts.paths.setdefault(target.id, "registry")
+        elif isinstance(node, ast.Call):
+            if _root_consistent_bootstrap(node):
+                continue
+            violation = facts.call_violation(node)
+            if violation is not None:
+                return violation
+            if isinstance(node.func, ast.Attribute) and (
+                node.func.attr in _CONTAINER_MUTATORS
+                or node.func.attr
+                in {
+                    "__setitem__",
+                    "__delitem__",
+                    "__iadd__",
+                    "__ior__",
+                    "__imul__",
+                    "setdefault",
+                }
+            ):
+                violation = _helper_actuals(
+                    node.func.value, node, fail_closed=True
+                )
+                if violation is not None:
+                    return violation
+    return None
+
+
 def _module_type_namespace_write(tree: ast.Module, imports: dict[str, _Import]) -> bool:
     """types.ModuleType()/importlib.import_module() 得到的可变 namespace 被写入。
 
@@ -7569,6 +8385,13 @@ def _tree_effect_preflight(scope: _Scope) -> list[str]:
         rejections.append(
             "tree writes a ModuleType/importlib namespace or sys.modules (entry preflight, "
             "independent of datetime/ISO proof)"
+        )
+    registry = _import_registry_pollution(scope)
+    if registry is not None:
+        rejections.append(
+            f"{_IMPORT_REGISTRY_VIOLATION} ({registry}); runtime import may resolve a "
+            "different module than the audited source (entry preflight, independent of "
+            "datetime/ISO proof)"
         )
     identity = _function_identity_pollution(scope)
     if identity is not None:

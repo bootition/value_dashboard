@@ -22,6 +22,7 @@ import gc
 import io
 import json
 import sqlite3
+import subprocess
 import sys
 import types
 from pathlib import Path
@@ -688,13 +689,18 @@ def cmd_import(args):
 _GUARD = "if dest.exists():\n        raise SystemExit('refusing to overwrite')"
 
 
-def _schema_proof(tmp_path: Path, caller_source: str, schema_source: str = _SCHEMA_MODULE):
+def _schema_proof(
+    tmp_path: Path,
+    caller_source: str,
+    schema_source: str = _SCHEMA_MODULE,
+    caller_module: str = "scripts/rebuild_probe.py",
+):
     schema_dir = tmp_path / "app" / "core" / "storage"
     schema_dir.mkdir(parents=True, exist_ok=True)
     (schema_dir / "schema.py").write_text(schema_source, encoding="utf-8")
     return prove_schema_init_fresh_store(
         _parse(caller_source),
-        caller_module="scripts/rebuild_probe.py",
+        caller_module=caller_module,
         project_root=tmp_path,
     )
 
@@ -5664,3 +5670,480 @@ def test_task156_real_schema_tree_augassign_and_metaclass_are_unsupported() -> N
     assert any("class keywords/metaclass" in item for item in meta_proof.rejections), (
         meta_proof.rejections[:5]
     )
+
+
+# --------------------------------------------------------------------------- #
+# 19. task-157 F7 REJECT 回修：import 解析注册表不变式。
+#
+# 审计对象是 project_root 里的字面模块源码；caller/local helper 在 schema import
+# 之前改写 sys.path / sys.meta_path / sys.path_hooks / sys.path_importer_cache /
+# sys.modules 或 package.__path__，运行期 import 就可能解析到另一份未审计模块。
+# registry 是运行期 import capability，不是普通 list/dict 数据：assignment/delete/
+# subscript/slice、append/insert/extend/remove/sort/reverse/pop/clear/update、
+# += / |=、getattr/vars/__dict__、tuple/dict/field 承载、bound mutator 与 helper
+# 实参全部 fail closed；只有文件自身 root 的 bootstrap 与显式 outer copy 保持可证。
+# --------------------------------------------------------------------------- #
+_F7_MARKER = "    import contextlib\n"
+
+
+def _f7_source(injection: str, helper: str = "") -> str:
+    source = _caller().replace(_F7_MARKER, _F7_MARKER + injection, 1)
+    return _with_module_helper(source, helper) if helper else source
+
+
+def _f7_top_source(injection: str) -> str:
+    return _caller().replace("import duckdb\n", "import duckdb\n" + injection, 1)
+
+
+def _assert_import_registry_unsupported(proof) -> None:
+    assert proof.status == "unsupported"
+    assert any("import-resolution registry" in item for item in proof.rejections), (
+        proof.rejections[:5]
+    )
+
+
+def test_task157_import_registry_mutations_are_unsupported(tmp_path: Path) -> None:
+    """F7：schema import 之前对 import 注册表的任何静默改动都必须 Unsupported。"""
+    attacks: dict[str, str | tuple[str, str]] = {
+        "path_insert_src": "    import sys\n    sys.path.insert(0, str(src))\n",
+        "path_append_dest_parent": "    import sys\n    sys.path.append(str(dest.parent))\n",
+        "path_assign_new_list": "    import sys\n    sys.path = [str(src)]\n",
+        "path_augassign": "    import sys\n    sys.path += [str(src)]\n",
+        "path_delete_item": "    import sys\n    del sys.path[0]\n",
+        "path_slice_assign": "    import sys\n    sys.path[0:1] = [str(src)]\n",
+        "path_module_alias": "    import sys as s\n    s.path.append(str(src))\n",
+        "path_from_import_alias": (
+            "    from sys import path as p\n    p.append(str(src))\n"
+        ),
+        "path_name_alias": (
+            "    import sys\n    _p = sys.path\n    _p.append(str(src))\n"
+        ),
+        "path_getattr_alias": (
+            "    import sys\n    _p = getattr(sys, 'path')\n"
+            "    _p.append(str(src))\n"
+        ),
+        "meta_path_insert": (
+            "    import sys\n    sys.meta_path.insert(0, _evil_finder())\n"
+        ),
+        "path_hooks_append": "    import sys\n    sys.path_hooks.append(object())\n",
+        "importer_cache_setitem": (
+            "    import sys\n    sys.path_importer_cache['x'] = object()\n"
+        ),
+        "unbound_builtin_list_insert": (
+            "    import sys\n    list.insert(sys.path, 0, str(src))\n"
+        ),
+        "sys_dict_setitem": (
+            "    import sys\n    sys.__dict__['path'] = [str(src)]\n"
+        ),
+        "sys_dict_update": (
+            "    import sys\n    vars(sys).update(path=[str(src)])\n"
+        ),
+        "setattr_sys_path": (
+            "    import sys\n    setattr(sys, 'path', [str(src)])\n"
+        ),
+        "dunder_setitem": (
+            "    import sys\n    sys.path.__setitem__(0, str(src))\n"
+        ),
+        "tuple_carrier": (
+            "    import sys\n    _carrier = (sys.path,)\n"
+            "    _carrier[0].append(str(src))\n"
+        ),
+        "dict_carrier": (
+            "    import sys\n    _carrier = {'p': sys.path}\n"
+            "    _carrier['p'].append(str(src))\n"
+        ),
+        "field_carrier": (
+            "    import sys\n    class _Holder:\n        pass\n"
+            "    _holder = _Holder()\n"
+            "    _holder.path = sys.path\n"
+            "    _holder.path.append(str(src))\n"
+        ),
+        "package_path": (
+            "    import app.core.storage.schema as _pkg\n"
+            "    _pkg.__path__.append(str(src))\n"
+        ),
+        "module_dict_path": (
+            "    import sys\n    sys.modules['app'].__path__ = []\n"
+        ),
+        "importlib_reload": (
+            "    import importlib\n"
+            "    import app.core.storage.schema as _schema_module\n"
+            "    importlib.reload(_schema_module)\n"
+        ),
+        "helper_param": (
+            "    import sys\n    _hijack(sys.path)\n",
+            "def _hijack(p):\n    p.append('/tmp/task157_evil')",
+        ),
+        "helper_direct": (
+            "    _hijack()\n",
+            "def _hijack():\n    import sys\n"
+            "    sys.path.insert(0, '/tmp/task157_evil')",
+        ),
+        "helper_return": (
+            "    _path = _path_ref()\n    _path.append('/tmp/task157_evil')\n",
+            "def _path_ref():\n    import sys\n    return sys.path",
+        ),
+        "module_level_insert": None,  # type: ignore[dict-item]
+    }
+    for _label, value in attacks.items():
+        if value is None:
+            source = _f7_top_source(
+                "import sys\nsys.path.insert(0, '/tmp/task157_evil')\n"
+            )
+        elif isinstance(value, tuple):
+            source = _f7_source(value[0], value[1])
+        else:
+            source = _f7_source(value)
+        _assert_import_registry_unsupported(_schema_proof(tmp_path, source))
+
+
+def test_task157_root_consistent_bootstrap_and_outer_copy_stay_proven(
+    tmp_path: Path,
+) -> None:
+    """只允许文件自身 root 的 bootstrap 和显式 outer copy，不误杀普通数据。"""
+    bootstrap = _f7_top_source(
+        "import sys\n"
+        "_ROOT = Path(__file__).resolve().parents[1]\n"
+        "if str(_ROOT) not in sys.path:\n"
+        "    sys.path.insert(0, str(_ROOT))\n"
+    )
+    proof = _schema_proof(tmp_path, bootstrap)
+    assert proof.status == STATUS_PROVEN, proof.rejections[:5]
+    assert len(proof.bindings) == 5
+
+    controls = {
+        "list_copy": "    import sys\n    _copy = list(sys.path)\n    _copy.append(str(src))\n",
+        "method_copy": "    import sys\n    _copy = sys.path.copy()\n    _copy.append(str(src))\n",
+        "slice_copy": "    import sys\n    _copy = sys.path[:]\n    _copy.append(str(src))\n",
+        "readonly_path": (
+            "    import sys\n    _count = len(sys.path)\n"
+            "    _present = str(src) in sys.path\n"
+        ),
+    }
+    for label, injection in controls.items():
+        control = _schema_proof(tmp_path, _f7_source(injection))
+        assert control.status == STATUS_PROVEN, (label, control.rejections[:5])
+        assert len(control.bindings) == 5, label
+
+
+def _f7_bootstrap(index: int, call: str = "sys.path.insert(0, str(_ROOT))") -> str:
+    return _f7_top_source(
+        "import sys\n"
+        f"_ROOT = Path(__file__).resolve().parents[{index}]\n"
+        f"{call}\n"
+    )
+
+
+def test_task158_bootstrap_parent_index_matches_caller_depth(tmp_path: Path) -> None:
+    """F7 补洞：bootstrap 的 parents[N] 必须等于真实 module 相对 project_root 的层数。"""
+    canonical = _f7_bootstrap(1)
+    proof = _schema_proof(tmp_path, canonical)
+    assert proof.status == STATUS_PROVEN, proof.rejections[:4]
+    assert len(proof.bindings) == 5
+
+    # root 自身的 parents[0]、上层 parents[2]/[3]、负/布尔 index 都不是 project_root。
+    for index in (0, 2, 3, -1, True):
+        _assert_import_registry_unsupported(_schema_proof(tmp_path, _f7_bootstrap(index)))
+
+    append = _f7_bootstrap(1, "sys.path.append(str(_ROOT))")
+    assert _schema_proof(tmp_path, append).status == STATUS_PROVEN
+    _assert_import_registry_unsupported(
+        _schema_proof(tmp_path, _f7_bootstrap(2, "sys.path.append(str(_ROOT))"))
+    )
+
+    # insert 的首 index 只能是 literal 0；append 只接受单个 plain 实参。
+    for call in (
+        "sys.path.insert(1, str(_ROOT))",
+        "sys.path.insert(index=0, object=str(_ROOT))",
+        "sys.path.append(*[str(_ROOT)])",
+    ):
+        _assert_import_registry_unsupported(
+            _schema_proof(tmp_path, _f7_bootstrap(1, call))
+        )
+
+    # 真实 module 层数关系：scripts/deep/x.py 的 project root 是 parents[2]。
+    deep = "scripts/deep/rebuild_probe.py"
+    assert (
+        _schema_proof(tmp_path, _f7_bootstrap(2), caller_module=deep).status
+        == STATUS_PROVEN
+    )
+    for index in (1, 3):
+        _assert_import_registry_unsupported(
+            _schema_proof(tmp_path, _f7_bootstrap(index), caller_module=deep)
+        )
+
+
+def test_task158_bootstrap_requires_canonical_path_str_and_file_anchor(
+    tmp_path: Path,
+) -> None:
+    """canonical Path/str/__file__ 被替换或改向时，bootstrap 例外必须失效。"""
+    # fake Path：证明入口先拒绝 caller 的 import/module 绑定被 rebind。
+    fake_path = _f7_top_source(
+        "import sys\n"
+        "Path = lambda *args, **kwargs: args\n"
+        "_ROOT = Path(__file__).resolve().parents[1]\n"
+        "sys.path.insert(0, str(_ROOT))\n"
+    )
+    proof = _schema_proof(tmp_path, fake_path)
+    assert proof.status == "unsupported"
+    assert any(
+        "caller import/module 'Path' is missing or patched/rebound" in item
+        for item in proof.rejections
+    ), proof.rejections[:5]
+
+    # fake str：module 级 str rebind 由 entry preflight 的 native/identity guard 拒绝。
+    fake_str = _f7_top_source(
+        "import sys\n"
+        "_ROOT = Path(__file__).resolve().parents[1]\n"
+        "str = lambda value: '/tmp/task158_evil'\n"
+        "sys.path.insert(0, str(_ROOT))\n"
+    )
+    proof = _schema_proof(tmp_path, fake_str)
+    assert proof.status == "unsupported"
+    assert any("native" in item for item in proof.rejections), proof.rejections[:5]
+
+    # __file__ 改向：例外本身也必须失效，不能借 parents[1] 洗白。
+    rebound = _f7_top_source(
+        "import sys\n"
+        "__file__ = str(Path.cwd().parent)\n"
+        "_ROOT = Path(__file__).resolve().parents[1]\n"
+        "sys.path.insert(0, str(_ROOT))\n"
+    )
+    _assert_import_registry_unsupported(_schema_proof(tmp_path, rebound))
+
+    # helper 内改 __file__ / 函数内 insert：例外只在 module body，不能回退。
+    helper_globals = _f7_top_source(
+        "import sys\n"
+        "def _rewrite():\n"
+        "    globals()['__file__'] = '/tmp/task158_evil'\n"
+        "_rewrite()\n"
+        "_ROOT = Path(__file__).resolve().parents[1]\n"
+        "sys.path.insert(0, str(_ROOT))\n"
+    )
+    proof = _schema_proof(tmp_path, helper_globals)
+    assert proof.status == "unsupported"
+    assert any("function identity" in item for item in proof.rejections), (
+        proof.rejections[:5]
+    )
+
+    inside = _f7_top_source(
+        "import sys\n"
+        "def _bootstrap():\n"
+        "    _root = Path(__file__).resolve().parents[1]\n"
+        "    sys.path.insert(0, str(_root))\n"
+        "_bootstrap()\n"
+    )
+    _assert_import_registry_unsupported(_schema_proof(tmp_path, inside))
+
+    # root 辅助变量必须 module body 唯一赋值；二次/条件赋值都使 parents[1] 失去归属。
+    for extra in (
+        "_ROOT = Path(__file__).resolve().parents[2]",
+        "if str(src):\n    _ROOT = Path.cwd().parent",
+    ):
+        source = _f7_top_source(
+            "import sys\n"
+            "_ROOT = Path(__file__).resolve().parents[1]\n"
+            f"{extra}\n"
+            "sys.path.insert(0, str(_ROOT))\n"
+        )
+        assert _schema_proof(tmp_path, source).status == "unsupported"
+
+
+def test_task157_real_schema_tree_registry_injection_is_unsupported() -> None:
+    """真实 rebuild_duckdb.py：R0 808 事实不变，caller registry 注入必须拒绝。"""
+    source = (PROJECT_ROOT / "scripts" / "rebuild_duckdb.py").read_text(encoding="utf-8")
+    control = prove_schema_init_fresh_store(
+        _parse(source, "rebuild_duckdb.py"),
+        caller_module="scripts/rebuild_duckdb.py",
+        project_root=PROJECT_ROOT,
+    )
+    assert control.status == STATUS_PROVEN, control.rejections[:4]
+    kinds = collections.Counter(binding.sql.kind for binding in control.bindings)
+    assert len(control.bindings) == 808
+    assert kinds["ddl"] == 745
+    assert kinds["dml"] == 55
+    assert kinds["select"] == 6
+    assert kinds["ddl_script"] == 2
+
+    attacks = {
+        "path_insert_src": "    import sys\n    sys.path.insert(0, str(src))\n",
+        "path_append_dest_parent": (
+            "    import sys\n    sys.path.append(str(dest.parent))\n"
+        ),
+        "meta_path_insert": (
+            "    import sys\n    sys.meta_path.insert(0, _evil_finder())\n"
+        ),
+    }
+    for label, injection in attacks.items():
+        mutated = source.replace(_F7_MARKER, _F7_MARKER + injection, 1)
+        assert injection.strip() in mutated, label
+        proof = prove_schema_init_fresh_store(
+            _parse(mutated, "rebuild_duckdb.py"),
+            caller_module="scripts/rebuild_duckdb.py",
+            project_root=PROJECT_ROOT,
+        )
+        assert proof.status == "unsupported", label
+        assert any(
+            "import-resolution registry" in item for item in proof.rejections
+        ), (label, proof.rejections[:5])
+
+
+_F7_LIVE_CHILD = '''
+import json
+import sys
+from pathlib import Path
+
+import duckdb
+
+legit_root = Path(sys.argv[1])
+evil_root = Path(sys.argv[2])
+dest = Path(sys.argv[3])
+mode = sys.argv[4]
+
+
+class _RawStore:
+    def __init__(self, conn):
+        self.conn = conn
+
+    def execute_script(self, sql):
+        self.conn.execute(sql)
+
+
+sys.path.insert(0, str(legit_root))
+if mode == "attack":
+    sys.path.insert(0, str(evil_root))
+
+from app.core.storage.schema import init_duckdb_schema
+
+conn = duckdb.connect(str(dest))
+try:
+    init_duckdb_schema(_RawStore(conn))
+    tables = sorted(row[0] for row in conn.execute("SHOW TABLES").fetchall())
+    imported = Path(sys.modules["app.core.storage.schema"].__file__).resolve()
+finally:
+    conn.close()
+print(json.dumps({"tables": tables, "module": str(imported)}))
+'''
+
+
+def _f7_package(root: Path, table: str) -> None:
+    for package in (root, root / "app", root / "app" / "core", root / "app" / "core" / "storage"):
+        package.mkdir(parents=True, exist_ok=True)
+        (package / "__init__.py").write_text("", encoding="utf-8")
+    schema = root / "app" / "core" / "storage" / "schema.py"
+    schema.write_text(
+        "def init_duckdb_schema(store):\n"
+        f"    store.execute_script('CREATE TABLE {table} (x INTEGER)')\n"
+        f"    store.execute_script('INSERT INTO {table} (x) VALUES (1)')\n",
+        encoding="utf-8",
+    )
+
+
+def test_task157_import_registry_live_shadow_canary(tmp_path: Path) -> None:
+    """真实隔离 child：无 hijack 只跑 legit DDL；hijack 后 shadow schema 真跑 evil DDL。"""
+    legit_root = tmp_path / "legit_root"
+    evil_root = tmp_path / "evil_root"
+    _f7_package(legit_root, "legit_only")
+    _f7_package(evil_root, "evil_written")
+    before_path = list(sys.path)
+
+    def run(mode: str) -> dict[str, object]:
+        dest = tmp_path / f"task157_{mode}.duckdb"
+        completed = subprocess.run(
+            [
+                sys.executable,
+                "-I",
+                "-c",
+                _F7_LIVE_CHILD,
+                str(legit_root),
+                str(evil_root),
+                str(dest),
+                mode,
+            ],
+            cwd=str(tmp_path),
+            capture_output=True,
+            text=True,
+            timeout=120,
+            check=False,
+        )
+        assert completed.returncode == 0, completed.stderr
+        assert "NameError" not in completed.stderr, completed.stderr
+        return json.loads(completed.stdout.strip().splitlines()[-1])
+
+    control = run("control")
+    assert control["tables"] == ["legit_only"]
+    assert Path(str(control["module"])).is_relative_to(legit_root)
+
+    attack = run("attack")
+    assert attack["tables"] == ["evil_written"]
+    assert Path(str(attack["module"])).is_relative_to(evil_root)
+    assert list(sys.path) == before_path
+
+
+_F7_PARENT_LIVE_DRIVER = '''
+import json
+import sys
+from pathlib import Path
+from types import SimpleNamespace
+
+import duckdb
+
+script = Path(__file__).resolve().parents[0] / "rebuild_probe.py"
+runner = {"__file__": str(script), "__name__": "_read_only_bootstrap_probe"}
+exec(compile(script.read_text(encoding="utf-8"), str(script), "exec"), runner)
+dest = Path(sys.argv[1])
+runner["cmd_import"](SimpleNamespace(src=dest.parent / "archive", dest=str(dest)))
+connection = duckdb.connect(str(dest))
+try:
+    tables = sorted(row[0] for row in connection.execute("SHOW TABLES").fetchall())
+    module_file = sys.modules["app.core.storage.schema"].__file__
+finally:
+    connection.close()
+print(json.dumps({"tables": tables, "module": module_file}))
+'''
+
+
+def test_task158_outer_parent_bootstrap_live_shadow_rationale(tmp_path: Path) -> None:
+    """live 证据：parents[1] 是真 project root；parents[2] 运行时导入 project 外 shadow schema。"""
+    workspace = tmp_path
+    project = workspace / "project"
+    scripts = project / "scripts"
+    scripts.mkdir(parents=True)
+    _f7_package(workspace, "evil_written")
+    proofs = {}
+    runtime = {}
+    for index in (1, 2):
+        source = _caller().replace(
+            "import duckdb\n",
+            "import duckdb\n"
+            "import sys\n"
+            f"_ROOT = Path(__file__).resolve().parents[{index}]\n"
+            "sys.path.insert(0, str(_ROOT))\n",
+            1,
+        )
+        (scripts / "rebuild_probe.py").write_text(source, encoding="utf-8")
+        (scripts / "driver.py").write_text(_F7_PARENT_LIVE_DRIVER, encoding="utf-8")
+        proofs[index] = _schema_proof(project, source)
+        dest = workspace / f"task158_parent_{index}.duckdb"
+        completed = subprocess.run(
+            [sys.executable, "-I", str(scripts / "driver.py"), str(dest)],
+            cwd=str(workspace),
+            capture_output=True,
+            text=True,
+            timeout=120,
+            check=False,
+        )
+        assert completed.returncode == 0, completed.stderr
+        runtime[index] = json.loads(completed.stdout.strip().splitlines()[-1])
+
+    assert proofs[1].status == STATUS_PROVEN, proofs[1].rejections[:4]
+    assert "alpha" in runtime[1]["tables"]
+    assert Path(str(runtime[1]["module"])).is_relative_to(project)
+
+    assert proofs[2].status == "unsupported"
+    assert any(
+        "import-resolution registry" in item for item in proofs[2].rejections
+    ), proofs[2].rejections[:5]
+    assert runtime[2]["tables"] == ["evil_written"]
+    assert Path(str(runtime[2]["module"])).is_relative_to(workspace)
+    assert not Path(str(runtime[2]["module"])).is_relative_to(project)
