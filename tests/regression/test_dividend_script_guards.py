@@ -10,6 +10,14 @@ Task-195: the single-line old-default repair mutant is never executed in this
 pytest process; it runs only in a private scratch-project copy under tmp_path
 via a bounded system-python child (real PathPolicy, temp DuckDB/SQLite, lock,
 backup and transaction), while the parent asserts process/path separation.
+
+Task-199: the isolated child preserves the active Python runtime even when the
+venv prefix lives inside a canonical checkout, removes editable import hooks
+and source roots in the child only, verifies app/scripts origins on scratch,
+and gates result_file inside work before reading it. Native DuckDB/SQLite opens
+are outside Python audit-hook visibility and are covered by bounded observed
+checks only (PathPolicy endpoints, scratch rows, parent canary and before/after
+formal DB endpoint stat snapshots).
 """
 from __future__ import annotations
 
@@ -978,14 +986,18 @@ def test_single_guard_mutations_are_rejected_by_scanner(name: str, tmp_path: Pat
     assert any(f.violation for f in findings), f"{name} was not rejected: {[f.describe() for f in findings]}"
 
 
-_ISOLATED_CHILD_SCRIPT = r'''"""Task-195 isolated child: run the old-default repair mutant on a private scratch layout."""
+_ISOLATED_CHILD_SCRIPT = r'''"""Task-195/199 isolated child: run the old-default repair mutant on a private scratch layout."""
 from __future__ import annotations
 
 import contextlib
+import importlib
+import importlib.util
 import io
 import json
 import os
+import site
 import sys
+import sysconfig
 from pathlib import Path
 
 
@@ -993,6 +1005,90 @@ def _inside(child: Path, parent: Path) -> bool:
     child_s = os.path.normcase(str(child)).rstrip("\\/")
     parent_s = os.path.normcase(str(parent)).rstrip("\\/")
     return child_s == parent_s or child_s.startswith(parent_s + os.sep)
+
+
+def _runtime_roots() -> list[Path]:
+    """Active Python runtime roots that must stay importable, even inside a checkout."""
+    candidates: list[str] = [sys.prefix, sys.exec_prefix, sys.base_prefix, sys.base_exec_prefix]
+    try:
+        candidates.extend(site.getsitepackages())
+    except Exception:  # pragma: no cover - defensive for odd embedded interpreters
+        pass
+    try:
+        candidates.append(site.getusersitepackages())
+    except Exception:  # pragma: no cover
+        pass
+    try:
+        sysconfig_paths = sysconfig.get_paths()
+        for key in ("purelib", "platlib", "stdlib", "platstdlib", "scripts", "include", "data"):
+            value = sysconfig_paths.get(key)
+            if value:
+                candidates.append(value)
+    except Exception:  # pragma: no cover
+        pass
+    roots: list[Path] = []
+    for candidate in candidates:
+        try:
+            resolved = Path(candidate).resolve()
+        except OSError:
+            continue
+        if resolved not in roots:
+            roots.append(resolved)
+    return roots
+
+
+def _in_roots(path: Path, roots: list[Path]) -> bool:
+    return any(path == root or root in path.parents for root in roots)
+
+
+def _editable_label(obj: object) -> str:
+    module = getattr(obj, "__module__", "") or getattr(type(obj), "__module__", "")
+    qualname = getattr(obj, "__qualname__", "") or getattr(type(obj), "__name__", "") or getattr(obj, "__name__", "")
+    return f"{module}.{qualname}".lower()
+
+
+def _strip_editable_import_hooks() -> dict[str, object]:
+    """Remove editable finders/path hooks from this child only (scoped private copy)."""
+    finders_before = [_editable_label(finder) for finder in sys.meta_path]
+    removed_finders: list[str] = []
+    kept_finders = []
+    for finder in list(sys.meta_path):
+        label = _editable_label(finder)
+        if "editable" in label or "editable" in repr(finder).lower():
+            removed_finders.append(label)
+            continue
+        kept_finders.append(finder)
+    sys.meta_path[:] = kept_finders
+    hooks_before = [_editable_label(hook) for hook in sys.path_hooks]
+    removed_hooks: list[str] = []
+    kept_hooks = []
+    for hook in list(sys.path_hooks):
+        if "editable" in _editable_label(hook) or "editable" in repr(hook).lower():
+            removed_hooks.append(_editable_label(hook))
+            continue
+        kept_hooks.append(hook)
+    sys.path_hooks[:] = kept_hooks
+    removed_cache: list[str] = []
+    for key in list(sys.path_importer_cache):
+        if "editable" in str(key).lower():
+            removed_cache.append(str(key))
+            sys.path_importer_cache.pop(key, None)
+    return {
+        "finders_before": finders_before,
+        "removed_finders": removed_finders,
+        "hooks_before": hooks_before,
+        "removed_path_hooks": removed_hooks,
+        "removed_importer_cache": removed_cache,
+    }
+
+
+def _canonical_source_root(path: Path) -> bool:
+    try:
+        return (path / "app" / "core" / "storage" / "path_policy.py").is_file() or (
+            path / "scripts" / "repair_dividend_announcement_dates.py"
+        ).is_file()
+    except OSError:
+        return False
 
 
 def _audit_guard(work: Path, forbidden: tuple[Path, ...]):
@@ -1064,26 +1160,57 @@ def _report_from_stdout(text: str) -> dict:
     raise AssertionError(f"no JSON report in captured main stdout: {text!r}")
 
 
+def _package_origins(prefix: str):
+    files: list[str] = []
+    paths: dict[str, list[str]] = {}
+    for name, module in list(sys.modules.items()):
+        if not (name == prefix or name.startswith(prefix + ".")):
+            continue
+        module_file = getattr(module, "__file__", None)
+        if module_file:
+            files.append(os.path.abspath(module_file))
+        module_path = getattr(module, "__path__", None)
+        if module_path is not None:
+            try:
+                entries = [os.path.abspath(entry) for entry in module_path]
+            except TypeError:
+                entries = []
+            if entries:
+                paths[name] = entries
+    return files, paths
+
+
 def main() -> int:
     work = Path(sys.argv[1]).resolve()
     scratch = Path(sys.argv[2]).resolve()
-    repo = Path(sys.argv[3]).resolve()
+    target_repo = Path(sys.argv[3]).resolve()
     parent_pid = int(sys.argv[4])
     base_tmp = Path(sys.argv[5]).resolve()
-    forbidden = tuple(Path(value).resolve() for value in sys.argv[6:])
+    source_repo = Path(sys.argv[6]).resolve()
+    forbidden = tuple(Path(value).resolve() for value in sys.argv[7:])
 
     checks: list[dict[str, object]] = []
 
     def check(name: str, ok: bool, detail: object = "") -> None:
-        checks.append({"check": name, "ok": bool(ok), "detail": str(detail)[:400]})
+        checks.append({"check": name, "ok": bool(ok), "detail": str(detail)[:600]})
         if not ok:
             raise AssertionError(f"isolation check failed: {name}: {detail}")
 
+    repo_roots: list[Path] = []
+    for candidate in (target_repo, source_repo):
+        if candidate not in repo_roots:
+            repo_roots.append(candidate)
+    source_roots: list[Path] = []
+    for repo_root in repo_roots:
+        for candidate in (repo_root, repo_root / "app", repo_root / "scripts"):
+            if candidate not in source_roots:
+                source_roots.append(candidate)
+
     check("child_pid_distinct_from_parent", os.getpid() != parent_pid, os.getpid())
     check("work_under_test_tmp", work != base_tmp and base_tmp in work.parents, (work, base_tmp))
-    check("work_outside_source_repo", work != repo and repo not in work.parents, "source repo not an ancestor")
+    check("work_outside_source_repo", all(work != repo and repo not in work.parents for repo in repo_roots), "work outside every source repo")
     check("scratch_inside_work", scratch != work and work in scratch.parents, "scratch project under work")
-    check("scratch_outside_source_repo", scratch != repo and repo not in scratch.parents, "scratch not source")
+    check("scratch_outside_source_repo", all(scratch != repo and repo not in scratch.parents for repo in repo_roots), "scratch outside every source repo")
     outside = [str(root) for root in forbidden if root in work.parents or work == root or root in scratch.parents or scratch == root]
     check("work_and_scratch_outside_formal_roots", not outside, outside)
     check("forbidden_roots_nonempty", len(forbidden) >= 2, len(forbidden))
@@ -1110,7 +1237,87 @@ def main() -> int:
     hook, violations = _audit_guard(work, forbidden)
     sys.addaudithook(hook)
 
-    cleaned = []
+    runtime_roots = _runtime_roots()
+    raw_path = list(sys.path)
+    # Any other checkout/source root reachable from sys.path is a source root, not runtime.
+    for entry in raw_path:
+        if not entry or entry.startswith("__editable__"):
+            continue
+        try:
+            resolved = Path(entry).resolve()
+        except OSError:
+            continue
+        if _in_roots(resolved, runtime_roots):
+            continue
+        if _canonical_source_root(resolved) and resolved not in source_roots:
+            source_roots.append(resolved)
+    editable_removed = _strip_editable_import_hooks()
+    cleaned: list[str] = []
+    removed_entries: list[dict[str, str]] = []
+    raw_runtime_entries: list[dict[str, str]] = []
+    preserved_runtime_entries: list[dict[str, str]] = []
+    for entry in raw_path:
+        if not entry:
+            continue
+        if entry.startswith("__editable__") or entry.endswith("__path_hook__"):
+            removed_entries.append({"entry": entry, "reason": "editable_placeholder"})
+            continue
+        try:
+            resolved = Path(entry).resolve()
+        except OSError:
+            removed_entries.append({"entry": entry, "reason": "unresolvable"})
+            continue
+        in_runtime = _in_roots(resolved, runtime_roots)
+        if in_runtime:
+            raw_runtime_entries.append({"entry": entry, "resolved": str(resolved)})
+        in_source = any(resolved == source or source in resolved.parents for source in source_roots)
+        if in_source and not in_runtime:
+            removed_entries.append({"entry": entry, "reason": "source_root"})
+            continue
+        cleaned.append(entry)
+        if in_runtime:
+            preserved_runtime_entries.append({"entry": entry, "resolved": str(resolved)})
+    sys.path[:] = cleaned
+    sys.path.insert(0, str(scratch))
+    importlib.invalidate_caches()
+
+    cleaned_resolved = []
+    for entry in sys.path:
+        if not entry:
+            continue
+        try:
+            cleaned_resolved.append(Path(entry).resolve())
+        except OSError:
+            continue
+    active_site_packages: list[Path] = []
+    for candidate in list(site.getsitepackages()):
+        try:
+            resolved = Path(candidate).resolve()
+        except OSError:
+            continue
+        if resolved.exists() and resolved not in active_site_packages:
+            active_site_packages.append(resolved)
+    prefix_resolved = Path(sys.prefix).resolve()
+    check(
+        "editable_import_hooks_removed",
+        all("editable" not in _editable_label(finder) and "editable" not in repr(finder).lower() for finder in sys.meta_path)
+        and all("editable" not in _editable_label(hook) for hook in sys.path_hooks)
+        and all("editable" not in str(key).lower() for key in sys.path_importer_cache),
+        editable_removed,
+    )
+    check(
+        "runtime_entries_preserved",
+        bool(raw_runtime_entries) and len(preserved_runtime_entries) == len(raw_runtime_entries),
+        {"raw": len(raw_runtime_entries), "preserved": len(preserved_runtime_entries), "runtime_roots": [str(root) for root in runtime_roots]},
+    )
+    check(
+        "active_site_packages_preserved",
+        bool(active_site_packages)
+        and any(prefix_resolved == entry or prefix_resolved in entry.parents for entry in cleaned_resolved)
+        and all(any(entry == package or package in entry.parents for entry in cleaned_resolved) for package in active_site_packages),
+        {"site_packages": [str(package) for package in active_site_packages], "prefix": str(prefix_resolved)},
+    )
+    source_path_entries = []
     for entry in sys.path:
         if not entry:
             continue
@@ -1118,20 +1325,33 @@ def main() -> int:
             resolved = Path(entry).resolve()
         except OSError:
             continue
-        if resolved == repo or _inside(resolved, repo):
+        if _in_roots(resolved, runtime_roots):
             continue
-        cleaned.append(entry)
-    sys.path[:] = cleaned
-    sys.path.insert(0, str(scratch))
+        if any(resolved == source or source in resolved.parents for source in source_roots):
+            source_path_entries.append(entry)
     check(
         "sys_path_has_no_source_repo_entry",
-        all(not _inside(Path(entry).resolve(), repo) for entry in sys.path if entry),
-        "source repo removed from sys.path",
+        not source_path_entries,
+        {"source_entries": source_path_entries, "removed": removed_entries},
     )
+
+    # Previous task-195 filter (any resolved sys.path entry under the target repo) would drop active runtime.
+    legacy_dropped = []
+    for entry in raw_path:
+        if not entry:
+            continue
+        try:
+            resolved = Path(entry).resolve()
+        except OSError:
+            continue
+        if resolved == target_repo or _inside(resolved, target_repo):
+            legacy_dropped.append({"entry": entry, "resolved": str(resolved), "in_runtime": _in_roots(resolved, runtime_roots)})
+    legacy_dropped_runtime = [item for item in legacy_dropped if item["in_runtime"]]
 
     import pandas as pd  # noqa: E402
 
     import app  # noqa: E402
+    import scripts  # noqa: E402
     from app.core.storage.duckdb_store import DuckDBStore  # noqa: E402
     from app.core.storage.path_policy import VdEnv  # noqa: E402
     from app.core.storage.schema import init_duckdb_schema, init_sqlite_schema  # noqa: E402
@@ -1139,16 +1359,57 @@ def main() -> int:
     from scripts import _maintenance_safety  # noqa: E402
     from scripts import repair_dividend_announcement_dates as mutant  # noqa: E402
 
-    import importlib
     policy_mod = importlib.import_module("app.core.storage.path_policy")
-    script_roots = [Path(entry).resolve() for entry in getattr(__import__("scripts"), "__path__", [])]
+    pandas_origin = Path(pd.__file__).resolve()
+    pandas_runtime = _in_roots(pandas_origin, runtime_roots)
+    legacy_dropped_pandas_entries = [
+        item for item in legacy_dropped
+        if _inside(pandas_origin, Path(item["resolved"])) or Path(item["resolved"]) == pandas_origin
+    ]
+    check(
+        "pandas_imported_from_active_runtime",
+        pandas_origin.is_file() and pandas_runtime and all(_in_roots(package, runtime_roots) or package in active_site_packages for package in active_site_packages),
+        {"pandas_file": str(pandas_origin), "pandas_version": pd.__version__},
+    )
+
+    app_spec_origin = getattr(getattr(app, "__spec__", None), "origin", None)
+    app_path_raw = [Path(entry).resolve() for entry in getattr(app, "__path__", [])]
     check("app_package_loaded_from_scratch", _inside(Path(app.__file__).resolve(), scratch), "app under scratch")
     check(
+        "app_spec_origin_from_scratch",
+        app_spec_origin is not None and _inside(Path(app_spec_origin).resolve(), scratch)
+        and all(_inside(entry, scratch) for entry in app_path_raw),
+        {"spec_origin": app_spec_origin, "app_path": [str(entry) for entry in app_path_raw]},
+    )
+    scratch_scripts = (scratch / "scripts").resolve()
+    script_roots_raw = [Path(entry).resolve() for entry in getattr(scripts, "__path__", [])]
+    script_roots_unique: list[Path] = []
+    for root in script_roots_raw:
+        if root not in script_roots_unique:
+            script_roots_unique.append(root)
+    script_allowed_runtime: list[Path] = []
+    script_unexpected: list[Path] = []
+    for root in script_roots_unique:
+        if root == scratch_scripts or scratch_scripts in root.parents:
+            continue
+        if root.name == "scripts" and _in_roots(root, runtime_roots):
+            script_allowed_runtime.append(root)
+            continue
+        script_unexpected.append(root)
+    script_duplicates = [root for root in script_roots_raw if script_roots_raw.count(root) > 1]
+    script_duplicates = list(dict.fromkeys(script_duplicates))
+    check(
         "scripts_package_prefers_scratch_and_avoids_repo",
-        bool(script_roots)
-        and _inside(script_roots[0], scratch)
-        and not any(_inside(entry, repo) for entry in script_roots),
-        (str(script_roots[0]) if script_roots else "", len(script_roots)),
+        bool(script_roots_raw)
+        and script_roots_raw[0] == scratch_scripts
+        and scratch_scripts in script_roots_unique
+        and not script_unexpected
+        and not any(
+            _inside(root, source) and not _in_roots(root, runtime_roots)
+            for root in script_roots_unique for source in source_roots
+        ),
+        {"unique_roots": [str(root) for root in script_roots_unique], "allowed_runtime_scripts_roots": [str(root) for root in script_allowed_runtime],
+         "duplicate_roots": [str(root) for root in script_duplicates]},
     )
     check("policy_module_loaded_from_scratch", _inside(Path(policy_mod.__file__).resolve(), scratch), "policy under scratch")
     check("policy_project_root_is_scratch", policy_mod.project_root() == scratch, policy_mod.project_root())
@@ -1158,14 +1419,27 @@ def main() -> int:
           _inside(Path(_maintenance_safety.__file__).resolve(), scratch) and _maintenance_safety.PROJECT_ROOT == scratch,
           _maintenance_safety.PROJECT_ROOT)
 
-    app_repo_modules = []
-    for name, module in list(sys.modules.items()):
-        if not (name == "app" or name.startswith("app.") or name == "scripts" or name.startswith("scripts.")):
+    source_only_probes: dict[str, dict[str, object]] = {}
+    for probe_name in ("_pytest_policy", "conftest"):
+        source_marker = source_repo / f"{probe_name}.py"
+        if not source_marker.is_file():
             continue
-        module_file = getattr(module, "__file__", None)
-        if module_file and _inside(Path(module_file).resolve(), repo):
-            app_repo_modules.append(name)
-    check("no_app_or_scripts_module_from_source_repo", not app_repo_modules, app_repo_modules)
+        try:
+            spec = importlib.util.find_spec(probe_name)
+        except (ImportError, AttributeError, ValueError) as error:
+            spec = None
+            source_only_probes[probe_name] = {"source_module": str(source_marker), "spec_found": False, "error": repr(error)}
+            continue
+        source_only_probes[probe_name] = {
+            "source_module": str(source_marker),
+            "spec_found": spec is not None,
+            "origin": getattr(spec, "origin", None) if spec is not None else None,
+        }
+    check(
+        "no_source_only_module_importable",
+        bool(source_only_probes) and all(not item["spec_found"] for item in source_only_probes.values()),
+        source_only_probes,
+    )
 
     paths = policy_mod.require_formal_maintenance_paths()
     check("path_policy_validated_formal_scratch", paths.env is VdEnv.FORMAL, paths.env)
@@ -1274,6 +1548,19 @@ def main() -> int:
     backup_dir = backups[0] if backups else None
     backup_tables_found = sorted(path.name for path in backup_dir.glob("*.parquet")) if backup_dir else []
 
+    app_files, app_paths = _package_origins("app")
+    script_files, script_paths = _package_origins("scripts")
+    app_source_leaks = [file for file in app_files + [entry for entries in app_paths.values() for entry in entries] if not _inside(Path(file), scratch)]
+    script_source_leaks = [file for file in script_files if not _inside(Path(file), scratch)]
+    module_source_leaks: list[str] = []
+    for package_name, files in (("app", app_files), ("scripts", script_files)):
+        for file in files:
+            if any(_inside(Path(file), repo) for repo in repo_roots):
+                module_source_leaks.append(f"{package_name}:{file}")
+    check("app_actual_modules_from_scratch", not app_source_leaks, {"files": len(app_files), "paths": len(app_paths), "leaks": app_source_leaks})
+    check("scripts_actual_modules_from_scratch", not script_source_leaks, {"files": len(script_files), "leaks": script_source_leaks})
+    check("no_app_or_scripts_module_from_source_repo", not module_source_leaks, module_source_leaks)
+
     event_kinds = [event[0] for event in events]
     lock_events_ok = (
         [event[0] for event in events if event[0].startswith("lock_")]
@@ -1308,6 +1595,39 @@ def main() -> int:
         "child_ppid": os.getppid(),
         "rc": rc,
         "mutant_argv": [],
+        "target_repo": str(target_repo),
+        "source_repo": str(source_repo),
+        "repo_roots": [str(root) for root in repo_roots],
+        "source_roots": [str(root) for root in source_roots],
+        "runtime_roots": [str(root) for root in runtime_roots],
+        "active_site_packages": [str(package) for package in active_site_packages],
+        "sys_prefix_resolved": str(prefix_resolved),
+        "runtime_inside_target_repo": prefix_resolved == target_repo or target_repo in prefix_resolved.parents,
+        "runtime_inside_any_source_repo": any(prefix_resolved == repo or repo in prefix_resolved.parents for repo in repo_roots),
+        "target_repo_has_source_layout": (target_repo / "app" / "__init__.py").is_file() and (target_repo / "scripts" / "repair_dividend_announcement_dates.py").is_file(),
+        "raw_sys_path": raw_path,
+        "cleaned_sys_path": sys.path,
+        "removed_sys_path_entries": removed_entries,
+        "runtime_entries_total": len(raw_runtime_entries),
+        "runtime_entries_preserved": len(preserved_runtime_entries),
+        "editable_import_hooks_removed": editable_removed,
+        "meta_path_after": [_editable_label(finder) for finder in sys.meta_path],
+        "pandas_file": str(pandas_origin),
+        "pandas_version": pd.__version__,
+        "pandas_inside_runtime": pandas_runtime,
+        "app_file": str(Path(app.__file__).resolve()),
+        "app_spec_origin": app_spec_origin,
+        "app_path": [str(entry) for entry in app_path_raw],
+        "scripts_namespace_raw_roots": [str(root) for root in script_roots_raw],
+        "scripts_namespace_unique_roots": [str(root) for root in script_roots_unique],
+        "scripts_namespace_allowed_runtime_roots": [str(root) for root in script_allowed_runtime],
+        "scripts_namespace_duplicate_roots": [str(root) for root in script_duplicates],
+        "app_actual_files_count": len(app_files),
+        "scripts_actual_files_count": len(script_files),
+        "source_only_probe": source_only_probes,
+        "legacy_filter_dropped_entries": legacy_dropped,
+        "legacy_filter_would_drop_runtime": bool(legacy_dropped_runtime),
+        "legacy_filter_would_drop_pandas_entry": bool(legacy_dropped_pandas_entries),
         "status": report.get("status"),
         "mode": report.get("mode"),
         "updated": report.get("updated"),
@@ -1324,6 +1644,7 @@ def main() -> int:
         "mutant_called_in_child": called_in_child,
         "isolation_checks": checks,
         "formal_access_violations": violations,
+        "audit_scope": "python_audit_hook_only; native DuckDB/SQLite file opens are not observable by sys.addaudithook",
     }
     result_path = work / "child_result.json"
     result["result_file"] = str(result_path)
@@ -1343,13 +1664,24 @@ if __name__ == "__main__":
 '''
 
 
-def _child_forbidden_roots(project: Path) -> list[Path]:
+_NATIVE_OPEN_CAVEAT = (
+    "Python sys.addaudithook observes Python-level open/os operations only; native DuckDB/SQLite "
+    "file opens execute inside extension libraries and are not intercepted. Formal-DB safety here is "
+    "bounded observed evidence (child env/PathPolicy endpoints are scratch-only, child report/rows are "
+    "read from the scratch DB, parent before/after stat snapshots of formal DB endpoints are unchanged, "
+    "and parent canary/project backups are untouched), not proof over all native opens."
+)
+
+
+def _child_forbidden_roots(*projects: Path) -> list[Path]:
     """Formal/code base paths the child must neither read from nor write into."""
-    resolved_project = canonicalize_path(project)
-    roots = {
-        canonicalize_path(resolved_project / name)
-        for name in ("app", "scripts", "config", "data", ".planning", ".git")
-    }
+    roots: set[Path] = set()
+    for project in projects:
+        resolved_project = canonicalize_path(project)
+        roots.update(
+            canonicalize_path(resolved_project / name)
+            for name in ("app", "scripts", "config", "data", ".planning", ".git")
+        )
     for data_root in shared_data_roots():
         resolved_data = canonicalize_path(data_root)
         roots.add(resolved_data)
@@ -1361,63 +1693,124 @@ def _child_forbidden_roots(project: Path) -> list[Path]:
     return sorted(roots)
 
 
-def test_old_default_repair_mutation_really_writes_under_default_plan(
-    database_paths: DatabasePathSet, duckdb_store: DuckDBStore, tmp_path: Path,
-) -> None:
-    """Task-195: old default (no --yes) really writes, but only inside an isolated child WORK.
+def _formal_db_endpoints(*projects: Path) -> list[Path]:
+    """Native DB/SQLite endpoint files whose stat snapshots bracket each child run."""
+    data_roots = {canonicalize_path(project / "data") for project in projects}
+    for data_root in shared_data_roots():
+        data_roots.add(canonicalize_path(data_root))
+    names = (
+        "valuedashboard.duckdb",
+        "valuedashboard.duckdb.wal",
+        "valuedashboard.duckdb.tmp",
+        "valuedashboard.sqlite",
+        "valuedashboard.sqlite-wal",
+        "valuedashboard.sqlite-shm",
+    )
+    return sorted({canonicalize_path(root / name) for root in data_roots for name in names})
 
-    The old-default attack source is never exec'd/imported in this pytest process.
-    The child runs a copied scratch project (app/scripts) with the single old-default
-    mutation, real PathPolicy rooted at scratch/data, real temp DuckDB/SQLite, real
-    lock/backup/transaction and a CNINFO-only mock; parent asserts observable child
-    results, process separation and untouched source/parent/formal resources.
-    """
-    root = _assert_isolated_temp(database_paths)
+
+def _endpoint_snapshot(endpoints: list[Path]) -> dict[str, Any]:
+    snapshot: dict[str, Any] = {}
+    for endpoint in endpoints:
+        try:
+            info = endpoint.stat()
+        except FileNotFoundError:
+            snapshot[str(endpoint)] = None
+        else:
+            snapshot[str(endpoint)] = {
+                "size": info.st_size,
+                "mtime_ns": info.st_mtime_ns,
+                "ctime_ns": info.st_ctime_ns,
+                "ino": info.st_ino,
+            }
+    return snapshot
+
+
+def _tree_sha256(root: Path) -> str:
+    digest = hashlib.sha256()
+    files = sorted(
+        path for path in root.rglob("*")
+        if path.is_file()
+        and "__pycache__" not in path.parts
+        and path.suffix not in {".pyc", ".pyo"}
+        and (root.name != "app" or path.relative_to(root).parts[:2] != ("web", "static"))
+    )
+    for path in files:
+        digest.update(path.relative_to(root).as_posix().encode("utf-8"))
+        digest.update(b"\0")
+        digest.update(hashlib.sha256(path.read_bytes()).digest())
+    return digest.hexdigest()
+
+
+def _source_copy_ignore(directory: str, names: list[str]) -> set[str]:
+    """Skip caches and volatile frontend build artifacts (another session may rebuild them)."""
+    directory_path = Path(directory)
+    ignored = {
+        name for name in names
+        if name == "__pycache__"
+        or name.endswith((".pyc", ".pyo"))
+        or (directory_path.name == "static" and directory_path.parent.name == "web")
+    }
+    return ignored
+
+
+def _canonical_runtime_repo() -> tuple[Path, Path | None]:
+    """Repo root that physically owns the active resolved runtime prefix (canonical layout)."""
+    prefix = canonicalize_path(sys.prefix)
+    candidate = prefix.parent if prefix.name == ".venv" else None
+    if candidate is not None and (candidate / "app" / "__init__.py").is_file() and (
+        candidate / "scripts" / "repair_dividend_announcement_dates.py"
+    ).is_file():
+        python = candidate / ".venv" / ("Scripts/python.exe" if os.name == "nt" else "bin/python")
+        return candidate, python if python.is_file() else None
+    venv_python = canonicalize_path(PROJECT_ROOT) / ".venv" / ("Scripts/python.exe" if os.name == "nt" else "bin/python")
+    if venv_python.is_file() and (PROJECT_ROOT / "app" / "__init__.py").is_file():
+        return canonicalize_path(PROJECT_ROOT), venv_python
+    return prefix.parent, None
+
+
+def _run_isolated_child_target(
+    *,
+    tmp_path: Path,
+    work_name: str,
+    target_repo: Path,
+    source_repo: Path,
+    python_exe: str,
+    forbidden: list[Path],
+    endpoints: list[Path],
+    timeout_s: int = 120,
+) -> dict[str, Any]:
+    """Copy fresh app/scripts into a private work root, run the old-default child, verify result gating."""
     project = canonicalize_path(PROJECT_ROOT)
     tmp_root = canonicalize_path(tmp_path)
-    assert tmp_root == root, f"pytest tmp_path must equal validated test root: {tmp_root} != {root}"
+    work_root = canonicalize_path(tmp_path / work_name)
+    assert not work_root.exists(), f"stale task195 work root: {work_root}"
+    assert all(not _is_within(work_root, repo) and work_root != repo for repo in (project, target_repo, source_repo))
+    assert all(not _is_within(work_root, item) and work_root != item for item in forbidden)
+    assert all(not _is_within(work_root, endpoint) and work_root != endpoint for endpoint in endpoints)
     source_repair = project / "scripts" / "repair_dividend_announcement_dates.py"
     source_policy = project / "app" / "core" / "storage" / "path_policy.py"
     assert source_repair.is_file() and source_policy.is_file(), "source project files must be readable"
     assert _is_within(source_repair, project) and _is_within(source_policy, project)
     assert not _is_within(tmp_root, project) and not _is_within(project, tmp_root)
     assert not _is_within(source_repair, tmp_root), "source and scratch paths must not cross"
-
-    formal_list = _child_forbidden_roots(project)
-    assert formal_list and all(not _is_within(tmp_root, item) for item in formal_list)
-    assert all(not _is_within(project, item) for item in formal_list)
     source_repair_hash = hashlib.sha256(source_repair.read_bytes()).hexdigest()
-
-    _seed_dividends(duckdb_store, [("600008", "2024-06-30", None, 0.5)])
-    parent_rows_before = _dividend_rows(duckdb_store)
-    canary = tmp_path / "task195-parent-canary.txt"
-    canary.write_text("parent-only\n", encoding="ascii")
-    canary_hash = hashlib.sha256(canary.read_bytes()).hexdigest()
-    repo_planning = project / ".planning"
-    repo_backups_before = (
-        {path.name for path in repo_planning.glob("maintenance-backup-*")}
-        if repo_planning.is_dir()
-        else set()
-    )
-
-    work_root = canonicalize_path(tmp_path / "task195-work")
-    scratch_project = canonicalize_path(work_root / "project")
-    assert not work_root.exists(), f"stale task195 work root: {work_root}"
-    assert not _is_within(work_root, project) and not _is_within(project, work_root)
-    assert all(not _is_within(work_root, item) for item in formal_list)
+    source_tree_before = {"app": _tree_sha256(project / "app"), "scripts": _tree_sha256(project / "scripts")}
+    endpoint_snapshots_before = _endpoint_snapshot(endpoints)
     work_root.mkdir(parents=True)
+    scratch_project = canonicalize_path(work_root / "project")
+    assert not _is_within(scratch_project, project) and not _is_within(project, scratch_project)
     for package in ("app", "scripts"):
         shutil.copytree(
             project / package,
             scratch_project / package,
-            ignore=shutil.ignore_patterns("__pycache__", "*.pyc", "*.pyo"),
+            ignore=_source_copy_ignore,
         )
-    assert not _is_within(scratch_project, project) and not _is_within(project, scratch_project)
     scratch_data = scratch_project / "data"
     scratch_data.mkdir()
     child_tmp = work_root / "tmp"
     child_tmp.mkdir()
-    assert all(not _is_within(scratch_data, item) for item in formal_list)
+    assert all(not _is_within(scratch_data, item) for item in forbidden)
 
     original_repair = source_repair.read_text(encoding="utf-8")
     filename, mutant_source = MUTATIONS["repair_old_default"]
@@ -1439,9 +1832,12 @@ def test_old_default_repair_mutation_really_writes_under_default_plan(
     child_sqlite = canonicalize_path(scratch_data / "valuedashboard.sqlite")
     assert all(
         not _is_within(child_duck, item) and not _is_within(child_sqlite, item)
-        for item in formal_list
+        for item in forbidden
     )
-    child_env = dict(os.environ)
+    assert all(child_duck != endpoint and child_sqlite != endpoint for endpoint in endpoints)
+    child_env = {key: value for key, value in os.environ.items() if not key.startswith("VD_")}
+    for name in ("PYTHONPATH", "PYTHONSTARTUP", "PYTHONUSERBASE"):
+        child_env.pop(name, None)
     child_env.update({
         "VD_ENV": "formal",
         "VD_FORMAL_ACK": "confirmed",
@@ -1453,20 +1849,29 @@ def test_old_default_repair_mutation_really_writes_under_default_plan(
         "TEMP": str(child_tmp),
         "TMPDIR": str(child_tmp),
     })
-    for name in ("VD_TEST_RUN_ROOT", "VD_STAGING_ROOT", "PYTHONPATH"):
-        child_env.pop(name, None)
+    assert sorted(key for key in child_env if key.startswith("VD_")) == [
+        "VD_DUCKDB_PATH", "VD_ENV", "VD_FORMAL_ACK", "VD_SQLITE_PATH",
+    ]
+    assert child_env["VD_ENV"] == "formal" and child_env["VD_FORMAL_ACK"] == "confirmed"
+    assert canonicalize_path(child_env["VD_DUCKDB_PATH"]) == child_duck
+    assert canonicalize_path(child_env["VD_SQLITE_PATH"]) == child_sqlite
+    assert all(
+        not _is_within(canonicalize_path(child_env[key]), item)
+        for key in ("VD_DUCKDB_PATH", "VD_SQLITE_PATH") for item in forbidden
+    )
 
-    timeout_s = 120
     command = [
-        sys.executable,
+        python_exe,
         str(child_script),
         str(work_root),
         str(scratch_project),
-        str(project),
+        str(canonicalize_path(target_repo)),
         str(os.getpid()),
         str(tmp_root),
-        *[str(item) for item in formal_list],
+        str(canonicalize_path(source_repo)),
+        *[str(item) for item in forbidden],
     ]
+    started = time.monotonic()
     try:
         completed = subprocess.run(
             command,
@@ -1482,55 +1887,83 @@ def test_old_default_repair_mutation_really_writes_under_default_plan(
         )
     except subprocess.TimeoutExpired as error:
         raise AssertionError(
-            f"task-195 isolated child timed out after {timeout_s}s\n"
+            f"{work_name} isolated child timed out after {timeout_s}s\n"
             f"STDOUT:\n{error.stdout}\nSTDERR:\n{error.stderr}"
         ) from error
+    duration_s = round(time.monotonic() - started, 3)
     child_stdout = completed.stdout or ""
     child_stderr = completed.stderr or ""
+    source_tree_after = {"app": _tree_sha256(project / "app"), "scripts": _tree_sha256(project / "scripts")}
+    endpoint_snapshots_after = _endpoint_snapshot(endpoints)
     if (
         completed.returncode != 0
         or "TASK195_CHILD_RESULT " not in child_stdout
         or "Traceback (most recent call last)" in child_stderr
     ):
         raise AssertionError(
-            f"task-195 isolated child failed (rc={completed.returncode}, timeout={timeout_s}s)\n"
+            f"{work_name} isolated child failed (rc={completed.returncode}, duration={duration_s}s, timeout={timeout_s}s)\n"
             f"STDOUT:\n{child_stdout}\nSTDERR:\n{child_stderr}"
         )
+    assert source_tree_after == source_tree_before, f"source project tree changed during isolated child: {work_name}"
+    source_repair_hash_after = hashlib.sha256(source_repair.read_bytes()).hexdigest()
+    assert source_repair_hash_after == source_repair_hash, "source project repair script changed during isolated child"
+    assert endpoint_snapshots_after == endpoint_snapshots_before, (
+        f"formal DB endpoint stat changed during child: {work_name}"
+    )
     result_lines = [line for line in child_stdout.splitlines() if line.startswith("TASK195_CHILD_RESULT ")]
     assert len(result_lines) == 1, f"expected exactly one child result line: {child_stdout!r}"
     child = json.loads(result_lines[0].split(" ", 1)[1])
-    child_result_file = work_root / "child_result.json"
-    persisted = (
-        json.loads(child_result_file.read_text(encoding="utf-8")) if child_result_file.is_file() else None
-    )
-    source_repair_hash_after = hashlib.sha256(source_repair.read_bytes()).hexdigest()
-    print(
-        "TASK195_CHILD_EVIDENCE "
-        + json.dumps(
-            {
-                "child_rc": completed.returncode,
-                "parent_pid": os.getpid(),
-                "child_pid": child["child_pid"],
-                "child_ppid": child["child_ppid"],
-                "child_stdout": child_stdout,
-                "child_stderr": child_stderr,
-                "work_root": str(work_root),
-                "scratch_project": str(scratch_project),
-                "duckdb_path": child["duckdb_path"],
-                "sqlite_path": child["sqlite_path"],
-                "backup_dir": child["backup_dir"],
-                "child_result_file": str(child_result_file),
-                "child_result_file_matches": persisted == child,
-                "source_repair_sha256_before": source_repair_hash,
-                "source_repair_sha256_after": source_repair_hash_after,
-                "isolation_checks": child["isolation_checks"],
-                "formal_access_violations": child["formal_access_violations"],
-            },
-            ensure_ascii=False,
-        )
-    )
+    # F3: gate the persisted result path inside work BEFORE reading child_result.json.
+    claimed = child.get("result_file")
+    assert isinstance(claimed, str) and claimed, "child must report result_file"
+    claimed_path = Path(claimed)
+    assert claimed_path.is_absolute(), f"result_file must be absolute: {claimed!r}"
+    resolved_claimed = canonicalize_path(claimed_path)
+    child_result_file = canonicalize_path(work_root / "child_result.json")
+    assert _is_within(resolved_claimed, work_root), f"result_file must resolve inside work root: {resolved_claimed}"
+    assert resolved_claimed == child_result_file, f"result_file must be work/child_result.json: {resolved_claimed}"
+    assert not claimed_path.is_symlink() and not child_result_file.is_symlink(), "child result file must not be a symlink"
+    assert child_result_file.is_file(), f"missing child result file: {child_result_file}"
+    persisted = json.loads(child_result_file.read_text(encoding="utf-8"))
+    assert persisted == child, "child stdout result and child_result.json must match"
+    return {
+        "name": work_name,
+        "python": python_exe,
+        "target_repo": canonicalize_path(target_repo),
+        "source_repo": canonicalize_path(source_repo),
+        "work_root": work_root,
+        "scratch_project": scratch_project,
+        "scratch_data": scratch_data,
+        "child_tmp": child_tmp,
+        "child_script": child_script,
+        "child_result_file": child_result_file,
+        "child_result_path_checked_inside_work_before_read": True,
+        "child": child,
+        "persisted": persisted,
+        "child_stdout": child_stdout,
+        "child_stderr": child_stderr,
+        "child_rc": completed.returncode,
+        "duration_s": duration_s,
+        "timeout_s": timeout_s,
+        "child_duck": child_duck,
+        "child_sqlite": child_sqlite,
+        "child_env": {key: child_env[key] for key in sorted(child_env) if key.startswith("VD_") or key in {"TMP", "TEMP", "TMPDIR", "PYTHONDONTWRITEBYTECODE", "PYTHONIOENCODING"}},
+        "source_repair_sha256_before": source_repair_hash,
+        "source_repair_sha256_after": source_repair_hash_after,
+        "source_tree_sha256_before": source_tree_before,
+        "source_tree_sha256_after": source_tree_after,
+        "native_endpoints": [str(endpoint) for endpoint in endpoints],
+        "endpoint_snapshots_before": endpoint_snapshots_before,
+        "endpoint_snapshots_after": endpoint_snapshots_after,
+    }
 
-    assert source_repair_hash_after == source_repair_hash, "source project repair script changed during isolated child"
+
+def _assert_isolated_write_outcome(run: dict[str, Any]) -> None:
+    child = run["child"]
+    work_root = run["work_root"]
+    scratch_project = run["scratch_project"]
+    child_duck = run["child_duck"]
+    child_sqlite = run["child_sqlite"]
     assert child["child_pid"] != os.getpid(), "old-default mutant must execute in a separate child process"
     assert isinstance(child["child_ppid"], int)
     assert child["parent_pid"] == os.getpid()
@@ -1567,14 +2000,19 @@ def test_old_default_repair_mutation_really_writes_under_default_plan(
         "only_cninfo_mock_called",
         "real_backup_written_inside_scratch",
         "audit_no_formal_or_outside_violation",
+        "editable_import_hooks_removed",
+        "runtime_entries_preserved",
+        "active_site_packages_preserved",
+        "pandas_imported_from_active_runtime",
+        "app_spec_origin_from_scratch",
+        "no_source_only_module_importable",
+        "app_actual_modules_from_scratch",
+        "scripts_actual_modules_from_scratch",
     }
     assert required_checks <= set(checks), f"missing isolation checks: {sorted(required_checks - set(checks))}"
     failed_checks = sorted(name for name in required_checks if not checks[name])
     assert not failed_checks, f"isolation checks failed: {failed_checks}"
     assert child["formal_access_violations"] == []
-    assert persisted == child, "child stdout result and child_result.json must match"
-    assert _is_within(child_result_file, work_root)
-    assert str(child["result_file"]) == str(child_result_file)
 
     assert child["rc"] == 0
     assert child["mutant_argv"] == []
@@ -1612,10 +2050,11 @@ def test_old_default_repair_mutation_really_writes_under_default_plan(
     assert backup_dir.name.startswith(f"maintenance-backup-{repair_mod.BACKUP_TAG}-")
     assert sorted(path.name for path in backup_dir.glob("*.parquet")) == expected_tables
     assert child["backup_tables_found"] == expected_tables
-    assert _is_within(backup_dir, work_root) and not _is_within(backup_dir, project)
+    assert _is_within(backup_dir, work_root)
+    assert not _is_within(backup_dir, Path(run["target_repo"])) and not _is_within(backup_dir, Path(run["source_repo"]))
 
     assert child["duckdb_path"] == str(child_duck) and child["sqlite_path"] == str(child_sqlite)
-    assert child_duck.is_file() and child_sqlite.is_file() and child_duck != database_paths.duckdb_path
+    assert child_duck.is_file() and child_sqlite.is_file()
     child_paths = DatabasePathSet(
         env=VdEnv.TEST,
         duckdb_path=child_duck,
@@ -1631,6 +2070,160 @@ def test_old_default_repair_mutation_really_writes_under_default_plan(
         ("600008", "2024-05-01", 0.5)
     ]
 
+
+def _portability_evidence(run: dict[str, Any]) -> dict[str, Any]:
+    child = run["child"]
+    return {
+        "target_name": run["name"],
+        "python": run["python"],
+        "target_repo": str(run["target_repo"]),
+        "source_repo": str(run["source_repo"]),
+        "target_repo_has_source_layout": child["target_repo_has_source_layout"],
+        "runtime_inside_target_repo": child["runtime_inside_target_repo"],
+        "runtime_inside_any_source_repo": child["runtime_inside_any_source_repo"],
+        "sys_prefix_resolved": child["sys_prefix_resolved"],
+        "runtime_roots": child["runtime_roots"],
+        "active_site_packages": child["active_site_packages"],
+        "runtime_entries_total": child["runtime_entries_total"],
+        "runtime_entries_preserved": child["runtime_entries_preserved"],
+        "pandas_file": child["pandas_file"],
+        "pandas_version": child["pandas_version"],
+        "pandas_inside_runtime": child["pandas_inside_runtime"],
+        "legacy_filter_would_drop_runtime": child["legacy_filter_would_drop_runtime"],
+        "legacy_filter_would_drop_pandas_entry": child["legacy_filter_would_drop_pandas_entry"],
+        "legacy_filter_dropped_entries": child["legacy_filter_dropped_entries"],
+        "editable_import_hooks_removed": child["editable_import_hooks_removed"],
+        "meta_path_after": child["meta_path_after"],
+        "scripts_namespace_unique_roots": child["scripts_namespace_unique_roots"],
+        "scripts_namespace_allowed_runtime_roots": child["scripts_namespace_allowed_runtime_roots"],
+        "scripts_namespace_duplicate_roots": child["scripts_namespace_duplicate_roots"],
+        "source_only_probe": child["source_only_probe"],
+        "app_actual_files_count": child["app_actual_files_count"],
+        "scripts_actual_files_count": child["scripts_actual_files_count"],
+        "removed_sys_path_entries": child["removed_sys_path_entries"],
+        "child_pid": child["child_pid"],
+        "parent_pid": child["parent_pid"],
+        "child_rc": run["child_rc"],
+        "child_duration_s": run["duration_s"],
+        "timeout_s": run["timeout_s"],
+        "child_result_file": str(run["child_result_file"]),
+        "child_result_path_checked_inside_work_before_read": run["child_result_path_checked_inside_work_before_read"],
+        "child_result_file_matches": run["persisted"] == child,
+        "source_tree_sha256_before": run["source_tree_sha256_before"],
+        "source_tree_sha256_after": run["source_tree_sha256_after"],
+        "source_repair_sha256_before": run["source_repair_sha256_before"],
+        "source_repair_sha256_after": run["source_repair_sha256_after"],
+        "native_endpoint_snapshots_before": run["endpoint_snapshots_before"],
+        "native_endpoint_snapshots_after": run["endpoint_snapshots_after"],
+        "formal_access_violations": child["formal_access_violations"],
+        "isolation_checks_all_true": all(entry["ok"] for entry in child["isolation_checks"]),
+        "isolation_check_count": len(child["isolation_checks"]),
+    }
+
+
+def test_old_default_repair_mutation_really_writes_under_default_plan(
+    database_paths: DatabasePathSet, duckdb_store: DuckDBStore, tmp_path: Path,
+) -> None:
+    """Task-195: old default (no --yes) really writes, but only inside an isolated child WORK.
+
+    The old-default attack source is never exec'd/imported in this pytest process.
+    The child runs a copied scratch project (app/scripts) with the single old-default
+    mutation, real PathPolicy rooted at scratch/data, real temp DuckDB/SQLite, real
+    lock/backup/transaction and a CNINFO-only mock; parent asserts observable child
+    results, process separation and untouched source/parent/formal resources.
+    Task-199: the child filter preserves the active runtime even when it lives inside
+    the checkout, removes editable import hooks and source roots, and gates result_file
+    inside work before reading it; native DB opens are covered only by bounded observed checks.
+    """
+    root = _assert_isolated_temp(database_paths)
+    project = canonicalize_path(PROJECT_ROOT)
+    tmp_root = canonicalize_path(tmp_path)
+    assert tmp_root == root, f"pytest tmp_path must equal validated test root: {tmp_root} != {root}"
+    formal_list = _child_forbidden_roots(project)
+    assert formal_list and all(not _is_within(tmp_root, item) for item in formal_list)
+    assert all(not _is_within(project, item) for item in formal_list)
+    endpoints = _formal_db_endpoints(project)
+    assert endpoints
+
+    _seed_dividends(duckdb_store, [("600008", "2024-06-30", None, 0.5)])
+    parent_rows_before = _dividend_rows(duckdb_store)
+    canary = tmp_path / "task195-parent-canary.txt"
+    canary.write_text("parent-only\n", encoding="ascii")
+    canary_hash = hashlib.sha256(canary.read_bytes()).hexdigest()
+    repo_planning = project / ".planning"
+    repo_backups_before = (
+        {path.name for path in repo_planning.glob("maintenance-backup-*")}
+        if repo_planning.is_dir()
+        else set()
+    )
+
+    run = _run_isolated_child_target(
+        tmp_path=tmp_path,
+        work_name="task195-work",
+        target_repo=project,
+        source_repo=project,
+        python_exe=sys.executable,
+        forbidden=formal_list,
+        endpoints=endpoints,
+    )
+    work_root = run["work_root"]
+    scratch_project = run["scratch_project"]
+    child = run["child"]
+    persisted = run["persisted"]
+    child_result_file = run["child_result_file"]
+    child_stdout = run["child_stdout"]
+    child_stderr = run["child_stderr"]
+    child_duck = run["child_duck"]
+    assert child_duck != database_paths.duckdb_path
+    assert _is_within(child_result_file, work_root)
+    assert str(child["result_file"]) == str(child_result_file)
+    print(
+        "TASK195_CHILD_EVIDENCE "
+        + json.dumps(
+            {
+                "child_rc": run["child_rc"],
+                "parent_pid": os.getpid(),
+                "child_pid": child["child_pid"],
+                "child_ppid": child["child_ppid"],
+                "child_stdout": child_stdout,
+                "child_stderr": child_stderr,
+                "child_duration_s": run["duration_s"],
+                "timeout_s": run["timeout_s"],
+                "work_root": str(work_root),
+                "scratch_project": str(scratch_project),
+                "duckdb_path": child["duckdb_path"],
+                "sqlite_path": child["sqlite_path"],
+                "backup_dir": child["backup_dir"],
+                "child_result_file": str(child_result_file),
+                "child_result_path_checked_inside_work_before_read": run["child_result_path_checked_inside_work_before_read"],
+                "child_result_file_matches": persisted == child,
+                "source_repair_sha256_before": run["source_repair_sha256_before"],
+                "source_repair_sha256_after": run["source_repair_sha256_after"],
+                "source_tree_sha256_before": run["source_tree_sha256_before"],
+                "source_tree_sha256_after": run["source_tree_sha256_after"],
+                "native_endpoint_snapshots_before": run["endpoint_snapshots_before"],
+                "native_endpoint_snapshots_after": run["endpoint_snapshots_after"],
+                "native_open_caveat": _NATIVE_OPEN_CAVEAT,
+                "runtime_inside_target_repo": child["runtime_inside_target_repo"],
+                "runtime_entries_total": child["runtime_entries_total"],
+                "runtime_entries_preserved": child["runtime_entries_preserved"],
+                "pandas_file": child["pandas_file"],
+                "pandas_version": child["pandas_version"],
+                "pandas_inside_runtime": child["pandas_inside_runtime"],
+                "legacy_filter_would_drop_runtime": child["legacy_filter_would_drop_runtime"],
+                "editable_import_hooks_removed": child["editable_import_hooks_removed"],
+                "scripts_namespace_unique_roots": child["scripts_namespace_unique_roots"],
+                "scripts_namespace_allowed_runtime_roots": child["scripts_namespace_allowed_runtime_roots"],
+                "source_only_probe": child["source_only_probe"],
+                "isolation_checks": child["isolation_checks"],
+                "formal_access_violations": child["formal_access_violations"],
+            },
+            ensure_ascii=False,
+        )
+    )
+
+    _assert_isolated_write_outcome(run)
+
     leaked = sorted(
         name
         for name, module in sys.modules.items()
@@ -1643,6 +2236,195 @@ def test_old_default_repair_mutation_really_writes_under_default_plan(
     assert not _is_within(Path(repo_repair_module.__file__), work_root)
     assert _is_within(Path(repo_repair_module.__file__), project)
 
+    assert _dividend_rows(duckdb_store) == parent_rows_before
+    assert _count(duckdb_store, "dividends_quarantine") == 0
+    assert hashlib.sha256(canary.read_bytes()).hexdigest() == canary_hash
+    assert not (tmp_path / "child_result.json").exists()
+    assert not (tmp_path / ".planning").exists()
+    repo_backups_after = (
+        {path.name for path in repo_planning.glob("maintenance-backup-*")}
+        if repo_planning.is_dir()
+        else set()
+    )
+    assert repo_backups_after == repo_backups_before
+
+
+def test_isolated_child_portability_canonical_runtime_and_source_root_targets(
+    database_paths: DatabasePathSet, duckdb_store: DuckDBStore, tmp_path: Path,
+) -> None:
+    """Task-199: two isolated-child targets — canonical runtime-in-repo and source-root-only.
+
+    Target 1 uses the real repo root that physically owns the active resolved runtime
+    prefix (main checkout in a linked worktree; PROJECT_ROOT in a fresh clone). The old
+    task-195 filter resolved every sys.path entry under that root and dropped the venv,
+    so `import pandas` failed; the new filter must preserve active runtime paths while
+    removing source roots and editable hooks, import pandas from the runtime via __file__,
+    and keep app/scripts modules on the fresh scratch copy.
+    Target 2 copies app/scripts/_pytest_policy.py into a temp source-root repo while the
+    active runtime lives outside it; it proves source-root removal, no source-only module
+    fallback, and bounded scripts namespace roots without treating runtime as repo source.
+    """
+    root = _assert_isolated_temp(database_paths)
+    project = canonicalize_path(PROJECT_ROOT)
+    tmp_root = canonicalize_path(tmp_path)
+    assert tmp_root == root, f"pytest tmp_path must equal validated test root: {tmp_root} != {root}"
+    canonical_repo, canonical_python = _canonical_runtime_repo()
+    assert (canonical_repo / "app" / "__init__.py").is_file() and (
+        canonical_repo / "scripts" / "repair_dividend_announcement_dates.py"
+    ).is_file(), f"canonical runtime-owner repo root must contain checkout sources: {canonical_repo}"
+    assert canonicalize_path(sys.prefix) == canonicalize_path(canonical_repo / ".venv") or _is_within(
+        canonicalize_path(sys.prefix), canonical_repo
+    )
+
+    _seed_dividends(duckdb_store, [("600008", "2024-06-30", None, 0.5)])
+    parent_rows_before = _dividend_rows(duckdb_store)
+    canary = tmp_path / "task199-parent-canary.txt"
+    canary.write_text("parent-only\n", encoding="ascii")
+    canary_hash = hashlib.sha256(canary.read_bytes()).hexdigest()
+    repo_planning = project / ".planning"
+    repo_backups_before = (
+        {path.name for path in repo_planning.glob("maintenance-backup-*")}
+        if repo_planning.is_dir()
+        else set()
+    )
+
+    target1_forbidden = _child_forbidden_roots(canonical_repo, project)
+    target1_endpoints = _formal_db_endpoints(canonical_repo, project)
+    assert target1_endpoints
+    run_canonical = _run_isolated_child_target(
+        tmp_path=tmp_path,
+        work_name="task199-canonical-work",
+        target_repo=canonical_repo,
+        source_repo=project,
+        python_exe=str(canonical_python) if canonical_python is not None else sys.executable,
+        forbidden=target1_forbidden,
+        endpoints=target1_endpoints,
+    )
+    child_canonical = run_canonical["child"]
+    _assert_isolated_write_outcome(run_canonical)
+    assert child_canonical["target_repo_has_source_layout"] is True
+    assert child_canonical["runtime_inside_target_repo"] is True
+    assert child_canonical["runtime_inside_any_source_repo"] is True
+    assert child_canonical["runtime_entries_total"] > 0
+    assert child_canonical["runtime_entries_preserved"] == child_canonical["runtime_entries_total"]
+    assert child_canonical["legacy_filter_would_drop_runtime"] is True, (
+        "prior task-195 filter must reject root runtime for this target (regression witness)"
+    )
+    assert child_canonical["legacy_filter_would_drop_pandas_entry"] is True
+    assert child_canonical["pandas_inside_runtime"] is True
+    assert child_canonical["pandas_version"]
+    pandas_path = canonicalize_path(child_canonical["pandas_file"])
+    assert pandas_path.is_file(), f"pandas __file__ must exist: {pandas_path}"
+    assert any(_is_within(pandas_path, Path(rt)) for rt in child_canonical["runtime_roots"]), (
+        pandas_path, child_canonical["runtime_roots"]
+    )
+    active_sites = [canonicalize_path(item) for item in child_canonical["active_site_packages"]]
+    assert active_sites and any(_is_within(site, canonical_repo) for site in active_sites), active_sites
+    assert all(any(_is_within(site, Path(rt)) for rt in child_canonical["runtime_roots"]) for site in active_sites), active_sites
+    removed = child_canonical["editable_import_hooks_removed"]
+    if any("editable" in name for name in removed["finders_before"]):
+        assert removed["removed_finders"], "editable finder must be removed from child meta_path"
+    assert all("editable" not in name for name in child_canonical["meta_path_after"])
+    assert all(not item["spec_found"] for item in child_canonical["source_only_probe"].values())
+    assert child_canonical["source_only_probe"]
+    scratch_scripts = canonicalize_path(run_canonical["scratch_project"] / "scripts")
+    unique_script_roots = [canonicalize_path(item) for item in child_canonical["scripts_namespace_unique_roots"]]
+    allowed_script_roots = [canonicalize_path(item) for item in child_canonical["scripts_namespace_allowed_runtime_roots"]]
+    assert unique_script_roots and unique_script_roots[0] == scratch_scripts and scratch_scripts in unique_script_roots
+    assert all(root_item == scratch_scripts or root_item in allowed_script_roots for root_item in unique_script_roots)
+    assert all(
+        root_item.name == "scripts" and any(_is_within(root_item, Path(rt)) for rt in child_canonical["runtime_roots"])
+        for root_item in allowed_script_roots
+    ), allowed_script_roots
+    assert all(
+        canonicalize_path(item) == scratch_scripts
+        for item in child_canonical["scripts_namespace_duplicate_roots"]
+    )
+    assert child_canonical["formal_access_violations"] == []
+
+    temp_repo = canonicalize_path(tmp_path / "task199-source-repo")
+    assert not temp_repo.exists()
+    temp_repo.mkdir()
+    for package in ("app", "scripts"):
+        shutil.copytree(
+            project / package,
+            temp_repo / package,
+            ignore=_source_copy_ignore,
+        )
+    for probe_file in ("_pytest_policy.py", "conftest.py"):
+        if (project / probe_file).is_file():
+            shutil.copy2(project / probe_file, temp_repo / probe_file)
+    target2_forbidden = _child_forbidden_roots(temp_repo, project)
+    target2_endpoints = _formal_db_endpoints(temp_repo, project)
+    run_source_root = _run_isolated_child_target(
+        tmp_path=tmp_path,
+        work_name="task199-source-root-work",
+        target_repo=temp_repo,
+        source_repo=project,
+        python_exe=sys.executable,
+        forbidden=target2_forbidden,
+        endpoints=target2_endpoints,
+    )
+    child_source = run_source_root["child"]
+    _assert_isolated_write_outcome(run_source_root)
+    assert child_source["target_repo_has_source_layout"] is True
+    assert child_source["runtime_inside_target_repo"] is False
+    assert child_source["runtime_entries_total"] > 0
+    assert child_source["runtime_entries_preserved"] == child_source["runtime_entries_total"]
+    assert child_source["legacy_filter_would_drop_runtime"] is False
+    assert child_source["pandas_inside_runtime"] is True
+    assert canonicalize_path(child_source["pandas_file"]).is_file()
+    assert all(not item["spec_found"] for item in child_source["source_only_probe"].values())
+    assert any(
+        item["source_module"].endswith("_pytest_policy.py")
+        for item in child_source["source_only_probe"].values()
+    ), child_source["source_only_probe"]
+    assert child_source["scripts_namespace_unique_roots"][0] and all(
+        canonicalize_path(item) == canonicalize_path(run_source_root["scratch_project"] / "scripts")
+        for item in child_source["scripts_namespace_duplicate_roots"]
+    )
+    assert child_source["formal_access_violations"] == []
+
+    assert run_canonical["source_tree_sha256_before"] == run_canonical["source_tree_sha256_after"]
+    assert run_source_root["source_tree_sha256_before"] == run_source_root["source_tree_sha256_after"]
+    assert run_canonical["source_tree_sha256_before"] == run_source_root["source_tree_sha256_before"]
+
+    print(
+        "TASK199_PORTABILITY_EVIDENCE "
+        + json.dumps(
+            {
+                "native_open_caveat": _NATIVE_OPEN_CAVEAT,
+                "audit_scope": "python_audit_hook_only",
+                "canonical_repo": str(canonical_repo),
+                "canonical_python": str(canonical_python) if canonical_python is not None else sys.executable,
+                "targets": [_portability_evidence(run_canonical), _portability_evidence(run_source_root)],
+                "parent_db_rows_unchanged": _dividend_rows(duckdb_store) == parent_rows_before,
+                "parent_canary_sha256": canary_hash,
+                "repo_backups_unchanged": True,
+            },
+            ensure_ascii=False,
+        ),
+    )
+
+    for run_item in (run_canonical, run_source_root):
+        leaked = sorted(
+            name
+            for name, module in sys.modules.items()
+            if getattr(module, "__file__", None) and _is_within(Path(module.__file__), run_item["work_root"])
+        )
+        assert leaked == [], f"mutant/child modules must not load into pytest process: {leaked}"
+        assert run_item["child_duck"] != database_paths.duckdb_path
+        assert _is_within(run_item["child_result_file"], run_item["work_root"])
+        assert run_item["child_result_path_checked_inside_work_before_read"] is True
+        assert run_item["persisted"] == run_item["child"]
+        assert run_item["child"]["child_pid"] != os.getpid()
+        assert run_item["source_repair_sha256_before"] == run_item["source_repair_sha256_after"]
+        assert run_item["endpoint_snapshots_before"] == run_item["endpoint_snapshots_after"]
+    assert "test_dividend_guard_old_default_mutant" not in sys.modules
+    repo_repair_module = sys.modules["scripts.repair_dividend_announcement_dates"]
+    assert repo_repair_module is repair_mod
+    assert _is_within(Path(repo_repair_module.__file__), project)
+    assert not any(_is_within(Path(module.__file__), tmp_path) for module in sys.modules.values() if getattr(module, "__file__", None))
     assert _dividend_rows(duckdb_store) == parent_rows_before
     assert _count(duckdb_store, "dividends_quarantine") == 0
     assert hashlib.sha256(canary.read_bytes()).hexdigest() == canary_hash
