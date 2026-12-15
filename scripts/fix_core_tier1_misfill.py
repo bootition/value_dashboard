@@ -38,6 +38,10 @@
   duck.transaction()（真实 BEGIN/COMMIT；异常时 ROLLBACK）。原 UPDATE
   仍是唯一目标写，SQL/判据/备份列不变；写后非空计数在同一事务内复核，
   非零即抛错回滚，只有提交成功后才打印 [OK]/[EVIDENCE]。
+- 2026-12-16（task-227）：固定备份根 `.planning` 也走共享纯路径解析事实
+  （raw 锚点须等于 resolve、可信锚点内、无 ..、父链皆目录、正式 data 根保留）。
+  非法根返回 2，且在 mkdir/COPY/UPDATE 前失败；[BACKUP] 也只在提交成功后
+  输出真实备份路径，失败输出绝不冒充完成。
 - 锁冲突（UpdateLockError）明确失败退出 3；不再用 any_write_lock_active
   探针代替锁（探针无原子性，且放进锁内会与自身锁误冲突）。
 """
@@ -61,6 +65,10 @@ from app.core.storage.path_policy import (  # noqa: E402
     require_formal_maintenance_paths,
 )
 from app.core.storage.update_lock import UpdateLockError, exclusive_update  # noqa: E402
+from scripts._maintenance_safety import (  # noqa: E402
+    reserve_backup_cohort,
+    resolve_backup_destination,
+)
 
 COLUMN = "core_tier1_capital_adequacy_ratio"
 
@@ -134,17 +142,27 @@ def main(argv: list[str] | None = None) -> int:
 
     try:
         with exclusive_update(paths.duckdb_path):
-            backup_dir = project_root() / ".planning" / f"maintenance-backup-core-tier1-null-{datetime.now():%Y%m%d_%H%M%S}"
-            backup_dir.mkdir(parents=True, exist_ok=True)
-            backup_path = _sql_literal(str(backup_dir / "balance_sheet_core_tier1.parquet"))
+            backup_dir = reserve_backup_cohort(
+                project_root() / ".planning",
+                env=paths.env,
+                run_root=paths.run_root,
+                project_root=project_root(),
+                stem=f"maintenance-backup-core-tier1-null-{datetime.now():%Y%m%d_%H%M%S}",
+            )
+            backup_target = resolve_backup_destination(
+                backup_dir / "balance_sheet_core_tier1.parquet",
+                env=paths.env,
+                run_root=paths.run_root,
+                project_root=project_root(),
+            )
+            backup_path_sql = _sql_literal(str(backup_target))
             started = time.monotonic()
             with duck.transaction() as conn:
                 conn.execute(
                     f"""COPY (select stock_code, report_date, {COLUMN}
                                from balance_sheet where {COLUMN} is not null)
-                        TO '{backup_path}' (FORMAT PARQUET)"""
+                        TO '{backup_path_sql}' (FORMAT PARQUET)"""
                 )
-                print(f"[BACKUP] {backup_path}")
                 before = conn.execute(f"select count({COLUMN}) from balance_sheet").fetchone()[0]
                 conn.execute(f"update balance_sheet set {COLUMN} = null where {COLUMN} is not null")
                 after = conn.execute(f"select count({COLUMN}) from balance_sheet").fetchone()[0]
@@ -152,14 +170,18 @@ def main(argv: list[str] | None = None) -> int:
                     raise RuntimeError(
                         f"写后复核失败：{COLUMN} 仍有 {after} 行非空，事务回滚"
                     )
+    except PathIsolationError as error:
+        print(f"[ERROR] 备份路径校验失败: {error}", file=sys.stderr)
+        return 2
     except (UpdateLockError, DuckDBWriteLockError) as error:
         print(f"检测到写锁生效，拒绝并发写入: {error}", file=sys.stderr)
         return 3
     except Exception as error:  # noqa: BLE001 - 事务失效必须回滚并给出有界错误
         print(f"[ABORT] 写库失败，事务已回滚，未写入任何行: {error}", file=sys.stderr)
         return 1
+    print(f"[BACKUP] {backup_target}")
     print(f"[OK] {COLUMN}: {before} -> {after} 行非空，用时 {time.monotonic() - started:.1f}s")
-    print(f"[EVIDENCE] {datetime.now(UTC).isoformat()} backup={backup_path}")
+    print(f"[EVIDENCE] {datetime.now(UTC).isoformat()} backup={backup_target}")
     return 0
 
 

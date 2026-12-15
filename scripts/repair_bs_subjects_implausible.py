@@ -24,9 +24,15 @@
   `store.transaction()`（BEGIN/COMMIT；第一或第二条 UPDATE 失败、或写后
   复核非零时整体 ROLLBACK，不再让第一条 UPDATE 单独提交）。只有提交成功
   后才输出证据/成功；失败输出有界错误且不打印完成。
-- `--backup-root` 只接受已验证的 scratch 路径：相对路径按正式档的项目根
-  （`.planning`）或测试/暂存档的 `run_root` 解析；其它绝对路径/目录穿越
-  在拿锁前返回 2，不写任何文件。COPY 路径中的单引号仍按 SQL 字面量转义。
+- 2026-12-16（task-227）：`--backup-root` 与 `fix_core_tier1_misfill.py`、
+  canonical `backup_tables` 共用同一纯路径解析事实：锚点 raw 绝对路径必须
+  等于 resolve（根或祖先 junction/symlink/大小写重定向一律拒绝），目标必须
+  解析在该可信锚点内、无 `..` 段、父链全为目录，正式 data 根永远保留；
+  缺失锚点允许随后创建。可写模式（--yes）即使在候选查询/拿锁前也先校验
+  根，非法根有界 exit 2 且不建目录/不写库；合法零候选仍不备份、不拿锁。
+  dry-run 预览不要求备份根可用。相对路径按正式档项目根（`.planning`）
+  或测试/暂存档 `run_root` 解析；COPY 路径中的单引号仍按 SQL 字面量转义。
+  失败输出不含 `[BACKUP]`，只在提交成功后输出证据 JSON。
 
 用法
 ----
@@ -38,21 +44,27 @@ from __future__ import annotations
 
 import argparse
 import json
-import os
 import sys
 from datetime import UTC, datetime
 from pathlib import Path
 
-from app.core.financial_period import cn_today
-from app.core.storage.duckdb_store import DuckDBStore, DuckDBWriteLockError
-from app.core.storage.path_policy import (
+PROJECT_ROOT = Path(__file__).resolve().parents[1]
+if str(PROJECT_ROOT) not in sys.path:
+    sys.path.insert(0, str(PROJECT_ROOT))
+
+from app.core.financial_period import cn_today  # noqa: E402
+from app.core.storage.duckdb_store import DuckDBStore, DuckDBWriteLockError  # noqa: E402
+from app.core.storage.path_policy import (  # noqa: E402
     DatabasePathSet,
     PathIsolationError,
-    VdEnv,
-    canonicalize_path,
     project_root,
 )
-from app.core.storage.update_lock import UpdateLockError, exclusive_update
+from app.core.storage.update_lock import UpdateLockError, exclusive_update  # noqa: E402
+from scripts._maintenance_safety import (  # noqa: E402
+    reserve_backup_cohort,
+    resolve_backup_destination,
+    resolve_backup_root,
+)
 
 #: 1) 银行模板无「累计折旧」列 → 该列一律不可信（**只针对银行**，券商有真值）
 SQL_BANK_ACCUM_COUNT = """
@@ -110,39 +122,16 @@ def _sql_literal(value: str | Path) -> str:
 
 
 def _resolve_backup_root(raw_root: str, paths: DatabasePathSet) -> Path:
-    """Resolve --backup-root and require a validated scratch path.
-
-    Formal profile: relative roots live under project_root() and only
-    project_root()/.planning is an allowed scratch destination.
-    Test/staging profile: relative roots live under the validated run_root and
-    both run_root and project_root()/.planning are allowed.  Anything else
-    (absolute escape, .. traversal, symlink target outside) fails closed before
-    any lock, backup or target write.
-    """
-    non_formal = paths.env in {VdEnv.TEST, VdEnv.STAGING}
-    base = canonicalize_path(paths.run_root if non_formal else project_root())
-    candidate = Path(raw_root).expanduser()
-    if not candidate.is_absolute():
-        candidate = base / candidate
-    resolved = canonicalize_path(candidate)
-    allowed = [canonicalize_path(project_root() / ".planning")]
-    if non_formal:
-        allowed.append(canonicalize_path(paths.run_root))
-    def _within(child: Path, parent: Path) -> bool:
-        # normcase on Windows keeps drive/case comparisons exact; the
-        # os.sep suffix rejects sibling-prefix escapes such as .planning-evil.
-        child_text = os.path.normcase(str(child)).rstrip("\\/")
-        parent_text = os.path.normcase(str(parent)).rstrip("\\/")
-        return child_text == parent_text or child_text.startswith(parent_text + os.sep)
-
-    if not any(_within(resolved, root) for root in allowed):
-        raise PathIsolationError(
-            f"--backup-root 不是已验证的 scratch 路径: {resolved}；允许: "
-            + ", ".join(str(root) for root in allowed)
+    """Resolve --backup-root through the shared trusted-anchor policy."""
+    try:
+        return resolve_backup_root(
+            raw_root,
+            env=paths.env,
+            run_root=getattr(paths, "run_root", None),
+            project_root=project_root(),
         )
-    if resolved.exists() and not resolved.is_dir():
-        raise PathIsolationError(f"--backup-root 已存在但不是目录: {resolved}")
-    return resolved
+    except PathIsolationError as error:
+        raise PathIsolationError(f"--backup-root {error}") from error
 
 
 def main(argv: list[str] | None = None) -> int:
@@ -157,6 +146,16 @@ def main(argv: list[str] | None = None) -> int:
     except PathIsolationError as error:
         print(f"[ERROR] 路径校验失败: {error}", file=sys.stderr)
         return 2
+    backup_root: Path | None = None
+    if args.yes:
+        # Write mode: validate the backup root before any candidate SQL, store
+        # open or lock acquisition.  Even zero candidates must reject an unsafe
+        # root with bounded exit 2 (task-214 B2 / task-227).
+        try:
+            backup_root = _resolve_backup_root(args.backup_root, paths)
+        except PathIsolationError as error:
+            print(f"[ERROR] {error}", file=sys.stderr)
+            return 2
     store = DuckDBStore(paths=paths)
     evidence: dict[str, object] = {
         "mode": "WRITE" if args.yes else "DRY-RUN",
@@ -180,17 +179,24 @@ def main(argv: list[str] | None = None) -> int:
         return 0
 
     # 备份受影响行（含 7 个补采列），第二轮验收指出旧版备份缺这些列 → 无法回滚
-    try:
-        backup_root = _resolve_backup_root(args.backup_root, paths)
-    except PathIsolationError as error:
-        print(f"[ERROR] {error}", file=sys.stderr)
-        return 2
-    backup_dir = backup_root / f"maintenance-backup-bs-subjects-{datetime.now():%Y%m%d_%H%M%S}"
-    backup_path = backup_dir / "balance_sheet_subjects.parquet"
-    backup_path_sql = _sql_literal(backup_path)
+    assert backup_root is not None
+    backup_path: Path = backup_root
     try:
         with exclusive_update(paths.duckdb_path):
-            backup_dir.mkdir(parents=True, exist_ok=True)
+            backup_dir = reserve_backup_cohort(
+                args.backup_root,
+                env=paths.env,
+                run_root=paths.run_root,
+                project_root=project_root(),
+                stem=f"maintenance-backup-bs-subjects-{datetime.now():%Y%m%d_%H%M%S}",
+            )
+            backup_path = resolve_backup_destination(
+                backup_dir / "balance_sheet_subjects.parquet",
+                env=paths.env,
+                run_root=paths.run_root,
+                project_root=project_root(),
+            )
+            backup_path_sql = _sql_literal(backup_path)
             # 同一真实事务：先 COPY 备份（失败时 parquet 仍保留写前快照），
             # 再执行原两条 UPDATE；任一失败或写后复核非零 -> 整体 ROLLBACK。
             with store.transaction() as conn:
@@ -206,6 +212,9 @@ def main(argv: list[str] | None = None) -> int:
                         "写后复核失败："
                         f"bank={after_bank_in_tx}, implausible={after_impl_in_tx}，事务回滚"
                     )
+    except PathIsolationError as error:
+        print(f"[ERROR] 备份路径校验失败: {error}", file=sys.stderr)
+        return 2
     except (UpdateLockError, DuckDBWriteLockError) as error:
         print(f"[ERROR] 检测到写锁生效，拒绝并发写入: {error}", file=sys.stderr)
         return 3
