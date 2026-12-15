@@ -13172,3 +13172,1133 @@ def test_task173_dict_key_plain_controls_and_runtime_limit_stay_bounded(
                 result.get("stderr"),
             )
             assert "evil_written" not in str(result), (label, tag, result)
+
+# --------------------------------------------------------------------------- #
+# 25. task-174 回修：json.loads/json.load 的有界来源证明（review-174 REJECT）
+# --------------------------------------------------------------------------- #
+_TASK174_EVIL = "[" + _TASK171_EVIL + "]"
+_TASK174_TABLES = _TASK171_TABLES
+
+
+def _task174_loader_calls(tree: ast.Module) -> list[ast.Call]:
+    calls: list[ast.Call] = []
+    for node in ast.walk(tree):
+        if not isinstance(node, ast.Call):
+            continue
+        func = node.func
+        if (
+            isinstance(func, ast.Attribute)
+            and func.attr in {"loads", "load"}
+            and isinstance(func.value, ast.Name)
+            and func.value.id in {"json", "J"}
+        ) or (isinstance(func, ast.Name) and func.id in {"loads", "L"}):
+            calls.append(node)
+    return calls
+
+
+def _task174_plain(source: str) -> bool:
+    tree = _parse(source, "task174_json_matrix.py")
+    scope = ro_ast._Scope.build(tree, "task174_json_matrix.py")
+    ctx = ro_ast._provenance_context(scope)
+    calls = _task174_loader_calls(tree)
+    assert len(calls) == 1, (source, len(calls))
+    return ro_ast._provenance_plain(calls[0], ctx)
+
+
+def _task174_src(lines: list[str]) -> str:
+    return "\n".join(lines) + "\n"
+
+
+def _task174_load_file(tmp_path: Path) -> None:
+    (tmp_path / "task174_load.json").write_text("{}", encoding="utf-8")
+
+
+def test_task174_json_loader_plain_matrix() -> None:
+    """review-174 根因：json.loads/load 的 plain 不能无差别返回 True。
+
+    共享 helper 必须让 Name alias 与 json.<attr> 共用规则：位置参数与每个 kw 来源
+    都有证据；hook 只接受能在 JSON 基础数据实参下证明全部 return plain 的一元
+    lambda/本地 helper 或 canonical 数据构造器；cls 只准 literal None；**mapping 只
+    准 literal string-key/value 且逐项同规则。本测试只 parse AST/静态求值，不 exec
+    任何含 __builtins__/identity 的源；live 反例在下一个测试的隔离 -I child。"""
+    cases: dict[str, tuple[list[str], bool]] = {
+        "loads_literal": (["import json", "d = json.loads('{}')"], True),
+        "loads_name_alias": (["from json import loads as L", "d = L('{}')"], True),
+        "loads_module_alias": (["import json as J", "d = J.loads('{}')"], True),
+        "loads_cls_none": (["import json", "d = json.loads('{}', cls=None)"], True),
+        "loads_cls_decoder": (
+            ["import json", "d = json.loads('{}', cls=json.JSONDecoder)"],
+            False,
+        ),
+        "loads_strict_bool": (["import json", "d = json.loads('{}', strict=True)"], True),
+        "loads_strict_none": (["import json", "d = json.loads('{}', strict=None)"], True),
+        "loads_strict_int": (["import json", "d = json.loads('{}', strict=1)"], False),
+        "loads_hook_none_literal": (
+            ["import json", "d = json.loads('{}', object_hook=None)"],
+            True,
+        ),
+        "loads_lambda_param": (
+            ["import json", "d = json.loads('{}', object_hook=lambda o: o)"],
+            True,
+        ),
+        "loads_lambda_literal": (
+            ["import json", "d = json.loads('{}', object_hook=lambda o: 'k')"],
+            True,
+        ),
+        "loads_lambda_posonly": (
+            ["import json", "d = json.loads('{}', object_hook=lambda o, /: o)"],
+            True,
+        ),
+        "loads_lambda_two_default": (
+            ["import json", "d = json.loads('{}', object_hook=lambda o, m=7: m)"],
+            True,
+        ),
+        "loads_lambda_two_required": (
+            ["import json", "d = json.loads('{}', object_hook=lambda o, m: m)"],
+            False,
+        ),
+        "loads_lambda_no_args": (
+            ["import json", "d = json.loads('{}', object_hook=lambda: 1)"],
+            False,
+        ),
+        "loads_lambda_default_plain": (
+            [
+                "import json",
+                "a = 7",
+                "d = json.loads('{}', object_hook=lambda o, m=a: m)",
+            ],
+            True,
+        ),
+        "loads_lambda_default_identity": (
+            [
+                "import json",
+                "a = pathlib.Path",
+                "d = json.loads('{}', object_hook=lambda o, m=a: m)",
+            ],
+            False,
+        ),
+        "loads_lambda_default_module": (
+            ["import json", "d = json.loads('{}', object_hook=lambda o, m=pathlib: m)"],
+            False,
+        ),
+        "loads_builtin_int": (["import json", "d = json.loads('7', parse_int=int)"], True),
+        "loads_builtin_float": (
+            ["import json", "d = json.loads('1.5', parse_float=float)"],
+            True,
+        ),
+        "loads_builtin_tuple": (
+            ["import json", "d = json.loads('{}', object_hook=tuple)"],
+            True,
+        ),
+        "loads_lambda_path": (
+            ["import json", "d = json.loads('{}', object_hook=lambda o: pathlib.Path)"],
+            False,
+        ),
+        "loads_lambda_module": (
+            ["import json", "d = json.loads('{}', object_hook=lambda o: pathlib)"],
+            False,
+        ),
+        "loads_lambda_tuple_path": (
+            [
+                "import json",
+                "d = json.loads('{}', object_hook=lambda o: (1, pathlib.Path))",
+            ],
+            False,
+        ),
+        "loads_lambda_get_path": (
+            [
+                "import json",
+                "d = json.loads('{}', object_hook=lambda o: o.get('x', pathlib.Path))",
+            ],
+            False,
+        ),
+        "loads_lambda_get_plain": (
+            [
+                "import json",
+                "d = json.loads('{}', object_hook=lambda o: o.get('x', 1))",
+            ],
+            True,
+        ),
+        "loads_lambda_gen_path": (
+            [
+                "import json",
+                "d = json.loads('{}', object_hook=lambda o: tuple(x for x in [pathlib.Path]))",
+            ],
+            False,
+        ),
+        "loads_lambda_gen_plain": (
+            [
+                "import json",
+                "d = json.loads('{}', object_hook=lambda o: tuple(x for x in o))",
+            ],
+            True,
+        ),
+        "loads_lambda_list_gen_plain": (
+            [
+                "import json",
+                "d = json.loads('{}', object_hook=lambda o: list(x for x in o))",
+            ],
+            True,
+        ),
+        "loads_lambda_gen_return": (
+            ["import json", "d = json.loads('{}', object_hook=lambda o: (x for x in o))"],
+            False,
+        ),
+        "loads_fstring_plain": (
+            ["import json", "d = json.loads('{}', object_hook=lambda o: f'{o}')"],
+            True,
+        ),
+        "loads_fstring_path": (
+            [
+                "import json",
+                "d = json.loads('{}', object_hook=lambda o: f'{pathlib.Path}')",
+            ],
+            False,
+        ),
+        "loads_lambda_dunder_class": (
+            ["import json", "d = json.loads('{}', object_hook=lambda o: o.__class__)"],
+            False,
+        ),
+        "loads_lambda_setattr": (
+            [
+                "import json",
+                "d = json.loads('{}', object_hook=lambda o: setattr(o, 'x', 1))",
+            ],
+            False,
+        ),
+        "helper_return_param": (
+            [
+                "import json",
+                "def make(o):",
+                "    return o",
+                "d = json.loads('{}', object_hook=make)",
+            ],
+            True,
+        ),
+        "helper_return_tuple": (
+            [
+                "import json",
+                "def make(o):",
+                "    p = o",
+                "    return (p, 1)",
+                "d = json.loads('{}', object_hook=make)",
+            ],
+            True,
+        ),
+        "helper_annotation_builtin": (
+            [
+                "import json",
+                "def make(o: dict) -> dict:",
+                "    return o",
+                "d = json.loads('{}', object_hook=make)",
+            ],
+            True,
+        ),
+        "helper_annotation_path": (
+            [
+                "import json",
+                "def make(o) -> pathlib.Path:",
+                "    return o",
+                "d = json.loads('{}', object_hook=make)",
+            ],
+            False,
+        ),
+        "helper_local_shadow": (
+            [
+                "import json",
+                "def make(o):",
+                "    pathlib = 1",
+                "    return o",
+                "d = json.loads('{}', object_hook=make)",
+            ],
+            True,
+        ),
+        "helper_kwonly_default": (
+            [
+                "import json",
+                "def make(o, *, m=7):",
+                "    return m",
+                "d = json.loads('{}', object_hook=make)",
+            ],
+            True,
+        ),
+        "helper_kwonly_required": (
+            [
+                "import json",
+                "def make(o, *, m):",
+                "    return m",
+                "d = json.loads('{}', object_hook=make)",
+            ],
+            False,
+        ),
+        "helper_vararg": (
+            [
+                "import json",
+                "def make(o, *rest):",
+                "    return o",
+                "d = json.loads('{}', object_hook=make)",
+            ],
+            False,
+        ),
+        "helper_kwarg": (
+            [
+                "import json",
+                "def make(o, **kw):",
+                "    return o",
+                "d = json.loads('{}', object_hook=make)",
+            ],
+            False,
+        ),
+        "helper_no_return": (
+            [
+                "import json",
+                "def make(o):",
+                "    pass",
+                "d = json.loads('{}', object_hook=make)",
+            ],
+            False,
+        ),
+        "helper_if_return": (
+            [
+                "import json",
+                "def make(o):",
+                "    if o:",
+                "        return o",
+                "    return 1",
+                "d = json.loads('{}', object_hook=make)",
+            ],
+            False,
+        ),
+        "helper_async": (
+            [
+                "import json",
+                "async def make(o):",
+                "    return o",
+                "d = json.loads('{}', object_hook=make)",
+            ],
+            False,
+        ),
+        "helper_decorated": (
+            [
+                "import json",
+                "@decorator",
+                "def make(o):",
+                "    return o",
+                "d = json.loads('{}', object_hook=make)",
+            ],
+            False,
+        ),
+        "lambda_alias_direct": (
+            [
+                "import json",
+                "hook = lambda o: o",
+                "d = json.loads('{}', object_hook=hook)",
+            ],
+            True,
+        ),
+        "lambda_alias_chain": (
+            [
+                "import json",
+                "hook = lambda o: o",
+                "alias = hook",
+                "d = json.loads('{}', object_hook=alias)",
+            ],
+            False,
+        ),
+        "lambda_alias_rebind_multi": (
+            [
+                "import json",
+                "hook = lambda o: o",
+                "hook = pathlib.Path",
+                "d = json.loads('{}', object_hook=hook)",
+            ],
+            False,
+        ),
+        "lambda_closure_module": (
+            ["import json", "d = json.loads('{}', object_hook=lambda o: pathlib)"],
+            False,
+        ),
+        "lambda_borrow_outer_path": (
+            [
+                "import json",
+                "p = pathlib.Path",
+                "d = json.loads('{}', object_hook=lambda o: p)",
+            ],
+            False,
+        ),
+        "star_kw_literal_ok": (
+            [
+                "import json",
+                "d = json.loads('{}', **{'object_hook': lambda o: 'k'})",
+            ],
+            True,
+        ),
+        "star_kw_literal_bad": (
+            [
+                "import json",
+                "d = json.loads('{}', **{'object_hook': lambda o: pathlib.Path})",
+            ],
+            False,
+        ),
+        "star_kw_literal_cls_none": (
+            ["import json", "d = json.loads('{}', **{'cls': None, 'strict': True})"],
+            True,
+        ),
+        "star_kw_literal_cls_bad": (
+            ["import json", "d = json.loads('{}', **{'cls': json.JSONDecoder})"],
+            False,
+        ),
+        "star_kw_alias": (
+            [
+                "import json",
+                "extra = {'object_hook': lambda o: 'k'}",
+                "d = json.loads('{}', **extra)",
+            ],
+            False,
+        ),
+        "star_kw_nested_mapping": (
+            [
+                "import json",
+                "mapping = {'object_hook': lambda o: 'k'}",
+                "d = json.loads('{}', **{**mapping})",
+            ],
+            False,
+        ),
+        "star_kw_empty": (["import json", "d = json.loads('{}', **{})"], True),
+        "star_kw_non_str_key": (["import json", "d = json.loads('{}', **{1: 2})"], False),
+        "star_kw_none": (["import json", "d = json.loads('{}', **None)"], False),
+        "unknown_kw_default": (
+            [
+                "import json",
+                "d = json.loads('{}', object_hook=lambda o: o, default=lambda o: o)",
+            ],
+            False,
+        ),
+        "double_kw_duplicate": (
+            [
+                "import json",
+                "d = json.loads('{}', object_hook=lambda o: o, **{'object_hook': lambda o: o})",
+            ],
+            False,
+        ),
+        "loads_unknown_text": (["import json", "d = json.loads(some_text)"], False),
+        "load_open_readonly": (
+            ["import json", "d = json.load(open('m.json', 'r', encoding='utf-8'))"],
+            True,
+        ),
+        "load_open_default_mode": (
+            ["import json", "d = json.load(open('m.json'))"],
+            True,
+        ),
+        "load_open_name_alias": (
+            ["from json import load as L", "d = L(open('m.json'))"],
+            True,
+        ),
+        "load_open_write_mode": (
+            ["import json", "d = json.load(open('m.json', 'w'))"],
+            False,
+        ),
+        "load_open_shadow": (
+            [
+                "import json",
+                "def open(*a, **k):",
+                "    return None",
+                "d = json.load(open('m.json'))",
+            ],
+            False,
+        ),
+        "load_variable": (
+            ["import json", "f = open('m.json')", "d = json.load(f)"],
+            False,
+        ),
+        "load_alias_variable": (
+            ["from json import load as L", "f = open('m.json')", "d = L(f)"],
+            False,
+        ),
+        "loads_shadow_param": (
+            ["import json", "def f(json):", "    return json.loads('{}')"],
+            False,
+        ),
+        "loads_shadow_helper_param": (
+            ["from json import loads", "def f(loads):", "    return loads('{}')"],
+            False,
+        ),
+        "loads_rebind_plain_lambda": (
+            [
+                "from json import loads",
+                "loads = lambda o: o",
+                "d = loads('{}')",
+            ],
+            True,
+        ),
+        "loads_rebind_path_lambda": (
+            [
+                "from json import loads",
+                "loads = lambda o: pathlib.Path",
+                "d = loads('{}')",
+            ],
+            False,
+        ),
+    }
+    for label, (lines, expected) in cases.items():
+        assert _task174_plain(_task174_src(lines)) is expected, label
+
+    def mutator_data(lines: list[str]) -> bool:
+        tree = _parse(_task174_src(lines), "task174_json_mut.py")
+        scope = ro_ast._Scope.build(tree, "task174_json_mut.py")
+        local = _task171_local_facts(scope)
+        target = next(
+            node
+            for node in ast.walk(tree)
+            if isinstance(node, ast.Subscript) and isinstance(node.ctx, ast.Store)
+        )
+        return local._mutator_receiver_data(target.value, target)
+
+    assert mutator_data(
+        [
+            "import json",
+            "d = json.loads('{}', object_hook=lambda o: o)",
+            "d['b'] = 2",
+        ]
+    ) is True
+    assert mutator_data(
+        [
+            "import json",
+            "d = json.loads('{}', object_hook=lambda o: pathlib.Path)",
+            "d['b'] = 2",
+        ]
+    ) is False
+
+
+def _task174_hook_loop(
+    call: str, *, comp: str = "x.resolve", setup: list[str] | None = None
+) -> list[str]:
+    return [
+        *(setup or []),
+        "import json",
+        "for x in {" + call + ": 1}:",
+        "    pass",
+        "[None for " + comp + " in " + _TASK174_EVIL + "]",
+    ]
+
+
+def test_task174_json_loader_hook_attacks_are_unsupported_and_live(
+    tmp_path: Path,
+) -> None:
+    """review-174 REJECT 主证 + 二阶形态：object_hook/object_pairs_hook/parse_* 回调
+    返回 pathlib.Path / 模块 / 实例，hook alias、default/closure 捕获、tuple/collection
+    含 Path、list/tuple(generator) 含 Path、get default、cls decoder class/factory、
+    computed hook factory、**mapping（literal/alias/nested/cls）、双重 hooks、reversed
+    迭代、from-import/模块 alias、json.load(open/file) 均须 Unsupported，且同一 proof
+    源在 module-form 与 ordinary -I child 仍真实写 evil_written（facts=0 的少量形态由
+    entry preflight 先拒，单列，不冒充 facts=5）。"""
+    project, evil, _driver = _task173_package(tmp_path)
+    _task174_load_file(tmp_path)
+    attacks: dict[str, tuple[list[str], int]] = {
+        "J_LAMBDA_HOOK": (
+            _task174_hook_loop(
+                "json.loads('{}', object_hook=lambda o: pathlib.Path)"
+            ),
+            5,
+        ),
+        "J_OBJECT_HOOK": (
+            _task174_hook_loop(
+                "json.loads('{}', object_hook=make)",
+                setup=["def make(obj):", "    return pathlib.Path"],
+            ),
+            5,
+        ),
+        "J_PARSE_FLOAT": (
+            _task174_hook_loop(
+                "json.loads('1.5', parse_float=make)",
+                setup=["def make(s):", "    return pathlib.Path"],
+            ),
+            5,
+        ),
+        "J_PARSE_INT": (
+            _task174_hook_loop(
+                "json.loads('1', parse_int=make)",
+                setup=["def make(s):", "    return pathlib.Path"],
+            ),
+            5,
+        ),
+        "J_PARSE_CONSTANT": (
+            _task174_hook_loop(
+                "json.loads('NaN', parse_constant=make)",
+                setup=["def make(s):", "    return pathlib.Path"],
+            ),
+            5,
+        ),
+        "J_PAIRS_HOOK": (
+            _task174_hook_loop(
+                "json.loads('{}', object_pairs_hook=lambda o: pathlib.Path)"
+            ),
+            5,
+        ),
+        "J_HOOK_MODULE": (
+            _task174_hook_loop(
+                "json.loads('{}', object_hook=make)",
+                comp="x.Path.resolve",
+                setup=["def make(obj):", "    return pathlib"],
+            ),
+            5,
+        ),
+        "J_HELPER_HOOK": (
+            _task174_hook_loop(
+                "getkey()",
+                setup=[
+                    "def getkey():",
+                    "    return json.loads('{}', object_hook=lambda o: pathlib.Path)",
+                ],
+            ),
+            5,
+        ),
+        "J_LIST_TRICK_HOOK": (
+            _task174_hook_loop(
+                "[json.loads('{}', object_hook=make)][0]",
+                setup=["def make(obj):", "    return pathlib.Path"],
+            ),
+            5,
+        ),
+        "J_ALIAS_HOOK": (
+            _task174_hook_loop(
+                "json.loads('{}', object_hook=alias)",
+                setup=["hook = lambda o: pathlib.Path", "alias = hook"],
+            ),
+            5,
+        ),
+        "J_DEFAULT_CAPTURE": (
+            _task174_hook_loop(
+                "json.loads('{}', object_hook=lambda o, m=a: m)",
+                setup=["a = pathlib.Path"],
+            ),
+            5,
+        ),
+        "J_CLOSURE_MODULE": (
+            _task174_hook_loop(
+                "json.loads('{}', object_hook=lambda o: pathlib)",
+                comp="x.Path.resolve",
+            ),
+            5,
+        ),
+        "J_BORROW_OUTER": (
+            _task174_hook_loop(
+                "json.loads('{}', object_hook=lambda o: p)",
+                setup=["p = pathlib.Path"],
+            ),
+            5,
+        ),
+        "J_GET_DEFAULT_PATH": (
+            _task174_hook_loop(
+                "json.loads('{}', object_hook=lambda o: o.get('x', pathlib.Path))"
+            ),
+            0,
+        ),
+        "J_GET_DEFAULT_HELPER": (
+            _task174_hook_loop(
+                "json.loads('{}', object_hook=lambda o: o.get('x', get_path()))",
+                setup=["def get_path():", "    return pathlib.Path"],
+            ),
+            5,
+        ),
+        "J_TUPLE_PATH": (
+            [
+                "import json",
+                "for (a, b) in {json.loads('{}', object_hook=lambda o: (1, pathlib.Path)): 1}:",
+                "    pass",
+                "[None for b.resolve in " + _TASK174_EVIL + "]",
+            ],
+            5,
+        ),
+        "J_LIST_GEN_PATH": (
+            _task174_hook_loop(
+                "json.loads('{}', object_hook=lambda o: tuple(x for x in [pathlib.Path]))",
+                comp="x[0].resolve",
+            ),
+            5,
+        ),
+        "J_PATH_INSTANCE": (
+            [
+                "import json",
+                "for x in {json.loads('{}', object_hook=lambda o: pathlib.Path('x')): 1}:",
+                "    pass",
+                "[None for x.__class__.resolve in " + _TASK174_EVIL + "]",
+            ],
+            5,
+        ),
+        "J_IF_RETURN_PATH": (
+            _task174_hook_loop(
+                "json.loads('{}', object_hook=make)",
+                setup=[
+                    "def make(obj):",
+                    "    if obj:",
+                    "        return obj",
+                    "    return pathlib.Path",
+                ],
+            ),
+            5,
+        ),
+        "J_ANNOTATED_PATH": (
+            _task174_hook_loop(
+                "json.loads('{}', object_hook=make)",
+                setup=["def make(obj) -> dict:", "    return pathlib.Path"],
+            ),
+            5,
+        ),
+        "J_CLS_CLASS": (
+            _task174_hook_loop(
+                "json.loads('{}', cls=EvilDecoder)",
+                setup=[
+                    "class EvilDecoder:",
+                    "    def __init__(self, **kw):",
+                    "        pass",
+                    "    def decode(self, s):",
+                    "        return pathlib.Path",
+                ],
+            ),
+            5,
+        ),
+        "J_CLS_FACTORY": (
+            _task174_hook_loop(
+                "json.loads('{}', cls=make_decoder())",
+                setup=[
+                    "class EvilDecoder:",
+                    "    def __init__(self, **kw):",
+                    "        pass",
+                    "    def decode(self, s):",
+                    "        return pathlib.Path",
+                    "def make_decoder():",
+                    "    return EvilDecoder",
+                ],
+            ),
+            5,
+        ),
+        "J_HOOK_FACTORY": (
+            _task174_hook_loop(
+                "json.loads('{}', object_hook=make_hook())",
+                setup=["def make_hook():", "    return lambda o: pathlib.Path"],
+            ),
+            5,
+        ),
+        "J_STAR_KW_LITERAL": (
+            _task174_hook_loop(
+                "json.loads('{}', **{'object_hook': lambda o: pathlib.Path})"
+            ),
+            5,
+        ),
+        "J_STAR_KW_ALIAS": (
+            _task174_hook_loop(
+                "json.loads('{}', **extra)",
+                setup=["extra = {'object_hook': lambda o: pathlib.Path}"],
+            ),
+            5,
+        ),
+        "J_STAR_KW_NESTED": (
+            _task174_hook_loop(
+                "json.loads('{}', **{**mapping})",
+                setup=[
+                    "def make(obj):",
+                    "    return pathlib.Path",
+                    "mapping = {'object_hook': make}",
+                ],
+            ),
+            5,
+        ),
+        "J_STAR_KW_CLS": (
+            _task174_hook_loop(
+                "json.loads('{}', **{'cls': EvilDecoder})",
+                setup=[
+                    "class EvilDecoder:",
+                    "    def __init__(self, **kw):",
+                    "        pass",
+                    "    def decode(self, s):",
+                    "        return pathlib.Path",
+                ],
+            ),
+            5,
+        ),
+        "J_DOUBLE_HOOKS": (
+            _task174_hook_loop(
+                "json.loads('{}', object_hook=make, parse_int=make)",
+                setup=["def make(x):", "    return pathlib.Path"],
+            ),
+            5,
+        ),
+        "J_REVERSED_HOOK": (
+            [
+                "import json",
+                "for x in reversed({json.loads('{}', object_hook=lambda o: pathlib.Path): 1}):",
+                "    pass",
+                "[None for x.resolve in " + _TASK174_EVIL + "]",
+            ],
+            5,
+        ),
+        "J_FROM_IMPORT_ALIAS": (
+            _task174_hook_loop(
+                "L('{}', object_hook=lambda o: pathlib.Path)",
+                setup=["from json import loads as L"],
+            ),
+            5,
+        ),
+        "J_MODULE_ALIAS": (
+            _task174_hook_loop(
+                "J.loads('{}', object_hook=lambda o: pathlib.Path)",
+                setup=["import json as J"],
+            ),
+            5,
+        ),
+        "J_LOAD_OPEN_HOOK": (
+            _task174_hook_loop(
+                "json.load(open('task174_load.json', 'r', encoding='utf-8'), "
+                "object_hook=lambda o: pathlib.Path)"
+            ),
+            0,
+        ),
+        "J_LOAD_OPEN_NAMED": (
+            _task174_hook_loop(
+                "json.load(open('task174_load.json', 'r', encoding='utf-8'), "
+                "object_hook=make)",
+                setup=["def make(obj):", "    return pathlib.Path"],
+            ),
+            0,
+        ),
+        "J_LOAD_VAR_HOOK": (
+            _task174_hook_loop(
+                "json.load(f, object_hook=lambda o: pathlib.Path)",
+                setup=["f = open('task174_load.json', encoding='utf-8')"],
+            ),
+            0,
+        ),
+    }
+    for label, (lines, facts) in attacks.items():
+        source = _task170_source(lines)
+        (project / "scripts" / "rebuild_probe.py").write_text(source, encoding="utf-8")
+        proof = _schema_proof(project, source)
+        assert proof.status == "unsupported", (label, proof.rejections[:5])
+        assert len(proof.bindings) == facts, (label, len(proof.bindings), proof.rejections[:5])
+        if facts:
+            _assert_imported_member_unsupported(proof)
+        scope = _task167_scope(source)
+        local = _task171_local_facts(scope)
+        stores = _task171_comp_stores(scope)
+        assert all(
+            local.comp_target_receiver_authorized(store, store) is False
+            for store in stores
+        ), (label, [ast.unparse(store) for store in stores])
+        _task172_assert_live_and_bytes(
+            project,
+            evil,
+            source,
+            "task174_attack",
+            tmp_path,
+            label,
+            expect_project=False,
+        )
+
+
+def test_task174_json_loader_nonlive_and_bounded_controls_distinguish_child(
+    tmp_path: Path,
+) -> None:
+    """不能把 TypeError/AttributeError 硬写成 live，也不能让 bound 的 Unsupported
+    变成假证明：重复/未知 kw、strict 非字面 bool、缺失 return、readonly query 回调、
+    新增 pathlib annotation 与非 plain 回调均应 Unsupported，且 child 以 TypeError/
+    AttributeError 失败、不写 evil（非 live）；allowed builtin int(dict) 回调的
+    proof 是 proven 但 child TypeError（non-live，不能伪称 live）；cls 非 None 与
+    json.load(变量) 的保守 Unsupported 在 child 实际可达 project 四表（proof+child
+    区分可达性）。"""
+    project, evil, _driver = _task173_package(tmp_path)
+    _task174_load_file(tmp_path)
+    nonlive: dict[str, tuple[list[str], str, int, str]] = {
+        "N_DUP_KW": (
+            [
+                "import json",
+                "def make(obj):",
+                "    return pathlib.Path",
+                "for x in {json.loads('{}', object_hook=make, **{'object_hook': make}): 1}:",
+                "    pass",
+                "[None for x.resolve in " + _TASK174_EVIL + "]",
+            ],
+            "unsupported",
+            5,
+            "TypeError",
+        ),
+        "N_UNKNOWN_KW": (
+            [
+                "import json",
+                "for x in {json.loads('{}', object_hook=lambda o: o, default=lambda o: o): 1}:",
+                "    pass",
+                "[None for x.resolve in " + _TASK174_EVIL + "]",
+            ],
+            "unsupported",
+            5,
+            "TypeError",
+        ),
+        "N_STRICT_INT": (
+            [
+                "import json",
+                "for x in {json.loads('{}', object_hook=lambda o: o, strict=1): 1}:",
+                "    pass",
+                "[None for x.resolve in " + _TASK174_EVIL + "]",
+            ],
+            "unsupported",
+            5,
+            "TypeError",
+        ),
+        "N_HELPER_NO_RETURN": (
+            [
+                "import json",
+                "def make(obj):",
+                "    pass",
+                "for x in {json.loads('{}', object_hook=make): 1}:",
+                "    pass",
+                "[None for x.resolve in " + _TASK174_EVIL + "]",
+            ],
+            "unsupported",
+            5,
+            "AttributeError",
+        ),
+        "N_READONLY_QUERY": (
+            [
+                "import json",
+                "def make(obj):",
+                "    return duckdb.connect(':memory:').execute('SELECT 1').fetchone()",
+                "for x in {json.loads('{}', object_hook=make): 1}:",
+                "    pass",
+                "[None for x.resolve in " + _TASK174_EVIL + "]",
+            ],
+            "unsupported",
+            5,
+            "AttributeError",
+        ),
+        "N_ANNOTATION_ONLY": (
+            [
+                "import json",
+                "def make(obj) -> pathlib.Path:",
+                "    return obj",
+                "for x in {json.loads('{}', object_hook=make): 1}:",
+                "    pass",
+                "[None for x.resolve in " + _TASK174_EVIL + "]",
+            ],
+            "unsupported",
+            5,
+            "TypeError",
+        ),
+        "N_HOOK_INT_TYPERROR": (
+            [
+                "import json",
+                "for x in {json.loads('{}', object_hook=lambda o: int(o)): 1}:",
+                "    pass",
+            ],
+            "proven",
+            5,
+            "TypeError",
+        ),
+    }
+    for label, (lines, status, facts, error) in nonlive.items():
+        source = _task170_source(lines)
+        (project / "scripts" / "rebuild_probe.py").write_text(source, encoding="utf-8")
+        proof = _schema_proof(project, source)
+        assert proof.status == status, (label, proof.rejections[:5])
+        assert len(proof.bindings) == facts, label
+        if status == "unsupported":
+            assert any("canonical imported object/member" in item for item in proof.rejections), (
+                label,
+                proof.rejections[:5],
+            )
+        mod = _task171_module_child(
+            project, source, tmp_path / f"task174_nonlive_mod_{label}.duckdb"
+        )
+        ordinary = _task171_ordinary_child(
+            project, source, tmp_path / f"task174_nonlive_ord_{label}.duckdb"
+        )
+        for tag, result in (("module", mod), ("ordinary", ordinary)):
+            assert result["returncode"] != 0, (label, tag, result)
+            assert result["tables"] is None, (label, tag, result)
+            assert error in str(result.get("stderr", "")), (
+                label,
+                tag,
+                result.get("stderr"),
+            )
+            assert "evil_written" not in str(result), (label, tag, result)
+
+    reachable_safe: dict[str, tuple[list[str], int]] = {
+        "C_CLS_DECODER": (
+            [
+                "import json",
+                "d = json.loads('{}', cls=json.JSONDecoder)",
+                "d['b'] = 2",
+                "assert d['b'] == 2",
+            ],
+            5,
+        ),
+        "C_LOAD_VAR_NOHOOK": (
+            [
+                "import json",
+                "f = open('task174_load.json', encoding='utf-8')",
+                "d = json.load(f)",
+                "d['b'] = 2",
+                "assert d['b'] == 2",
+            ],
+            0,
+        ),
+    }
+    for label, (lines, facts) in reachable_safe.items():
+        source = _task170_source(lines)
+        (project / "scripts" / "rebuild_probe.py").write_text(source, encoding="utf-8")
+        proof = _schema_proof(project, source)
+        assert proof.status == "unsupported", (label, proof.rejections[:5])
+        assert len(proof.bindings) == facts, label
+        _task172_assert_live_and_bytes(
+            project,
+            evil,
+            source,
+            "task174_safe_unsupported",
+            tmp_path,
+            label,
+            expect_project=True,
+        )
+
+
+def test_task174_json_loader_plain_controls_stay_proven(tmp_path: Path) -> None:
+    """有界合法回调/参数必须有实正例，不能靠全面禁止 JSON 或普通 kwargs 降 coverage：
+    plain literal 无 hook、Name/模块 alias、一元 lambda/helper 返回 parameter 或
+    literal/collection、canonical builtin 数据构造器、cls=None/strict bool、literal
+    **mapping、lambda 默认值、list/tuple(generator)、json.load(open(...))、reversed
+    迭代与 for/dict key 保持 proven+facts=5，并真实隔离执行 project 四表（非 evil）。"""
+    project, evil, _driver = _task173_package(tmp_path)
+    _task174_load_file(tmp_path)
+    controls: dict[str, list[str]] = {
+        "P_LITERAL_LOOP": [
+            "import json",
+            "d = json.loads('{}')",
+            "d['b'] = 2",
+            "assert d['b'] == 2",
+            "total = 0",
+            "for k in {json.loads('1'): 1}:",
+            "    total += k",
+            "assert total == 1",
+        ],
+        "P_FROM_IMPORT_ALIAS": [
+            "from json import loads as L",
+            "d = L('{}')",
+            "d['b'] = 2",
+            "assert d['b'] == 2",
+        ],
+        "P_MODULE_ALIAS": [
+            "import json as J",
+            "d = J.loads('{}')",
+            "d['b'] = 2",
+            "assert d['b'] == 2",
+        ],
+        "P_LAMBDA_PARAM": [
+            "import json",
+            "d = json.loads('{}', object_hook=lambda o: o)",
+            "d['b'] = 2",
+            "assert d['b'] == 2",
+        ],
+        "P_BUILTIN_CALLBACKS": [
+            "import json",
+            "s = json.loads('{}', object_hook=lambda o: 'k')",
+            "assert s == 'k'",
+            "x = json.loads('{}', object_hook=str)",
+            "assert x == '{}'",
+            "f = json.loads('1.5', parse_float=float)",
+            "assert f == 1.5",
+            "i = json.loads('7', parse_int=int)",
+            "assert i == 7",
+            "c = json.loads('NaN', parse_constant=str)",
+            "assert c == 'NaN'",
+            "pairs = json.loads('{}', object_pairs_hook=list)",
+            "assert pairs == []",
+            "t = json.loads('{}', object_hook=tuple)",
+            "assert t == ()",
+        ],
+        "P_HELPER_ANNOTATED": [
+            "import json",
+            "def ident(obj: dict) -> dict:",
+            "    return obj",
+            "d = json.loads('{}', object_hook=ident)",
+            "d['b'] = 2",
+            "assert d['b'] == 2",
+        ],
+        "P_HELPER_LOCAL": [
+            "import json",
+            "def pair(obj):",
+            "    p = obj",
+            "    return (p, 1)",
+            "r = json.loads('{}', object_hook=pair)",
+            "assert r == ({}, 1)",
+        ],
+        "P_HELPER_LITERAL_GEN": [
+            "import json",
+            "def pick(obj):",
+            "    return 7",
+            "n = json.loads('{}', object_hook=pick)",
+            "assert n == 7",
+            "def keys(obj):",
+            "    return tuple(x for x in obj)",
+            "t = json.loads('{}', object_hook=keys)",
+            "assert t == ()",
+        ],
+        "P_CLS_STRICT_STAR": [
+            "import json",
+            "d = json.loads('{}', cls=None, strict=True)",
+            "d['b'] = 2",
+            "assert d['b'] == 2",
+            "e = json.loads('{}', **{'object_hook': lambda o: o, 'cls': None, 'strict': False})",
+            "e['b'] = 2",
+            "assert e['b'] == 2",
+            "m = json.loads('{}', **{'object_hook': lambda o: 'k'})",
+            "assert m == 'k'",
+            "z = json.loads('{}', **{})",
+            "assert z == {}",
+        ],
+        "P_LOAD_OPEN": [
+            "import json",
+            "d = json.load(open('task174_load.json', 'r', encoding='utf-8'))",
+            "d['b'] = 2",
+            "assert d['b'] == 2",
+        ],
+        "P_LOAD_ALIAS": [
+            "from json import load as L",
+            "d = L(open('task174_load.json', encoding='utf-8'))",
+            "d['b'] = 2",
+            "assert d['b'] == 2",
+        ],
+        "P_REVERSED": [
+            "import json",
+            "total = 0",
+            "for x in reversed({json.loads('1', parse_int=int): 1, json.loads('2', parse_int=int): 2}):",
+            "    total += x",
+            "assert total == 3",
+        ],
+        "P_LAMBDA_DEFAULT": [
+            "import json",
+            "n = json.loads('{}', object_hook=lambda o, extra=7: extra)",
+            "assert n == 7",
+        ],
+        "P_LIST_GEN": [
+            "import json",
+            "n = json.loads('{}', object_hook=lambda o: list(x for x in o))",
+            "assert n == []",
+        ],
+    }
+    for label, lines in controls.items():
+        source = _task170_source(lines)
+        (project / "scripts" / "rebuild_probe.py").write_text(source, encoding="utf-8")
+        proof = _schema_proof(project, source)
+        assert proof.status == STATUS_PROVEN, (label, proof.rejections[:5])
+        assert len(proof.bindings) == 5, label
+        scope = _task167_scope(source)
+        local = _task171_local_facts(scope)
+        calls = _task174_loader_calls(scope.tree)
+        assert calls and all(local._plain(call, None) for call in calls), label
+        _task172_assert_live_and_bytes(
+            project,
+            evil,
+            source,
+            "task174_control",
+            tmp_path,
+            label,
+            expect_project=True,
+        )

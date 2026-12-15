@@ -2596,6 +2596,661 @@ def _provenance_helper_plain(
     )
 
 
+# --------------------------------------------------------------------------- #
+# task-174 回修：json.loads/json.load 的有界来源证明（共享 helper）
+#   - loader identity 仍来自 canonical json import event；Name alias 与
+#     Attribute (json.loads/load) 共用同一规则，env 里被形参/局部遮蔽的 loader 名
+#     不借用外层 import；
+#   - 位置参数必须有来源证据：loads 的 JSON 文本是 strict plain data；load 的文件
+#     对象只接受 canonical 未被遮蔽的 open(<plain>, mode=只读...)，任意 file-like/
+#     变量/底层来源都不无条件 plain；
+#   - 关键字只允许已证明的 hooks / cls=None / strict 字面 bool/None；**mapping 仅
+#     literal string-key/value dict 且逐项满足同一规则；未知/重复/别名/None mapping
+#     一律拒绝；
+#   - hooks：literal None 等价默认；一元 lambda / 本地 helper 的 return 在参数=JSON
+#     基础数据/容器的 env 下全部 strict plain（显式 Return、无 mutator/控制流、深度
+#     有界）；canonical builtin 数据构造器按真实 builtin identity；pathlib/模块/
+#     imported class/unknown alias/factory call 一律 bounded Unsupported。
+# --------------------------------------------------------------------------- #
+_JSON_LOADER_KINDS = frozenset({"loads", "load"})
+_JSON_HOOK_KEYWORDS = frozenset(
+    {"object_hook", "object_pairs_hook", "parse_float", "parse_int", "parse_constant"}
+)
+_JSON_ACCEPTED_KEYWORDS = _JSON_HOOK_KEYWORDS | {"cls", "strict"}
+_JSON_CALLBACK_BUILTINS = _COPY_CONSTRUCTOR_NAMES | frozenset(
+    {"str", "int", "float", "sorted", "len", "sum", "max", "min", "abs", "round"}
+)
+_JSON_ITERATOR_BUILTINS = frozenset({"reversed", "enumerate", "zip", "range"})
+_JSON_ANNOTATION_BUILTINS = frozenset(
+    {
+        "object",
+        "dict",
+        "list",
+        "tuple",
+        "set",
+        "frozenset",
+        "str",
+        "int",
+        "float",
+        "bool",
+        "bytes",
+        "bytearray",
+    }
+)
+_JSON_OPEN_KEYWORDS = frozenset(
+    {"mode", "buffering", "encoding", "errors", "newline", "closefd"}
+)
+_JSON_READONLY_MODE_CHARS = frozenset({"r", "b", "t"})
+
+
+def _json_callback_param_expr() -> ast.expr:
+    """回调实参是 JSON 语法产出的基础数据/容器；用 plain 容器字面量作静态占位。"""
+    return ast.Tuple(elts=[], ctx=ast.Load())
+
+
+def _json_loader_call_kind(
+    ctx: _ProvenanceContext,
+    func: ast.expr,
+    env: dict[str, ast.expr | None] | None,
+) -> str | None:
+    """调用点是否 canonical json.loads/json.load（Name alias 或 json.<attr>）。"""
+    if isinstance(func, ast.Name):
+        if env is not None and func.id in env:
+            return None
+        if func.id not in ctx.json_loaders:
+            return None
+        entry = ctx.imports.get(func.id)
+        if entry is None or entry.module != "json" or entry.name not in _JSON_LOADER_KINDS:
+            return None
+        return entry.name
+    if isinstance(func, ast.Attribute):
+        if func.attr not in _JSON_LOADER_KINDS:
+            return None
+        if not isinstance(func.value, ast.Name):
+            return None
+        if env is not None and func.value.id in env:
+            return None
+        if func.value.id not in ctx.json_modules:
+            return None
+        entry = ctx.imports.get(func.value.id)
+        if entry is None or entry.module != "json" or entry.name is not None:
+            return None
+        return func.attr
+    return None
+
+
+def _json_readonly_mode_plain(expr: ast.expr) -> bool:
+    """open 的 mode 只允许只读字面量（r/rb/rt 级），写/追加/更新模式拒绝。"""
+    return (
+        isinstance(expr, ast.Constant)
+        and isinstance(expr.value, str)
+        and bool(expr.value)
+        and set(expr.value) <= _JSON_READONLY_MODE_CHARS
+        and "r" in expr.value
+    )
+
+
+def _json_load_source_plain(
+    expr: ast.expr,
+    ctx: _ProvenanceContext,
+    env: dict[str, ast.expr | None] | None,
+    depth: int,
+) -> bool:
+    """json.load 的文件对象来源：只接受 canonical open(<plain>, 只读模式)。"""
+    if not (
+        isinstance(expr, ast.Call)
+        and isinstance(expr.func, ast.Name)
+        and expr.func.id == "open"
+    ):
+        return False
+    if env is not None and "open" in env:
+        return False
+    if not _provenance_builtin_canonical(ctx, "open", expr):
+        return False
+    if any(isinstance(argument, ast.Starred) for argument in expr.args):
+        return False
+    if not 1 <= len(expr.args) <= 3:
+        return False
+    if not _json_callback_return_plain(expr.args[0], ctx, env, depth + 1):
+        return False
+    mode_positional = False
+    if len(expr.args) >= 2:
+        if not _json_readonly_mode_plain(expr.args[1]):
+            return False
+        mode_positional = True
+    if len(expr.args) >= 3:
+        buffering = expr.args[2]
+        if not (
+            isinstance(buffering, ast.Constant)
+            and (buffering.value is None or type(buffering.value) is int)
+        ):
+            return False
+    seen = {"mode"} if mode_positional else set()
+    for keyword in expr.keywords:
+        if keyword.arg is None or keyword.arg not in _JSON_OPEN_KEYWORDS:
+            return False
+        if keyword.arg in seen:
+            return False
+        seen.add(keyword.arg)
+        if keyword.arg == "mode":
+            if not _json_readonly_mode_plain(keyword.value):
+                return False
+        elif keyword.arg in {"buffering", "closefd"}:
+            value = keyword.value
+            if not (
+                isinstance(value, ast.Constant)
+                and (
+                    value.value is None
+                    or type(value.value) is int
+                    or type(value.value) is bool
+                )
+            ):
+                return False
+        elif not _json_callback_return_plain(keyword.value, ctx, env, depth + 1):
+            return False
+    return True
+
+
+def _json_annotation_ok(annotation: ast.expr | None, ctx: _ProvenanceContext) -> bool:
+    """helper 注解不能引入 pathlib/外部 class/call；只允许 plain/builtin 类型形状。"""
+    if annotation is None:
+        return True
+    if isinstance(annotation, ast.Constant):
+        return annotation.value is None or isinstance(annotation.value, str)
+    if isinstance(annotation, ast.Name):
+        return annotation.id in _JSON_ANNOTATION_BUILTINS and _provenance_builtin_canonical(
+            ctx, annotation.id, annotation
+        )
+    if isinstance(annotation, ast.Subscript):
+        if not _json_annotation_ok(annotation.value, ctx):
+            return False
+        limit = annotation.slice
+        if isinstance(limit, ast.Tuple):
+            return all(_json_annotation_ok(item, ctx) for item in limit.elts)
+        return _json_annotation_ok(limit, ctx)
+    return False
+
+
+def _json_callback_bind_args(
+    args: ast.arguments,
+    ctx: _ProvenanceContext,
+    outer_env: dict[str, ast.expr | None] | None,
+    depth: int,
+) -> dict[str, ast.expr | None] | None:
+    """把 JSON 回调实参（1 个位置实参 = JSON 基础数据/容器）绑定到参数 env。
+
+    json 只会以 1 个位置实参调用 hook；需要更多必填实参/vararg/kwarg/无默认
+    kwonly 的形状不猜测，返回 None（bounded Unsupported）。默认值在定义作用域
+    （outer_env）下严格判 plain；首参即使有默认值也由 JSON 实参覆盖。"""
+    if args.vararg is not None or args.kwarg is not None:
+        return None
+    positional = list(args.posonlyargs) + list(args.args)
+    if len(positional) < 1:
+        return None
+    defaults = list(args.defaults)
+    n_pos = len(positional)
+    n_def = len(defaults)
+    if n_def > n_pos or n_def < n_pos - 1:
+        return None
+    if any(
+        not _json_callback_return_plain(default_expr, ctx, outer_env, depth + 1)
+        for default_expr in defaults
+    ):
+        return None
+    for default_expr in args.kw_defaults:
+        if default_expr is None:
+            return None
+        if not _json_callback_return_plain(default_expr, ctx, outer_env, depth + 1):
+            return None
+    env: dict[str, ast.expr | None] = dict(outer_env) if outer_env is not None else {}
+    env[positional[0].arg] = _json_callback_param_expr()
+    first_default = n_pos - n_def
+    for index in range(1, n_pos):
+        env[positional[index].arg] = defaults[index - first_default]
+    for argument, default_expr in zip(args.kwonlyargs, args.kw_defaults, strict=True):
+        if default_expr is None:
+            return None
+        env[argument.arg] = default_expr
+    return env
+
+
+def _json_helper_body_plain(
+    helper: ast.FunctionDef,
+    params_env: dict[str, ast.expr | None],
+    ctx: _ProvenanceContext,
+    depth: int,
+) -> bool:
+    """本地 helper 回调体的 bounded 求值：只允许 return/简单 Name 赋值/docstring。
+
+    控制流/属性或下标写/嵌套调用链/缺失 return 一律 Unsupported；所有显式 return
+    与赋值 RHS 都必须在同一 params+local env 下 strict plain。"""
+    if depth > 6:
+        return False
+    assignments: dict[str, list[ast.expr]] = {}
+    returns: list[ast.expr] = []
+    for statement in helper.body:
+        if isinstance(statement, ast.Return):
+            if statement.value is None:
+                return False
+            returns.append(statement.value)
+        elif isinstance(statement, ast.Pass):
+            continue
+        elif isinstance(statement, ast.Expr):
+            if not (
+                isinstance(statement.value, ast.Constant)
+                and isinstance(statement.value.value, str)
+            ):
+                return False
+        elif isinstance(statement, (ast.Assign, ast.AnnAssign)):
+            targets = (
+                list(statement.targets)
+                if isinstance(statement, ast.Assign)
+                else [statement.target]
+            )
+            if not targets or any(not isinstance(target, ast.Name) for target in targets):
+                return False
+            if isinstance(statement, ast.AnnAssign):
+                if statement.value is None:
+                    return False
+                if not _json_annotation_ok(statement.annotation, ctx):
+                    return False
+            assert statement.value is not None
+            for target in targets:
+                assignments.setdefault(target.id, []).append(statement.value)
+        else:
+            return False
+    if not returns:
+        return False
+    env = dict(params_env)
+    for name, values in assignments.items():
+        env[name] = values[0] if len(values) == 1 else None
+    for values in assignments.values():
+        for value in values:
+            if not _json_callback_return_plain(value, ctx, env, depth + 1):
+                return False
+    return all(
+        _json_callback_return_plain(value, ctx, env, depth + 1) for value in returns
+    )
+
+
+def _json_callback_function_plain(
+    helper: ast.FunctionDef | ast.AsyncFunctionDef,
+    ctx: _ProvenanceContext,
+    outer_env: dict[str, ast.expr | None] | None,
+    depth: int,
+) -> bool:
+    if depth > 6:
+        return False
+    if not isinstance(helper, ast.FunctionDef) or isinstance(helper, ast.AsyncFunctionDef):
+        return False
+    if helper.decorator_list or getattr(helper, "type_params", ()):
+        return False
+    args = helper.args
+    if args.vararg is not None or args.kwarg is not None:
+        return False
+    parameters = list(args.posonlyargs) + list(args.args) + list(args.kwonlyargs)
+    if any(
+        argument.annotation is not None
+        and not _json_annotation_ok(argument.annotation, ctx)
+        for argument in parameters
+    ):
+        return False
+    if helper.returns is not None and not _json_annotation_ok(helper.returns, ctx):
+        return False
+    env = _json_callback_bind_args(args, ctx, outer_env, depth + 1)
+    if env is None:
+        return False
+    return _json_helper_body_plain(helper, env, ctx, depth + 1)
+
+
+def _json_lambda_plain(
+    node: ast.Lambda,
+    ctx: _ProvenanceContext,
+    outer_env: dict[str, ast.expr | None] | None,
+    depth: int,
+) -> bool:
+    if depth > 6:
+        return False
+    env = _json_callback_bind_args(node.args, ctx, outer_env, depth + 1)
+    if env is None:
+        return False
+    return _json_callback_return_plain(node.body, ctx, env, depth + 1)
+
+
+def _json_callback_name_plain(
+    expr: ast.Name,
+    ctx: _ProvenanceContext,
+    env: dict[str, ast.expr | None] | None,
+    depth: int,
+) -> bool:
+    """回调 Name 的真实 lexical binding：单一 def/lambda alias 或 canonical builtin。
+
+    env 遮蔽/imported class/module/rebind 多来源/条件绑定/Name alias 链都 fail close。"""
+    if depth > 6:
+        return False
+    name = expr.id
+    if env is not None and name in env:
+        return False
+    facts = ctx.builtin_identity
+    if facts is None:
+        return False
+    inventory = facts.inventory
+    scope_id = facts._lexical_scope_id(expr)
+    kind, event = inventory._lookup_name(scope_id, name)
+    if kind == "unbound":
+        return name in _JSON_CALLBACK_BUILTINS and _provenance_builtin_canonical(
+            ctx, name, expr
+        )
+    if kind not in {"module", "local"} or event is None:
+        return False
+    if event.conditional or event.unproven:
+        return False
+    events = inventory.bindings(name, event.scope_id)
+    if len(events) != 1:
+        return False
+    if event.kind == "def":
+        if isinstance(event.node, ast.AsyncFunctionDef):
+            return False
+        helper = ctx.helpers.get(name)
+        if helper is None or helper is not event.node:
+            return False
+        return _json_callback_function_plain(helper, ctx, env, depth)
+    if event.kind in {"assign", "ann_assign"} and isinstance(event.value_node, ast.Lambda):
+        return _json_lambda_plain(event.value_node, ctx, env, depth)
+    return False
+
+
+def _json_callback_plain(
+    expr: ast.expr | None,
+    ctx: _ProvenanceContext,
+    env: dict[str, ast.expr | None] | None,
+    depth: int,
+) -> bool:
+    if expr is None or depth > 6:
+        return False
+    if isinstance(expr, ast.Constant):
+        return expr.value is None
+    if isinstance(expr, ast.Lambda):
+        return _json_lambda_plain(expr, ctx, env, depth)
+    if isinstance(expr, ast.Name):
+        return _json_callback_name_plain(expr, ctx, env, depth)
+    return False
+
+
+def _json_fstring_plain(
+    expr: ast.JoinedStr,
+    ctx: _ProvenanceContext,
+    env: dict[str, ast.expr | None] | None,
+    depth: int,
+) -> bool:
+    if depth > 6:
+        return False
+    for part in expr.values:
+        if isinstance(part, ast.Constant):
+            if not isinstance(part.value, str):
+                return False
+            continue
+        if isinstance(part, ast.FormattedValue):
+            if part.value is None or not _json_callback_return_plain(
+                part.value, ctx, env, depth + 1
+            ):
+                return False
+            spec = part.format_spec
+            if spec is not None and (
+                not isinstance(spec, ast.JoinedStr)
+                or not _json_fstring_plain(spec, ctx, env, depth + 1)
+            ):
+                return False
+            continue
+        return False
+    return True
+
+
+def _json_callback_return_plain(
+    expr: ast.expr | None,
+    ctx: _ProvenanceContext,
+    env: dict[str, ast.expr | None] | None,
+    depth: int,
+    *,
+    allow_generator: bool = False,
+) -> bool:
+    """回调 return 的 strict plain data 证明。
+
+    只接受 JSON 数据形状：常量/plain Name/容器/下标/算术/比较/条件/comp/f-string、
+    canonical 数据构造器及 json loader 自身、plain data 上的方法调用（实参也必须
+    strict plain）。本地 helper/lambda/class/factory/iter 返回/属性 receiver 链一律
+    fail close；GeneratorExp 仅在 list/tuple/set/dict/sorted 等直接实参位置允许。"""
+    if expr is None or depth > 6:
+        return False
+    if isinstance(expr, ast.Constant):
+        return True
+    if isinstance(expr, ast.JoinedStr):
+        return _json_fstring_plain(expr, ctx, env, depth)
+    if isinstance(expr, ast.Name):
+        if env is not None and expr.id in env:
+            actual = env[expr.id]
+            if actual is None:
+                return False
+            return _json_callback_return_plain(actual, ctx, env, depth + 1)
+        if expr.id in ctx.identity_paths or expr.id in ctx.identity_names:
+            return False
+        if _provenance_name_binding_unproven(ctx, expr, env, depth):
+            return False
+        if expr.id in ctx.plain_paths:
+            return True
+        return expr.id in ctx.consts
+    if isinstance(expr, ast.Attribute):
+        path = _identity_path(expr)
+        if path is None or path not in ctx.plain_paths:
+            return False
+        root = _provenance_root_name(expr)
+        return not (
+            root is not None
+            and _provenance_name_binding_unproven(ctx, root, env, depth)
+        )
+    if isinstance(expr, ast.Subscript):
+        path = _identity_path(expr)
+        if path is not None and path in ctx.identity_paths:
+            return False
+        if path is not None and path in ctx.plain_paths:
+            root = _provenance_root_name(expr)
+            return not (
+                root is not None
+                and _provenance_name_binding_unproven(ctx, root, env, depth)
+            )
+        if not _json_callback_return_plain(expr.value, ctx, env, depth + 1):
+            return False
+        return _json_callback_return_plain(expr.slice, ctx, env, depth + 1)
+    if isinstance(expr, ast.Call):
+        func = expr.func
+        if isinstance(func, ast.Name):
+            kind = _json_loader_call_kind(ctx, func, env)
+            if kind is not None:
+                return _json_loader_plain(expr, kind, ctx, env, depth + 1)
+            if env is not None and func.id in env:
+                return False
+            if func.id in _JSON_ITERATOR_BUILTINS:
+                return False
+            if func.id in _COPY_CONSTRUCTOR_NAMES or func.id in _PURE_BUILTIN_CALLS:
+                if not _provenance_builtin_canonical(ctx, func.id, expr):
+                    return False
+                if any(isinstance(arg, ast.Starred) for arg in expr.args):
+                    return False
+                allow_gen_arg = func.id in _COPY_CONSTRUCTOR_NAMES or func.id == "sorted"
+                for argument in expr.args:
+                    if not _json_callback_return_plain(
+                        argument, ctx, env, depth + 1, allow_generator=allow_gen_arg
+                    ):
+                        return False
+                for keyword in expr.keywords:
+                    if keyword.arg is None:
+                        return False
+                    if not _json_callback_return_plain(
+                        keyword.value, ctx, env, depth + 1
+                    ):
+                        return False
+                return True
+            return False
+        if isinstance(func, ast.Attribute):
+            if not _json_callback_return_plain(func.value, ctx, env, depth + 1):
+                return False
+            if any(isinstance(arg, ast.Starred) for arg in expr.args):
+                return False
+            for argument in expr.args:
+                if not _json_callback_return_plain(argument, ctx, env, depth + 1):
+                    return False
+            for keyword in expr.keywords:
+                if keyword.arg is None:
+                    return False
+                if not _json_callback_return_plain(keyword.value, ctx, env, depth + 1):
+                    return False
+            return True
+        return False
+    if isinstance(expr, ast.Starred):
+        return _json_callback_return_plain(expr.value, ctx, env, depth + 1)
+    if isinstance(expr, (ast.List, ast.Tuple, ast.Set)):
+        for item in expr.elts:
+            if isinstance(item, ast.Starred):
+                if not _json_callback_return_plain(item.value, ctx, env, depth + 1):
+                    return False
+            elif not _json_callback_return_plain(item, ctx, env, depth + 1):
+                return False
+        return True
+    if isinstance(expr, ast.Dict):
+        for key, value in zip(expr.keys, expr.values, strict=True):
+            if value is None:
+                return False
+            if key is not None and not _json_callback_return_plain(
+                key, ctx, env, depth + 1
+            ):
+                return False
+            if not _json_callback_return_plain(value, ctx, env, depth + 1):
+                return False
+        return True
+    if isinstance(expr, ast.IfExp):
+        return (
+            _json_callback_return_plain(expr.test, ctx, env, depth + 1)
+            and _json_callback_return_plain(expr.body, ctx, env, depth + 1)
+            and _json_callback_return_plain(expr.orelse, ctx, env, depth + 1)
+        )
+    if isinstance(expr, ast.BoolOp):
+        return all(
+            _json_callback_return_plain(value, ctx, env, depth + 1)
+            for value in expr.values
+        )
+    if isinstance(expr, (ast.BinOp, ast.UnaryOp, ast.Compare)):
+        return all(
+            _json_callback_return_plain(child, ctx, env, depth + 1)
+            for child in ast.iter_child_nodes(expr)
+            if isinstance(child, ast.expr)
+        )
+    if isinstance(expr, (ast.ListComp, ast.SetComp, ast.DictComp, ast.GeneratorExp)):
+        if isinstance(expr, ast.GeneratorExp) and not allow_generator:
+            return False
+        comp_env: dict[str, ast.expr | None] = dict(env) if env is not None else {}
+        for generator in expr.generators:
+            if generator.is_async:
+                return False
+            if not _json_callback_return_plain(
+                generator.iter, ctx, comp_env, depth + 1, allow_generator=True
+            ):
+                return False
+            if not isinstance(generator.target, ast.Name):
+                return False
+            comp_env = {**comp_env, generator.target.id: _json_callback_param_expr()}
+            for condition in generator.ifs:
+                if not _json_callback_return_plain(
+                    condition, ctx, comp_env, depth + 1
+                ):
+                    return False
+        if isinstance(expr, ast.DictComp):
+            return _json_callback_return_plain(
+                expr.key, ctx, comp_env, depth + 1
+            ) and _json_callback_return_plain(expr.value, ctx, comp_env, depth + 1)
+        return _json_callback_return_plain(expr.elt, ctx, comp_env, depth + 1)
+    return False
+
+
+def _json_keyword_value_plain(
+    name: str,
+    value: ast.expr,
+    ctx: _ProvenanceContext,
+    env: dict[str, ast.expr | None] | None,
+    depth: int,
+) -> bool:
+    if name in _JSON_HOOK_KEYWORDS:
+        return _json_callback_plain(value, ctx, env, depth)
+    if name == "cls":
+        return isinstance(value, ast.Constant) and value.value is None
+    if name == "strict":
+        return isinstance(value, ast.Constant) and (
+            value.value is None or type(value.value) is bool
+        )
+    return False
+
+
+def _json_mapping_keyword_plain(
+    mapping: ast.Dict,
+    ctx: _ProvenanceContext,
+    env: dict[str, ast.expr | None] | None,
+    depth: int,
+    seen: set[str],
+) -> bool:
+    if any(key is None for key in mapping.keys):
+        return False
+    for key, value in zip(mapping.keys, mapping.values, strict=True):
+        if not (isinstance(key, ast.Constant) and isinstance(key.value, str)):
+            return False
+        name = key.value
+        if name not in _JSON_ACCEPTED_KEYWORDS or name in seen:
+            return False
+        seen.add(name)
+        if not _json_keyword_value_plain(name, value, ctx, env, depth):
+            return False
+    return True
+
+
+def _json_loader_plain(
+    call: ast.Call,
+    kind: str,
+    ctx: _ProvenanceContext,
+    env: dict[str, ast.expr | None] | None,
+    depth: int,
+) -> bool:
+    """json 调用的完整 bounded 证明：位置来源 + 每个 kw 来源都有证据。"""
+    if depth > 6:
+        return False
+    args = call.args
+    if any(isinstance(argument, ast.Starred) for argument in args):
+        return False
+    if len(args) != 1:
+        return False
+    if kind == "loads":
+        if not _json_callback_return_plain(args[0], ctx, env, depth + 1):
+            return False
+    elif kind == "load":
+        if not _json_load_source_plain(args[0], ctx, env, depth + 1):
+            return False
+    else:
+        return False
+    seen: set[str] = set()
+    for keyword in call.keywords:
+        if keyword.arg is None:
+            mapping = keyword.value
+            if not isinstance(mapping, ast.Dict):
+                return False
+            if not _json_mapping_keyword_plain(mapping, ctx, env, depth, seen):
+                return False
+            continue
+        if keyword.arg not in _JSON_ACCEPTED_KEYWORDS or keyword.arg in seen:
+            return False
+        seen.add(keyword.arg)
+        if not _json_keyword_value_plain(keyword.arg, keyword.value, ctx, env, depth):
+            return False
+    return True
+
+
+
 def _provenance_copy(
     expr: ast.expr | None,
     ctx: _ProvenanceContext,
@@ -2935,8 +3590,9 @@ def _provenance_plain(
     if isinstance(expr, ast.Call):
         func = expr.func
         if isinstance(func, ast.Name):
-            if func.id in ctx.json_loaders:
-                return True
+            loader_kind = _json_loader_call_kind(ctx, func, env)
+            if loader_kind is not None:
+                return _json_loader_plain(expr, loader_kind, ctx, env, depth + 1)
             factory = ctx.data_factory_locals.get(func.id)
             if factory is not None and factory[1] in _PROVENANCE_DATA_FACTORY_MEMBERS.get(
                 factory[0], frozenset()
@@ -2982,12 +3638,9 @@ def _provenance_plain(
                 )
             return False
         if isinstance(func, ast.Attribute):
-            if (
-                func.attr in {"loads", "load"}
-                and isinstance(func.value, ast.Name)
-                and func.value.id in ctx.json_modules
-            ):
-                return True
+            loader_kind = _json_loader_call_kind(ctx, func, env)
+            if loader_kind is not None:
+                return _json_loader_plain(expr, loader_kind, ctx, env, depth + 1)
             factory = (
                 ctx.data_factory_locals.get(func.value.id)
                 if isinstance(func.value, ast.Name)
@@ -11909,8 +12562,14 @@ class _LocalObjectFacts:
             # canonical json loader 由唯一 canonical import event 证明；其它 builtin
             # 类型构造必须先经共享 BindingInventory 证明名字在真实 caller scope 未被
             # global/nonlocal/import/conditional/unknown 重绑，不能只看 func.id。
-            if expr.func.id in self._plain_context().json_loaders:
-                return "mutable"
+            ctx = self._plain_context()
+            loader_kind = _json_loader_call_kind(ctx, expr.func, None)
+            if loader_kind is not None:
+                return (
+                    "mutable"
+                    if _json_loader_plain(expr, loader_kind, ctx, None, 0)
+                    else "unknown"
+                )
             if self._shadowed_in_lexical_scope(expr.func.id, expr):
                 return "unknown"
             if expr.func.id in {"list", "dict", "set", "bytearray"}:
@@ -13851,8 +14510,9 @@ class _LocalObjectFacts:
             func = expr.func
             ctx = self._plain_context()
             if isinstance(func, ast.Name):
-                if func.id in ctx.json_loaders:
-                    return True
+                loader_kind = _json_loader_call_kind(ctx, func, None)
+                if loader_kind is not None:
+                    return _json_loader_plain(expr, loader_kind, ctx, None, depth + 1)
                 factory = ctx.data_factory_locals.get(func.id)
                 if factory is not None and factory[1] in (
                     _PROVENANCE_DATA_FACTORY_MEMBERS.get(factory[0], frozenset())
@@ -13906,12 +14566,9 @@ class _LocalObjectFacts:
                     return self._mutator_receiver_data(
                         func.value, node, depth + 1, seen
                     )
-                if (
-                    func.attr in {"loads", "load"}
-                    and isinstance(func.value, ast.Name)
-                    and func.value.id in ctx.json_modules
-                ):
-                    return True
+                loader_kind = _json_loader_call_kind(ctx, func, None)
+                if loader_kind is not None:
+                    return _json_loader_plain(expr, loader_kind, ctx, None, depth + 1)
                 factory = (
                     ctx.data_factory_locals.get(func.value.id)
                     if isinstance(func.value, ast.Name)
