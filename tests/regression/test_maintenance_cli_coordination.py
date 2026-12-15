@@ -24,6 +24,7 @@ from __future__ import annotations
 import ast
 import builtins
 import contextlib
+import hashlib
 import json
 import os
 import re
@@ -279,7 +280,7 @@ def _event_store_factory(database_paths: DatabasePathSet, events: list[tuple[Any
 # --------------------------------------------------------------------------- #
 def test_scanner_baseline_all_four_scripts_are_clean_and_locked() -> None:
     targets = {
-        "import_csmar.py": {"balance_sheet", "income_statement", "cash_flow", "stock_meta"},
+        "import_csmar.py": {"balance_sheet", "income_statement", "cash_flow", "dividends", "stock_meta"},
         "fix_core_tier1_misfill.py": {"balance_sheet"},
         "repair_share_capital.py": {"stock_meta"},
         "import_csmar_deducted_profit.py": {"income_statement"},
@@ -566,6 +567,7 @@ def test_repair_default_dry_run_plans_without_schema_lock_backup_or_write(
     report = _parse_json_stdout(capsys.readouterr().out)
     assert report["mode"] == "dry-run" and report["yes"] is False
     assert report["planned"] == 2 and report["written"] == 0 and report["updated"] == 0
+    assert report["preview_planned"] == 2 and report["locked_candidates"] is None
     assert report["status"] == "dry_run_ready"
     assert calls == ["sse", "szse"]
     assert _share_rows(duckdb_store) == expected
@@ -622,6 +624,13 @@ def test_repair_explicit_yes_init_backup_update_single_lock(
     assert tx_enters and tx_exits and tx_enters[0] < events.index(target[0]) < tx_exits[-1]
     assert report["mode"] == "write" and report["yes"] is True
     assert report["planned"] == 2 and report["written"] == 2 and report["updated"] == 2
+    assert report["preview_planned"] == 2 and report["locked_candidates"] == 2
+    assert report["eligible_matched"] == 2 and report["remaining_candidates"] == 0
+    assert report["changed_rows"] == 2 and report["changed_fields"] == 4
+    assert report["resolved_complete"] == 2
+    assert report["schema_init_started"] is True and report["schema_init_ran"] is True
+    assert report["backup_started"] is True and report["backup_completed"] is True
+    assert report["target_update_committed"] is True
     assert report["status"] == "completed" and report["remaining_zero"] == 0
     assert _share_rows(duckdb_store) == [
         ("000001", 300_000_000, 150_000_000), ("000002", 500_000_000, 400_000_000),
@@ -728,6 +737,207 @@ def test_repair_invalid_path_fails_closed(monkeypatch: pytest.MonkeyPatch,
     assert "outside maintenance path" in capsys.readouterr().err
 
 
+def test_repair_lock_time_counts_survive_concurrent_fill_delete_and_partial_columns(
+    monkeypatch: pytest.MonkeyPatch, database_paths: DatabasePathSet, duckdb_store: DuckDBStore,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    """Lock-time eligible updates stay truthful across concurrent candidate changes."""
+    _assert_isolated_temp(database_paths)
+    seed = (
+        ("600010", "并发填好", "SSE", True, 0, 0),
+        ("600011", "并发删除", "SSE", True, None, 200_000_000),
+        ("600012", "只补流通", "SSE", True, 0, None),
+        ("600013", "只补总股本", "SSE", True, 0, 0),
+        ("600014", "并发部分填", "SSE", True, 0, None),
+        ("600015", "并发全填", "SSE", True, None, 200_000_000),
+        ("600016", "并发同值", "SSE", True, 0, None),
+        ("600017", "无源无补丁", "SSE", True, 0, None),
+    )
+    with duckdb_store.write_connection() as conn:
+        conn.executemany(
+            "INSERT INTO stock_meta (stock_code, name, exchange, is_listed, total_shares, circ_shares) "
+            "VALUES (?, ?, ?, ?, ?, ?)", seed)
+    source = {
+        "600010": {"total_shares": 1_000_000_000.0, "circ_shares": 800_000_000.0},
+        "600011": {"total_shares": 300_000_000.0, "circ_shares": 150_000_000.0},
+        "600012": {"total_shares": None, "circ_shares": 150_000_000.0},
+        "600013": {"total_shares": 200_000_000.0, "circ_shares": None},
+        "600014": {"total_shares": 300_000_000.0, "circ_shares": 100_000_000.0},
+        "600015": {"total_shares": 300_000_000.0, "circ_shares": 150_000_000.0},
+        "600016": {"total_shares": 300_000_000.0, "circ_shares": None},
+    }
+    monkeypatch.setattr(share_repair, "_fetch_sse_shares", lambda: source)
+    monkeypatch.setattr(share_repair, "_fetch_szse_bse_shares", lambda: {})
+    real_fetch = share_repair._fetch_patches
+
+    def fetch_then_concurrent_writes(
+        targets: list[dict],
+    ) -> tuple[list[tuple[str, float | None, float | None]], dict]:
+        patches, info = real_fetch(targets)
+        # Another writer acts after the preview plan but before our lock.
+        with duckdb_store.write_connection() as conn:
+            conn.execute(
+                "UPDATE stock_meta SET total_shares = ?, circ_shares = ? WHERE stock_code = '600010'",
+                [1_000_000_000.0, 800_000_000.0],
+            )
+            conn.execute("DELETE FROM stock_meta WHERE stock_code = '600011'")
+            conn.execute(
+                "UPDATE stock_meta SET total_shares = ? WHERE stock_code = '600014'",
+                [300_000_000.0],
+            )
+            conn.execute(
+                "UPDATE stock_meta SET total_shares = ? WHERE stock_code = '600015'",
+                [300_000_000.0],
+            )
+            conn.execute(
+                "UPDATE stock_meta SET total_shares = ? WHERE stock_code = '600016'",
+                [300_000_000.0],
+            )
+        return patches, info
+
+    monkeypatch.setattr(share_repair, "_fetch_patches", fetch_then_concurrent_writes)
+    events: list[tuple[Any, ...]] = []
+    lock_file = _update_lock(database_paths)
+    monkeypatch.setattr(share_repair, "require_formal_maintenance_paths", lambda: database_paths)
+    _install_lock_spy(monkeypatch, share_repair, database_paths, events, lock_file)
+    monkeypatch.setattr(share_repair, "confirm_destructive", lambda yes: True)
+    monkeypatch.setattr(
+        share_repair, "init_duckdb_schema",
+        lambda store: events.append(("init_schema", lock_file.exists())))
+    monkeypatch.setattr(
+        share_repair, "backup_tables",
+        lambda store, tables, *, tag: events.append(
+            ("backup", lock_file.exists(), list(tables), tag)) or database_paths.run_root)
+    monkeypatch.setattr(
+        share_repair, "DuckDBStore", _event_store_factory(database_paths, events, lock_file))
+    assert share_repair.main(["--yes"]) == 0
+    report = _parse_json_stdout(capsys.readouterr().out)
+    _assert_single_lock_events(events, lock_file)
+    # planned=7 is only the preview; inside the lock only 4 rows still match the
+    # share_patch join/predicate and only 3 rows are actually changed.
+    assert report["planned"] == 7 and report["preview_planned"] == 7
+    assert report["locked_candidates"] == 4 and report["eligible_matched"] == 4
+    # Actual changes are snapshot-vs-current diffs, not eligible-count deltas:
+    # 600012/600013/600014 each changed one field; only 600014 is fully resolved.
+    assert report["changed_rows"] == 3 and report["changed_fields"] == 3
+    assert report["resolved_complete"] == 1
+    assert report["updated"] == 3 and report["written"] == 3
+    assert report["remaining_candidates"] == 3
+    # Global remaining drops from 8 target rows to 4: 600011 was deleted and
+    # 600017 has no source patch, so the global difference (4) is NOT updated (3).
+    assert report["remaining_zero"] == 4
+    assert report["updated"] != 8 - report["remaining_zero"], report
+    assert report["status"] == "completed"
+    assert report["schema_init_ran"] is True and report["backup_completed"] is True
+    assert report["target_update_committed"] is True
+    assert _share_rows(duckdb_store) == [
+        ("600010", 1_000_000_000.0, 800_000_000.0),
+        ("600012", 0.0, 150_000_000.0),
+        ("600013", 200_000_000.0, 0.0),
+        ("600014", 300_000_000.0, 100_000_000.0),
+        ("600015", 300_000_000.0, 200_000_000.0),
+        ("600016", 300_000_000.0, None),
+        ("600017", 0.0, None),
+    ]
+    target = _target_sql_events(events, EXPECTED_REPAIR_UPDATE)
+    assert len(target) == 1 and target[0][1] is True, events
+    assert not lock_file.exists() and not _duck_write_lock(database_paths).exists()
+
+
+def test_repair_zero_candidates_at_lock_discloses_schema_and_backup(
+    monkeypatch: pytest.MonkeyPatch, database_paths: DatabasePathSet, duckdb_store: DuckDBStore,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    _assert_isolated_temp(database_paths)
+    with duckdb_store.write_connection() as conn:
+        conn.execute(
+            "INSERT INTO stock_meta (stock_code, name, exchange, is_listed, total_shares, circ_shares) "
+            "VALUES ('600020', '并发填好', 'SSE', TRUE, 0, NULL)")
+    monkeypatch.setattr(
+        share_repair, "_fetch_sse_shares",
+        lambda: {"600020": {"total_shares": 100_000_000.0, "circ_shares": 80_000_000.0}})
+    monkeypatch.setattr(share_repair, "_fetch_szse_bse_shares", lambda: {})
+    real_fetch = share_repair._fetch_patches
+
+    def fetch_then_fill(targets: list[dict]):
+        patches, info = real_fetch(targets)
+        with duckdb_store.write_connection() as conn:
+            conn.execute(
+                "UPDATE stock_meta SET total_shares = ?, circ_shares = ? WHERE stock_code = '600020'",
+                [100_000_000.0, 80_000_000.0],
+            )
+        return patches, info
+
+    monkeypatch.setattr(share_repair, "_fetch_patches", fetch_then_fill)
+    events: list[tuple[Any, ...]] = []
+    lock_file = _update_lock(database_paths)
+    monkeypatch.setattr(share_repair, "require_formal_maintenance_paths", lambda: database_paths)
+    _install_lock_spy(monkeypatch, share_repair, database_paths, events, lock_file)
+    monkeypatch.setattr(share_repair, "confirm_destructive", lambda yes: True)
+    monkeypatch.setattr(
+        share_repair, "init_duckdb_schema",
+        lambda store: events.append(("init_schema", lock_file.exists())))
+    monkeypatch.setattr(
+        share_repair, "backup_tables",
+        lambda store, tables, *, tag: events.append(
+            ("backup", lock_file.exists(), list(tables), tag)) or database_paths.run_root)
+    monkeypatch.setattr(
+        share_repair, "DuckDBStore", _event_store_factory(database_paths, events, lock_file))
+    assert share_repair.main(["--yes"]) == 0
+    report = _parse_json_stdout(capsys.readouterr().out)
+    _assert_single_lock_events(events, lock_file)
+    assert report["planned"] == 1 and report["locked_candidates"] == 0
+    assert report["eligible_matched"] == 0
+    assert report["changed_rows"] == 0 and report["changed_fields"] == 0
+    assert report["resolved_complete"] == 0
+    assert report["updated"] == 0 and report["written"] == 0
+    assert report["status"] == "no_candidates_at_lock"
+    assert report["schema_init_ran"] is True and report["backup_completed"] is True
+    assert report["target_update_committed"] is True
+    assert _share_rows(duckdb_store) == [("600020", 100_000_000.0, 80_000_000.0)]
+    assert not lock_file.exists() and not _duck_write_lock(database_paths).exists()
+
+
+def test_repair_backup_failure_releases_lock_propagates_and_discloses_schema_effect(
+    monkeypatch: pytest.MonkeyPatch, database_paths: DatabasePathSet, duckdb_store: DuckDBStore,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    _assert_isolated_temp(database_paths)
+    _seed_share_meta(duckdb_store)
+    before = _share_rows(duckdb_store)
+    _mock_share_fetch(monkeypatch)
+    events: list[tuple[Any, ...]] = []
+    lock_file = _update_lock(database_paths)
+    monkeypatch.setattr(share_repair, "require_formal_maintenance_paths", lambda: database_paths)
+    _install_lock_spy(monkeypatch, share_repair, database_paths, events, lock_file)
+    monkeypatch.setattr(share_repair, "confirm_destructive", lambda yes: True)
+    monkeypatch.setattr(
+        share_repair, "init_duckdb_schema",
+        lambda store: events.append(("init_schema", lock_file.exists())))
+
+    def failing_backup(store: Any, tables: list[str], *, tag: str) -> Any:
+        events.append(("backup_fail", lock_file.exists(), list(tables), tag))
+        raise RuntimeError("backup failed")
+
+    monkeypatch.setattr(share_repair, "backup_tables", failing_backup)
+    monkeypatch.setattr(
+        share_repair, "DuckDBStore", _event_store_factory(database_paths, events, lock_file))
+    with pytest.raises(RuntimeError, match="backup failed"):
+        share_repair.main(["--yes"])
+    report = _parse_json_stdout(capsys.readouterr().out)
+    # Failure is not reported as completed and does not erase the schema effect.
+    assert report["status"] == "failed"
+    assert report["schema_init_started"] is True and report["schema_init_ran"] is True
+    assert report["backup_started"] is True and report["backup_completed"] is False
+    assert report["target_update_committed"] is False
+    assert report["planned"] == 2 and report["updated"] == 0 and report["written"] == 0
+    _assert_single_lock_events(events, lock_file)
+    assert any(e[0] == "init_schema" and e[1] is True for e in events), events
+    assert any(e[0] == "backup_fail" and e[1] is True for e in events), events
+    assert _share_rows(duckdb_store) == before
+    assert not lock_file.exists() and not _duck_write_lock(database_paths).exists()
+
+
 # --------------------------------------------------------------------------- #
 # import_csmar_deducted_profit.py
 # --------------------------------------------------------------------------- #
@@ -767,6 +977,67 @@ def _deducted_evidence_files(root: Path) -> list[Path]:
     return sorted(directory.glob("b1_deducted_profit_import_*.json")) if directory.is_dir() else []
 
 
+class _FaultConn:
+    """Proxy a real DuckDB connection, recording ops and injecting one SQL failure."""
+
+    def __init__(self, raw: Any, events: list[tuple[Any, ...]], lock_file: Path,
+                 fail_prefix: str = "") -> None:
+        self._raw = raw
+        self._events = events
+        self._lock_file = lock_file
+        self._fail_prefix = _norm_sql(fail_prefix) if fail_prefix else ""
+
+    def execute(self, sql: str, params: Any = MISSING) -> Any:
+        self._events.append(("execute", self._lock_file.exists(), sql))
+        if self._fail_prefix and _norm_sql(sql).startswith(self._fail_prefix):
+            self._events.append(("injected_failure", self._lock_file.exists(), sql))
+            raise RuntimeError(f"injected failure after SQL prefix {self._fail_prefix!r}")
+        if params is MISSING:
+            return self._raw.execute(sql)
+        return self._raw.execute(sql, params)
+
+    def register(self, name: str, value: Any) -> Any:
+        self._events.append(("register", name))
+        return self._raw.register(name, value)
+
+    def unregister(self, name: str) -> Any:
+        self._events.append(("unregister", name))
+        return self._raw.unregister(name)
+
+    def __getattr__(self, name: str) -> Any:
+        return getattr(self._raw, name)
+
+
+class _FaultStore:
+    """Real temp DuckDBStore + event/fault proxy for transaction failure tests."""
+
+    def __init__(self, inner: DuckDBStore, events: list[tuple[Any, ...]], lock_file: Path,
+                 fail_prefix: str = "") -> None:
+        self._inner = inner
+        self._events = events
+        self._lock_file = lock_file
+        self._fail_prefix = fail_prefix
+
+    def __getattr__(self, name: str) -> Any:
+        return getattr(self._inner, name)
+
+    @contextlib.contextmanager
+    def write_connection(self, *args: Any, **kwargs: Any):
+        self._events.append(("write_enter", self._lock_file.exists()))
+        try:
+            with self._inner.write_connection(*args, **kwargs) as conn:
+                yield _FaultConn(conn, self._events, self._lock_file)
+        finally:
+            self._events.append(("write_exit", self._lock_file.exists()))
+
+    @contextlib.contextmanager
+    def transaction(self, *args: Any, **kwargs: Any):
+        self._events.append(("transaction_enter", self._lock_file.exists()))
+        try:
+            with self._inner.transaction(*args, **kwargs) as conn:
+                yield _FaultConn(conn, self._events, self._lock_file, self._fail_prefix)
+        finally:
+            self._events.append(("transaction_exit", self._lock_file.exists()))
 def test_deducted_default_dry_run_plan_reads_only_and_never_writes(
     monkeypatch: pytest.MonkeyPatch, database_paths: DatabasePathSet, duckdb_store: DuckDBStore,
     tmp_path: Path,
@@ -820,27 +1091,55 @@ def test_deducted_explicit_yes_backup_and_apply_share_one_lock(
     assert len(target) == 1 and target[0][1] is True, events
     assert max(events.index(e) for e in copy_events) < events.index(target[0])
     assert [e for e in events if e[0] == "write_enter" and e[1] is True]
+    # Real transaction: UPDATE, fetch_batch and source_audit all run inside one
+    # transaction_enter/transaction_exit pair (no autocommit write_connection).
+    tx_enter = [i for i, e in enumerate(events) if e[0] == "transaction_enter"]
+    tx_exit = [i for i, e in enumerate(events) if e[0] == "transaction_exit"]
+    assert len(tx_enter) == 1 and len(tx_exit) == 1 and tx_enter[0] < tx_exit[0], events
+    batch_target = [e for e in events if e[0] == "execute" and isinstance(e[2], str)
+                    and _norm_sql(e[2]).startswith("INSERT INTO FETCH_BATCH")]
+    lineage_target = [e for e in events if e[0] == "execute" and isinstance(e[2], str)
+                      and _norm_sql(e[2]).startswith("INSERT INTO SOURCE_AUDIT")]
+    assert len(batch_target) == 1 and len(lineage_target) == 1, events
+    assert tx_enter[0] < events.index(target[0]) < events.index(batch_target[0]) < events.index(lineage_target[0]) < tx_exit[0]
+    assert all(e[1] is True for e in events if e[0] in {"execute", "transaction_enter", "transaction_exit"})
     # data fields, metadata success row and lineage preserved
     assert _deducted_rows(duckdb_store) == [
         ("600001", date(2024, 6, 30), 11.5), ("600002", date(2024, 12, 31), 22.5),
         ("600003", date(2024, 12, 31), 7.0)]
     with duckdb_store.read_connection() as conn:
         batch_rows = conn.execute(
-            "SELECT batch_id, data_type, source, adapter_version, row_count, report_date_range, "
-            "confidence FROM fetch_batch").fetchall()
+            "SELECT batch_id, data_type, source, adapter_version, fetch_time, raw_response_hash, "
+            "row_count, report_date_range, confidence FROM fetch_batch").fetchall()
         audit_rows = conn.execute(
             "SELECT stock_code, field_name, report_date, value, source, fetch_batch_id, "
-            "confidence, formula FROM source_audit ORDER BY stock_code").fetchall()
+            "fetch_time, raw_response_hash, confidence, reason_code, api_version, "
+            "effective_date, data_version, formula FROM source_audit ORDER BY stock_code").fetchall()
     assert len(batch_rows) == 1, batch_rows
-    batch_id, data_type, source, adapter_version, row_count, date_range, confidence = batch_rows[0]
+    (batch_id, data_type, source, adapter_version, fetch_time, batch_hash, row_count,
+     date_range, confidence) = batch_rows[0]
     assert (data_type, source, adapter_version, row_count, date_range, confidence) == (
         "income_statement", "csmar", "csmar-c17-fi_t2/1", 2, "2007-01-01~2025-03-31", "strict")
+    assert batch_hash == hashlib.sha256(f"csmar:FI_T2.dta:{batch_id}".encode()).hexdigest()[:32]
+    assert fetch_time is not None and getattr(fetch_time, "tzinfo", None) is None
     assert len(audit_rows) == 2
-    assert [(r[0], r[1], r[3], r[4], r[6]) for r in audit_rows] == [
+    assert [(r[0], r[1], r[3], r[4], r[8]) for r in audit_rows] == [
         ("600001", "deducted_net_profit", 11.5, "csmar", "strict"),
         ("600002", "deducted_net_profit", 22.5, "csmar", "strict"),
     ]
-    assert all(r[5] == batch_id and r[7] == deducted.FORMULA_NOTE for r in audit_rows)
+    for row in audit_rows:
+        (code, field_name, report_date, value, row_source, row_batch, row_fetch_time,
+         raw_hash, row_confidence, reason_code, api_version, effective_date,
+         data_version, formula) = row
+        assert field_name == deducted.FIELD and row_source == deducted.SOURCE_NAME
+        assert row_batch == batch_id and row_fetch_time == fetch_time
+        assert row_confidence == deducted.CONFIDENCE and reason_code is None
+        # source_audit.data_version is VARCHAR in the current schema; the
+        # original 14-field lineage insert writes 1 and reads back '1'.
+        assert api_version == deducted.API_VERSION and int(data_version) == 1
+        assert effective_date == report_date and formula == deducted.FORMULA_NOTE
+        assert raw_hash == hashlib.sha256(
+            f"csmar|FI_T2.dta|{code}|{report_date.isoformat()}".encode()).hexdigest()[:32]
     backups = sorted((tmp_path / ".planning").glob(
         "maintenance-backup-csmar-deducted-profit-*/income_statement.parquet"))
     assert len(backups) == 1 and backups[0].is_file()
@@ -852,6 +1151,107 @@ def test_deducted_explicit_yes_backup_and_apply_share_one_lock(
     assert payload["backup_dir"] == str(backups[0].parents[0])
     assert payload["source_rows"] == 4
     assert not _duck_write_lock(database_paths).exists()
+
+
+@pytest.mark.parametrize(("fault_prefix", "lineage_registered"), [
+    ("INSERT INTO fetch_batch", False),
+    ("INSERT INTO source_audit", True),
+])
+def test_deducted_mid_write_failure_rolls_back_update_batch_and_lineage(
+    monkeypatch: pytest.MonkeyPatch, database_paths: DatabasePathSet, duckdb_store: DuckDBStore,
+    tmp_path: Path, caplog: pytest.LogCaptureFixture, fault_prefix: str, lineage_registered: bool,
+) -> None:
+    """A real temp-DB midpoint failure after UPDATE must roll back all three writes."""
+    _assert_isolated_temp(database_paths)
+    _seed_deducted(duckdb_store)
+    _mock_fi_t2(monkeypatch)
+    events: list[tuple[Any, ...]] = []
+    lock_file = _update_lock(database_paths)
+    monkeypatch.setattr(deducted, "require_formal_maintenance_paths", lambda: database_paths)
+    monkeypatch.setattr(deducted, "PROJECT_ROOT", tmp_path)
+    monkeypatch.setattr(deducted, "any_write_lock_active", lambda path: False)
+    _install_lock_spy(monkeypatch, deducted, database_paths, events, lock_file)
+
+    def factory(*, paths: DatabasePathSet) -> _FaultStore:
+        assert paths.duckdb_path == database_paths.duckdb_path
+        return _FaultStore(DuckDBStore(paths=paths), events, lock_file, fault_prefix)
+
+    monkeypatch.setattr(deducted, "DuckDBStore", factory)
+    before = _deducted_rows(duckdb_store)
+    with caplog.at_level("INFO"), pytest.raises(RuntimeError, match="injected failure"):
+        deducted.main(["--source", str(tmp_path), "--yes"])
+    _assert_single_lock_events(events, lock_file)
+    assert _deducted_rows(duckdb_store) == before, "the already-executed UPDATE must roll back"
+    with duckdb_store.read_connection() as conn:
+        assert conn.execute("SELECT COUNT(*) FROM fetch_batch").fetchone()[0] == 0
+        assert conn.execute("SELECT COUNT(*) FROM source_audit").fetchone()[0] == 0
+        leftovers = conn.execute(
+            "SELECT table_name AS name FROM duckdb_tables() "
+            "WHERE table_name LIKE '_stage_csmar_deducted_%' "
+            "OR table_name LIKE '_lineage_csmar_deducted_%' "
+            "UNION ALL SELECT view_name AS name FROM duckdb_views() "
+            "WHERE view_name LIKE '_stage_csmar_deducted_%' "
+            "OR view_name LIKE '_lineage_csmar_deducted_%'"
+        ).fetchall()
+    assert leftovers == [], leftovers
+    assert not lock_file.exists() and not _duck_write_lock(database_paths).exists()
+    assert _deducted_evidence_files(tmp_path) == []
+    assert "写库完成" not in caplog.text
+    # The UPDATE, batch and lineage statements are all inside one real transaction.
+    update_idx = next(i for i, e in enumerate(events) if e[0] == "execute" and isinstance(e[2], str)
+                      and _norm_sql(e[2]).startswith(
+                          "UPDATE INCOME_STATEMENT AS T SET DEDUCTED_NET_PROFIT = S.VALUE "
+                          "FROM _STAGE_CSMAR_DEDUCTED_"))
+    batch_idx = next(i for i, e in enumerate(events) if e[0] == "execute" and isinstance(e[2], str)
+                     and _norm_sql(e[2]).startswith("INSERT INTO FETCH_BATCH"))
+    fail_idx = next(i for i, e in enumerate(events) if e[0] == "injected_failure")
+    tx_enter = next(i for i, e in enumerate(events) if e[0] == "transaction_enter")
+    tx_exit = max(i for i, e in enumerate(events) if e[0] == "transaction_exit")
+    assert tx_enter < update_idx < batch_idx < fail_idx < tx_exit, events
+    assert all(
+        events[i][1] is True for i in range(tx_enter, tx_exit + 1)
+        if events[i][0] in {"execute", "injected_failure", "transaction_enter", "transaction_exit"}
+    )
+    # Registered staging/lineage views are explicitly unregistered even on failure.
+    registered = [e[1] for e in events if e[0] == "register"]
+    unregistered = [e[1] for e in events if e[0] == "unregister"]
+    assert len(registered) == (2 if lineage_registered else 1), events
+    assert registered and all(name in unregistered for name in registered), events
+    assert any(name.startswith("_stage_csmar_deducted_") for name in registered)
+    assert any(name.startswith("_lineage_csmar_deducted_") for name in registered) is lineage_registered
+
+
+def test_deducted_backup_failure_releases_lock_and_propagates(
+    monkeypatch: pytest.MonkeyPatch, database_paths: DatabasePathSet, duckdb_store: DuckDBStore,
+    tmp_path: Path, caplog: pytest.LogCaptureFixture,
+) -> None:
+    _assert_isolated_temp(database_paths)
+    _seed_deducted(duckdb_store)
+    _mock_fi_t2(monkeypatch)
+    events: list[tuple[Any, ...]] = []
+    lock_file = _update_lock(database_paths)
+    monkeypatch.setattr(deducted, "require_formal_maintenance_paths", lambda: database_paths)
+    monkeypatch.setattr(deducted, "PROJECT_ROOT", tmp_path)
+    monkeypatch.setattr(deducted, "any_write_lock_active", lambda path: False)
+    _install_lock_spy(monkeypatch, deducted, database_paths, events, lock_file)
+
+    def failing_backup(duck: DuckDBStore, tag: str) -> Path:
+        events.append(("backup_fail", lock_file.exists(), tag))
+        raise RuntimeError("backup failed")
+
+    monkeypatch.setattr(deducted, "_backup", failing_backup)
+    monkeypatch.setattr(deducted, "DuckDBStore", _event_store_factory(database_paths, events, lock_file))
+    before = _deducted_rows(duckdb_store)
+    with caplog.at_level("INFO"), pytest.raises(RuntimeError, match="backup failed"):
+        deducted.main(["--source", str(tmp_path), "--yes"])
+    assert any(e[0] == "backup_fail" and e[1] is True for e in events), events
+    assert _deducted_rows(duckdb_store) == before
+    with duckdb_store.read_connection() as conn:
+        assert conn.execute("SELECT COUNT(*) FROM fetch_batch").fetchone()[0] == 0
+        assert conn.execute("SELECT COUNT(*) FROM source_audit").fetchone()[0] == 0
+    assert not lock_file.exists() and not _duck_write_lock(database_paths).exists()
+    assert _deducted_evidence_files(tmp_path) == []
+    assert "写库完成" not in caplog.text
 
 
 def test_deducted_no_candidate_and_source_failure_fail_closed(
@@ -1311,16 +1711,34 @@ def _mutations() -> list[tuple[str, str, str]]:
         "with exclusive_update(paths.duckdb_path):", "with contextlib.nullcontext():",
         prefix=("import argparse\n", "import argparse\nimport contextlib\n"))
     add("repair_move_init_out", "repair_share_capital.py", repair_src,
-        "        with exclusive_update(paths.duckdb_path):\n            init_duckdb_schema(store)\n",
-        "        init_duckdb_schema(store)\n        with exclusive_update(paths.duckdb_path):\n")
+        "        with exclusive_update(paths.duckdb_path):\n"
+        "            progress[\"schema_init_started\"] = True\n"
+        "            init_duckdb_schema(store)\n"
+        "            progress[\"schema_init_ran\"] = True\n",
+        "        progress[\"schema_init_started\"] = True\n"
+        "        init_duckdb_schema(store)\n"
+        "        progress[\"schema_init_ran\"] = True\n"
+        "        with exclusive_update(paths.duckdb_path):\n")
     add("repair_move_backup_out", "repair_share_capital.py", repair_src,
-        "        with exclusive_update(paths.duckdb_path):\n            init_duckdb_schema(store)\n"
+        "        with exclusive_update(paths.duckdb_path):\n"
+        "            progress[\"schema_init_started\"] = True\n"
+        "            init_duckdb_schema(store)\n"
+        "            progress[\"schema_init_ran\"] = True\n"
+        "            progress[\"backup_started\"] = True\n"
         '            backup_tables(store, ["stock_meta"], tag="repair-share-capital")\n'
-        "            updated = _apply_repairs(store, patches)\n"
+        "            progress[\"backup_completed\"] = True\n"
+        "            apply_counts = _apply_repairs(store, patches)\n"
+        "            progress[\"target_update_committed\"] = True\n"
         "            remaining = store.read_query(REMAINING_SQL)[0][\"count\"]\n",
+        "        progress[\"backup_started\"] = True\n"
         '        backup_tables(store, ["stock_meta"], tag="repair-share-capital")\n'
-        "        with exclusive_update(paths.duckdb_path):\n            init_duckdb_schema(store)\n"
-        "            updated = _apply_repairs(store, patches)\n"
+        "        progress[\"backup_completed\"] = True\n"
+        "        with exclusive_update(paths.duckdb_path):\n"
+        "            progress[\"schema_init_started\"] = True\n"
+        "            init_duckdb_schema(store)\n"
+        "            progress[\"schema_init_ran\"] = True\n"
+        "            apply_counts = _apply_repairs(store, patches)\n"
+        "            progress[\"target_update_committed\"] = True\n"
         "            remaining = store.read_query(REMAINING_SQL)[0][\"count\"]\n")
     add("repair_dead_yes_guard", "repair_share_capital.py", repair_src,
         '    if not args.yes:\n        result = {', '    if False:\n        result = {')
@@ -1397,7 +1815,19 @@ MUTATIONS = _mutations()
 # are semantically caught by the runtime default-plan test below instead (the
 # confirm gate still fails closed for unknown operators, so the scanner cannot
 # distinguish them).
-RUNTIME_ONLY_MUTATIONS = frozenset({"repair_dead_yes_guard", "csmar_dead_yes_guard"})
+SCANNER_ONLY_MUTATION_NAMES = frozenset({
+    "fix_no_lock", "fix_wrong_lock_path", "fix_dead_yes_guard",
+    "fix_yes_default_true", "fix_remove_yes_flag",
+    "repair_no_lock", "repair_move_init_out", "repair_move_backup_out",
+    "repair_dead_confirm", "repair_yes_default_true", "repair_remove_yes_flag",
+    "deducted_move_backup_out", "deducted_no_lock", "deducted_wrong_lock_path",
+    "deducted_dead_yes_guard", "deducted_yes_default_true",
+    "csmar_no_lock", "csmar_wrong_lock_path", "csmar_move_init_out",
+    "csmar_move_backup_out", "csmar_remove_confirm", "csmar_yes_default_true",
+    "csmar_remove_yes_flag",
+})
+RUNTIME_ONLY_MUTATION_NAMES = frozenset({"repair_dead_yes_guard", "csmar_dead_yes_guard"})
+RUNTIME_ONLY_MUTATIONS = RUNTIME_ONLY_MUTATION_NAMES
 SCANNER_MUTATIONS = tuple(m for m in MUTATIONS if m[0] not in RUNTIME_ONLY_MUTATIONS)
 
 
@@ -1414,16 +1844,14 @@ def test_each_single_guard_deletion_is_rejected_by_scanner(
 
 def test_mutation_catalog_is_non_trivial() -> None:
     names = [name for name, _f, _s in MUTATIONS]
-    assert len(names) == len(set(names)) >= 18
-    for required in (
-        "fix_no_lock", "fix_dead_yes_guard", "fix_yes_default_true",
-        "repair_no_lock", "repair_move_init_out", "repair_move_backup_out",
-        "repair_dead_yes_guard", "repair_dead_confirm", "repair_remove_yes_flag",
-        "deducted_move_backup_out", "deducted_no_lock", "deducted_dead_yes_guard",
-        "csmar_no_lock", "csmar_move_init_out", "csmar_move_backup_out",
-        "csmar_dead_yes_guard", "csmar_remove_confirm", "csmar_remove_yes_flag",
-    ):
-        assert required in names
+    # Exact catalog, not a lower bound: deleting any semantic fixture or
+    # shrinking/skipping the parametrized run must not turn this green.
+    assert len(names) == len(set(names)) == 25
+    assert frozenset(names) == SCANNER_ONLY_MUTATION_NAMES | RUNTIME_ONLY_MUTATION_NAMES
+    assert len(SCANNER_ONLY_MUTATION_NAMES) == 23
+    assert len(RUNTIME_ONLY_MUTATION_NAMES) == 2
+    assert frozenset(m[0] for m in SCANNER_MUTATIONS) == SCANNER_ONLY_MUTATION_NAMES
+    assert SCANNER_ONLY_MUTATION_NAMES.isdisjoint(RUNTIME_ONLY_MUTATION_NAMES)
 
 
 

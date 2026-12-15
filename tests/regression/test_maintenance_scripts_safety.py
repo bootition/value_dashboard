@@ -51,6 +51,7 @@ def test_main_scripts_have_no_unguarded_main_table_delete() -> None:
         if finding.allowlisted
     }
     assert allowlisted <= FULL_TABLE_RELOAD_ALLOWLIST
+    assert "import_csmar.py:dividends" in allowlisted
 
 
 def test_dangerous_patch_script_is_quarantined_with_warning() -> None:
@@ -144,10 +145,15 @@ def cleanup(conn, dry_run):
     _write_script(
         tmp_path / "import_csmar.py",
         '''
-def import_balance_sheet(conn, source_dir, dry_run):
+from scripts._maintenance_safety import backup_tables
+
+
+def import_balance_sheet(conn, source_dir, dry_run, store):
     if dry_run:
         return
-    conn.execute("DELETE FROM balance_sheet")
+    backup_tables(store, ["balance_sheet"], tag="test")
+    with conn.transaction() as tx:
+        tx.execute("DELETE FROM balance_sheet")
 ''',
     )
 
@@ -568,6 +574,16 @@ def test_repository_scan_has_real_covered_targets_and_zero_violations() -> None:
     assert ("delete", "stock_meta") in covered
     stock_meta_reload = covered[("delete", "stock_meta")]
     assert stock_meta_reload.allowlisted
+    # dividends is covered because of the real CSMAR whole reload; the
+    # allowlist entry is honored only under backup + transaction + lock/guard.
+    assert ("delete", "dividends") in covered
+    dividends_reload = covered[("delete", "dividends")]
+    assert dividends_reload.path.name == "import_csmar.py" and dividends_reload.allowlisted
+    assert dividends_reload.has_lock and dividends_reload.has_guard
+    assert not dividends_reload.contract_problem, dividends_reload.describe()
+    # The other real dividends writers are now covered by the same-table
+    # coverage (their own guards/locks are proven independently).
+    assert ("update", "dividends") in covered
     # Export Reader: two real sink nodes, lazy sqlite receiver + strict select.
     export_nodes = [
         finding for finding in findings
@@ -1997,6 +2013,141 @@ def test_stock_meta_is_covered_and_existing_full_reload_is_explicitly_allowliste
     assert findings[0].allowlisted and not findings[0].violation
 
 
+REQUIRED_DIVIDENDS_RELOAD_CASE_NAMES = frozenset({
+    "positive_control", "wrong_script", "wrong_script_drop", "wrong_lock",
+    "wrong_lock_path", "write_connection_not_transaction", "wrong_flag_default_true",
+    "wrong_flag_removed", "wrong_parser", "remove_confirm", "no_backup",
+    "no_transaction", "other_table", "drop_same_table", "truncate_same_table",
+})
+
+
+def _dividends_reload_cases(import_source: str) -> list[tuple[str, str, str, str]]:
+    """(name, filename, source, expected contract fragment) for the reload allowlist."""
+
+    def replaced(old: str, new: str, *, filename: str = "import_csmar.py",
+                 prefix: tuple[str, str] | None = None) -> tuple[str, str]:
+        assert old in import_source, old
+        mutated = import_source.replace(old, new, 1)
+        assert mutated != import_source, old
+        if prefix is not None:
+            assert prefix[0] in mutated
+            mutated = mutated.replace(prefix[0], prefix[1], 1)
+        return filename, mutated
+
+    cases: list[tuple[str, str, str, str]] = [
+        ("positive_control", "import_csmar.py", import_source, ""),
+        ("wrong_script", "wrong_csmar.py", import_source, ""),
+    ]
+    filename, source = replaced(
+        'conn.execute("DELETE FROM dividends")', 'conn.execute("DROP TABLE dividends")',
+        filename="wrong_csmar.py")
+    cases.append(("wrong_script_drop", filename, source, ""))
+    filename, source = replaced(
+        "with exclusive_update(paths.duckdb_path):", "with contextlib.nullcontext():",
+        prefix=("import argparse\n", "import argparse\nimport contextlib\n"))
+    cases.append(("wrong_lock", filename, source, "missing writer lock"))
+    filename, source = replaced(
+        "with exclusive_update(paths.duckdb_path):", "with exclusive_update(Path('other.duckdb')):")
+    cases.append(("wrong_lock_path", filename, source, "missing writer lock"))
+    filename, source = replaced(
+        "with store.transaction() as conn:", "with store.write_connection() as conn:")
+    cases.append(("write_connection_not_transaction", filename, source, "transaction()"))
+    filename, source = replaced(
+        'parser.add_argument("--yes", action="store_true", default=False, help="确认写入正式数据库（默认 dry-run）")',
+        'parser.add_argument("--yes", action="store_true", default=True, help="确认写入正式数据库（默认 dry-run）")')
+    cases.append(("wrong_flag_default_true", filename, source, "--yes"))
+    filename, source = replaced(
+        '    parser.add_argument("--yes", action="store_true", default=False, help="确认写入正式数据库（默认 dry-run）")\n',
+        "")
+    cases.append(("wrong_flag_removed", filename, source, "missing --yes write switch"))
+    filename, source = replaced(
+        "args = parser.parse_args(argv)", "args = argparse.Namespace()")
+    cases.append(("wrong_parser", filename, source, "parser not bound"))
+    filename, source = replaced(
+        '    if not confirm_destructive(args.yes):\n        logger.error("[ABORT] 未获得确认，已终止。")\n        return 2\n',
+        "")
+    cases.append(("remove_confirm", filename, source, "confirm_destructive"))
+    filename, source = replaced(
+        '            backup_tables(store, tables, tag="import-csmar")\n', "")
+    cases.append(("no_backup", filename, source, "backup_tables"))
+    filename, source = replaced(
+        "            with store.transaction() as conn:\n",
+        "            with contextlib.nullcontext() as conn:\n",
+        prefix=("import argparse\n", "import argparse\nimport contextlib\n"))
+    cases.append(("no_transaction", filename, source, "transaction()"))
+    filename, source = replaced(
+        'conn.execute("DELETE FROM dividends")', 'conn.execute("DELETE FROM indicator_snapshot")')
+    cases.append(("other_table", filename, source, ""))
+    filename, source = replaced(
+        'conn.execute("DELETE FROM dividends")', 'conn.execute("DROP TABLE dividends")')
+    cases.append(("drop_same_table", filename, source, ""))
+    filename, source = replaced(
+        'conn.execute("DELETE FROM dividends")', 'conn.execute("TRUNCATE TABLE dividends")')
+    cases.append(("truncate_same_table", filename, source, ""))
+    return cases
+
+
+def test_dividends_coverage_only_authorizes_real_csmar_whole_reload(tmp_path: Path) -> None:
+    from scripts.verify_no_dangerous_maintenance import (
+        COVERED_TABLES,
+        FULL_TABLE_RELOAD_ALLOWLIST,
+        scan_script,
+    )
+
+    assert "dividends" in COVERED_TABLES
+    assert "import_csmar.py:dividends" in FULL_TABLE_RELOAD_ALLOWLIST
+    import_source = (SCRIPTS_DIR / "import_csmar.py").read_text(encoding="utf-8")
+    cases = _dividends_reload_cases(import_source)
+    names = [name for name, _file, _src, _fragment in cases]
+    assert len(names) == len(set(names))
+    assert frozenset(names) == REQUIRED_DIVIDENDS_RELOAD_CASE_NAMES
+    for name, filename, source, expected_fragment in cases:
+        case_dir = tmp_path / name
+        case_dir.mkdir()
+        target = case_dir / filename
+        target.write_text(source, encoding="utf-8")
+        findings = scan_script(target, root=case_dir)
+        relevant = [
+            finding for finding in findings
+            if finding.table in {"dividends", "indicator_snapshot"}
+        ]
+        if name == "positive_control":
+            assert len(relevant) == 1, [f.describe() for f in findings]
+            positive = relevant[0]
+            assert positive.op == "delete" and positive.table == "dividends"
+            assert positive.allowlisted and not positive.violation, positive.describe()
+            assert positive.has_lock and positive.has_guard and not positive.contract_problem
+            continue
+        assert relevant, f"{name}: no covered dividends finding"
+        red = [finding for finding in relevant if finding.violation]
+        assert red, f"{name}: dividends finding must be red: {[f.describe() for f in relevant]}"
+        if expected_fragment:
+            assert any(expected_fragment in (finding.contract_problem or "") for finding in red), (
+                name, expected_fragment, [f.describe() for f in red],
+            )
+        if name in {"other_table", "drop_same_table", "truncate_same_table"}:
+            assert all(not finding.allowlisted for finding in red), (
+                name, [f.describe() for f in red],
+            )
+        if name in {"wrong_script", "wrong_script_drop"}:
+            assert all(not finding.allowlisted for finding in relevant), (
+                name, [f.describe() for f in relevant],
+            )
+        if name in {"no_backup", "no_transaction", "write_connection_not_transaction"}:
+            assert all(finding.allowlisted for finding in red), (
+                "the allowlist entry alone must not authorize missing backup/transaction",
+                [f.describe() for f in red],
+            )
+    drop = [f for f in scan_script(
+        tmp_path / "drop_same_table" / "import_csmar.py", root=tmp_path / "drop_same_table",
+    ) if f.table == "dividends"]
+    assert len(drop) == 1 and drop[0].op == "drop" and drop[0].violation
+    truncate = [f for f in scan_script(
+        tmp_path / "truncate_same_table" / "import_csmar.py", root=tmp_path / "truncate_same_table",
+    ) if f.table == "dividends"]
+    assert len(truncate) == 1 and truncate[0].op == "truncate" and truncate[0].violation
+
+
 def test_receiver_proof_rejects_unproven_reader_and_records_rejection(tmp_path: Path) -> None:
     script = tmp_path / "bad_reader.py"
     script.write_text(
@@ -2470,6 +2621,52 @@ def _alias_fake_lock(source: str) -> str:
     return mutated
 
 
+def _move_init_out_of_lock(source: str) -> str:
+    """Move the canonical schema init before exclusive_update (task-81/task-184)."""
+    candidates = [
+        (
+            "        with exclusive_update(paths.duckdb_path):\n"
+            "            init_duckdb_schema(duck)\n",
+            "        init_duckdb_schema(duck)\n"
+            "        with exclusive_update(paths.duckdb_path):\n",
+        ),
+        (
+            "        with exclusive_update(paths.duckdb_path):\n"
+            '            report["exposure_phase"] = "locked"\n'
+            '            report["schema_init_started"] = True\n'
+            "            init_duckdb_schema(duck)\n"
+            '            report["schema_init_ran"] = True\n',
+            '        report["schema_init_started"] = True\n'
+            "        init_duckdb_schema(duck)\n"
+            '        report["schema_init_ran"] = True\n'
+            "        with exclusive_update(paths.duckdb_path):\n"
+            '            report["exposure_phase"] = "locked"\n',
+        ),
+        (
+            "        with exclusive_update(paths.duckdb_path):\n"
+            '            report["exchange_summary_before_init"] = _summary_rows(duck)\n'
+            '            report["listed_flags_null_before_init"] = _null_listed_count(duck)\n'
+            '            report["exposure_phase"] = "locked"\n'
+            '            report["schema_init_started"] = True\n'
+            "            init_duckdb_schema(duck)\n"
+            '            report["schema_init_ran"] = True\n',
+            '        report["exchange_summary_before_init"] = _summary_rows(duck)\n'
+            '        report["listed_flags_null_before_init"] = _null_listed_count(duck)\n'
+            '        report["exposure_phase"] = "locked"\n'
+            '        report["schema_init_started"] = True\n'
+            "        init_duckdb_schema(duck)\n"
+            '        report["schema_init_ran"] = True\n'
+            "        with exclusive_update(paths.duckdb_path):\n",
+        ),
+    ]
+    for old, new in candidates:
+        if old in source:
+            mutated = source.replace(old, new, 1)
+            assert mutated != source
+            return mutated
+    raise AssertionError("move_init_out_of_lock anchor not found")
+
+
 def _lock_mutations() -> list[tuple[str, object, str]]:
     return [
         (
@@ -2530,13 +2727,7 @@ def _lock_mutations() -> list[tuple[str, object, str]]:
         ("remove_yes_argument", _remove_yes_argument, "missing --yes write switch"),
         (
             "move_init_out_of_lock",
-            lambda source: source.replace(
-                "        with exclusive_update(paths.duckdb_path):\n"
-                "            init_duckdb_schema(duck)\n",
-                "        init_duckdb_schema(duck)\n"
-                "        with exclusive_update(paths.duckdb_path):\n",
-                1,
-            ),
+            _move_init_out_of_lock,
             "schema_init@",
         ),
     ]
@@ -2575,15 +2766,19 @@ def test_cli_lock_coverage_mutations_fail_closed(tmp_path: Path) -> None:
         assert violations, script_name
         assert "transaction@line" in violations[0].contract_problem, violations[0].contract_problem
 
+    # task-184: revert now reports exposure_phase/schema_init/backup progress
+    # around the canonic init/backup/transaction calls; mutate those real
+    # call sites out of the writer lock instead of anchoring stale lines.
     revert_backup = _lock_mutant(
         tmp_path, "revert_sse_circ.py",
         lambda source: source.replace(
             "        with exclusive_update(paths.duckdb_path):\n"
-            "            init_duckdb_schema(duck)\n"
-            "            backup_tables(duck, [\"stock_meta\"], tag=\"revert-sse-circ\")\n",
+            '            report["exchange_summary_before_init"] = _summary_rows(duck)\n',
+            '        report["backup_started"] = True\n'
             "        backup_tables(duck, [\"stock_meta\"], tag=\"revert-sse-circ\")\n"
+            '        report["backup_completed"] = True\n'
             "        with exclusive_update(paths.duckdb_path):\n"
-            "            init_duckdb_schema(duck)\n",
+            '            report["exchange_summary_before_init"] = _summary_rows(duck)\n',
             1,
         ),
     )
@@ -2595,15 +2790,11 @@ def test_cli_lock_coverage_mutations_fail_closed(tmp_path: Path) -> None:
         tmp_path, "revert_sse_circ.py",
         lambda source: source.replace(
             "        with exclusive_update(paths.duckdb_path):\n"
-            "            init_duckdb_schema(duck)\n"
-            "            backup_tables(duck, [\"stock_meta\"], tag=\"revert-sse-circ\")\n"
-            "            with duck.transaction() as conn:\n"
-            "                conn.execute(UPDATE_SQL)\n",
+            '            report["exchange_summary_before_init"] = _summary_rows(duck)\n',
             "        with duck.transaction() as conn:\n"
-            "            with exclusive_update(paths.duckdb_path):\n"
-            "                init_duckdb_schema(duck)\n"
-            "                backup_tables(duck, [\"stock_meta\"], tag=\"revert-sse-circ\")\n"
-            "                conn.execute(UPDATE_SQL)\n",
+            "            pass\n"
+            "        with exclusive_update(paths.duckdb_path):\n"
+            '            report["exchange_summary_before_init"] = _summary_rows(duck)\n',
             1,
         ),
     )

@@ -69,7 +69,7 @@ SQLITE_DANGEROUS_TABLES = frozenset({
 #: Beyond the historical delete-only set: derived beta rows and the archive
 #: registry were moved into checked maintenance SQL, so they stay covered.
 COVERED_EXTRA_TABLES = frozenset(
-    {"stock_meta", "stock_beta", "raw_response_archive_partitions"}
+    {"stock_meta", "stock_beta", "raw_response_archive_partitions", "dividends"}
 )
 PROTECTED_TABLES = MAIN_TABLES | SQLITE_DANGEROUS_TABLES
 COVERED_TABLES = PROTECTED_TABLES | COVERED_EXTRA_TABLES
@@ -78,6 +78,7 @@ FULL_TABLE_RELOAD_ALLOWLIST = frozenset({
     "import_csmar.py:income_statement",
     "import_csmar.py:cash_flow",
     "import_csmar.py:stock_meta",
+    "import_csmar.py:dividends",
 })
 _GUARD_NAMES = frozenset({"dry_run", "yes", "execute", "confirm", "confirmation", "confirm_destructive"})
 _DANGEROUS_FACTORY_NAMES = frozenset({"SQLiteStore", "DuckDBStore"})
@@ -6192,11 +6193,30 @@ def scan_script(path: Path, *, root: Path) -> list[DeleteFinding]:
         return problems
 
     coverage_problems = _protected_lock_problems() if cli_audit.has_cli else []
+    protected_labels = frozenset(
+        label for _call, _function, label in lock_analysis.protected_calls()
+    )
 
-    def _contract_problem(proof: str, kinds: frozenset[str], has_lock: bool, requires_lock: bool) -> str:
-        if not requires_lock:
-            return ""
+    def _is_allowlisted(file_path: Path, table: str, operation: str) -> bool:
+        # The allowlist authorizes only the real whole-table DELETE reload;
+        # DROP/TRUNCATE/UPDATE against the same table must stay violations, and
+        # the allowlisted reload still has to prove backup + transaction below.
+        if operation != "delete":
+            return False
+        return f"{_relative_key(file_path, root)}:{table}" in FULL_TABLE_RELOAD_ALLOWLIST
+
+    def _contract_problem(
+        proof: str, kinds: frozenset[str], has_lock: bool, requires_lock: bool,
+        *, allowlisted: bool = False,
+    ) -> str:
         problems: list[str] = []
+        if allowlisted:
+            if "backup" not in protected_labels:
+                problems.append("allowlisted full-table reload requires a real backup_tables call")
+            if "transaction" not in protected_labels:
+                problems.append("allowlisted full-table reload requires a real transaction() write scope")
+        if not requires_lock:
+            return "; ".join(dict.fromkeys(item for item in problems if item))
         problems.extend(cli_audit.problems)
         problems.extend(lock_analysis.problems)
         if confirm_used and "yes" not in cli_audit.declared_fields:
@@ -6282,16 +6302,16 @@ def scan_script(path: Path, *, root: Path) -> list[DeleteFinding]:
                     evidence_parts.append("confirm=" + ",".join(sorted(kinds)))
                 if overlay.evidence:
                     evidence_parts.append(overlay.evidence)
+                finding_allowlisted = _is_allowlisted(path, finding_table, finding_op)
                 requires_lock = cli_audit.has_cli and overlay.proof not in _LOCK_EXEMPT_PROOFS
-                contract = _contract_problem(overlay.proof, kinds, has_lock, requires_lock)
+                contract = _contract_problem(
+                    overlay.proof, kinds, has_lock, requires_lock, allowlisted=finding_allowlisted,
+                )
                 findings.append(DeleteFinding(
                     path=path, line=call.lineno, table=finding_table,
                     function=function_name, sql=finding_sql.strip(),
                     has_where=finding_where, has_guard=has_guard,
-                    allowlisted=(
-                        f"{_relative_key(path, root)}:{finding_table}"
-                        in FULL_TABLE_RELOAD_ALLOWLIST
-                    ),
+                    allowlisted=finding_allowlisted,
                     schema=schema, module_call=False, op=finding_op,
                     proof=overlay.proof, evidence=";".join(evidence_parts),
                     proof_status=overlay.proof_status,
@@ -6349,11 +6369,14 @@ def scan_script(path: Path, *, root: Path) -> list[DeleteFinding]:
             if rejected.evidence:
                 evidence_parts.append(rejected.evidence)
         requires_lock = cli_audit.has_cli and proof not in _LOCK_EXEMPT_PROOFS
-        contract = _contract_problem(proof, kinds, has_lock, requires_lock)
+        allowlisted = _is_allowlisted(path, table, operation)
+        contract = _contract_problem(
+            proof, kinds, has_lock, requires_lock, allowlisted=allowlisted,
+        )
         findings.append(DeleteFinding(
             path=path, line=call.lineno, table=table, function=function_name,
             sql=sql.strip(), has_where=has_where, has_guard=has_guard,
-            allowlisted=f"{_relative_key(path, root)}:{table}" in FULL_TABLE_RELOAD_ALLOWLIST,
+            allowlisted=allowlisted,
             schema=schema, module_call=function is None, op=operation, proof=proof,
             evidence=";".join(evidence_parts),
             proof_status=rejected_overlays[0].proof_status if rejected_overlays else "",

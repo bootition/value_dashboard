@@ -152,10 +152,12 @@ def _backup(duck: DuckDBStore, tag: str) -> Path:
 
 
 def _apply(duck: DuckDBStore, plan: pd.DataFrame, backup_dir: Path) -> dict:
-    """Write the planned update + batch + lineage in one transaction.
+    """Write the planned update + batch + lineage in one real transaction.
 
+    Uses ``DuckDBStore.transaction()`` (explicit BEGIN/COMMIT/ROLLBACK) so a
+    failure in fetch_batch or source_audit rolls back the preceding UPDATE too.
     The caller (main) owns the single exclusive_update(paths.duckdb_path) scope
-    that also covers _backup; this helper must not acquire a nested lock.
+    that also covers _backup; this helper must not acquire a nested update lock.
     """
     batch_id = uuid.uuid4().hex
     fetch_time = datetime.now(UTC).replace(tzinfo=None)
@@ -167,7 +169,7 @@ def _apply(duck: DuckDBStore, plan: pd.DataFrame, backup_dir: Path) -> dict:
     frame["value"] = pd.to_numeric(frame["value"], errors="coerce")
     frame = frame.dropna(subset=["value"])
 
-    with duck.write_connection() as conn:
+    with duck.transaction() as conn:
         conn.register(stage, frame)
         try:
             before = conn.execute(
