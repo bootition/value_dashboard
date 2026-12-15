@@ -13,8 +13,20 @@ Policy:
   - All writes (stock_meta + fetch_batch + raw_response_archive + source_audit)
     commit in ONE DuckDB transaction. No partial publication.
 
+Write discipline (2026-12-15):
+  - Default (no --yes) is an explicit dry-run preview: source validation and
+    planning run read-only, evidence is written, but schema init, writer lock,
+    and every database write are skipped.
+  - --yes is the only CLI write switch (literal store_true, default False).
+    Writes also require canonical _maintenance_safety.confirm_destructive, then
+    schema init and the single publication transaction run inside
+    exclusive_update(paths.duckdb_path).
+  - Missing/unvalidated rows or source failures never masquerade as completed
+    publication; report/evidence keeps mode/planned/written/reason truthful.
+
 Usage:
   python scripts/rebuild_share_capital.py --evidence docs/evidence/evidence-share-capital-rebuild-<date>.json
+  python scripts/rebuild_share_capital.py --evidence <path> --yes  # publish
 Requires explicit profile env (VD_ENV/VD_DUCKDB_PATH/VD_SQLITE_PATH/...).
 """
 
@@ -30,14 +42,21 @@ import sys
 import time
 import uuid
 from pathlib import Path
+from typing import Any
 
 import requests
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 
-from app.core.share_name import clean_share_name, share_names_match
-from app.core.storage.duckdb_store import DuckDBStore
-from app.core.storage.path_policy import resolve_and_validate_paths
+from app.core.share_name import clean_share_name, share_names_match  # noqa: E402
+from app.core.storage.duckdb_store import DuckDBStore, DuckDBWriteLockError  # noqa: E402
+from app.core.storage.path_policy import (  # noqa: E402
+    PathIsolationError,
+    resolve_and_validate_paths,
+)
+from app.core.storage.schema import init_duckdb_schema  # noqa: E402
+from app.core.storage.update_lock import UpdateLockError, exclusive_update  # noqa: E402
+from scripts._maintenance_safety import confirm_destructive  # noqa: E402
 
 logger = logging.getLogger("rebuild_share_capital")
 
@@ -168,14 +187,44 @@ def fetch_bse_official() -> tuple[dict[str, dict], str]:
     return out, raw
 
 
-def main() -> int:
-    parser = argparse.ArgumentParser()
+def _write_evidence(path: Path, report: dict[str, Any]) -> None:
+    path.parent.mkdir(parents=True, exist_ok=True)
+    path.write_text(json.dumps(report, ensure_ascii=False, indent=2, default=str), encoding="utf-8")
+
+
+def _fill_plan_report(
+    report: dict[str, Any],
+    accepted: list[dict],
+    skip_reasons: dict[str, list[str]],
+) -> None:
+    report["planned"] = len(accepted)
+    report["skipped"] = {k: len(v) for k, v in sorted(skip_reasons.items())}
+    report["skipped_codes"] = {k: v[:50] for k, v in sorted(skip_reasons.items())}
+    per_exchange: dict[str, dict] = {}
+    for row in accepted:
+        bucket = per_exchange.setdefault(row["exchange"], {"planned": 0, "written": 0})
+        bucket["planned"] += 1
+    report["per_exchange"] = per_exchange
+    report["samples"] = accepted[:5] + accepted[-5:]
+    report["fetch_failures"] = len(skip_reasons.get("tencent_fetch_failed", []))
+
+
+def main(argv: list[str] | None = None) -> int:
+    parser = argparse.ArgumentParser(description="重建股本数据（默认 dry-run；--yes 才出版）")
+    parser.add_argument(
+        "--yes", action="store_true", default=False,
+        help="确认出版到数据库（缺省 = dry-run 只读预览）",
+    )
     parser.add_argument("--evidence", required=True, help="evidence JSON output path")
     parser.add_argument("--only-codes", nargs="*", default=None, help="restrict to specific codes (testing)")
-    args = parser.parse_args()
+    args = parser.parse_args(argv)
 
     logging.basicConfig(level=logging.INFO, format="%(asctime)s %(levelname)s %(message)s")
-    paths = resolve_and_validate_paths()
+    try:
+        paths = resolve_and_validate_paths()
+    except PathIsolationError as error:
+        logger.error("path validation failed: %s", error)
+        return 2
     duck = DuckDBStore(paths=paths)
     evidence_path = Path(args.evidence)
 
@@ -189,24 +238,44 @@ def main() -> int:
     codes = [r["stock_code"] for r in universe]
     logger.info("universe: %d listed stocks", len(codes))
 
-    logger.info("fetching SZSE official list...")
-    szse_official, szse_raw = fetch_szse_official()
-    logger.info("SZSE official: %d rows", len(szse_official))
-    logger.info("fetching BSE official list...")
-    bse_official, bse_raw = fetch_bse_official()
-    logger.info("BSE official: %d rows", len(bse_official))
-
-    report = {
+    report: dict[str, Any] = {
         "captured_at": dt.datetime.now(dt.UTC).isoformat(),
         "env": paths.env.value,
         "duckdb_path": str(paths.duckdb_path),
+        "evidence_path": str(evidence_path),
+        "mode": "write" if args.yes else "dry_run",
+        "yes": bool(args.yes),
         "universe": len(codes),
+        "planned": 0,
         "written": 0,
+        "fetch_failures": 0,
         "skipped": {},
+        "skipped_codes": {},
         "mismatches": [],
         "per_exchange": {},
         "samples": [],
+        "status": "planning",
+        "reason": "",
     }
+
+    logger.info("fetching SZSE official list...")
+    try:
+        szse_official, szse_raw = fetch_szse_official()
+        logger.info("SZSE official: %d rows", len(szse_official))
+        logger.info("fetching BSE official list...")
+        bse_official, bse_raw = fetch_bse_official()
+        logger.info("BSE official: %d rows", len(bse_official))
+    except Exception as error:  # noqa: BLE001 - report real source failure; fail closed
+        report["status"] = "aborted_source_fetch"
+        report["error"] = (
+            f"exchange official list fetch failed; nothing written; evidence={evidence_path}: "
+            f"{type(error).__name__}: {error}"
+        )
+        report["reason"] = report["error"]
+        _write_evidence(evidence_path, report)
+        logger.error("%s", report["error"])
+        return 1
+
     skip_reasons: dict[str, list[str]] = {}
 
     def skip(reason: str, code: str) -> None:
@@ -327,12 +396,44 @@ def main() -> int:
         if (i // BATCH_SIZE) % 20 == 0:
             logger.info("progress %d/%d accepted=%d", i + len(chunk), len(codes), len(accepted))
 
-    logger.info("accepted=%d skipped=%d mismatches=%d", len(accepted), sum(len(v) for v in skip_reasons.values()), len(report["mismatches"]))
+    _fill_plan_report(report, accepted, skip_reasons)
+    fetch_failures = int(report["fetch_failures"])
+    logger.info(
+        "accepted=%d skipped=%d mismatches=%d fetch_failures=%d",
+        len(accepted), sum(len(v) for v in skip_reasons.values()), len(report["mismatches"]), fetch_failures,
+    )
 
     if not accepted:
-        report["error"] = "no validated rows; nothing written"
-        evidence_path.write_text(json.dumps(report, ensure_ascii=False, indent=2), encoding="utf-8")
+        report["status"] = "no_validated_rows"
+        report["written"] = 0
+        report["error"] = (
+            f"no validated rows; nothing written; db={paths.duckdb_path}; evidence={evidence_path}"
+        )
+        report["reason"] = report["error"]
+        _write_evidence(evidence_path, report)
+        logger.error("%s", report["error"])
         return 1
+
+    if not args.yes:
+        report["status"] = "dry_run_partial" if fetch_failures else "dry_run"
+        report["reason"] = (
+            f"preview only; no schema init, writer lock, or database write; "
+            f"{fetch_failures} code(s) skipped after tencent fetch failure"
+            if fetch_failures
+            else "preview only; no schema init, writer lock, or database write; pass --yes to publish"
+        )
+        _write_evidence(evidence_path, report)
+        logger.info(
+            "[DRY RUN] planned=%d written=0 evidence=%s", len(accepted), evidence_path,
+        )
+        return 1 if fetch_failures else 0
+
+    if not confirm_destructive(args.yes):
+        report["status"] = "aborted_unconfirmed"
+        report["written"] = 0
+        report["reason"] = "destructive publication not confirmed by operator; nothing written"
+        _write_evidence(evidence_path, report)
+        return 2
 
     # ── single-transaction publication with full lineage ─────────────────
     combined_raw = "\n".join(tencent_raw_parts) + "\n===SZSE===\n" + szse_raw + "\n===BSE===\n" + bse_raw
@@ -341,58 +442,61 @@ def main() -> int:
     fetch_time = dt.datetime.now(dt.UTC).isoformat()
     batch_id = str(uuid.uuid4())
 
-    with duck.transaction() as conn:
-        for row in accepted:
-            conn.execute(
-                """UPDATE stock_meta SET total_shares = ?, circ_shares = ?, updated_at = now()
-                   WHERE stock_code = ?""",
-                [row["total"], row["circ"], row["stock_code"]],
-            )
-        conn.execute(
-            """INSERT INTO fetch_batch
-               (batch_id, data_type, source, adapter_version, fetch_time, raw_response_hash, row_count, confidence)
-               VALUES (?, ?, ?, ?, ?, ?, ?, ?)""",
-            [batch_id, "share_capital", "tencent+exchange_lists", "rebuild_share_capital-1.0",
-             fetch_time, raw_hash, len(accepted), "approximate"],
-        )
-        conn.execute(
-            """INSERT INTO raw_response_archive
-               (raw_response_hash, source, fetch_time, payload, api_version, integrity_verified)
-               VALUES (?, ?, ?, ?, ?, TRUE)
-               ON CONFLICT(raw_response_hash) DO NOTHING""",
-            [raw_hash, "tencent+exchange_lists", fetch_time, raw_bytes, "rebuild_share_capital-1.0"],
-        )
-        audit_rows = []
-        for row in accepted:
-            report_date = (
-                f"{row['as_of'][:4]}-{row['as_of'][4:6]}-{row['as_of'][6:8]}"
-                if row["as_of"] and re.fullmatch(r"\d{8}", row["as_of"])
-                else (row["as_of"] or fetch_time[:10])
-            )
-            for field, value in (("total_shares", row["total"]), ("circ_shares", row["circ"])):
-                audit_rows.append((
-                    row["stock_code"], field, report_date, value, row["source"],
-                    batch_id, fetch_time, raw_hash, "approximate", None, "rebuild_share_capital-1.0",
-                ))
-        conn.executemany(
-            """INSERT INTO source_audit
-               (stock_code, field_name, report_date, value, source, fetch_batch_id,
-                fetch_time, raw_response_hash, confidence, reason_code, api_version)
-               VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)""",
-            audit_rows,
-        )
+    try:
+        with exclusive_update(paths.duckdb_path):
+            init_duckdb_schema(duck)
+            with duck.transaction() as conn:
+                for row in accepted:
+                    conn.execute(
+                        """UPDATE stock_meta SET total_shares = ?, circ_shares = ?, updated_at = now()
+                           WHERE stock_code = ?""",
+                        [row["total"], row["circ"], row["stock_code"]],
+                    )
+                conn.execute(
+                    """INSERT INTO fetch_batch
+                       (batch_id, data_type, source, adapter_version, fetch_time, raw_response_hash, row_count, confidence)
+                       VALUES (?, ?, ?, ?, ?, ?, ?, ?)""",
+                    [batch_id, "share_capital", "tencent+exchange_lists", "rebuild_share_capital-1.0",
+                     fetch_time, raw_hash, len(accepted), "approximate"],
+                )
+                conn.execute(
+                    """INSERT INTO raw_response_archive
+                       (raw_response_hash, source, fetch_time, payload, api_version, integrity_verified)
+                       VALUES (?, ?, ?, ?, ?, TRUE)
+                       ON CONFLICT(raw_response_hash) DO NOTHING""",
+                    [raw_hash, "tencent+exchange_lists", fetch_time, raw_bytes, "rebuild_share_capital-1.0"],
+                )
+                audit_rows = []
+                for row in accepted:
+                    report_date = (
+                        f"{row['as_of'][:4]}-{row['as_of'][4:6]}-{row['as_of'][6:8]}"
+                        if row["as_of"] and re.fullmatch(r"\d{8}", row["as_of"])
+                        else (row["as_of"] or fetch_time[:10])
+                    )
+                    for field, value in (("total_shares", row["total"]), ("circ_shares", row["circ"])):
+                        audit_rows.append((
+                            row["stock_code"], field, report_date, value, row["source"],
+                            batch_id, fetch_time, raw_hash, "approximate", None, "rebuild_share_capital-1.0",
+                        ))
+                conn.executemany(
+                    """INSERT INTO source_audit
+                       (stock_code, field_name, report_date, value, source, fetch_batch_id,
+                        fetch_time, raw_response_hash, confidence, reason_code, api_version)
+                       VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)""",
+                    audit_rows,
+                )
+    except (UpdateLockError, DuckDBWriteLockError) as error:
+        report["status"] = "aborted_locked"
+        report["written"] = 0
+        report["reason"] = f"another writer holds the database lock; nothing written: {error}"
+        _write_evidence(evidence_path, report)
+        return 4
 
     report["written"] = len(accepted)
     report["batch_id"] = batch_id
     report["raw_response_hash"] = raw_hash
-    report["skipped"] = {k: len(v) for k, v in sorted(skip_reasons.items())}
-    report["skipped_codes"] = {k: v[:50] for k, v in sorted(skip_reasons.items())}
-    per_exchange: dict[str, dict] = {}
-    for row in accepted:
-        bucket = per_exchange.setdefault(row["exchange"], {"written": 0})
-        bucket["written"] += 1
-    report["per_exchange"] = per_exchange
-    report["samples"] = accepted[:5] + accepted[-5:]
+    for bucket in report["per_exchange"].values():
+        bucket["written"] = bucket["planned"]
 
     # ── post-write verification ──────────────────────────────────────────
     bad = duck.read_query(
@@ -415,11 +519,23 @@ def main() -> int:
         "missing_by_exchange": missing,
         "audit_rows_for_batch": audit_count,
     }
-    evidence_path.parent.mkdir(parents=True, exist_ok=True)
-    evidence_path.write_text(json.dumps(report, ensure_ascii=False, indent=2, default=str), encoding="utf-8")
+    if bad != 0:
+        report["status"] = "post_verification_failed"
+        report["reason"] = f"post-write verification found {bad} listed rows with circ_shares > total_shares"
+    elif fetch_failures:
+        report["status"] = "partial_publication"
+        report["reason"] = (
+            f"published {len(accepted)} validated rows, but {fetch_failures} code(s) skipped after tencent fetch failure"
+        )
+    else:
+        report["status"] = "completed"
+        report["reason"] = "published validated rows in one transaction under exclusive_update"
+    _write_evidence(evidence_path, report)
     logger.info("evidence written to %s", evidence_path)
     logger.info("post verification: circ>total listed = %d, audit rows = %d", bad, audit_count)
-    return 0 if bad == 0 else 3
+    if bad != 0:
+        return 3
+    return 1 if fetch_failures else 0
 
 
 if __name__ == "__main__":
