@@ -1,5 +1,5 @@
 <script setup lang="ts">
-import { computed } from 'vue'
+import { computed, ref, watch } from 'vue'
 import { NButton } from 'naive-ui'
 import { isRuleNode, generateRuleId } from '../types/screening.ts'
 import type { IndicatorOption, ScreeningRuleNode } from '../types/screening.ts'
@@ -43,7 +43,37 @@ const emit = defineEmits<{
   warn: [message: string]
 }>()
 
-const logicCopy = computed(() => props.node.logic === 'AND'
+/**
+ * 逻辑值的响应式投影（task-197）。
+ *
+ * 父组件传进来的 `node` 可能是 `reactive()` 代理（ScreeningPage 的 ruleTree），
+ * 也可能是普通对象（组件测试等浅层传参）。props 是 shallowReactive，只追踪
+ * `props.node` 这个引用：当 `node.logic` 在未代理对象上被改写时，直接读
+ * `props.node.logic` 不会触发重算，按钮选中态 / 文案 / 连接词就会与真实节点脱节。
+ *
+ * `logicView` 只镜像权威值 `props.node.logic`，不是第二份规则状态：
+ * - 所有写入都经 `setLogic()` 落到同一个 `props.node` 对象（不 clone、不换引用），
+ *   保存/运行读取的仍是那个节点；
+ * - `props.node` 被父组件替换，或 reactive 节点的 logic 被外部载入改写时，
+ *   watcher 会把投影重新对齐到当前节点（不会绑死在旧对象上）。
+ */
+const logicView = ref<ScreeningRuleNode['logic']>(props.node.logic)
+
+watch(
+  [() => props.node, () => props.node.logic],
+  ([node]) => {
+    logicView.value = node.logic
+  },
+  { immediate: true },
+)
+
+/** 切换逻辑的唯一入口：先改真实节点，再同步投影，避免 UI 与节点半拍。 */
+function setLogic(logic: ScreeningRuleNode['logic']): void {
+  props.node.logic = logic
+  logicView.value = logic
+}
+
+const logicCopy = computed(() => logicView.value === 'AND'
   ? {
       title: props.isRoot ? '同时满足全部条件' : '组内条件全部成立',
       description: '每一条都通过，股票才会进入结果。',
@@ -150,10 +180,10 @@ function updateParam(index: number, key: string, value: string | number | undefi
         <p>{{ logicCopy.description }}</p>
       </div>
       <div class="logic-switch" role="radiogroup" :aria-label="isRoot ? '筛选匹配方式' : '条件组匹配方式'">
-        <button type="button" :class="{ active: node.logic === 'AND' }" :aria-checked="node.logic === 'AND'" role="radio" @click="node.logic = 'AND'">
+        <button type="button" :class="{ active: logicView === 'AND' }" :aria-checked="logicView === 'AND'" role="radio" @click="setLogic('AND')">
           全部成立
         </button>
-        <button type="button" :class="{ active: node.logic === 'OR' }" :aria-checked="node.logic === 'OR'" role="radio" @click="node.logic = 'OR'">
+        <button type="button" :class="{ active: logicView === 'OR' }" :aria-checked="logicView === 'OR'" role="radio" @click="setLogic('OR')">
           任一成立
         </button>
       </div>
