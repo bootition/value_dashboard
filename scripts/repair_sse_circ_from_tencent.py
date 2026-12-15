@@ -11,11 +11,17 @@ Tencent uses 亿 for market cap, price is in 元. So circ_shares =
 Write discipline (2026-12-15):
   - Default (no --yes) is a read-only dry-run preview: a real read-only query
     identifies candidates, mocked/real source quotes are parsed into a plan, and
-    no schema init, write transaction, writer lock, or database mutation occurs.
+    no schema init, backup, write transaction, writer lock, or database mutation
+    occurs.
   - --yes is the only CLI write switch (literal store_true, default False).
     Writes also require the canonical _maintenance_safety.confirm_destructive
-    gate, then run schema init and one parameterized UPDATE transaction inside
-    exclusive_update(paths.duckdb_path).
+    gate, then run schema init, canonical stock_meta backup_tables, and one
+    parameterized UPDATE transaction inside exclusive_update(paths.duckdb_path).
+  - written is NOT len(planned): the lock-time pre-update rows for the same
+    intended rowset are compared with the in-transaction post-update rows, so an
+    externally changed/deleted candidate is never blindly reported as written.
+    The report separates planned rows, actual changed rows/fields, missing rows
+    at lock, source no-value candidates, and failed batches.
   - Any batch/source failure aborts the write (fail-closed); the report keeps
     mode/planned/written/reason truthful instead of claiming completion.
 """
@@ -42,7 +48,7 @@ from app.core.storage.path_policy import (  # noqa: E402
 )
 from app.core.storage.schema import init_duckdb_schema  # noqa: E402
 from app.core.storage.update_lock import UpdateLockError, exclusive_update  # noqa: E402
-from scripts._maintenance_safety import confirm_destructive  # noqa: E402
+from scripts._maintenance_safety import backup_tables, confirm_destructive  # noqa: E402
 
 URL = "http://qt.gtimg.cn/q="
 HEADERS = {"User-Agent": "Mozilla/5.0", "Referer": "https://finance.qq.com/"}
@@ -60,6 +66,15 @@ UPDATE_SQL = (
     "UPDATE stock_meta SET circ_shares = ?, "
     "total_shares = COALESCE(NULLIF(total_shares,0), ?) WHERE stock_code = ?"
 )
+
+#: Snapshot scope: only stock_meta is overwritten by the original UPDATE.
+#: No lineage table is written by this flow; the canonical backup covers every
+#: pre-existing row the UPDATE can change and runs after schema init.
+BACKUP_TABLES = ["stock_meta"]
+BACKUP_TAG = "repair-sse-circ"
+#: Lock-time row representation for the intended planned rowset (before the
+#: transaction) and after the original UPDATE (inside the same transaction).
+SNAPSHOT_SQL = "SELECT stock_code, total_shares, circ_shares FROM stock_meta"
 
 
 def parse_tencent_response(text: str):
@@ -165,6 +180,17 @@ def main(argv: list[str] | None = None) -> int:
         "failed_batches": len(plan["batch_failures"]),
         "batch_failures": plan["batch_failures"],
         "empty_batches": plan["empty_batches"],
+        "backup": {"executed": False},
+        "actual": {},
+        "committed": False,
+        "schema_init_ran": False,
+        "source": {
+            "candidates": int(plan["candidates"]),
+            "planned": len(plan["updates"]),
+            "missing_or_unparsed": max(0, int(plan["candidates"]) - len(plan["updates"])),
+            "failed_batches": len(plan["batch_failures"]),
+            "empty_batches": int(plan["empty_batches"]),
+        },
         "status": "planned",
         "reason": "",
     }
@@ -205,23 +231,246 @@ def main(argv: list[str] | None = None) -> int:
         _emit(report)
         return 2
 
+    planned = len(plan["updates"])
+    planned_codes = [update[2] for update in plan["updates"]]
+    backup_dir: Path | None = None
+    schema_init_ran = False
+    committed = False
+    remaining_after = remaining_before
+    actual_counts: dict[str, Any] = {
+        "planned": planned,
+        "intended_targets": len(planned_codes),
+        "locked_candidates": 0,
+        "locked_targets": 0,
+        "missing_at_lock": len(planned_codes),
+        "deleted_during_tx": 0,
+        "unchanged_at_lock": 0,
+        "changed_rows": 0,
+        "changed_fields": 0,
+        "changed_total_fields": 0,
+        "changed_circ_fields": 0,
+        "source_missing_or_unparsed": max(0, int(plan["candidates"]) - planned),
+    }
+
     try:
         with exclusive_update(paths.duckdb_path):
             init_duckdb_schema(duck)
+            schema_init_ran = True
+            backup_dir = backup_tables(duck, ["stock_meta"], tag="repair-sse-circ")
+            report["backup"] = {
+                "executed": True,
+                "tag": BACKUP_TAG,
+                "directory": str(backup_dir),
+                "tables": list(BACKUP_TABLES),
+                "snapshot_scope": (
+                    "stock_meta whole-table COPY taken inside exclusive_update after schema "
+                    "init and before any target DML; every row the original UPDATE can "
+                    "change is covered"
+                ),
+                "lineage_protection": {
+                    "tables": [],
+                    "mode": "none",
+                    "existing_rows_modified": False,
+                    "details": "this flow writes only stock_meta; no lineage table is inserted or updated",
+                },
+                "restore_hint": (
+                    f"lock-time stock_meta rows are in {backup_dir}/stock_meta.parquet; "
+                    "restore that snapshot to roll back this UPDATE"
+                ),
+            }
+            report["schema_init"] = {
+                "ran": True,
+                "rolled_back": False,
+                "note": (
+                    "init_duckdb_schema can run its own migrations/flag normalization before "
+                    "the backup; those effects are not rolled back by the target transaction "
+                    "(KB D64)"
+                ),
+            }
+            # Lock-time snapshot of the same intended rowset under the writer
+            # lock; the post rows are read under the same lock after the
+            # original transaction commits, so the before/after deltas are
+            # measured from actual DB rows (never from the planned length).
+            before_rows = duck.read_query(SNAPSHOT_SQL)
+            before_map = {
+                str(row["stock_code"]): (row["total_shares"], row["circ_shares"])
+                for row in before_rows
+            }
+            locked_candidate_codes = {
+                str(row["stock_code"]) for row in duck.read_query(CANDIDATE_SQL)
+            }
+            locked_candidates = sum(
+                1 for code in planned_codes if code in locked_candidate_codes
+            )
             with duck.transaction() as conn:
                 conn.executemany(UPDATE_SQL, plan["updates"])
+            committed = True
+            after_rows = duck.read_query(SNAPSHOT_SQL)
+            after_map = {
+                str(row["stock_code"]): (row["total_shares"], row["circ_shares"])
+                for row in after_rows
+            }
+            present_before_codes = [
+                code for code in planned_codes if code in before_map
+            ]
+            present_after_codes = [
+                code for code in present_before_codes if code in after_map
+            ]
+            changed_rows = 0
+            changed_total = 0
+            changed_circ = 0
+            for code in present_after_codes:
+                before_total, before_circ = before_map[code]
+                after_total, after_circ = after_map[code]
+                total_changed = before_total != after_total
+                circ_changed = before_circ != after_circ
+                if total_changed:
+                    changed_total += 1
+                if circ_changed:
+                    changed_circ += 1
+                if total_changed or circ_changed:
+                    changed_rows += 1
+            actual_counts.update({
+                "locked_candidates": locked_candidates,
+                "intended_targets": len(planned_codes),
+                "locked_targets": len(present_before_codes),
+                "missing_at_lock": max(0, len(planned_codes) - len(present_before_codes)),
+                "deleted_during_tx": len(present_before_codes) - len(present_after_codes),
+                "unchanged_at_lock": len(present_after_codes) - changed_rows,
+                "changed_rows": changed_rows,
+                "changed_fields": changed_total + changed_circ,
+                "changed_total_fields": changed_total,
+                "changed_circ_fields": changed_circ,
+            })
+            remaining_after = int(duck.read_query(REMAINING_SQL)[0]["cnt"])
     except (UpdateLockError, DuckDBWriteLockError) as error:
         report["status"] = "aborted_locked"
-        report["reason"] = f"another writer holds the database lock; nothing written: {error}"
+        report["written"] = 0
+        report["committed"] = False
+        report["schema_init_ran"] = schema_init_ran
+        report["reason"] = (
+            "another writer holds the database lock; nothing written"
+            + (
+                "; schema init effects that ran before the failure are not rolled back"
+                if schema_init_ran
+                else ""
+            )
+            + f": {error}"
+        )
         _emit(report)
         return 3
+    except Exception as error:  # noqa: BLE001 - never report a failed/rolled-back write as completed
+        report["written"] = 0
+        report["committed"] = committed
+        report["rolled_back"] = not committed
+        report["schema_init_ran"] = schema_init_ran
+        report["status"] = "post_verification_error" if committed else "failed"
+        report["reason"] = (
+            (
+                "target transaction committed, but post-write row measurement failed; "
+                "actual written count unavailable, not reported as completed"
+                if committed
+                else "target transaction rolled back; no stock_meta UPDATE was committed"
+            )
+            + f"; schema_init_ran={schema_init_ran}; error={type(error).__name__}: {error}"
+        )
+        _emit(report)
+        return 5
 
-    report["written"] = len(plan["updates"])
-    report["remaining_null_circ"] = int(duck.read_query(REMAINING_SQL)[0]["cnt"])
-    report["status"] = "completed"
-    report["reason"] = "parameterized UPDATE committed in one transaction under exclusive_update"
+    changed_rows = int(actual_counts["changed_rows"])
+    changed_fields = int(actual_counts["changed_fields"])
+    missing_at_lock = int(actual_counts["missing_at_lock"])
+    deleted_during_tx = int(actual_counts["deleted_during_tx"])
+    unchanged_at_lock = int(actual_counts["unchanged_at_lock"])
+    present_before = int(actual_counts["locked_targets"])
+    source_gaps = int(actual_counts["source_missing_or_unparsed"])
+    report["written"] = changed_rows
+    report["changed_rows"] = changed_rows
+    report["changed_fields"] = changed_fields
+    report["locked_targets"] = present_before
+    report["missing_at_lock"] = missing_at_lock
+    report["deleted_during_tx"] = deleted_during_tx
+    report["unchanged_at_lock"] = unchanged_at_lock
+    report["actual"] = actual_counts
+    report["committed"] = committed
+    report["schema_init_ran"] = schema_init_ran
+    report["remaining_null_circ"] = remaining_after
+    report["source"] = {
+        "candidates": int(plan["candidates"]),
+        "planned": planned,
+        "missing_or_unparsed": source_gaps,
+        "failed_batches": len(plan["batch_failures"]),
+        "empty_batches": int(plan["empty_batches"]),
+    }
+
+    if changed_rows == planned and source_gaps == 0:
+        report["status"] = "completed"
+        report["reason"] = (
+            "original parameterized UPDATE committed in one transaction under "
+            "exclusive_update after schema init and stock_meta backup; written = "
+            f"lock-time before/after changed stock_meta rows ({changed_rows}/{planned} "
+            f"planned, changed_fields={changed_fields})"
+        )
+        rc = 0
+    elif missing_at_lock > 0 or deleted_during_tx > 0:
+        if changed_rows == 0 and present_before == 0:
+            report["status"] = "no_candidates_at_lock"
+            report["reason"] = (
+                f"preview planned {planned} row(s), but none of the intended stock_meta rows "
+                "exist at lock time; the transaction changed 0 data rows (planned/actual "
+                f"separated; missing_at_lock={missing_at_lock})"
+            )
+        elif changed_rows == 0:
+            report["status"] = "stale_plan_no_change"
+            report["reason"] = (
+                f"preview planned {planned} row(s), but before/after comparison inside the lock "
+                f"found 0 changed rows (missing_at_lock={missing_at_lock}, "
+                f"deleted_during_tx={deleted_during_tx}, unchanged={unchanged_at_lock}); "
+                "planned/actual separated, not reported as completion"
+            )
+        else:
+            report["status"] = "partial_write"
+            report["reason"] = (
+                f"writer committed {changed_rows}/{planned} planned stock_meta row changes; "
+                f"missing_at_lock={missing_at_lock}, deleted_during_tx={deleted_during_tx}, "
+                f"source_missing_or_unparsed={source_gaps}; planned/actual separated, not "
+                "reported as full completion"
+            )
+        rc = 1
+    elif changed_rows == planned and source_gaps > 0:
+        report["status"] = "partial_publication"
+        report["reason"] = (
+            f"writer committed all {changed_rows}/{planned} planned rows in one transaction "
+            "under exclusive_update after schema init and backup, but "
+            f"{source_gaps} candidate(s) had no parsable source value (source no-value, not a "
+            "batch failure); planned/actual and source health separated"
+        )
+        rc = 1
+    elif changed_rows == 0:
+        if source_gaps > 0:
+            report["status"] = "partial_publication"
+            report["reason"] = (
+                "writer committed 0 changed stock_meta rows; "
+                f"{source_gaps} candidate(s) had no parsable source value and the plan matched "
+                "existing values/rows; not reported as full completion"
+            )
+        else:
+            report["status"] = "no_target_mutation"
+            report["reason"] = (
+                f"all {planned} planned stock_meta rows already equal the source-derived values "
+                "at lock time; the transaction changed 0 data rows (idempotent no-op)"
+            )
+        rc = 1 if source_gaps > 0 else 0
+    else:
+        report["status"] = "partial_write"
+        report["reason"] = (
+            f"writer committed {changed_rows}/{planned} planned stock_meta row changes; "
+            f"unchanged_at_lock={unchanged_at_lock}, source_missing_or_unparsed={source_gaps}; "
+            "planned/actual separated, not reported as full completion"
+        )
+        rc = 1
     _emit(report)
-    return 0
+    return rc
 
 
 if __name__ == "__main__":

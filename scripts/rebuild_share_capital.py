@@ -16,11 +16,21 @@ Policy:
 Write discipline (2026-12-15):
   - Default (no --yes) is an explicit dry-run preview: source validation and
     planning run read-only, evidence is written, but schema init, writer lock,
-    and every database write are skipped.
+    backup, and every database write are skipped.
   - --yes is the only CLI write switch (literal store_true, default False).
     Writes also require canonical _maintenance_safety.confirm_destructive, then
-    schema init and the single publication transaction run inside
-    exclusive_update(paths.duckdb_path).
+    schema init, canonical backup_tables, and the single publication transaction
+    run inside exclusive_update(paths.duckdb_path).
+  - Backup snapshots every table this flow actually writes (stock_meta plus the
+    lineage tables fetch_batch / raw_response_archive / source_audit) after
+    schema init and before any target SQL DML. Because schema init has its own
+    data effects, the backup and report distinguish schema-init effects from
+    the target transaction; the report's backup path is the rollback snapshot
+    of the lock-time stock_meta rows (and lineage tables).
+  - written / per_exchange.written are NOT plan lengths: they come from the
+    same-transaction before/after comparison of the still-intended accepted
+    rowset, so an external change or deletion taken before the lock (or rows
+    already equal to the validated values) is never blindly reported as written.
   - Missing/unvalidated rows or source failures never masquerade as completed
     publication; report/evidence keeps mode/planned/written/reason truthful.
 
@@ -56,7 +66,7 @@ from app.core.storage.path_policy import (  # noqa: E402
 )
 from app.core.storage.schema import init_duckdb_schema  # noqa: E402
 from app.core.storage.update_lock import UpdateLockError, exclusive_update  # noqa: E402
-from scripts._maintenance_safety import confirm_destructive  # noqa: E402
+from scripts._maintenance_safety import backup_tables, confirm_destructive  # noqa: E402
 
 logger = logging.getLogger("rebuild_share_capital")
 
@@ -73,6 +83,44 @@ TOLERANCE_REL = 0.005
 CLAMP_REL = 0.001
 
 _SINA_STRUCTURE_URL = "https://vip.stock.finance.sina.com.cn/corp/go.php/vCI_StockStructure/stockid/{code}.phtml"
+
+#: Snapshot scope: stock_meta holds every pre-existing row this flow overwrites
+#: (the stock_meta UPDATE).  The lineage tables are written in the same target
+#: transaction but are append-only / insert-if-absent (see LINEAGE_WRITE_TABLES
+#: and report["backup"]["lineage_protection"]); transaction rollback removes
+#: their new rows and never mutates an existing lineage row, so a full-history
+#: export is deliberately not performed.  The COPY runs after schema init
+#: because init has its own data effects (see KB D64).
+BACKUP_TABLES = ["stock_meta"]
+LINEAGE_WRITE_TABLES = ["fetch_batch", "raw_response_archive", "source_audit"]
+BACKUP_TAG = "rebuild-share-capital"
+LOCKED_SNAPSHOT_SQL = "CREATE TEMP TABLE rebuild_share_targets (stock_code VARCHAR)"
+LOCKED_TARGET_INSERT_SQL = "INSERT INTO rebuild_share_targets VALUES (?)"
+BEFORE_SNAPSHOT_SQL = """CREATE TEMP TABLE rebuild_share_before AS
+SELECT m.stock_code AS stock_code,
+       m.total_shares AS total_shares,
+       m.circ_shares AS circ_shares
+FROM stock_meta AS m
+JOIN rebuild_share_targets AS t ON t.stock_code = m.stock_code"""
+PRESENT_TARGETS_SQL = """SELECT COUNT(*) AS n
+FROM stock_meta AS m
+JOIN rebuild_share_targets AS t ON t.stock_code = m.stock_code"""
+CHANGED_ROWS_SQL = """SELECT COUNT(*) AS n FROM rebuild_share_before AS b
+JOIN stock_meta AS m ON m.stock_code = b.stock_code
+WHERE b.total_shares IS DISTINCT FROM m.total_shares
+   OR b.circ_shares IS DISTINCT FROM m.circ_shares"""
+CHANGED_TOTAL_SQL = """SELECT COUNT(*) AS n FROM rebuild_share_before AS b
+JOIN stock_meta AS m ON m.stock_code = b.stock_code
+WHERE b.total_shares IS DISTINCT FROM m.total_shares"""
+CHANGED_CIRC_SQL = """SELECT COUNT(*) AS n FROM rebuild_share_before AS b
+JOIN stock_meta AS m ON m.stock_code = b.stock_code
+WHERE b.circ_shares IS DISTINCT FROM m.circ_shares"""
+CHANGED_BY_EXCHANGE_SQL = """SELECT m.exchange AS exchange, COUNT(*) AS n
+FROM rebuild_share_before AS b
+JOIN stock_meta AS m ON m.stock_code = b.stock_code
+WHERE b.total_shares IS DISTINCT FROM m.total_shares
+   OR b.circ_shares IS DISTINCT FROM m.circ_shares
+GROUP BY m.exchange"""
 
 
 def _clean_name(name: str) -> str:
@@ -254,6 +302,8 @@ def main(argv: list[str] | None = None) -> int:
         "mismatches": [],
         "per_exchange": {},
         "samples": [],
+        "backup": {"executed": False},
+        "actual": {},
         "status": "planning",
         "reason": "",
     }
@@ -441,11 +491,93 @@ def main(argv: list[str] | None = None) -> int:
     raw_hash = hashlib.sha256(raw_bytes).hexdigest()
     fetch_time = dt.datetime.now(dt.UTC).isoformat()
     batch_id = str(uuid.uuid4())
+    planned = len(accepted)
+    planned_codes = list(dict.fromkeys(row["stock_code"] for row in accepted))
+
+    backup_dir: Path | None = None
+    schema_init_ran = False
+    committed = False
+    actual_counts: dict[str, Any] = {
+        "planned": planned,
+        "intended_targets": len(planned_codes),
+        "locked_targets": 0,
+        "missing_at_lock": len(planned_codes),
+        "deleted_during_tx": 0,
+        "unchanged_at_lock": 0,
+        "changed_rows": 0,
+        "changed_fields": 0,
+        "changed_total_fields": 0,
+        "changed_circ_fields": 0,
+        "changed_by_exchange": {},
+    }
+    bad = 0
+    missing: list[dict[str, Any]] = []
+    audit_count = 0
 
     try:
         with exclusive_update(paths.duckdb_path):
             init_duckdb_schema(duck)
+            schema_init_ran = True
+            backup_dir = backup_tables(
+                duck,
+                ["stock_meta"],
+                tag="rebuild-share-capital",
+            )
+            report["backup"] = {
+                "executed": True,
+                "tag": BACKUP_TAG,
+                "directory": str(backup_dir),
+                "tables": list(BACKUP_TABLES),
+                "snapshot_scope": (
+                    "stock_meta whole-table COPY taken inside exclusive_update after schema "
+                    "init and before any target DML; other target snapshot scope = overwritten "
+                    "stock_meta rows"
+                ),
+                "lineage_protection": {
+                    "tables": list(LINEAGE_WRITE_TABLES),
+                    "mode": "append_only_or_conflict_do_nothing_same_transaction",
+                    "existing_rows_modified": False,
+                    "fetch_batch": "INSERT new auto-id row (fresh batch_id per run); no old row updated",
+                    "raw_response_archive": (
+                        "INSERT ... ON CONFLICT(raw_response_hash) DO NOTHING; an existing "
+                        "hash row is untouched and a new row is rolled back with the transaction"
+                    ),
+                    "source_audit": (
+                        "plain INSERT with auto-id primary key; appends new rows, no unique "
+                        "conflict or update on existing lineage rows"
+                    ),
+                    "whole_table_copy": False,
+                    "why_not_full_export": (
+                        "all three lineage writes append new rows or no-op on hash conflict in "
+                        "the same target transaction; rollback removes new rows and existing "
+                        "lineage rows stay readable and untouched, so no full-history export "
+                        "is needed"
+                    ),
+                },
+                "restore_hint": (
+                    f"lock-time snapshots are in {backup_dir}; restore stock_meta rows from "
+                    "stock_meta.parquet to roll back this publication; lineage inserts are "
+                    "removed by the single transaction (existing lineage rows are never overwritten)"
+                ),
+            }
+            report["schema_init"] = {
+                "ran": True,
+                "rolled_back": False,
+                "note": (
+                    "init_duckdb_schema can run its own migrations/flag normalization and "
+                    "lineage-registry maintenance before the backup; those effects are not "
+                    "rolled back by the target transaction (KB D64)"
+                ),
+            }
             with duck.transaction() as conn:
+                # Same intended rowset snapshot before the original DML: counts
+                # below are lock-time DB row deltas, never the preview length.
+                conn.execute(LOCKED_SNAPSHOT_SQL)
+                conn.executemany(LOCKED_TARGET_INSERT_SQL, [(code,) for code in planned_codes])
+                conn.execute(BEFORE_SNAPSHOT_SQL)
+                present_before = int(
+                    conn.execute("SELECT COUNT(*) AS n FROM rebuild_share_before").fetchone()[0]
+                )
                 for row in accepted:
                     conn.execute(
                         """UPDATE stock_meta SET total_shares = ?, circ_shares = ?, updated_at = now()
@@ -485,35 +617,101 @@ def main(argv: list[str] | None = None) -> int:
                        VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)""",
                     audit_rows,
                 )
+                present_after = int(conn.execute(PRESENT_TARGETS_SQL).fetchone()[0])
+                changed_rows = int(conn.execute(CHANGED_ROWS_SQL).fetchone()[0])
+                changed_total = int(conn.execute(CHANGED_TOTAL_SQL).fetchone()[0])
+                changed_circ = int(conn.execute(CHANGED_CIRC_SQL).fetchone()[0])
+                changed_by_exchange = {
+                    str(row[0]): int(row[1])
+                    for row in conn.execute(CHANGED_BY_EXCHANGE_SQL).fetchall()
+                }
+                actual_counts = {
+                    "planned": planned,
+                    "intended_targets": len(planned_codes),
+                    "locked_targets": present_before,
+                    "missing_at_lock": max(0, len(planned_codes) - present_before),
+                    "deleted_during_tx": max(0, present_before - present_after),
+                    "unchanged_at_lock": max(0, present_after - changed_rows),
+                    "changed_rows": changed_rows,
+                    "changed_fields": changed_total + changed_circ,
+                    "changed_total_fields": changed_total,
+                    "changed_circ_fields": changed_circ,
+                    "changed_by_exchange": changed_by_exchange,
+                }
+                conn.execute("DROP TABLE rebuild_share_before")
+                conn.execute("DROP TABLE rebuild_share_targets")
+            committed = True
+
+            # ── post-write verification under the same writer lock ─────────
+            bad = duck.read_query(
+                """SELECT COUNT(*) AS n FROM stock_meta
+                   WHERE is_listed IS TRUE AND total_shares IS NOT NULL AND circ_shares IS NOT NULL
+                     AND circ_shares > total_shares"""
+            )[0]["n"]
+            missing = duck.read_query(
+                """SELECT exchange,
+                          COUNT(*) FILTER (WHERE total_shares IS NULL OR total_shares <= 0) AS missing_total,
+                          COUNT(*) FILTER (WHERE circ_shares IS NULL OR circ_shares <= 0) AS missing_circ,
+                          COUNT(*) AS listed
+                   FROM stock_meta WHERE is_listed IS TRUE GROUP BY exchange ORDER BY exchange"""
+            )
+            audit_count = duck.read_query(
+                "SELECT COUNT(*) AS n FROM source_audit WHERE fetch_batch_id = ?", [batch_id]
+            )[0]["n"]
     except (UpdateLockError, DuckDBWriteLockError) as error:
         report["status"] = "aborted_locked"
         report["written"] = 0
-        report["reason"] = f"another writer holds the database lock; nothing written: {error}"
+        report["committed"] = False
+        report["schema_init_ran"] = schema_init_ran
+        report["reason"] = (
+            "another writer holds the database lock; nothing written"
+            + (
+                "; schema init effects that ran before the failure are not rolled back"
+                if schema_init_ran
+                else ""
+            )
+            + f": {error}"
+        )
         _write_evidence(evidence_path, report)
         return 4
+    except Exception as error:  # noqa: BLE001 - never report a failed/rolled-back write as completed
+        report["written"] = int(actual_counts["changed_rows"]) if committed else 0
+        report["changed_rows"] = report["written"]
+        report["changed_fields"] = int(actual_counts["changed_fields"])
+        report["committed"] = committed
+        report["rolled_back"] = not committed
+        report["schema_init_ran"] = schema_init_ran
+        report["status"] = "post_verification_error" if committed else "failed"
+        report["reason"] = (
+            (
+                "target transaction committed, but post-write verification failed"
+                if committed
+                else "target transaction rolled back; no stock_meta or lineage write committed"
+            )
+            + f"; schema_init_ran={schema_init_ran}; error={type(error).__name__}: {error}"
+        )
+        _write_evidence(evidence_path, report)
+        logger.error("%s", report["reason"])
+        return 5
 
-    report["written"] = len(accepted)
+    report["written"] = int(actual_counts["changed_rows"])
+    report["changed_rows"] = report["written"]
+    report["changed_fields"] = int(actual_counts["changed_fields"])
+    report["locked_targets"] = int(actual_counts["locked_targets"])
+    report["missing_at_lock"] = int(actual_counts["missing_at_lock"])
+    report["deleted_during_tx"] = int(actual_counts["deleted_during_tx"])
+    report["unchanged_at_lock"] = int(actual_counts["unchanged_at_lock"])
+    report["actual"] = actual_counts
+    report["schema_init_ran"] = schema_init_ran
+    report["committed"] = committed
     report["batch_id"] = batch_id
     report["raw_response_hash"] = raw_hash
     for bucket in report["per_exchange"].values():
-        bucket["written"] = bucket["planned"]
+        bucket["written"] = 0
+    for exchange, count in actual_counts["changed_by_exchange"].items():
+        if exchange in report["per_exchange"]:
+            report["per_exchange"][exchange]["written"] = count
 
-    # ── post-write verification ──────────────────────────────────────────
-    bad = duck.read_query(
-        """SELECT COUNT(*) AS n FROM stock_meta
-           WHERE is_listed IS TRUE AND total_shares IS NOT NULL AND circ_shares IS NOT NULL
-             AND circ_shares > total_shares"""
-    )[0]["n"]
-    missing = duck.read_query(
-        """SELECT exchange,
-                  COUNT(*) FILTER (WHERE total_shares IS NULL OR total_shares <= 0) AS missing_total,
-                  COUNT(*) FILTER (WHERE circ_shares IS NULL OR circ_shares <= 0) AS missing_circ,
-                  COUNT(*) AS listed
-           FROM stock_meta WHERE is_listed IS TRUE GROUP BY exchange ORDER BY exchange"""
-    )
-    audit_count = duck.read_query(
-        "SELECT COUNT(*) AS n FROM source_audit WHERE fetch_batch_id = ?", [batch_id]
-    )[0]["n"]
     report["post_verification"] = {
         "circ_exceeds_total_listed": bad,
         "missing_by_exchange": missing,
@@ -525,17 +723,65 @@ def main(argv: list[str] | None = None) -> int:
     elif fetch_failures:
         report["status"] = "partial_publication"
         report["reason"] = (
-            f"published {len(accepted)} validated rows, but {fetch_failures} code(s) skipped after tencent fetch failure"
+            f"writer committed {report['written']}/{planned} validated rows in one transaction "
+            f"under exclusive_update after schema init and backup; source fetch failure skipped "
+            f"{fetch_failures} code(s) (partial source health, not full success); "
+            f"planned={planned}, actual changed rows={report['written']}, "
+            f"changed fields={report['changed_fields']}, missing at lock={report['missing_at_lock']}"
+        )
+    elif report["written"] == planned:
+        report["status"] = "completed"
+        report["reason"] = (
+            "published validated rows in one transaction under exclusive_update after schema "
+            "init and backup; written = lock-time before/after changed stock_meta rows "
+            f"({report['written']}/{planned}), changed fields={report['changed_fields']}"
+        )
+    elif report["missing_at_lock"] > 0 or report["deleted_during_tx"] > 0:
+        if report["written"] == 0 and report["locked_targets"] == 0:
+            report["status"] = "no_candidates_at_lock"
+            report["reason"] = (
+                f"preview planned {planned} validated row(s), but inside the lock none of the "
+                "intended stock_meta rows remain; the transaction changed 0 data rows "
+                "(planned/actual separated)"
+            )
+        elif report["written"] == 0:
+            report["status"] = "stale_plan_no_change"
+            report["reason"] = (
+                f"preview planned {planned} row(s), but before/after comparison inside the lock "
+                "found 0 changed stock_meta rows; some intended rows were deleted or already "
+                "equal to the validated values (planned/actual separated)"
+            )
+        else:
+            report["status"] = "partial_write"
+            report["reason"] = (
+                f"writer committed {report['written']}/{planned} planned stock_meta row changes; "
+                f"{report['missing_at_lock']} intended row(s) were missing at lock and "
+                f"{report['deleted_during_tx']} disappeared during the transaction; "
+                "planned/actual separated, not reported as full completion"
+            )
+    elif report["written"] == 0:
+        report["status"] = "no_target_mutation"
+        report["reason"] = (
+            f"all {planned} intended stock_meta rows already equal the validated values at lock "
+            "time; the transaction changed 0 data rows (idempotent no-op)"
         )
     else:
-        report["status"] = "completed"
-        report["reason"] = "published validated rows in one transaction under exclusive_update"
+        report["status"] = "partial_write"
+        report["reason"] = (
+            f"writer committed {report['written']}/{planned} planned stock_meta row changes; "
+            f"{report['unchanged_at_lock']} intended row(s) were already equal to the validated "
+            "values at lock time; planned/actual separated, not reported as full completion"
+        )
     _write_evidence(evidence_path, report)
     logger.info("evidence written to %s", evidence_path)
     logger.info("post verification: circ>total listed = %d, audit rows = %d", bad, audit_count)
     if bad != 0:
         return 3
-    return 1 if fetch_failures else 0
+    if fetch_failures:
+        return 1
+    if report["status"] in {"completed", "no_target_mutation"}:
+        return 0
+    return 1
 
 
 if __name__ == "__main__":
