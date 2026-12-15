@@ -3495,6 +3495,1129 @@ def _reflection_alias_problem(
     return line, detail
 
 
+_CAPABILITY_SAFE_META_ATTRS = _BENIGN_META_ATTRS
+_CAPABILITY_UNSAFE_PLAIN_ATTRS = frozenset({
+    "gi_frame", "gi_code", "gi_yieldfrom", "cr_frame", "cr_code", "cr_await",
+    "ag_frame", "ag_code", "f_globals", "f_locals", "f_builtins", "f_back",
+    "f_code", "tb_frame", "tb_next", "func_globals", "func_code",
+})
+_CAPABILITY_CLASS_DUNDERS = frozenset({
+    "__get__", "__set__", "__delete__", "__getattr__", "__getattribute__",
+    "__setattr__", "__delattr__", "__dict__", "__mro__", "__bases__",
+    "__base__", "__subclasses__", "__class__", "__code__", "__globals__",
+    "__closure__", "__defaults__", "__kwdefaults__", "__builtins__",
+    "__init_subclass__", "__class_getitem__", "__prepare__", "__wrapped__",
+    "__func__", "__self__",
+})
+_CAPABILITY_IMPORTLIB = "import" + "lib"
+_CAPABILITY_OPERATOR_FACTORIES = frozenset({
+    "attrgetter", "methodcaller", "itemgetter",
+})
+_CAPABILITY_FUNCTOOLS_FACTORIES = frozenset({"partial", "partialmethod"})
+_CAPABILITY_TAINT_TOLERANT_BUILTINS = frozenset({
+    "str", "repr", "id", "hash", "bool", "callable", "isinstance", "issubclass",
+})
+_CAPABILITY_SAFE_BUILTINS = frozenset({
+    "str", "len", "int", "float", "bool", "list", "tuple", "dict", "set",
+    "frozenset", "sorted", "sum", "min", "max", "any", "all", "enumerate",
+    "zip", "range", "reversed", "abs", "round", "repr", "id", "hash",
+    "callable", "isinstance", "issubclass", "print", "open", "iter", "next",
+    "map", "filter", "ord", "chr", "hex", "oct", "bin", "format",
+})
+_CAPABILITY_CRITICAL_NAMES = _CRITICAL_BOOTSTRAP_NAMES | frozenset({"sys", "Path"})
+_CAPABILITY_MODULES = frozenset({
+    "operator", "functools", "builtins", "inspect", "ctypes",
+    _CAPABILITY_IMPORTLIB, "sys", "__main__",
+})
+_CAPABILITY_PROTECTED_MODULE_ATTRS = _BOOTSTRAP_REGISTRY_ATTRS | frozenset({
+    "modules", "_getframe", "settrace", "setprofile", "addaudithook",
+})
+
+
+def _capability_constant_string(expr: ast.expr | None) -> str | None:
+    """Fold constant string concatenation only; anything dynamic stays None."""
+    if expr is None:
+        return None
+    if isinstance(expr, ast.Constant):
+        return expr.value if type(expr.value) is str else None
+    if isinstance(expr, ast.BinOp) and isinstance(expr.op, ast.Add):
+        left = _capability_constant_string(expr.left)
+        right = _capability_constant_string(expr.right)
+        return left + right if left is not None and right is not None else None
+    if isinstance(expr, ast.JoinedStr):
+        parts: list[str] = []
+        for value in expr.values:
+            if not (isinstance(value, ast.Constant) and type(value.value) is str):
+                return None
+            parts.append(value.value)
+        return "".join(parts)
+    return None
+
+
+def _capability_unsafe_attr(attr: str) -> bool:
+    if attr in _CAPABILITY_SAFE_META_ATTRS:
+        return False
+    if attr in _CAPABILITY_UNSAFE_PLAIN_ATTRS:
+        return True
+    return attr.startswith("__") and attr.endswith("__")
+
+
+def _capability_unsafe_name(name: str) -> bool:
+    if name in _CAPABILITY_SAFE_META_ATTRS:
+        return False
+    if name in _CAPABILITY_UNSAFE_PLAIN_ATTRS:
+        return True
+    return name.startswith("__") and name.endswith("__")
+
+
+class _CapabilityEnv:
+    """Per-scope import/accessor bindings for the bounded capability scan."""
+
+    __slots__ = ("modules", "bindings", "accessors")
+
+    def __init__(
+        self, modules: dict[str, str] | None = None,
+        bindings: dict[str, str] | None = None,
+        accessors: dict[str, tuple] | None = None,
+    ) -> None:
+        self.modules = dict(modules or {})
+        self.bindings = dict(bindings or {})
+        self.accessors = dict(accessors or {})
+
+
+class _CapabilityScanner:
+    """Fail-closed bounded capability tracking for literal proofs.
+
+    Tracks reflection-sensitive attributes, high-order accessors, import
+    aliases and container/partial/alias values.  A capability is never allowed
+    to vanish into an unknown call argument, binding, return, container or
+    condition: any delivery is Unsupported at the real source node.
+    """
+
+    def __init__(
+        self, tree: ast.Module, critical_functions: set[str] | frozenset[str],
+    ) -> None:
+        self.tree = tree
+        self.critical = set(critical_functions) | set(_CRITICAL_BOOTSTRAP_NAMES)
+        self.parents: dict[int, ast.AST] = {}
+        for parent in ast.walk(tree):
+            for child in ast.iter_child_nodes(parent):
+                self.parents[id(child)] = parent
+        self.violations: list[tuple[int, int, int, str]] = []
+        self.benign: set[int] = self._benign_containers(tree)
+
+    def _benign_containers(self, tree: ast.Module) -> set[int]:
+        benign: set[int] = set()
+        for node in tree.body:
+            if isinstance(node, ast.Import) and _is_canonical_import_node(node):
+                benign.add(id(node))
+            elif isinstance(node, ast.ImportFrom) and node.level == 0:
+                module = (node.module or "").split(".")[0]
+                if module == "__future__" or _is_canonical_import_node(node):
+                    benign.add(id(node))
+            elif (
+                isinstance(node, ast.Assign)
+                and len(node.targets) == 1
+                and isinstance(node.targets[0], ast.Name)
+                and node.targets[0].id == "PROJECT_ROOT"
+                and _file_root_path_expr_ok(node.value)
+            ) or isinstance(node, ast.If) and _bootstrap_guard_if_ok(node):
+                benign.add(id(node))
+        return benign
+
+    # -- diagnostics -----------------------------------------------------
+    def _line(self, node: ast.AST) -> int:
+        current: ast.AST | None = node
+        while current is not None:
+            line = getattr(current, "lineno", None)
+            if isinstance(line, int):
+                return line
+            current = self.parents.get(id(current))
+        return 0
+
+    def _snippet(self, node: ast.AST) -> str:
+        current: ast.AST = node
+        while not isinstance(current, ast.stmt):
+            parent = self.parents.get(id(current))
+            if parent is None:
+                break
+            current = parent
+        if isinstance(current, (ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef)):
+            target: ast.AST = node
+        else:
+            target = current
+        try:
+            text = " ".join(ast.unparse(target).split())
+        except Exception:  # pragma: no cover - defensive on exotic ASTs
+            text = ""
+        return text[:240]
+
+    def _violation(self, node: ast.AST, priority: int, detail: str) -> None:
+        line = self._line(node)
+        column = getattr(node, "col_offset", 0)
+        snippet = self._snippet(node)
+        full = f"{detail} in {snippet!r}" if snippet else detail
+        self.violations.append((line, priority, column, full))
+
+    def _problem(self) -> tuple[int, str] | None:
+        if not self.violations:
+            return None
+        self.violations.sort(key=lambda item: (item[0], item[1], item[2]))
+        line, _priority, _column, detail = self.violations[0]
+        return line, detail
+
+    # -- import / callable resolution -----------------------------------
+    def _apply_import(self, node: ast.Import | ast.ImportFrom, env: _CapabilityEnv) -> None:
+        if isinstance(node, ast.Import):
+            for alias in node.names:
+                root = alias.name.split(".")[0]
+                local = alias.asname or root
+                env.modules[local] = root
+                env.bindings.pop(local, None)
+                env.accessors.pop(local, None)
+            return
+        if node.level != 0 or not node.module:
+            return
+        root = node.module.split(".")[0]
+        for alias in node.names:
+            if alias.name == "*":
+                continue
+            local = alias.asname or alias.name
+            env.bindings[local] = f"{root}.{alias.name}"
+            env.modules.pop(local, None)
+            env.accessors.pop(local, None)
+
+    def _precollect_imports(self, statements: list[ast.stmt], env: _CapabilityEnv) -> None:
+        for statement in statements:
+            if isinstance(statement, (ast.Import, ast.ImportFrom)):
+                self._apply_import(statement, env)
+            elif isinstance(statement, (ast.If, ast.For, ast.AsyncFor, ast.While)):
+                self._precollect_imports(statement.body, env)
+                self._precollect_imports(statement.orelse, env)
+            elif isinstance(statement, ast.Try):
+                self._precollect_imports(statement.body, env)
+                self._precollect_imports(statement.orelse, env)
+                self._precollect_imports(statement.finalbody, env)
+                for handler in statement.handlers:
+                    self._precollect_imports(handler.body, env)
+
+    def _binding_taint(self, target: str) -> str | None:
+        root, _dot, attr = target.partition(".")
+        if attr in self.critical or target in self.critical:
+            return f"guard/protected name {attr or target!r}"
+        if root == "builtins":
+            if attr in _REFLECT_CALL_NAMES:
+                return f"reflection callable 'builtins.{attr}'"
+            return None
+        if root == "operator" and attr in _CAPABILITY_OPERATOR_FACTORIES:
+            return f"high-order accessor factory 'operator.{attr}'"
+        if root == "functools" and attr in _CAPABILITY_FUNCTOOLS_FACTORIES:
+            return f"high-order callable factory 'functools.{attr}'"
+        if root in {"inspect", "ctypes", _CAPABILITY_IMPORTLIB}:
+            return f"reflection module callable '{target}'"
+        if root == "sys" and attr in _CAPABILITY_PROTECTED_MODULE_ATTRS:
+            return f"module registry capability 'sys.{attr}'"
+        if root == "__main__":
+            return f"main module capability '{target}'"
+        return None
+
+    def _module_of(self, expr: ast.expr, env: _CapabilityEnv) -> str | None:
+        if isinstance(expr, ast.Name):
+            return env.modules.get(expr.id)
+        return None
+
+    def _module_attr_taint(self, module: str, attr: str) -> str | None:
+        if attr in self.critical or attr in _CAPABILITY_CRITICAL_NAMES:
+            return f"protected/capability name {attr!r}"
+        if module == "operator":
+            if attr in _CAPABILITY_OPERATOR_FACTORIES:
+                return f"high-order accessor factory 'operator.{attr}'"
+            return None
+        if module == "functools":
+            if attr in _CAPABILITY_FUNCTOOLS_FACTORIES:
+                return f"high-order callable factory 'functools.{attr}'"
+            return None
+        if module == "builtins":
+            if attr in _REFLECT_CALL_NAMES:
+                return f"reflection callable 'builtins.{attr}'"
+            return None
+        if module in {"inspect", "ctypes", _CAPABILITY_IMPORTLIB}:
+            return f"reflection module member '{module}.{attr}'"
+        if module == "sys":
+            return f"module 'sys' member '{attr}'"
+        if module == "__main__":
+            return f"main module member '{attr}'"
+        return None
+
+    def _resolve_binding_target(self, binding: str) -> tuple[str, str]:
+        root, _dot, attr = binding.partition(".")
+        if root == "builtins":
+            if attr in _REFLECT_CALL_NAMES:
+                return "reflect", attr
+            if attr == "type":
+                return "type", "type"
+            if attr in _CAPABILITY_SAFE_BUILTINS:
+                return "safe_builtin", attr
+        if root == "operator" and attr in _CAPABILITY_OPERATOR_FACTORIES:
+            return "factory", f"operator.{attr}"
+        if root == "functools" and attr in _CAPABILITY_FUNCTOOLS_FACTORIES:
+            return "factory", f"functools.{attr}"
+        if root == "pathlib" and attr == "Path":
+            return "path", "Path"
+        if root == "__main__" or attr in self.critical or attr in _CAPABILITY_CRITICAL_NAMES:
+            return "capability_value", binding
+        if attr in _REFLECT_CALL_NAMES:
+            return "reflect", attr
+        return "unknown", binding
+
+    def _resolve_call(self, func: ast.expr, env: _CapabilityEnv) -> tuple[str, str]:
+        if isinstance(func, ast.Name):
+            name = func.id
+            if name in self.critical:
+                return "guard", name
+            if name == "Path":
+                return "path", "Path"
+            if name == "type":
+                return "type", "type"
+            if name == "super":
+                return "super", "super"
+            if name in env.accessors:
+                return "safe_accessor", name
+            binding = env.bindings.get(name)
+            if binding is not None:
+                return self._resolve_binding_target(binding)
+            if name in env.modules:
+                return "unknown", name
+            if name in _REFLECT_CALL_NAMES:
+                return "reflect", name
+            if name in _CAPABILITY_SAFE_BUILTINS:
+                return "safe_builtin", name
+            return "unknown", name
+        if isinstance(func, ast.Attribute):
+            module = self._module_of(func.value, env)
+            attr = func.attr
+            if module == "builtins":
+                if attr in _REFLECT_CALL_NAMES:
+                    return "reflect", attr
+                if attr == "type":
+                    return "type", "type"
+                if attr in _CAPABILITY_SAFE_BUILTINS:
+                    return "safe_builtin", attr
+                return "unknown", f"builtins.{attr}"
+            if module == "operator":
+                if attr in _CAPABILITY_OPERATOR_FACTORIES:
+                    return "factory", f"operator.{attr}"
+                return "unknown", f"operator.{attr}"
+            if module == "functools":
+                if attr in _CAPABILITY_FUNCTOOLS_FACTORIES:
+                    return "factory", f"functools.{attr}"
+                return "unknown", f"functools.{attr}"
+            if module in {"inspect", "ctypes", _CAPABILITY_IMPORTLIB}:
+                return "reflect", f"{module}.{attr}"
+            if module == "sys" and attr in _CAPABILITY_PROTECTED_MODULE_ATTRS:
+                return "reflect", f"sys.{attr}"
+            if attr in self.critical or attr in _CAPABILITY_CRITICAL_NAMES:
+                return "capability_value", f"{attr}"
+            return "unknown", self._snippet(func)
+        return "unknown", self._snippet(func)
+
+    # -- expressions -----------------------------------------------------
+    def _taint(self, expr: ast.expr, env: _CapabilityEnv) -> tuple[str | None, tuple | None]:
+        if isinstance(expr, ast.Constant):
+            return None, None
+        if isinstance(expr, ast.Name):
+            name = expr.id
+            if name == "__builtins__":
+                return "reflection name '__builtins__'", None
+            if name in self.critical:
+                return f"guard/protected name {name!r}", None
+            if name == "Path":
+                return "module path constructor 'Path'", None
+            if name == "sys":
+                return "module 'sys'", None
+            if name == "PROJECT_ROOT":
+                return "project root path", None
+            if name == "__file__":
+                return "module anchor '__file__'", None
+            if name in env.accessors:
+                return None, env.accessors[name]
+            if name in env.modules:
+                module = env.modules[name]
+                if module in _CAPABILITY_MODULES:
+                    return f"capability module {name!r}", None
+                return None, None
+            binding = env.bindings.get(name)
+            if binding is not None:
+                return self._binding_taint(binding), None
+            if name in _REFLECT_CALL_NAMES:
+                return f"reflection callable {name!r}", None
+            return None, None
+        if isinstance(expr, ast.Attribute):
+            return self._eval_attribute(expr, env)
+        if isinstance(expr, ast.Subscript):
+            return self._eval_subscript(expr, env)
+        if isinstance(expr, ast.Call):
+            return self._eval_call(expr, env)
+        if isinstance(expr, ast.BinOp):
+            left_taint, _ = self._taint(expr.left, env)
+            right_taint, _ = self._taint(expr.right, env)
+            if isinstance(expr.op, ast.Div) and left_taint == "project root path":
+                if right_taint is None:
+                    return None, None
+                return right_taint, None
+            return left_taint or right_taint, None
+        if isinstance(expr, ast.UnaryOp):
+            taint, _ = self._taint(expr.operand, env)
+            return taint, None
+        if isinstance(expr, ast.BoolOp):
+            for value in expr.values:
+                taint, _ = self._taint(value, env)
+                if taint is not None:
+                    return taint, None
+            return None, None
+        if isinstance(expr, ast.Compare):
+            taint, _ = self._taint(expr.left, env)
+            if taint is not None:
+                return taint, None
+            for comparator in expr.comparators:
+                taint, _ = self._taint(comparator, env)
+                if taint is not None:
+                    return taint, None
+            return None, None
+        if isinstance(expr, ast.IfExp):
+            test_taint, _ = self._taint(expr.test, env)
+            body_taint, _ = self._taint(expr.body, env)
+            else_taint, _ = self._taint(expr.orelse, env)
+            return test_taint or body_taint or else_taint, None
+        if isinstance(expr, ast.Lambda):
+            local = self._child_env(env, expr.args)
+            for default in [*expr.args.defaults, *expr.args.kw_defaults]:
+                if default is None:
+                    continue
+                taint, _ = self._taint(default, local)
+                if taint is not None:
+                    self._violation(default, 0, f"lambda default binds {taint}")
+            body_taint, accessor = self._taint(expr.body, local)
+            return body_taint, accessor
+        if isinstance(expr, (ast.List, ast.Tuple, ast.Set)):
+            for item in expr.elts:
+                taint, _ = self._taint(item, env)
+                if taint is not None:
+                    return taint, None
+            return None, None
+        if isinstance(expr, ast.Dict):
+            for key, value in zip(expr.keys, expr.values, strict=True):
+                if key is not None:
+                    folded = _capability_constant_string(key)
+                    if folded is not None and _capability_unsafe_name(folded):
+                        self._violation(key, 0, f"reflection capability metadata key {folded!r}")
+                    key_taint, _ = self._taint(key, env)
+                    if key_taint is not None:
+                        return key_taint, None
+                value_taint, _ = self._taint(value, env)
+                if value_taint is not None:
+                    return value_taint, None
+            return None, None
+        if isinstance(expr, ast.Starred):
+            taint, _ = self._taint(expr.value, env)
+            return taint, None
+        if isinstance(expr, ast.JoinedStr):
+            for value in expr.values:
+                taint, _ = self._taint(value, env)
+                if taint is not None:
+                    return taint, None
+            return None, None
+        if isinstance(expr, ast.FormattedValue):
+            taint, _ = self._taint(expr.value, env)
+            if taint is not None:
+                return taint, None
+            if expr.format_spec is not None:
+                return self._taint(expr.format_spec, env)
+            return None, None
+        if isinstance(expr, ast.NamedExpr):
+            taint, accessor = self._taint(expr.value, env)
+            self._bind_target(expr.target, env, expr, value_taint=taint, value_accessor=accessor)
+            if taint is not None:
+                self._violation(expr, 1, f"capability value {taint} bound by assignment expression")
+            return taint, accessor
+        if isinstance(expr, ast.Await):
+            return self._taint(expr.value, env)
+        if isinstance(expr, (ast.Yield, ast.YieldFrom)):
+            taint, _ = self._taint(expr.value, env) if expr.value is not None else (None, None)
+            return taint, None
+        if isinstance(expr, ast.Slice):
+            for part in (expr.lower, expr.upper, expr.step):
+                if part is not None:
+                    taint, _ = self._taint(part, env)
+                    if taint is not None:
+                        return taint, None
+            return None, None
+        if isinstance(
+            expr, (ast.ListComp, ast.SetComp, ast.GeneratorExp, ast.DictComp),
+        ):
+            return self._eval_comprehension(expr, env)
+        return None, None
+
+    def _child_env(self, env: _CapabilityEnv, arguments: ast.arguments) -> _CapabilityEnv:
+        local = _CapabilityEnv(env.modules, env.bindings, env.accessors)
+        names = {
+            arg.arg for arg in [
+                *arguments.posonlyargs, *arguments.args,
+                *arguments.kwonlyargs,
+            ]
+        }
+        names |= {arg.arg for arg in [arguments.vararg, arguments.kwarg] if arg is not None}
+        for name in names:
+            local.modules.pop(name, None)
+            local.bindings.pop(name, None)
+            local.accessors.pop(name, None)
+        return local
+
+    def _eval_attribute(
+        self, expr: ast.Attribute, env: _CapabilityEnv,
+    ) -> tuple[str | None, tuple | None]:
+        attr = expr.attr
+        if (
+            attr == "__init__"
+            and isinstance(expr.value, ast.Call)
+            and isinstance(expr.value.func, ast.Name)
+            and expr.value.func.id == "super"
+        ):
+            return None, None
+        if attr in _CAPABILITY_SAFE_META_ATTRS:
+            self._taint(expr.value, env)
+            return None, None
+        if _capability_unsafe_attr(attr):
+            self._violation(
+                expr, 0,
+                f"reflection capability attribute {attr!r} may rewrite function "
+                "code, globals or guard names",
+            )
+            return f"reflection attribute {attr!r}", None
+        if attr in self.critical or attr in _CAPABILITY_CRITICAL_NAMES:
+            self._violation(
+                expr, 0,
+                f"attribute {attr!r} exposes a protected/capability name",
+            )
+            return f"protected/capability attribute {attr!r}", None
+        module = self._module_of(expr.value, env)
+        if module is not None:
+            taint = self._module_attr_taint(module, attr)
+            if taint is not None:
+                self._violation(expr, 0, f"reflection/capability attribute {attr!r} ({taint})")
+                return taint, None
+            return None, None
+        base_taint, base_accessor = self._taint(expr.value, env)
+        if base_accessor is not None:
+            return None, base_accessor
+        if base_taint is not None:
+            self._violation(
+                expr, 0,
+                f"attribute {attr!r} escapes capability value {base_taint}",
+            )
+            return f"capability attribute {attr!r} on {base_taint}", None
+        return None, None
+
+    def _eval_subscript(
+        self, expr: ast.Subscript, env: _CapabilityEnv,
+    ) -> tuple[str | None, tuple | None]:
+        value_taint, _ = self._taint(expr.value, env)
+        folded = _capability_constant_string(expr.slice)
+        if folded is not None and _capability_unsafe_name(folded):
+            self._violation(
+                expr, 0,
+                f"reflection capability subscript key {folded!r}",
+            )
+        slice_taint, _ = self._taint(expr.slice, env)
+        return value_taint or slice_taint, None
+
+    def _eval_comprehension(
+        self, expr: ast.AST, env: _CapabilityEnv,
+    ) -> tuple[str | None, tuple | None]:
+        local = _CapabilityEnv(env.modules, env.bindings, env.accessors)
+        taint: str | None = None
+        generators = getattr(expr, "generators", [])
+        for generator in generators:
+            iter_taint, _ = self._taint(generator.iter, local)
+            if taint is None:
+                taint = iter_taint
+            self._bind_target(generator.target, local, generator, value_taint=iter_taint)
+            for condition in generator.ifs:
+                condition_taint, _ = self._taint(condition, local)
+                if taint is None:
+                    taint = condition_taint
+        for attribute in ("elt", "key", "value"):
+            item = getattr(expr, attribute, None)
+            if item is None:
+                continue
+            item_taint, _ = self._taint(item, local)
+            if taint is None:
+                taint = item_taint
+        return taint, None
+
+    # -- calls -----------------------------------------------------------
+    def _eval_args(self, call: ast.Call, env: _CapabilityEnv) -> list[str | None]:
+        taints: list[str | None] = []
+        for argument in call.args:
+            taints.append(self._taint(argument, env)[0])
+        for keyword in call.keywords:
+            taints.append(self._taint(keyword.value, env)[0])
+        return taints
+
+    def _eval_call(self, call: ast.Call, env: _CapabilityEnv) -> tuple[str | None, tuple | None]:
+        kind, name = self._resolve_call(call.func, env)
+        if kind == "reflect":
+            return self._eval_reflect_call(call, name, env)
+        if kind == "factory":
+            return self._eval_factory_call(call, name, env)
+        if kind == "path":
+            taints = self._eval_args(call, env)
+            damaged = next((item for item in taints if item is not None), None)
+            if damaged is not None:
+                self._violation(
+                    call, 0,
+                    f"Path constructor receives capability/anchor argument {damaged}",
+                )
+            return None, None
+        if kind == "type":
+            return self._eval_type_call(call, env)
+        if kind == "guard":
+            taints = self._eval_args(call, env)
+            damaged = next((item for item in taints if item is not None), None)
+            if damaged is not None:
+                self._violation(
+                    call, 0,
+                    f"guard function {name!r} receives capability/guard argument {damaged}",
+                )
+            return None, None
+        if kind == "super":
+            self._eval_args(call, env)
+            return None, None
+        if kind == "safe_builtin":
+            taints = self._eval_args(call, env)
+            damaged = next((item for item in taints if item is not None), None)
+            if damaged is not None and name not in _CAPABILITY_TAINT_TOLERANT_BUILTINS:
+                self._violation(
+                    call, 0,
+                    f"builtin {name!r} receives capability argument {damaged}",
+                )
+            return None, None
+        if kind == "safe_accessor":
+            return self._eval_accessor_call(call, env.accessors[name], env)
+        if kind == "capability_value":
+            self._taint(call.func, env)
+            self._eval_args(call, env)
+            self._violation(
+                call, 0,
+                f"call through protected/capability target {name!r} may deliver a guard",
+            )
+            return None, None
+        # Unknown or local callable: evaluate callee and every argument.  A
+        # capability/guard value passed to an unknown callable is never
+        # ignored just because the output is unused or the callee unknown.
+        callee_taint, callee_accessor = self._taint(call.func, env)
+        if callee_accessor is not None:
+            return self._eval_accessor_call(call, callee_accessor, env)
+        taints = self._eval_args(call, env)
+        damaged = next((item for item in taints if item is not None), None)
+        callee_text = self._snippet(call.func)
+        if callee_taint is not None:
+            self._violation(
+                call, 0,
+                f"call through capability/reflection value {callee_taint}",
+            )
+        elif damaged is not None:
+            self._violation(
+                call, 0,
+                f"unknown/unapproved call {callee_text!r} receives guard/capability "
+                f"argument {damaged}",
+            )
+        return None, None
+
+    def _eval_reflect_call(
+        self, call: ast.Call, name: str, env: _CapabilityEnv,
+    ) -> tuple[str | None, tuple | None]:
+        taints = self._eval_args(call, env)
+        if name == "getattr":
+            if len(call.args) < 2:
+                self._violation(call, 0, "getattr with a missing attribute argument")
+                return None, None
+            target_taint = taints[0]
+            attr_name = _capability_constant_string(call.args[1])
+            extra = [item for item in taints[2:] if item is not None]
+            if extra:
+                self._violation(
+                    call, 0,
+                    f"getattr default argument receives capability {extra[0]}",
+                )
+                return None, None
+            if attr_name is None:
+                self._violation(
+                    call, 0,
+                    "getattr with a dynamic/unknown attribute name",
+                )
+                return None, None
+            if (
+                _capability_unsafe_name(attr_name)
+                or attr_name in self.critical
+                or attr_name in _CAPABILITY_CRITICAL_NAMES
+            ):
+                self._violation(
+                    call, 0,
+                    f"reflection call getattr reads capability attribute "
+                    f"{attr_name!r}",
+                )
+                return None, None
+            if attr_name in _CAPABILITY_SAFE_META_ATTRS:
+                return None, None
+            if target_taint is not None:
+                self._violation(
+                    call, 0,
+                    f"getattr({target_taint}, {attr_name!r}) escapes a capability",
+                )
+            return None, None
+        self._violation(
+            call, 0,
+            f"reflection/dynamic call {name!r} may rewrite function code, "
+            "globals or guard names",
+        )
+        return None, None
+
+    def _eval_factory_call(
+        self, call: ast.Call, name: str, env: _CapabilityEnv,
+    ) -> tuple[str | None, tuple | None]:
+        factory = name.rsplit(".", 1)[-1]
+        taints = self._eval_args(call, env)
+        if factory == "attrgetter":
+            if call.keywords or not call.args:
+                self._violation(call, 0, "attrgetter requires static literal attribute names")
+                return None, None
+            attributes: list[str] = []
+            for argument in call.args:
+                folded = _capability_constant_string(argument)
+                if folded is None or not folded:
+                    self._violation(
+                        call, 0,
+                        f"attrgetter argument is not a static literal attribute: "
+                        f"{self._snippet(argument)!r}",
+                    )
+                    return None, None
+                for segment in folded.split("."):
+                    if not segment or _capability_unsafe_name(segment):
+                        self._violation(
+                            call, 0,
+                            f"high-order attrgetter selects reflection/capability "
+                            f"attribute {folded!r}",
+                        )
+                        return None, None
+                attributes.append(folded)
+            return None, ("attrgetter", tuple(attributes))
+        if factory == "methodcaller":
+            if not call.args:
+                self._violation(call, 0, "methodcaller requires a static method name")
+                return None, None
+            method_name = _capability_constant_string(call.args[0])
+            if method_name is None or not method_name or _capability_unsafe_name(method_name):
+                self._violation(
+                    call, 0,
+                    f"high-order methodcaller selects reflection/dynamic method "
+                    f"{method_name or self._snippet(call.args[0])!r}",
+                )
+                return None, None
+            damaged = next(
+                (item for item in [*taints[1:], *(t for t in taints if t)]),
+                None,
+            )
+            if damaged is not None:
+                self._violation(
+                    call, 0,
+                    f"methodcaller receives capability argument {damaged}",
+                )
+                return None, None
+            return None, ("methodcaller", (method_name,))
+        if factory == "itemgetter":
+            if call.keywords or not call.args:
+                self._violation(call, 0, "itemgetter requires static literal keys")
+                return None, None
+            keys: list[object] = []
+            for argument in call.args:
+                if isinstance(argument, ast.Constant) and (
+                    type(argument.value) in {int, str} or argument.value is None
+                ):
+                    if type(argument.value) is str and _capability_unsafe_name(argument.value):
+                        self._violation(
+                            call, 0,
+                            f"high-order itemgetter selects reflection/capability "
+                            f"key {argument.value!r}",
+                        )
+                        return None, None
+                    keys.append(argument.value)
+                    continue
+                folded = _capability_constant_string(argument)
+                if folded is not None and not _capability_unsafe_name(folded):
+                    keys.append(folded)
+                    continue
+                self._violation(
+                    call, 0,
+                    f"itemgetter argument is not a static literal key: "
+                    f"{self._snippet(argument)!r}",
+                )
+                return None, None
+            damaged = next((item for item in taints if item is not None), None)
+            if damaged is not None:
+                self._violation(call, 0, f"itemgetter receives capability argument {damaged}")
+                return None, None
+            return None, ("itemgetter", tuple(keys))
+        # partial / partialmethod: bounded to capability-free arguments and an
+        # untainted target; guard/capability values, partial capability targets
+        # or unproven targets are rejected.
+        if not call.args or call.keywords and not call.args:
+            self._violation(call, 0, "functools.partial requires a target callable")
+            return None, None
+        target_taint = taints[0]
+        damaged = target_taint or next(
+            (item for item in taints[1:] if item is not None), None,
+        )
+        if damaged is not None:
+            self._violation(
+                call, 0,
+                f"unproven/unsafe {name} receives capability/guard value {damaged}",
+            )
+            return None, None
+        target_accessor = self._taint(call.args[0], env)[1]
+        if target_accessor is not None and target_accessor[0] == "attrgetter":
+            attrs = target_accessor[1]
+            if not all(attr in _CAPABILITY_SAFE_META_ATTRS for attr in attrs):
+                self._violation(
+                    call, 0,
+                    f"unproven partial target accessor reads {attrs!r}",
+                )
+                return None, None
+        return None, ("partial",)
+
+    def _eval_type_call(self, call: ast.Call, env: _CapabilityEnv) -> tuple[str | None, tuple | None]:
+        taints = self._eval_args(call, env)
+        damaged = next((item for item in taints if item is not None), None)
+        if len(call.args) == 1 and not call.keywords:
+            if damaged is not None:
+                return f"type of {damaged}", None
+            return None, None
+        if damaged is not None:
+            self._violation(
+                call, 0,
+                f"dynamic type(...) receives capability argument {damaged}",
+            )
+        return None, None
+
+    def _eval_accessor_call(
+        self, call: ast.Call, accessor: tuple, env: _CapabilityEnv,
+    ) -> tuple[str | None, tuple | None]:
+        kind = accessor[0]
+        taints = self._eval_args(call, env)
+        damaged = next((item for item in taints if item is not None), None)
+        if damaged is None:
+            return None, None
+        if kind == "attrgetter":
+            attributes = accessor[1]
+            if (
+                len(call.args) == 1
+                and not call.keywords
+                and all(attr in _CAPABILITY_SAFE_META_ATTRS for attr in attributes)
+            ):
+                return None, None
+        self._violation(
+            call, 0,
+            f"high-order accessor {kind} receives capability/guard argument {damaged}",
+        )
+        return None, None
+
+    # -- bindings and statements ----------------------------------------
+    def _bind_target(
+        self, target: ast.expr, env: _CapabilityEnv, node: ast.AST,
+        *, value_taint: str | None = None, value_accessor: tuple | None = None,
+    ) -> None:
+        if isinstance(target, ast.Name):
+            name = target.id
+            if name in self.critical or name in _CAPABILITY_CRITICAL_NAMES:
+                self._violation(
+                    node, 0,
+                    f"protected/capability name {name!r} is rebound; the proof "
+                    "requires one canonical binding",
+                )
+            env.bindings.pop(name, None)
+            env.modules.pop(name, None)
+            env.accessors.pop(name, None)
+            if value_accessor is not None:
+                env.accessors[name] = value_accessor
+            return
+        if isinstance(target, (ast.Tuple, ast.List)):
+            for item in target.elts:
+                self._bind_target(
+                    item, env, node,
+                    value_taint=value_taint, value_accessor=value_accessor,
+                )
+            return
+        if isinstance(target, ast.Starred):
+            self._bind_target(
+                target.value, env, node,
+                value_taint=value_taint, value_accessor=value_accessor,
+            )
+            return
+        if isinstance(target, (ast.Attribute, ast.Subscript)):
+            self._taint(target, env)
+
+    def _walk_body(self, statements: list[ast.stmt], env: _CapabilityEnv) -> None:
+        for statement in statements:
+            self._walk_stmt(statement, env)
+
+    def _walk_stmt(self, statement: ast.stmt, env: _CapabilityEnv) -> None:
+        if id(statement) in self.benign:
+            return
+        if isinstance(statement, (ast.Import, ast.ImportFrom)):
+            self._apply_import(statement, env)
+            return
+        if isinstance(statement, (ast.FunctionDef, ast.AsyncFunctionDef)):
+            self._walk_function(statement, env)
+            return
+        if isinstance(statement, ast.ClassDef):
+            self._walk_class(statement, env)
+            return
+        if isinstance(statement, (ast.Assign, ast.AnnAssign, ast.AugAssign)):
+            value = statement.value
+            taint, accessor = (
+                self._taint(value, env) if value is not None else (None, None)
+            )
+            if isinstance(statement, ast.Assign):
+                targets = statement.targets
+            elif isinstance(statement, ast.AnnAssign):
+                targets = [statement.target]
+            else:
+                targets = [statement.target]
+            for target in targets:
+                self._bind_target(
+                    target, env, statement,
+                    value_taint=taint, value_accessor=accessor,
+                )
+            if taint is not None:
+                self._violation(
+                    statement, 1,
+                    f"capability value {taint} is bound/assigned",
+                )
+            return
+        if isinstance(statement, ast.Expr):
+            taint, _ = self._taint(statement.value, env)
+            if taint is not None:
+                self._violation(
+                    statement, 1,
+                    f"capability value {taint} escapes in an expression statement",
+                )
+            return
+        if isinstance(statement, ast.If):
+            self._walk_test(statement.test, env)
+            self._walk_body(statement.body, env)
+            self._walk_body(statement.orelse, env)
+            return
+        if isinstance(statement, ast.While):
+            self._walk_test(statement.test, env)
+            self._walk_body(statement.body, env)
+            self._walk_body(statement.orelse, env)
+            return
+        if isinstance(statement, (ast.For, ast.AsyncFor)):
+            iter_taint, _ = self._taint(statement.iter, env)
+            if iter_taint is not None:
+                self._violation(
+                    statement, 0,
+                    f"loop iterable carries capability value {iter_taint}",
+                )
+            self._bind_target(statement.target, env, statement, value_taint=iter_taint)
+            self._walk_body(statement.body, env)
+            self._walk_body(statement.orelse, env)
+            return
+        if isinstance(statement, (ast.With, ast.AsyncWith)):
+            for item in statement.items:
+                context_taint, _ = self._taint(item.context_expr, env)
+                if context_taint is not None:
+                    self._violation(
+                        statement, 0,
+                        f"with-context expression carries capability {context_taint}",
+                    )
+                if item.optional_vars is not None:
+                    self._bind_target(item.optional_vars, env, statement)
+            self._walk_body(statement.body, env)
+            return
+        if isinstance(statement, ast.Try):
+            self._walk_body(statement.body, env)
+            for handler in statement.handlers:
+                if handler.type is not None:
+                    type_taint, _ = self._taint(handler.type, env)
+                    if type_taint is not None:
+                        self._violation(
+                            handler, 0,
+                            f"exception type carries capability {type_taint}",
+                        )
+                if handler.name is not None:
+                    env.bindings.pop(handler.name, None)
+                    env.modules.pop(handler.name, None)
+                    env.accessors.pop(handler.name, None)
+                self._walk_body(handler.body, env)
+            self._walk_body(statement.orelse, env)
+            self._walk_body(statement.finalbody, env)
+            return
+        if isinstance(statement, ast.Return):
+            if statement.value is not None:
+                taint, _ = self._taint(statement.value, env)
+                if taint is not None:
+                    self._violation(
+                        statement, 1,
+                        f"function returns capability value {taint}",
+                    )
+            return
+        if isinstance(statement, (ast.Yield, ast.YieldFrom)):
+            return
+        if isinstance(statement, ast.Expr):
+            return
+        if isinstance(statement, ast.Raise):
+            if statement.exc is not None:
+                taint, _ = self._taint(statement.exc, env)
+                if taint is not None:
+                    self._violation(statement, 1, f"raised value carries capability {taint}")
+            if statement.cause is not None:
+                taint, _ = self._taint(statement.cause, env)
+                if taint is not None:
+                    self._violation(statement, 1, f"raise cause carries capability {taint}")
+            return
+        if isinstance(statement, ast.Assert):
+            self._walk_test(statement.test, env)
+            if statement.msg is not None:
+                taint, _ = self._taint(statement.msg, env)
+                if taint is not None:
+                    self._violation(statement, 1, f"assert message carries capability {taint}")
+            return
+        if isinstance(statement, ast.Delete):
+            for target in statement.targets:
+                if isinstance(target, ast.Name):
+                    self._bind_target(target, env, statement)
+                else:
+                    self._taint(target, env)
+            return
+        if isinstance(statement, ast.AnnAssign):
+            return
+        if isinstance(statement, (ast.Global, ast.Nonlocal, ast.Pass, ast.Break, ast.Continue)):
+            return
+        if isinstance(statement, ast.Match):
+            taint, _ = self._taint(statement.subject, env)
+            if taint is not None:
+                self._violation(statement, 0, f"match subject carries capability {taint}")
+            for case in statement.cases:
+                if case.guard is not None:
+                    self._walk_test(case.guard, env)
+                self._walk_body(case.body, env)
+            return
+        # Fallback for other statements: walk child statements and expressions.
+        for child in ast.iter_child_nodes(statement):
+            if isinstance(child, ast.stmt):
+                self._walk_stmt(child, env)
+            elif isinstance(child, ast.expr):
+                taint, _ = self._taint(child, env)
+                if taint is not None:
+                    self._violation(child, 1, f"capability value {taint} escapes")
+
+    def _walk_test(self, test: ast.expr, env: _CapabilityEnv) -> None:
+        taint, _ = self._taint(test, env)
+        if taint is not None:
+            self._violation(test, 1, f"condition carries capability/guard value {taint}")
+
+    def _walk_function(
+        self, function: ast.FunctionDef | ast.AsyncFunctionDef, env: _CapabilityEnv,
+        *, in_class: bool = False,
+    ) -> None:
+        if in_class and function.name in _CAPABILITY_CLASS_DUNDERS:
+            self._violation(
+                function, 0,
+                f"inline class defines capability/descriptor dunder {function.name!r}",
+            )
+        for decorator in function.decorator_list:
+            taint, _ = self._taint(decorator, env)
+            if taint is not None:
+                self._violation(
+                    decorator, 0,
+                    f"decorator expression carries capability {taint}",
+                )
+        arguments = function.args
+        for default in [*arguments.defaults, *arguments.kw_defaults]:
+            if default is None:
+                continue
+            taint, _ = self._taint(default, env)
+            if taint is not None:
+                self._violation(
+                    default, 0,
+                    f"function default value carries capability {taint}",
+                )
+        local = self._child_env(env, arguments)
+        env.bindings.pop(function.name, None)
+        env.modules.pop(function.name, None)
+        env.accessors.pop(function.name, None)
+        self._precollect_imports(function.body, local)
+        self._walk_body(function.body, local)
+
+    def _walk_class(self, klass: ast.ClassDef, env: _CapabilityEnv) -> None:
+        for decorator in klass.decorator_list:
+            taint, _ = self._taint(decorator, env)
+            if taint is not None:
+                self._violation(decorator, 0, f"class decorator carries capability {taint}")
+        for base in klass.bases:
+            taint, _ = self._taint(base, env)
+            if taint is not None:
+                self._violation(base, 0, f"class base carries capability {taint}")
+        for keyword in klass.keywords:
+            taint, _ = self._taint(keyword.value, env)
+            if taint is not None:
+                self._violation(
+                    keyword.value, 0,
+                    f"class keyword carries capability {taint}",
+                )
+        env.bindings.pop(klass.name, None)
+        env.modules.pop(klass.name, None)
+        env.accessors.pop(klass.name, None)
+        local = _CapabilityEnv(env.modules, env.bindings, env.accessors)
+        self._precollect_imports(klass.body, local)
+        for statement in klass.body:
+            if isinstance(statement, (ast.FunctionDef, ast.AsyncFunctionDef)):
+                self._walk_function(statement, local, in_class=True)
+            elif isinstance(statement, ast.ClassDef):
+                self._walk_class(statement, local)
+            elif isinstance(statement, (ast.Assign, ast.AnnAssign, ast.AugAssign, ast.Expr, ast.If)):
+                targets: list[ast.expr] = []
+                if isinstance(statement, ast.Assign):
+                    targets = list(statement.targets)
+                elif isinstance(statement, ast.AnnAssign):
+                    targets = [statement.target]
+                for target in targets:
+                    if isinstance(target, ast.Name) and target.id in _CAPABILITY_CLASS_DUNDERS:
+                        self._violation(
+                            target, 0,
+                            f"inline class defines capability/descriptor metadata "
+                            f"{target.id!r}",
+                        )
+                self._walk_stmt(statement, local)
+            else:
+                self._walk_stmt(statement, local)
+
+    def run(self) -> tuple[int, str] | None:
+        env = _CapabilityEnv()
+        self._precollect_imports(self.tree.body, env)
+        self._walk_body(self.tree.body, env)
+        return self._problem()
+
+
+def _capability_escape_problem(
+    tree: ast.Module, critical_functions: set[str] | frozenset[str],
+) -> tuple[int, str] | None:
+    """Bounded fail-closed capability scan shared by all public literal APIs."""
+    return _CapabilityScanner(tree, critical_functions).run()
+
+
+
 def _static_proof_problem(
     tree: ast.Module, function_name: str,
 ) -> tuple[int, str] | None:
@@ -3502,7 +4625,43 @@ def _static_proof_problem(
     if rebind is not None:
         return rebind
     function_names, _top_defs, _callees = _proof_function_names(tree, function_name)
-    return _reflection_alias_problem(tree, function_names)
+    reflection = _reflection_alias_problem(tree, function_names)
+    capability = _capability_escape_problem(tree, function_names)
+    if reflection is None:
+        return capability
+    if capability is None:
+        return reflection
+    reflection_line, reflection_detail = reflection
+    capability_line, capability_detail = capability
+    if capability_line < reflection_line and not (
+        _capability_shared_token(reflection_detail, capability_detail)
+    ):
+        return capability
+    return reflection
+
+
+_CAPABILITY_SHARED_NAMES = (
+    _CAPABILITY_CLASS_DUNDERS
+    | _CAPABILITY_UNSAFE_PLAIN_ATTRS
+    | _HARD_REFLECT_ATTRS
+    | _CONDITIONAL_REFLECT_ATTRS
+    | _CAPABILITY_OPERATOR_FACTORIES
+    | _CAPABILITY_FUNCTOOLS_FACTORIES
+    | _CAPABILITY_CRITICAL_NAMES
+    | frozenset({
+        "getattr", "setattr", "delattr", "vars", "locals", "eval", "exec",
+        "compile", "__import__", "breakpoint", "type",
+    })
+)
+
+
+def _capability_shared_token(left: str, right: str) -> bool:
+    """True when both diagnostics name the same capability primitive."""
+    left_tokens = set(re.findall(r"[A-Za-z_][A-Za-z0-9_]*", left))
+    right_tokens = set(re.findall(r"[A-Za-z_][A-Za-z0-9_]*", right))
+    left_names = left_tokens & _CAPABILITY_SHARED_NAMES
+    right_names = right_tokens & _CAPABILITY_SHARED_NAMES
+    return bool(left_names & right_names)
 
 
 def _located_problem_reason(
@@ -4169,6 +5328,13 @@ def _canonical_bootstrap_facts(tree: ast.Module) -> _BootstrapFacts:
             )
             if name == "getattr" and len(node.args) >= 2:
                 attribute = node.args[1]
+                if (
+                    isinstance(attribute, ast.Constant)
+                    and isinstance(attribute.value, str)
+                    and attribute.value in _BENIGN_META_ATTRS
+                ):
+                    # Explicitly tested benign metadata read (fn.__name__ etc.).
+                    continue
                 if (
                     isinstance(attribute, ast.Constant)
                     and isinstance(attribute.value, str)

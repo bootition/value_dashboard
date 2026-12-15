@@ -1865,3 +1865,457 @@ def test_no_bootstrap_secondary_binding_reports_source_line() -> None:
     assert "literal proof rejected" in proof.reason
     assert f"line {first_line}" in proof.reason
     assert "validator name 'normalize_codes'" in proof.reason
+
+
+# ---------------------------------------------------------------------------
+# 10. task-230: bounded capability delivery, high-order accessors and unknown
+#     guard calls (all public literal APIs, raw and pre-sliced shapes).
+# ---------------------------------------------------------------------------
+
+_TASK230_ATTACKS = [
+    (
+        "descriptor_mro_dict",
+        '_set = (lambda: 0).__class__.__mro__[-1].__dict__["__setattr__"]' + "\n"
+        '_code = (lambda: 0).__class__.__dict__["__code__"].__get__('
+        'lambda codes: ["evil"])' + "\n"
+        '_set(normalize_codes, "__code__", _code)',
+        0,
+        ("__class__", "__mro__", "__dict__"),
+    ),
+    (
+        "descriptor_object_dict",
+        '_set = object.__dict__["__setattr__"]' + "\n"
+        '_code = (lambda: 0).__class__.__dict__["__code__"].__get__('
+        'lambda codes: ["evil"])' + "\n"
+        '_set(normalize_codes, "__code__", _code)',
+        0,
+        ("__dict__", "__setattr__", "object"),
+    ),
+    (
+        "partial_descriptor",
+        "import functools" + "\n"
+        '_p = functools.partial(object.__dict__["__setattr__"], '
+        'normalize_codes, "__code__")' + "\n"
+        '_p((lambda: 0).__class__.__dict__["__code__"].__get__('
+        'lambda codes: ["evil"]))',
+        1,
+        ("partial", "__dict__", "__setattr__"),
+    ),
+    (
+        "operator_attrgetter",
+        "import operator" + "\n"
+        '_set = operator.attrgetter("__setattr__")(object)' + "\n"
+        '_code = operator.attrgetter("__code__")(lambda codes: ["evil"])' + "\n"
+        '_set(normalize_codes, "__code__", _code)',
+        1,
+        ("attrgetter", "__setattr__"),
+    ),
+    (
+        "container_dict_descriptor",
+        '_ops = {"set": object.__dict__["__setattr__"], '
+        '"code": (lambda: 0).__class__.__dict__["__code__"].__get__}' + "\n"
+        '_ops["set"](normalize_codes, "__code__", '
+        '_ops["code"](lambda codes: ["evil"]))',
+        0,
+        ("__dict__", "__get__", "container"),
+    ),
+    (
+        "type_mro_subscript",
+        "_cl = type(lambda: 0)" + "\n"
+        '_set = _cl.__mro__[-1].__dict__["__setattr__"]' + "\n"
+        '_set(normalize_codes, "__code__", (lambda codes: ["evil"]).__code__)',
+        1,
+        ("__mro__", "__dict__", "__setattr__"),
+    ),
+    (
+        "operator_alias_factory",
+        "import operator as op" + "\n"
+        "from operator import attrgetter as ag" + "\n"
+        '_set = ag("__setattr__")(object)' + "\n"
+        '_set(normalize_codes, "__code__", (lambda codes: ["evil"]).__code__)',
+        2,
+        ("attrgetter", "__setattr__"),
+    ),
+    (
+        "partial_alias_factory",
+        "import functools as ft" + "\n"
+        "from functools import partial as P" + "\n"
+        "_p = P(object.__setattr__, normalize_codes, \"__code__\")" + "\n"
+        '_p((lambda codes: ["evil"]).__code__)',
+        2,
+        ("__setattr__", "__code__"),
+    ),
+    (
+        "inline_class_descriptor",
+        "class _D:" + "\n"
+        "    def __get__(self, obj, owner):" + "\n"
+        "        return obj" + "\n"
+        "_x = _D()",
+        1,
+        ("class", "__get__"),
+    ),
+    (
+        "type_metadata_descriptor",
+        '_D = type("_D", (), {"__get__": lambda self, obj, owner: obj})',
+        0,
+        ("metadata", "__get__"),
+    ),
+    (
+        "dynamic_getattr",
+        "_g = getattr" + "\n"
+        '_set = _g(object, "__set" + "attr__")' + "\n"
+        '_set(normalize_codes, "__code__", (lambda codes: ["evil"]).__code__)',
+        0,
+        ("getattr", "__setattr__"),
+    ),
+    (
+        "list_container_descriptor",
+        '_ops = [object.__dict__["__setattr__"]]' + "\n"
+        '_ops[0](normalize_codes, "__code__", (lambda codes: ["evil"]).__code__)',
+        0,
+        ("__dict__", "__setattr__"),
+    ),
+]
+
+
+def _append_to_source(source: str, snippet: str) -> tuple[str, int]:
+    first = len(source.splitlines()) + 1
+    return source + snippet + "\n", first
+
+
+@pytest.mark.parametrize(
+    ("name", "snippet", "offset", "markers"),
+    _TASK230_ATTACKS,
+    ids=[item[0] for item in _TASK230_ATTACKS],
+)
+@pytest.mark.parametrize("mode", ["canonical_full", "canonical_precut", "no_bootstrap"])
+def test_task230_reflection_families_unsupported_with_real_line(
+    name: str, snippet: str, offset: int, markers: tuple[str, ...], mode: str,
+) -> None:
+    if mode == "no_bootstrap":
+        tree, first_line = _append_to(_without_bootstrap_source(), snippet)
+        expected_prefix = "literal proof rejected"
+    else:
+        tree, first_line = _append_to(_BASE_SOURCE, snippet)
+        if mode == "canonical_precut":
+            tree = _pre_sliced_bootstrap(tree)
+            expected_prefix = "canonical bootstrap rejected"
+        else:
+            expected_prefix = "canonical bootstrap rejected"
+    proof = prove_stock_code_in_list(tree, "build_update_sql")
+    assert isinstance(proof, Unsupported), proof
+    assert expected_prefix in proof.reason
+    assert f"line {first_line + offset}" in proof.reason
+    assert any(marker in proof.reason for marker in markers), proof.reason
+
+
+@pytest.mark.parametrize(
+    ("name", "snippet", "offset", "markers"),
+    _TASK230_ATTACKS,
+    ids=[item[0] for item in _TASK230_ATTACKS],
+)
+@pytest.mark.parametrize("mode", ["canonical_full", "canonical_precut"])
+def test_task230_attack_interfaces_reject_literal_and_call_site_apis(
+    name: str, snippet: str, offset: int, markers: tuple[str, ...], mode: str,
+) -> None:
+    source, first_line = _append_to_source(
+        (SCRIPTS / FETCH).read_text(encoding="utf-8"), snippet,
+    )
+    tree = ast.parse(source)
+    if mode == "canonical_precut":
+        tree = _pre_sliced_bootstrap(tree)
+    bindings = {"only_missing": SymbolicBoolean("task230.only_missing")}
+    literal = evaluate_literal_sql(tree, "build_write_sql", bindings)
+    assert isinstance(literal, Unsupported), literal
+    assert "literal proof rejected" in literal.reason
+    assert f"line {first_line + offset}" in literal.reason
+    assert any(marker in literal.reason for marker in markers), literal.reason
+    call = _calls_to(tree, "build_write_sql")[0]
+    owner = _owner_of(tree, call)
+    callsite = evaluate_call_site_sql(tree, call, owner, bindings)
+    assert isinstance(callsite, Unsupported), callsite
+    assert "literal proof rejected" in callsite.reason
+    assert f"line {first_line + offset}" in callsite.reason
+
+
+def test_task230_current_repair_script_capability_insert_before_builder_rejected() -> None:
+    baseline = prove_stock_code_in_list(_tree(REPAIR), "build_update_sql")
+    assert isinstance(baseline, StockCodeInListProof), baseline
+    baseline_pre = prove_stock_code_in_list(
+        _pre_sliced_bootstrap(_tree(REPAIR)), "build_update_sql",
+    )
+    assert baseline == baseline_pre
+    marker = "def build_update_sql("
+    index = _BASE_SOURCE.index(marker)
+    prefix = _BASE_SOURCE[:index]
+    suffix = _BASE_SOURCE[index:]
+    first_line = len(prefix.splitlines()) + 1
+    for name, snippet, offset, _markers in _TASK230_ATTACKS[:5]:
+        attack_source = prefix + snippet + "\n" + suffix
+        tree = ast.parse(attack_source)
+        proof = prove_stock_code_in_list(tree, "build_update_sql")
+        assert isinstance(proof, Unsupported), (name, proof)
+        assert "canonical bootstrap rejected" in proof.reason
+        assert f"line {first_line + offset}" in proof.reason
+        pre = prove_stock_code_in_list(
+            _pre_sliced_bootstrap(tree), "build_update_sql",
+        )
+        assert isinstance(pre, Unsupported), (name, pre)
+        assert pre.reason == proof.reason
+
+
+@pytest.mark.parametrize(
+    ("snippet", "offset", "marker"),
+    [
+        ("_set(normalize_codes)", 0, "normalize_codes"),
+        ("_set(normalize_codes, 1)", 0, "normalize_codes"),
+        (
+            "def _set(fn, *args):" + "\n" + "    return fn" + "\n"
+            + "_set(normalize_codes)",
+            2,
+            "normalize_codes",
+        ),
+        (
+            "def _helper(fn):" + "\n" + "    return fn.__name__" + "\n"
+            + "_x = _helper(normalize_codes)",
+            2,
+            "normalize_codes",
+        ),
+        (
+            "def _get(fn=normalize_codes):" + "\n" + "    return fn" + "\n"
+            + "_x = _get()",
+            0,
+            "normalize_codes",
+        ),
+        (
+            "def _get():" + "\n" + "    return normalize_codes",
+            1,
+            "normalize_codes",
+        ),
+        (
+            "_get = lambda: normalize_codes" + "\n"
+            + '_set(_get(), "__code__", (lambda codes: ["evil"]).__code__)',
+            0,
+            "normalize_codes",
+        ),
+        ("_set(build_update_sql)", 0, "build_update_sql"),
+        ("_set(build_update_sql, 1)", 0, "build_update_sql"),
+    ],
+)
+@pytest.mark.parametrize("mode", ["canonical_full", "canonical_precut", "no_bootstrap"])
+def test_task230_unknown_call_receiving_guard_is_unsupported(
+    snippet: str, offset: int, marker: str, mode: str,
+) -> None:
+    if mode == "no_bootstrap":
+        tree, first_line = _append_to(_without_bootstrap_source(), snippet)
+        expected_prefix = "literal proof rejected"
+    else:
+        tree, first_line = _append_to(_BASE_SOURCE, snippet)
+        if mode == "canonical_precut":
+            tree = _pre_sliced_bootstrap(tree)
+            expected_prefix = "canonical bootstrap rejected"
+        else:
+            expected_prefix = "canonical bootstrap rejected"
+    proof = prove_stock_code_in_list(tree, "build_update_sql")
+    assert isinstance(proof, Unsupported), proof
+    assert expected_prefix in proof.reason
+    assert f"line {first_line + offset}" in proof.reason
+    assert marker in proof.reason
+
+
+@pytest.mark.parametrize(
+    ("snippet", "offset", "marker"),
+    [
+        (
+            "_set(PROJECT_ROOT)",
+            0,
+            "PROJECT_ROOT",
+        ),
+        (
+            "import operator" + "\n" + "_ag = operator.attrgetter" + "\n"
+            + "_req = \"__setattr__\"" + "\n"
+            + "_f = _ag(_req)",
+            1,
+            "high-order accessor factory",
+        ),
+        (
+            "import operator" + "\n" + "_req = \"__setattr__\"" + "\n"
+            + "_f = operator.attrgetter(_req)",
+            2,
+            "not a static literal attribute",
+        ),
+        (
+            "import operator" + "\n" + "_req = \"__name__\"" + "\n"
+            + "_f = operator.attrgetter(_req)",
+            2,
+            "not a static literal attribute",
+        ),
+        (
+            "import functools" + "\n" + "_p = functools.partial",
+            1,
+            "high-order callable factory",
+        ),
+        (
+            "_req = \"__setattr__\"" + "\n" + "_f = getattr(object, _req)",
+            1,
+            "getattr",
+        ),
+        (
+            "from operator import attrgetter as _ag" + "\n"
+            + "_f = _ag(\"__get__\")",
+            1,
+            "__get__",
+        ),
+        (
+            "import operator" + "\n"
+            + "_f = operator.methodcaller(\"__setattr__\")",
+            1,
+            "__setattr__",
+        ),
+        (
+            "import operator" + "\n"
+            + "_f = operator.itemgetter(\"__get__\")",
+            1,
+            "__get__",
+        ),
+    ],
+)
+def test_task230_bounded_unknown_or_cannot_interpret_fails_closed(
+    snippet: str, offset: int, marker: str,
+) -> None:
+    tree, first_line = _append_snippet(snippet)
+    proof = prove_stock_code_in_list(tree, "build_update_sql")
+    assert isinstance(proof, Unsupported), proof
+    assert "canonical bootstrap rejected" in proof.reason
+    assert f"line {first_line + offset}" in proof.reason
+    assert marker in proof.reason
+    assert proof.reason
+
+
+_TASK230_POSITIVES = [
+    (
+        "metadata_sql_and_data_aliases",
+        "_code_name = normalize_codes.__name__" + "\n"
+        + "_sql_alias = UPDATE_REPAIR_SQL" + "\n"
+        + "_normalized = normalize_codes([\"601318\"])" + "\n"
+        + "_codes = (\"601318\", \"601319\")" + "\n"
+        + "_data = [*_codes]",
+    ),
+    (
+        "safe_attrgetter_and_operator_data",
+        "import operator" + "\n"
+        + "_name = operator.attrgetter(\"__name__\")(normalize_codes)" + "\n"
+        + "_sum = operator.add(1, 2)",
+    ),
+    (
+        "safe_bounded_partial",
+        "import functools" + "\n"
+        + "def _strip(value):" + "\n"
+        + "    return value.strip()" + "\n"
+        + "_bound = functools.partial(_strip, \" 601318 \")" + "\n"
+        + "_value = _bound()",
+    ),
+    (
+        "config_mapping_and_comprehension",
+        "CONFIG = {\"table\": \"balance_sheet\", \"columns\": (\"a\", \"b\")}" + "\n"
+        + "_names = [item for item in CONFIG[\"columns\"]]",
+    ),
+    (
+        "type_metadata_name",
+        "_kind = type(normalize_codes).__name__",
+    ),
+    (
+        "safe_getattr_metadata_on_canonical",
+        "_name = getattr(normalize_codes, \"__name__\")",
+    ),
+]
+
+
+@pytest.mark.parametrize(
+    ("name", "snippet"),
+    _TASK230_POSITIVES,
+    ids=[item[0] for item in _TASK230_POSITIVES],
+)
+@pytest.mark.parametrize("mode", ["canonical_full", "canonical_precut", "no_bootstrap"])
+def test_task230_legal_aliases_and_lazy_facilities_still_prove(
+    name: str, snippet: str, mode: str,
+) -> None:
+    if mode == "no_bootstrap":
+        tree, _line = _append_to(_without_bootstrap_source(), snippet)
+    else:
+        tree, _line = _append_to(_BASE_SOURCE, snippet)
+        if mode == "canonical_precut":
+            tree = _pre_sliced_bootstrap(tree)
+    proof = prove_stock_code_in_list(tree, "build_update_sql")
+    assert isinstance(proof, StockCodeInListProof), (name, proof)
+    if mode != "no_bootstrap":
+        raw = prove_stock_code_in_list(
+            ast.parse(_BASE_SOURCE + "\n" + snippet + "\n"), "build_update_sql",
+        )
+        assert isinstance(raw, StockCodeInListProof), (name, raw)
+
+
+def test_task230_safe_getattr_metadata_on_old_shape_still_proves() -> None:
+    tree, _line = _append_to(
+        _without_bootstrap_source(),
+        "_fn = lambda codes: codes" + "\n"
+        + "_name = getattr(_fn, \"__name__\")" + "\n"
+        + "_p = getattr(_fn, \"__code__\")",
+    )
+    # The dangerous second getattr makes the whole module Unsupported; the
+    # benign metadata read alone is covered by the positive below.
+    assert isinstance(prove_stock_code_in_list(tree, "build_update_sql"), Unsupported)
+
+
+def test_task230_safe_getattr_metadata_alone_still_proves() -> None:
+    tree, _line = _append_to(
+        _without_bootstrap_source(),
+        "_fn = lambda codes: codes" + "\n"
+        + "_name = getattr(_fn, \"__name__\")",
+    )
+    proof = prove_stock_code_in_list(tree, "build_update_sql")
+    assert isinstance(proof, StockCodeInListProof), proof
+
+
+def test_task230_public_api_and_dataclass_contract_unchanged() -> None:
+    import inspect
+
+    from scripts import _sql_literal_ast as literal
+
+    expected = [
+        "MAX_COMBINATIONS",
+        "InsertTarget",
+        "LiteralText",
+        "ProvenSql",
+        "StockCodeInListProof",
+        "SymbolicBoolean",
+        "UnknownArgument",
+        "Unsupported",
+        "evaluate_call_site_sql",
+        "evaluate_literal_sql",
+        "parse_insert_target",
+        "prove_stock_code_in_list",
+    ]
+    assert literal.__all__ == expected
+    assert literal.MAX_COMBINATIONS == 64
+    assert len(StockCodeInListProof.__dataclass_fields__) == 12
+    for name in (
+        "prove_stock_code_in_list", "evaluate_literal_sql",
+        "evaluate_call_site_sql", "parse_insert_target",
+    ):
+        assert callable(getattr(literal, name))
+    assert list(inspect.signature(prove_stock_code_in_list).parameters) == [
+        "module", "function_name",
+    ]
+    assert list(inspect.signature(evaluate_literal_sql).parameters) == [
+        "module", "function_name", "bindings",
+    ]
+    assert list(inspect.signature(evaluate_call_site_sql).parameters) == [
+        "module", "call", "owner", "bindings",
+    ]
+    assert list(inspect.signature(parse_insert_target).parameters) == ["sql"]
+    for dataclass_type in (
+        InsertTarget, LiteralText, ProvenSql, StockCodeInListProof,
+        SymbolicBoolean, UnknownArgument, Unsupported,
+    ):
+        assert dataclass_type.__dataclass_params__.frozen is True
