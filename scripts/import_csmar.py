@@ -5,8 +5,19 @@
 
 用法:
     python scripts/import_csmar.py [--db PATH] [--source DIR] [--dry-run]
+    python scripts/import_csmar.py [--db PATH] [--source DIR] --yes   # 真写库
 
 依赖: pandas, duckdb, pyarrow (pip install pandas duckdb pyarrow)
+
+写保护（2026-12-15, task-182）
+----------------------------
+- 缺省（无 --yes）与 --dry-run 都是只读 plan：读取 .dta 源并报告每表待导入
+  行数；不建 schema、不拿写锁、不备份、不打开写连接、不执行 DELETE/INSERT。
+- --yes 是唯一写开关（literal store_true、default False）；--yes 与 --dry-run
+  同时出现是显式冲突（退出 2），不做模糊的 mode 推断。
+- 写路径要求 canonical confirm_destructive(args.yes) 确认，然后在整个
+  exclusive_update(paths.duckdb_path) 内按原顺序执行 init_duckdb_schema →
+  guard_writable_or_exit → backup_tables → 单事务导入/verify。
 """
 
 from __future__ import annotations
@@ -21,12 +32,18 @@ PROJECT_ROOT = Path(__file__).resolve().parents[1]
 if str(PROJECT_ROOT) not in sys.path:
     sys.path.insert(0, str(PROJECT_ROOT))
 
-import duckdb
-import pandas as pd
+import duckdb  # noqa: E402
+import pandas as pd  # noqa: E402
 
 from app.core.storage.cold_archive_guard import guard_writable_or_exit  # noqa: E402
-from app.core.storage.duckdb_store import DuckDBStore
-from app.core.storage.path_policy import PathIsolationError, require_formal_maintenance_paths
+from app.core.storage.duckdb_store import DuckDBStore  # noqa: E402
+from app.core.storage.path_policy import (  # noqa: E402
+    PathIsolationError,
+    require_formal_maintenance_paths,
+)
+from app.core.storage.schema import init_duckdb_schema  # noqa: E402
+from app.core.storage.update_lock import UpdateLockError, exclusive_update  # noqa: E402
+from scripts._maintenance_safety import backup_tables, confirm_destructive  # noqa: E402
 
 logging.basicConfig(
     level=logging.INFO,
@@ -125,6 +142,8 @@ CASH_FLOW_MAP: dict[str, str] = {
     "C006000000": "cash_ending",
 }
 
+KNOWN_TABLES = ("stock_meta", "balance_sheet", "income_statement", "cash_flow", "dividends")
+
 
 def _read_dta(path: Path, chunksize: int = 100_000) -> pd.DataFrame:
     logger.info("读取 %s (%.1f MB)...", path.name, path.stat().st_size / 1e6)
@@ -168,11 +187,11 @@ def _determine_report_type(accper: pd.Series) -> pd.Series:
         if not isinstance(date_str, str):
             return None
         month = date_str[5:7] if len(date_str) >= 7 else ""
-        if month == "12":
+        if month == "12":  # noqa: SIM116
             return "annual"
         elif month == "06":
             return "semi_annual"
-        elif month == "03":
+        elif month == "03":  # noqa: SIM114
             return "quarterly"
         elif month == "09":
             return "quarterly"
@@ -184,11 +203,11 @@ def _make_stock_code(stkcd: pd.Series) -> pd.Series:
     return stkcd.astype(str).str.zfill(6)
 
 
-def import_balance_sheet(conn: duckdb.DuckDBPyConnection, source_dir: Path, dry_run: bool) -> int:
+def _prepare_balance_sheet(source_dir: Path) -> pd.DataFrame | None:
     dta_path = source_dir / "资产负债表" / "FS_Combas.dta"
     if not dta_path.exists():
         logger.error("找不到: %s", dta_path)
-        return 0
+        return None
 
     df = _read_dta(dta_path)
     df = _filter_consolidated(df)
@@ -234,7 +253,13 @@ def import_balance_sheet(conn: duckdb.DuckDBPyConnection, source_dir: Path, dry_
                 insert_df["stock_code"].nunique(),
                 insert_df["report_date"].min(),
                 insert_df["report_date"].max())
+    return insert_df
 
+
+def import_balance_sheet(conn: duckdb.DuckDBPyConnection, source_dir: Path, dry_run: bool) -> int:
+    insert_df = _prepare_balance_sheet(source_dir)
+    if insert_df is None:
+        return 0
     if dry_run:
         logger.info("[DRY RUN] 跳过写入")
         return len(insert_df)
@@ -245,11 +270,11 @@ def import_balance_sheet(conn: duckdb.DuckDBPyConnection, source_dir: Path, dry_
     return len(insert_df)
 
 
-def import_income_statement(conn: duckdb.DuckDBPyConnection, source_dir: Path, dry_run: bool) -> int:
+def _prepare_income_statement(source_dir: Path) -> pd.DataFrame | None:
     dta_path = source_dir / "利润表" / "FS_Comins.dta"
     if not dta_path.exists():
         logger.error("找不到: %s", dta_path)
-        return 0
+        return None
 
     df = _read_dta(dta_path)
     df = _filter_consolidated(df)
@@ -291,7 +316,13 @@ def import_income_statement(conn: duckdb.DuckDBPyConnection, source_dir: Path, d
                 insert_df["stock_code"].nunique(),
                 insert_df["report_date"].min(),
                 insert_df["report_date"].max())
+    return insert_df
 
+
+def import_income_statement(conn: duckdb.DuckDBPyConnection, source_dir: Path, dry_run: bool) -> int:
+    insert_df = _prepare_income_statement(source_dir)
+    if insert_df is None:
+        return 0
     if dry_run:
         logger.info("[DRY RUN] 跳过写入")
         return len(insert_df)
@@ -302,11 +333,11 @@ def import_income_statement(conn: duckdb.DuckDBPyConnection, source_dir: Path, d
     return len(insert_df)
 
 
-def import_cash_flow(conn: duckdb.DuckDBPyConnection, source_dir: Path, dry_run: bool) -> int:
+def _prepare_cash_flow(source_dir: Path) -> pd.DataFrame | None:
     dta_path = source_dir / "现金流量表(直接法)" / "FS_Comscfd.dta"
     if not dta_path.exists():
         logger.error("找不到: %s", dta_path)
-        return 0
+        return None
 
     df = _read_dta(dta_path)
     df = _filter_consolidated(df)
@@ -343,7 +374,13 @@ def import_cash_flow(conn: duckdb.DuckDBPyConnection, source_dir: Path, dry_run:
                 insert_df["stock_code"].nunique(),
                 insert_df["report_date"].min(),
                 insert_df["report_date"].max())
+    return insert_df
 
+
+def import_cash_flow(conn: duckdb.DuckDBPyConnection, source_dir: Path, dry_run: bool) -> int:
+    insert_df = _prepare_cash_flow(source_dir)
+    if insert_df is None:
+        return 0
     if dry_run:
         logger.info("[DRY RUN] 跳过写入")
         return len(insert_df)
@@ -354,11 +391,11 @@ def import_cash_flow(conn: duckdb.DuckDBPyConnection, source_dir: Path, dry_run:
     return len(insert_df)
 
 
-def import_dividends(conn: duckdb.DuckDBPyConnection, source_dir: Path, dry_run: bool) -> int:
+def _prepare_dividends(source_dir: Path) -> pd.DataFrame | None:
     dta_path = source_dir / "股利分配" / "FI_T11.dta"
     if not dta_path.exists():
         logger.error("找不到: %s", dta_path)
-        return 0
+        return None
 
     df = _read_dta(dta_path)
     df = _filter_consolidated(df)
@@ -395,7 +432,13 @@ def import_dividends(conn: duckdb.DuckDBPyConnection, source_dir: Path, dry_run:
                 insert_df["ex_date"].min(),
                 insert_df["ex_date"].max())
     logger.warning("  注意: ex_date 为报告期末占位日期(12-31/06-30), 非真实除权日, 需后续用 AKShare 修正")
+    return insert_df
 
+
+def import_dividends(conn: duckdb.DuckDBPyConnection, source_dir: Path, dry_run: bool) -> int:
+    insert_df = _prepare_dividends(source_dir)
+    if insert_df is None:
+        return 0
     if dry_run:
         logger.info("[DRY RUN] 跳过写入")
         return len(insert_df)
@@ -406,10 +449,10 @@ def import_dividends(conn: duckdb.DuckDBPyConnection, source_dir: Path, dry_run:
     return len(insert_df)
 
 
-def import_stock_meta(conn: duckdb.DuckDBPyConnection, source_dir: Path, dry_run: bool) -> int:
+def _prepare_stock_meta(source_dir: Path) -> pd.DataFrame | None:
     dta_path = source_dir / "资产负债表" / "FS_Combas.dta"
     if not dta_path.exists():
-        return 0
+        return None
 
     logger.info("从资产负债表提取股票元数据...")
     df = _read_dta(dta_path)
@@ -446,7 +489,13 @@ def import_stock_meta(conn: duckdb.DuckDBPyConnection, source_dir: Path, dry_run
     insert_df = insert_df.drop_duplicates(subset=["stock_code"], keep="last")
 
     logger.info("股票元数据: %d 只股票", len(insert_df))
+    return insert_df
 
+
+def import_stock_meta(conn: duckdb.DuckDBPyConnection, source_dir: Path, dry_run: bool) -> int:
+    insert_df = _prepare_stock_meta(source_dir)
+    if insert_df is None:
+        return 0
     if dry_run:
         logger.info("[DRY RUN] 跳过写入")
         return len(insert_df)
@@ -454,6 +503,26 @@ def import_stock_meta(conn: duckdb.DuckDBPyConnection, source_dir: Path, dry_run
     conn.execute("DELETE FROM stock_meta")
     conn.execute("INSERT INTO stock_meta SELECT * FROM insert_df")
     logger.info("股票元数据写入完成")
+    return len(insert_df)
+
+
+def _plan_table(table: str, source_dir: Path) -> int:
+    """Read-only plan for one table: real .dta read + mapping + row count, no DB write."""
+    if table == "stock_meta":
+        insert_df = _prepare_stock_meta(source_dir)
+    elif table == "balance_sheet":
+        insert_df = _prepare_balance_sheet(source_dir)
+    elif table == "income_statement":
+        insert_df = _prepare_income_statement(source_dir)
+    elif table == "cash_flow":
+        insert_df = _prepare_cash_flow(source_dir)
+    elif table == "dividends":
+        insert_df = _prepare_dividends(source_dir)
+    else:
+        return 0
+    if insert_df is None:
+        return 0
+    logger.info("[DRY RUN] 跳过写入")
     return len(insert_df)
 
 
@@ -505,20 +574,23 @@ def verify(conn: duckdb.DuckDBPyConnection) -> None:
                         f"{r[4]:,.0f}" if r[4] else "NULL")
 
 
-def main():
+def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(description="CSMAR .dta → DuckDB 导入")
     parser.add_argument("--db", type=Path, help="DuckDB 路径（必须与已验证运行环境一致）")
     parser.add_argument("--source", type=Path, default=DEFAULT_SOURCE, help="CSMAR 原始数据目录")
-    parser.add_argument("--dry-run", action="store_true", help="只读取不写入")
+    parser.add_argument("--dry-run", action="store_true", default=False, help="只读取不写入")
     parser.add_argument("--tables", nargs="*", default=None,
                         help="指定导入表: balance_sheet income_statement cash_flow dividends stock_meta")
     # 2026-08-14 红队 P2：破坏性导入显式确认 + 写前自动备份
-    parser.add_argument("--yes", action="store_true", help="确认写入正式数据库（dry-run 不需要）")
-    args = parser.parse_args()
+    parser.add_argument("--yes", action="store_true", default=False, help="确认写入正式数据库（默认 dry-run）")
+    args = parser.parse_args(argv)
 
+    if args.yes and args.dry_run:
+        logger.error("--yes 与 --dry-run 互斥：默认即为 dry-run，写库只加 --yes")
+        return 2
     if not args.source.exists():
         logger.error("CSMAR 数据目录不存在: %s", args.source)
-        sys.exit(1)
+        return 1
 
     try:
         paths = require_formal_maintenance_paths()
@@ -529,24 +601,9 @@ def main():
 
     logger.info("CSMAR 数据源: %s", args.source)
     logger.info("目标数据库: %s", paths.duckdb_path)
-    logger.info("模式: %s", "DRY RUN" if args.dry_run else "WRITE")
-
-    store = DuckDBStore(paths=paths)
-    if not args.dry_run:
-        from _maintenance_safety import backup_tables, confirm_destructive
-
-        if not confirm_destructive(args.yes):
-            sys.exit(2)
-        from app.core.storage.schema import init_duckdb_schema
-
-        logger.info("初始化 schema...")
-        init_duckdb_schema(store)
-
     tables = args.tables or ["stock_meta", "balance_sheet", "income_statement", "cash_flow", "dividends"]
-    if not args.dry_run:
-        guard_writable_or_exit(store, tables, logger=logger)
-        backup_tables(store, tables, tag="import-csmar")
-    results = {}
+    store = DuckDBStore(paths=paths)
+    results: dict[str, int] = {}
     importers = {
         "stock_meta": import_stock_meta,
         "balance_sheet": import_balance_sheet,
@@ -554,20 +611,45 @@ def main():
         "cash_flow": import_cash_flow,
         "dividends": import_dividends,
     }
-    connection = store.read_connection if args.dry_run else store.transaction
-    with connection() as conn:
+
+    if not args.yes:
+        logger.info("模式: DRY RUN")
         for table in tables:
-            if table in importers:
+            if table in KNOWN_TABLES:
                 logger.info("\n%s %s %s", "=" * 20, table, "=" * 20)
-                results[table] = importers[table](conn, args.source, args.dry_run)
-        if not args.dry_run:
-            verify(conn)
+                results[table] = _plan_table(table, args.source)
+        logger.info("\n%s", "=" * 60)
+        logger.info("导入完成汇总 (DRY RUN，未写库):")
+        for table, count in results.items():
+            logger.info("  %-20s %s 行", table, f"{count:,}")
+        return 0
+
+    logger.info("模式: WRITE")
+    if not confirm_destructive(args.yes):
+        logger.error("[ABORT] 未获得确认，已终止。")
+        return 2
+    try:
+        with exclusive_update(paths.duckdb_path):
+            logger.info("初始化 schema...")
+            init_duckdb_schema(store)
+            guard_writable_or_exit(store, tables, logger=logger)
+            backup_tables(store, tables, tag="import-csmar")
+            with store.transaction() as conn:
+                for table in tables:
+                    if table in importers:
+                        logger.info("\n%s %s %s", "=" * 20, table, "=" * 20)
+                        results[table] = importers[table](conn, args.source, False)
+                verify(conn)
+    except UpdateLockError as error:
+        logger.error("检测到写锁生效，拒绝并发写入: %s", error)
+        return 3
 
     logger.info("\n%s", "=" * 60)
     logger.info("导入完成汇总:")
     for table, count in results.items():
         logger.info("  %-20s %s 行", table, f"{count:,}")
+    return 0
 
 
 if __name__ == "__main__":
-    main()
+    raise SystemExit(main())

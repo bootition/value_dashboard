@@ -26,6 +26,16 @@
 
     python scripts/fix_core_tier1_misfill.py            # dry-run，只报告
     python scripts/fix_core_tier1_misfill.py --yes      # 真写库（会先备份）
+
+## 写保护（2026-12-15, task-182）
+
+- 默认（无 --yes）只读 plan：只读连接统计/取样，不建 schema、不备份、不拿
+  写锁、不打开写连接、不执行 UPDATE。
+- --yes 是唯一写开关（literal store_true / default False）。写路径先备份
+  非空行到 .planning，再执行原 UPDATE；备份与 UPDATE 都在同一个
+  exclusive_update(paths.duckdb_path) 内、且备份先于目标写。
+- 锁冲突（UpdateLockError）明确失败退出 3；不再用 any_write_lock_active
+  探针代替锁（探针无原子性，且放进锁内会与自身锁误冲突）。
 """
 
 from __future__ import annotations
@@ -40,26 +50,27 @@ PROJECT_ROOT = Path(__file__).resolve().parents[1]
 if str(PROJECT_ROOT) not in sys.path:
     sys.path.insert(0, str(PROJECT_ROOT))
 
+from app.core.storage.duckdb_store import DuckDBStore  # noqa: E402
 from app.core.storage.path_policy import (  # noqa: E402
+    PathIsolationError,
     project_root,
     require_formal_maintenance_paths,
 )
-from app.core.storage.update_lock import any_write_lock_active  # noqa: E402
+from app.core.storage.update_lock import UpdateLockError, exclusive_update  # noqa: E402
 
 COLUMN = "core_tier1_capital_adequacy_ratio"
 
 
-def main() -> None:
+def main(argv: list[str] | None = None) -> int:
     ap = argparse.ArgumentParser(description=__doc__)
-    ap.add_argument("--yes", action="store_true", help="确认写库（默认 dry-run）")
-    args = ap.parse_args()
+    ap.add_argument("--yes", action="store_true", default=False, help="确认写库（默认 dry-run）")
+    args = ap.parse_args(argv)
 
-    paths = require_formal_maintenance_paths()
-    if args.yes and any_write_lock_active(paths.duckdb_path):
-        print("检测到写锁生效，拒绝并发写入。", file=sys.stderr)
-        raise SystemExit(3)
-
-    from app.core.storage.duckdb_store import DuckDBStore
+    try:
+        paths = require_formal_maintenance_paths()
+    except PathIsolationError as error:
+        print(f"[ERROR] path validation failed: {error}", file=sys.stderr)
+        return 2
 
     duck = DuckDBStore(paths=paths)
 
@@ -99,7 +110,7 @@ def main() -> None:
 
     if nonnull == 0:
         print("\n没有需要清理的行。")
-        return
+        return 0
     if exact != nonnull:
         print(
             f"\n⚠️ 只有 {exact}/{nonnull} 行严格等于产权比率，"
@@ -110,31 +121,33 @@ def main() -> None:
     if not args.yes:
         print(f"\n[DRY RUN] 将要置 NULL 的行数：{nonnull}")
         print("确认无误后加 --yes 真写库。")
-        return
+        return 0
 
-    backup_dir = project_root() / ".planning" / f"maintenance-backup-core-tier1-null-{datetime.now():%Y%m%d_%H%M%S}"
-    backup_dir.mkdir(parents=True, exist_ok=True)
-    backup_path = str(backup_dir / "balance_sheet_core_tier1.parquet").replace("'", "''")
-    with duck.write_connection() as conn:
-        conn.execute(
-            f"""COPY (select stock_code, report_date, {COLUMN}
-                       from balance_sheet where {COLUMN} is not null)
-                TO '{backup_path}' (FORMAT PARQUET)"""
-        )
-    print(f"[BACKUP] {backup_path}")
+    try:
+        with exclusive_update(paths.duckdb_path):
+            backup_dir = project_root() / ".planning" / f"maintenance-backup-core-tier1-null-{datetime.now():%Y%m%d_%H%M%S}"
+            backup_dir.mkdir(parents=True, exist_ok=True)
+            backup_path = str(backup_dir / "balance_sheet_core_tier1.parquet").replace("'", "''")
+            with duck.write_connection() as conn:
+                conn.execute(
+                    f"""COPY (select stock_code, report_date, {COLUMN}
+                               from balance_sheet where {COLUMN} is not null)
+                        TO '{backup_path}' (FORMAT PARQUET)"""
+                )
+            print(f"[BACKUP] {backup_path}")
 
-    if any_write_lock_active(paths.duckdb_path):
-        print("写前再次检测到写锁，中止。", file=sys.stderr)
-        raise SystemExit(3)
-
-    started = time.monotonic()
-    with duck.write_connection() as conn:
-        before = conn.execute(f"select count({COLUMN}) from balance_sheet").fetchone()[0]
-        conn.execute(f"update balance_sheet set {COLUMN} = null where {COLUMN} is not null")
-        after = conn.execute(f"select count({COLUMN}) from balance_sheet").fetchone()[0]
+            started = time.monotonic()
+            with duck.write_connection() as conn:
+                before = conn.execute(f"select count({COLUMN}) from balance_sheet").fetchone()[0]
+                conn.execute(f"update balance_sheet set {COLUMN} = null where {COLUMN} is not null")
+                after = conn.execute(f"select count({COLUMN}) from balance_sheet").fetchone()[0]
+    except UpdateLockError as error:
+        print(f"检测到写锁生效，拒绝并发写入: {error}", file=sys.stderr)
+        return 3
     print(f"[OK] {COLUMN}: {before} -> {after} 行非空，用时 {time.monotonic() - started:.1f}s")
     print(f"[EVIDENCE] {datetime.now(UTC).isoformat()} backup={backup_path}")
+    return 0
 
 
 if __name__ == "__main__":
-    main()
+    raise SystemExit(main())

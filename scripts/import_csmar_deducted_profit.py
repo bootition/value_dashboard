@@ -65,7 +65,11 @@ from app.core.storage.path_policy import (  # noqa: E402
     PathIsolationError,
     require_formal_maintenance_paths,
 )
-from app.core.storage.update_lock import any_write_lock_active, exclusive_update  # noqa: E402
+from app.core.storage.update_lock import (  # noqa: E402
+    UpdateLockError,
+    any_write_lock_active,
+    exclusive_update,
+)
 
 logging.basicConfig(level=logging.INFO, format="%(asctime)s [%(levelname)s] %(message)s", datefmt="%H:%M:%S")
 logger = logging.getLogger(__name__)
@@ -147,7 +151,12 @@ def _backup(duck: DuckDBStore, tag: str) -> Path:
     return out
 
 
-def _apply(duck: DuckDBStore, paths, plan: pd.DataFrame, backup_dir: Path) -> dict:
+def _apply(duck: DuckDBStore, plan: pd.DataFrame, backup_dir: Path) -> dict:
+    """Write the planned update + batch + lineage in one transaction.
+
+    The caller (main) owns the single exclusive_update(paths.duckdb_path) scope
+    that also covers _backup; this helper must not acquire a nested lock.
+    """
     batch_id = uuid.uuid4().hex
     fetch_time = datetime.now(UTC).replace(tzinfo=None)
     stage = f"_stage_csmar_deducted_{uuid.uuid4().hex[:8]}"
@@ -158,88 +167,88 @@ def _apply(duck: DuckDBStore, paths, plan: pd.DataFrame, backup_dir: Path) -> di
     frame["value"] = pd.to_numeric(frame["value"], errors="coerce")
     frame = frame.dropna(subset=["value"])
 
-    with exclusive_update(paths.duckdb_path), duck.write_connection() as conn:
-            conn.register(stage, frame)
-            try:
-                before = conn.execute(
-                    f"SELECT COUNT(deducted_net_profit) FROM income_statement "
-                    f"WHERE report_date BETWEEN DATE '{WINDOW_START}' AND DATE '{WINDOW_END}'"
-                ).fetchone()[0]
-                conn.execute(
-                    f"""UPDATE income_statement AS t
-                        SET deducted_net_profit = s.value
-                        FROM {stage} AS s
-                        WHERE t.stock_code = s.stock_code
-                          AND t.report_date = CAST(s.report_date AS DATE)
-                          AND t.deducted_net_profit IS NULL"""
-                )
-                after = conn.execute(
-                    f"SELECT COUNT(deducted_net_profit) FROM income_statement "
-                    f"WHERE report_date BETWEEN DATE '{WINDOW_START}' AND DATE '{WINDOW_END}'"
-                ).fetchone()[0]
+    with duck.write_connection() as conn:
+        conn.register(stage, frame)
+        try:
+            before = conn.execute(
+                f"SELECT COUNT(deducted_net_profit) FROM income_statement "
+                f"WHERE report_date BETWEEN DATE '{WINDOW_START}' AND DATE '{WINDOW_END}'"
+            ).fetchone()[0]
+            conn.execute(
+                f"""UPDATE income_statement AS t
+                    SET deducted_net_profit = s.value
+                    FROM {stage} AS s
+                    WHERE t.stock_code = s.stock_code
+                      AND t.report_date = CAST(s.report_date AS DATE)
+                      AND t.deducted_net_profit IS NULL"""
+            )
+            after = conn.execute(
+                f"SELECT COUNT(deducted_net_profit) FROM income_statement "
+                f"WHERE report_date BETWEEN DATE '{WINDOW_START}' AND DATE '{WINDOW_END}'"
+            ).fetchone()[0]
 
-                # 登记采集批次
-                conn.execute(
-                    """INSERT INTO fetch_batch
-                       (batch_id, data_type, source, adapter_version, fetch_time,
-                        raw_response_hash, row_count, report_date_range, confidence)
-                       VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)""",
-                    [batch_id, "income_statement", SOURCE_NAME, ADAPTER_VERSION, fetch_time,
-                     hashlib.sha256(f"{SOURCE_NAME}:{DTA_NAME}:{batch_id}".encode()).hexdigest()[:32],
-                     len(frame), f"{WINDOW_START}~{WINDOW_END}", CONFIDENCE],
-                )
+            # 登记采集批次
+            conn.execute(
+                """INSERT INTO fetch_batch
+                   (batch_id, data_type, source, adapter_version, fetch_time,
+                    raw_response_hash, row_count, report_date_range, confidence)
+                   VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)""",
+                [batch_id, "income_statement", SOURCE_NAME, ADAPTER_VERSION, fetch_time,
+                 hashlib.sha256(f"{SOURCE_NAME}:{DTA_NAME}:{batch_id}".encode()).hexdigest()[:32],
+                 len(frame), f"{WINDOW_START}~{WINDOW_END}", CONFIDENCE],
+            )
 
-                # lineage（pandas 向量化写入，避免 D19 executemany 内存病理）
-                lin = pd.DataFrame({
-                    "stock_code": frame["stock_code"].astype(str),
-                    "field_name": FIELD,
-                    "report_date": frame["report_date"],
-                    "value": frame["value"].astype(float),
-                    "source": SOURCE_NAME,
-                    "fetch_batch_id": batch_id,
-                    "fetch_time": fetch_time,
-                    "raw_response_hash": [
-                        hashlib.sha256(f"{SOURCE_NAME}|{DTA_NAME}|{c}|{d}".encode()).hexdigest()[:32]
-                        for c, d in zip(
-                            frame["stock_code"],
-                            frame["report_date"].dt.strftime("%Y-%m-%d"),
-                            strict=True,
-                        )
-                    ],
-                    "confidence": CONFIDENCE,
-                    "reason_code": None,
-                    "api_version": API_VERSION,
-                    "effective_date": frame["report_date"],
-                    "data_version": 1,
-                    "formula": FORMULA_NOTE,
-                })
-                conn.register(lineage_view, lin)
-                try:
-                    conn.execute(
-                        f"""INSERT INTO source_audit
-                            (stock_code, field_name, report_date, value, source, fetch_batch_id,
-                             fetch_time, raw_response_hash, confidence, reason_code, api_version,
-                             effective_date, data_version, formula)
-                            SELECT stock_code, field_name, CAST(report_date AS DATE), value, source,
-                                   fetch_batch_id, fetch_time, raw_response_hash, confidence,
-                                   reason_code, api_version, CAST(effective_date AS DATE),
-                                   data_version, formula
-                            FROM {lineage_view}"""
+            # lineage（pandas 向量化写入，避免 D19 executemany 内存病理）
+            lin = pd.DataFrame({
+                "stock_code": frame["stock_code"].astype(str),
+                "field_name": FIELD,
+                "report_date": frame["report_date"],
+                "value": frame["value"].astype(float),
+                "source": SOURCE_NAME,
+                "fetch_batch_id": batch_id,
+                "fetch_time": fetch_time,
+                "raw_response_hash": [
+                    hashlib.sha256(f"{SOURCE_NAME}|{DTA_NAME}|{c}|{d}".encode()).hexdigest()[:32]
+                    for c, d in zip(
+                        frame["stock_code"],
+                        frame["report_date"].dt.strftime("%Y-%m-%d"),
+                        strict=True,
                     )
-                finally:
-                    conn.unregister(lineage_view)
+                ],
+                "confidence": CONFIDENCE,
+                "reason_code": None,
+                "api_version": API_VERSION,
+                "effective_date": frame["report_date"],
+                "data_version": 1,
+                "formula": FORMULA_NOTE,
+            })
+            conn.register(lineage_view, lin)
+            try:
+                conn.execute(
+                    f"""INSERT INTO source_audit
+                        (stock_code, field_name, report_date, value, source, fetch_batch_id,
+                         fetch_time, raw_response_hash, confidence, reason_code, api_version,
+                         effective_date, data_version, formula)
+                        SELECT stock_code, field_name, CAST(report_date AS DATE), value, source,
+                               fetch_batch_id, fetch_time, raw_response_hash, confidence,
+                               reason_code, api_version, CAST(effective_date AS DATE),
+                               data_version, formula
+                        FROM {lineage_view}"""
+                )
             finally:
-                conn.unregister(stage)
+                conn.unregister(lineage_view)
+        finally:
+            conn.unregister(stage)
 
     return {"batch_id": batch_id, "rows_written": int(after - before),
             "lineage_rows": int(len(lin)), "before_nonnull": int(before), "after_nonnull": int(after)}
 
 
-def main() -> None:
+def main(argv: list[str] | None = None) -> int:
     ap = argparse.ArgumentParser(description="CSMAR FI_T2 → income_statement.deducted_net_profit 回填")
     ap.add_argument("--source", type=Path, default=DEFAULT_SOURCE, help="CSMAR FI_T2.dta 所在目录")
-    ap.add_argument("--yes", action="store_true", help="确认写库（默认 dry-run）")
-    args = ap.parse_args()
+    ap.add_argument("--yes", action="store_true", default=False, help="确认写库（默认 dry-run）")
+    args = ap.parse_args(argv)
 
     try:
         paths = require_formal_maintenance_paths()
@@ -259,17 +268,23 @@ def main() -> None:
         logger.info("[DRY RUN] 未写库。抽样 5 行：")
         logger.info("\n%s", plan.head(5).to_string(index=False))
         logger.info("确认后加 --yes 执行")
-        return
+        return 0
 
     if plan.empty:
         logger.info("没有可回填的行，退出。")
-        return
+        return 0
 
     guard_writable_or_exit(
         duck, ("income_statement", "source_audit", "fetch_batch"), logger=logger
     )
-    backup_dir = _backup(duck, "csmar-deducted-profit")
-    result = _apply(duck, paths, plan, backup_dir)
+    # Backup and write are one coordinated phase under the single writer lock.
+    try:
+        with exclusive_update(paths.duckdb_path):
+            backup_dir = _backup(duck, "csmar-deducted-profit")
+            result = _apply(duck, plan, backup_dir)
+    except UpdateLockError as error:
+        logger.error("检测到其他写者持锁，拒绝并发写入: %s", error)
+        raise SystemExit(3) from None
     logger.info("写库完成: %s", result)
 
     evidence = {
@@ -287,7 +302,8 @@ def main() -> None:
     ev_path.write_text(json.dumps(evidence, ensure_ascii=False, indent=1), encoding="utf-8")
     logger.info("证据 JSON: %s", ev_path)
     logger.info("下一步: vd data compute_indicators  (重算 indicator_snapshot 的 3 个扣非派生字段)")
+    return 0
 
 
 if __name__ == "__main__":
-    main()
+    raise SystemExit(main())
