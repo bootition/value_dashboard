@@ -37,10 +37,13 @@ raw 与 qfq 的成交量比值不允许再有 >50 或 <0.02 的行。
 终检与全部 UPDATE（raw / qfq / 可选 avg_volume）在同一把单写者锁、同一个
 真实数据库事务里执行，且在 COMMIT 之前完成；终检失败或中途任一 UPDATE
 失败都会整体 ROLLBACK（含 indicator_snapshot.avg_volume）。备份是写前文件
-artifact：按验证过的受影响 code cohort 用有界 SELECT COPY 落 parquet；
-`--recompute-avg-volume` 时第三张目标表 indicator_snapshot（仅目标代码且
-avg_volume IS NOT NULL 的行）同样备份；未勾选该参数或目标为空/无非空
-avg_volume 时 helper 不写 indicator_snapshot，也不会虚构该表为写入目标。
+artifact：锁内按 `affected ∪ raw_target_codes ∪ qfq_target_codes` 确定唯一
+`target_codes`（计划 cohort 只用于展示，不参与锁内写入/备份决策），用有界
+SELECT COPY 落 parquet；`--recompute-avg-volume` 时第三张目标表
+indicator_snapshot 与 helper 同一 cohort/同一 `avg_volume IS NOT NULL` 谓词
+备份与更新；未勾选该参数时不写该表也不生成其 artifact；目标为空时 helper 为
+no-op，跳过 indicator COPY 并如实报 0 行；备份日志同时记录 target 数与各文件
+实际 COPY 行数。
 
 用法
 ----
@@ -312,7 +315,6 @@ def main() -> None:
     backup_dir.mkdir(parents=True, exist_ok=True)
     affected: set[str] = {str(r["stock_code"]) for r in raw_plan}
     affected.update(str(r["stock_code"]) for r in qfq_plan)
-    target_codes = sorted(affected)
     stats: dict[str, int] = {}
 
     try:
@@ -351,48 +353,59 @@ def main() -> None:
                         list(cross_params),
                     ).fetchall()
                 )
-            backup_codes = sorted(affected | raw_target_codes | qfq_target_codes)
-            if any(not code.startswith(STAR_PREFIXES) for code in backup_codes):
-                raise ValueError(f"拒绝把非科创板代码纳入备份 cohort：{backup_codes!r}")
+            # 锁内唯一 target cohort：计划 cohort ∪ raw 实查目标 ∪ 修复前 qfq 实查目标。
+            # raw/qfq 备份、可选 indicator_snapshot 备份、avg_volume 重算参数与统计
+            # 全部共用这一集合；计划期列表不参与锁内写入/备份/统计决策，也不允许
+            # 在锁内按计划期重选第二份 target 列表。
+            target_codes = sorted(affected | raw_target_codes | qfq_target_codes)
+            if any(not code.startswith(STAR_PREFIXES) for code in target_codes):
+                raise ValueError(f"拒绝把非科创板代码纳入目标 cohort：{target_codes!r}")
+            raw_qfq_backup_rows: dict[str, int] = {}
             for table in ("price_daily_raw", "price_daily_qfq"):
                 target = str(backup_dir / f"{table}.parquet").replace("'", "''")
-                if backup_codes:
-                    slots = ", ".join("?" for _ in backup_codes)
-                    conn.execute(
+                if target_codes:
+                    slots = ", ".join("?" for _ in target_codes)
+                    copied = conn.execute(
                         f"COPY (SELECT * FROM {table} WHERE stock_code IN ({slots}) "
                         f"ORDER BY stock_code, trade_date) TO '{target}' "
                         "(FORMAT PARQUET, COMPRESSION ZSTD)",
-                        backup_codes,
-                    )
+                        target_codes,
+                    ).fetchone()
                 else:
-                    conn.execute(
+                    copied = conn.execute(
                         f"COPY (SELECT * FROM {table} WHERE FALSE) TO '{target}' "
                         "(FORMAT PARQUET, COMPRESSION ZSTD)"
-                    )
+                    ).fetchone()
+                raw_qfq_backup_rows[table] = int(copied[0] or 0)
+            indicator_backup_rows = 0
+            indicator_backup_status = "untouched"
             if args.recompute_avg_volume:
                 # 第三 target（indicator_snapshot）只在显式 --recompute-avg-volume 时由
                 # helper 写入，且只更新 target_codes 中 avg_volume IS NOT NULL 的行；
-                # 备份与写入谓词同界（目标 code、非空 avg_volume）。未勾选/目标为空时
-                # 不虚构该表写入：helper 在 codes 为空时直接返回 0。
-                target = str(backup_dir / "indicator_snapshot.parquet").replace("'", "''")
+                # 备份与写入谓词同界（同一目标 code 集、非空 avg_volume）。目标存在但
+                # avg 全 NULL 时仍生成 0 行真实 parquet 并明确报 rows=0；目标为空时
+                # helper 为 no-op，跳过实际 indicator COPY 并如实报 0 行（不造空文件）。
                 if target_codes:
+                    target = str(backup_dir / "indicator_snapshot.parquet").replace("'", "''")
                     slots = ", ".join("?" for _ in target_codes)
-                    conn.execute(
+                    copied = conn.execute(
                         f"COPY (SELECT * FROM indicator_snapshot WHERE stock_code IN ({slots}) "
                         "AND avg_volume IS NOT NULL ORDER BY stock_code, report_date) "
                         f"TO '{target}' (FORMAT PARQUET, COMPRESSION ZSTD)",
                         target_codes,
-                    )
+                    ).fetchone()
+                    indicator_backup_rows = int(copied[0] or 0)
+                    indicator_backup_status = f"rows={indicator_backup_rows}"
                 else:
-                    conn.execute(
-                        f"COPY (SELECT * FROM indicator_snapshot WHERE FALSE) TO '{target}' "
-                        "(FORMAT PARQUET, COMPRESSION ZSTD)"
-                    )
+                    indicator_backup_status = "skipped:target_codes=0;rows=0"
             logger.info(
-                "[BACKUP] %s (cohort_codes=%d; indicator_snapshot=%s)",
+                "[BACKUP] %s (target_codes=%d; raw_rows=%d; qfq_rows=%d; "
+                "indicator_snapshot=%s)",
                 backup_dir,
-                len(backup_codes),
-                f"cohort_codes={len(target_codes)}" if args.recompute_avg_volume else "untouched",
+                len(target_codes),
+                raw_qfq_backup_rows["price_daily_raw"],
+                raw_qfq_backup_rows["price_daily_qfq"],
+                indicator_backup_status,
             )
 
             def _count(sql: str, params: list) -> int:
