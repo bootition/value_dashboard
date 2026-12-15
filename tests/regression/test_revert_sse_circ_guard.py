@@ -255,21 +255,24 @@ class _RecordingConnection:
         lock_path: Path,
         *,
         execute_hook: Any = None,
+        sql_rewrite: Any = None,
     ) -> None:
         self._raw = raw
         self._events = events
         self._lock_path = lock_path
         self._execute_hook = execute_hook
+        self._sql_rewrite = sql_rewrite
 
     def execute(self, sql: str, params: Any = _MISSING) -> Any:
+        raw_sql = self._sql_rewrite(sql) if self._sql_rewrite is not None else sql
         self._events.append(("execute", sql, params, self._lock_path.exists()))
         result = (
-            self._raw.execute(sql)
+            self._raw.execute(raw_sql)
             if params is _MISSING
-            else self._raw.execute(sql, params)
+            else self._raw.execute(raw_sql, params)
         )
         if self._execute_hook is not None:
-            self._execute_hook(sql, params, self._lock_path.exists())
+            self._execute_hook(sql, params, self._lock_path.exists(), self._raw)
         return result
 
     def executemany(self, sql: str, params: Any = _MISSING) -> Any:
@@ -292,11 +295,13 @@ class _RecordingStore:
         lock_path: Path,
         *,
         execute_hook: Any = None,
+        sql_rewrite: Any = None,
     ) -> None:
         self._inner = inner
         self._events = events
         self._lock_path = lock_path
         self._execute_hook = execute_hook
+        self._sql_rewrite = sql_rewrite
 
     def __getattr__(self, name: str) -> Any:
         return getattr(self._inner, name)
@@ -310,7 +315,8 @@ class _RecordingStore:
         self._events.append(("transaction_enter", self._lock_path.exists()))
         with self._inner.transaction(*args, **kwargs) as connection:
             yield _RecordingConnection(
-                connection, self._events, self._lock_path, execute_hook=self._execute_hook
+                connection, self._events, self._lock_path,
+                execute_hook=self._execute_hook, sql_rewrite=self._sql_rewrite,
             )
         self._events.append(("transaction_exit", self._lock_path.exists()))
 
@@ -339,6 +345,7 @@ def _install_write_spies(
     confirm_impl: Any = None,
     backup_hook: Any = None,
     execute_hook: Any = None,
+    sql_rewrite: Any = None,
 ) -> None:
     real_lock = module.exclusive_update
     real_init = module.init_duckdb_schema
@@ -372,7 +379,8 @@ def _install_write_spies(
     def store_factory(*, paths: DatabasePathSet) -> _RecordingStore:
         assert paths.duckdb_path == expected_paths.duckdb_path
         return _RecordingStore(
-            real_store(paths=paths), events, lock_file, execute_hook=execute_hook,
+            real_store(paths=paths), events, lock_file,
+            execute_hook=execute_hook, sql_rewrite=sql_rewrite,
         )
 
     monkeypatch.setattr(module, "confirm_destructive", confirm_spy)
@@ -501,6 +509,29 @@ def _is_lock_gate_zero(node: ast.AST) -> bool:
     )
 
 
+def _is_after_count_nonzero_check(node: ast.AST) -> bool:
+    if not (
+        isinstance(node, ast.Compare)
+        and isinstance(node.left, ast.Name)
+        and node.left.id == "after_count"
+        and len(node.ops) == 1
+        and len(node.comparators) == 1
+        and isinstance(node.comparators[0], ast.Constant)
+        and node.comparators[0].value == 0
+    ):
+        return False
+    return isinstance(node.ops[0], (ast.Gt, ast.NotEq))
+
+
+def _has_postcondition_raise(node: ast.AST) -> bool:
+    for child in ast.walk(node):
+        if isinstance(child, ast.Raise) and isinstance(child.exc, ast.Call):
+            func = child.exc.func
+            if isinstance(func, ast.Name) and func.id == "TargetPostconditionError":
+                return True
+    return False
+
+
 def _structural_problems(source: str) -> list[str]:
     problems: list[str] = []
     try:
@@ -513,6 +544,13 @@ def _structural_problems(source: str) -> list[str]:
             problems.append(f"forbidden bypass token present: {token!r}")
     if "rowcount" in lower:
         problems.append("driver rowcount must not be used as the write count")
+    if "no_target_mutation" in source:
+        problems.append("no_target_mutation success branch must be deleted, not reworded")
+    if not any(
+        isinstance(node, ast.ClassDef) and node.name == "TargetPostconditionError"
+        for node in tree.body
+    ):
+        problems.append("TargetPostconditionError must be defined at module level")
     main_defs = [
         node for node in tree.body if isinstance(node, ast.FunctionDef) and node.name == "main"
     ]
@@ -638,6 +676,18 @@ def _structural_problems(source: str) -> list[str]:
         for token in ("exchange", "listed", "t", "c", "total_shares", "circ_shares", "is_listed IS TRUE")
     ):
         problems.append("SUMMARY_SQL must preserve the original exchange/listed/t/c summary")
+    schema_init_effects = constants.get("SCHEMA_INIT_EFFECTS")
+    disclosure_tokens = (
+        "DDL", "DML", "schema_migrations", "stock_meta.is_listed",
+        "raw_response_archive_valid_hash", "raw_response_archive_partitions",
+    )
+    if not isinstance(schema_init_effects, str) or not all(
+        token in schema_init_effects for token in disclosure_tokens
+    ):
+        problems.append(
+            "SCHEMA_INIT_EFFECTS must disclose DDL/migration plus DML targets, "
+            "including archive valid_hash/partitions registry tables"
+        )
     paths_assigns: list[ast.Assign] = []
     for node in ast.walk(main):
         if isinstance(node, ast.Assign):
@@ -906,6 +956,28 @@ def _structural_problems(source: str) -> list[str]:
                     and update_statement.test.id == "before_count"
                 ):
                     problems.append("UPDATE_SQL must be guarded by if before_count")
+            postcondition_guards = [
+                statement for statement in transaction_with.body
+                if isinstance(statement, ast.If)
+                and _is_after_count_nonzero_check(statement.test)
+                and _has_postcondition_raise(statement)
+            ]
+            if len(postcondition_guards) != 1:
+                problems.append(
+                    "write transaction must guard after_count>0 with one top-level "
+                    "raise TargetPostconditionError"
+                )
+            else:
+                guard = postcondition_guards[0]
+                if update_executes and guard.lineno <= update_executes[0].lineno:
+                    problems.append("after_count>0 postcondition guard must run after UPDATE_SQL")
+                before_guard_counts = [
+                    node for node in count_executes if node.lineno < guard.lineno
+                ]
+                if len(before_guard_counts) != 2:
+                    problems.append(
+                        "after_count>0 postcondition guard must run after both COUNT_SQL reads"
+                    )
     single_name_assigns: dict[str, list[ast.Assign]] = {}
     for node in ast.walk(main):
         if (
@@ -965,6 +1037,101 @@ def _structural_problems(source: str) -> list[str]:
     for key, count in from_actual_written.items():
         if count != 1:
             problems.append(f"report[{key!r}] must be assigned from actual_written exactly once")
+    committed_true_binds = [
+        node for node in ast.walk(main)
+        if (
+            isinstance(node, ast.Assign)
+            and len(node.targets) == 1
+            and isinstance(node.targets[0], ast.Name)
+            and node.targets[0].id == "transaction_committed"
+            and isinstance(node.value, ast.Constant)
+            and node.value.value is True
+        )
+    ]
+    committed_false_binds = [
+        node for node in ast.walk(main)
+        if (
+            isinstance(node, ast.Assign)
+            and len(node.targets) == 1
+            and isinstance(node.targets[0], ast.Name)
+            and node.targets[0].id == "transaction_committed"
+            and isinstance(node.value, ast.Constant)
+            and node.value.value is False
+        )
+    ]
+    if not committed_false_binds:
+        problems.append("transaction_committed must initialize False before the write")
+    if lock is not None:
+        if not any(any(node is bind for node in ast.walk(lock)) for bind in committed_true_binds):
+            problems.append(
+                "transaction_committed=True must be recorded inside exclusive_update after commit"
+            )
+        tx_withs_in_lock = [
+            node for node in ast.walk(lock)
+            if isinstance(node, ast.With)
+            and any(
+                isinstance(item.context_expr, ast.Call)
+                and isinstance(item.context_expr.func, ast.Attribute)
+                and item.context_expr.func.attr == "transaction"
+                for item in node.items
+            )
+        ]
+        if any(
+            any(node is bind for node in ast.walk(tx_node))
+            for tx_node in tx_withs_in_lock
+            for bind in committed_true_binds
+        ):
+            problems.append("transaction_committed must not be set inside the transaction block")
+    completed_status_assigns = [
+        node for node in ast.walk(main)
+        if (
+            isinstance(node, ast.Assign)
+            and len(node.targets) == 1
+            and isinstance(node.targets[0], ast.Subscript)
+            and isinstance(node.targets[0].value, ast.Name)
+            and node.targets[0].value.id == "report"
+            and isinstance(node.targets[0].slice, ast.Constant)
+            and node.targets[0].slice.value == "status"
+            and isinstance(node.value, ast.Constant)
+            and node.value.value == "completed"
+        )
+    ]
+    if len(completed_status_assigns) != 1:
+        problems.append("expected exactly one report status completed assignment")
+    else:
+        completed_guard = next(
+            (
+                statement for statement in main.body
+                if isinstance(statement, ast.If)
+                and any(node is completed_status_assigns[0] for node in ast.walk(statement))
+            ),
+            None,
+        )
+        if completed_guard is None:
+            problems.append("completed status must be guarded by a top-level if in main")
+        else:
+            guard_names = {
+                node.id for node in ast.walk(completed_guard.test) if isinstance(node, ast.Name)
+            }
+            has_zero_after = any(
+                isinstance(node, ast.Compare)
+                and isinstance(node.left, ast.Name)
+                and node.left.id == "after_count"
+                and len(node.ops) == 1
+                and isinstance(node.ops[0], ast.Eq)
+                and len(node.comparators) == 1
+                and isinstance(node.comparators[0], ast.Constant)
+                and node.comparators[0].value == 0
+                for node in ast.walk(completed_guard.test)
+            )
+            if not (
+                {"update_executed", "after_count", "transaction_committed"} <= guard_names
+                and has_zero_after
+            ):
+                problems.append(
+                    "completed status must require update_executed, after_count == 0 "
+                    "and transaction_committed"
+                )
     locked_nodes = {id(node) for node in ast.walk(lock)} if lock is not None else set()
     for call in ast.walk(main):
         if not isinstance(call, ast.Call) or _call_name(call) in {"", "confirm_destructive"}:
@@ -972,6 +1139,8 @@ def _structural_problems(source: str) -> list[str]:
         if _call_name(call) in WRITE_CALL_NAMES and id(call) not in locked_nodes:
             problems.append(f"write call {_call_name(call)} runs outside exclusive_update")
     lock_try_handled = False
+    lock_postcondition_handled = False
+    postcondition_handlers: list[ast.ExceptHandler] = []
     for statement in main.body:
         if not isinstance(statement, ast.Try):
             continue
@@ -980,7 +1149,10 @@ def _structural_problems(source: str) -> list[str]:
             names = _handler_names(handler.type)
             handler_sets.append(names)
             if not names or not (
-                names <= {"PathIsolationError", "UpdateLockError", "DuckDBWriteLockError"}
+                names <= {
+                    "PathIsolationError", "UpdateLockError", "DuckDBWriteLockError",
+                    "TargetPostconditionError",
+                }
             ):
                 problems.append(f"handler catches unexpected exception type: {sorted(names) or ['bare']}")
             if not any(isinstance(item, (ast.Return, ast.Raise)) for item in handler.body):
@@ -999,14 +1171,116 @@ def _structural_problems(source: str) -> list[str]:
                 for item in handler.body
             ):
                 problems.append("lock handler must return 3")
+            if names == {"TargetPostconditionError"}:
+                postcondition_handlers.append(handler)
         if (
             lock is not None
             and any(node is lock for node in ast.walk(statement))
             and any({"UpdateLockError", "DuckDBWriteLockError"} <= names for names in handler_sets)
         ):
             lock_try_handled = True
+        if (
+            lock is not None
+            and any(node is lock for node in ast.walk(statement))
+            and any(names == {"TargetPostconditionError"} for names in handler_sets)
+        ):
+            lock_postcondition_handled = True
     if lock is not None and not lock_try_handled:
         problems.append("exclusive_update block must handle UpdateLockError and DuckDBWriteLockError")
+    if lock is not None and not lock_postcondition_handled:
+        problems.append("exclusive_update block must handle TargetPostconditionError")
+    if len(postcondition_handlers) != 1:
+        problems.append(
+            f"expected exactly one TargetPostconditionError handler, got {len(postcondition_handlers)}"
+        )
+    else:
+        handler = postcondition_handlers[0]
+        body = handler.body
+        has_raise = any(isinstance(item, ast.Raise) for item in body)
+        has_nonzero_return = any(
+            isinstance(item, ast.Return)
+            and isinstance(item.value, ast.Constant)
+            and isinstance(item.value.value, int)
+            and not isinstance(item.value.value, bool)
+            and item.value.value != 0
+            for item in body
+        )
+        if not (has_raise or has_nonzero_return):
+            problems.append("postcondition failure handler must exit nonzero or raise")
+        assigned: dict[str, list[ast.expr]] = {}
+        for node in ast.walk(handler):
+            if (
+                isinstance(node, ast.Assign)
+                and len(node.targets) == 1
+                and isinstance(node.targets[0], ast.Subscript)
+                and isinstance(node.targets[0].value, ast.Name)
+                and node.targets[0].value.id == "report"
+                and isinstance(node.targets[0].slice, ast.Constant)
+            ):
+                key = str(node.targets[0].slice.value)
+                assigned.setdefault(key, []).append(node.value)
+
+        def _is_error_attr(expr: ast.expr, attr: str) -> bool:
+            return (
+                isinstance(expr, ast.Attribute)
+                and expr.attr == attr
+                and isinstance(expr.value, ast.Name)
+                and expr.value.id == "error"
+            )
+
+        def _only_constant(key: str, expected: Any) -> bool:
+            values = assigned.get(key, [])
+            if len(values) != 1 or not isinstance(values[0], ast.Constant):
+                return False
+            value = values[0].value
+            if isinstance(expected, bool):
+                return value is expected
+            return value == expected and not isinstance(value, bool)
+
+        if not _only_constant("status", "postcondition_failed"):
+            problems.append("postcondition failure handler must report status postcondition_failed")
+        if not _only_constant("exposure_phase", "rolled_back"):
+            problems.append("postcondition failure handler must report exposure_phase rolled_back")
+        if not _only_constant("committed", False):
+            problems.append("postcondition failure handler must report committed=false")
+        if not _only_constant("rolled_back", True):
+            problems.append("postcondition failure handler must report rolled_back=true")
+        for key in ("written", "actual_written"):
+            values = assigned.get(key, [])
+            if not (
+                len(values) == 1
+                and isinstance(values[0], ast.Constant)
+                and values[0].value == 0
+                and not isinstance(values[0].value, bool)
+            ):
+                problems.append(
+                    f"postcondition failure handler must report committed {key}=0"
+                )
+        for key in ("target_update_ran", "target_update_attempted"):
+            values = assigned.get(key, [])
+            if not (len(values) == 1 and _is_error_attr(values[0], "attempted")):
+                problems.append(
+                    f"postcondition failure handler must set {key} from error.attempted, "
+                    "never literal false"
+                )
+        for key in ("before_count", "after_count"):
+            values = assigned.get(key, [])
+            if not (len(values) == 1 and _is_error_attr(values[0], key)):
+                problems.append(
+                    f"postcondition failure handler must report {key} from error.{key}"
+                )
+        net_delta = assigned.get("net_delta", [])
+        if not (
+            len(net_delta) == 1
+            and isinstance(net_delta[0], ast.BinOp)
+            and isinstance(net_delta[0].op, ast.Sub)
+            and _is_error_attr(net_delta[0].left, "before_count")
+            and _is_error_attr(net_delta[0].right, "after_count")
+        ):
+            problems.append(
+                "postcondition failure handler must report "
+                "net_delta=error.before_count-error.after_count"
+            )
     entrypoints = [
         statement for statement in tree.body
         if isinstance(statement, ast.If)
@@ -1680,6 +1954,16 @@ def test_explicit_yes_confirms_locks_schema_backup_and_literal_update(
     assert report["target_column"] == "circ_shares"
     assert "circ_shares" in report["target_scope"]
     assert report["target_update_ran"] is True
+    assert report["target_update_attempted"] is True
+    assert report["before_count"] == len(EXPECTED_TEST_ROWS)
+    assert report["after_count"] == 0
+    assert report["net_delta"] == len(EXPECTED_TEST_ROWS)
+    assert report["committed"] is True
+    assert report["transaction_committed"] is True
+    assert report["rolled_back"] is False
+    assert report["schema_init_effects"] == revert.SCHEMA_INIT_EFFECTS
+    assert "raw_response_archive_valid_hash" in report["reason"]
+    assert "raw_response_archive_partitions" in report["reason"]
     assert report["listed_flags_null_before_init"] == 0
     assert report["listed_flags_null_after_init"] == 0
     assert report["schema_init_listing_flags_normalized"] == 0
@@ -2127,7 +2411,7 @@ def test_transaction_failure_after_update_rolls_back_and_emits_no_report(
     events: list[tuple[Any, ...]] = []
     lock_file = _lock_path(paths)
 
-    def fail_after_target_update(sql: str, params: Any, lock_held: bool) -> None:
+    def fail_after_target_update(sql: str, params: Any, lock_held: bool, _raw: Any) -> None:
         if _norm_sql(str(sql)) == EXPECTED_UPDATE_NORM:
             assert params is _MISSING
             assert lock_held is True
@@ -2209,6 +2493,11 @@ def test_write_transaction_zero_before_count_skips_update_after_gate(
     assert "no stock_meta data rows" not in reason
     assert "literal UPDATE committed" not in reason
     assert report["target_update_ran"] is False
+    assert report["target_update_attempted"] is False
+    assert report["net_delta"] == 0
+    assert report["committed"] is False
+    assert report["transaction_committed"] is True
+    assert report["rolled_back"] is False
     assert report["listed_flags_null_before_init"] == 0
     assert report["listed_flags_null_after_init"] == 0
     assert report["schema_init_listing_flags_normalized"] == 0
@@ -2760,3 +3049,330 @@ def test_backup_runtime_error_with_null_is_listed_writes_init_data_effect_withou
         "SELECT table_name FROM duckdb_tables() WHERE table_name = 'schema_migrations'"
     ) == [{"table_name": "schema_migrations"}]
     assert _project_backup_dirs() == backups_before
+
+def _assert_postcondition_rollback_report(
+    report: dict[str, Any],
+    *,
+    rc: int,
+    before: int,
+    after: int,
+) -> None:
+    """Failure must disclose attempted statement/net delta/rollback, never success."""
+    assert rc == 4
+    assert report["status"] == "postcondition_failed"
+    assert report["exposure_phase"] == "rolled_back"
+    assert report["target_update_attempted"] is True
+    assert report["target_update_ran"] is True
+    assert report["before_count"] == before
+    assert report["after_count"] == after
+    assert report["net_delta"] == before - after
+    assert report["committed"] is False
+    assert report["transaction_committed"] is False
+    assert report["rolled_back"] is True
+    assert report["had_write"] is False
+    assert report["written"] == 0
+    assert report["actual_written"] == 0
+    assert report["schema_init_ran"] is True
+    assert report["backup_completed"] is True
+    assert report["schema_init_effects"] == revert.SCHEMA_INIT_EFFECTS
+    reason = str(report["reason"])
+    for phrase in (
+        "target postcondition failed",
+        f"before_count={before}",
+        f"after_count={after}",
+        f"net_delta={before - after}",
+        "target_update_ran=true",
+        "target_update_attempted=true",
+        "transaction was rolled back",
+        "committed target rows changed=0",
+        "raw_response_archive_valid_hash",
+        "raw_response_archive_partitions",
+        "schema_migrations",
+        "DML",
+    ):
+        assert phrase in reason, (phrase, reason)
+    for forbidden in (
+        "literal UPDATE committed",
+        "0 target stock_meta.circ_shares rows were cleared/written",
+        "nothing written",
+    ):
+        assert forbidden not in reason, (forbidden, reason)
+    assert "completed" not in report["status"]
+
+
+def _assert_target_tx_did_not_exit_after_update(events: list[tuple[Any, ...]]) -> None:
+    update_events = _events_with_sql(events, EXPECTED_UPDATE_NORM)
+    assert len(update_events) == 1 and update_events[0][3] is True
+    update_index = next(index for index, event in enumerate(events) if event is update_events[0])
+    # Interrupted context-manager unwind emits no lock_exit/transaction_exit for the
+    # target write; callers separately assert the lock files are gone after return.
+    exits = [
+        index for index, event in enumerate(events)
+        if event[0] == "transaction_exit" and index > update_index
+    ]
+    assert exits == [], f"rolled-back target transaction must not emit a normal exit: {events}"
+
+
+def test_restore_after_update_rolls_back_and_reports_postcondition_failure(
+    monkeypatch: pytest.MonkeyPatch,
+    revert_env: DatabasePathSet,
+    duckdb_store: DuckDBStore,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    paths = revert_env
+    expected_rows = _rows_from_seed(SEED_ROWS)
+    _seed_rows(duckdb_store, SEED_ROWS)
+    backups_before = _project_backup_dirs()
+    events: list[tuple[Any, ...]] = []
+    lock_file = _lock_path(paths)
+    restore_snapshots: list[int] = []
+
+    def restore_targets_after_update(
+        sql: str, params: Any, lock_held: bool, raw: Any,
+    ) -> None:
+        if _norm_sql(str(sql)) != EXPECTED_UPDATE_NORM:
+            return
+        assert params is _MISSING
+        assert lock_held is True
+        raw.execute(
+            "UPDATE stock_meta SET circ_shares = CASE stock_code "
+            "WHEN '600001' THEN 800000000 WHEN '600003' THEN 100000000 END "
+            "WHERE stock_code IN ('600001', '600003')"
+        )
+        raw.execute("UPDATE stock_meta SET circ_shares = 777 WHERE stock_code = '600005'")
+        restore_snapshots.append(int(raw.execute(revert.COUNT_SQL).fetchone()[0]))
+
+    _install_write_spies(
+        monkeypatch, revert, paths, events, lock_file,
+        execute_hook=restore_targets_after_update,
+    )
+    rc = revert.main(["--yes"])
+    output = capsys.readouterr().out
+    report, _lines = _parse_stdout(output)
+    assert restore_snapshots == [2]
+    _assert_postcondition_rollback_report(report, rc=rc, before=2, after=2)
+    # Real DB re-check: target rows keep original positive circ_shares and the
+    # non-target marker is restored, so the whole transaction really rolled back.
+    actual_rows = _actual_rows(duckdb_store)
+    assert actual_rows == expected_rows
+    by_code = {row["stock_code"]: row for row in actual_rows}
+    assert by_code["600001"]["circ_shares"] == 800_000_000
+    assert by_code["600003"]["circ_shares"] == 100_000_000
+    assert by_code["600005"]["circ_shares"] == 66
+    assert _events_with_sql(events, EXPECTED_COUNT_NORM) and all(
+        event[3] is True for event in _events_with_sql(events, EXPECTED_COUNT_NORM)
+    )
+    _assert_target_tx_did_not_exit_after_update(events)
+    assert not lock_file.exists()
+    assert not _write_lock_path(paths).exists()
+    assert _project_backup_dirs() == backups_before
+
+
+def test_noop_update_statement_fails_final_check_and_rolls_back(
+    monkeypatch: pytest.MonkeyPatch,
+    revert_env: DatabasePathSet,
+    duckdb_store: DuckDBStore,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    paths = revert_env
+    expected_rows = _rows_from_seed(SEED_ROWS)
+    _seed_rows(duckdb_store, SEED_ROWS)
+    backups_before = _project_backup_dirs()
+    events: list[tuple[Any, ...]] = []
+    lock_file = _lock_path(paths)
+    rewritten: list[str] = []
+    noop_snapshots: list[int] = []
+    noop_sql = (
+        "UPDATE stock_meta SET circ_shares = circ_shares WHERE exchange = 'SSE' "
+        "AND is_listed IS TRUE AND circ_shares IS NOT NULL AND circ_shares > 0"
+    )
+
+    def rewrite_target_update_to_noop(sql: str) -> str:
+        if _norm_sql(str(sql)) == EXPECTED_UPDATE_NORM:
+            rewritten.append(sql)
+            return noop_sql
+        return sql
+
+    def mark_after_noop(sql: str, params: Any, lock_held: bool, raw: Any) -> None:
+        if _norm_sql(str(sql)) != EXPECTED_UPDATE_NORM:
+            return
+        assert params is _MISSING
+        assert lock_held is True
+        noop_snapshots.append(int(raw.execute(revert.COUNT_SQL).fetchone()[0]))
+        raw.execute("UPDATE stock_meta SET circ_shares = 777 WHERE stock_code = '600005'")
+
+    _install_write_spies(
+        monkeypatch, revert, paths, events, lock_file,
+        execute_hook=mark_after_noop, sql_rewrite=rewrite_target_update_to_noop,
+    )
+    assert _norm_sql(noop_sql) != EXPECTED_UPDATE_NORM
+    rc = revert.main(["--yes"])
+    output = capsys.readouterr().out
+    report, _lines = _parse_stdout(output)
+    assert len(rewritten) == 1
+    assert noop_snapshots == [2]
+    _assert_postcondition_rollback_report(report, rc=rc, before=2, after=2)
+    actual_rows = _actual_rows(duckdb_store)
+    assert actual_rows == expected_rows
+    by_code = {row["stock_code"]: row for row in actual_rows}
+    assert by_code["600001"]["circ_shares"] == 800_000_000
+    assert by_code["600003"]["circ_shares"] == 100_000_000
+    assert by_code["600005"]["circ_shares"] == 66
+    _assert_target_tx_did_not_exit_after_update(events)
+    assert not lock_file.exists()
+    assert not _write_lock_path(paths).exists()
+    assert _project_backup_dirs() == backups_before
+
+
+def test_negative_delta_after_update_still_fails_and_rolls_back(
+    monkeypatch: pytest.MonkeyPatch,
+    revert_env: DatabasePathSet,
+    duckdb_store: DuckDBStore,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    paths = revert_env
+    expected_rows = _rows_from_seed(SEED_ROWS)
+    _seed_rows(duckdb_store, SEED_ROWS)
+    backups_before = _project_backup_dirs()
+    events: list[tuple[Any, ...]] = []
+    lock_file = _lock_path(paths)
+    snapshots: list[int] = []
+
+    def grow_after_update(sql: str, params: Any, lock_held: bool, raw: Any) -> None:
+        if _norm_sql(str(sql)) != EXPECTED_UPDATE_NORM:
+            return
+        assert params is _MISSING
+        assert lock_held is True
+        raw.execute(
+            "UPDATE stock_meta SET circ_shares = CASE stock_code "
+            "WHEN '600001' THEN 800000000 WHEN '600003' THEN 100000000 END "
+            "WHERE stock_code IN ('600001', '600003')"
+        )
+        raw.execute("UPDATE stock_meta SET circ_shares = 12345 WHERE stock_code = '600004'")
+        raw.execute("UPDATE stock_meta SET circ_shares = 777 WHERE stock_code = '600005'")
+        snapshots.append(int(raw.execute(revert.COUNT_SQL).fetchone()[0]))
+
+    _install_write_spies(
+        monkeypatch, revert, paths, events, lock_file, execute_hook=grow_after_update,
+    )
+    rc = revert.main(["--yes"])
+    output = capsys.readouterr().out
+    report, _lines = _parse_stdout(output)
+    assert snapshots == [3]
+    assert report["net_delta"] == -1
+    _assert_postcondition_rollback_report(report, rc=rc, before=2, after=3)
+    actual_rows = _actual_rows(duckdb_store)
+    assert actual_rows == expected_rows
+    by_code = {row["stock_code"]: row for row in actual_rows}
+    assert by_code["600001"]["circ_shares"] == 800_000_000
+    assert by_code["600003"]["circ_shares"] == 100_000_000
+    assert by_code["600004"]["circ_shares"] is None
+    assert by_code["600005"]["circ_shares"] == 66
+    _assert_target_tx_did_not_exit_after_update(events)
+    assert not lock_file.exists()
+    assert not _write_lock_path(paths).exists()
+    assert _project_backup_dirs() == backups_before
+
+
+def test_after_count_failure_rolls_back_before_commit(
+    monkeypatch: pytest.MonkeyPatch,
+    revert_env: DatabasePathSet,
+    duckdb_store: DuckDBStore,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    paths = revert_env
+    expected_rows = _rows_from_seed(SEED_ROWS)
+    _seed_rows(duckdb_store, SEED_ROWS)
+    backups_before = _project_backup_dirs()
+    events: list[tuple[Any, ...]] = []
+    lock_file = _lock_path(paths)
+    count_seen: list[int] = []
+
+    def fail_on_second_count(sql: str, params: Any, lock_held: bool, _raw: Any) -> None:
+        if _norm_sql(str(sql)) != EXPECTED_COUNT_NORM:
+            return
+        assert params is _MISSING
+        assert lock_held is True
+        count_seen.append(1)
+        if len(count_seen) == 2:
+            raise RuntimeError("injected after-count failure")
+
+    _install_write_spies(
+        monkeypatch, revert, paths, events, lock_file, execute_hook=fail_on_second_count,
+    )
+    with pytest.raises(RuntimeError, match="injected after-count failure"):
+        revert.main(["--yes"])
+    output = capsys.readouterr().out
+    assert [line for line in output.splitlines() if line.lstrip().startswith("{")] == []
+    assert count_seen == [1, 1]
+    assert _actual_rows(duckdb_store) == expected_rows
+    by_code = {row["stock_code"]: row for row in _actual_rows(duckdb_store)}
+    assert by_code["600001"]["circ_shares"] == 800_000_000
+    assert by_code["600003"]["circ_shares"] == 100_000_000
+    _assert_target_tx_did_not_exit_after_update(events)
+    assert not lock_file.exists()
+    assert not _write_lock_path(paths).exists()
+    assert _project_backup_dirs() == backups_before
+
+
+def test_postcondition_invariants_have_static_negative_counterexamples() -> None:
+    source = SCRIPT_PATH.read_text(encoding="utf-8")
+    assert _structural_problems(source) == []
+
+    def mutated(old: str, new: str) -> str:
+        assert old in source, old
+        result = source.replace(old, new, 1)
+        assert result != source
+        return result
+
+    guard = (
+        "                    if after_count > 0:\n"
+        "                        raise TargetPostconditionError(\n"
+        "                            before_count,\n"
+        "                            after_count,\n"
+        "                            attempted=update_executed,\n"
+        "                        )\n"
+    )
+    cases = {
+        "postcondition_guard_removed": mutated(guard, ""),
+        "postcondition_guard_does_not_raise": mutated(
+            guard,
+            "                    if after_count > 0:\n"
+            "                        pass\n",
+        ),
+        "old_no_target_mutation_status_restored": mutated(
+            'report["status"] = "postcondition_failed"',
+            'report["status"] = "no_target_mutation"',
+        ),
+        "completed_guard_weakened": mutated(
+            "if update_executed and after_count == 0 and transaction_committed:",
+            "if True:",
+        ),
+        "completed_ignores_after_count": mutated(
+            "if update_executed and after_count == 0 and transaction_committed:",
+            "if update_executed and transaction_committed:",
+        ),
+        "target_update_ran_forced_false": mutated(
+            'report["target_update_ran"] = error.attempted',
+            'report["target_update_ran"] = False',
+        ),
+        "postcondition_nonzero_exit_removed": mutated("        return 4\n", "        return 0\n"),
+        "postcondition_handler_swallows": mutated(
+            "        _print_summary(\"before\", plan[\"summary\"])\n"
+            "        _emit(report)\n"
+            "        return 4\n",
+            "        _print_summary(\"before\", plan[\"summary\"])\n"
+            "        _emit(report)\n",
+        ),
+        "commit_not_tracked_after_transaction": mutated(
+            "                transaction_committed = True\n",
+            "",
+        ),
+        "schema_disclosure_drops_archive_tables": mutated(
+            '    "INSERT/UPDATE raw_response_archive_valid_hash and "\n'
+            '    "raw_response_archive_partitions during archive migrations; target "\n',
+            '    "target "\n',
+        ),
+    }
+    for name, candidate in cases.items():
+        assert _structural_problems(candidate), f"{name} must fail the structural contract"

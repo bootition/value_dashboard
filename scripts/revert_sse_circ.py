@@ -16,19 +16,29 @@ Write discipline (2026-12-15, task-180; task-184 lock-held counts; task-190 scop
   - Under the writer lock the canonical init_duckdb_schema runs first; the
     same-predicate COUNT(*) on the locked database then gates backup/UPDATE so a
     lock-time zero-candidate race does not run backup or UPDATE. Canonical init is
-    NOT DDL-only: it executes canonical DDL/migration statements and may write
-    schema_migrations and normalize stock_meta.is_listed from NULL to TRUE. The
-    report therefore records observed listing-flag counts before/after init
-    (listed_flags_null_before_init, listed_flags_null_after_init,
-    schema_init_listing_flags_normalized) plus exchange_summary_before_init /
-    exchange_summary_at_lock. Target repair scope is only stock_meta.circ_shares
-    (written = before_count - after_count); a zero target circ count is never
-    presented as an absolute no-data-change or no-DDL statement. Otherwise
+    NOT DDL-only: it executes canonical DDL/migration statements and DML -- it
+    writes schema_migrations, normalizes stock_meta.is_listed from NULL to TRUE,
+    and archive migrations may INSERT/UPDATE raw_response_archive_valid_hash and
+    raw_response_archive_partitions. The report therefore records observed
+    listing-flag counts before/after init (listed_flags_null_before_init,
+    listed_flags_null_after_init, schema_init_listing_flags_normalized) plus
+    exchange_summary_before_init / exchange_summary_at_lock. Target repair scope
+    is only stock_meta.circ_shares; a zero target circ count is never presented
+    as an absolute no-data-change or no-DDL statement. Otherwise
     backup_tables(stock_meta) runs before one duck.transaction(), where the
     current write connection reads before_count/after_count with COUNT_SQL, runs
     the literal UPDATE_SQL only when before_count is non-zero, and reads the
-    same-predicate after count. `written` is the committed before_count minus
-    after_count (never the preview plan length or a driver-returned update count).
+    same-predicate after count. After COUNT(*) MUST be 0: when after_count > 0
+    (delta 0 or negative) TargetPostconditionError is raised inside the
+    transaction so DuckDBStore.transaction rolls the whole transaction back
+    instead of committing. The failure report shows target_update_ran /
+    target_update_attempted, before/after counts, net_delta, committed=false and
+    rolled_back=true, and exits nonzero. The old zero-net-mutation success
+    branch is deleted. `written`/`actual_written` are committed target rows
+    cleared: 0 on rollback/failure, and before_count - after_count only on the
+    completed after==0 + successful-commit path (never the preview plan length or
+    a driver-returned update count). completed is reported only when UPDATE
+    executed, after_count == 0 and transaction_committed is true.
   - CANDIDATE_SQL and COUNT_SQL are generated from UPDATE_PREDICATE; the
     original literal UPDATE_SQL and the expected CANDIDATE_SQL literal are both
     validated against that same predicate at import so plan/update/count cannot
@@ -88,6 +98,37 @@ SUMMARY_SQL = """SELECT exchange, COUNT(*) listed,
    FROM stock_meta WHERE is_listed IS TRUE GROUP BY exchange"""
 
 NULL_LISTED_SQL = "SELECT COUNT(*) AS n FROM stock_meta WHERE is_listed IS NULL"
+
+# Canonical init_duckdb_schema is not DDL-only; keep the data/registry DML
+# scope in one place so every report branch discloses the same truth.
+SCHEMA_INIT_EFFECTS = (
+    "canonical init_duckdb_schema executes DDL/migration statements and DML: it "
+    "writes schema_migrations, normalizes stock_meta.is_listed NULL->TRUE, and may "
+    "INSERT/UPDATE raw_response_archive_valid_hash and "
+    "raw_response_archive_partitions during archive migrations; target "
+    "stock_meta.circ_shares is separate"
+)
+
+
+class TargetPostconditionError(RuntimeError):
+    """Raised inside the transaction when same-predicate after COUNT(*) is not 0.
+
+    The canonical transaction context rolls back on exception, so target rows
+    are restored and nothing is committed. The failure report separates the
+    attempted statement and observed before/after net delta from committed
+    writes (written/actual_written stay 0 after rollback).
+    """
+
+    def __init__(self, before_count: int, after_count: int, *, attempted: bool) -> None:
+        self.before_count = before_count
+        self.after_count = after_count
+        self.attempted = attempted
+        super().__init__(
+            "target postcondition failed: same-predicate after COUNT(*)="
+            f"{after_count} is not 0 (before_count={before_count}, "
+            f"net_delta={before_count - after_count}, target_update_ran="
+            f"{str(attempted).lower()}); transaction will roll back"
+        )
 
 
 def _norm_sql(sql: str) -> str:
@@ -149,13 +190,16 @@ def _schema_init_effect_note(report: dict[str, object]) -> str:
     if not report.get("schema_init_ran"):
         return (
             "canonical schema init was attempted but did not report completion "
-            "(schema_init_ran=false; DDL/migration statements may have partially run)"
+            "(schema_init_ran=false; DDL/migration statements and data/registry DML "
+            "may have partially run: stock_meta.is_listed normalization, "
+            "schema_migrations, raw_response_archive_valid_hash and "
+            "raw_response_archive_partitions)"
         )
     return (
-        "canonical schema init already ran (schema_init_ran=true; init executes "
-        "canonical DDL/migration statements and may write schema_migrations and "
-        "normalize stock_meta.is_listed from NULL to TRUE; observed "
-        f"schema_init_listing_flags_normalized={report.get('schema_init_listing_flags_normalized')} "
+        "canonical schema init already ran (schema_init_ran=true; "
+        + SCHEMA_INIT_EFFECTS
+        + "; observed schema_init_listing_flags_normalized="
+        f"{report.get('schema_init_listing_flags_normalized')} "
         "from real pre/post COUNT(*))"
     )
 
@@ -186,7 +230,9 @@ def _base_report(paths, plan: dict[str, object]) -> dict[str, object]:
         "target_column": "circ_shares",
         "target_scope": (
             "stock_meta.circ_shares target repair only; canonical schema init is "
-            "separate and may run DDL/migrations and normalize stock_meta.is_listed"
+            "separate and may run DDL/migrations plus DML on schema_migrations, "
+            "stock_meta.is_listed, raw_response_archive_valid_hash and "
+            "raw_response_archive_partitions"
         ),
         "source": str(paths.duckdb_path),
         "predicate": UPDATE_PREDICATE,
@@ -200,14 +246,16 @@ def _base_report(paths, plan: dict[str, object]) -> dict[str, object]:
         "after_count": None,
         "written": 0,
         "actual_written": 0,
+        "target_update_attempted": False,
         "target_update_ran": False,
+        "net_delta": None,
+        "committed": False,
+        "transaction_committed": False,
+        "rolled_back": False,
         "count_basis": "same_predicate COUNT(*) before minus after inside one write transaction",
         "schema_init_started": False,
         "schema_init_ran": False,
-        "schema_init_effects": (
-            "canonical init_duckdb_schema executes DDL/migration statements and may "
-            "write schema_migrations plus normalize stock_meta.is_listed NULL->TRUE"
-        ),
+        "schema_init_effects": SCHEMA_INIT_EFFECTS,
         "exchange_summary_before_init": None,
         "listed_flags_null_before_init": None,
         "listed_flags_null_after_init": None,
@@ -283,6 +331,7 @@ def main(argv: list[str] | None = None) -> int:
 
     noop_at_lock = False
     update_executed = False
+    transaction_committed = False
     try:
         with exclusive_update(paths.duckdb_path):
             report["exchange_summary_before_init"] = _summary_rows(duck)
@@ -312,7 +361,14 @@ def main(argv: list[str] | None = None) -> int:
                         conn.execute(UPDATE_SQL)
                         update_executed = True
                     after_count = int(conn.execute(COUNT_SQL).fetchone()[0])
+                    if after_count > 0:
+                        raise TargetPostconditionError(
+                            before_count,
+                            after_count,
+                            attempted=update_executed,
+                        )
                     summary_after = _summary_rows_on_connection(conn)
+                transaction_committed = True
     except (UpdateLockError, DuckDBWriteLockError) as error:
         report["status"] = "aborted_locked"
         report["exposure_phase"] = "lock_conflict"
@@ -342,8 +398,44 @@ def main(argv: list[str] | None = None) -> int:
         _print_summary("before", plan["summary"])
         _emit(report)
         return 3
+    except TargetPostconditionError as error:
+        report["status"] = "postcondition_failed"
+        report["exposure_phase"] = "rolled_back"
+        report["target_update_attempted"] = error.attempted
+        report["target_update_ran"] = error.attempted
+        report["before_count"] = error.before_count
+        report["after_count"] = error.after_count
+        report["net_delta"] = error.before_count - error.after_count
+        report["committed"] = False
+        report["rolled_back"] = True
+        report["had_write"] = False
+        report["written"] = 0
+        report["actual_written"] = 0
+        executed_text = (
+            "literal UPDATE statement was executed"
+            if error.attempted
+            else "literal UPDATE statement was not executed (before_count was 0)"
+        )
+        report["reason"] = (
+            "target postcondition failed: "
+            + executed_text
+            + " under exclusive_update after schema init and stock_meta backup, "
+            f"but same-predicate after COUNT(*)={error.after_count} is not 0 "
+            f"(before_count={error.before_count}, after_count={error.after_count}, "
+            f"net_delta={error.before_count - error.after_count}, "
+            f"target_update_ran={str(error.attempted).lower()}, "
+            f"target_update_attempted={str(error.attempted).lower()}); the write "
+            "transaction was rolled back and no target stock_meta.circ_shares change "
+            "was committed (committed target rows changed=0); "
+            + _schema_init_effect_note(report)
+        )
+        _print_summary("before", plan["summary"])
+        _emit(report)
+        return 4
 
     report["target_update_ran"] = update_executed
+    report["target_update_attempted"] = update_executed
+    report["transaction_committed"] = transaction_committed
     if noop_at_lock:
         report["locked_candidates"] = 0
         report["exchange_summary_after"] = lock_summary
@@ -354,11 +446,9 @@ def main(argv: list[str] | None = None) -> int:
         report["exposure_phase"] = "lock_gate"
         report["reason"] = (
             f"preview planned {len(plan['candidates'])} candidate(s), but after the writer "
-            "lock the shared SSE predicate matched 0 current rows; canonical schema init "
-            "already ran (schema_init_ran=true; init executes DDL/migration statements and "
-            "may normalize stock_meta.is_listed from NULL to TRUE; observed "
-            f"schema_init_listing_flags_normalized={report['schema_init_listing_flags_normalized']} "
-            "from real pre/post COUNT(*)), no backup ran and no target UPDATE ran "
+            "lock the shared SSE predicate matched 0 current rows; "
+            + _schema_init_effect_note(report)
+            + ", no backup ran and no target UPDATE ran "
             "(target stock_meta.circ_shares rows written=0; exchange_summary_before_init vs "
             "exchange_summary_at_lock show listing/summary effects; exchange_summary_at_lock "
             "shows the concurrent state)"
@@ -371,43 +461,41 @@ def main(argv: list[str] | None = None) -> int:
     report["locked_candidates"] = before_count
     report["before_count"] = before_count
     report["after_count"] = after_count
+    report["net_delta"] = actual_written
     report["written"] = actual_written
     report["actual_written"] = actual_written
     report["had_write"] = actual_written > 0
     report["exchange_summary_after"] = summary_after
-    if actual_written > 0:
+    if update_executed and after_count == 0 and transaction_committed:
+        report["committed"] = True
         report["status"] = "completed"
         report["exposure_phase"] = "committed"
         report["reason"] = (
             "literal UPDATE committed in one transaction under exclusive_update after "
             "schema init and stock_meta backup; written = before COUNT(*) - after COUNT(*) "
             "with the shared SSE predicate (not the preview plan length); target "
-            f"stock_meta.circ_shares rows written={actual_written}; "
+            f"stock_meta.circ_shares rows written={actual_written}; committed=true; "
+            "target_update_ran=true; "
             + _schema_init_effect_note(report)
         )
-    elif before_count == 0:
+    elif not update_executed and before_count == 0 and after_count == 0 and transaction_committed:
         report["status"] = "no_candidates_at_write"
         report["exposure_phase"] = "write_transaction"
         report["reason"] = (
             f"preview planned {len(plan['candidates'])} candidate(s) and the lock candidate "
             f"gate saw {lock_gate_candidates}, but the write transaction before COUNT(*) "
-            "matched 0; canonical schema init ran and stock_meta backup completed "
-            f"(schema_init_ran=true; observed schema_init_listing_flags_normalized="
-            f"{report['schema_init_listing_flags_normalized']} from real pre/post COUNT(*); "
-            "init executes DDL/migration statements and may normalize stock_meta.is_listed "
-            "NULL->TRUE), the target UPDATE was skipped and wrote 0 target "
-            "stock_meta.circ_shares rows (before/after COUNT(*) both 0; schema-init effects "
-            "are separate from target circ_shares and external changes show in "
-            "exchange_summary_after)"
+            "matched 0; canonical schema init ran and stock_meta backup completed; "
+            + _schema_init_effect_note(report)
+            + "; the target UPDATE was skipped and wrote 0 target stock_meta.circ_shares "
+            "rows (before/after COUNT(*) both 0; schema-init effects are separate from "
+            "target circ_shares and external changes show in exchange_summary_after)"
         )
     else:
-        report["status"] = "no_target_mutation"
-        report["exposure_phase"] = "write_transaction"
-        report["reason"] = (
-            "literal UPDATE ran in one transaction under exclusive_update after schema init "
-            "and stock_meta backup, but same-predicate before minus after COUNT(*) was 0; "
-            "0 target stock_meta.circ_shares rows were cleared/written; "
-            + _schema_init_effect_note(report)
+        raise RuntimeError(
+            "write transaction accepted neither completed nor no_candidates_at_write: "
+            f"before_count={before_count}, after_count={after_count}, "
+            f"update_executed={update_executed}, "
+            f"transaction_committed={transaction_committed}"
         )
     _print_summary("after", summary_after)
     _emit(report)
