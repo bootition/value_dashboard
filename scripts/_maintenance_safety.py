@@ -12,18 +12,29 @@
    的可信目录（根或祖先 junction/symlink/大小写重定向一律拒绝）；目标必须
    解析到该锚点内、不含 `..` 段、父链全部是目录；正式 data 根永远保留，
    不能当备份目标。缺省锚点不存在时允许随后创建。
+4. resolve_artifact_destination / select_artifact_destination：脚本自动
+   生成的**文件叶**（JSON 报告）与备份目录/parquet 叶分开（task-238）。
+   复用同一锚点/父链/正式 data 根事实；文件叶本身允许是既有普通 JSON
+   文本文件（由 overwrite 语义显式决定是否刷新），但链接、目录与非普通
+   文件一律拒绝；select 只在既有文件时换 `-1`/`-2` 后缀，不覆盖历史证据。
+   文件写入走 stage -> (事务提交) -> publish 的独立文件系统步骤，不与 DB
+   事务宣称原子。
 
 两个防线缺一不可：备份在确认之后、写操作之前执行。
 """
 
 from __future__ import annotations
 
+import contextlib
+import json
 import os
 import re
 import stat
+import tempfile
 from collections.abc import Callable
 from datetime import datetime
 from pathlib import Path
+from typing import Any
 
 from app.core.storage.path_policy import PathIsolationError, VdEnv, canonicalize_path
 
@@ -68,8 +79,8 @@ def _is_link_like(path: Path) -> bool:
     return bool(attributes & getattr(stat, "FILE_ATTRIBUTE_REPARSE_POINT", 0))
 
 
-def _reject_existing_chain_problems(path: Path, *, label: str) -> None:
-    """Reject links and existing non-directories along a nominal path chain."""
+def _reject_existing_directory_chain(path: Path, *, label: str) -> None:
+    """Reject links and existing non-directories along a nominal directory chain."""
     for component in [path, *path.parents]:
         if not os.path.lexists(component):
             continue
@@ -77,6 +88,11 @@ def _reject_existing_chain_problems(path: Path, *, label: str) -> None:
             raise PathIsolationError(f"{label} 路径包含链接/重解析点: {component}")
         if not component.is_dir():
             raise PathIsolationError(f"{label} 的路径成分不是目录: {component}")
+
+
+def _reject_existing_chain_problems(path: Path, *, label: str) -> None:
+    """Reject links and existing non-directories along a nominal path chain."""
+    _reject_existing_directory_chain(path, label=label)
 
 
 def _within(child: Path, parent: Path) -> bool:
@@ -234,6 +250,316 @@ def resolve_backup_root(
         run_root=run_root,
         project_root=project_root,
     )
+
+
+class ArtifactOutputError(RuntimeError):
+    """A validated artifact leaf could not be staged, published or verified.
+
+    Kept distinct from DB/SQL exceptions so callers can report filesystem
+    facts without swallowing a transaction failure (task-238).
+    """
+
+
+def resolve_artifact_destination(
+    raw_path: str | Path,
+    *,
+    env: VdEnv,
+    run_root: Path | None,
+    project_root: Path,
+    allow_existing_file: bool = True,
+) -> Path:
+    """Resolve one artifact **file leaf** under the shared trusted anchors.
+
+    Uses the same pure facts as ``resolve_backup_destination``: trusted
+    ``<project>/.planning`` (plus validated TEST/STAGING run_root), no ``..``,
+    no link/reparse point or non-directory on any existing ancestor, nominal
+    path == resolved path, and formal ``data`` roots always reserved.  The one
+    deliberate difference is leaf semantics: a backup destination must be a
+    new directory/parquet leaf (existing data is never overwritten), whereas an
+    artifact leaf is a file that may already exist as a regular JSON report.
+    Existing regular files are only accepted when ``allow_existing_file`` is
+    true; links, directories and non-regular leaves are always rejected.
+    """
+    project = Path(project_root)
+    anchors = _trusted_anchors(env=env, run_root=run_root, project_root=project)
+    non_formal = env in {VdEnv.TEST, VdEnv.STAGING}
+    if non_formal and run_root is None:
+        raise PathIsolationError("TEST/STAGING 需要已验证的 run_root 才能解析产物路径")
+    base = Path(run_root) if non_formal else project
+
+    raw_text = str(raw_path)
+    if raw_text.endswith(("/", "\\")):
+        raise PathIsolationError(f"产物目标必须是文件叶而不是目录路径: {raw_path!r}")
+    raw_path_obj = Path(raw_path).expanduser()
+    if _has_parent_reference(raw_path) or _has_parent_reference(raw_path_obj):
+        raise PathIsolationError(f"产物目标不允许 '..' 路径段: {raw_path!r}")
+    if not raw_path_obj.is_absolute():
+        raw_path_obj = base / raw_path_obj
+    if not raw_path_obj.is_absolute():
+        raise PathIsolationError(f"产物目标必须是绝对路径: {raw_path_obj}")
+
+    label = "产物目标"
+    _reject_existing_directory_chain(raw_path_obj.parent, label=label)
+    if os.path.lexists(raw_path_obj):
+        if _is_link_like(raw_path_obj):
+            raise PathIsolationError(f"{label} 路径包含链接/重解析点: {raw_path_obj}")
+        if raw_path_obj.is_dir():
+            raise PathIsolationError(f"{label} 必须是文件而不是目录: {raw_path_obj}")
+        info = os.lstat(raw_path_obj)
+        if not stat.S_ISREG(info.st_mode):
+            raise PathIsolationError(f"{label} 必须是普通文件: {raw_path_obj}")
+        if not allow_existing_file:
+            raise PathIsolationError(f"{label} 已存在且不允许覆盖: {raw_path_obj}")
+
+    resolved = canonicalize_path(raw_path_obj)
+    if str(raw_path_obj) != str(resolved):
+        raise PathIsolationError(
+            f"{label} 名义路径与 resolve 不一致（链接/重定向或大小写变化）: "
+            f"{raw_path_obj} -> {resolved}"
+        )
+    anchor = next((candidate for candidate in anchors if _within(resolved, candidate)), None)
+    if anchor is None:
+        raise PathIsolationError(
+            f"{label} 不在可信 scratch 锚点内: {resolved}；允许: "
+            + ", ".join(str(candidate) for candidate in anchors)
+        )
+    data_roots = _reserved_data_roots(project)
+    if any(_within(resolved, data_root) for data_root in data_roots):
+        raise PathIsolationError(f"{label} 不能落在正式 data 根: {resolved}")
+    return resolved
+
+
+def select_artifact_destination(
+    directory: str | Path,
+    stem: str,
+    *,
+    suffix: str = ".json",
+    env: VdEnv,
+    run_root: Path | None,
+    project_root: Path,
+    max_attempts: int = _MAX_COHORT_ATTEMPTS,
+) -> Path:
+    """Choose a not-yet-existing artifact file path under a validated directory.
+
+    Pure path facts only: never creates directories or files.  The exact
+    historical name (``stem + suffix``) is preserved when free; an existing
+    regular file is never overwritten or reused, so consecutive same-second
+    runs get ``stem-1``, ``stem-2``, ... instead (bounded attempts, no sleep).
+    A link or directory at the leaf or any link in the parent chain fails
+    closed through ``resolve_artifact_destination``.
+    """
+    if max_attempts < 1:
+        raise PathIsolationError(f"max_attempts 必须 >= 1: {max_attempts!r}")
+    _validate_component(stem, what="产物文件名前缀")
+    if not isinstance(suffix, str) or not suffix:
+        raise PathIsolationError(f"产物文件名后缀必须是非空字符串: {suffix!r}")
+    _validate_component(suffix, what="产物文件名后缀")
+    if len(stem) + len(suffix) > _MAX_COMPONENT_CHARS:
+        raise PathIsolationError(f"产物文件名过长 (>{_MAX_COMPONENT_CHARS}): {stem}{suffix}")
+
+    directory_path = Path(directory)
+    base_candidate = directory_path / f"{stem}{suffix}"
+    resolved_base = resolve_artifact_destination(
+        base_candidate,
+        env=env,
+        run_root=run_root,
+        project_root=project_root,
+        allow_existing_file=True,
+    )
+    resolved_directory = resolved_base.parent
+    for ordinal in range(max_attempts):
+        name = f"{stem}{suffix}" if ordinal == 0 else f"{stem}-{ordinal}{suffix}"
+        _validate_component(name, what="产物文件名")
+        candidate = resolved_directory / name
+        if os.path.lexists(candidate):
+            if _is_link_like(candidate):
+                raise PathIsolationError(f"产物目标已存在且为链接/重解析点: {candidate}")
+            if candidate.is_dir():
+                raise PathIsolationError(f"产物目标已存在且是目录: {candidate}")
+            continue
+        return resolve_artifact_destination(
+            candidate,
+            env=env,
+            run_root=run_root,
+            project_root=project_root,
+            allow_existing_file=False,
+        )
+    raise PathIsolationError(
+        f"无法为产物分配唯一文件名（连续 {max_attempts} 个候选已存在）: "
+        f"{resolved_directory / (stem + suffix)}"
+    )
+
+
+def stage_artifact_json(
+    raw_path: str | Path,
+    payload: Any,
+    *,
+    env: VdEnv,
+    run_root: Path | None,
+    project_root: Path,
+) -> Path:
+    """Serialize JSON and write it to a private staged sibling file.
+
+    The destination is validated first (resolver is pure); parent directories
+    are created only here and only for a real write.  The staged bytes are
+    flushed and fsynced, but the destination is **not** published: the caller
+    publishes after its authoritative DB transaction commits (or discards the
+    staged sibling on rollback).  Failures are wrapped as
+    ``ArtifactOutputError`` so transaction/SQL errors stay distinguishable.
+    """
+    try:
+        text = json.dumps(payload, ensure_ascii=False, indent=1)
+    except (TypeError, ValueError) as error:
+        raise ArtifactOutputError(f"产物 JSON 序列化失败: {error}") from error
+    try:
+        destination = resolve_artifact_destination(
+            raw_path,
+            env=env,
+            run_root=run_root,
+            project_root=project_root,
+            allow_existing_file=True,
+        )
+        destination.parent.mkdir(parents=True, exist_ok=True)
+        # Re-check after mkdir: every existing component must now be a real dir.
+        destination = resolve_artifact_destination(
+            destination,
+            env=env,
+            run_root=run_root,
+            project_root=project_root,
+            allow_existing_file=True,
+        )
+    except (OSError, PathIsolationError) as error:
+        raise ArtifactOutputError(f"产物 JSON 目标校验/父目录创建失败: {error}") from error
+
+    staged: Path | None = None
+    try:
+        fd, staged_name = tempfile.mkstemp(
+            prefix=f".{destination.stem}.", suffix=".staged", dir=str(destination.parent)
+        )
+        staged = Path(staged_name)
+        with os.fdopen(fd, "w", encoding="utf-8", newline="\n") as handle:
+            handle.write(text)
+            handle.flush()
+            os.fsync(handle.fileno())
+        return staged
+    except (OSError, ValueError) as error:
+        if staged is not None:
+            discard_staged_artifact(staged)
+        raise ArtifactOutputError(f"产物 JSON 暂存写入失败: {error}") from error
+
+
+def publish_staged_artifact(
+    staged: str | Path,
+    raw_path: str | Path,
+    *,
+    env: VdEnv,
+    run_root: Path | None,
+    project_root: Path,
+    overwrite: bool = False,
+) -> Path:
+    """Publish a staged JSON sibling to its validated final leaf atomically.
+
+    This is a filesystem step independent of any DB transaction: callers must
+    state separately whether the DB committed and whether this publish/verify
+    succeeded.  Existing final files are refused unless ``overwrite=True``
+    (explicit in-place JSON refresh); the default preserves historical
+    evidence.  Parent-chain validation is repeated here.
+    """
+    try:
+        destination = resolve_artifact_destination(
+            raw_path,
+            env=env,
+            run_root=run_root,
+            project_root=project_root,
+            allow_existing_file=overwrite,
+        )
+    except PathIsolationError as error:
+        raise ArtifactOutputError(f"产物 JSON 发布目标校验失败: {error}") from error
+
+    try:
+        staged_path = Path(staged)
+        if not staged_path.is_absolute():
+            raise ArtifactOutputError(f"产物暂存路径必须是绝对路径: {staged_path}")
+        if staged_path.parent != destination.parent:
+            raise ArtifactOutputError(
+                f"产物暂存文件必须与最终目标同目录: {staged_path} vs {destination}"
+            )
+        if staged_path.suffix != ".staged" or _is_link_like(staged_path):
+            raise ArtifactOutputError(f"产物暂存文件类型非法: {staged_path}")
+        info = os.lstat(staged_path)
+        if not stat.S_ISREG(info.st_mode):
+            raise ArtifactOutputError(f"产物暂存文件不是普通文件: {staged_path}")
+    except OSError as error:
+        raise ArtifactOutputError(f"产物暂存文件检查失败: {error}") from error
+
+    if overwrite:
+        try:
+            os.replace(staged_path, destination)
+        except OSError as error:
+            raise ArtifactOutputError(f"产物 JSON 发布失败: {error}") from error
+        return destination
+
+    try:
+        os.link(staged_path, destination)
+    except FileExistsError as error:
+        raise ArtifactOutputError(f"产物目标已存在，拒绝覆盖历史文件: {destination}") from error
+    except OSError:
+        if os.path.lexists(destination):
+            raise ArtifactOutputError(f"产物目标已存在，拒绝覆盖历史文件: {destination}") from None
+        try:
+            os.replace(staged_path, destination)
+        except OSError as error:
+            raise ArtifactOutputError(f"产物 JSON 发布失败: {error}") from error
+        return destination
+    with contextlib.suppress(OSError):
+        os.unlink(staged_path)
+    return destination
+
+
+def discard_staged_artifact(staged: str | Path) -> None:
+    """Best-effort removal of one ``stage_artifact_json`` sibling; never final."""
+    try:
+        path = Path(staged)
+        if path.suffix != ".staged" or _is_link_like(path):
+            return
+        info = os.lstat(path)
+        if not stat.S_ISREG(info.st_mode):
+            return
+        path.unlink(missing_ok=True)
+    except OSError:
+        pass
+
+
+def write_artifact_json(
+    raw_path: str | Path,
+    payload: Any,
+    *,
+    env: VdEnv,
+    run_root: Path | None,
+    project_root: Path,
+    overwrite: bool = True,
+) -> Path:
+    """Atomically write a JSON artifact leaf (existing JSON may be refreshed).
+
+    Convenience for callers whose whole operation is one filesystem write; it
+    is stage + publish, not a claim that the filesystem write is atomic with
+    any database transaction.
+    """
+    staged = stage_artifact_json(
+        raw_path, payload, env=env, run_root=run_root, project_root=project_root
+    )
+    try:
+        return publish_staged_artifact(
+            staged,
+            raw_path,
+            env=env,
+            run_root=run_root,
+            project_root=project_root,
+            overwrite=overwrite,
+        )
+    except BaseException:
+        discard_staged_artifact(staged)
+        raise
 
 
 def reserve_backup_attempt(
