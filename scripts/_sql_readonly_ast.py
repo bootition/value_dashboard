@@ -2652,11 +2652,19 @@ class _JsonClosureEnv(dict):
     """JSON callback lexical env: strict=True only accepts resolved bindings."""
 
     def __init__(
-        self, *args, strict: bool = False, callback_depth: int | None = None, **kwargs
+        self,
+        *args,
+        strict: bool = False,
+        callback_depth: int | None = None,
+        validated: object = None,
+        owners: object = None,
+        **kwargs,
     ) -> None:
         super().__init__(*args, **kwargs)
         self.strict = strict
         self.callback_depth = callback_depth
+        self.validated = set(validated or ())
+        self.owners = dict(owners or {})
 
 
 def _json_env_strict(env: dict[str, ast.expr | None] | None) -> bool:
@@ -2675,7 +2683,11 @@ def _json_env_copy(
         return _JsonClosureEnv(strict=False)
     if isinstance(env, _JsonClosureEnv):
         return _JsonClosureEnv(
-            env, strict=env.strict, callback_depth=env.callback_depth
+            env,
+            strict=env.strict,
+            callback_depth=env.callback_depth,
+            validated=env.validated,
+            owners=env.owners,
         )
     return _JsonClosureEnv(env, strict=False)
 
@@ -3066,6 +3078,150 @@ def _json_resolve_closure_name(
     return ("unbound", None, None)
 
 
+def _json_closed_literal(expr: ast.expr | None, depth: int = 0) -> bool:
+    """same-owner param 的实参只接受 definition-independent 的 plain literal；
+    caller/unknown call alias、模块对象、可变容器别名都 fail close。"""
+    if expr is None or depth > 6:
+        return False
+    if isinstance(expr, ast.Constant):
+        return True
+    if (
+        isinstance(expr, ast.UnaryOp)
+        and isinstance(expr.op, (ast.USub, ast.UAdd))
+        and isinstance(expr.operand, ast.Constant)
+        and isinstance(expr.operand.value, (int, float))
+    ):
+        return True
+    if isinstance(expr, (ast.List, ast.Tuple, ast.Set)):
+        return all(_json_closed_literal(item, depth + 1) for item in expr.elts)
+    if isinstance(expr, ast.Dict):
+        return all(
+            key is not None
+            and isinstance(key, ast.Constant)
+            and isinstance(key.value, (str, int))
+            and _json_closed_literal(value, depth + 1)
+            for key, value in zip(expr.keys, expr.values, strict=True)
+        )
+    return False
+
+
+def _json_callback_parameters(
+    callback: ast.FunctionDef | ast.AsyncFunctionDef | ast.Lambda,
+) -> set[str]:
+    args = callback.args
+    names = {
+        argument.arg
+        for argument in [*args.posonlyargs, *args.args, *args.kwonlyargs]
+    }
+    if args.vararg is not None:
+        names.add(args.vararg.arg)
+    if args.kwarg is not None:
+        names.add(args.kwarg.arg)
+    return names
+
+
+def _json_callback_local_names(
+    callback: ast.FunctionDef | ast.AsyncFunctionDef | ast.Lambda,
+) -> set[str]:
+    """回调自身 body 绑定的名字（不含 defaults；用于避免把被 shadow 的 base
+    capture 当成实际读取，也避免 caller local 误拒）。"""
+    names = _json_callback_parameters(callback)
+    if isinstance(callback, ast.Lambda):
+        for node in ast.walk(callback.body):
+            if isinstance(node, ast.NamedExpr):
+                for item in ast.walk(node.target):
+                    if isinstance(item, ast.Name) and isinstance(item.ctx, ast.Store):
+                        names.add(item.id)
+        return names
+    for node in _provenance_own_nodes(callback):
+        if node is callback:
+            continue
+        if isinstance(node, (ast.Assign, ast.AnnAssign, ast.AugAssign)):
+            targets = (
+                list(node.targets) if isinstance(node, ast.Assign) else [node.target]
+            )
+            for target in targets:
+                for item in ast.walk(target):
+                    if isinstance(item, ast.Name) and isinstance(item.ctx, ast.Store):
+                        names.add(item.id)
+        elif isinstance(node, (ast.For, ast.AsyncFor)):
+            for item in ast.walk(node.target):
+                if isinstance(item, ast.Name) and isinstance(item.ctx, ast.Store):
+                    names.add(item.id)
+        elif isinstance(node, (ast.With, ast.AsyncWith)):
+            for item in node.items:
+                if item.optional_vars is not None:
+                    for sub in ast.walk(item.optional_vars):
+                        if isinstance(sub, ast.Name):
+                            names.add(sub.id)
+        elif isinstance(node, ast.ExceptHandler) and node.name is not None:
+            names.add(node.name)
+        elif isinstance(node, (ast.Import, ast.ImportFrom)):
+            for alias in node.names:
+                names.add(alias.asname or alias.name.split(".", 1)[0])
+        elif isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef)):
+            names.add(node.name)
+    return names
+
+
+def _json_base_capture_valid(
+    name: str,
+    *,
+    inventory,
+    ctx: _ProvenanceContext,
+    def_scope: str,
+    chain: list[str],
+    callback: ast.AST,
+    base_env: dict[str, ast.expr | None],
+    env: dict[str, ast.expr | None],
+    deadlines: dict[str, list[tuple[int, int] | None]],
+) -> bool:
+    """same-owner base capture 的 owner/deadline/rebind/mutation/escape 证明。
+    只有 def_scope 自身的唯一 non-conditional 绑定可作 capture；param 实参只能是
+    closed plain literal；alias component 上任何 mutation/escape 都拒绝。"""
+    events = inventory.bindings(name, def_scope)
+    if len(events) != 1:
+        return False
+    event = events[0]
+    if event.scope_id != def_scope:
+        return False
+    if (
+        event.conditional
+        or event.unproven
+        or event.escape in {"global", "nonlocal"}
+        or event.kind in {"global", "nonlocal"}
+        or inventory.scope(event.scope_id).kind == "class"
+    ):
+        return False
+    value = base_env.get(name)
+    if event.kind in {"assign", "ann_assign"}:
+        if (
+            not event.simple_target
+            or event.value_node is None
+            or event.value_node is not value
+        ):
+            return False
+        required = [pos for pos in deadlines.get(name, []) if pos is not None]
+        if required and not _json_event_before(event, min(required)):
+            return False
+    elif event.kind in {"param", "lambda_param"}:
+        if not _json_closed_literal(value):
+            return False
+    else:
+        return False
+    component = _json_name_component(ctx.tree, name)
+    if component is None:
+        return False
+    if _json_closure_rebind_mutation(inventory, chain, component):
+        return False
+    if _json_value_mutable(env.get(name), env):
+        if _json_closure_base_mutation(inventory, component):
+            return False
+        if _json_component_escapes(ctx.tree, component, callback):
+            return False
+    return True
+
+
 def _json_callback_closure_env(
     callback: ast.FunctionDef | ast.AsyncFunctionDef | ast.Lambda,
     def_scope: str,
@@ -3073,35 +3229,57 @@ def _json_callback_closure_env(
     base_env: dict[str, ast.expr | None] | None,
     callback_depth: int = 0,
 ) -> _JsonClosureEnv | None:
-    """Build strict definition-domain env for a callback; caller env never leaks in."""
+    """Build strict definition-domain env for a callback; caller env never leaks in.
+
+    task-176 回修：定义在 class body 的 lambda/def 默认值在 class body 作用域求值、
+    body/free 名又不捕获普通 class local；本证明不做 class 默认作用域 + body lexical
+    env 的组合，统一 bounded 拒绝 class-body callback。same-owner base env 只对实际
+    读取的 capture 套用与 resolved source 相同的 owner/deadline/mutation/escape 证明。
+    """
     facts = ctx.builtin_identity
     if facts is None:
         return None
     inventory = facts.inventory
+    if inventory.scope(def_scope).kind == "class":
+        return None
     chain = [
         scope_id
         for scope_id in facts._lexical_chain(def_scope)
         if inventory.scope(scope_id).kind != "class"
     ]
     env = _JsonClosureEnv(strict=True, callback_depth=callback_depth)
+    base_names: set[str] = set()
+    inherited: set[str] = set()
     if base_env:
+        if _json_env_strict(base_env):
+            inherited = set(getattr(base_env, "validated", ()))
+            base_owners = dict(getattr(base_env, "owners", {}))
+        else:
+            base_owners = {}
         for key, value in base_env.items():
             env.setdefault(key, value)
+            base_names.add(key)
+            if key in inherited:
+                env.validated.add(key)
+                if key in base_owners:
+                    env.owners[key] = base_owners[key]
+            else:
+                env.owners[key] = def_scope
     default_names, loaded = _json_callback_occurrences(callback)
+    local_names = _json_callback_local_names(callback)
     def_pos = _json_pos(callback)
     pending: dict[str, list[tuple[int, int] | None]] = {}
+    deadlines: dict[str, list[tuple[int, int] | None]] = {}
     for name, positions in loaded.items():
-        if name in env:
-            continue
         entries = list(positions)
         if name in default_names:
             entries.append(def_pos)
+        deadlines[name] = entries
+        if name in env:
+            continue
         pending.setdefault(name, []).extend(entries)
     resolved_exprs: dict[str, ast.expr] = {}
     resolved_events: dict[str, object] = {}
-    deadlines: dict[str, list[tuple[int, int] | None]] = {
-        name: list(items) for name, items in pending.items()
-    }
     budget = _JSON_CLOSURE_NAME_BUDGET
     while pending:
         name, _ = pending.popitem()
@@ -3121,6 +3299,9 @@ def _json_callback_closure_env(
             resolved_exprs[name] = payload
             if event is not None:
                 resolved_events[name] = event
+                env.owners[name] = event.scope_id
+            else:
+                env.owners[name] = def_scope
             for item in ast.walk(payload):
                 if isinstance(item, ast.Name) and isinstance(item.ctx, ast.Load):
                     dependency = item.id
@@ -3136,6 +3317,22 @@ def _json_callback_closure_env(
             continue
         else:
             env[name] = None
+    # 定义在 owner scope S 的 payload 只能读取 S 及其 lexical parents 的绑定；
+    # 若它读到另一 owner 的 base capture / resolved name，base env 的 shadow 会让
+    # 证明用错值（如 module `y = x` 读到 helper 本地 `x`），bounded fail close。
+    for name, payload in list(resolved_exprs.items()):
+        if env.get(name) is None:
+            continue
+        event = resolved_events.get(name)
+        owner = event.scope_id if event is not None else def_scope
+        for dependency in _json_names_in(payload, skip_scopes=True):
+            if dependency == name or dependency not in env:
+                continue
+            if dependency not in base_names and dependency not in resolved_exprs:
+                continue
+            if env.owners.get(dependency) != owner:
+                env[name] = None
+                break
     for name in resolved_exprs:
         event = resolved_events.get(name)
         required = [pos for pos in deadlines.get(name, []) if pos is not None]
@@ -3158,6 +3355,45 @@ def _json_callback_closure_env(
             if _json_component_escapes(ctx.tree, component, callback):
                 env[name] = None
                 continue
+    # same-owner base env 是 capture 候选而不是自动 plain：仅对回调 defaults/body
+    # 实际读取（含 free-name payload 依赖）的名字套用同一 owner/deadline/rebind/
+    # base-mutation/escape 证明；未使用的 caller local/param 不拒绝。
+    base_used: set[str] = set()
+    for name in loaded:
+        if name in base_names and (name in default_names or name not in local_names):
+            base_used.add(name)
+    for name, payload in resolved_exprs.items():
+        if env.get(name) is None:
+            continue
+        for dependency in _json_names_in(payload, skip_scopes=True):
+            if dependency in base_names:
+                base_used.add(dependency)
+    changed = True
+    while changed:
+        changed = False
+        for name in list(base_used):
+            value = env.get(name)
+            if value is None:
+                continue
+            for dependency in _json_names_in(value, skip_scopes=True):
+                if dependency in base_names and dependency not in base_used:
+                    base_used.add(dependency)
+                    changed = True
+    for name in sorted(base_used):
+        if name in inherited:
+            continue
+        if not _json_base_capture_valid(
+            name,
+            inventory=inventory,
+            ctx=ctx,
+            def_scope=def_scope,
+            chain=chain,
+            callback=callback,
+            base_env=base_env or {},
+            env=env,
+            deadlines=deadlines,
+        ):
+            env[name] = None
     return env
 
 
@@ -3331,14 +3567,23 @@ def _json_callback_bind_args(
         if not _json_callback_return_plain(default_expr, ctx, outer_env, depth + 1):
             return None
     env = _json_env_copy(outer_env)
+    bound_names = [positional[0].arg]
     env[positional[0].arg] = _json_callback_param_expr()
     first_default = n_pos - n_def
     for index in range(1, n_pos):
+        bound_names.append(positional[index].arg)
         env[positional[index].arg] = defaults[index - first_default]
     for argument, default_expr in zip(args.kwonlyargs, args.kw_defaults, strict=True):
         if default_expr is None:
             return None
+        bound_names.append(argument.arg)
         env[argument.arg] = default_expr
+    # 回调参数/default 已在 outer_env（strict closure env）下判 plain；标记为已证
+    # 并清空 owner，仅供嵌套 callback 直接继承使用，不冒充 caller 定义域 capture。
+    if isinstance(env, _JsonClosureEnv):
+        for bound_name in bound_names:
+            env.validated.add(bound_name)
+            env.owners[bound_name] = None
     return env
 
 
@@ -3392,6 +3637,9 @@ def _json_helper_body_plain(
     env = _json_env_copy(params_env)
     for name, values in assignments.items():
         env[name] = values[0] if len(values) == 1 else None
+        if isinstance(env, _JsonClosureEnv):
+            env.validated.discard(name)
+            env.owners[name] = None
     for values in assignments.values():
         for value in values:
             if not _json_callback_return_plain(value, ctx, env, depth):

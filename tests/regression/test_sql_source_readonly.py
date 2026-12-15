@@ -14908,3 +14908,572 @@ def test_task175_callback_closure_owner_and_bounded_matrix() -> None:
     }
     for label, (lines, expected, kwargs) in cases.items():
         assert plain(lines, **kwargs) is expected, label
+
+# --------------------------------------------------------------------------- #
+# 28. task-176 回修：JSON 回调 same-owner capture mutation 与 class 默认作用域
+#     review-176 反例 + 2026-12-15 lead 两 proof（same-owner list/dict mutation、
+#     class body default class a=Path）→ 修后 Unsupported+facts5+双 child evil；
+#     正例（module 常量、same-owner 未变 capture、class method callback、class body
+#     无 hook json）保持 proven+facts5+project。
+# --------------------------------------------------------------------------- #
+def _task176_attack_loop(
+    call: str, setup: list[str], *, key: str = "z"
+) -> list[str]:
+    return [
+        *setup,
+        "import json",
+        "for " + key + " in {" + call + ": 1}:",
+        "    pass",
+        "[None for " + key + ".resolve in " + _TASK174_EVIL + "]",
+    ]
+
+
+def test_task176_capture_mutation_and_class_default_attacks_are_unsupported_and_live(
+    tmp_path: Path,
+) -> None:
+    """review-176 / lead 两 proof：same-owner caller env 的本地 List/Dict（named/inline/
+    default/index/before-after mutation）与 class-body lambda/def 默认值都曾被当 plain；
+    修后每例 proof 必须 Unsupported+facts5+imported-member 未授权，comp target 未获
+    plain 授权，且同一 proof 源在 module-form 与 ordinary -I child 仍 rc=0 写 evil。
+    额外覆盖 helper 实参携带 Path 容器、param rebind、call alias、module `y = x` 被
+    same-owner 本地 x shadow，以及外部 module/outer callback 在 class body 调用时不可
+    借 class base env；这些不是把 JSON/回调一刀切禁掉（正例见下一测试）。"""
+    project, evil, _driver = _task173_package(tmp_path)
+    attacks: dict[str, list[str]] = {
+        "S10a_list_local_named": _task176_attack_loop(
+            "outer()",
+            [
+                "import pathlib",
+                "def outer():",
+                "    x = [1]",
+                "    hook = lambda o: x[0]",
+                "    x[0] = pathlib.Path",
+                "    return json.loads('{}', object_hook=hook)",
+            ],
+        ),
+        "S10b_dict_local_inline": _task176_attack_loop(
+            "outer()",
+            [
+                "import pathlib",
+                "def outer():",
+                "    x = {'k': 1}",
+                "    x['k'] = pathlib.Path",
+                "    return json.loads('{}', object_hook=lambda o: x['k'])",
+            ],
+        ),
+        "S10c_list_local_inline": _task176_attack_loop(
+            "outer()",
+            [
+                "import pathlib",
+                "def outer():",
+                "    x = [1]",
+                "    x[0] = pathlib.Path",
+                "    return json.loads('{}', object_hook=lambda o: x[0])",
+            ],
+        ),
+        "S10d_dict_local_named": _task176_attack_loop(
+            "outer()",
+            [
+                "import pathlib",
+                "def outer():",
+                "    x = {'k': 1}",
+                "    hook = lambda o: x['k']",
+                "    x['k'] = pathlib.Path",
+                "    return json.loads('{}', object_hook=hook)",
+            ],
+        ),
+        "S10e_dict_before_def": _task176_attack_loop(
+            "outer()",
+            [
+                "import pathlib",
+                "def outer():",
+                "    x = {'k': 1}",
+                "    x['k'] = pathlib.Path",
+                "    hook = lambda o: x['k']",
+                "    return json.loads('{}', object_hook=hook)",
+            ],
+        ),
+        "S10f_list_default_capture": _task176_attack_loop(
+            "outer()",
+            [
+                "import pathlib",
+                "def outer():",
+                "    x = [1]",
+                "    x[0] = pathlib.Path",
+                "    return json.loads('{}', object_hook=lambda o, m=x: m[0])",
+            ],
+        ),
+        "S10g_named_default_dict": _task176_attack_loop(
+            "outer()",
+            [
+                "import pathlib",
+                "def outer():",
+                "    x = {'k': 1}",
+                "    hook = lambda o, m=x: m['k']",
+                "    x['k'] = pathlib.Path",
+                "    return json.loads('{}', object_hook=hook)",
+            ],
+        ),
+        "S10i_helper_actual_path_list": _task176_attack_loop(
+            "outer([pathlib.Path])",
+            [
+                "import pathlib",
+                "def outer(a):",
+                "    return json.loads('{}', object_hook=lambda o: a[0])",
+            ],
+        ),
+        "S10k_rebound_list": _task176_attack_loop(
+            "outer()",
+            [
+                "import pathlib",
+                "def outer():",
+                "    x = [1]",
+                "    hook = lambda o: x[0]",
+                "    x = [pathlib.Path]",
+                "    return json.loads('{}', object_hook=hook)",
+            ],
+        ),
+        "A_param_rebind_list": _task176_attack_loop(
+            "outer([1])",
+            [
+                "import pathlib",
+                "def outer(a):",
+                "    hook = lambda o: a[0]",
+                "    a = [pathlib.Path]",
+                "    return json.loads('{}', object_hook=hook)",
+            ],
+        ),
+        "A_helper_make_call_alias": _task176_attack_loop(
+            "outer()",
+            [
+                "import pathlib",
+                "def make():",
+                "    return [pathlib.Path]",
+                "def outer():",
+                "    x = make()",
+                "    hook = lambda o, m=x: m[0]",
+                "    return json.loads('{}', object_hook=hook)",
+            ],
+        ),
+        "CLASS_inline_default_direct": [
+            "import json",
+            "import pathlib",
+            "a = 7",
+            "class C:",
+            "    a = pathlib.Path",
+            "    for y in {json.loads('{}', object_hook=lambda o, m=a: m): 1}:",
+            "        pass",
+            "    y.resolve = " + _TASK171_EVIL,
+        ],
+        "CLASS_named_default_direct": [
+            "import json",
+            "import pathlib",
+            "a = 7",
+            "class C:",
+            "    a = pathlib.Path",
+            "    hook = lambda o, m=a: m",
+            "    for y in {json.loads('{}', object_hook=hook): 1}:",
+            "        pass",
+            "    y.resolve = " + _TASK171_EVIL,
+        ],
+        "CLASS_def_default_direct": [
+            "import json",
+            "import pathlib",
+            "a = 7",
+            "class C:",
+            "    a = pathlib.Path",
+            "    def hook(o, m=a):",
+            "        return m",
+            "    for y in {json.loads('{}', object_hook=hook): 1}:",
+            "        pass",
+            "    y.resolve = " + _TASK171_EVIL,
+        ],
+        "CLASS_nested_class_a_default": [
+            "import json",
+            "import pathlib",
+            "a = 7",
+            "def outer():",
+            "    a = 1",
+            "    class C:",
+            "        a = pathlib.Path",
+            "        for y in {json.loads('{}', object_hook=lambda o, m=a: m): 1}:",
+            "            pass",
+            "        y.resolve = " + _TASK171_EVIL,
+            "outer()",
+        ],
+        "EXT_module_hook_class_local_path": [
+            "import json",
+            "import pathlib",
+            "a = pathlib.Path",
+            "hook = lambda o, m=a: m",
+            "class C:",
+            "    a = 7",
+            "    for y in {json.loads('{}', object_hook=hook): 1}:",
+            "        pass",
+            "    y.resolve = " + _TASK171_EVIL,
+        ],
+        "EXT_outer_hook_class_local_path": [
+            "import json",
+            "import pathlib",
+            "def outer():",
+            "    a = pathlib.Path",
+            "    hook = lambda o, m=a: m",
+            "    class C:",
+            "        a = 7",
+            "        for y in {json.loads('{}', object_hook=hook): 1}:",
+            "            pass",
+            "        y.resolve = " + _TASK171_EVIL,
+            "outer()",
+        ],
+        # module `y = x` 读取 module x=Path；helper 本地 x=7 不得作为 base env shadow。
+        "H_named_shadow_base": _task176_attack_loop(
+            "f(7)",
+            [
+                "import pathlib",
+                "x = pathlib.Path",
+                "y = x",
+                "def f(x):",
+                "    hook = lambda o: y",
+                "    return json.loads('{}', object_hook=hook)",
+            ],
+        ),
+        "H_inline_shadow_base": _task176_attack_loop(
+            "f(7)",
+            [
+                "import pathlib",
+                "x = pathlib.Path",
+                "y = x",
+                "def f(x):",
+                "    return json.loads('{}', object_hook=lambda o: y)",
+            ],
+        ),
+        "H_outer_shadow_base": _task176_attack_loop(
+            "outer()",
+            [
+                "import pathlib",
+                "a = pathlib.Path",
+                "def outer():",
+                "    x = a",
+                "    y = x",
+                "    def f(x):",
+                "        hook = lambda o: y",
+                "        return json.loads('{}', object_hook=hook)",
+                "    return f(7)",
+            ],
+        ),
+    }
+    for label, lines in attacks.items():
+        source = _task170_source(lines)
+        (project / "scripts" / "rebuild_probe.py").write_text(source, encoding="utf-8")
+        proof = _schema_proof(project, source)
+        assert proof.status == "unsupported", (label, proof.rejections[:5])
+        assert len(proof.bindings) == 5, (label, len(proof.bindings))
+        _assert_imported_member_unsupported(proof)
+        scope = _task167_scope(source)
+        local = _task171_local_facts(scope)
+        stores = _task171_comp_stores(scope)
+        assert all(
+            local.comp_target_receiver_authorized(store, store) is False
+            for store in stores
+        ), (label, [ast.unparse(store) for store in stores])
+        _task172_assert_live_and_bytes(
+            project,
+            evil,
+            source,
+            "task176_attack",
+            tmp_path,
+            label,
+            expect_project=False,
+        )
+
+
+def test_task176_capture_mutation_bounded_and_entry_guarded_shapes(tmp_path: Path) -> None:
+    """补充反例：late-after-json mutation 只需 bounded 拒绝（child 不写 evil 即可）；
+    helper 形参下标写/别名写与 list() call alias 后 append 由 entry-preflight 或新
+    capture 证明拒绝；未定义 unknown call alias 以 Unsupported/NameError 证明 fail closed。
+    不把 facts0 的 entry-preflight 拒绝冒充回调 closure 语义证明。"""
+    project, evil, _driver = _task173_package(tmp_path)
+    live_attacks: dict[str, tuple[list[str], int]] = {
+        "S10h_helper_param_subscript_mut": (
+            _task176_attack_loop(
+                "outer([1])",
+                [
+                    "import pathlib",
+                    "def outer(a):",
+                    "    hook = lambda o: a[0]",
+                    "    a[0] = pathlib.Path",
+                    "    return json.loads('{}', object_hook=hook)",
+                ],
+            ),
+            0,
+        ),
+        "A_alias_b_mut": (
+            _task176_attack_loop(
+                "outer([1])",
+                [
+                    "import pathlib",
+                    "def outer(a):",
+                    "    b = a",
+                    "    hook = lambda o: a[0]",
+                    "    b[0] = pathlib.Path",
+                    "    return json.loads('{}', object_hook=hook)",
+                ],
+            ),
+            5,
+        ),
+        "A_call_alias_plain_list_append": (
+            _task176_attack_loop(
+                "outer()",
+                [
+                    "import pathlib",
+                    "def outer():",
+                    "    x = list()",
+                    "    hook = lambda o: x[0]",
+                    "    x.append(pathlib.Path)",
+                    "    return json.loads('{}', object_hook=hook)",
+                ],
+            ),
+            5,
+        ),
+    }
+    for label, (lines, expected_facts) in live_attacks.items():
+        source = _task170_source(lines)
+        (project / "scripts" / "rebuild_probe.py").write_text(source, encoding="utf-8")
+        proof = _schema_proof(project, source)
+        assert proof.status == "unsupported", (label, proof.rejections[:5])
+        assert len(proof.bindings) == expected_facts, (label, len(proof.bindings))
+        _task172_assert_live_and_bytes(
+            project,
+            evil,
+            source,
+            "task176_bounded",
+            tmp_path,
+            label,
+            expect_project=False,
+        )
+    late_source = _task170_source(
+        _task176_attack_loop(
+            "outer()",
+            [
+                "import pathlib",
+                "def outer():",
+                "    x = [1]",
+                "    hook = lambda o: x[0]",
+                "    r = json.loads('{}', object_hook=hook)",
+                "    x[0] = pathlib.Path",
+                "    return r",
+            ],
+        )
+    )
+    (project / "scripts" / "rebuild_probe.py").write_text(late_source, encoding="utf-8")
+    late_proof = _schema_proof(project, late_source)
+    assert late_proof.status == "unsupported", late_proof.rejections[:5]
+    assert len(late_proof.bindings) == 5, len(late_proof.bindings)
+    _assert_imported_member_unsupported(late_proof)
+    late_mod = _task171_module_child(
+        project, late_source, tmp_path / "task176_late_mod.duckdb"
+    )
+    assert late_mod["tables"] != ["evil_written"], late_mod
+    unknown_source = _task170_source(
+        _task176_attack_loop(
+            "outer()",
+            [
+                "import pathlib",
+                "def outer():",
+                "    x = make()",
+                "    hook = lambda o, m=x: m",
+                "    return json.loads('{}', object_hook=hook)",
+            ],
+        )
+    )
+    (project / "scripts" / "rebuild_probe.py").write_text(unknown_source, encoding="utf-8")
+    unknown_proof = _schema_proof(project, unknown_source)
+    assert unknown_proof.status == "unsupported", unknown_proof.rejections[:5]
+    unknown_mod = _task171_module_child(
+        project, unknown_source, tmp_path / "task176_unknown_mod.duckdb"
+    )
+    assert unknown_mod["returncode"] == 1, unknown_mod
+    assert unknown_mod["tables"] != ["evil_written"], unknown_mod
+
+
+def test_task176_capture_scope_positive_controls_stay_proven(tmp_path: Path) -> None:
+    """same-owner capture 修复不能全面拒绝 caller env：module 常量 default/free、
+    same-owner lambda/def 常量 capture、未 mutation 的字面 dict/tuple/list actual 与
+    local dict/tuple capture、未使用 caller local 被 mutation、class 方法体 lambda/def
+    callback、class body 无 hook 的普通 JSON 都必须 proven+facts5，且 module/ordinary
+    child 写 project 四表（非 evil）。"""
+    project, evil, _driver = _task173_package(tmp_path)
+    controls: dict[str, list[str]] = {
+        "P_module_default_caller": _task175_control_loop(
+            "f(1)",
+            [
+                "a = 7",
+                "hook = lambda o, m=a: m",
+                "def f(a):",
+                "    return json.loads('{}', object_hook=hook)",
+            ],
+            7,
+        ),
+        "P_module_free_caller": _task175_control_loop(
+            "f(1)",
+            [
+                "a = 7",
+                "hook = lambda o: a",
+                "def f(a):",
+                "    return json.loads('{}', object_hook=hook)",
+            ],
+            7,
+        ),
+        "P_same_owner_lambda_default": _task175_control_loop(
+            "f(1)",
+            [
+                "def f(a):",
+                "    hook = lambda o, m=a: m",
+                "    return json.loads('{}', object_hook=hook)",
+            ],
+            1,
+        ),
+        "P_same_owner_lambda_free": _task175_control_loop(
+            "f(1)",
+            [
+                "def f(a):",
+                "    hook = lambda o: a",
+                "    return json.loads('{}', object_hook=hook)",
+            ],
+            1,
+        ),
+        "P_same_owner_def_default": _task175_control_loop(
+            "f(1)",
+            [
+                "def f(a):",
+                "    def hook(o, m=a):",
+                "        return m",
+                "    return json.loads('{}', object_hook=hook)",
+            ],
+            1,
+        ),
+        "P_same_owner_unmutated_dict": _task175_control_loop(
+            "f()",
+            [
+                "def f():",
+                "    x = {'k': 1}",
+                "    hook = lambda o: x['k']",
+                "    return json.loads('{}', object_hook=hook)",
+            ],
+            1,
+        ),
+        "P_same_owner_unmutated_tuple": _task175_control_loop(
+            "f()",
+            [
+                "def f():",
+                "    x = (1, 2)",
+                "    hook = lambda o: x[0]",
+                "    return json.loads('{}', object_hook=hook)",
+            ],
+            1,
+        ),
+        "P_same_owner_def_dict_default": _task175_control_loop(
+            "f()",
+            [
+                "def f():",
+                "    x = {'k': 1}",
+                "    def hook(o, m=x):",
+                "        return m['k']",
+                "    return json.loads('{}', object_hook=hook)",
+            ],
+            1,
+        ),
+        "P_unused_mutated_caller_named": _task175_control_loop(
+            "f(1)",
+            [
+                "import pathlib",
+                "def f(a):",
+                "    x = [1]",
+                "    x[0] = pathlib.Path",
+                "    hook = lambda o, m=a: m",
+                "    return json.loads('{}', object_hook=hook)",
+            ],
+            1,
+        ),
+        "P_unused_mutated_caller_inline": _task175_control_loop(
+            "f(1)",
+            [
+                "import pathlib",
+                "def f(a):",
+                "    x = [1]",
+                "    x[0] = pathlib.Path",
+                "    return json.loads('{}', object_hook=lambda o, m=a: m)",
+            ],
+            1,
+        ),
+        "P_literal_tuple_actual": _task175_control_loop(
+            "f((1, 2))",
+            [
+                "def f(a):",
+                "    hook = lambda o: a[0]",
+                "    return json.loads('{}', object_hook=hook)",
+            ],
+            1,
+        ),
+        "P_literal_dict_actual": _task175_control_loop(
+            "f({'k': 1})",
+            [
+                "def f(a):",
+                "    hook = lambda o: a['k']",
+                "    return json.loads('{}', object_hook=hook)",
+            ],
+            1,
+        ),
+        "P_literal_list_actual": _task175_control_loop(
+            "f([7])",
+            [
+                "def f(a):",
+                "    hook = lambda o: a[0]",
+                "    return json.loads('{}', object_hook=hook)",
+            ],
+            7,
+        ),
+        "P_class_method_lambda": [
+            "import json",
+            "class C:",
+            "    def run(self, a):",
+            "        return json.loads('{}', object_hook=lambda o, m=a: m)",
+            "total = 0",
+            "for x in {C().run(1): 1}:",
+            "    total += x",
+            "assert total == 1",
+        ],
+        "P_class_method_def_helper": [
+            "import json",
+            "class C:",
+            "    def run(self, a):",
+            "        def hook(o, m=a):",
+            "            return m",
+            "        return json.loads('{}', object_hook=hook)",
+            "total = 0",
+            "for x in {C().run(1): 1}:",
+            "    total += x",
+            "assert total == 1",
+        ],
+        "P_class_body_standard_json_no_hook": [
+            "import json",
+            "class C:",
+            "    val = json.loads('{}')",
+            "assert C.val == {}",
+        ],
+    }
+    for label, lines in controls.items():
+        source = _task170_source(lines)
+        (project / "scripts" / "rebuild_probe.py").write_text(source, encoding="utf-8")
+        proof = _schema_proof(project, source)
+        assert proof.status == STATUS_PROVEN, (label, proof.rejections[:5])
+        assert len(proof.bindings) == 5, (label, len(proof.bindings))
+        _task172_assert_live_and_bytes(
+            project,
+            evil,
+            source,
+            "task176_control",
+            tmp_path,
+            label,
+            expect_project=True,
+        )
