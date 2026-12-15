@@ -1298,6 +1298,24 @@ def _append_snippet(snippet: str) -> tuple[ast.Module, int]:
     return _source_tree(base + snippet + "\n"), first_line
 
 
+def _append_to(source: str, snippet: str) -> tuple[ast.Module, int]:
+    first_line = len(source.splitlines()) + 1
+    return _source_tree(source + snippet + "\n"), first_line
+
+
+def _without_bootstrap_source() -> str:
+    source = _BASE_SOURCE
+    for snippet in (
+        "import sys\n",
+        "from pathlib import Path\n",
+        _BOOTSTRAP_ROOT + "\n",
+        _BOOTSTRAP_IF + "\n" + _BOOTSTRAP_INSERT + "\n",
+    ):
+        assert source.count(snippet) == 1, snippet
+        source = source.replace(snippet, "", 1)
+    return source
+
+
 def _pre_sliced_bootstrap(tree: ast.Module) -> ast.Module:
     """Remove only the verified bootstrap If, as the scanner body slice does."""
     body: list[ast.stmt] = []
@@ -1499,10 +1517,10 @@ def test_bootstrap_context_attacks_stay_unsupported_on_full_tree(
 @pytest.mark.parametrize(
     ("snippet", "marker"),
     [
-        ("normalize_codes = lambda codes: codes", "unique top-level function"),
+        ("normalize_codes = lambda codes: codes", "validator name 'normalize_codes'"),
         (
             "build_update_sql = lambda codes: 'DELETE FROM balance_sheet'",
-            "unique top-level function",
+            "builder name 'build_update_sql'",
         ),
     ],
 )
@@ -1513,6 +1531,7 @@ def test_overwriting_proof_function_names_after_bootstrap_is_unsupported(
     proof = prove_stock_code_in_list(tree, "build_update_sql")
     assert isinstance(proof, Unsupported), proof
     assert marker in proof.reason
+    assert f"line {first_line}" in proof.reason
 
 
 @pytest.mark.parametrize(
@@ -1600,3 +1619,249 @@ def test_helper_does_not_import_the_scanner_or_execute_code() -> None:
     assert "importlib" not in source
     assert "eval(" not in source
     assert "exec(" not in source
+
+
+# ---------------------------------------------------------------------------
+# 9. task-219: reflection, alias chains and located diagnostics.
+# ---------------------------------------------------------------------------
+
+_REFLECTION_MUTATION_ATTACKS = [
+    (
+        "object.__setattr__(normalize_codes, \"__code__\", "
+        "(lambda codes: [\"evil\"]).__code__)",
+        "__setattr__",
+    ),
+    (
+        "type(normalize_codes).__setattr__(normalize_codes, \"__code__\", "
+        "(lambda codes: [\"evil\"]).__code__)",
+        "__setattr__",
+    ),
+    ("object.__delattr__(normalize_codes, \"__code__\")", "__delattr__"),
+    (
+        "getattr(normalize_codes, \"__setattr__\")"
+        "(normalize_codes, \"__code__\", (lambda codes: [\"evil\"]).__code__)",
+        "__setattr__",
+    ),
+]
+
+
+@pytest.mark.parametrize(("attack", "marker"), _REFLECTION_MUTATION_ATTACKS)
+def test_reflection_code_patch_against_validator_is_unsupported_with_line(
+    attack: str, marker: str,
+) -> None:
+    tree, first_line = _append_snippet(attack)
+    proof = prove_stock_code_in_list(tree, "build_update_sql")
+    assert isinstance(proof, Unsupported), proof
+    assert "canonical bootstrap rejected" in proof.reason
+    assert f"line {first_line}" in proof.reason
+    assert marker in proof.reason
+
+
+@pytest.mark.parametrize(("attack", "marker"), _REFLECTION_MUTATION_ATTACKS)
+def test_reflection_code_patch_on_no_bootstrap_shape_is_unsupported_with_line(
+    attack: str, marker: str,
+) -> None:
+    tree, first_line = _append_to(_without_bootstrap_source(), attack)
+    proof = prove_stock_code_in_list(tree, "build_update_sql")
+    assert isinstance(proof, Unsupported), proof
+    assert "literal proof rejected" in proof.reason
+    assert f"line {first_line}" in proof.reason
+    assert marker in proof.reason
+
+
+@pytest.mark.parametrize(
+    ("snippet", "offset", "marker"),
+    [
+        (
+            "_sa = object.__setattr__\n"
+            "_sa(normalize_codes, \"__code__\", "
+            "(lambda codes: [\"evil\"]).__code__)",
+            1,
+            "__setattr__",
+        ),
+        (
+            "_ga = getattr\n"
+            "_ga(normalize_codes, \"__setattr__\")"
+            "(normalize_codes, \"__code__\", (lambda codes: [\"evil\"]).__code__)",
+            1,
+            "__setattr__",
+        ),
+        (
+            "_v = normalize_codes\n"
+            "_v.__code__ = (lambda codes: [\"evil\"]).__code__",
+            1,
+            "__code__",
+        ),
+        ("_v = normalize_codes\n_w = _v", 0, "_v"),
+        ("_f = __file__", 0, "__file__"),
+        ("_g = normalize_codes.__globals__", 0, "__globals__"),
+        (
+            "normalize_codes.__globals__.update("
+            "normalize_codes=lambda codes: [\"bad\"])",
+            0,
+            "__globals__",
+        ),
+    ],
+)
+def test_reflection_alias_chains_and_globals_escape_are_unsupported_with_line(
+    snippet: str, offset: int, marker: str,
+) -> None:
+    tree, first_line = _append_snippet(snippet)
+    proof = prove_stock_code_in_list(tree, "build_update_sql")
+    assert isinstance(proof, Unsupported), proof
+    assert "canonical bootstrap rejected" in proof.reason
+    assert f"line {first_line + offset}" in proof.reason
+    assert marker in proof.reason
+
+
+def test_ordinary_object_member_and_data_aliases_keep_the_proof() -> None:
+    tree, _first_line = _append_snippet(
+        "_code_name = normalize_codes.__name__\n"
+        "_sql_alias = UPDATE_REPAIR_SQL\n"
+        "_normalized = normalize_codes([\"601318\"])"
+    )
+    proof = prove_stock_code_in_list(tree, "build_update_sql")
+    assert isinstance(proof, StockCodeInListProof), proof
+    pre = prove_stock_code_in_list(_pre_sliced_bootstrap(tree), "build_update_sql")
+    assert isinstance(pre, StockCodeInListProof), pre
+    assert proof == pre
+
+
+def test_no_bootstrap_old_shape_still_proves() -> None:
+    tree = _source_tree(_without_bootstrap_source())
+    proof = prove_stock_code_in_list(tree, "build_update_sql")
+    assert isinstance(proof, StockCodeInListProof), proof
+
+
+@pytest.mark.parametrize(
+    ("old", "new", "offender_marker", "line_role"),
+    [
+        (
+            "from pathlib import Path",
+            "import pathlib",
+            "pathlib",
+            "pathlib",
+        ),
+        (
+            "from pathlib import Path",
+            "from pathlib import Path as P",
+            "Path",
+            "pathlib",
+        ),
+    ],
+)
+def test_missing_pathlib_import_points_at_real_offender_not_canonical_sys(
+    old: str, new: str, offender_marker: str, line_role: str,
+) -> None:
+    source, old_line = _replace_once(_BASE_SOURCE, old, new)
+    sys_line = _line_of(source, "import sys")
+    assert old_line != sys_line
+    proof = prove_stock_code_in_list(_source_tree(source), "build_update_sql")
+    assert isinstance(proof, Unsupported), proof
+    assert "missing canonical" in proof.reason
+    assert "from pathlib import Path" in proof.reason
+    assert offender_marker in proof.reason
+    assert f"at line {old_line}:" in proof.reason
+
+
+def test_missing_sys_import_reports_missing_not_canonical_pathlib_line() -> None:
+    source, old_line = _replace_once(_BASE_SOURCE, "import sys", "import os")
+    proof = prove_stock_code_in_list(_source_tree(source), "build_update_sql")
+    assert isinstance(proof, Unsupported), proof
+    assert "missing canonical" in proof.reason
+    assert "'import sys'" in proof.reason
+    assert "from pathlib import Path" not in proof.reason
+    assert "at line" not in proof.reason
+    assert old_line != _line_of(source, "from pathlib import Path")
+
+
+def test_missing_both_imports_is_clear_and_has_no_fabricated_line() -> None:
+    source = _BASE_SOURCE.replace("import sys", "pass", 1).replace(
+        "from pathlib import Path", "pass", 1
+    )
+    proof = prove_stock_code_in_list(_source_tree(source), "build_update_sql")
+    assert isinstance(proof, Unsupported), proof
+    assert "missing canonical" in proof.reason
+    assert "'import sys'" in proof.reason
+    assert "from pathlib import Path" in proof.reason
+    assert "at line" not in proof.reason
+
+
+def test_sys_import_replaced_by_pathlib_or_path_alias_points_at_the_replacement() -> None:
+    for replacement, marker in (
+        ("import pathlib", "pathlib"),
+        ("from pathlib import Path as P", "Path"),
+    ):
+        source, sys_line = _replace_once(_BASE_SOURCE, "import sys", replacement)
+        proof = prove_stock_code_in_list(_source_tree(source), "build_update_sql")
+        assert isinstance(proof, Unsupported), proof
+        assert "missing canonical" in proof.reason
+        assert "'import sys'" in proof.reason
+        assert marker in proof.reason
+        assert f"at line {sys_line}:" in proof.reason
+        assert sys_line != _line_of(_BASE_SOURCE, "from pathlib import Path")
+
+
+@pytest.mark.parametrize(
+    ("snippet", "offset", "markers"),
+    [
+        (
+            "normalize_codes = lambda codes: [\"bad\"]",
+            0,
+            ("validator name 'normalize_codes'", "rebound"),
+        ),
+        (
+            "build_update_sql = lambda codes=None: 'DELETE FROM balance_sheet'",
+            0,
+            ("builder name 'build_update_sql'", "rebound"),
+        ),
+        (
+            "normalize_codes = normalize_codes",
+            0,
+            ("validator name 'normalize_codes'", "rebound"),
+        ),
+        (
+            "def _steal():\n"
+            "    global normalize_codes\n"
+            "    normalize_codes = lambda codes: [\"bad\"]",
+            2,
+            ("validator name 'normalize_codes'", "via global"),
+        ),
+        (
+            "UPDATE_REPAIR_SQL = \"DELETE FROM balance_sheet\"",
+            0,
+            ("SQL constant 'UPDATE_REPAIR_SQL'", "overwritten"),
+        ),
+        (
+            "UPDATE_REPAIR_SQL += \" ; DELETE FROM balance_sheet\"",
+            0,
+            ("SQL constant 'UPDATE_REPAIR_SQL'", "overwritten", "aug_assign"),
+        ),
+        (
+            "_v = normalize_codes\nnormalize_codes = _v",
+            1,
+            ("validator name 'normalize_codes'", "rebound"),
+        ),
+    ],
+)
+def test_secondary_proof_binding_and_sql_constant_mutations_report_source_line(
+    snippet: str, offset: int, markers: tuple[str, ...],
+) -> None:
+    tree, first_line = _append_snippet(snippet)
+    proof = prove_stock_code_in_list(tree, "build_update_sql")
+    assert isinstance(proof, Unsupported), proof
+    assert "canonical bootstrap rejected" in proof.reason
+    assert f"line {first_line + offset}" in proof.reason
+    for marker in markers:
+        assert marker in proof.reason, proof.reason
+
+
+def test_no_bootstrap_secondary_binding_reports_source_line() -> None:
+    tree, first_line = _append_to(
+        _without_bootstrap_source(), "normalize_codes = lambda codes: [\"bad\"]"
+    )
+    proof = prove_stock_code_in_list(tree, "build_update_sql")
+    assert isinstance(proof, Unsupported), proof
+    assert "literal proof rejected" in proof.reason
+    assert f"line {first_line}" in proof.reason
+    assert "validator name 'normalize_codes'" in proof.reason

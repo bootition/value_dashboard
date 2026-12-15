@@ -1076,6 +1076,9 @@ def evaluate_literal_sql(
     may only branch as a boolean test and can never become SQL text. Any
     unknown source, unknown call or rebinding refuses the whole proof.
     """
+    static_problem = _static_proof_problem(module, function_name)
+    if static_problem is not None:
+        return Unsupported(_located_problem_reason(static_problem, bootstrap=False))
     evaluator = _LiteralEvaluator(module)
     try:
         func = evaluator.unique_function(function_name)
@@ -1099,6 +1102,12 @@ def evaluate_call_site_sql(
     searched for caller variables. This is the owner-loss guard required by
     the history repair script (`repair -> update_sql(wanted)`).
     """
+    if isinstance(call.func, ast.Name):
+        static_problem = _static_proof_problem(module, call.func.id)
+        if static_problem is not None:
+            return Unsupported(
+                _located_problem_reason(static_problem, bootstrap=False)
+            )
     evaluator = _LiteralEvaluator(module)
     try:
         if not isinstance(call.func, ast.Name):
@@ -3020,6 +3029,491 @@ def _bootstrap_reject(line: int | None, detail: str) -> str:
     return f"canonical bootstrap rejected{where}: {detail}"
 
 
+_CRITICAL_BOOTSTRAP_NAMES = frozenset({
+    "normalize_codes", "build_update_sql", "sys", "Path", "PROJECT_ROOT",
+    "__file__",
+})
+_BENIGN_META_ATTRS = frozenset({
+    "__name__", "__doc__", "__qualname__", "__module__",
+})
+_HARD_REFLECT_ATTRS = frozenset({
+    "__setattr__", "__delattr__", "__getattribute__", "__setitem__",
+    "__delitem__", "__globals__", "__code__", "__defaults__", "__kwdefaults__",
+    "__closure__", "__builtins__",
+})
+_CONDITIONAL_REFLECT_ATTRS = frozenset({
+    "__dict__", "__class__", "__mro__", "__bases__", "__subclasses__",
+    "__call__", "__reduce__", "__reduce_ex__", "__init__", "__new__",
+    "__getstate__", "__setstate__",
+})
+_REFLECT_CALL_NAMES = frozenset({
+    "eval", "exec", "compile", "__import__", "getattr", "setattr", "delattr",
+    "globals", "locals", "vars", "breakpoint",
+})
+_REFLECTION_MUTATION_ATTRS = frozenset({
+    "__setattr__", "__delattr__", "__getattribute__", "__setitem__",
+    "__delitem__",
+})
+_REFLECTION_CALL_ATTRS = _REFLECTION_MUTATION_ATTRS | frozenset({
+    "__import__", "import_module", "find_spec", "reload", "module_from_spec",
+    "spec_from_file_location", "spec_from_loader", "exec_module", "load_module",
+    "create_module", "addaudithook", "settrace", "setprofile", "_getframe",
+})
+_REFLECTION_IMPORT_ROOTS = frozenset({
+    "builtins", "inspect", "ctypes", "import" + "lib",
+})
+
+
+def _plain_chain_root(expr: ast.expr) -> str | None:
+    """Root Name of an attribute chain, stopping at calls/subscripts."""
+    while isinstance(expr, ast.Attribute):
+        expr = expr.value
+    return expr.id if isinstance(expr, ast.Name) else None
+
+
+def _critical_carrier(expr: ast.expr, carriers: frozenset[str] | set[str]) -> str | None:
+    """Describe how an expression carries a protected name/object, if at all."""
+    if isinstance(expr, ast.Name):
+        return expr.id if expr.id in carriers else None
+    if isinstance(expr, ast.Attribute):
+        root = _plain_chain_root(expr)
+        if root in carriers:
+            if expr.attr in _BENIGN_META_ATTRS:
+                return None
+            return f"{root}.{expr.attr}"
+        return None
+    if isinstance(expr, (ast.Tuple, ast.List, ast.Set)):
+        for item in expr.elts:
+            found = _critical_carrier(item, carriers)
+            if found is not None:
+                return found
+        return None
+    if isinstance(expr, ast.Dict):
+        for item in expr.values:
+            found = _critical_carrier(item, carriers)
+            if found is not None:
+                return found
+        return None
+    if isinstance(expr, ast.IfExp):
+        return _critical_carrier(expr.body, carriers) or _critical_carrier(
+            expr.orelse, carriers
+        )
+    if isinstance(expr, ast.BoolOp):
+        for item in expr.values:
+            found = _critical_carrier(item, carriers)
+            if found is not None:
+                return found
+        return None
+    if isinstance(expr, ast.Subscript):
+        return _critical_carrier(expr.value, carriers)
+    if isinstance(expr, (ast.Starred, ast.Await)):
+        return _critical_carrier(expr.value, carriers)
+    if isinstance(expr, ast.Lambda):
+        return _critical_carrier(expr.body, carriers)
+    return None
+
+
+def _reflection_callable_kind(expr: ast.expr) -> str | None:
+    """Classify an expression bound to a reflection callable, if any."""
+    if isinstance(expr, ast.Name):
+        return expr.id if expr.id in _REFLECT_CALL_NAMES else None
+    if isinstance(expr, ast.Attribute):
+        if expr.attr in _REFLECTION_CALL_ATTRS:
+            return expr.attr
+        if (
+            expr.attr in _REFLECT_CALL_NAMES
+            and isinstance(expr.value, ast.Name)
+            and expr.value.id == "builtins"
+        ):
+            return expr.attr
+    return None
+
+
+def _is_canonical_import_node(node: ast.AST) -> bool:
+    if isinstance(node, ast.Import):
+        return (
+            len(node.names) == 1
+            and node.names[0].name == "sys"
+            and node.names[0].asname is None
+        )
+    if isinstance(node, ast.ImportFrom):
+        return (
+            node.level == 0
+            and node.module == "pathlib"
+            and len(node.names) == 1
+            and node.names[0].name == "Path"
+            and node.names[0].asname is None
+        )
+    return False
+
+
+def _proof_function_names(
+    tree: ast.Module, function_name: str,
+) -> tuple[set[str], dict[str, ast.FunctionDef], set[str]]:
+    """Protected function names for one proof: target, fixes and called helpers."""
+    top_defs = {
+        node.name: node for node in tree.body
+        if isinstance(node, ast.FunctionDef)
+    }
+    names: set[str] = {function_name, "normalize_codes", "build_update_sql"}
+    callees: set[str] = set()
+    pending = [top_defs[name] for name in sorted(names) if name in top_defs]
+    walked: set[str] = set()
+    while pending:
+        func = pending.pop()
+        if func.name in walked:
+            continue
+        walked.add(func.name)
+        for child in ast.walk(func):
+            if (
+                isinstance(child, ast.Call)
+                and isinstance(child.func, ast.Name)
+                and child.func.id in top_defs
+            ):
+                callee = child.func.id
+                if callee not in names:
+                    names.add(callee)
+                    callees.add(callee)
+                if callee not in walked:
+                    pending.append(top_defs[callee])
+    return names, top_defs, callees
+
+
+def _proof_base_constants(tree: ast.Module, function_name: str) -> set[str]:
+    """Module literal constants the target builder's base SQL text depends on."""
+    module_assigns: dict[str, ast.Assign | ast.AnnAssign] = {}
+    for node in tree.body:
+        if (
+            isinstance(node, ast.Assign)
+            and len(node.targets) == 1
+            and isinstance(node.targets[0], ast.Name)
+        ):
+            module_assigns.setdefault(node.targets[0].id, node)
+        elif isinstance(node, ast.AnnAssign) and isinstance(node.target, ast.Name):
+            module_assigns.setdefault(node.target.id, node)
+    roots: set[str] = set()
+    for node in tree.body:
+        if not (isinstance(node, ast.FunctionDef) and node.name == function_name):
+            continue
+        for child in ast.walk(node):
+            if not (isinstance(child, ast.Return) and child.value is not None):
+                continue
+            candidate = child.value
+            if isinstance(candidate, ast.BinOp) and isinstance(candidate.op, ast.Add):
+                candidate = candidate.left
+            while (
+                isinstance(candidate, ast.Call)
+                and isinstance(candidate.func, ast.Attribute)
+                and candidate.func.attr in {"rstrip", "strip", "lstrip"}
+            ):
+                candidate = candidate.func.value
+            if isinstance(candidate, ast.Name) and candidate.id in module_assigns:
+                roots.add(candidate.id)
+    expanded: set[str] = set()
+    pending = list(roots)
+    while pending:
+        name = pending.pop()
+        if name in expanded:
+            continue
+        expanded.add(name)
+        statement = module_assigns.get(name)
+        if statement is None or statement.value is None:
+            continue
+        for child in ast.walk(statement.value):
+            if (
+                isinstance(child, ast.Name)
+                and child.id in module_assigns
+                and child.id not in expanded
+            ):
+                pending.append(child.id)
+    return expanded
+
+
+def _critical_rebind_problem(
+    tree: ast.Module, function_name: str,
+) -> tuple[int, str] | None:
+    """Locate the real source node when a proof function or SQL constant rebinds."""
+    inventory = BindingInventory(tree)
+    module_scope = inventory.module_scope_id
+    function_names, top_defs, callees = _proof_function_names(tree, function_name)
+    constants = _proof_base_constants(tree, function_name)
+    top_assigns: dict[str, ast.Assign | ast.AnnAssign] = {}
+    for node in tree.body:
+        if (
+            isinstance(node, ast.Assign)
+            and len(node.targets) == 1
+            and isinstance(node.targets[0], ast.Name)
+        ):
+            top_assigns.setdefault(node.targets[0].id, node)
+        elif isinstance(node, ast.AnnAssign) and isinstance(node.target, ast.Name):
+            top_assigns.setdefault(node.target.id, node)
+    problems: list[tuple[int, int, str]] = []
+    for name in sorted(function_names):
+        expected = top_defs.get(name)
+        events = [
+            event
+            for event in inventory.bindings(name, owner=module_scope)
+            if event.value_binding or event.kind == "delete"
+        ]
+        offending = [
+            event
+            for event in events
+            if not (
+                expected is not None
+                and event.kind == "def"
+                and _event_matches(event, expected)
+            )
+        ]
+        if not offending:
+            continue
+        if name == function_name:
+            role = "builder"
+        elif name == "normalize_codes" or name in callees:
+            role = "validator"
+        else:
+            role = "proof function"
+        for event in offending:
+            escape = f" via {event.escape}" if event.escape else ""
+            problems.append((
+                event.line,
+                event.column,
+                f"{role} name {name!r} is rebound at line {event.line} by "
+                f"{event.kind}{escape}; the proof requires one canonical "
+                "top-level binding",
+            ))
+    for name in sorted(constants):
+        expected = top_assigns.get(name)
+        events = [
+            event
+            for event in inventory.bindings(name, owner=module_scope)
+            if event.value_binding or event.kind == "delete"
+        ]
+        offending = [
+            event
+            for event in events
+            if not (
+                expected is not None
+                and event.kind in {"assign", "ann_assign"}
+                and _event_matches(event, expected)
+            )
+        ]
+        for event in offending:
+            escape = f" via {event.escape}" if event.escape else ""
+            problems.append((
+                event.line,
+                event.column,
+                f"SQL constant {name!r} is overwritten at line {event.line} "
+                f"by {event.kind}{escape}; the base SQL requires one immutable "
+                "module literal",
+            ))
+    if not problems:
+        return None
+    problems.sort(key=lambda item: (item[0], item[1]))
+    line, _column, detail = problems[0]
+    return line, detail
+
+
+def _getattr_reflection_problem(
+    call: ast.Call, carriers: frozenset[str] | set[str],
+) -> str | None:
+    if len(call.args) < 2:
+        return "getattr with a missing attribute argument may read a dangerous member"
+    target, attribute = call.args[0], call.args[1]
+    carrier = _critical_carrier(target, carriers)
+    attr_name = (
+        attribute.value
+        if isinstance(attribute, ast.Constant) and isinstance(attribute.value, str)
+        else None
+    )
+    if attr_name is not None:
+        if attr_name in _HARD_REFLECT_ATTRS or attr_name in _CONDITIONAL_REFLECT_ATTRS:
+            return f"getattr(...) reads reflection attribute {attr_name!r}"
+        if carrier is not None and attr_name not in _BENIGN_META_ATTRS:
+            return f"getattr({carrier}, {attr_name!r}) escapes a critical carrier"
+        return None
+    if carrier is not None:
+        return f"getattr({carrier}, <dynamic>) may read a dangerous attribute"
+    return None
+
+
+def _reflection_alias_problem(
+    tree: ast.Module, critical_functions: set[str] | frozenset[str],
+) -> tuple[int, str] | None:
+    """Reject reflection calls and critical carrier aliases with real source lines."""
+    carriers: set[str] = set(_CRITICAL_BOOTSTRAP_NAMES) | set(critical_functions)
+    violations: list[tuple[int, int, int, str]] = []
+    reflection_aliases: dict[str, str] = {}
+    skip_attr_ids: set[int] = set()
+    nodes = sorted(
+        (node for node in ast.walk(tree) if hasattr(node, "lineno")),
+        key=lambda node: (getattr(node, "lineno", 0), getattr(node, "col_offset", 0)),
+    )
+    for node in nodes:
+        if isinstance(node, (ast.Assign, ast.AnnAssign, ast.NamedExpr)):
+            targets = node.targets if isinstance(node, ast.Assign) else [node.target]
+            value = node.value
+            if value is None:
+                continue
+            bound = [
+                child.id
+                for target in targets
+                for child in ast.walk(target)
+                if isinstance(child, ast.Name)
+            ]
+            if not bound:
+                continue
+            kind = _reflection_callable_kind(value)
+            if kind is not None:
+                skip_attr_ids.add(id(value))
+                for name in bound:
+                    reflection_aliases[name] = kind
+                violations.append((
+                    1, node.lineno, node.col_offset,
+                    f"reflection callable alias {bound!r} = {kind!r} may patch "
+                    "functions, globals or guard names",
+                ))
+                continue
+            if isinstance(value, ast.Name) and value.id in reflection_aliases:
+                for name in bound:
+                    reflection_aliases[name] = reflection_aliases[value.id]
+                violations.append((
+                    1, node.lineno, node.col_offset,
+                    f"reflection callable alias {bound!r} from "
+                    f"{value.id!r} may patch functions, globals or guard names",
+                ))
+                continue
+            carrier = _critical_carrier(value, carriers)
+            if carrier is not None:
+                for name in bound:
+                    carriers.add(name)
+                violations.append((
+                    1, node.lineno, node.col_offset,
+                    f"critical carrier alias {bound!r} from {carrier!r} escapes "
+                    "the proof bootstrap/guard binding",
+                ))
+                continue
+        elif isinstance(node, ast.For):
+            carrier = _critical_carrier(node.iter, carriers)
+            if carrier is not None:
+                bound = [
+                    child.id
+                    for child in ast.walk(node.target)
+                    if isinstance(child, ast.Name)
+                ]
+                for name in bound:
+                    carriers.add(name)
+                violations.append((
+                    1, node.lineno, node.col_offset,
+                    f"critical carrier alias {bound!r} from {carrier!r} escapes "
+                    "the proof bootstrap/guard binding",
+                ))
+        elif isinstance(node, ast.Call):
+            func = node.func
+            kind: str | None = None
+            call_target = (
+                _critical_carrier(node.args[0], carriers)
+                if node.args else None
+            )
+            if isinstance(func, ast.Attribute):
+                if func.attr in _REFLECTION_CALL_ATTRS:
+                    violations.append((
+                        0, node.lineno, node.col_offset,
+                        f"reflection call .{func.attr}()"
+                        + (f" on {call_target}" if call_target else "")
+                        + " may rewrite function code/globals or guard names",
+                    ))
+                elif (
+                    func.attr in _REFLECT_CALL_NAMES
+                    and _plain_chain_root(func) == "builtins"
+                ):
+                    violations.append((
+                        0, node.lineno, node.col_offset,
+                        f"reflection call builtins.{func.attr}() may patch "
+                        "functions, globals or guard names",
+                    ))
+                continue
+            if isinstance(func, ast.Name):
+                kind = reflection_aliases.get(func.id)
+                if kind is None and func.id in _REFLECT_CALL_NAMES:
+                    kind = func.id
+                if kind is None:
+                    continue
+                if kind == "getattr":
+                    problem = _getattr_reflection_problem(node, carriers)
+                    if problem is not None:
+                        violations.append((0, node.lineno, node.col_offset, problem))
+                else:
+                    violations.append((
+                        0, node.lineno, node.col_offset,
+                        f"reflection/dynamic call {kind!r}"
+                        + (f" on {call_target}" if call_target else "")
+                        + " may patch functions, globals or guard names",
+                    ))
+        elif isinstance(node, ast.Attribute):
+            if id(node) in skip_attr_ids:
+                continue
+            if node.attr in _HARD_REFLECT_ATTRS:
+                violations.append((
+                    0, node.lineno, node.col_offset,
+                    f"reflection attribute {node.attr!r} may rewrite function "
+                    "code, globals or guard names",
+                ))
+            elif node.attr in _CONDITIONAL_REFLECT_ATTRS:
+                root = _plain_chain_root(node.value)
+                if root in carriers or isinstance(node.ctx, (ast.Store, ast.Del)):
+                    violations.append((
+                        0, node.lineno, node.col_offset,
+                        f"reflection attribute {node.attr!r} on "
+                        f"{root or 'object'} may mutate namespaces",
+                    ))
+        elif isinstance(node, ast.Name) and node.id == "__builtins__":
+            violations.append((
+                0, node.lineno, node.col_offset,
+                "reflection through __builtins__ may patch guard names",
+            ))
+        elif isinstance(node, (ast.Import, ast.ImportFrom)):
+            roots: list[str] = []
+            if isinstance(node, ast.Import):
+                roots = [alias.name.split(".")[0] for alias in node.names]
+            elif node.level == 0:
+                roots = [(node.module or "").split(".")[0]]
+            if any(root in _REFLECTION_IMPORT_ROOTS for root in roots):
+                violations.append((
+                    0, node.lineno, node.col_offset,
+                    f"reflection-capable import {roots!r} may patch functions, "
+                    "globals or guard names",
+                ))
+            elif any(root in {"sys", "pathlib"} for root in roots) and not _is_canonical_import_node(node):
+                violations.append((
+                    0, node.lineno, node.col_offset,
+                    f"non-canonical {roots!r} import in a literal proof",
+                ))
+    if not violations:
+        return None
+    violations.sort(key=lambda item: (item[0], item[1], item[2]))
+    _priority, line, _column, detail = violations[0]
+    return line, detail
+
+
+def _static_proof_problem(
+    tree: ast.Module, function_name: str,
+) -> tuple[int, str] | None:
+    rebind = _critical_rebind_problem(tree, function_name)
+    if rebind is not None:
+        return rebind
+    function_names, _top_defs, _callees = _proof_function_names(tree, function_name)
+    return _reflection_alias_problem(tree, function_names)
+
+
+def _located_problem_reason(
+    problem: tuple[int, str], *, bootstrap: bool,
+) -> str:
+    line, detail = problem
+    if bootstrap:
+        return _bootstrap_reject(line, detail)
+    return f"literal proof rejected at line {line}: {detail}"
+
+
 def _canonical_bootstrap_facts(tree: ast.Module) -> _BootstrapFacts:
     """Recognize and fully validate the canonical PROJECT_ROOT bootstrap.
 
@@ -3097,28 +3591,165 @@ def _canonical_bootstrap_facts(tree: ast.Module) -> _BootstrapFacts:
         and node.names[0].name == "Path"
         and node.names[0].asname is None
     ]
+    canonical_sys_import = sys_imports[0] if sys_imports else None
+    canonical_path_import = path_imports[0] if path_imports else None
     if not sys_imports or not path_imports:
-        offending_line: int | None = None
+        missing_parts: list[str] = []
+        if not sys_imports:
+            missing_parts.append("top-level 'import sys'")
+        if not path_imports:
+            missing_parts.append("top-level 'from pathlib import Path'")
+        missing_text = (
+            "missing canonical " + " and ".join(missing_parts)
+        )
+        top_level_ids = {id(node) for node in tree.body}
+        offenders: list[tuple[int, int, str]] = []
+
+        def add_offender(node: ast.AST, detail: str) -> None:
+            line = getattr(node, "lineno", None)
+            if isinstance(line, int):
+                offenders.append((
+                    line, getattr(node, "col_offset", 0), detail,
+                ))
+
         for node in ast.walk(tree):
-            if isinstance(node, ast.Import) and any(
-                alias.name.split(".")[0] in _BOOTSTRAP_FORBIDDEN_IMPORT_ROOTS
-                for alias in node.names
-            ):
-                offending_line = node.lineno
-                break
-            if isinstance(node, ast.ImportFrom) and node.level == 0 and (
-                (node.module or "").split(".")[0]
-                in _BOOTSTRAP_FORBIDDEN_IMPORT_ROOTS
-            ):
-                offending_line = node.lineno
-                break
+            if isinstance(node, ast.Import):
+                for alias in node.names:
+                    root = alias.name.split(".")[0]
+                    if root == "builtins":
+                        add_offender(
+                            node,
+                            "guard name 'builtins' is rebound/shadowed by an "
+                            "extra import",
+                        )
+                        continue
+                    if root not in _BOOTSTRAP_FORBIDDEN_IMPORT_ROOTS:
+                        continue
+                    if root == "sys" and node is canonical_sys_import:
+                        continue
+                    outside = id(node) not in top_level_ids
+                    if outside:
+                        add_offender(
+                            node,
+                            f"found 'import {alias.name}' outside the module "
+                            "top level instead of top-level 'import sys'",
+                        )
+                    elif root == "sys":
+                        if alias.name != "sys":
+                            add_offender(
+                                node,
+                                f"found non-canonical 'import {alias.name}' "
+                                "instead of top-level 'import sys'",
+                            )
+                        elif alias.asname is not None:
+                            add_offender(
+                                node,
+                                f"found aliased 'import sys as {alias.asname}' "
+                                "(top-level import sys may not be aliased)",
+                            )
+                        else:
+                            add_offender(
+                                node,
+                                "found 'import sys' combined with other names "
+                                "(top-level import sys must stand alone)",
+                            )
+                    elif root == "pathlib":
+                        if not sys_imports and path_imports:
+                            add_offender(
+                                node,
+                                f"found non-canonical 'import {alias.name}' "
+                                "where top-level 'import sys' is missing",
+                            )
+                        elif alias.name != "pathlib":
+                            add_offender(
+                                node,
+                                f"found 'import {alias.name}' instead of "
+                                "top-level 'from pathlib import Path'",
+                            )
+                        else:
+                            add_offender(
+                                node,
+                                "found 'import pathlib' instead of top-level "
+                                "'from pathlib import Path'",
+                            )
+                    else:
+                        add_offender(
+                            node,
+                            f"found extra non-canonical {root!r} import",
+                        )
+            elif isinstance(node, ast.ImportFrom):
+                if node.level != 0:
+                    bound = set(_import_local_names(node)) & {
+                        "sys", "Path", "PROJECT_ROOT", "__file__",
+                    }
+                    if bound:
+                        add_offender(
+                            node,
+                            f"relative import binds protected name(s) "
+                            f"{sorted(bound)}",
+                        )
+                    continue
+                module = (node.module or "").split(".")[0]
+                if module == "builtins":
+                    add_offender(
+                        node,
+                        "guard name 'builtins' is rebound/shadowed by an "
+                        "extra import",
+                    )
+                    continue
+                if module not in _BOOTSTRAP_FORBIDDEN_IMPORT_ROOTS:
+                    continue
+                if node is canonical_path_import:
+                    continue
+                if module == "pathlib":
+                    if not sys_imports and path_imports:
+                        names = ", ".join(alias.name for alias in node.names)
+                        add_offender(
+                            node,
+                            f"found non-canonical 'from pathlib import {names}' "
+                            "where top-level 'import sys' is missing",
+                        )
+                    elif (
+                        len(node.names) == 1
+                        and node.names[0].name == "Path"
+                        and node.names[0].asname is not None
+                    ):
+                        add_offender(
+                            node,
+                            f"found 'from pathlib import Path as "
+                            f"{node.names[0].asname}' (top-level Path may "
+                            "not be aliased)",
+                        )
+                    else:
+                        add_offender(
+                            node,
+                            "found non-canonical 'from pathlib import ...' "
+                            "instead of top-level 'from pathlib import Path'",
+                        )
+                elif module == "sys":
+                    names = ", ".join(alias.name for alias in node.names)
+                    add_offender(
+                        node,
+                        f"found 'from sys import {names}' which does not bind "
+                        "sys (requires top-level 'import sys')",
+                    )
+                else:
+                    add_offender(
+                        node,
+                        f"found extra non-canonical {module!r} import",
+                    )
+        if offenders:
+            offenders.sort(key=lambda item: (item[0], item[1]))
+            line, _column, detail = offenders[0]
+            return _BootstrapFacts(
+                True,
+                _bootstrap_reject(line, f"{missing_text}; {detail}"),
+                None,
+                frozenset(),
+            )
         return _BootstrapFacts(
             True,
-            _bootstrap_reject(
-                offending_line,
-                "requires exactly one top-level import sys and one "
-                "from pathlib import Path",
-            ),
+            _bootstrap_reject(None, f"{missing_text} (none found)"),
             None,
             frozenset(),
         )
@@ -3532,11 +4163,31 @@ def _canonical_bootstrap_facts(tree: ast.Module) -> _BootstrapFacts:
             or (isinstance(node.func, ast.Attribute) and node.func.attr in _BOOTSTRAP_REFLECT_ATTRS)
         ):
             name = node.func.id if isinstance(node.func, ast.Name) else node.func.attr
+            detail = (
+                f"reflection/dynamic call {name!r} may patch guard names or "
+                "import hooks"
+            )
+            if name == "getattr" and len(node.args) >= 2:
+                attribute = node.args[1]
+                if (
+                    isinstance(attribute, ast.Constant)
+                    and isinstance(attribute.value, str)
+                    and (
+                        attribute.value in _HARD_REFLECT_ATTRS
+                        or attribute.value in _CONDITIONAL_REFLECT_ATTRS
+                        or attribute.value in _REFLECTION_CALL_ATTRS
+                    )
+                ):
+                    detail = (
+                        f"reflection/dynamic getattr of {attribute.value!r} on "
+                        f"{ast.unparse(node.args[0])} "
+                        "may read/write function code, globals or guard names"
+                    )
             return _BootstrapFacts(
                 True,
                 _bootstrap_reject(
                     node.lineno,
-                    f"reflection/dynamic call {name!r} may patch guard names or import hooks",
+                    detail,
                 ),
                 None,
                 frozenset(),
@@ -3679,11 +4330,15 @@ def prove_stock_code_in_list(
     silently treated as safe.
     """
     bootstrap = _canonical_bootstrap_facts(module)
-    if bootstrap.present:
-        if bootstrap.problem is not None:
-            return Unsupported(bootstrap.problem)
-        if bootstrap.guard_if is not None:
-            module = _slice_canonical_bootstrap(module, bootstrap)
+    if bootstrap.present and bootstrap.problem is not None:
+        return Unsupported(bootstrap.problem)
+    static_problem = _static_proof_problem(module, function_name)
+    if static_problem is not None:
+        return Unsupported(
+            _located_problem_reason(static_problem, bootstrap=bootstrap.present)
+        )
+    if bootstrap.present and bootstrap.guard_if is not None:
+        module = _slice_canonical_bootstrap(module, bootstrap)
     evaluator = _LiteralEvaluator(module)
     inventory = evaluator.inventory
     try:
@@ -3768,6 +4423,9 @@ def prove_stock_code_in_list(
             base_constant, column, clause_template, base_target = suffix
             base_event = _single_event(inventory, base_constant, inventory.module_scope_id)
             base_statement = evaluator.constants.get(base_constant)
+            local_base_events = inventory.bindings(
+                base_constant, owner=builder_scope
+            )
             if (
                 base_event is None
                 or base_event.kind not in {"assign", "ann_assign"}
@@ -3785,9 +4443,18 @@ def prove_stock_code_in_list(
                     )
                     for mutation in inventory.mutations()
                 )
-                or inventory.bindings(base_constant, owner=builder_scope)
+                or local_base_events
             ):
-                _refuse(f"base SQL constant {base_constant!r} is not an immutable module literal")
+                base_line = (
+                    local_base_events[0].line
+                    if local_base_events
+                    else (base_event.line if base_event is not None else None)
+                )
+                where = f" at line {base_line}" if base_line is not None else ""
+                _refuse(
+                    f"base SQL constant {base_constant!r} is not an immutable "
+                    f"module literal{where}"
+                )
             for node in ast.walk(func):
                 if not isinstance(node, ast.Return) or node is final:
                     continue
