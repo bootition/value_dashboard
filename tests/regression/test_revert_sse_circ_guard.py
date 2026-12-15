@@ -56,6 +56,10 @@ EXPECTED_CANDIDATE_NORM = (
     "AND is_listed IS TRUE AND circ_shares IS NOT NULL AND circ_shares > 0 "
     "ORDER BY stock_code"
 )
+EXPECTED_COUNT_NORM = (
+    "SELECT COUNT(*) AS n FROM stock_meta WHERE exchange = 'SSE' "
+    "AND is_listed IS TRUE AND circ_shares IS NOT NULL AND circ_shares > 0"
+)
 
 SEED_ROWS: tuple[tuple[str, str, str, bool, int | None, int | None], ...] = (
     ("600001", "上交所候选A", "SSE", True, 900_000_000, 800_000_000),
@@ -217,16 +221,29 @@ _MISSING = object()
 
 
 class _RecordingConnection:
-    def __init__(self, raw: Any, events: list[tuple[Any, ...]], lock_path: Path) -> None:
+    def __init__(
+        self,
+        raw: Any,
+        events: list[tuple[Any, ...]],
+        lock_path: Path,
+        *,
+        execute_hook: Any = None,
+    ) -> None:
         self._raw = raw
         self._events = events
         self._lock_path = lock_path
+        self._execute_hook = execute_hook
 
     def execute(self, sql: str, params: Any = _MISSING) -> Any:
         self._events.append(("execute", sql, params, self._lock_path.exists()))
-        if params is _MISSING:
-            return self._raw.execute(sql)
-        return self._raw.execute(sql, params)
+        result = (
+            self._raw.execute(sql)
+            if params is _MISSING
+            else self._raw.execute(sql, params)
+        )
+        if self._execute_hook is not None:
+            self._execute_hook(sql, params, self._lock_path.exists())
+        return result
 
     def executemany(self, sql: str, params: Any = _MISSING) -> Any:
         self._events.append(("executemany", sql, params, self._lock_path.exists()))
@@ -241,10 +258,18 @@ class _RecordingConnection:
 class _RecordingStore:
     """Wrap a real temp DuckDBStore and record SQL plus writer-lock state."""
 
-    def __init__(self, inner: DuckDBStore, events: list[tuple[Any, ...]], lock_path: Path) -> None:
+    def __init__(
+        self,
+        inner: DuckDBStore,
+        events: list[tuple[Any, ...]],
+        lock_path: Path,
+        *,
+        execute_hook: Any = None,
+    ) -> None:
         self._inner = inner
         self._events = events
         self._lock_path = lock_path
+        self._execute_hook = execute_hook
 
     def __getattr__(self, name: str) -> Any:
         return getattr(self._inner, name)
@@ -257,7 +282,9 @@ class _RecordingStore:
     def transaction(self, *args: Any, **kwargs: Any):
         self._events.append(("transaction_enter", self._lock_path.exists()))
         with self._inner.transaction(*args, **kwargs) as connection:
-            yield _RecordingConnection(connection, self._events, self._lock_path)
+            yield _RecordingConnection(
+                connection, self._events, self._lock_path, execute_hook=self._execute_hook
+            )
         self._events.append(("transaction_exit", self._lock_path.exists()))
 
 
@@ -284,6 +311,7 @@ def _install_write_spies(
     *,
     confirm_impl: Any = None,
     backup_hook: Any = None,
+    execute_hook: Any = None,
 ) -> None:
     real_lock = module.exclusive_update
     real_init = module.init_duckdb_schema
@@ -316,7 +344,9 @@ def _install_write_spies(
 
     def store_factory(*, paths: DatabasePathSet) -> _RecordingStore:
         assert paths.duckdb_path == expected_paths.duckdb_path
-        return _RecordingStore(real_store(paths=paths), events, lock_file)
+        return _RecordingStore(
+            real_store(paths=paths), events, lock_file, execute_hook=execute_hook,
+        )
 
     monkeypatch.setattr(module, "confirm_destructive", confirm_spy)
     monkeypatch.setattr(module, "exclusive_update", lock_spy)
@@ -380,17 +410,68 @@ def _handler_names(node: ast.AST | None) -> set[str]:
     return set()
 
 
+def _const_expr(node: ast.AST, constants: dict[str, Any]) -> Any:
+    """Resolve the bounded literal expressions used for shared SQL constants."""
+    if isinstance(node, ast.Constant):
+        return node.value
+    if isinstance(node, ast.Name):
+        return constants.get(node.id, _MISSING)
+    if isinstance(node, ast.BinOp) and isinstance(node.op, ast.Add):
+        left = _const_expr(node.left, constants)
+        right = _const_expr(node.right, constants)
+        if isinstance(left, str) and isinstance(right, str):
+            return left + right
+        return _MISSING
+    if isinstance(node, ast.JoinedStr):
+        parts: list[str] = []
+        for value in node.values:
+            if isinstance(value, ast.Constant) and isinstance(value.value, str):
+                parts.append(value.value)
+            elif isinstance(value, ast.FormattedValue):
+                rendered = _const_expr(value.value, constants)
+                if isinstance(rendered, str):
+                    parts.append(rendered)
+                else:
+                    return _MISSING
+            else:
+                return _MISSING
+        return "".join(parts)
+    return _MISSING
+
+
 def _module_constants(tree: ast.Module) -> dict[str, Any]:
-    constants: dict[str, Any] = {}
+    assignments: list[tuple[str, ast.expr]] = []
     for node in tree.body:
         if (
             isinstance(node, ast.Assign)
             and len(node.targets) == 1
             and isinstance(node.targets[0], ast.Name)
         ):
-            with contextlib.suppress(TypeError, ValueError):
-                constants[node.targets[0].id] = ast.literal_eval(node.value)
+            assignments.append((node.targets[0].id, node.value))
+    constants: dict[str, Any] = {}
+    for _ in range(6):
+        changed = False
+        for name, value in assignments:
+            resolved = _const_expr(value, constants)
+            if resolved is not _MISSING and constants.get(name, _MISSING) != resolved:
+                constants[name] = resolved
+                changed = True
+        if not changed:
+            break
     return constants
+
+
+def _is_lock_gate_zero(node: ast.AST) -> bool:
+    return (
+        isinstance(node, ast.Compare)
+        and isinstance(node.left, ast.Name)
+        and node.left.id == "lock_gate_candidates"
+        and len(node.ops) == 1
+        and isinstance(node.ops[0], ast.Eq)
+        and len(node.comparators) == 1
+        and isinstance(node.comparators[0], ast.Constant)
+        and node.comparators[0].value == 0
+    )
 
 
 def _structural_problems(source: str) -> list[str]:
@@ -403,6 +484,8 @@ def _structural_problems(source: str) -> list[str]:
     for token in FORBIDDEN_BYPASS_TOKENS:
         if token in lower:
             problems.append(f"forbidden bypass token present: {token!r}")
+    if "rowcount" in lower:
+        problems.append("driver rowcount must not be used as the write count")
     main_defs = [
         node for node in tree.body if isinstance(node, ast.FunctionDef) and node.name == "main"
     ]
@@ -510,12 +593,18 @@ def _structural_problems(source: str) -> list[str]:
     for name in sorted(_HELPER_NAMES & shadowed):
         problems.append(f"canonical helper name shadowed by local definition: {name}")
     constants = _module_constants(tree)
+    update_predicate = constants.get("UPDATE_PREDICATE")
+    if not isinstance(update_predicate, str) or _norm_sql(update_predicate) != EXPECTED_PREDICATE_NORM:
+        problems.append("UPDATE_PREDICATE must stay the original SSE predicate")
     update_sql = constants.get("UPDATE_SQL")
     if not isinstance(update_sql, str) or _norm_sql(update_sql) != EXPECTED_UPDATE_NORM:
         problems.append("UPDATE_SQL must preserve the original literal SSE predicate")
     candidate_sql = constants.get("CANDIDATE_SQL")
     if not isinstance(candidate_sql, str) or _norm_sql(candidate_sql) != EXPECTED_CANDIDATE_NORM:
         problems.append("CANDIDATE_SQL must derive plan rows from the same SSE predicate")
+    count_sql = constants.get("COUNT_SQL")
+    if not isinstance(count_sql, str) or _norm_sql(count_sql) != EXPECTED_COUNT_NORM:
+        problems.append("COUNT_SQL must count rows with the same SSE UPDATE predicate")
     summary_sql = constants.get("SUMMARY_SQL")
     if not isinstance(summary_sql, str) or not all(
         token in summary_sql
@@ -676,33 +765,45 @@ def _structural_problems(source: str) -> list[str]:
         if len(tx_withs) != 1:
             problems.append("duck.transaction() must be entered once inside exclusive_update")
 
-        def _lock_statement_index(predicate: Any) -> int | None:
-            for index, statement in enumerate(lock.body):
-                if any(predicate(node) for node in ast.walk(statement)):
-                    return index
-            return None
-
-        init_index = _lock_statement_index(
-            lambda node: isinstance(node, ast.Call) and _call_name(node) == "init_duckdb_schema"
-        )
-        backup_index = _lock_statement_index(
-            lambda node: isinstance(node, ast.Call) and _call_name(node) == "backup_tables"
-        )
-        tx_index = _lock_statement_index(
-            lambda node: isinstance(node, ast.With) and any(
-                isinstance(item.context_expr, ast.Call)
-                and isinstance(item.context_expr.func, ast.Attribute)
-                and item.context_expr.func.attr == "transaction"
-                for item in node.items
-            )
-        )
-        if None in (init_index, backup_index, tx_index) or not (
-            isinstance(init_index, int)
-            and isinstance(backup_index, int)
-            and isinstance(tx_index, int)
-            and init_index < backup_index < tx_index
+        if (
+            not (init_calls and backup_calls and tx_withs)
+            or init_calls[0].lineno >= backup_calls[0].lineno
+            or backup_calls[0].lineno >= tx_withs[0].lineno
         ):
             problems.append("lock order must be init_duckdb_schema -> backup_tables -> transaction")
+        gate_reads = [
+            node for node in ast.walk(lock)
+            if isinstance(node, ast.Call)
+            and _call_name(node) == "read_query"
+            and len(node.args) == 1
+            and not node.keywords
+            and isinstance(node.args[0], ast.Name)
+            and node.args[0].id == "COUNT_SQL"
+        ]
+        if len(gate_reads) != 1:
+            problems.append("lock body must gate backup/UPDATE with one read_query(COUNT_SQL)")
+        elif backup_calls and gate_reads[0].lineno >= backup_calls[0].lineno:
+            problems.append("lock-time COUNT_SQL gate must run before backup_tables")
+        gate_if = next(
+            (
+                statement for statement in ast.walk(lock)
+                if isinstance(statement, ast.If) and _is_lock_gate_zero(statement.test)
+            ),
+            None,
+        )
+        if gate_if is None:
+            problems.append("lock body must branch on lock_gate_candidates == 0")
+        else:
+            body_ids = {id(node) for statement in gate_if.body for node in ast.walk(statement)}
+            else_ids = {id(node) for statement in gate_if.orelse for node in ast.walk(statement)}
+            if backup_calls and (
+                id(backup_calls[0]) not in else_ids or id(backup_calls[0]) in body_ids
+            ):
+                problems.append("backup_tables must run only in the lock_gate_candidates != 0 branch")
+            if tx_withs and (
+                id(tx_withs[0]) not in else_ids or id(tx_withs[0]) in body_ids
+            ):
+                problems.append("transaction must run only in the lock_gate_candidates != 0 branch")
         if backup_calls:
             backup_call = backup_calls[0]
             tables = backup_call.args[1] if len(backup_call.args) >= 2 else None
@@ -738,18 +839,105 @@ def _structural_problems(source: str) -> list[str]:
                 node for node in ast.walk(transaction_with)
                 if isinstance(node, ast.Call) and _call_name(node) in {"execute", "executemany"}
             ]
-            if len(executes) != 1:
-                problems.append("transaction must contain exactly one literal UPDATE execute")
-            else:
-                execute = executes[0]
+            update_executes = []
+            count_executes = []
+            for execute in executes:
                 if not (
                     _call_name(execute) == "execute"
                     and len(execute.args) == 1
                     and not execute.keywords
                     and isinstance(execute.args[0], ast.Name)
-                    and execute.args[0].id == "UPDATE_SQL"
                 ):
-                    problems.append("transaction must execute literal UPDATE_SQL without params")
+                    problems.append("transaction contains an unexpected SQL execute/executemany")
+                    continue
+                if execute.args[0].id == "UPDATE_SQL":
+                    update_executes.append(execute)
+                elif execute.args[0].id == "COUNT_SQL":
+                    count_executes.append(execute)
+                else:
+                    problems.append("transaction contains an unexpected SQL execute/executemany")
+            if len(update_executes) != 1:
+                problems.append("transaction must execute literal UPDATE_SQL exactly once without params")
+            if len(count_executes) != 2:
+                problems.append("transaction must execute literal COUNT_SQL twice (before and after UPDATE)")
+            elif len(update_executes) == 1:
+                update = update_executes[0]
+                before_counts = [node for node in count_executes if node.lineno < update.lineno]
+                after_counts = [node for node in count_executes if node.lineno > update.lineno]
+                if len(before_counts) != 1 or len(after_counts) != 1:
+                    problems.append("same-predicate COUNT_SQL must run once before and once after UPDATE_SQL")
+                update_statement = next(
+                    (
+                        statement for statement in transaction_with.body
+                        if any(node is update for node in ast.walk(statement))
+                    ),
+                    None,
+                )
+                if not (
+                    isinstance(update_statement, ast.If)
+                    and isinstance(update_statement.test, ast.Name)
+                    and update_statement.test.id == "before_count"
+                ):
+                    problems.append("UPDATE_SQL must be guarded by if before_count")
+    single_name_assigns: dict[str, list[ast.Assign]] = {}
+    for node in ast.walk(main):
+        if (
+            isinstance(node, ast.Assign)
+            and len(node.targets) == 1
+            and isinstance(node.targets[0], ast.Name)
+        ):
+            single_name_assigns.setdefault(node.targets[0].id, []).append(node)
+    for name in ("before_count", "after_count"):
+        assigns = single_name_assigns.get(name, [])
+        if len(assigns) != 1:
+            problems.append(f"{name} must be bound exactly once inside the write transaction")
+        elif not any(
+            isinstance(child, ast.Call)
+            and _call_name(child) == "execute"
+            and len(child.args) == 1
+            and isinstance(child.args[0], ast.Name)
+            and child.args[0].id == "COUNT_SQL"
+            for child in ast.walk(assigns[0].value)
+        ):
+            problems.append(f"{name} must come from conn.execute(COUNT_SQL)")
+    actual_assigns = single_name_assigns.get("actual_written", [])
+    if len(actual_assigns) != 1 or not (
+        isinstance(actual_assigns[0].value, ast.BinOp)
+        and isinstance(actual_assigns[0].value.op, ast.Sub)
+        and isinstance(actual_assigns[0].value.left, ast.Name)
+        and actual_assigns[0].value.left.id == "before_count"
+        and isinstance(actual_assigns[0].value.right, ast.Name)
+        and actual_assigns[0].value.right.id == "after_count"
+    ):
+        problems.append("actual_written must be computed as before_count - after_count")
+    from_actual_written = {"written": 0, "actual_written": 0}
+    for node in ast.walk(main):
+        if not (isinstance(node, ast.Assign) and len(node.targets) == 1):
+            continue
+        target = node.targets[0]
+        if not (
+            isinstance(target, ast.Subscript)
+            and isinstance(target.value, ast.Name)
+            and target.value.id == "report"
+            and isinstance(target.slice, ast.Constant)
+            and target.slice.value in from_actual_written
+        ):
+            continue
+        value = node.value
+        if isinstance(value, ast.Name) and value.id == "actual_written":
+            from_actual_written[target.slice.value] += 1
+        elif not (
+            isinstance(value, ast.Constant)
+            and value.value == 0
+            and not isinstance(value.value, bool)
+        ):
+            problems.append(
+                f"report[{target.slice.value!r}] must come from actual_written (or literal 0 for no-op), "
+                "never plan length or driver rowcount"
+            )
+    for key, count in from_actual_written.items():
+        if count != 1:
+            problems.append(f"report[{key!r}] must be assigned from actual_written exactly once")
     locked_nodes = {id(node) for node in ast.walk(lock)} if lock is not None else set()
     for call in ast.walk(main):
         if not isinstance(call, ast.Call) or _call_name(call) in {"", "confirm_destructive"}:
@@ -811,14 +999,6 @@ def _structural_problems(source: str) -> list[str]:
 
 def _mutations() -> dict[str, str]:
     source = SCRIPT_PATH.read_text(encoding="utf-8")
-    lock_block = (
-        '        with exclusive_update(paths.duckdb_path):\n'
-        '            init_duckdb_schema(duck)\n'
-        '            backup_tables(duck, ["stock_meta"], tag="revert-sse-circ")\n'
-        '            with duck.transaction() as conn:\n'
-        '                conn.execute(UPDATE_SQL)'
-    )
-    assert lock_block in source
     mutations: dict[str, str] = {}
 
     def add(
@@ -842,33 +1022,61 @@ def _mutations() -> dict[str, str]:
         "with contextlib.nullcontext():",
         prefix=("import argparse\n", "import argparse\nimport contextlib\n"),
     )
+    init_anchor = (
+        '        with exclusive_update(paths.duckdb_path):\n'
+        '            report["exposure_phase"] = "locked"\n'
+        '            report["schema_init_started"] = True\n'
+        '            init_duckdb_schema(duck)\n'
+    )
     add(
         "move_schema_out",
-        lock_block,
+        init_anchor,
         '        init_duckdb_schema(duck)\n'
         '        with exclusive_update(paths.duckdb_path):\n'
-        '            backup_tables(duck, ["stock_meta"], tag="revert-sse-circ")\n'
-        '            with duck.transaction() as conn:\n'
-        '                conn.execute(UPDATE_SQL)',
+        '            report["exposure_phase"] = "locked"\n'
+        '            report["schema_init_started"] = True\n',
     )
-    add(
-        "move_backup_out",
-        lock_block,
+    backup_anchor = (
+        '            else:\n'
+        '                report["backup_started"] = True\n'
+        '                backup_tables(duck, ["stock_meta"], tag="revert-sse-circ")\n'
+        '                report["backup_completed"] = True\n'
+    )
+    try_anchor = "    try:\n        with exclusive_update(paths.duckdb_path):"
+    assert backup_anchor in source and try_anchor in source
+    backup_out_inner = (
+        '            else:\n'
+        '                report["backup_started"] = True\n'
+        '                report["backup_completed"] = True\n'
+    )
+    backup_out_prefix = (
+        '    try:\n'
         '        backup_tables(duck, ["stock_meta"], tag="revert-sse-circ")\n'
-        '        with exclusive_update(paths.duckdb_path):\n'
-        '            init_duckdb_schema(duck)\n'
-        '            with duck.transaction() as conn:\n'
-        '                conn.execute(UPDATE_SQL)',
+        '        with exclusive_update(paths.duckdb_path):'
     )
-    add(
-        "move_transaction_out",
-        lock_block,
-        '        with exclusive_update(paths.duckdb_path):\n'
-        '            init_duckdb_schema(duck)\n'
-        '            backup_tables(duck, ["stock_meta"], tag="revert-sse-circ")\n'
-        '        with duck.transaction() as conn:\n'
-        '            conn.execute(UPDATE_SQL)',
+    mutations["move_backup_out"] = source.replace(
+        backup_anchor, backup_out_inner, 1
+    ).replace(try_anchor, backup_out_prefix, 1)
+    assert mutations["move_backup_out"] != source
+    tx_start_marker = "                with duck.transaction() as conn:\n"
+    tx_end_marker = "                    summary_after = _summary_rows_on_connection(conn)\n"
+    tx_start = source.index(tx_start_marker)
+    tx_end = source.index(tx_end_marker, tx_start) + len(tx_end_marker)
+    tx_block = source[tx_start:tx_end]
+    dedented_tx = "\n".join(
+        line[8:] if line.startswith("        ") else line
+        for line in tx_block.splitlines()
     )
+    except_anchor = "    except (UpdateLockError, DuckDBWriteLockError) as error:\n"
+    without_tx = source[:tx_start] + source[tx_end:]
+    except_index = without_tx.index(except_anchor)
+    mutations["move_transaction_out"] = (
+        without_tx[:except_index]
+        + dedented_tx
+        + "\n"
+        + without_tx[except_index:]
+    )
+    assert mutations["move_transaction_out"] != source
     add(
         "no_lock_bypass",
         "with exclusive_update(paths.duckdb_path):",
@@ -901,11 +1109,18 @@ def _mutations() -> dict[str, str]:
     candidate_marker = "CANDIDATE_SQL = "
     marker_index = source.index(candidate_marker)
     candidate_part = source[marker_index:]
-    candidate_predicate = "WHERE exchange = 'SSE'"
-    assert candidate_predicate in candidate_part
+    candidate_shared = (
+        '    "SELECT stock_code FROM stock_meta WHERE " + UPDATE_PREDICATE\n'
+    )
+    assert candidate_shared in candidate_part
     mutations["default_candidate_source_mismatch"] = (
         source[:marker_index]
-        + candidate_part.replace(candidate_predicate, "WHERE exchange = 'SZSE'", 1)
+        + candidate_part.replace(
+            candidate_shared,
+            "    \"SELECT stock_code FROM stock_meta WHERE exchange = 'SZSE' AND \"\n"
+            "    \"is_listed IS TRUE AND circ_shares IS NOT NULL AND circ_shares > 0\"\n",
+            1,
+        )
     )
     add(
         "default_source_field_mismatch",
@@ -1030,6 +1245,22 @@ def _lock_sequence_problems(events: list[tuple[Any, ...]]) -> list[str]:
     ]
     if len(target_executes) != 1:
         problems.append(f"expected exactly one target UPDATE execute, got {len(target_executes)}")
+    count_executes = [
+        index for index, event in enumerate(events)
+        if event[0] == "execute"
+        and len(event) > 1
+        and isinstance(event[1], str)
+        and _norm_sql(event[1]) == EXPECTED_COUNT_NORM
+    ]
+    if len(count_executes) != 2:
+        problems.append(f"expected two same-predicate COUNT executes before/after UPDATE, got {len(count_executes)}")
+    elif target_executes:
+        target_index = target_executes[0]
+        if not (
+            sum(index < target_index for index in count_executes) == 1
+            and sum(index > target_index for index in count_executes) == 1
+        ):
+            problems.append("same-predicate COUNT_SQL must run once before and once after UPDATE")
     if not by_kind.get("transaction_enter") or not by_kind.get("transaction_exit"):
         problems.append("target write must run inside a transaction")
     for event in events:
@@ -1071,7 +1302,21 @@ def _lock_sequence_problems(events: list[tuple[Any, ...]]) -> list[str]:
             problems.append(f"target UPDATE must sit inside a transaction: {target_index}")
         elif max(tx_enters) < by_kind["backup"][0] or min(tx_exits) > by_kind["lock_exit"][0]:
             problems.append("target transaction must start after backup and finish before lock exit")
+        elif count_executes and not all(
+            max(tx_enters) < index < min(tx_exits) for index in count_executes
+        ):
+            problems.append("same-predicate COUNT_SQL must run inside the target UPDATE transaction")
     return problems
+
+
+def _events_with_sql(events: list[tuple[Any, ...]], expected_norm: str) -> list[tuple[Any, ...]]:
+    return [
+        event for event in events
+        if event[0] == "execute"
+        and len(event) > 1
+        and isinstance(event[1], str)
+        and _norm_sql(event[1]) == expected_norm
+    ]
 
 
 def _default_report_problems(
@@ -1609,6 +1854,470 @@ def test_unexpected_backup_failure_propagates_and_releases_lock(
     )
     assert _actual_rows(duckdb_store) == expected_rows
     assert _project_backup_dirs() == backups_before
+
+
+def test_confirm_time_added_candidate_reports_locked_counts_and_real_written(
+    monkeypatch: pytest.MonkeyPatch,
+    revert_env: DatabasePathSet,
+    duckdb_store: DuckDBStore,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    paths = revert_env
+    preview_rows = _rows_from_seed(SEED_ROWS)
+    preview_summary = _expected_summary(preview_rows)
+    new_row = ("600006", "上交所新增候选", "SSE", True, 555_000_000, 555_000_000)
+    lock_rows = sorted(
+        [*preview_rows, _rows_from_seed((new_row,))[0]],
+        key=lambda row: row["stock_code"],
+    )
+    lock_summary = _expected_summary(lock_rows)
+    after_rows = _expected_rows_after(lock_rows)
+    after_summary = _expected_summary(after_rows)
+    _seed_rows(duckdb_store, SEED_ROWS)
+    backups_before = _project_backup_dirs()
+    events: list[tuple[Any, ...]] = []
+    lock_file = _lock_path(paths)
+    added: list[bool] = []
+
+    def add_candidate_before_lock(yes: bool) -> bool:
+        assert yes is True
+        assert not lock_file.exists()
+        with exclusive_update(paths.duckdb_path):
+            other = DuckDBStore(paths=paths)
+            _seed_rows(other, (new_row,))
+        added.append(True)
+        return True
+
+    _install_write_spies(
+        monkeypatch, revert, paths, events, lock_file,
+        confirm_impl=add_candidate_before_lock,
+    )
+    rc = revert.main(["--yes"])
+    output = capsys.readouterr().out
+    report, _lines = _parse_stdout(output)
+    assert rc == 0
+    assert added == [True]
+    assert _lock_sequence_problems(events) == [], events
+    assert report["mode"] == "write"
+    assert report["yes"] is True
+    assert report["preview_planned"] == 2
+    assert report["candidates"] == 2
+    assert report["candidate_codes"] == EXPECTED_TEST_ROWS
+    assert report["planned"] == 2
+    assert report["lock_gate_candidates"] == 3
+    assert report["locked_candidates"] == 3
+    assert report["before_count"] == 3
+    assert report["after_count"] == 0
+    assert report["written"] == 3
+    assert report["actual_written"] == 3
+    assert report["written"] != report["preview_planned"]
+    assert report["had_write"] is True
+    assert report["status"] == "completed"
+    assert report["exposure_phase"] == "committed"
+    assert report["schema_init_started"] is True
+    assert report["schema_init_ran"] is True
+    assert report["backup_started"] is True
+    assert report["backup_completed"] is True
+    assert report["count_basis"] == (
+        "same_predicate COUNT(*) before minus after inside one write transaction"
+    )
+    assert report["exchange_summary_before"] == preview_summary
+    assert report["exchange_summary_at_lock"] == lock_summary
+    assert report["exchange_summary_after"] == after_summary
+    actual_rows = _actual_rows(duckdb_store)
+    assert actual_rows == after_rows
+    locked_before = {row["stock_code"]: row for row in lock_rows}
+    cleared = [
+        row["stock_code"] for row in actual_rows
+        if locked_before[row["stock_code"]]["circ_shares"] is not None
+        and row["circ_shares"] is None
+    ]
+    assert sorted(cleared) == ["600001", "600003", "600006"]
+    assert [
+        row["circ_shares"] for row in actual_rows if row["stock_code"] in set(cleared)
+    ] == [None, None, None]
+    assert len(cleared) == report["written"] == report["before_count"] - report["after_count"]
+    by_code = {row["stock_code"]: row for row in actual_rows}
+    assert by_code["000001"]["circ_shares"] == 500_000_000
+    assert by_code["830001"]["circ_shares"] == 300_000_000
+    assert by_code["600005"]["circ_shares"] == 66
+    assert [by_code[code]["total_shares"] for code in ("600001", "600003", "600006")] == [
+        900_000_000,
+        0,
+        555_000_000,
+    ]
+    update_events = _events_with_sql(events, EXPECTED_UPDATE_NORM)
+    count_events = _events_with_sql(events, EXPECTED_COUNT_NORM)
+    assert len(update_events) == 1 and update_events[0][3] is True
+    assert len(count_events) == 2 and all(event[3] is True for event in count_events)
+    assert not lock_file.exists()
+    assert not _write_lock_path(paths).exists()
+    assert _project_backup_dirs() == backups_before
+
+
+def test_confirm_time_removed_targets_reports_explicit_lock_gate_noop(
+    monkeypatch: pytest.MonkeyPatch,
+    revert_env: DatabasePathSet,
+    duckdb_store: DuckDBStore,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    paths = revert_env
+    preview_rows = _rows_from_seed(SEED_ROWS)
+    preview_summary = _expected_summary(preview_rows)
+    rows_after_external_writer = _expected_rows_after(preview_rows)
+    external_summary = _expected_summary(rows_after_external_writer)
+    _seed_rows(duckdb_store, SEED_ROWS)
+    backups_before = _project_backup_dirs()
+    events: list[tuple[Any, ...]] = []
+    lock_file = _lock_path(paths)
+
+    def remove_targets_before_lock(yes: bool) -> bool:
+        assert yes is True
+        assert not lock_file.exists()
+        with exclusive_update(paths.duckdb_path):
+            other = DuckDBStore(paths=paths)
+            with other.write_connection() as conn:
+                conn.execute(revert.UPDATE_SQL)
+        return True
+
+    _install_write_spies(
+        monkeypatch, revert, paths, events, lock_file,
+        confirm_impl=remove_targets_before_lock,
+    )
+    rc = revert.main(["--yes"])
+    output = capsys.readouterr().out
+    report, _lines = _parse_stdout(output)
+    assert rc == 0
+    assert report["mode"] == "write"
+    assert report["yes"] is True
+    assert report["preview_planned"] == 2
+    assert report["candidates"] == 2
+    assert report["candidate_codes"] == EXPECTED_TEST_ROWS
+    assert report["planned"] == 2
+    assert report["had_write"] is False
+    assert report["written"] == 0
+    assert report["actual_written"] == 0
+    assert report["lock_gate_candidates"] == 0
+    assert report["locked_candidates"] == 0
+    assert report["before_count"] is None
+    assert report["after_count"] is None
+    assert report["status"] == "no_candidates_at_lock"
+    assert report["exposure_phase"] == "lock_gate"
+    assert report["schema_init_started"] is True
+    assert report["schema_init_ran"] is True
+    assert report["backup_started"] is False
+    assert report["backup_completed"] is False
+    assert report["exchange_summary_before"] == preview_summary
+    assert report["exchange_summary_at_lock"] == external_summary
+    assert report["exchange_summary_after"] == external_summary
+    reason = str(report["reason"])
+    assert "schema_init_ran=true" in reason
+    assert "no backup" in reason
+    assert "no target UPDATE" in reason
+    assert "this invocation wrote no stock_meta data rows" in reason
+    assert "completed" not in reason.lower()
+    assert _actual_rows(duckdb_store) == rows_after_external_writer
+    assert _events_with_sql(events, EXPECTED_UPDATE_NORM) == []
+    assert _events_with_sql(events, EXPECTED_COUNT_NORM) == []
+    assert not any(event[0] == "backup" for event in events)
+    assert any(event[0] == "init_schema" and event[1] is True for event in events)
+    assert not lock_file.exists()
+    assert not _write_lock_path(paths).exists()
+    assert _project_backup_dirs() == backups_before
+
+
+def test_backup_failure_propagates_without_target_mutation_but_schema_init_ran(
+    monkeypatch: pytest.MonkeyPatch,
+    revert_env: DatabasePathSet,
+    duckdb_store: DuckDBStore,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    paths = revert_env
+    expected_rows = _rows_from_seed(SEED_ROWS)
+    _seed_rows(duckdb_store, SEED_ROWS)
+    backups_before = _project_backup_dirs()
+    with duckdb_store.write_connection() as conn:
+        conn.execute("DROP TABLE IF EXISTS schema_migrations")
+    assert duckdb_store.read_query(
+        "SELECT table_name FROM duckdb_tables() WHERE table_name = 'schema_migrations'"
+    ) == []
+    events: list[tuple[Any, ...]] = []
+    lock_file = _lock_path(paths)
+
+    def fail_backup() -> None:
+        raise RuntimeError("backup disk full")
+
+    _install_write_spies(
+        monkeypatch, revert, paths, events, lock_file, backup_hook=fail_backup,
+    )
+    with pytest.raises(RuntimeError, match="backup disk full"):
+        revert.main(["--yes"])
+    output = capsys.readouterr().out
+    assert [line for line in output.splitlines() if line.lstrip().startswith("{")] == []
+    assert not lock_file.exists()
+    assert not _write_lock_path(paths).exists()
+    assert any(event[0] == "init_schema" and event[1] is True for event in events)
+    assert any(event[0] == "backup" and event[1] is True for event in events)
+    assert _events_with_sql(events, EXPECTED_UPDATE_NORM) == []
+    assert _actual_rows(duckdb_store) == expected_rows
+    assert duckdb_store.read_query(
+        "SELECT table_name FROM duckdb_tables() WHERE table_name = 'schema_migrations'"
+    ) == [{"table_name": "schema_migrations"}]
+    assert _project_backup_dirs() == backups_before
+
+
+def test_transaction_failure_after_update_rolls_back_and_emits_no_report(
+    monkeypatch: pytest.MonkeyPatch,
+    revert_env: DatabasePathSet,
+    duckdb_store: DuckDBStore,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    paths = revert_env
+    expected_rows = _rows_from_seed(SEED_ROWS)
+    _seed_rows(duckdb_store, SEED_ROWS)
+    backups_before = _project_backup_dirs()
+    events: list[tuple[Any, ...]] = []
+    lock_file = _lock_path(paths)
+
+    def fail_after_target_update(sql: str, params: Any, lock_held: bool) -> None:
+        if _norm_sql(str(sql)) == EXPECTED_UPDATE_NORM:
+            assert params is _MISSING
+            assert lock_held is True
+            raise RuntimeError("injected after-update failure")
+
+    _install_write_spies(
+        monkeypatch, revert, paths, events, lock_file, execute_hook=fail_after_target_update,
+    )
+    with pytest.raises(RuntimeError, match="injected after-update failure"):
+        revert.main(["--yes"])
+    output = capsys.readouterr().out
+    assert [line for line in output.splitlines() if line.lstrip().startswith("{")] == []
+    assert not lock_file.exists()
+    assert not _write_lock_path(paths).exists()
+    assert _actual_rows(duckdb_store) == expected_rows
+    assert _project_backup_dirs() == backups_before
+    assert any(event[0] == "backup" and event[1] is True for event in events)
+    update_events = _events_with_sql(events, EXPECTED_UPDATE_NORM)
+    count_events = _events_with_sql(events, EXPECTED_COUNT_NORM)
+    assert len(update_events) == 1 and update_events[0][3] is True
+    assert len(count_events) == 1 and count_events[0][3] is True
+
+
+def test_write_transaction_zero_before_count_skips_update_after_gate(
+    monkeypatch: pytest.MonkeyPatch,
+    revert_env: DatabasePathSet,
+    duckdb_store: DuckDBStore,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    paths = revert_env
+    preview_rows = _rows_from_seed(SEED_ROWS)
+    preview_summary = _expected_summary(preview_rows)
+    rows_after_external_writer = _expected_rows_after(preview_rows)
+    external_summary = _expected_summary(rows_after_external_writer)
+    _seed_rows(duckdb_store, SEED_ROWS)
+    backups_before = _project_backup_dirs()
+    events: list[tuple[Any, ...]] = []
+    lock_file = _lock_path(paths)
+
+    def remove_targets_during_backup() -> None:
+        assert lock_file.exists(), "the script must hold the writer lock during backup"
+        # Injected non-cooperating write: a compliant writer would wait on exclusive_update.
+        other = DuckDBStore(paths=paths)
+        with other.write_connection() as conn:
+            conn.execute(revert.UPDATE_SQL)
+
+    _install_write_spies(
+        monkeypatch, revert, paths, events, lock_file, backup_hook=remove_targets_during_backup,
+    )
+    rc = revert.main(["--yes"])
+    output = capsys.readouterr().out
+    report, _lines = _parse_stdout(output)
+    assert rc == 0
+    assert report["mode"] == "write"
+    assert report["yes"] is True
+    assert report["preview_planned"] == 2
+    assert report["lock_gate_candidates"] == 2
+    assert report["locked_candidates"] == 0
+    assert report["before_count"] == 0
+    assert report["after_count"] == 0
+    assert report["written"] == 0
+    assert report["actual_written"] == 0
+    assert report["had_write"] is False
+    assert report["status"] == "no_candidates_at_write"
+    assert report["exposure_phase"] == "write_transaction"
+    assert report["schema_init_started"] is True
+    assert report["schema_init_ran"] is True
+    assert report["backup_started"] is True
+    assert report["backup_completed"] is True
+    assert report["exchange_summary_before"] == preview_summary
+    assert report["exchange_summary_at_lock"] == preview_summary
+    assert report["exchange_summary_after"] == external_summary
+    reason = str(report["reason"])
+    assert "lock candidate gate saw 2" in reason
+    assert "stock_meta backup completed" in reason
+    assert "target UPDATE was skipped" in reason
+    assert "this invocation wrote no stock_meta data rows" in reason
+    assert "literal UPDATE committed" not in reason
+    assert _actual_rows(duckdb_store) == rows_after_external_writer
+    assert _events_with_sql(events, EXPECTED_UPDATE_NORM) == []
+    count_events = _events_with_sql(events, EXPECTED_COUNT_NORM)
+    assert len(count_events) == 2 and all(event[3] is True for event in count_events)
+    assert any(event[0] == "backup" and event[1] is True for event in events)
+    assert not lock_file.exists()
+    assert not _write_lock_path(paths).exists()
+    assert _project_backup_dirs() == backups_before
+
+
+def test_backup_write_lock_error_reports_true_schema_backup_progress(
+    monkeypatch: pytest.MonkeyPatch,
+    revert_env: DatabasePathSet,
+    duckdb_store: DuckDBStore,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    paths = revert_env
+    expected_rows = _rows_from_seed(SEED_ROWS)
+    _seed_rows(duckdb_store, SEED_ROWS)
+    backups_before = _project_backup_dirs()
+    events: list[tuple[Any, ...]] = []
+    lock_file = _lock_path(paths)
+
+    def lock_error_during_backup() -> None:
+        raise DuckDBWriteLockError("injected write lock held")
+
+    _install_write_spies(
+        monkeypatch, revert, paths, events, lock_file, backup_hook=lock_error_during_backup,
+    )
+    rc = revert.main(["--yes"])
+    output = capsys.readouterr().out
+    report, _lines = _parse_stdout(output)
+    assert rc == 3
+    assert report["status"] == "aborted_locked"
+    assert report["exposure_phase"] == "lock_conflict"
+    assert report["had_write"] is False
+    assert report["written"] == 0
+    assert report["actual_written"] == 0
+    assert report["schema_init_started"] is True
+    assert report["schema_init_ran"] is True
+    assert report["backup_started"] is True
+    assert report["backup_completed"] is False
+    reason = str(report["reason"])
+    assert "another writer holds" in reason
+    assert "target stock_meta.circ_shares UPDATE did not run" in reason
+    assert "no target data rows were written" in reason
+    assert "schema_init_ran=true" in reason
+    assert "stock_meta backup did not complete" in reason
+    assert "nothing written" not in reason
+    assert _actual_rows(duckdb_store) == expected_rows
+    assert _events_with_sql(events, EXPECTED_UPDATE_NORM) == []
+    assert not lock_file.exists()
+    assert not _write_lock_path(paths).exists()
+    assert _project_backup_dirs() == backups_before
+
+def test_single_field_update_with_other_missing_fields_reports_exact_count(
+    monkeypatch: pytest.MonkeyPatch,
+    revert_env: DatabasePathSet,
+    duckdb_store: DuckDBStore,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    paths = revert_env
+    rows = (
+        ("610001", "单字段缺失A", "SSE", True, None, 100),
+        ("610002", "单字段缺失B", "SSE", True, 0, 200),
+        ("610003", "单字段缺失C", "SSE", True, None, None),
+        ("610004", "单字段缺失D", "SSE", True, None, 0),
+        ("610005", "单字段缺失E", "SZSE", True, None, 300),
+        ("610006", "单字段缺失F", "SSE", False, None, 400),
+    )
+    expected_before = _rows_from_seed(rows)
+    expected_candidates = _expected_candidates(expected_before)
+    assert expected_candidates == ["610001", "610002"]
+    expected_after = _expected_rows_after(expected_before)
+    expected_before_summary = _expected_summary(expected_before)
+    expected_after_summary = _expected_summary(expected_after)
+    # A global "rows still missing any field" heuristic would be unchanged here:
+    # candidate rows keep total_shares missing (NULL/0) after only circ_shares is cleared.
+    missing_any_sql = (
+        "SELECT COUNT(*) AS n FROM stock_meta WHERE exchange = 'SSE' "
+        "AND is_listed IS TRUE AND (total_shares IS NULL OR total_shares = 0 "
+        "OR circ_shares IS NULL OR circ_shares = 0)"
+    )
+    _seed_rows(duckdb_store, rows)
+    remaining_before = int(duckdb_store.read_query(missing_any_sql)[0]["n"])
+    backups_before = _project_backup_dirs()
+    events: list[tuple[Any, ...]] = []
+    lock_file = _lock_path(paths)
+    _install_write_spies(monkeypatch, revert, paths, events, lock_file)
+    rc = revert.main(["--yes"])
+    output = capsys.readouterr().out
+    report, _lines = _parse_stdout(output)
+    assert rc == 0
+    assert report["preview_planned"] == 2
+    assert report["candidate_codes"] == ["610001", "610002"]
+    assert report["lock_gate_candidates"] == 2
+    assert report["locked_candidates"] == 2
+    assert report["before_count"] == 2
+    assert report["after_count"] == 0
+    assert report["written"] == 2
+    assert report["actual_written"] == 2
+    assert report["had_write"] is True
+    assert report["status"] == "completed"
+    assert report["exchange_summary_before"] == expected_before_summary
+    assert report["exchange_summary_after"] == expected_after_summary
+    actual_rows = _actual_rows(duckdb_store)
+    assert actual_rows == expected_after
+    remaining_after = int(duckdb_store.read_query(missing_any_sql)[0]["n"])
+    assert remaining_before == remaining_after == 4
+    assert report["written"] == report["before_count"] - report["after_count"]
+    assert report["written"] != remaining_before - remaining_after
+    by_code = {row["stock_code"]: row for row in actual_rows}
+    assert by_code["610001"]["total_shares"] is None
+    assert by_code["610001"]["circ_shares"] is None
+    assert by_code["610002"]["total_shares"] == 0
+    assert by_code["610002"]["circ_shares"] is None
+    assert by_code["610005"]["circ_shares"] == 300
+    assert by_code["610006"]["circ_shares"] == 400
+    assert _lock_sequence_problems(events) == [], events
+    assert not lock_file.exists()
+    assert not _write_lock_path(paths).exists()
+    assert _project_backup_dirs() == backups_before
+
+
+def test_new_count_predicate_invariants_have_negative_counterexamples() -> None:
+    source = SCRIPT_PATH.read_text(encoding="utf-8")
+    assert _structural_problems(source) == []
+
+    def mutated(old: str, new: str) -> str:
+        assert old in source, old
+        result = source.replace(old, new, 1)
+        assert result != source
+        return result
+
+    cases = {
+        "update_literal_predicate_drift": mutated(
+            '                 AND circ_shares > 0"""',
+            '                 AND circ_shares >= 0"""',
+        ),
+        "count_predicate_drift": mutated(
+            'COUNT_SQL = "SELECT COUNT(*) AS n FROM stock_meta WHERE " + UPDATE_PREDICATE',
+            '''COUNT_SQL = "SELECT COUNT(*) AS n FROM stock_meta WHERE exchange = 'SZSE' AND is_listed IS TRUE AND circ_shares IS NOT NULL AND circ_shares > 0"''',
+        ),
+        "candidate_predicate_drift": _mutations()["default_candidate_source_mismatch"],
+        "written_from_plan_length": mutated(
+            "    actual_written = before_count - after_count",
+            '    actual_written = len(plan["candidates"])',
+        ),
+        "before_count_not_sql": mutated(
+            "                    before_count = int(conn.execute(COUNT_SQL).fetchone()[0])",
+            '                    before_count = len(plan["candidates"])',
+        ),
+        "gate_disabled": mutated(
+            "            if lock_gate_candidates == 0:",
+            "            if False:",
+        ),
+    }
+    for name, candidate in cases.items():
+        assert _structural_problems(candidate), f"{name} must fail the structural contract"
+
 
 
 def test_mutation_catalog_matches_declared_groups() -> None:
