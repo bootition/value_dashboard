@@ -2796,6 +2796,17 @@ def _provenance_root_name(expr: ast.expr) -> ast.Name | None:
     return node if isinstance(node, ast.Name) else None
 
 
+def _dict_iter_key_sources(node: ast.Dict) -> list[ast.expr] | None:
+    """dict 字面量 for 迭代实际产出的 key 表达式。
+
+    ``**mapping`` 展开在 AST 中以 ``key=None`` 表示；其 key 集合无法按字面量
+    有界枚举，返回 None 交由调用方 fail close，不能沿用 value 或忽略该分支。
+    """
+    if any(key is None for key in node.keys):
+        return None
+    return [key for key in node.keys if key is not None]
+
+
 def _provenance_for_iter_plain(
     ctx: _ProvenanceContext,
     iterable: ast.expr,
@@ -2814,9 +2825,9 @@ def _provenance_for_iter_plain(
             for item in iterable.elts
         )
     if isinstance(iterable, ast.Dict):
-        return all(
-            value is not None and _provenance_plain(value, ctx, env, depth + 1)
-            for value in iterable.values
+        keys = _dict_iter_key_sources(iterable)
+        return keys is not None and all(
+            _provenance_plain(key, ctx, env, depth + 1) for key in keys
         )
     if isinstance(iterable, ast.Name):
         return _provenance_plain(iterable, ctx, env, depth + 1)
@@ -3130,7 +3141,8 @@ def _provenance_sets(scope: _Scope) -> tuple[_ProvenanceContext, set[str], set[s
                 if isinstance(iterable, (ast.List, ast.Tuple, ast.Set)):
                     source_items = list(iterable.elts)
                 elif isinstance(iterable, ast.Dict):
-                    source_items = [value for value in iterable.values if value is not None]
+                    dict_keys = _dict_iter_key_sources(iterable)
+                    source_items = list(dict_keys) if dict_keys is not None else []
                 for item in source_items:
                     if not _provenance_identity(item, ctx):
                         continue
@@ -3163,7 +3175,8 @@ def _provenance_sets(scope: _Scope) -> tuple[_ProvenanceContext, set[str], set[s
                 if isinstance(iterable, (ast.List, ast.Tuple, ast.Set)):
                     source_items = list(iterable.elts)
                 elif isinstance(iterable, ast.Dict):
-                    source_items = [value for value in iterable.values if value is not None]
+                    dict_keys = _dict_iter_key_sources(iterable)
+                    source_items = list(dict_keys) if dict_keys is not None else []
                 if source_items and all(_provenance_plain(item, ctx) for item in source_items):
                     for target in ast.walk(node.target):
                         if isinstance(target, ast.Name) and target.id not in ctx.plain_paths:
@@ -11033,10 +11046,8 @@ class _LocalObjectFacts:
                 for item in iterable.elts
             )
         if isinstance(iterable, ast.Dict):
-            return all(
-                value is not None and self._plain(value, None)
-                for value in iterable.values
-            )
+            keys = _dict_iter_key_sources(iterable)
+            return keys is not None and all(self._plain(key, None) for key in keys)
         if isinstance(iterable, ast.Name):
             return self._plain(iterable, None)
         if isinstance(iterable, ast.Call):
@@ -11060,7 +11071,10 @@ class _LocalObjectFacts:
         if isinstance(iterable, (ast.List, ast.Tuple, ast.Set)):
             items = list(iterable.elts)
         elif isinstance(iterable, ast.Dict):
-            items = [value for value in iterable.values if value is not None]
+            dict_keys = _dict_iter_key_sources(iterable)
+            if dict_keys is None:
+                return []
+            items = list(dict_keys)
         else:
             return []
         if not items or any(isinstance(item, ast.Starred) for item in items):
@@ -11581,7 +11595,10 @@ class _LocalObjectFacts:
         if isinstance(iterable, (ast.List, ast.Tuple, ast.Set)):
             items = [item for item in iterable.elts if not isinstance(item, ast.Starred)]
         elif isinstance(iterable, ast.Dict):
-            items = [value for value in iterable.values if value is not None]
+            dict_keys = _dict_iter_key_sources(iterable)
+            if dict_keys is None:
+                return _LocalObjectFacts._unpack_write_pairs(target, None)
+            items = list(dict_keys)
         if not items:
             return _LocalObjectFacts._unpack_write_pairs(target, None)
         pairs: list[tuple[ast.expr, ast.expr | None]] = []

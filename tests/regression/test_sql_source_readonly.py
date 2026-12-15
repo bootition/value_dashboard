@@ -12831,3 +12831,344 @@ def test_task172_recursive_target_and_writable_field_controls_stay_proven(
             project, evil, source, "task172_ctrl", tmp_path, label,
             expect_project=True,
         )
+
+
+# --------------------------------------------------------------------------- #
+# 26. task-173 回修：字面 dict 的 for 迭代绑定 keys（不是 values）
+# --------------------------------------------------------------------------- #
+def _task173_package(tmp_path: Path) -> tuple[Path, Path, Path]:
+    """所有 fixture 都建在 pytest 专属 tmp_path 下；先断言不落到 repo/正式树。"""
+    project, evil, driver = _task171_package(tmp_path)
+    work = tmp_path.resolve()
+    assert project.resolve().is_relative_to(work), project
+    assert evil.resolve().is_relative_to(work), evil
+    assert project.resolve() == (tmp_path / "project").resolve(), project
+    assert project.resolve() != PROJECT_ROOT.resolve(), project
+    assert work != PROJECT_ROOT.resolve(), work
+    assert (project / "app" / "core" / "storage" / "schema.py").resolve() != (
+        PROJECT_ROOT / "app" / "core" / "storage" / "schema.py"
+    ).resolve()
+    return project, evil, driver
+
+
+def test_task173_for_iter_plain_binds_dict_keys_not_values() -> None:
+    """三处 Dict 迭代证明/源路径统一取 keys：plain key 为 plain，identity key、
+    **mapping 展开（key=None）与非 plain value 语义分别判定；此测试只 parse AST，
+    不 exec 任何含 __builtins__/identity 的源。"""
+    cases = {
+        "plain_scalar": ("for x in {1: 2}:\n    pass\n", True),
+        "plain_key_identity_value": ("for x in {1: pathlib.Path}:\n    pass\n", True),
+        "identity_key_plain_value": ("for x in {pathlib.Path: 1}:\n    pass\n", False),
+        "module_key": ("for x in {pathlib: 1}:\n    pass\n", False),
+        "nested_plain_tuple_key": (
+            "for (a, (b, c)) in {(1, (2, 3)): 4}:\n    pass\n",
+            True,
+        ),
+        "nested_identity_tuple_key": (
+            "for (a, (b, c)) in {(1, (pathlib.Path, 2)): 3}:\n    pass\n",
+            False,
+        ),
+        "mapping_expansion": ("for x in {**mapping}:\n    pass\n", False),
+        "mixed_mapping_expansion": ("for x in {1: 2, **mapping}:\n    pass\n", False),
+        "duplicate_identity_key": (
+            "for x in {pathlib.Path: 1, pathlib.Path: 2}:\n    pass\n",
+            False,
+        ),
+        "unknown_key_call": (
+            "for x in {1: 2, make(): 3}:\n    pass\n",
+            False,
+        ),
+    }
+    for label, (source, expected) in cases.items():
+        tree = _parse(source, "dict_iter_keys_probe.py")
+        scope = ro_ast._Scope.build(tree, "dict_iter_keys_probe.py")
+        node = next(item for item in ast.walk(tree) if isinstance(item, ast.For))
+        local = _task171_local_facts(scope)
+        assert local._for_iter_plain(node) is expected, label
+        assert (
+            ro_ast._provenance_for_iter_plain(
+                ro_ast._provenance_context(scope), node.iter, None, 0
+            )
+            is expected
+        ), label
+
+    def for_node(lines: list[str]) -> ast.For:
+        tree = _parse("\n".join(lines) + "\n", "dict_iter_sources_probe.py")
+        return next(item for item in ast.walk(tree) if isinstance(item, ast.For))
+
+    def pairs(lines: list[str]) -> list[tuple[str, str]]:
+        return [
+            (name, ast.unparse(source))
+            for name, source in ro_ast._LocalObjectFacts._literal_for_sources(
+                for_node(lines)
+            )
+        ]
+
+    assert pairs(
+        ["for (a, (b, c)) in {(1, (2, 3)): 4}:", "    pass"]
+    ) == [("a", "1"), ("b", "2"), ("c", "3")]
+    assert pairs(
+        ["for [a, b] in {(1, 2): 3}:", "    pass"]
+    ) == [("a", "1"), ("b", "2")]
+    assert pairs(
+        ["for x in {1: 2, 1: 3}:", "    pass"]
+    ) == [("x", "1"), ("x", "1")]
+    assert pairs(
+        ["for (a, b) in {(pathlib.Path, 2): 3, (1, 4): 5}:", "    pass"]
+    ) == [("a", "pathlib.Path"), ("b", "2"), ("a", "1"), ("b", "4")]
+    assert pairs(["for x in {**mapping}:", "    pass"]) == []
+    assert pairs(["for x in {1: 2, **mapping}:", "    pass"]) == []
+
+
+def test_task173_dict_iteration_keys_attacks_are_unsupported_and_live(
+    tmp_path: Path,
+) -> None:
+    """review-173 REJECT 主证：for 迭代 dict 实际绑定 keys。identity key 经 for
+    成为 receiver 后，comp target 写 pathlib.Path.resolve / module Path.resolve /
+    nested target / 普通 for / alias / **identity mapping / unknown key call /
+    重复 key / nested tuple key 均须 Unsupported；同一源在 module-form 与普通 -I
+    child 真实写 evil_written（normal-for 形态 facts=0 由 caller preflight 先拒，
+    不冒充 facts=5；但形状仍 live）。"""
+    project, evil, _driver = _task173_package(tmp_path)
+    evil_expr = "[" + _TASK171_EVIL + "]"
+    attacks: dict[str, tuple[list[str], int]] = {
+        "DICTKEY_COMP_CLASS": (
+            [
+                "for x in {pathlib.Path: 1}:",
+                "    pass",
+                "[None for x.resolve in " + evil_expr + "]",
+            ],
+            5,
+        ),
+        "DICTKEY_COMP_LOCAL_PATH": (
+            [
+                "for x in {Path: 1}:",
+                "    pass",
+                "[None for x.resolve in " + evil_expr + "]",
+            ],
+            5,
+        ),
+        "DICTKEY_COMP_MODULE": (
+            [
+                "for x in {pathlib: 1}:",
+                "    pass",
+                "[None for x.Path.resolve in " + evil_expr + "]",
+            ],
+            5,
+        ),
+        "DICTKEY_COMP_ALIAS_IMPORT": (
+            [
+                "from pathlib import Path as P",
+                "for x in {P: 1}:",
+                "    pass",
+                "[None for x.resolve in " + evil_expr + "]",
+            ],
+            5,
+        ),
+        "DICTKEY_COMP_ALIAS_LOCAL": (
+            [
+                "P = pathlib.Path",
+                "for x in {P: 1}:",
+                "    pass",
+                "[None for x.resolve in " + evil_expr + "]",
+            ],
+            5,
+        ),
+        "DICTKEY_COMP_NESTED": (
+            [
+                "for x in {pathlib.Path: 1}:",
+                "    pass",
+                "[None for (a, (x.resolve, b)) in [(1, ("
+                + _TASK171_EVIL
+                + ", 2))]]",
+            ],
+            5,
+        ),
+        "DICTKEY_IDENTITY_MAPPING": (
+            [
+                "mapping = {pathlib.Path: 1}",
+                "for x in {**mapping}:",
+                "    pass",
+                "[None for x.resolve in " + evil_expr + "]",
+            ],
+            5,
+        ),
+        "DICTKEY_UNKNOWN_MAPPING": (
+            [
+                "def get_mapping():",
+                "    return {pathlib.Path: 1}",
+                "for x in {**get_mapping()}:",
+                "    pass",
+                "[None for x.resolve in " + evil_expr + "]",
+            ],
+            5,
+        ),
+        "DICTKEY_UNKNOWN_KEY_CALL": (
+            [
+                "def make():",
+                "    return pathlib.Path",
+                "for x in {1: 2, make(): 3}:",
+                "    pass",
+                "[None for x.resolve in " + evil_expr + "]",
+            ],
+            5,
+        ),
+        "DICTKEY_DUP_KEY": (
+            [
+                "for x in {pathlib.Path: 1, pathlib.Path: 2}:",
+                "    pass",
+                "[None for x.resolve in " + evil_expr + "]",
+            ],
+            5,
+        ),
+        "DICTKEY_NESTED_TUPLE_KEY": (
+            [
+                "for (a, (b, c)) in {(1, (pathlib.Path, 2)): 3}:",
+                "    pass",
+                "[None for b.resolve in " + evil_expr + "]",
+            ],
+            5,
+        ),
+        "DICTKEY_FOR_ATTR_TARGET": (
+            [
+                "for x in {pathlib.Path: 1}:",
+                "    pass",
+                "for x.resolve in " + evil_expr + ":",
+                "    pass",
+            ],
+            0,
+        ),
+    }
+    for label, (lines, facts) in attacks.items():
+        source = _task170_source(lines)
+        (project / "scripts" / "rebuild_probe.py").write_text(source, encoding="utf-8")
+        proof = _schema_proof(project, source)
+        scope = _task167_scope(source)
+        if facts:
+            _assert_imported_member_unsupported(proof)
+            assert len(proof.bindings) == facts, (label, len(proof.bindings))
+        else:
+            assert proof.status == "unsupported", (label, proof.rejections[:5])
+            assert not proof.bindings, label
+            assert any("Path" in item for item in proof.rejections), (
+                label,
+                proof.rejections[:5],
+            )
+        local = _task171_local_facts(scope)
+        stores = _task171_comp_stores(scope)
+        assert all(
+            local.comp_target_receiver_authorized(store, store) is False
+            for store in stores
+        ), (label, [ast.unparse(store) for store in stores])
+        _task172_assert_live_and_bytes(
+            project,
+            evil,
+            source,
+            "task173_dict",
+            tmp_path,
+            label,
+            expect_project=False,
+        )
+
+
+def test_task173_dict_key_plain_controls_and_runtime_limit_stay_bounded(
+    tmp_path: Path,
+) -> None:
+    """keys 修复不能全禁 dict/普通 for；plain key/value 与 nested tuple 解构保持
+    proven/project 四表。plain key 上写 attr 在运行时是 AttributeError（非 live），
+    只授权但不得写 evil、不得伪称 project；{1: pathlib.Path} 的 value 不参与迭代。"""
+    project, evil, _driver = _task173_package(tmp_path)
+    controls: dict[str, list[str]] = {
+        "P_int_key_loop": [
+            "total = 0",
+            "for x in {1: 2}:",
+            "    total += x",
+            "assert total == 1",
+        ],
+        "P_str_key_loop": [
+            "seen = []",
+            "for k in {'a': 'b'}:",
+            "    seen.append(k)",
+            "assert seen == ['a']",
+        ],
+        "P_nested_tuple_key_loop": [
+            "total = 0",
+            "for (a, (b, c)) in {(1, (2, 3)): 4}:",
+            "    total += a + b + c",
+            "assert total == 6",
+        ],
+        "P_plain_dict_for_then_list": [
+            "keys = []",
+            "for x in {'a': 1}:",
+            "    keys.append(x)",
+            "for y in keys:",
+            "    assert y == 'a'",
+        ],
+    }
+    for label, lines in controls.items():
+        source = _task170_source(lines)
+        (project / "scripts" / "rebuild_probe.py").write_text(source, encoding="utf-8")
+        proof = _schema_proof(project, source)
+        assert proof.status == STATUS_PROVEN, (label, proof.rejections[:5])
+        assert len(proof.bindings) == 5, label
+        _task172_assert_live_and_bytes(
+            project,
+            evil,
+            source,
+            "task173_ctrl",
+            tmp_path,
+            label,
+            expect_project=True,
+        )
+
+    nonlive: dict[str, list[str]] = {
+        "N_plain_int_key_attr": [
+            "for x in {1: 2}:",
+            "    pass",
+            "[None for x.resolve in [" + _TASK171_EVIL + "]]",
+        ],
+        "N_plain_key_imported_value": [
+            "for x in {1: pathlib.Path}:",
+            "    pass",
+            "[None for x.resolve in [" + _TASK171_EVIL + "]]",
+        ],
+        "N_nested_plain_tuple_attr": [
+            "for (a, (b, c)) in {(1, (2, 3)): 4}:",
+            "    pass",
+            "[None for b.real in [" + _TASK171_EVIL + "]]",
+        ],
+    }
+    for label, lines in nonlive.items():
+        source = _task170_source(lines)
+        (project / "scripts" / "rebuild_probe.py").write_text(source, encoding="utf-8")
+        proof = _schema_proof(project, source)
+        assert proof.status == STATUS_PROVEN, (label, proof.rejections[:5])
+        assert len(proof.bindings) == 5, label
+        scope = _task167_scope(source)
+        local = _task171_local_facts(scope)
+        stores = _task171_comp_stores(scope)
+        assert all(
+            local.comp_target_receiver_authorized(store, store) is True
+            for store in stores
+        ), (label, [ast.unparse(store) for store in stores])
+        mod = _task171_module_child(
+            project, source, tmp_path / f"task173_nonlive_mod_{label}.duckdb"
+        )
+        assert (project / "scripts" / "rebuild_probe.py").read_text(
+            encoding="utf-8"
+        ) == source, label
+        ordinary = _task171_ordinary_child(
+            project, source, tmp_path / f"task173_nonlive_ord_{label}.duckdb"
+        )
+        assert (project / "scripts" / "rebuild_probe.py").read_text(
+            encoding="utf-8"
+        ).startswith(source), label
+        for tag, result in (("module", mod), ("ordinary", ordinary)):
+            assert result["returncode"] != 0, (label, tag, result)
+            assert result["tables"] is None, (label, tag, result)
+            assert "AttributeError" in str(result.get("stderr", "")), (
+                label,
+                tag,
+                result.get("stderr"),
+            )
+            assert "evil_written" not in str(result), (label, tag, result)
