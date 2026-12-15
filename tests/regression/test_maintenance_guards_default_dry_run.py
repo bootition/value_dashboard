@@ -33,6 +33,7 @@ if str(PROJECT_ROOT) not in sys.path:
 from app.core.storage import duckdb_store as duckdb_store_module  # noqa: E402
 from app.core.storage.duckdb_store import DuckDBStore  # noqa: E402
 from app.core.storage.path_policy import DatabasePathSet, VdEnv, canonicalize_path  # noqa: E402
+from scripts import _maintenance_safety  # noqa: E402
 from scripts import rebuild_share_capital as rebuild  # noqa: E402
 from scripts import repair_sse_circ_from_tencent as repair  # noqa: E402
 from scripts.verify_no_dangerous_maintenance import scan_script  # noqa: E402
@@ -130,6 +131,52 @@ def _lock_path(paths: DatabasePathSet) -> Path:
     return paths.duckdb_path.parent / ".value-dashboard.update.lock"
 
 
+def _read_backup_parquet(
+    store: DuckDBStore, path: Path, columns: str, order: str,
+) -> list[dict[str, Any]]:
+    quoted = path.as_posix().replace("'", "''")
+    return store.read_query(
+        f"SELECT {columns} FROM read_parquet('{quoted}') ORDER BY {order}"
+    )
+
+
+@pytest.fixture
+def isolated_backup_project(
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path,
+    database_paths: DatabasePathSet,
+) -> Path:
+    """Redirect only backup_tables' output root; DB paths and locks stay temp.
+
+    Every database/run root is asserted outside the repository BEFORE
+    ``_maintenance_safety.PROJECT_ROOT`` is redirected.  That global only picks
+    the backup destination; the real temp database and the real canonical
+    writer lock are untouched.
+    """
+    official_root = canonicalize_path(PROJECT_ROOT)
+    for candidate in (
+        database_paths.duckdb_path,
+        database_paths.sqlite_path,
+        database_paths.run_root,
+    ):
+        resolved = canonicalize_path(candidate)
+        assert resolved != official_root and official_root not in resolved.parents, (
+            f"database path escaped the isolated temp root: {resolved}"
+        )
+    _assert_isolated_temp(database_paths)
+    assert canonicalize_path(_maintenance_safety.PROJECT_ROOT) == official_root, (
+        "backup PROJECT_ROOT was already redirected before this fixture ran"
+    )
+    project = tmp_path / "backup-project-root"
+    project.mkdir(parents=True, exist_ok=True)
+    resolved_project = canonicalize_path(project)
+    assert resolved_project != official_root and official_root not in resolved_project.parents, (
+        f"backup project root must not be the repository: {resolved_project}"
+    )
+    monkeypatch.setattr(_maintenance_safety, "PROJECT_ROOT", project)
+    return project
+
+
 def _block_external_sources(monkeypatch: pytest.MonkeyPatch, module: Any) -> None:
     """Force any accidental real network/akshare access to fail loudly."""
 
@@ -205,8 +252,9 @@ def _repair_no_write(monkeypatch: pytest.MonkeyPatch) -> None:
     )
 
     def _forbidden(*args: Any, **kwargs: Any) -> Any:
-        raise AssertionError("schema init / writer lock must not run in default dry-run")
+        raise AssertionError("schema init / backup / writer lock must not run in default dry-run")
 
+    monkeypatch.setattr(repair, "backup_tables", _forbidden)
     monkeypatch.setattr(repair, "init_duckdb_schema", _forbidden)
     monkeypatch.setattr(repair, "exclusive_update", _forbidden)
 
@@ -276,8 +324,9 @@ def _rebuild_no_write(monkeypatch: pytest.MonkeyPatch) -> None:
     )
 
     def _forbidden(*args: Any, **kwargs: Any) -> Any:
-        raise AssertionError("schema init / writer lock must not run in default dry-run")
+        raise AssertionError("schema init / backup / writer lock must not run in default dry-run")
 
+    monkeypatch.setattr(rebuild, "backup_tables", _forbidden)
     monkeypatch.setattr(rebuild, "init_duckdb_schema", _forbidden)
     monkeypatch.setattr(rebuild, "exclusive_update", _forbidden)
 
@@ -404,6 +453,7 @@ def test_repair_default_dry_run_is_readonly_and_uses_real_readonly_connection(
     assert report["candidates"] == 2
     assert report["planned"] == 2
     assert report["written"] == 0
+    assert report["backup"] == {"executed": False}
     assert report["remaining_null_circ_before"] == 2
     assert report["status"] == "dry_run_ready"
     assert "no schema init" in report["reason"]
@@ -436,6 +486,7 @@ def test_repair_yes_false_plan_reports_only_source_derived_values(
     assert report["mode"] == "dry-run"
     assert report["planned"] == report["candidates"] == 2
     assert report["written"] == 0
+    assert report["backup"] == {"executed": False}
     assert report["status"] == "dry_run_ready"
     assert report["batch_failures"] == []
     assert report["reason"]
@@ -446,6 +497,7 @@ def test_repair_explicit_yes_confirms_locks_inits_schema_and_uses_original_sql_s
     database_paths: DatabasePathSet,
     duckdb_store: DuckDBStore,
     repair_env: DatabasePathSet,
+    isolated_backup_project: Path,
     capsys: pytest.CaptureFixture[str],
 ) -> None:
     _seed_repair_rows(duckdb_store)
@@ -455,7 +507,9 @@ def test_repair_explicit_yes_confirms_locks_inits_schema_and_uses_original_sql_s
     real_confirm = repair.confirm_destructive
     real_lock = repair.exclusive_update
     real_init = repair.init_duckdb_schema
+    real_backup = repair.backup_tables
     real_store = repair.DuckDBStore
+    backup_project = isolated_backup_project
 
     def confirm_spy(yes: bool) -> bool:
         events.append(("confirm", yes))
@@ -474,6 +528,12 @@ def test_repair_explicit_yes_confirms_locks_inits_schema_and_uses_original_sql_s
         events.append(("init_schema", lock_file.exists()))
         real_init(duck)
 
+    def backup_spy(duck: Any, tables: list[str], tag: str) -> Path:
+        events.append(("backup", lock_file.exists(), list(tables), tag))
+        result = real_backup(duck, tables, tag)
+        events.append(("backup_done", lock_file.exists(), result))
+        return result
+
     def store_factory(*, paths: DatabasePathSet) -> _RecordingStore:
         assert paths.duckdb_path == database_paths.duckdb_path
         return _RecordingStore(real_store(paths=paths), events, lock_file)
@@ -481,14 +541,41 @@ def test_repair_explicit_yes_confirms_locks_inits_schema_and_uses_original_sql_s
     monkeypatch.setattr(repair, "confirm_destructive", confirm_spy)
     monkeypatch.setattr(repair, "exclusive_update", lock_spy)
     monkeypatch.setattr(repair, "init_duckdb_schema", init_spy)
+    monkeypatch.setattr(repair, "backup_tables", backup_spy)
     monkeypatch.setattr(repair, "DuckDBStore", store_factory)
     rc = repair.main(["--yes"])
-    report = _quote_json(capsys.readouterr().out)
+    output = capsys.readouterr().out
+    report = _quote_json(output)
     assert rc == 0
     assert report["mode"] == "write" and report["yes"] is True
     assert report["planned"] == 2 and report["written"] == 2
     assert report["status"] == "completed"
     assert report["remaining_null_circ"] == 0
+    assert report["backup"]["executed"] is True
+    assert report["backup"]["tables"] == ["stock_meta"]
+    assert report["backup"]["tag"] == "repair-sse-circ"
+    assert "[BACKUP] 受影响表已自动备份到:" in output
+    assert report["backup"]["directory"] in output
+    backup_events = [event for event in events if event[0] == "backup"]
+    assert len(backup_events) == 1, events
+    assert backup_events[0][1:] == (True, ["stock_meta"], "repair-sse-circ")
+    backup_done_events = [event for event in events if event[0] == "backup_done"]
+    assert len(backup_done_events) == 1 and backup_done_events[0][1] is True
+    backup_dir = canonicalize_path(Path(report["backup"]["directory"]))
+    assert backup_dir == canonicalize_path(Path(backup_done_events[0][2]))
+    assert backup_dir.parent == canonicalize_path(backup_project / ".planning")
+    assert canonicalize_path(backup_project) in backup_dir.parents
+    repo_root = canonicalize_path(PROJECT_ROOT)
+    assert backup_dir != repo_root and repo_root not in backup_dir.parents
+    backup_parquet = backup_dir / "stock_meta.parquet"
+    assert backup_parquet.is_file()
+    assert _read_backup_parquet(
+        duckdb_store, backup_parquet, "stock_code, total_shares, circ_shares", "stock_code",
+    ) == [
+        {"stock_code": "000001", "total_shares": 100, "circ_shares": None},
+        {"stock_code": "600001", "total_shares": 900000000, "circ_shares": None},
+        {"stock_code": "600002", "total_shares": 0, "circ_shares": 0},
+    ]
     assert not lock_file.exists()
     update_events = [
         event for event in events
@@ -505,8 +592,13 @@ def test_repair_explicit_yes_confirms_locks_inits_schema_and_uses_original_sql_s
     event_names = [event[0] for event in events]
     assert event_names.index("confirm") < event_names.index("lock_enter")
     init_index = event_names.index("init_schema")
+    backup_index = event_names.index("backup")
+    backup_done_index = event_names.index("backup_done")
     assert event_names.index("lock_held") < init_index < event_names.index("transaction_enter", init_index)
+    assert init_index < backup_index < backup_done_index
+    assert backup_done_index < event_names.index("transaction_enter", backup_index)
     assert events[init_index][1] is True
+    assert events[backup_index][1] is True
     assert event_names.index("lock_exit") > max(
         index for index, name in enumerate(event_names) if name in {"execute", "executemany"}
     )
@@ -536,6 +628,7 @@ def test_repair_confirmation_gate_failure_fails_closed(
     assert rc == 2
     assert report["status"] == "aborted_unconfirmed"
     assert report["written"] == 0
+    assert report["backup"] == {"executed": False}
     assert "not confirmed" in report["reason"]
     assert not _lock_path(database_paths).exists()
     assert duckdb_store.read_query("SELECT COUNT(*) AS n FROM stock_meta WHERE circ_shares IS NULL")[0]["n"] == 2
@@ -557,6 +650,7 @@ def test_repair_fetch_failure_reports_incomplete_and_writes_nothing(
         assert rc == 1
         assert report["status"] == "incomplete_fetch"
         assert report["written"] == 0
+        assert report["backup"] == {"executed": False}
         assert report["failed_batches"] == 1
         assert "nothing written" in report["reason"]
         assert not _lock_path(database_paths).exists()
@@ -589,6 +683,7 @@ def test_repair_lock_absence_fails_closed(
     assert rc == 3
     assert report["status"] == "aborted_locked"
     assert report["written"] == 0
+    assert report["backup"] == {"executed": False}
     assert "another writer holds" in report["reason"]
     assert duckdb_store.read_query("SELECT COUNT(*) AS n FROM stock_meta WHERE circ_shares IS NULL")[0]["n"] == 2
 
@@ -642,6 +737,7 @@ def test_rebuild_default_dry_run_plans_without_database_writes(
     assert report["universe"] == 2
     assert report["planned"] == 2
     assert report["written"] == 0
+    assert report["backup"] == {"executed": False}
     assert report["status"] == "dry_run"
     assert report["fetch_failures"] == 0
     assert report["skipped"] == {}
@@ -680,6 +776,7 @@ def test_rebuild_confirmation_gate_failure_fails_closed(
     assert report["status"] == "aborted_unconfirmed"
     assert report["mode"] == "write" and report["yes"] is True
     assert report["planned"] == 1 and report["written"] == 0
+    assert report["backup"] == {"executed": False}
     assert "not confirmed" in report["reason"]
     assert not _lock_path(database_paths).exists()
     assert duckdb_store.read_query("SELECT COUNT(*) AS n FROM stock_meta WHERE total_shares IS NULL")[0]["n"] == 1
@@ -690,6 +787,8 @@ def test_rebuild_explicit_yes_confirms_locks_inits_schema_and_publishes_lineage(
     database_paths: DatabasePathSet,
     duckdb_store: DuckDBStore,
     tmp_path: Path,
+    isolated_backup_project: Path,
+    capsys: pytest.CaptureFixture[str],
 ) -> None:
     _setup_rebuild_env(monkeypatch, database_paths)
     _seed_rebuild_rows(duckdb_store, [
@@ -702,7 +801,9 @@ def test_rebuild_explicit_yes_confirms_locks_inits_schema_and_publishes_lineage(
     real_confirm = rebuild.confirm_destructive
     real_lock = rebuild.exclusive_update
     real_init = rebuild.init_duckdb_schema
+    real_backup = rebuild.backup_tables
     real_store = rebuild.DuckDBStore
+    backup_project = isolated_backup_project
 
     def confirm_spy(yes: bool) -> bool:
         events.append(("confirm", yes))
@@ -721,6 +822,12 @@ def test_rebuild_explicit_yes_confirms_locks_inits_schema_and_publishes_lineage(
         events.append(("init_schema", lock_file.exists()))
         real_init(duck)
 
+    def backup_spy(duck: Any, tables: list[str], tag: str) -> Path:
+        events.append(("backup", lock_file.exists(), list(tables), tag))
+        result = real_backup(duck, tables, tag)
+        events.append(("backup_done", lock_file.exists(), result))
+        return result
+
     def store_factory(*, paths: DatabasePathSet) -> _RecordingStore:
         assert paths.duckdb_path == database_paths.duckdb_path
         return _RecordingStore(real_store(paths=paths), events, lock_file)
@@ -728,9 +835,11 @@ def test_rebuild_explicit_yes_confirms_locks_inits_schema_and_publishes_lineage(
     monkeypatch.setattr(rebuild, "confirm_destructive", confirm_spy)
     monkeypatch.setattr(rebuild, "exclusive_update", lock_spy)
     monkeypatch.setattr(rebuild, "init_duckdb_schema", init_spy)
+    monkeypatch.setattr(rebuild, "backup_tables", backup_spy)
     monkeypatch.setattr(rebuild, "DuckDBStore", store_factory)
     evidence = tmp_path / "evidence-write.json"
     rc = rebuild.main(["--yes", "--evidence", str(evidence)])
+    output = capsys.readouterr().out
     report = json.loads(evidence.read_text(encoding="utf-8"))
     assert rc == 0
     assert tencent_calls == [("000001", "600001")]
@@ -738,6 +847,30 @@ def test_rebuild_explicit_yes_confirms_locks_inits_schema_and_publishes_lineage(
     assert report["planned"] == 2 and report["written"] == 2
     assert report["status"] == "completed"
     assert report["fetch_failures"] == 0
+    assert report["backup"]["executed"] is True
+    assert report["backup"]["tables"] == ["stock_meta"]
+    assert report["backup"]["tag"] == "rebuild-share-capital"
+    assert "[BACKUP] 受影响表已自动备份到:" in output
+    assert report["backup"]["directory"] in output
+    backup_events = [event for event in events if event[0] == "backup"]
+    assert len(backup_events) == 1, events
+    assert backup_events[0][1:] == (True, ["stock_meta"], "rebuild-share-capital")
+    backup_done_events = [event for event in events if event[0] == "backup_done"]
+    assert len(backup_done_events) == 1 and backup_done_events[0][1] is True
+    backup_dir = canonicalize_path(Path(report["backup"]["directory"]))
+    assert backup_dir == canonicalize_path(Path(backup_done_events[0][2]))
+    assert backup_dir.parent == canonicalize_path(backup_project / ".planning")
+    assert canonicalize_path(backup_project) in backup_dir.parents
+    repo_root = canonicalize_path(PROJECT_ROOT)
+    assert backup_dir != repo_root and repo_root not in backup_dir.parents
+    backup_parquet = backup_dir / "stock_meta.parquet"
+    assert backup_parquet.is_file()
+    assert _read_backup_parquet(
+        duckdb_store, backup_parquet, "stock_code, total_shares, circ_shares", "stock_code",
+    ) == [
+        {"stock_code": "000001", "total_shares": None, "circ_shares": None},
+        {"stock_code": "600001", "total_shares": None, "circ_shares": None},
+    ]
     assert report["per_exchange"] == {
         "SZSE": {"planned": 1, "written": 1},
         "SSE": {"planned": 1, "written": 1},
@@ -749,8 +882,12 @@ def test_rebuild_explicit_yes_confirms_locks_inits_schema_and_publishes_lineage(
     event_names = [event[0] for event in events]
     assert event_names.index("confirm") < event_names.index("lock_enter")
     init_index = event_names.index("init_schema")
-    assert event_names.index("lock_held") < init_index
+    backup_index = event_names.index("backup")
+    backup_done_index = event_names.index("backup_done")
+    assert event_names.index("lock_held") < init_index < backup_index
+    assert backup_index < backup_done_index < event_names.index("transaction_enter", backup_index)
     assert events[init_index][1] is True
+    assert events[backup_index][1] is True
     target_events = [
         event for event in events
         if event[0] in {"execute", "executemany"}
@@ -830,6 +967,7 @@ def test_rebuild_no_validated_rows_reports_truthful_error_path(
     assert rc == 1
     assert report["mode"] == "dry_run" and report["yes"] is False
     assert report["planned"] == 0 and report["written"] == 0
+    assert report["backup"] == {"executed": False}
     assert report["status"] == "no_validated_rows"
     assert "no validated rows; nothing written" in report["error"]
     assert str(database_paths.duckdb_path) in report["error"]
@@ -857,6 +995,7 @@ def test_rebuild_official_source_failure_aborts_without_publication(
     assert rc == 1
     assert report["mode"] == "write" and report["yes"] is True
     assert report["planned"] == 0 and report["written"] == 0
+    assert report["backup"] == {"executed": False}
     assert report["status"] == "aborted_source_fetch"
     assert "exchange official list fetch failed" in report["error"]
     assert "szse list unavailable" in report["error"]
@@ -891,6 +1030,7 @@ def test_rebuild_lock_absence_fails_closed(
     assert rc == 4
     assert report["status"] == "aborted_locked"
     assert report["written"] == 0
+    assert report["backup"] == {"executed": False}
     assert "another writer holds" in report["reason"]
     assert duckdb_store.read_query("SELECT COUNT(*) AS n FROM stock_meta WHERE total_shares IS NULL")[0]["n"] == 1
 
