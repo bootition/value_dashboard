@@ -78,6 +78,18 @@ ZERO_ROWS: tuple[tuple[str, str, str, bool, int | None, int | None], ...] = (
     ("000001", "深交所样本", "SZSE", True, 600_000_000, 500_000_000),
 )
 
+# Scenario with stock_meta.is_listed NULL rows: canonical schema init normalizes
+# NULL -> TRUE, while the target stock_meta.circ_shares predicate stays 0.
+S7_ROWS: tuple[tuple[str, str, str, bool | None, int | None, int | None], ...] = (
+    ("600001", "上交所候选A", "SSE", True, 900_000_000, 800_000_000),
+    ("600002", "上交所零值", "SSE", True, 0, 0),
+    ("600003", "上交所候选B", "SSE", True, 0, 100_000_000),
+    ("600005", "上交所未上市", "SSE", False, 55, 66),
+    ("600007", "上交所未定上市零流通", "SSE", None, 700, 0),
+    ("600008", "上交所未定上市无流通", "SSE", None, None, None),
+    ("000001", "深交所样本", "SZSE", True, 600_000_000, 500_000_000),
+)
+
 EXPECTED_TEST_ROWS = ["600001", "600003"]
 EXPECTED_ZERO_ROWS: list[str] = []
 
@@ -135,6 +147,21 @@ def _rows_from_seed(rows: Any) -> list[dict[str, Any]]:
         ),
         key=lambda row: row["stock_code"],
     )
+
+
+def _rows_after_schema_init_listing(rows: list[dict[str, Any]]) -> list[dict[str, Any]]:
+    """Expected rows after canonical init normalizes is_listed NULL -> TRUE."""
+    return [
+        {
+            **row,
+            "is_listed": True if row["is_listed"] is None else row["is_listed"],
+        }
+        for row in rows
+    ]
+
+
+def _listed_by_exchange(summary: list[dict[str, Any]]) -> dict[str, int]:
+    return {str(row["exchange"]): int(row["listed"]) for row in summary}
 
 
 def _actual_rows(duck: DuckDBStore) -> list[dict[str, Any]]:
@@ -1024,6 +1051,8 @@ def _mutations() -> dict[str, str]:
     )
     init_anchor = (
         '        with exclusive_update(paths.duckdb_path):\n'
+        '            report["exchange_summary_before_init"] = _summary_rows(duck)\n'
+        '            report["listed_flags_null_before_init"] = _null_listed_count(duck)\n'
         '            report["exposure_phase"] = "locked"\n'
         '            report["schema_init_started"] = True\n'
         '            init_duckdb_schema(duck)\n'
@@ -1033,6 +1062,8 @@ def _mutations() -> dict[str, str]:
         init_anchor,
         '        init_duckdb_schema(duck)\n'
         '        with exclusive_update(paths.duckdb_path):\n'
+        '            report["exchange_summary_before_init"] = _summary_rows(duck)\n'
+        '            report["listed_flags_null_before_init"] = _null_listed_count(duck)\n'
         '            report["exposure_phase"] = "locked"\n'
         '            report["schema_init_started"] = True\n',
     )
@@ -1646,6 +1677,13 @@ def test_explicit_yes_confirms_locks_schema_backup_and_literal_update(
     assert report["written"] == len(EXPECTED_TEST_ROWS)
     assert report["backup_tables"] == ["stock_meta"]
     assert report["backup_tag"] == "revert-sse-circ"
+    assert report["target_column"] == "circ_shares"
+    assert "circ_shares" in report["target_scope"]
+    assert report["target_update_ran"] is True
+    assert report["listed_flags_null_before_init"] == 0
+    assert report["listed_flags_null_after_init"] == 0
+    assert report["schema_init_listing_flags_normalized"] == 0
+    assert report["exchange_summary_before_init"] == expected_summary
     assert report["exchange_summary_before"] == expected_summary
     assert report["exchange_summary_after"] == expected_after_summary
     assert report["status"] == "completed"
@@ -2014,8 +2052,18 @@ def test_confirm_time_removed_targets_reports_explicit_lock_gate_noop(
     assert "schema_init_ran=true" in reason
     assert "no backup" in reason
     assert "no target UPDATE" in reason
-    assert "this invocation wrote no stock_meta data rows" in reason
+    assert "target stock_meta.circ_shares rows written=0" in reason
+    assert "schema_init_listing_flags_normalized=0" in reason
+    assert "no stock_meta data rows" not in reason
+    assert "no target data rows were written" not in reason
+    assert "DDL may have changed schema" not in reason
     assert "completed" not in reason.lower()
+    assert report["target_column"] == "circ_shares"
+    assert report["target_update_ran"] is False
+    assert report["listed_flags_null_before_init"] == 0
+    assert report["listed_flags_null_after_init"] == 0
+    assert report["schema_init_listing_flags_normalized"] == 0
+    assert report["exchange_summary_before_init"] == external_summary
     assert _actual_rows(duckdb_store) == rows_after_external_writer
     assert _events_with_sql(events, EXPECTED_UPDATE_NORM) == []
     assert _events_with_sql(events, EXPECTED_COUNT_NORM) == []
@@ -2156,8 +2204,15 @@ def test_write_transaction_zero_before_count_skips_update_after_gate(
     assert "lock candidate gate saw 2" in reason
     assert "stock_meta backup completed" in reason
     assert "target UPDATE was skipped" in reason
-    assert "this invocation wrote no stock_meta data rows" in reason
+    assert "wrote 0 target stock_meta.circ_shares rows" in reason
+    assert "schema_init_listing_flags_normalized=0" in reason
+    assert "no stock_meta data rows" not in reason
     assert "literal UPDATE committed" not in reason
+    assert report["target_update_ran"] is False
+    assert report["listed_flags_null_before_init"] == 0
+    assert report["listed_flags_null_after_init"] == 0
+    assert report["schema_init_listing_flags_normalized"] == 0
+    assert report["exchange_summary_before_init"] == preview_summary
     assert _actual_rows(duckdb_store) == rows_after_external_writer
     assert _events_with_sql(events, EXPECTED_UPDATE_NORM) == []
     count_events = _events_with_sql(events, EXPECTED_COUNT_NORM)
@@ -2175,8 +2230,12 @@ def test_backup_write_lock_error_reports_true_schema_backup_progress(
     capsys: pytest.CaptureFixture[str],
 ) -> None:
     paths = revert_env
-    expected_rows = _rows_from_seed(SEED_ROWS)
-    _seed_rows(duckdb_store, SEED_ROWS)
+    raw_rows = (*SEED_ROWS, ("600009", "上交所未定上市", "SSE", None, 700, None))
+    expected_rows = _rows_after_schema_init_listing(_rows_from_seed(raw_rows))
+    _seed_rows(duckdb_store, raw_rows)
+    assert duckdb_store.read_query(
+        "SELECT is_listed FROM stock_meta WHERE stock_code = '600009'"
+    )[0]["is_listed"] is None
     backups_before = _project_backup_dirs()
     events: list[tuple[Any, ...]] = []
     lock_file = _lock_path(paths)
@@ -2200,12 +2259,23 @@ def test_backup_write_lock_error_reports_true_schema_backup_progress(
     assert report["schema_init_ran"] is True
     assert report["backup_started"] is True
     assert report["backup_completed"] is False
+    assert report["target_update_ran"] is False
+    assert report["target_column"] == "circ_shares"
+    assert report["listed_flags_null_before_init"] == 1
+    assert report["listed_flags_null_after_init"] == 0
+    assert report["schema_init_listing_flags_normalized"] == 1
+    assert _listed_by_exchange(report["exchange_summary_at_lock"])["SSE"] == (
+        _listed_by_exchange(report["exchange_summary_before_init"])["SSE"] + 1
+    )
     reason = str(report["reason"])
     assert "another writer holds" in reason
     assert "target stock_meta.circ_shares UPDATE did not run" in reason
-    assert "no target data rows were written" in reason
+    assert "wrote 0 target circ_shares rows" in reason
     assert "schema_init_ran=true" in reason
+    assert "schema_init_listing_flags_normalized=1" in reason
     assert "stock_meta backup did not complete" in reason
+    assert "no target data rows were written" not in reason
+    assert "no stock_meta data rows" not in reason
     assert "nothing written" not in reason
     assert _actual_rows(duckdb_store) == expected_rows
     assert _events_with_sql(events, EXPECTED_UPDATE_NORM) == []
@@ -2425,6 +2495,25 @@ def test_default_source_proof_mutations_are_rejected_by_report_contract(
     source = _mutations()[name]
     if name in STRUCTURAL_MUTATIONS:
         assert _structural_problems(source), f"{name} must be structurally rejected"
+    if name == "default_candidate_source_mismatch":
+        # F2: candidate literal drift is rejected at import before any store access.
+        _seed_rows(duckdb_store, SEED_ROWS)
+        expected_rows = _rows_from_seed(SEED_ROWS)
+        connect_calls: list[dict[str, Any]] = []
+        original_connect = duckdb_store_module._store_connect
+
+        def probe_connect(database: Any, *args: Any, **kwargs: Any) -> Any:
+            connect_calls.append(dict(kwargs))
+            return original_connect(database, *args, **kwargs)
+
+        monkeypatch.setattr(duckdb_store_module, "_store_connect", probe_connect)
+        with pytest.raises(ValueError, match="CANDIDATE_SQL predicate drifted"):
+            _load_mutant(source, tmp_path, name)
+        assert connect_calls == []
+        monkeypatch.setattr(duckdb_store_module, "_store_connect", original_connect)
+        assert not _lock_path(paths).exists()
+        assert _actual_rows(duckdb_store) == expected_rows
+        return
     module = _load_mutant(source, tmp_path, name)
     monkeypatch.setattr(module, "require_formal_maintenance_paths", lambda: paths)
     _seed_rows(duckdb_store, SEED_ROWS)
@@ -2444,3 +2533,230 @@ def test_default_source_proof_mutations_are_rejected_by_report_contract(
     assert problems, f"{name} must fail the default source-proof contract: {report}"
     assert not _lock_path(paths).exists()
     assert _actual_rows(duckdb_store) == expected_rows
+
+
+def test_shared_predicate_import_validation_rejects_candidate_count_update_drift_before_store_access(
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path,
+) -> None:
+    source = SCRIPT_PATH.read_text(encoding="utf-8")
+
+    def mutated(old: str, new: str) -> str:
+        assert old in source, old
+        result = source.replace(old, new, 1)
+        assert result != source
+        return result
+
+    cases = {
+        "candidate_predicate_drift": (
+            _mutations()["default_candidate_source_mismatch"],
+            "CANDIDATE_SQL predicate drifted from UPDATE_PREDICATE",
+        ),
+        "count_predicate_drift": (
+            mutated(
+                'COUNT_SQL = "SELECT COUNT(*) AS n FROM stock_meta WHERE " + UPDATE_PREDICATE',
+                '''COUNT_SQL = "SELECT COUNT(*) AS n FROM stock_meta WHERE exchange = 'SZSE' AND is_listed IS TRUE AND circ_shares IS NOT NULL AND circ_shares > 0"''',
+            ),
+            "COUNT_SQL predicate drifted from UPDATE_PREDICATE",
+        ),
+        "update_literal_predicate_drift": (
+            mutated(
+                '                 AND circ_shares > 0"""',
+                '                 AND circ_shares >= 0"""',
+            ),
+            "UPDATE_SQL predicate drifted from UPDATE_PREDICATE",
+        ),
+        "update_predicate_drift_only": (
+            mutated(
+                "    \"exchange = 'SSE' AND is_listed IS TRUE AND circ_shares IS NOT NULL \"\n"
+                "    \"AND circ_shares > 0\"",
+                "    \"exchange = 'SZSE' AND is_listed IS TRUE AND circ_shares IS NOT NULL \"\n"
+                "    \"AND circ_shares > 0\"",
+            ),
+            "UPDATE_SQL predicate drifted from UPDATE_PREDICATE",
+        ),
+    }
+    connect_calls: list[dict[str, Any]] = []
+    original_connect = duckdb_store_module._store_connect
+
+    def probe_connect(database: Any, *args: Any, **kwargs: Any) -> Any:
+        connect_calls.append(dict(kwargs))
+        return original_connect(database, *args, **kwargs)
+
+    monkeypatch.setattr(duckdb_store_module, "_store_connect", probe_connect)
+    for name, (drifted, message) in cases.items():
+        assert _structural_problems(drifted), f"{name} must also fail the structural contract"
+        with pytest.raises(ValueError, match=message):
+            _load_mutant(drifted, tmp_path, name)
+    assert connect_calls == []
+
+
+def test_schema_init_normalizes_null_is_listed_while_target_circ_zero(
+    monkeypatch: pytest.MonkeyPatch,
+    revert_env: DatabasePathSet,
+    duckdb_store: DuckDBStore,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    paths = revert_env
+    preview_rows = _rows_from_seed(S7_ROWS)
+    preview_summary = _expected_summary(preview_rows)
+    rows_after_confirm = _expected_rows_after(preview_rows)
+    before_init_summary = _expected_summary(rows_after_confirm)
+    rows_after_init = _rows_after_schema_init_listing(rows_after_confirm)
+    after_summary = _expected_summary(rows_after_init)
+    assert _expected_candidates(preview_rows) == ["600001", "600003"]
+    assert _expected_candidates(rows_after_confirm) == []
+    assert _expected_candidates(rows_after_init) == []
+    assert preview_summary != before_init_summary
+    assert before_init_summary != after_summary
+    _seed_rows(duckdb_store, S7_ROWS)
+    assert duckdb_store.read_query(
+        "SELECT COUNT(*) AS n FROM stock_meta WHERE is_listed IS NULL"
+    )[0]["n"] == 2
+    backups_before = _project_backup_dirs()
+    events: list[tuple[Any, ...]] = []
+    lock_file = _lock_path(paths)
+
+    def clear_targets_before_lock(yes: bool) -> bool:
+        assert yes is True
+        assert not lock_file.exists()
+        with exclusive_update(paths.duckdb_path):
+            other = DuckDBStore(paths=paths)
+            with other.write_connection() as conn:
+                conn.execute(revert.UPDATE_SQL)
+        return True
+
+    _install_write_spies(
+        monkeypatch, revert, paths, events, lock_file,
+        confirm_impl=clear_targets_before_lock,
+    )
+    rc = revert.main(["--yes"])
+    output = capsys.readouterr().out
+    report, _lines = _parse_stdout(output)
+    assert rc == 0
+    assert report["mode"] == "write"
+    assert report["yes"] is True
+    assert report["target"] == "stock_meta.circ_shares"
+    assert report["target_column"] == "circ_shares"
+    assert "circ_shares" in report["target_scope"]
+    assert report["target_update_ran"] is False
+    assert report["preview_planned"] == 2
+    assert report["candidates"] == 2
+    assert report["candidate_codes"] == ["600001", "600003"]
+    assert report["lock_gate_candidates"] == 0
+    assert report["locked_candidates"] == 0
+    assert report["before_count"] is None
+    assert report["after_count"] is None
+    assert report["written"] == 0
+    assert report["actual_written"] == 0
+    assert report["had_write"] is False
+    assert report["status"] == "no_candidates_at_lock"
+    assert report["exposure_phase"] == "lock_gate"
+    assert report["schema_init_started"] is True
+    assert report["schema_init_ran"] is True
+    assert report["backup_started"] is False
+    assert report["backup_completed"] is False
+    assert report["exchange_summary_before"] == preview_summary
+    assert report["exchange_summary_before_init"] == before_init_summary
+    assert report["exchange_summary_at_lock"] == after_summary
+    assert report["exchange_summary_after"] == after_summary
+    assert report["listed_flags_null_before_init"] == 2
+    assert report["listed_flags_null_after_init"] == 0
+    assert report["schema_init_listing_flags_normalized"] == 2
+    assert _listed_by_exchange(report["exchange_summary_at_lock"])["SSE"] == (
+        _listed_by_exchange(report["exchange_summary_before_init"])["SSE"] + 2
+    )
+    assert _listed_by_exchange(report["exchange_summary_at_lock"])["SSE"] == 5
+    actual_rows = _actual_rows(duckdb_store)
+    assert actual_rows == rows_after_init
+    by_code = {row["stock_code"]: row for row in actual_rows}
+    assert by_code["600007"]["is_listed"] is True
+    assert by_code["600007"]["circ_shares"] == 0
+    assert by_code["600008"]["is_listed"] is True
+    assert by_code["600008"]["circ_shares"] is None
+    assert by_code["600001"]["circ_shares"] is None
+    assert by_code["600003"]["circ_shares"] is None
+    assert by_code["600005"]["is_listed"] is False
+    assert by_code["000001"]["circ_shares"] == 500_000_000
+    assert duckdb_store.read_query(
+        "SELECT COUNT(*) AS n FROM stock_meta WHERE is_listed IS NULL"
+    )[0]["n"] == 0
+    assert duckdb_store.read_query(revert.COUNT_SQL)[0]["n"] == 0
+    assert _events_with_sql(events, EXPECTED_UPDATE_NORM) == []
+    assert _events_with_sql(events, EXPECTED_COUNT_NORM) == []
+    assert not any(event[0] == "backup" for event in events)
+    assert any(event[0] == "init_schema" and event[1] is True for event in events)
+    reason = str(report["reason"])
+    for phrase in (
+        "schema_init_ran=true",
+        "no backup",
+        "no target UPDATE",
+        "target stock_meta.circ_shares rows written=0",
+        "schema_init_listing_flags_normalized=2",
+    ):
+        assert phrase in reason, (phrase, reason)
+    assert "no stock_meta data rows" not in reason
+    assert "no stock_meta data rows changed" not in reason
+    assert "no target data rows were written" not in reason
+    assert "DDL may have changed schema" not in reason
+    assert "completed" not in reason.lower()
+    assert not lock_file.exists()
+    assert not _write_lock_path(paths).exists()
+    assert _project_backup_dirs() == backups_before
+
+
+def test_backup_runtime_error_with_null_is_listed_writes_init_data_effect_without_target_write(
+    monkeypatch: pytest.MonkeyPatch,
+    revert_env: DatabasePathSet,
+    duckdb_store: DuckDBStore,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    paths = revert_env
+    rows = (
+        ("600001", "上交所候选A", "SSE", True, 900_000_000, 800_000_000),
+        ("600003", "上交所候选B", "SSE", True, 0, 100_000_000),
+        ("600007", "上交所未定上市", "SSE", None, 700, None),
+        ("600005", "上交所未上市", "SSE", False, 55, 66),
+        ("000001", "深交所样本", "SZSE", True, 600_000_000, 500_000_000),
+    )
+    _seed_rows(duckdb_store, rows)
+    assert duckdb_store.read_query(
+        "SELECT is_listed FROM stock_meta WHERE stock_code = '600007'"
+    )[0]["is_listed"] is None
+    assert duckdb_store.read_query(
+        "SELECT COUNT(*) AS n FROM stock_meta WHERE is_listed IS NULL"
+    )[0]["n"] == 1
+    backups_before = _project_backup_dirs()
+    events: list[tuple[Any, ...]] = []
+    lock_file = _lock_path(paths)
+
+    def fail_backup() -> None:
+        raise RuntimeError("backup disk full")
+
+    _install_write_spies(
+        monkeypatch, revert, paths, events, lock_file, backup_hook=fail_backup,
+    )
+    with pytest.raises(RuntimeError, match="backup disk full"):
+        revert.main(["--yes"])
+    output = capsys.readouterr().out
+    assert [line for line in output.splitlines() if line.lstrip().startswith("{")] == []
+    assert not lock_file.exists()
+    assert not _write_lock_path(paths).exists()
+    assert any(event[0] == "init_schema" and event[1] is True for event in events)
+    assert any(event[0] == "backup" and event[1] is True for event in events)
+    assert _events_with_sql(events, EXPECTED_UPDATE_NORM) == []
+    actual_rows = _actual_rows(duckdb_store)
+    by_code = {row["stock_code"]: row for row in actual_rows}
+    assert by_code["600001"]["circ_shares"] == 800_000_000
+    assert by_code["600003"]["circ_shares"] == 100_000_000
+    assert by_code["600007"]["is_listed"] is True
+    assert by_code["600007"]["circ_shares"] is None
+    assert by_code["600005"]["is_listed"] is False
+    assert by_code["000001"]["circ_shares"] == 500_000_000
+    assert duckdb_store.read_query(
+        "SELECT COUNT(*) AS n FROM stock_meta WHERE is_listed IS NULL"
+    )[0]["n"] == 0
+    assert duckdb_store.read_query(
+        "SELECT table_name FROM duckdb_tables() WHERE table_name = 'schema_migrations'"
+    ) == [{"table_name": "schema_migrations"}]
+    assert _project_backup_dirs() == backups_before

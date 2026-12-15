@@ -2,26 +2,38 @@
 
 2026-08-14 红队 P2：破坏性脚本显式确认（--yes）+ 写前自动备份 stock_meta。
 
-Write discipline (2026-12-15, task-180; task-184 lock-held counts):
+Write discipline (2026-12-15, task-180; task-184 lock-held counts; task-190 scope truth):
   - Default (no --yes) is a read-only plan: only read queries run against the
     validated formal database. The report states target=stock_meta.circ_shares,
     source=the validated DuckDB path, the exact SSE UPDATE predicate, the
     matching preview candidates and the original per-exchange summary; no schema
-    init, backup, writer lock, transaction or database write runs.
+    init, backup, writer lock, transaction or database write runs. No claim is
+    made that the reader is side-effect-free; schema init runs only inside the
+    explicit writer lock.
   - --yes is the only CLI write switch (literal store_true, default False).
     Writes also require the canonical scripts._maintenance_safety.
     confirm_destructive gate, then one exclusive_update(paths.duckdb_path).
   - Under the writer lock the canonical init_duckdb_schema runs first; the
     same-predicate COUNT(*) on the locked database then gates backup/UPDATE so a
-    lock-time zero-candidate race does not run backup or UPDATE. Otherwise
+    lock-time zero-candidate race does not run backup or UPDATE. Canonical init is
+    NOT DDL-only: it executes canonical DDL/migration statements and may write
+    schema_migrations and normalize stock_meta.is_listed from NULL to TRUE. The
+    report therefore records observed listing-flag counts before/after init
+    (listed_flags_null_before_init, listed_flags_null_after_init,
+    schema_init_listing_flags_normalized) plus exchange_summary_before_init /
+    exchange_summary_at_lock. Target repair scope is only stock_meta.circ_shares
+    (written = before_count - after_count); a zero target circ count is never
+    presented as an absolute no-data-change or no-DDL statement. Otherwise
     backup_tables(stock_meta) runs before one duck.transaction(), where the
     current write connection reads before_count/after_count with COUNT_SQL, runs
     the literal UPDATE_SQL only when before_count is non-zero, and reads the
     same-predicate after count. `written` is the committed before_count minus
     after_count (never the preview plan length or a driver-returned update count).
   - CANDIDATE_SQL and COUNT_SQL are generated from UPDATE_PREDICATE; the
-    original literal UPDATE_SQL is validated against that same predicate at
-    import so plan/update/count cannot drift into different WHERE clauses.
+    original literal UPDATE_SQL and the expected CANDIDATE_SQL literal are both
+    validated against that same predicate at import so plan/update/count cannot
+    drift into different WHERE clauses. Predicate drift fails at import before
+    any store or database access.
   - Exceptions are not swallowed: lock conflicts map to exit 3 /
     aborted_locked with phase flags; unexpected errors propagate after
     lock/transaction cleanup and never emit a fabricated completed report.
@@ -75,16 +87,23 @@ SUMMARY_SQL = """SELECT exchange, COUNT(*) listed,
    COUNT(*) FILTER (WHERE circ_shares > 0) c
    FROM stock_meta WHERE is_listed IS TRUE GROUP BY exchange"""
 
+NULL_LISTED_SQL = "SELECT COUNT(*) AS n FROM stock_meta WHERE is_listed IS NULL"
+
 
 def _norm_sql(sql: str) -> str:
     return " ".join(sql.split())
 
 
 def _validate_shared_predicate() -> None:
-    """Fail closed when the literal UPDATE drifts from the shared predicate."""
+    """Fail closed when shared SQL literals drift from the shared predicate."""
     expected_update = f"UPDATE stock_meta SET circ_shares = NULL WHERE {UPDATE_PREDICATE}"
     if _norm_sql(UPDATE_SQL) != _norm_sql(expected_update):
         raise ValueError("UPDATE_SQL predicate drifted from UPDATE_PREDICATE")
+    expected_candidate = (
+        f"SELECT stock_code FROM stock_meta WHERE {UPDATE_PREDICATE} ORDER BY stock_code"
+    )
+    if _norm_sql(CANDIDATE_SQL) != _norm_sql(expected_candidate):
+        raise ValueError("CANDIDATE_SQL predicate drifted from UPDATE_PREDICATE")
     expected_count = f"SELECT COUNT(*) AS n FROM stock_meta WHERE {UPDATE_PREDICATE}"
     if _norm_sql(COUNT_SQL) != _norm_sql(expected_count):
         raise ValueError("COUNT_SQL predicate drifted from UPDATE_PREDICATE")
@@ -120,6 +139,27 @@ def _summary_rows_on_connection(conn) -> list[dict[str, object]]:
     return _summary_from_rows(rows)
 
 
+def _null_listed_count(duck: DuckDBStore) -> int:
+    """Observed stock_meta.is_listed NULL rows using a real SQL COUNT(*)."""
+    return int(duck.read_query(NULL_LISTED_SQL)[0]["n"])
+
+
+def _schema_init_effect_note(report: dict[str, object]) -> str:
+    """Describe schema-init scope from observed counts, never as DDL-only/data-free."""
+    if not report.get("schema_init_ran"):
+        return (
+            "canonical schema init was attempted but did not report completion "
+            "(schema_init_ran=false; DDL/migration statements may have partially run)"
+        )
+    return (
+        "canonical schema init already ran (schema_init_ran=true; init executes "
+        "canonical DDL/migration statements and may write schema_migrations and "
+        "normalize stock_meta.is_listed from NULL to TRUE; observed "
+        f"schema_init_listing_flags_normalized={report.get('schema_init_listing_flags_normalized')} "
+        "from real pre/post COUNT(*))"
+    )
+
+
 def _read_plan(duck: DuckDBStore) -> dict[str, object]:
     candidates = [row["stock_code"] for row in duck.read_query(CANDIDATE_SQL)]
     return {"candidates": candidates, "summary": _summary_rows(duck)}
@@ -143,6 +183,11 @@ def _base_report(paths, plan: dict[str, object]) -> dict[str, object]:
     return {
         "had_write": False,
         "target": TARGET,
+        "target_column": "circ_shares",
+        "target_scope": (
+            "stock_meta.circ_shares target repair only; canonical schema init is "
+            "separate and may run DDL/migrations and normalize stock_meta.is_listed"
+        ),
         "source": str(paths.duckdb_path),
         "predicate": UPDATE_PREDICATE,
         "candidates": len(candidates),
@@ -155,9 +200,18 @@ def _base_report(paths, plan: dict[str, object]) -> dict[str, object]:
         "after_count": None,
         "written": 0,
         "actual_written": 0,
+        "target_update_ran": False,
         "count_basis": "same_predicate COUNT(*) before minus after inside one write transaction",
         "schema_init_started": False,
         "schema_init_ran": False,
+        "schema_init_effects": (
+            "canonical init_duckdb_schema executes DDL/migration statements and may "
+            "write schema_migrations plus normalize stock_meta.is_listed NULL->TRUE"
+        ),
+        "exchange_summary_before_init": None,
+        "listed_flags_null_before_init": None,
+        "listed_flags_null_after_init": None,
+        "schema_init_listing_flags_normalized": None,
         "backup_started": False,
         "backup_completed": False,
         "exposure_phase": "preview",
@@ -208,7 +262,10 @@ def main(argv: list[str] | None = None) -> int:
     if not plan["candidates"]:
         report["exposure_phase"] = "preflight"
         report["status"] = "no_candidates"
-        report["reason"] = "no SSE listed rows with positive circ_shares; nothing written"
+        report["reason"] = (
+            "no SSE listed rows with positive circ_shares; nothing written "
+            "(no writer lock, schema init, backup or target UPDATE ran)"
+        )
         _print_summary("before", plan["summary"])
         _emit(report)
         return 0
@@ -216,22 +273,33 @@ def main(argv: list[str] | None = None) -> int:
     if not confirm_destructive(args.yes):
         report["exposure_phase"] = "confirm"
         report["status"] = "aborted_unconfirmed"
-        report["reason"] = "destructive write not confirmed by operator; nothing written"
+        report["reason"] = (
+            "destructive write not confirmed by operator; nothing written "
+            "(no writer lock, schema init, backup or target UPDATE ran)"
+        )
         _print_summary("before", plan["summary"])
         _emit(report)
         return 2
 
     noop_at_lock = False
+    update_executed = False
     try:
         with exclusive_update(paths.duckdb_path):
+            report["exchange_summary_before_init"] = _summary_rows(duck)
+            report["listed_flags_null_before_init"] = _null_listed_count(duck)
             report["exposure_phase"] = "locked"
             report["schema_init_started"] = True
             init_duckdb_schema(duck)
             report["schema_init_ran"] = True
-            lock_gate_candidates = int(duck.read_query(COUNT_SQL)[0]["n"])
-            report["lock_gate_candidates"] = lock_gate_candidates
             lock_summary = _summary_rows(duck)
             report["exchange_summary_at_lock"] = lock_summary
+            report["listed_flags_null_after_init"] = _null_listed_count(duck)
+            report["schema_init_listing_flags_normalized"] = (
+                int(report["listed_flags_null_before_init"])
+                - int(report["listed_flags_null_after_init"])
+            )
+            lock_gate_candidates = int(duck.read_query(COUNT_SQL)[0]["n"])
+            report["lock_gate_candidates"] = lock_gate_candidates
             if lock_gate_candidates == 0:
                 noop_at_lock = True
             else:
@@ -242,6 +310,7 @@ def main(argv: list[str] | None = None) -> int:
                     before_count = int(conn.execute(COUNT_SQL).fetchone()[0])
                     if before_count:
                         conn.execute(UPDATE_SQL)
+                        update_executed = True
                     after_count = int(conn.execute(COUNT_SQL).fetchone()[0])
                     summary_after = _summary_rows_on_connection(conn)
     except (UpdateLockError, DuckDBWriteLockError) as error:
@@ -253,14 +322,7 @@ def main(argv: list[str] | None = None) -> int:
         if report.get("schema_init_started") or report.get("backup_started"):
             progress = []
             if report.get("schema_init_started"):
-                progress.append(
-                    "canonical schema init "
-                    + (
-                        "already ran (schema_init_ran=true; DDL may have changed schema)"
-                        if report.get("schema_init_ran")
-                        else "was attempted (schema_init_ran=false; DDL may have changed schema)"
-                    )
-                )
+                progress.append(_schema_init_effect_note(report))
             if report.get("backup_started"):
                 progress.append(
                     "stock_meta backup "
@@ -268,18 +330,20 @@ def main(argv: list[str] | None = None) -> int:
                 )
             report["reason"] = (
                 "another writer holds the database lock; target stock_meta.circ_shares "
-                "UPDATE did not run and no target data rows were written; "
+                "UPDATE did not run and wrote 0 target circ_shares rows; "
                 + "; ".join(progress)
                 + f": {error}"
             )
         else:
             report["reason"] = (
-                f"another writer holds the database lock; nothing written: {error}"
+                "another writer holds the database lock; no schema init, backup or target "
+                f"UPDATE ran; nothing written: {error}"
             )
         _print_summary("before", plan["summary"])
         _emit(report)
         return 3
 
+    report["target_update_ran"] = update_executed
     if noop_at_lock:
         report["locked_candidates"] = 0
         report["exchange_summary_after"] = lock_summary
@@ -291,9 +355,13 @@ def main(argv: list[str] | None = None) -> int:
         report["reason"] = (
             f"preview planned {len(plan['candidates'])} candidate(s), but after the writer "
             "lock the shared SSE predicate matched 0 current rows; canonical schema init "
-            "already ran (schema_init_ran=true; DDL may have changed schema), no backup and "
-            "no target UPDATE ran, and this invocation wrote no stock_meta data rows "
-            "(exchange_summary_at_lock shows the concurrent state)"
+            "already ran (schema_init_ran=true; init executes DDL/migration statements and "
+            "may normalize stock_meta.is_listed from NULL to TRUE; observed "
+            f"schema_init_listing_flags_normalized={report['schema_init_listing_flags_normalized']} "
+            "from real pre/post COUNT(*)), no backup ran and no target UPDATE ran "
+            "(target stock_meta.circ_shares rows written=0; exchange_summary_before_init vs "
+            "exchange_summary_at_lock show listing/summary effects; exchange_summary_at_lock "
+            "shows the concurrent state)"
         )
         _print_summary("after", lock_summary)
         _emit(report)
@@ -313,7 +381,9 @@ def main(argv: list[str] | None = None) -> int:
         report["reason"] = (
             "literal UPDATE committed in one transaction under exclusive_update after "
             "schema init and stock_meta backup; written = before COUNT(*) - after COUNT(*) "
-            "with the shared SSE predicate (not the preview plan length)"
+            "with the shared SSE predicate (not the preview plan length); target "
+            f"stock_meta.circ_shares rows written={actual_written}; "
+            + _schema_init_effect_note(report)
         )
     elif before_count == 0:
         report["status"] = "no_candidates_at_write"
@@ -321,9 +391,14 @@ def main(argv: list[str] | None = None) -> int:
         report["reason"] = (
             f"preview planned {len(plan['candidates'])} candidate(s) and the lock candidate "
             f"gate saw {lock_gate_candidates}, but the write transaction before COUNT(*) "
-            "matched 0; canonical schema init ran and stock_meta backup completed, the target "
-            "UPDATE was skipped and this invocation wrote no stock_meta data rows "
-            "(before/after COUNT(*) both 0; external changes show in exchange_summary_after)"
+            "matched 0; canonical schema init ran and stock_meta backup completed "
+            f"(schema_init_ran=true; observed schema_init_listing_flags_normalized="
+            f"{report['schema_init_listing_flags_normalized']} from real pre/post COUNT(*); "
+            "init executes DDL/migration statements and may normalize stock_meta.is_listed "
+            "NULL->TRUE), the target UPDATE was skipped and wrote 0 target "
+            "stock_meta.circ_shares rows (before/after COUNT(*) both 0; schema-init effects "
+            "are separate from target circ_shares and external changes show in "
+            "exchange_summary_after)"
         )
     else:
         report["status"] = "no_target_mutation"
@@ -331,7 +406,8 @@ def main(argv: list[str] | None = None) -> int:
         report["reason"] = (
             "literal UPDATE ran in one transaction under exclusive_update after schema init "
             "and stock_meta backup, but same-predicate before minus after COUNT(*) was 0; "
-            "no stock_meta data rows changed"
+            "0 target stock_meta.circ_shares rows were cleared/written; "
+            + _schema_init_effect_note(report)
         )
     _print_summary("after", summary_after)
     _emit(report)
