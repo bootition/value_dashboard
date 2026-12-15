@@ -1249,6 +1249,9 @@ class _Scope:
     # force_closure + 当前 tree 豁免上下文；键含豁免上下文，candidate/restore 阶段
     # 不会互相复用。每 _Scope 有界，超限只停止新增，不复用 partial/删除条目。
     native_cache: dict[_NativePatchedCacheKey, bool] = field(default_factory=dict)
+    # canonical builtin identity cache，按本 _Scope 的 inventory snapshot 与 lexical
+    # scope_id 隔离；不同 scope/模块不共享同一 cache。
+    builtin_identity: _BuiltinIdentity | None = None
 
     @classmethod
     def build(cls, tree: ast.Module, module: str) -> _Scope:
@@ -1477,6 +1480,171 @@ _PROVENANCE_DATA_FACTORY_MEMBERS = {
 }
 
 
+# task169 回修：builtin 调用/类型假设只能来自真实 canonical builtin identity。
+# 不再仅凭 AST 里的 func.id 字符串；共享 BindingInventory 的 lexical/global/
+# nonlocal/import 事件与 namespace mutation 共同决定该名字是否被遮蔽。
+_BUILTIN_REBIND_NAMESPACES = frozenset(
+    {"globals", "builtins", "builtins_dict", "locals", "vars", "sys.modules"}
+)
+# 可执行任意代码/改写 module globals 的 unproven 事实：exec/eval/compile 可在任意
+# 函数内重绑 module builtin，star import 可注入未知名字，因此对整模块 builtin
+# identity 都按 shadow；dynamic_import 只在自身 lexical 链内保守处理（真实 repo 的
+# 无关 __import__ 不应误杀其它函数）。
+_BUILTIN_GLOBAL_SHADOW_UNPROVEN = frozenset(
+    {
+        "dynamic_execution",
+        "monkey_patched_builtin",
+        "star_import_unknown_names",
+    }
+)
+# conditional_binding_unresolved 也会出现在任意“名字有条件的普通方法调用”上（真实
+# repo 大量 .get/.read/conn.execute），不能据此让所有 builtin 失效；只有被条件绑定
+# 的 exec/eval/compile/__import__ 调用仍可能执行任意代码，按 detail 精确识别。
+_CONDITIONAL_DYNAMIC_CALL_PREFIXES = (
+    "exec(",
+    "eval(",
+    "compile(",
+    "__import__(",
+)
+
+
+class _BuiltinIdentity:
+    """Per-_Scope canonical builtin identity facts（共享 BindingInventory）。
+
+    一个 builtin 名在调用点可证 canonical，当且仅当它在真实 Python lexical 查找链
+    （function/lambda/comprehension 跳过 class body）上没有任何 binding/import/
+    global/nonlocal/delete 事件，且没有可能重绑它的 namespace mutation（globals/
+    builtins/locals/vars/sys.modules 写或 shadowed setattr）。只看共享 inventory，不
+    增补第二套 builtin 名字白名单；cache 按 (name, lexical scope_id) 且只属于本
+    _Scope snapshot。
+    """
+
+    def __init__(self, scope: _Scope) -> None:
+        self._init(scope.tree, scope.inventory)
+
+    @classmethod
+    def from_tree(cls, tree: ast.Module) -> _BuiltinIdentity:
+        instance = cls.__new__(cls)
+        instance._init(tree, BindingInventory(tree))
+        return instance
+
+    def _init(self, tree: ast.Module, inventory: BindingInventory) -> None:
+        self.inventory = inventory
+        self.parents = _parents(tree)
+        self._scope_nodes = {
+            id(item.node): item for item in self.inventory.scopes()
+        }
+        self._cache: dict[tuple[str, str], bool] = {}
+        rebind_mutations = []
+        for mutation in self.inventory.mutations():
+            if (
+                mutation.namespace in _BUILTIN_REBIND_NAMESPACES
+                or mutation.affected_scope_id is not None
+                or mutation.unproven == "setattr_shadowed"
+            ):
+                rebind_mutations.append(mutation)
+        self._rebind_mutations = tuple(rebind_mutations)
+        unproven = self.inventory.unproven()
+        self._global_shadow_unproven = any(
+            item.reason in _BUILTIN_GLOBAL_SHADOW_UNPROVEN
+            or (
+                item.reason == "conditional_binding_unresolved"
+                and isinstance(item.detail, str)
+                and item.detail.startswith(_CONDITIONAL_DYNAMIC_CALL_PREFIXES)
+            )
+            for item in unproven
+        )
+        self._dynamic_import_scopes = {
+            item.scope_id for item in unproven if item.reason == "dynamic_import"
+        }
+
+    def _lexical_scope_id(self, node: ast.AST | None) -> str:
+        current = self.parents.get(id(node)) if node is not None else None
+        while current is not None:
+            item = self._scope_nodes.get(id(current))
+            if item is not None:
+                return item.scope_id
+            current = self.parents.get(id(current))
+        return self.inventory.module_scope_id
+
+    def _lexical_chain(self, scope_id: str) -> list[str]:
+        chain: list[str] = []
+        seen: set[str] = set()
+        current: str | None = scope_id
+        while current is not None and current not in seen:
+            seen.add(current)
+            chain.append(current)
+            item = self.inventory.scope(current)
+            parent = item.parent_id
+            if parent is not None:
+                parent_item = self.inventory.scope(parent)
+                if item.kind in {"function", "lambda", "comprehension"} and (
+                    parent_item.kind == "class"
+                ):
+                    parent = parent_item.parent_id
+            current = parent
+        return chain
+
+    def shadowed(self, name: str, node: ast.AST | None) -> bool:
+        scope_id = self._lexical_scope_id(node)
+        key = (name, scope_id)
+        cached = self._cache.get(key)
+        if cached is not None:
+            return cached
+        result = self._compute_shadowed(name, scope_id)
+        self._cache[key] = result
+        return result
+
+    def canonical(self, name: str, node: ast.AST | None) -> bool:
+        return not self.shadowed(name, node)
+
+    def _compute_shadowed(self, name: str, scope_id: str) -> bool:
+        if self._global_shadow_unproven:
+            return True
+        chain = self._lexical_chain(scope_id)
+        chain_set = set(chain)
+        for current in chain:
+            if self.inventory.bindings(name, current):
+                return True
+            if current in self._dynamic_import_scopes:
+                return True
+        for mutation in self._rebind_mutations:
+            if mutation.name not in {None, name}:
+                continue
+            if mutation.unproven == "setattr_shadowed":
+                # shadowed setattr 可以是任意 callable；不能证明它不重绑 builtin。
+                return True
+            if mutation.namespace in {"globals", "builtins", "builtins_dict"}:
+                return True
+            if mutation.namespace in {"locals", "vars"} and (
+                mutation.scope_id in chain_set
+            ):
+                return True
+            if mutation.namespace == "sys.modules":
+                return True
+            if (
+                mutation.affected_scope_id is not None
+                and mutation.affected_scope_id in chain_set
+            ):
+                return True
+        return False
+
+
+def _builtin_identity(scope: _Scope) -> _BuiltinIdentity:
+    facts = scope.builtin_identity
+    if facts is None:
+        facts = _BuiltinIdentity(scope)
+        scope.builtin_identity = facts
+    return facts
+
+
+def _provenance_builtin_canonical(
+    ctx: _ProvenanceContext, name: str, node: ast.AST
+) -> bool:
+    facts = ctx.builtin_identity
+    return facts is not None and facts.canonical(name, node)
+
+
 @dataclass
 class _ProvenanceContext:
     tree: ast.Module
@@ -1491,6 +1659,7 @@ class _ProvenanceContext:
     json_loaders: set[str]
     identity_names: set[str]
     data_factory_locals: dict[str, tuple[str, str]] = field(default_factory=dict)
+    builtin_identity: _BuiltinIdentity | None = None
     identity_paths: set[str] = field(default_factory=set)
     plain_paths: set[str] = field(default_factory=set)
     copy_paths: set[str] = field(default_factory=set)
@@ -1624,6 +1793,7 @@ def _provenance_context(scope: _Scope) -> _ProvenanceContext:
         json_loaders=json_loaders,
         identity_names=set(scope.functions) | set(scope.classes) | set(scope.imports),
         data_factory_locals=data_factory_locals,
+        builtin_identity=_builtin_identity(scope),
     )
 
 
@@ -1741,7 +1911,13 @@ def _provenance_copy(
         return bool(path is not None and path in ctx.copy_paths)
     if isinstance(expr, ast.Call):
         func = expr.func
-        if isinstance(func, ast.Name) and func.id in _COPY_CONSTRUCTOR_NAMES and expr.args:
+        if (
+            isinstance(func, ast.Name)
+            and func.id in _COPY_CONSTRUCTOR_NAMES
+            and expr.args
+        ):
+            if not _provenance_builtin_canonical(ctx, func.id, expr):
+                return False
             return any(
                 _provenance_identity(argument, ctx, env, depth + 1)
                 for argument in expr.args
@@ -1791,6 +1967,12 @@ def _provenance_identity(
         func = expr.func
         if isinstance(func, ast.Name):
             kind = ctx.builtin_kinds.get(func.id)
+            if (
+                kind is not None
+                and func.id in _NAMESPACE_BUILTIN_KINDS
+                and not _provenance_builtin_canonical(ctx, func.id, expr)
+            ):
+                kind = None
             if kind in {"globals", "locals"} and not expr.args and not expr.keywords:
                 return True
             if kind == "vars":
@@ -1903,6 +2085,27 @@ def _provenance_plain(
                     and _provenance_plain(keyword.value, ctx, env, depth + 1)
                     for keyword in expr.keywords
                 )
+            if func.id in _COPY_CONSTRUCTOR_NAMES or func.id in _PURE_BUILTIN_CALLS:
+                # canonical builtin identity 不成立（global/nonlocal/import/lexical/
+                # conditional/unknown 重绑）时，不再按名字把它当 plain 构造器，也不
+                # 回退到 tree-global helper（可能来自其它 scope 的同名函数）。
+                if not _provenance_builtin_canonical(ctx, func.id, expr):
+                    return False
+                if func.id in _COPY_CONSTRUCTOR_NAMES:
+                    if any(
+                        not _provenance_plain(argument, ctx, env, depth + 1)
+                        for argument in expr.args
+                    ):
+                        return False
+                    return all(
+                        keyword.arg is not None
+                        and _provenance_plain(keyword.value, ctx, env, depth + 1)
+                        for keyword in expr.keywords
+                    )
+                return all(
+                    _provenance_plain(argument, ctx, env, depth + 1)
+                    for argument in expr.args
+                )
             if func.id in ctx.helpers:
                 helper = ctx.helpers[func.id]
                 return False if helper is None else _provenance_helper_plain(
@@ -1912,22 +2115,6 @@ def _provenance_plain(
                 helper = ctx.lambdas[func.id]
                 return False if helper is None else _provenance_helper_plain(
                     helper, expr, ctx, depth + 1
-                )
-            if func.id in _COPY_CONSTRUCTOR_NAMES:
-                if any(
-                    not _provenance_plain(argument, ctx, env, depth + 1)
-                    for argument in expr.args
-                ):
-                    return False
-                return all(
-                    keyword.arg is not None
-                    and _provenance_plain(keyword.value, ctx, env, depth + 1)
-                    for keyword in expr.keywords
-                )
-            if func.id in _PURE_BUILTIN_CALLS:
-                return all(
-                    _provenance_plain(argument, ctx, env, depth + 1)
-                    for argument in expr.args
                 )
             return False
         if isinstance(func, ast.Attribute):
@@ -2309,7 +2496,10 @@ def _function_identity_pollution(scope: _Scope) -> str | None:
         nonlocal scoped_fields
         if scoped_fields is None:
             scoped_fields = _LocalObjectFacts(
-                scope, _ImportedMemberFacts(scope.tree, scope.imports)
+                scope,
+                _ImportedMemberFacts(
+                    scope.tree, scope.imports, _builtin_identity(scope)
+                ),
             )
         return scoped_fields
 
@@ -8753,9 +8943,15 @@ _LITERAL_CONTAINER_BUILTINS = frozenset({"list", "dict", "set"})
 class _ImportedMemberFacts:
     """有界不动点：import 对象/成员/namespace/copy 的 AST 来源归因。"""
 
-    def __init__(self, tree: ast.Module, imports: dict[str, _Import]) -> None:
+    def __init__(
+        self,
+        tree: ast.Module,
+        imports: dict[str, _Import],
+        builtin_identity: _BuiltinIdentity | None = None,
+    ) -> None:
         self.tree = tree
         self.imports = imports
+        self.builtin_identity = builtin_identity or _BuiltinIdentity.from_tree(tree)
         self.categories: dict[str, str] = {}
         self.containers: dict[str, ast.expr] = {}
         self.helper_returns: dict[str, str] = {}
@@ -8790,6 +8986,9 @@ class _ImportedMemberFacts:
             return None
         module, _, chain = rest.partition(":")
         return kind, module, chain
+
+    def _builtin_canonical(self, name: str, node: ast.AST) -> bool:
+        return self.builtin_identity.canonical(name, node)
 
     @staticmethod
     def write_identity(category: str | None) -> bool:
@@ -8841,15 +9040,26 @@ class _ImportedMemberFacts:
         if isinstance(expr, ast.Call):
             func = expr.func
             if isinstance(func, ast.Name):
-                if func.id == "vars" and len(expr.args) == 1 and not expr.keywords:
+                if (
+                    func.id == "vars"
+                    and len(expr.args) == 1
+                    and not expr.keywords
+                    and self._builtin_canonical("vars", expr)
+                ):
                     return self._namespace_of(self.resolve(expr.args[0], depth + 1))
                 if (
                     func.id in _COPY_CONSTRUCTOR_NAMES
                     and len(expr.args) == 1
                     and not expr.keywords
+                    and self._builtin_canonical(func.id, expr)
                 ):
                     return self._copy_of(self.resolve(expr.args[0], depth + 1))
-                if func.id == "getattr" and len(expr.args) >= 2 and not expr.keywords:
+                if (
+                    func.id == "getattr"
+                    and len(expr.args) >= 2
+                    and not expr.keywords
+                    and self._builtin_canonical("getattr", expr)
+                ):
                     return self._getattr_category(expr, depth)
                 return self.helper_returns.get(func.id)
             if isinstance(func, ast.Attribute):
@@ -9031,7 +9241,7 @@ class _ImportedMemberFacts:
 
 def _imported_object_member_write(scope: _Scope) -> str | None:
     """canonical imported 对象/深层 member 的写必须 fail closed（入口 preflight）。"""
-    facts = _ImportedMemberFacts(scope.tree, scope.imports)
+    facts = _ImportedMemberFacts(scope.tree, scope.imports, _builtin_identity(scope))
     scoped_facts = _LocalObjectFacts(scope, facts)
     owner_of: dict[int, ast.FunctionDef | ast.AsyncFunctionDef] = {}
     parameter_names: dict[int, set[str]] = {}
@@ -10616,12 +10826,17 @@ class _LocalObjectFacts:
                 return "immutable"
             return "unknown"
         if isinstance(expr, ast.Call) and isinstance(expr.func, ast.Name):
+            # canonical json loader 由唯一 canonical import event 证明；其它 builtin
+            # 类型构造必须先经共享 BindingInventory 证明名字在真实 caller scope 未被
+            # global/nonlocal/import/conditional/unknown 重绑，不能只看 func.id。
+            if expr.func.id in self._plain_context().json_loaders:
+                return "mutable"
+            if self._shadowed_in_lexical_scope(expr.func.id, expr):
+                return "unknown"
             if expr.func.id in {"list", "dict", "set", "bytearray"}:
                 return "mutable"
             if expr.func.id in {"frozenset", "tuple"}:
                 return "immutable"
-            if expr.func.id in self._plain_context().json_loaders:
-                return "mutable"
         return "unknown"
 
     def _record_name_augassign(
@@ -10943,21 +11158,15 @@ class _LocalObjectFacts:
         return list(argument.elts)
 
     def _shadowed_in_lexical_scope(self, name: str, node: ast.AST) -> bool:
-        """canonical builtin/复制构造名是否被当前或外层 lexical binding 遮蔽。
+        """canonical builtin/复制构造名是否被当前或外层 binding 遮蔽。
 
-        只看 Python 真实 lexical 链（class body 不进入 method scope）；comprehension
-        target 按共享父节点检查。imported `json`/`hashlib` 等已在各自 canonical
-        import 证据里验证唯一来源，不在本 helper 里误判为 shadow。"""
-        key: object | None = self._scope_key(node)
-        seen: set[object] = set()
-        while key is not None and key not in seen:
-            seen.add(key)
-            if name in self._scope_locals.get(key, ()):
-                return True
-            key = self._parent_scope.get(key)
-        if name in self._module_names or name in self.scope.imports:
-            return True
-        return self._comprehension_shadows(node, name)  # type: ignore[arg-type]
+        权威事实来自共享 BindingInventory：沿真实 Python lexical 链（function/
+        lambda/comprehension 跳过 class body）检查每个 owner scope 的 binding/
+        import/global/nonlocal/delete 事件，并检查可能重绑该名字的 globals/
+        builtins/locals/vars/sys.modules mutation 或 shadowed setattr。不依赖
+        `_module_names` 是否恰好收录函数内 `global` 赋值，也不把 scope 相关
+        cache 跨 scope 共享。"""
+        return _builtin_identity(self.scope).shadowed(name, node)
 
     def _pure_record_class(
         self, func: ast.expr, node: ast.AST
@@ -11297,7 +11506,7 @@ class _LocalObjectFacts:
             func = expr.func
             if not isinstance(func, ast.Name) or func.id not in {"globals", "locals", "vars"}:
                 return False
-            if self._shadowed_in_lexical_scope(func.id, node):
+            if self._shadowed_in_lexical_scope(func.id, expr):
                 return False
             return not (
                 func.id in {"globals", "locals"} and (expr.args or expr.keywords)
@@ -11337,7 +11546,7 @@ class _LocalObjectFacts:
             if isinstance(func, ast.Name):
                 if (
                     func.id not in _COPY_CONSTRUCTOR_NAMES
-                    or self._shadowed_in_lexical_scope(func.id, node)
+                    or self._shadowed_in_lexical_scope(func.id, expr)
                     or len(expr.args) != 1
                     or expr.keywords
                     or isinstance(expr.args[0], ast.Starred)
@@ -12573,7 +12782,7 @@ class _LocalObjectFacts:
                         for keyword in expr.keywords
                     )
                 if func.id in _COPY_CONSTRUCTOR_NAMES or func.id in _PURE_BUILTIN_CALLS:
-                    if self._shadowed_in_lexical_scope(func.id, node):
+                    if self._shadowed_in_lexical_scope(func.id, expr):
                         return False
                     return all(
                         self._mutator_receiver_data(arg, node, depth + 1, seen)
@@ -12952,18 +13161,29 @@ class _LocalObjectFacts:
                 return category
             func = expr.func
             if isinstance(func, ast.Name):
-                if func.id == "vars" and len(expr.args) == 1 and not expr.keywords:
+                if (
+                    func.id == "vars"
+                    and len(expr.args) == 1
+                    and not expr.keywords
+                    and not self._shadowed_in_lexical_scope("vars", expr)
+                ):
                     inner = self._resolve_expr(expr.args[0], scope_key, env, depth + 1)
                     return self.imported._namespace_of(inner)
                 if (
                     func.id in _COPY_CONSTRUCTOR_NAMES
                     and len(expr.args) == 1
                     and not expr.keywords
+                    and not self._shadowed_in_lexical_scope(func.id, expr)
                 ):
                     return self.imported._copy_of(
                         self._resolve_expr(expr.args[0], scope_key, env, depth + 1)
                     )
-                if func.id == "getattr" and len(expr.args) >= 2 and not expr.keywords:
+                if (
+                    func.id == "getattr"
+                    and len(expr.args) >= 2
+                    and not expr.keywords
+                    and not self._shadowed_in_lexical_scope("getattr", expr)
+                ):
                     base = self._resolve_expr(expr.args[0], scope_key, env, depth + 1)
                     slot = expr.args[1]
                     if (

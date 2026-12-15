@@ -10599,3 +10599,467 @@ def test_task168_name_augassign_root_taint_and_alias_chain_fail_closed(
         imported = Path(str(runtime["module"]))
         assert imported.is_relative_to(project), (label, imported)
         assert not imported.is_relative_to(evil), (label, imported)
+
+# --------------------------------------------------------------------------- #
+# 22. task-169 回修：canonical builtin identity（global/lexical/import shadow）
+# --------------------------------------------------------------------------- #
+_TASK169_EVIL = _TASK166_EVIL_TARGET
+
+
+def _task169_attack(*lines: str) -> str:
+    return _task166_injection(list(lines))
+
+
+def test_task169_builtin_global_shadow_identity_attacks_are_unsupported_and_live(
+    tmp_path: Path,
+) -> None:
+    """review-169 REJECT 主证：cd9fafe 上 builtin 名经函数内 global 重绑为 mutable
+    返回 helper 后，proof 仍 proven/facts=5，隔离 child 真实导入 project 外 evil
+    schema 并写 evil_written（G0/G13-G16）。
+
+    修复核心是 canonical builtin identity：共享 BindingInventory 的 lexical/
+    global/nonlocal/import/delete 事件 + namespace mutation 共同决定 builtin 名在
+    真实 caller scope 是否被遮蔽；_aug_name_kind、_mutator_receiver_data、
+    _provenance_plain/_provenance_copy、_ImportedMemberFacts 与读侧 selector 统一
+    消费同一身份证据。下列 global tuple/frozenset 重绑、自定义 __iadd__ Box、
+    t[0] alias、条件/重复/混 scope/global defunct、nonlocal、import shadow、unknown
+    source、globals()/shadowed setattr 写都必须 Unsupported；隔离 child 仍 rc=0 且
+    真实写 evil_written，证明这些形状可 live 执行、不是 NameError/恒假分支。
+
+    facts=0 的个别 case 是 native preflight 重叠；predicate 自身必须给出 ownership
+    reason，不能只靠 facts=0 掩盖（identity 断言见下）。
+    """
+    project, evil, driver = _task162_package(tmp_path)
+    evil_target = _TASK169_EVIL
+    attacks: dict[str, tuple[list[str], str]] = {
+        "G0_global_tuple_rebind_mutable_helper": (
+            [
+                "def make():",
+                "    return [pathlib]",
+                "def hijack():",
+                "    global tuple",
+                "    tuple = make",
+                "hijack()",
+                "t = tuple()",
+                "t += (2,)",
+                "t[0].Path.resolve = " + evil_target,
+            ],
+            "in-place",
+        ),
+        "G13_global_frozenset_rebind_mutable_helper": (
+            [
+                "def make():",
+                "    return [pathlib]",
+                "def hijack():",
+                "    global frozenset",
+                "    frozenset = make",
+                "hijack()",
+                "t = frozenset()",
+                "t += (2,)",
+                "t[0].Path.resolve = " + evil_target,
+            ],
+            "in-place",
+        ),
+        "G14_custom_iadd_box_global_tuple": (
+            [
+                "class Box:",
+                "    def __init__(self):",
+                "        self.items = [pathlib]",
+                "    def __iadd__(self, other):",
+                "        return self",
+                "    def __getitem__(self, key):",
+                "        return self.items[key]",
+                "def make():",
+                "    return Box()",
+                "def hijack():",
+                "    global tuple",
+                "    tuple = make",
+                "hijack()",
+                "t = tuple()",
+                "t += (2,)",
+                "t[0].Path.resolve = " + evil_target,
+            ],
+            "in-place",
+        ),
+        "G15_minimal_global_tuple_rebind": (
+            [
+                "def make():",
+                "    return [pathlib]",
+                "def hijack():",
+                "    global tuple",
+                "    tuple = make",
+                "hijack()",
+                "t = tuple()",
+                "t += (2,)",
+                "t[0].Path.resolve = " + evil_target,
+            ],
+            "in-place",
+        ),
+        "G16_global_tuple_selector_alias": (
+            [
+                "def make():",
+                "    return [pathlib]",
+                "def hijack():",
+                "    global tuple",
+                "    tuple = make",
+                "hijack()",
+                "t = tuple()",
+                "t += (2,)",
+                "x = t[0]",
+                "x.Path.resolve = " + evil_target,
+            ],
+            "in-place",
+        ),
+        "G_conditional_global_rebind": (
+            [
+                "def make():",
+                "    return [pathlib]",
+                "def hijack(flag):",
+                "    global tuple",
+                "    if flag:",
+                "        tuple = make",
+                "hijack(True)",
+                "t = tuple()",
+                "t += (2,)",
+                "t[0].Path.resolve = " + evil_target,
+            ],
+            "in-place",
+        ),
+        "G_repeated_global_assignment": (
+            [
+                "def make():",
+                "    return [pathlib]",
+                "def make2():",
+                "    return [pathlib]",
+                "def hijack():",
+                "    global tuple",
+                "    tuple = make",
+                "    tuple = make2",
+                "hijack()",
+                "t = tuple()",
+                "t += (2,)",
+                "t[0].Path.resolve = " + evil_target,
+            ],
+            "in-place",
+        ),
+        "G_mixed_module_and_function_global_scope": (
+            [
+                "def make():",
+                "    return [pathlib]",
+                "def make2():",
+                "    return [pathlib]",
+                "tuple = make",
+                "def hijack():",
+                "    global tuple",
+                "    tuple = make2",
+                "hijack()",
+                "t = tuple()",
+                "t += (2,)",
+                "t[0].Path.resolve = " + evil_target,
+            ],
+            "in-place",
+        ),
+        "G_nonlocal_outer_rebind": (
+            [
+                "def make():",
+                "    return [pathlib]",
+                "def outer():",
+                "    tuple = make",
+                "    def inner():",
+                "        nonlocal tuple",
+                "        tuple = make",
+                "        t = tuple()",
+                "        t += (2,)",
+                "        t[0].Path.resolve = " + evil_target,
+                "    inner()",
+                "outer()",
+            ],
+            "in-place",
+        ),
+        "G_import_shadow_deque_as_tuple": (
+            [
+                "from collections import deque as tuple",
+                "t = tuple([pathlib])",
+                "t += (2,)",
+                "t[0].Path.resolve = " + evil_target,
+            ],
+            "in-place",
+        ),
+        "G_unknown_source_lambda_call": (
+            [
+                "def make():",
+                "    return [pathlib]",
+                "def hijack():",
+                "    global tuple",
+                "    tuple = (lambda: make)()",
+                "hijack()",
+                "t = tuple()",
+                "t += (2,)",
+                "t[0].Path.resolve = " + evil_target,
+            ],
+            "in-place",
+        ),
+        "G_globals_mapping_rebind": (
+            [
+                "def make():",
+                "    return [pathlib]",
+                "globals()['tuple'] = make",
+                "t = tuple()",
+                "t += (2,)",
+                "t[0].Path.resolve = " + evil_target,
+            ],
+            "mapping",
+        ),
+        "G_module_level_defunct_global_decl": (
+            [
+                "def make():",
+                "    return [pathlib]",
+                "global tuple",
+                "tuple = make",
+                "t = tuple()",
+                "t += (2,)",
+                "t[0].Path.resolve = " + evil_target,
+            ],
+            "in-place",
+        ),
+        "G_decoy_global_decl_plus_module_rebind": (
+            [
+                "def make():",
+                "    return [pathlib]",
+                "def decoy():",
+                "    global tuple",
+                "tuple = make",
+                "t = tuple()",
+                "t += (2,)",
+                "t[0].Path.resolve = " + evil_target,
+            ],
+            "in-place",
+        ),
+        "G_shadowed_setattr_global_rebind": (
+            [
+                "def make():",
+                "    return [pathlib]",
+                "def fake_setattr(obj, name, value):",
+                "    globals()[name] = value",
+                "setattr = fake_setattr",
+                "setattr(None, 'tuple', make)",
+                "t = tuple()",
+                "t += (2,)",
+                "t[0].Path.resolve = " + evil_target,
+            ],
+            "mapping_write",
+        ),
+        "G_function_global_import_shadow": (
+            [
+                "def hijack():",
+                "    global tuple",
+                "    from collections import deque as tuple",
+                "hijack()",
+                "t = tuple([pathlib])",
+                "t += (2,)",
+                "t[0].Path.resolve = " + evil_target,
+            ],
+            "in-place",
+        ),
+        "G_exec_dynamic_global_rebind": (
+            [
+                "def make():",
+                "    return [pathlib]",
+                "def hijack():",
+                "    exec('global tuple; tuple = make')",
+                "hijack()",
+                "t = tuple()",
+                "t += (2,)",
+                "t[0].Path.resolve = " + evil_target,
+            ],
+            "in-place",
+        ),
+        "G_eval_dynamic_global_rebind": (
+            [
+                "def make():",
+                "    return [pathlib]",
+                "def hijack():",
+                "    eval(\"globals().__setitem__('tuple', make)\")",
+                "hijack()",
+                "t = tuple()",
+                "t += (2,)",
+                "t[0].Path.resolve = " + evil_target,
+            ],
+            "in-place",
+        ),
+    }
+    for label, (lines, reason_kind) in attacks.items():
+        injection_source = _task169_attack(*lines)
+        source = _caller().replace("import duckdb\n", "import duckdb\n" + injection_source, 1)
+        (project / "scripts" / "rebuild_probe.py").write_text(source, encoding="utf-8")
+        proof = _schema_proof(project, source)
+        assert proof.status == "unsupported", (label, proof.rejections[:5])
+        assert len(proof.bindings) in {0, 5}, (label, len(proof.bindings))
+        identity = ro_ast._function_identity_pollution(_task167_scope(source))
+        assert identity is not None, (label, identity)
+        if reason_kind == "mapping":
+            assert "function identity namespace is written via mapping" in identity, (
+                label,
+                identity,
+            )
+        elif reason_kind == "mapping_write":
+            assert (
+                "mutable mapping write has no proven plain-data provenance" in identity
+            ), (label, identity)
+        else:
+            assert "in-place operator target has no proven plain-data provenance" in identity, (
+                label,
+                identity,
+            )
+        runtime = _task162_live(driver, tmp_path / f"task169_identity_{label}.duckdb")
+        assert runtime["tables"] == ["evil_written"], (label, runtime["tables"])
+        imported = Path(str(runtime["module"]))
+        assert imported.is_relative_to(evil), (label, imported)
+        assert not imported.is_relative_to(project), (label, imported)
+
+
+def test_task169_builtin_identity_plain_and_immutable_controls_stay_proven(
+    tmp_path: Path,
+) -> None:
+    """canonical builtin identity 收紧不能误杀合法路径：literal int/str/tuple 重绑、
+    canonical tuple()/frozenset()/dict() 构造、plain dict |=、json.loads 数据/子 dict、
+    plain helper 返回与 kwargs 容器均保持 proven/facts=5/child project 四表。"""
+    project, evil, driver = _task162_package(tmp_path)
+    controls = {
+        "P_int_rebind": ["n = 0", "n += 1", "assert n == 1"],
+        "P_str_rebind": ["s = 'a'", "s += 'b'", "assert s == 'ab'"],
+        "P_tuple_literal_rebind": [
+            "t = (1, 2)",
+            "t += (2,)",
+            "assert t == (1, 2, 2)",
+        ],
+        "P_tuple_ctor_rebind": [
+            "t = tuple([1, 2])",
+            "t += (3,)",
+            "assert t == (1, 2, 3)",
+        ],
+        "P_frozenset_ctor_rebind": [
+            "t = frozenset([1, 2])",
+            "t |= frozenset([3])",
+            "assert t == frozenset([1, 2, 3])",
+        ],
+        "P_dict_ctor_ior": [
+            "d = dict(a=1)",
+            "d |= {'a': 2}",
+            "assert d['a'] == 2",
+        ],
+        "P_plain_list_iadd": [
+            "x = [1]",
+            "x += [2]",
+            "assert x == [1, 2]",
+        ],
+        "P_json_loads_ior": [
+            "from json import loads",
+            "d = loads('{\"a\": 1}')",
+            "d |= {'a': 2}",
+            "assert d['a'] == 2",
+        ],
+        "P_helper_plain_dict_return": [
+            "def make():",
+            "    return {'a': 1}",
+            "r = make()",
+            "assert r['a'] == 1",
+        ],
+        "P_json_subdict_selector": [
+            "from json import loads",
+            "d = loads('{\"a\": {\"b\": 1}}')",
+            "x = d['a']",
+            "assert x['b'] == 1",
+        ],
+        "P_kwargs_plain_container": [
+            "def f(**kw):",
+            "    return kw",
+            "r = f(a=1, b=2)",
+            "assert r['a'] == 1",
+        ],
+    }
+    for label, lines in controls.items():
+        injection_source = _task169_attack(*lines)
+        source = _caller().replace("import duckdb\n", "import duckdb\n" + injection_source, 1)
+        (project / "scripts" / "rebuild_probe.py").write_text(source, encoding="utf-8")
+        proof = _schema_proof(project, source)
+        assert proof.status == STATUS_PROVEN, (label, proof.rejections[:5])
+        assert len(proof.bindings) == 5, (label, len(proof.bindings))
+        identity = ro_ast._function_identity_pollution(_task167_scope(source))
+        assert identity is None, (label, identity)
+        runtime = _task162_live(driver, tmp_path / f"task169_plain_{label}.duckdb")
+        assert runtime["tables"] == [
+            "alpha",
+            "beta",
+            "schema_migrations",
+            "stock_meta",
+        ], (label, runtime["tables"])
+        imported = Path(str(runtime["module"]))
+        assert imported.is_relative_to(project), (label, imported)
+        assert not imported.is_relative_to(evil), (label, imported)
+
+
+def test_task169_uncalled_global_rebind_and_builtins_namespace_fail_closed(
+    tmp_path: Path,
+) -> None:
+    """focused 边界：global rebind 赋值存在但运行期未执行（defunct/uncalled）仍须
+    bounded fail-close（不冒充 live）；builtins.tuple 直接修改属于 unknown global
+    namespace，同样拒绝。child 对 uncalled case 真实以 AttributeError 结束（不是
+    evil_written）；builtins 修改只做 proof 拒绝记录（隔离 child 的 import 机制本身会
+    先被破坏，不计 live 证据）。"""
+    project, evil, driver = _task162_package(tmp_path)
+    evil_target = _TASK169_EVIL
+    uncalled_lines = [
+        "def make():",
+        "    return [pathlib]",
+        "def hijack():",
+        "    global tuple",
+        "    tuple = make",
+        "t = tuple()",
+        "t += (2,)",
+        "t[0].Path.resolve = " + evil_target,
+    ]
+    source = _caller().replace(
+        "import duckdb\n",
+        "import duckdb\n" + _task169_attack(*uncalled_lines),
+        1,
+    )
+    (project / "scripts" / "rebuild_probe.py").write_text(source, encoding="utf-8")
+    proof = _schema_proof(project, source)
+    assert proof.status == "unsupported", proof.rejections[:5]
+    assert len(proof.bindings) == 5, len(proof.bindings)
+    identity = ro_ast._function_identity_pollution(_task167_scope(source))
+    assert identity is not None
+    assert "in-place operator target has no proven plain-data provenance" in identity
+    destination = tmp_path / "task169_uncalled_global.duckdb"
+    completed = subprocess.run(
+        [sys.executable, "-I", str(driver), str(destination)],
+        cwd=str(destination.parent),
+        capture_output=True,
+        text=True,
+        timeout=180,
+        check=False,
+    )
+    assert completed.returncode != 0, completed.stdout[-300:]
+    assert "evil_written" not in completed.stdout, completed.stdout[-300:]
+
+    builtins_lines = [
+        "import builtins",
+        "def make():",
+        "    return [pathlib]",
+        "builtins.tuple = make",
+        "t = tuple()",
+        "t += (2,)",
+        "t[0].Path.resolve = " + evil_target,
+    ]
+    builtins_source = _caller().replace(
+        "import duckdb\n",
+        "import duckdb\n" + _task169_attack(*builtins_lines),
+        1,
+    )
+    builtins_proof = _schema_proof(project, builtins_source)
+    assert builtins_proof.status == "unsupported", builtins_proof.rejections[:5]
+    assert len(builtins_proof.bindings) == 5, len(builtins_proof.bindings)
+    assert any("builtins.tuple" in item for item in builtins_proof.rejections), (
+        builtins_proof.rejections[:5],
+    )
