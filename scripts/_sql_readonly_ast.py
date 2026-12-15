@@ -2288,15 +2288,13 @@ def _function_identity_pollution(scope: _Scope) -> str | None:
     scoped_fields: _LocalObjectFacts | None = None
     registry_facts: _ImportRegistryFacts | None = None
 
-    def _caller_owned_container(receiver: ast.expr, node: ast.AST) -> bool:
-        """receiver 是已证 caller-owned data/object field → 由 field source 归因。"""
+    def _scoped_fields() -> _LocalObjectFacts:
         nonlocal scoped_fields
         if scoped_fields is None:
             scoped_fields = _LocalObjectFacts(
                 scope, _ImportedMemberFacts(scope.tree, scope.imports)
             )
-        category = scoped_fields.category_of(receiver, node)
-        return isinstance(category, str) and not scoped_fields.flagged(category)
+        return scoped_fields
 
     def _registry_receiver(receiver: ast.expr) -> bool:
         """import-resolution registry 由 F7 registry guard 负责，不在此重复拒绝。"""
@@ -2372,8 +2370,6 @@ def _function_identity_pollution(scope: _Scope) -> str | None:
             receiver = target.func.value
             if _identity_receiver(receiver, aliases) or _provenance_identity(receiver, ctx):
                 return f"function identity namespace is mutated: {mutation.target}"
-            if _provenance_copy(receiver, ctx):
-                continue
             if mutation.name in _FUNCTION_IDENTITY_SLOTS and not _provenance_plain(
                 receiver, ctx
             ):
@@ -2382,14 +2378,29 @@ def _function_identity_pollution(scope: _Scope) -> str | None:
                     f"{mutation.target}"
                 )
             method = target.func.attr
-            if method in _MUTATING_METHODS and not _provenance_plain(receiver, ctx):
-                # 共享 catalog 新增 append/extend/insert/remove/reverse/sort 后，
-                # caller-owned 字段容器由 field source 归因（B3d plain control 保持
-                # proven），import registry 由 F7 负责；其余 unknown receiver 仍
-                # fail closed（可能实际运行在 module globals/function namespace）。
+            if method in _MUTATING_METHODS:
+                # review-166 default-deny：共享 catalog 的每个 mutator receiver 必须
+                # 要么是 scope-aware 的 detached/plain/copy 自有数据（含已验证 bounded
+                # pure record 集合与 canonical data factory），要么精确归属到唯一同一个
+                # caller-owned field（由 _index_field_container_mutations mutate/taint
+                # 该 field source union），要么由 F7 单独负责的 import registry。任何
+                # 不可归属/多来源/条件/预算截断/普通表达式（getattr/IfExp/BoolOp/
+                # list-index 等）都 fail close；不再用宽松 container/container:mixed
+                # tag 或跨 scope 的 plain/copy 路径当第二授权。
+                # lambda 形参/局部 alias 不是 FunctionDef helper 的既有实参归因；
+                # 其运行期可能承载 caller-owned field/module namespace，按 lambda-local
+                # receiver fail close（不能借用同名 module/outer plain 绑定授权）。
+                if _scoped_fields()._receiver_uses_lambda_local(receiver, target):
+                    return (
+                        "container mutator call has no proven plain-data provenance "
+                        "(receiver may alias module/function identity namespace): "
+                        f"{mutation.target}"
+                    )
                 if _registry_receiver(receiver):
                     continue
-                if _caller_owned_container(receiver, target):
+                if _scoped_fields()._mutator_receiver_data(receiver, target):
+                    continue
+                if _scoped_fields()._field_mutation_receiver(receiver, target) is not None:
                     continue
                 return (
                     "container mutator call has no proven plain-data provenance "
@@ -8714,6 +8725,10 @@ _MIXED_DATA = "container:mixed"
 # ADD content (added value exprs enter the field source union), while
 # remove/reverse/sort/pop/clear/... delete or reorder and taint the whole field.
 _CONTAINER_ADD_CALL_METHODS = frozenset({"append", "extend", "insert"})
+# review-166: mutator receiver 归属预算。预算截断/循环/多来源都不再是“跳过”，而是
+# fail close；不得靠调大预算或增补 alias 形状来放行。
+_MUTATOR_ALIAS_BUDGET = 16
+_MUTATOR_DATA_DEPTH = 10
 # unbound literal builtin dispatch shape: list.insert(h.rows, 0, pathlib) has the
 # same semantics as h.rows.insert(0, pathlib); only the receiver shape is inferred
 # here, the method catalog is still _MUTATING_METHODS.
@@ -9758,6 +9773,7 @@ class _LocalObjectFacts:
         self._nominal_cache: dict[int, bool] = {}
         self._precomputed_field_categories: dict[tuple[int, str], list[str]] = {}
         self._dynamic_object_classes: set[int] = set()
+        self._pure_record_cache: dict[int, bool] = {}
         self._pctx: _ProvenanceContext | None = None
         self._build()
 
@@ -10628,18 +10644,32 @@ class _LocalObjectFacts:
         return None
 
     def _field_mutation_receiver(
-        self, receiver: ast.expr, node: ast.AST, depth: int = 0
+        self,
+        receiver: ast.expr,
+        node: ast.AST,
+        depth: int = 0,
+        seen: set[int] | None = None,
     ) -> tuple[str, str, bool] | None:
-        """in-place mutator field target: single-level obj.field -> (category, field, nested).
+        """in-place mutator field target: obj.field -> (category, field, nested).
 
-        alias (l = h.rows) follows a unique same-scope binding; deeper attribute/
-        subscript chains (h.a.b, h.rows[0]) mutate a shared container inside the
-        field, so the whole field is tainted.
-        """
+        review-166 default-deny 归属：alias 的**每一个**可能绑定来源都必须精确解析到
+        同一个 caller-owned field 才返回该 field；多来源/条件分支不唯一（h.rows 与
+        literal/h.other 混合）、depth 预算截断、循环、getattr/IfExp/BoolOp/普通下标等
+        非 field 表达式一律返回 None，由调用方 fail close（不再把“不唯一”当跳过）。
+        append/extend/insert 的新增元素权限由 `_index_field_container_mutations` 按
+        真实实参逐个归源/taint，不从共享 catalog 直接取得。"""
         if depth > 6:
             return None
+        if seen is None:
+            seen = set()
+        marker = id(receiver)
+        if marker in seen:
+            return None
+        seen = seen | {marker}
         if isinstance(receiver, ast.Subscript):
-            nested = self._field_mutation_receiver(receiver.value, node, depth + 1)
+            nested = self._field_mutation_receiver(
+                receiver.value, node, depth + 1, seen
+            )
             if nested is None:
                 return None
             category, attr, _nested = nested
@@ -10652,7 +10682,9 @@ class _LocalObjectFacts:
                 ("object:", "class:")
             ):
                 return category, receiver.attr, False
-            nested = self._field_mutation_receiver(receiver.value, node, depth + 1)
+            nested = self._field_mutation_receiver(
+                receiver.value, node, depth + 1, seen
+            )
             if nested is None:
                 return None
             category, attr, _nested = nested
@@ -10661,29 +10693,302 @@ class _LocalObjectFacts:
             values = self._field_mutation_alias_values(
                 self._scope_key(node), receiver.id
             )
-            if values is not None and len(values) == 1:
-                return self._field_mutation_receiver(values[0], node, depth + 1)
+            if not values or len(values) > _MUTATOR_ALIAS_BUDGET:
+                return None
+            targets: list[tuple[str, str, bool]] = []
+            for value in values:
+                found = self._field_mutation_receiver(value, node, depth + 1, seen)
+                if found is None:
+                    return None
+                targets.append(found)
+            first = targets[0]
+            if any(target != first for target in targets):
+                return None
+            return first
         return None
 
     @staticmethod
     def _field_mutation_added_values(
-        method: str, args: list[ast.expr]
+        method: str,
+        args: list[ast.expr],
+        keywords: list[ast.keyword],
     ) -> list[ast.expr] | None:
-        """added-content sources for shared catalog kinds; None = reorder -> taint."""
+        """added-content sources for shared catalog kinds; None = taint 整个 field。
+
+        只有共享 catalog 的调用 shape 明确（arity 精确、无 kwargs、无 Starred、extend
+        的字面量容器无 Starred 元素）且实参 source 可逐个交给 field source union 时
+        才返回；否则 fail close 为 None，由 caller taint，不从方法名直接授予元素权限。
+        """
         if method not in _CONTAINER_ADD_CALL_METHODS:
+            return None
+        if keywords:
             return None
         if any(isinstance(argument, ast.Starred) for argument in args):
             return None
         if method == "insert":
-            return [args[1]] if len(args) >= 2 else None
+            return [args[1]] if len(args) == 2 else None
         if method == "append":
-            return [args[0]] if args else None
-        argument = args[0] if args else None
-        if isinstance(argument, (ast.List, ast.Tuple, ast.Set)):
-            return [
-                item for item in argument.elts if not isinstance(item, ast.Starred)
-            ]
-        return None
+            return [args[0]] if len(args) == 1 else None
+        if len(args) != 1:
+            return None
+        argument = args[0]
+        if not isinstance(argument, (ast.List, ast.Tuple, ast.Set)):
+            return None
+        if any(isinstance(item, ast.Starred) for item in argument.elts):
+            return None
+        return list(argument.elts)
+
+    def _shadowed_in_lexical_scope(self, name: str, node: ast.AST) -> bool:
+        """canonical builtin/复制构造名是否被当前或外层 lexical binding 遮蔽。
+
+        只看 Python 真实 lexical 链（class body 不进入 method scope）；comprehension
+        target 按共享父节点检查。imported `json`/`hashlib` 等已在各自 canonical
+        import 证据里验证唯一来源，不在本 helper 里误判为 shadow。"""
+        key: object | None = self._scope_key(node)
+        seen: set[object] = set()
+        while key is not None and key not in seen:
+            seen.add(key)
+            if name in self._scope_locals.get(key, ()):
+                return True
+            key = self._parent_scope.get(key)
+        if name in self._module_names or name in self.scope.imports:
+            return True
+        return self._comprehension_shadows(node, name)  # type: ignore[arg-type]
+
+    def _pure_record_class(
+        self, func: ast.expr, node: ast.AST
+    ) -> ast.ClassDef | None:
+        if not isinstance(func, ast.Name):
+            return None
+        category = self._resolve_expr(func, self._scope_key(node), None, 0)
+        if not (isinstance(category, str) and category.startswith("class:")):
+            return None
+        klass = self._class_of(category)
+        if klass is None:
+            return None
+        cached = self._pure_record_cache.get(id(klass))
+        if cached is None:
+            cached = _pure_record_definition(
+                klass, self.scope.inventory, self.scope.imports
+            )
+            self._pure_record_cache[id(klass)] = cached
+        return klass if cached else None
+
+    def _lambda_local_names(self, node: ast.AST) -> set[str]:
+        """mutator 节点所在 lambda 链的形参/局部 Store 名（含嵌套 lambda 闭包）。
+
+        `_scope_key` 不把 Lambda 单独建模，运行期 lambda 形参/局部名可承载任意
+        caller-owned 值；bounded 证明不把这种 receiver 借用同名 module/outer 绑定。"""
+        names: set[str] = set()
+        current: ast.AST | None = self.parents.get(id(node))
+        while current is not None:
+            if isinstance(current, ast.Lambda):
+                arguments = current.args
+                for argument in (
+                    list(arguments.posonlyargs)
+                    + list(arguments.args)
+                    + list(arguments.kwonlyargs)
+                ):
+                    names.add(argument.arg)
+                if arguments.vararg is not None:
+                    names.add(arguments.vararg.arg)
+                if arguments.kwarg is not None:
+                    names.add(arguments.kwarg.arg)
+                for item in self._own_scope_nodes(current):
+                    if isinstance(item, ast.Name) and isinstance(item.ctx, ast.Store):
+                        names.add(item.id)
+            current = self.parents.get(id(current))
+        return names
+
+    def _receiver_uses_lambda_local(self, receiver: ast.expr, node: ast.AST) -> bool:
+        local_names = self._lambda_local_names(node)
+        if not local_names:
+            return False
+        return any(
+            isinstance(item, ast.Name) and item.id in local_names
+            for item in ast.walk(receiver)
+        )
+
+    def _mutator_receiver_data(
+        self,
+        expr: ast.expr | None,
+        node: ast.AST,
+        depth: int = 0,
+        seen: set[int] | None = None,
+    ) -> bool:
+        """mutator receiver 的 bounded detached/plain/copy 自有数据证明（allow 侧）。
+
+        只在真实 lexical binding 上递归，scope-aware，不借用其它 scope 同名路径的
+        plain/copy 结论：常量、容器/f-string 字面量、普通数据表达式、json.loads/已知
+        data factory、canonical pure builtin/copy 构造（且未被 lexical shadow）、
+        已验证 bounded pure record 构造、以及这些值的别名绑定。unknown/多来源、
+        字段、getattr/helper/registry 等其它形状一律 False（fail close）；字段由
+        `_field_mutation_receiver` + field source union 单独负责。"""
+        if expr is None or depth > _MUTATOR_DATA_DEPTH:
+            return False
+        if seen is None:
+            seen = set()
+        marker = id(expr)
+        if marker in seen:
+            return False
+        seen = seen | {marker}
+        if isinstance(expr, ast.Constant):
+            return True
+        if isinstance(expr, (ast.List, ast.Tuple, ast.Set)):
+            return all(
+                self._mutator_receiver_data(item, node, depth + 1, seen)
+                for item in expr.elts
+            )
+        if isinstance(expr, ast.Dict):
+            for key, value in zip(expr.keys, expr.values, strict=False):
+                if value is None:
+                    return False
+                if key is not None and not self._mutator_receiver_data(
+                    key, node, depth + 1, seen
+                ):
+                    return False
+                if not self._mutator_receiver_data(value, node, depth + 1, seen):
+                    return False
+            return True
+        if isinstance(expr, ast.Starred):
+            return self._mutator_receiver_data(expr.value, node, depth + 1, seen)
+        if isinstance(expr, (ast.JoinedStr, ast.FormattedValue)):
+            return True
+        if isinstance(expr, ast.IfExp):
+            return self._mutator_receiver_data(
+                expr.body, node, depth + 1, seen
+            ) and self._mutator_receiver_data(expr.orelse, node, depth + 1, seen)
+        if isinstance(expr, ast.BoolOp):
+            return all(
+                self._mutator_receiver_data(value, node, depth + 1, seen)
+                for value in expr.values
+            )
+        if isinstance(expr, (ast.BinOp, ast.UnaryOp, ast.Compare)):
+            return all(
+                self._mutator_receiver_data(child, node, depth + 1, seen)
+                for child in ast.iter_child_nodes(expr)
+                if isinstance(child, ast.expr)
+            )
+        if isinstance(expr, ast.NamedExpr):
+            return self._mutator_receiver_data(expr.value, node, depth + 1, seen)
+        if isinstance(
+            expr, (ast.ListComp, ast.SetComp, ast.DictComp, ast.GeneratorExp)
+        ):
+            for generator in expr.generators:
+                if not self._mutator_receiver_data(
+                    generator.iter, node, depth + 1, seen
+                ):
+                    return False
+                if not all(
+                    self._mutator_receiver_data(cond, node, depth + 1, seen)
+                    for cond in generator.ifs
+                ):
+                    return False
+            if isinstance(expr, ast.DictComp):
+                return self._mutator_receiver_data(
+                    expr.key, node, depth + 1, seen
+                ) and self._mutator_receiver_data(expr.value, node, depth + 1, seen)
+            return self._mutator_receiver_data(expr.elt, node, depth + 1, seen)
+        if isinstance(expr, ast.Name):
+            if self._receiver_uses_lambda_local(expr, node):
+                return False
+            if self._comprehension_shadows(expr, expr.id):
+                return False
+            values = self._field_mutation_alias_values(
+                self._scope_key(node), expr.id
+            )
+            if not values or len(values) > _MUTATOR_ALIAS_BUDGET:
+                return False
+            return all(
+                self._mutator_receiver_data(value, node, depth + 1, seen)
+                for value in values
+            )
+        if isinstance(expr, ast.Subscript):
+            return self._mutator_receiver_data(expr.value, node, depth + 1, seen)
+        if isinstance(expr, ast.Call):
+            func = expr.func
+            ctx = self._plain_context()
+            if isinstance(func, ast.Name):
+                if func.id in ctx.json_loaders:
+                    return True
+                factory = ctx.data_factory_locals.get(func.id)
+                if factory is not None and factory[1] in (
+                    _PROVENANCE_DATA_FACTORY_MEMBERS.get(factory[0], frozenset())
+                ):
+                    return all(
+                        self._mutator_receiver_data(arg, node, depth + 1, seen)
+                        for arg in expr.args
+                    ) and all(
+                        keyword.arg is not None
+                        and self._mutator_receiver_data(
+                            keyword.value, node, depth + 1, seen
+                        )
+                        for keyword in expr.keywords
+                    )
+                if func.id in _COPY_CONSTRUCTOR_NAMES or func.id in _PURE_BUILTIN_CALLS:
+                    if self._shadowed_in_lexical_scope(func.id, node):
+                        return False
+                    return all(
+                        self._mutator_receiver_data(arg, node, depth + 1, seen)
+                        for arg in expr.args
+                    ) and all(
+                        keyword.arg is not None
+                        and self._mutator_receiver_data(
+                            keyword.value, node, depth + 1, seen
+                        )
+                        for keyword in expr.keywords
+                    )
+                if self._pure_record_class(func, node) is not None:
+                    if any(isinstance(arg, ast.Starred) for arg in expr.args):
+                        return False
+                    if any(keyword.arg is None for keyword in expr.keywords):
+                        return False
+                    return all(
+                        _pure_record_value(arg) for arg in expr.args
+                    ) and all(
+                        keyword.arg is not None and _pure_record_value(keyword.value)
+                        for keyword in expr.keywords
+                    )
+                return False
+            if isinstance(func, ast.Attribute):
+                if (
+                    func.attr == "copy"
+                    and not expr.args
+                    and not expr.keywords
+                ):
+                    return self._mutator_receiver_data(
+                        func.value, node, depth + 1, seen
+                    )
+                if (
+                    func.attr in {"loads", "load"}
+                    and isinstance(func.value, ast.Name)
+                    and func.value.id in ctx.json_modules
+                ):
+                    return True
+                factory = (
+                    ctx.data_factory_locals.get(func.value.id)
+                    if isinstance(func.value, ast.Name)
+                    else None
+                )
+                if (
+                    factory is not None
+                    and factory[1] == ""
+                    and func.attr
+                    in _PROVENANCE_DATA_FACTORY_MEMBERS.get(factory[0], frozenset())
+                ):
+                    return all(
+                        self._mutator_receiver_data(arg, node, depth + 1, seen)
+                        for arg in expr.args
+                    ) and all(
+                        keyword.arg is not None
+                        and self._mutator_receiver_data(
+                            keyword.value, node, depth + 1, seen
+                        )
+                        for keyword in expr.keywords
+                    )
+                return False
+            return False
+        return False
 
     def _taint_field_container(self, category: str, attr: str) -> None:
         raw = self._class_raw(category)
@@ -10761,7 +11066,9 @@ class _LocalObjectFacts:
             added = (
                 None
                 if nested
-                else self._field_mutation_added_values(method, args)
+                else self._field_mutation_added_values(
+                    method, args, list(node.keywords)
+                )
             )
             if added is None:
                 self._taint_field_container(category, attr)

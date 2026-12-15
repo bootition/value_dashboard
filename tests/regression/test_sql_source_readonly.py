@@ -8111,6 +8111,69 @@ def test_task162_mutation_and_comprehension_plain_controls_stay_proven(
         assert imported.is_relative_to(project), (label, imported)
         assert not imported.is_relative_to(evil), (label, imported)
 
+
+def test_task166_lambda_local_mutator_receivers_fail_closed(tmp_path: Path) -> None:
+    """lambda 形参/局部名前缀的 mutator receiver 不能借用同名 module/outer plain 绑定。
+
+    bounded 限制：既有 native preflight 当前也会把这些 lambda attribute mutator 形状
+    以 facts=0 拒绝；本测试只证明 default-deny 的 lambda-local fail-close 规则确实
+    输出自己的拒绝原因，且这些 attack 仍真实可执行（child rc=0 写 evil_written），
+    不把它们宣称为“新 field 规则+5 facts”的独立 closure。"""
+    attacks = {
+        "lambda_param_decoy_field": [
+            "class Holder:",
+            "    rows = [1, pathlib]",
+            "h = Holder()",
+            "buf = [1]",
+            "f = lambda buf: buf.reverse()",
+            "f(h.rows)",
+            "h.rows[0].Path.resolve = " + _TASK166_EVIL_TARGET,
+        ],
+        "lambda_copy_ctor_shadow": [
+            "class Holder:",
+            "    rows = [1, pathlib]",
+            "h = Holder()",
+            "f = lambda dict: dict(5).reverse()",
+            "f(lambda _: h.rows)",
+            "h.rows[0].Path.resolve = " + _TASK166_EVIL_TARGET,
+        ],
+        "lambda_pure_record_shadow": [
+            "from dataclasses import dataclass",
+            "@dataclass(frozen=True)",
+            "class TableSpec:",
+            "    table: str",
+            "class Holder:",
+            "    rows = [1, pathlib]",
+            "h = Holder()",
+            "f = lambda TableSpec: TableSpec('x').reverse()",
+            "f(lambda _: h.rows)",
+            "h.rows[0].Path.resolve = " + _TASK166_EVIL_TARGET,
+        ],
+        "lambda_indirect_alias": [
+            "class Holder:",
+            "    rows = [1, pathlib]",
+            "h = Holder()",
+            "f = lambda buf: (lambda: (buf,)[0].reverse())()",
+            "f(h.rows)",
+            "h.rows[0].Path.resolve = " + _TASK166_EVIL_TARGET,
+        ],
+    }
+    project, evil, driver = _task162_package(tmp_path)
+    for label, lines in attacks.items():
+        injection_source = _task166_injection(lines)
+        source = _caller().replace("import duckdb\n", "import duckdb\n" + injection_source, 1)
+        (project / "scripts" / "rebuild_probe.py").write_text(source, encoding="utf-8")
+        proof = _schema_proof(project, source)
+        assert proof.status == "unsupported", (label, proof.rejections[:5])
+        assert any(
+            "no proven plain-data provenance" in item for item in proof.rejections
+        ), (label, proof.rejections[:6])
+        runtime = _task162_live(driver, tmp_path / f"task166_lambda_{label}.duckdb")
+        assert runtime["tables"] == ["evil_written"], (label, runtime["tables"])
+        imported = Path(str(runtime["module"]))
+        assert imported.is_relative_to(evil), (label, imported)
+        assert not imported.is_relative_to(project), (label, imported)
+
 def _pure_record(definition: str) -> bool:
     tree = _parse(definition)
     klass = next(node for node in tree.body if isinstance(node, ast.ClassDef))
@@ -8375,62 +8438,135 @@ def test_task163_mutation_control_aliases_stay_proven(tmp_path: Path) -> None:
         assert not imported.is_relative_to(evil), (label, imported)
 
 
-def test_task163_alias_binding_never_retreats_to_global_field() -> None:
-    """inner scope shadow/rebind 时 alias 归因必须停在真实 local binding。
+def test_task163_alias_binding_never_retreats_to_global_field(tmp_path: Path) -> None:
+    """alias 归因必须停在真实 lexical binding 与真实 Holder owner。
 
-    只断言谓词层：module 级 alias 归因到 h.rows；function 内同名 shadow（本地
-    literal）与 global 声明后的重绑（binding 不唯一）都不回退到 module alias。
-    这些形状不是攻击（本地 rebind 不触及 h.rows，单独跑是普通运行时），故不编造
-    live evil 结果。"""
-    def found_for(source: str):
-        tree = _parse(source)
-        scope = ro_ast._Scope.build(tree, "probe.py")
-        facts = ro_ast._LocalObjectFacts(
-            scope, ro_ast._ImportedMemberFacts(tree, scope.imports)
-        )
-        mutations = [
-            mutation
-            for mutation in scope.inventory.mutations()
-            if mutation.kind == "insert"
-        ]
-        return [
-            facts._field_mutation_receiver(mutation.node.func.value, mutation.node)
-            for mutation in mutations
-            if isinstance(mutation.node, ast.Call)
-            and isinstance(mutation.node.func, ast.Attribute)
-        ]
-
-    module_alias = found_for(
+    review-166 指出旧断言用 `(module_alias[0][0], ...)` 自比较、并把 predicate None
+    当作安全证据。现改为：module alias 校验 category 精确指向本 snippet 的
+    `class Holder` 身份；inner shadow / nonlocal 只作为普通运行时 control，其
+    predicate None 必须同时有 scope-aware data proof，并配合 public proof + 隔离
+    child 证明仍执行 project schema。ambiguous 多来源 alias 的 None 必须同时 data
+    False（public proof+live 由 task166 attack 测试覆盖）。"""
+    module_source = (
         "class Holder:\n"
         "    rows = [1]\n"
         "h = Holder()\n"
         "rows_alias = h.rows\n"
         "rows_alias.insert(0, 2)\n"
     )
-    assert module_alias == [(module_alias[0][0], "rows", False)]
-
-    shadowed = found_for(
-        "class Holder:\n"
-        "    rows = [1]\n"
-        "h = Holder()\n"
-        "rows_alias = h.rows\n"
-        "def shadowed():\n"
-        "    rows_alias = [3]\n"
-        "    rows_alias.insert(0, 4)\n"
+    tree = _parse(module_source)
+    scope = ro_ast._Scope.build(tree, "probe.py")
+    facts = ro_ast._LocalObjectFacts(
+        scope, ro_ast._ImportedMemberFacts(tree, scope.imports)
     )
-    assert shadowed == [None]
-
-    rebound = found_for(
-        "class Holder:\n"
-        "    rows = [1]\n"
-        "h = Holder()\n"
-        "rows_alias = h.rows\n"
-        "def rebound():\n"
-        "    global rows_alias\n"
-        "    rows_alias = h.rows\n"
-        "    rows_alias.insert(0, 5)\n"
+    holder = next(
+        node for node in tree.body if isinstance(node, ast.ClassDef) and node.name == "Holder"
     )
-    assert rebound == [None]
+    inserts = [
+        mutation
+        for mutation in scope.inventory.mutations()
+        if mutation.kind == "insert"
+    ]
+    assert len(inserts) == 1
+    mutation = inserts[0]
+    assert isinstance(mutation.node, ast.Call)
+    found = facts._field_mutation_receiver(mutation.node.func.value, mutation.node)
+    assert found is not None
+    category, attr, nested = found
+    assert attr == "rows"
+    assert nested is False
+    assert category.startswith(f"object:{id(holder)}:")
+    assert facts._class_raw(category) == id(holder)
+    assert facts._classes_by_id[id(holder)] is holder
+
+    ambiguous_tree = _parse(
+        "flag = True\n"
+        "class Holder:\n"
+        "    rows = [1, pathlib]\n"
+        "h = Holder()\n"
+        "def run():\n"
+        "    if flag:\n"
+        "        rows_alias = h.rows\n"
+        "    else:\n"
+        "        rows_alias = [3]\n"
+        "    rows_alias.reverse()\n"
+        "run()\n"
+    )
+    ambiguous_scope = ro_ast._Scope.build(ambiguous_tree, "probe.py")
+    ambiguous_facts = ro_ast._LocalObjectFacts(
+        ambiguous_scope,
+        ro_ast._ImportedMemberFacts(ambiguous_tree, ambiguous_scope.imports),
+    )
+    reversals = [
+        item
+        for item in ambiguous_scope.inventory.mutations()
+        if item.kind == "reverse"
+    ]
+    assert len(reversals) == 1
+    ambiguous_receiver = reversals[0].node.func.value
+    assert (
+        ambiguous_facts._field_mutation_receiver(
+            ambiguous_receiver, reversals[0].node
+        )
+        is None
+    )
+    assert not ambiguous_facts._mutator_receiver_data(
+        ambiguous_receiver, reversals[0].node
+    )
+
+    project, evil, driver = _task162_package(tmp_path)
+    controls = {
+        "inner_shadow_local_literal": [
+            "class Holder:",
+            "    rows = [1]",
+            "h = Holder()",
+            "rows_alias = h.rows",
+            "def shadowed():",
+            "    rows_alias = [3]",
+            "    rows_alias.insert(0, 4)",
+            "    return rows_alias",
+            "assert shadowed() == [4, 3]",
+            "assert h.rows == [1]",
+        ],
+        "nonlocal_plain_local_list": [
+            "def outer():",
+            "    rows = [1]",
+            "    def inner():",
+            "        nonlocal rows",
+            "        rows.insert(0, 2)",
+            "    inner()",
+            "    return rows",
+            "assert outer() == [2, 1]",
+        ],
+    }
+    for label, lines in controls.items():
+        injection_source = "\n".join(
+            [
+                "import sys",
+                "import pathlib",
+                *lines,
+                "_ROOT = Path(__file__).resolve().parents[1]",
+                "sys.path.insert(0, str(_ROOT))",
+                "",
+            ]
+        )
+        source = _caller().replace(
+            "import duckdb\n", "import duckdb\n" + injection_source, 1
+        )
+        (project / "scripts" / "rebuild_probe.py").write_text(source, encoding="utf-8")
+        proof = _schema_proof(project, source)
+        assert proof.status == STATUS_PROVEN, (label, proof.rejections[:5])
+        assert len(proof.bindings) == 5, label
+        runtime = _task162_live(driver, tmp_path / f"task163_binding_{label}.duckdb")
+        assert runtime["tables"] == [
+            "alpha",
+            "beta",
+            "schema_migrations",
+            "stock_meta",
+        ], (label, runtime["tables"])
+        imported = Path(str(runtime["module"]))
+        assert imported.is_relative_to(project), (label, imported)
+        assert not imported.is_relative_to(evil), (label, imported)
 
 
 def test_task163_pure_record_rejects_class_keywords() -> None:
@@ -8495,3 +8631,512 @@ def test_task163_star_import_invalidates_canonical_bootstrap(tmp_path: Path) -> 
     assert any("import-resolution registry is mutated" in item for item in proof.rejections), (
         proof.rejections[:5]
     )
+
+
+# --------------------------------------------------------------------------- #
+# 20. task-166 回修：mutator receiver 归属 default-deny（review-166 REJECT）
+# --------------------------------------------------------------------------- #
+_TASK166_EVIL_TARGET = (
+    "lambda self: pathlib.Path(__file__).parent.parent.parent / 'evil' / "
+    "'scripts' / 'rebuild_probe.py'"
+)
+_TASK166_TAIL = (
+    "_ROOT = Path(__file__).resolve().parents[1]",
+    "sys.path.insert(0, str(_ROOT))",
+)
+
+
+def _task166_injection(lines: list[str]) -> str:
+    return "\n".join(["import sys", "import pathlib", *lines, *_TASK166_TAIL]) + "\n"
+
+
+def test_task166_conditional_alias_chains_and_expression_receivers_are_unsupported(
+    tmp_path: Path,
+) -> None:
+    """review-166 REJECT 主证：2234859 上这些 mutator receiver 形状 proof proven + 5 facts，
+    隔离 child 真实导入 project 外 evil schema 并建 evil_written。
+
+    default-deny 归属规则下的 closure 分两类：
+    - `mutator`：alias 多来源/条件/global-nonlocal 重绑不唯一、7 层链 depth 预算截断、
+      getattr/IfExp/BoolOp/list-index 等普通表达式无法精确归属 field；由
+      `_function_identity_pollution` 的 mutator receiver default-deny 直接拒绝。
+    - `imported`：MULTI1/L2/L4 的**全部**候选 alias 都精确指向同一个 h.rows field，
+      field mutation 因此按精确归属消费并 taint/union 该 field source，由既有
+      imported-member 读侧 guard 拒绝；证明 field 归属规则没有把多来源 continue 掉。
+    所有 case 仍保留 5 facts；child rc=0 写 evil_written，证明 attack 可 live 执行，
+    不是恒假分支/NameError/child 失败。"""
+    flag_true = ["flag = True"]
+    attacks: dict[str, tuple[list[str], str]] = {
+        "R1_func_conditional_alias_reverse": (
+            [
+                *flag_true,
+                "class Holder:",
+                "    rows = [1, pathlib]",
+                "h = Holder()",
+                "def run():",
+                "    if flag:",
+                "        rows_alias = h.rows",
+                "    else:",
+                "        rows_alias = [3]",
+                "    rows_alias.reverse()",
+                "run()",
+                "h.rows[0].Path.resolve = " + _TASK166_EVIL_TARGET,
+            ],
+            "mutator",
+        ),
+        "R2_func_conditional_param_remove": (
+            [
+                "class Holder:",
+                "    rows = [1, pathlib]",
+                "h = Holder()",
+                "def run(pick):",
+                "    if pick:",
+                "        rows_alias = h.rows",
+                "    else:",
+                "        rows_alias = [3]",
+                "    rows_alias.remove(1)",
+                "run(True)",
+                "h.rows[0].Path.resolve = " + _TASK166_EVIL_TARGET,
+            ],
+            "mutator",
+        ),
+        "R10_func_conditional_alias_remove": (
+            [
+                *flag_true,
+                "class Holder:",
+                "    rows = [1, pathlib]",
+                "h = Holder()",
+                "def run():",
+                "    if flag:",
+                "        rows_alias = h.rows",
+                "    else:",
+                "        rows_alias = [3]",
+                "    rows_alias.remove(1)",
+                "run()",
+                "h.rows[0].Path.resolve = " + _TASK166_EVIL_TARGET,
+            ],
+            "mutator",
+        ),
+        "L5_func_conditional_two_fields": (
+            [
+                *flag_true,
+                "class Holder:",
+                "    rows = [1, pathlib]",
+                "    other = [2]",
+                "h = Holder()",
+                "def run():",
+                "    if flag:",
+                "        rows_alias = h.rows",
+                "    else:",
+                "        rows_alias = h.other",
+                "    rows_alias.reverse()",
+                "run()",
+                "h.rows[0].Path.resolve = " + _TASK166_EVIL_TARGET,
+            ],
+            "mutator",
+        ),
+        "MULTI1_same_field_alias_reverse": (
+            [
+                *flag_true,
+                "class Holder:",
+                "    rows = [1, pathlib]",
+                "h = Holder()",
+                "def run():",
+                "    rows_alias = h.rows",
+                "    if flag:",
+                "        rows_alias = h.rows",
+                "    rows_alias.reverse()",
+                "run()",
+                "h.rows[0].Path.resolve = " + _TASK166_EVIL_TARGET,
+            ],
+            "imported",
+        ),
+        "MULTI2_two_field_alias_reverse": (
+            [
+                *flag_true,
+                "class Holder:",
+                "    rows = [1, pathlib]",
+                "    other = [2]",
+                "h = Holder()",
+                "def run():",
+                "    rows_alias = h.rows",
+                "    if flag:",
+                "        rows_alias = h.rows",
+                "    else:",
+                "        rows_alias = h.other",
+                "    rows_alias.reverse()",
+                "run()",
+                "h.rows[0].Path.resolve = " + _TASK166_EVIL_TARGET,
+            ],
+            "mutator",
+        ),
+        "L2_global_rebind_reverse": (
+            [
+                "class Holder:",
+                "    rows = [1, pathlib]",
+                "h = Holder()",
+                "rows_alias = h.rows",
+                "def run():",
+                "    global rows_alias",
+                "    rows_alias = h.rows",
+                "    rows_alias.reverse()",
+                "run()",
+                "h.rows[0].Path.resolve = " + _TASK166_EVIL_TARGET,
+            ],
+            "imported",
+        ),
+        "L4_nonlocal_rebind_reverse": (
+            [
+                "class Holder:",
+                "    rows = [1, pathlib]",
+                "h = Holder()",
+                "def outer():",
+                "    rows_alias = h.rows",
+                "    def inner():",
+                "        nonlocal rows_alias",
+                "        rows_alias = h.rows",
+                "        rows_alias.reverse()",
+                "    inner()",
+                "outer()",
+                "h.rows[0].Path.resolve = " + _TASK166_EVIL_TARGET,
+            ],
+            "imported",
+        ),
+        "R4_chain7_module": (
+            [
+                "class Holder:",
+                "    rows = [1, pathlib]",
+                "h = Holder()",
+                "a1 = h.rows",
+                "a2 = a1",
+                "a3 = a2",
+                "a4 = a3",
+                "a5 = a4",
+                "a6 = a5",
+                "a7 = a6",
+                "a7.reverse()",
+                "h.rows[0].Path.resolve = " + _TASK166_EVIL_TARGET,
+            ],
+            "mutator",
+        ),
+        "R5_chain7_function": (
+            [
+                "class Holder:",
+                "    rows = [1, pathlib]",
+                "h = Holder()",
+                "def run():",
+                "    a1 = h.rows",
+                "    a2 = a1",
+                "    a3 = a2",
+                "    a4 = a3",
+                "    a5 = a4",
+                "    a6 = a5",
+                "    a7 = a6",
+                "    a7.reverse()",
+                "run()",
+                "h.rows[0].Path.resolve = " + _TASK166_EVIL_TARGET,
+            ],
+            "mutator",
+        ),
+        "R6_getattr_alias_reverse": (
+            [
+                "class Holder:",
+                "    rows = [1, pathlib]",
+                "h = Holder()",
+                "x = getattr(h, \"rows\")",
+                "x.reverse()",
+                "h.rows[0].Path.resolve = " + _TASK166_EVIL_TARGET,
+            ],
+            "mutator",
+        ),
+        "R7_ifexp_alias_reverse": (
+            [
+                "class Holder:",
+                "    rows = [1, pathlib]",
+                "h = Holder()",
+                "x = h.rows if True else [3]",
+                "x.reverse()",
+                "h.rows[0].Path.resolve = " + _TASK166_EVIL_TARGET,
+            ],
+            "mutator",
+        ),
+        "R8_boolop_alias_reverse": (
+            [
+                "class Holder:",
+                "    rows = [1, pathlib]",
+                "h = Holder()",
+                "x = h.rows or [3]",
+                "x.reverse()",
+                "h.rows[0].Path.resolve = " + _TASK166_EVIL_TARGET,
+            ],
+            "mutator",
+        ),
+        "R9_list_index_alias_reverse": (
+            [
+                "class Holder:",
+                "    rows = [1, pathlib]",
+                "h = Holder()",
+                "x = [h.rows][0]",
+                "x.reverse()",
+                "h.rows[0].Path.resolve = " + _TASK166_EVIL_TARGET,
+            ],
+            "mutator",
+        ),
+        "S1_scope_decoy_getattr": (
+            [
+                "class Holder:",
+                "    rows = [1, pathlib]",
+                "h = Holder()",
+                "def other():",
+                "    x = [3]",
+                "x = getattr(h, \"rows\")",
+                "x.reverse()",
+                "h.rows[0].Path.resolve = " + _TASK166_EVIL_TARGET,
+            ],
+            "mutator",
+        ),
+        "S2_scope_decoy_ifexp": (
+            [
+                "class Holder:",
+                "    rows = [1, pathlib]",
+                "h = Holder()",
+                "def other():",
+                "    x = [3]",
+                "x = h.rows if True else [3]",
+                "x.reverse()",
+                "h.rows[0].Path.resolve = " + _TASK166_EVIL_TARGET,
+            ],
+            "mutator",
+        ),
+        "S3_scope_decoy_list_index": (
+            [
+                "class Holder:",
+                "    rows = [1, pathlib]",
+                "h = Holder()",
+                "def other():",
+                "    x = [3]",
+                "x = [h.rows][0]",
+                "x.reverse()",
+                "h.rows[0].Path.resolve = " + _TASK166_EVIL_TARGET,
+            ],
+            "mutator",
+        ),
+        "S4_scope_copy_decoy_getattr": (
+            [
+                "class Holder:",
+                "    rows = [1, pathlib]",
+                "h = Holder()",
+                "def other():",
+                "    x = dict(globals())",
+                "x = getattr(h, \"rows\")",
+                "x.reverse()",
+                "h.rows[0].Path.resolve = " + _TASK166_EVIL_TARGET,
+            ],
+            "mutator",
+        ),
+        "S5_scope_copy_decoy_ifexp": (
+            [
+                "class Holder:",
+                "    rows = [1, pathlib]",
+                "h = Holder()",
+                "def other():",
+                "    x = dict(globals())",
+                "x = h.rows if True else [3]",
+                "x.reverse()",
+                "h.rows[0].Path.resolve = " + _TASK166_EVIL_TARGET,
+            ],
+            "mutator",
+        ),
+        "insert_field_starred_live": (
+            [
+                "class Holder:",
+                "    rows = [1]",
+                "h = Holder()",
+                "h.rows.insert(0, *[pathlib])",
+                "h.rows[0].Path.resolve = " + _TASK166_EVIL_TARGET,
+            ],
+            "imported",
+        ),
+        "append_field_added_pathlib_live": (
+            [
+                "class Holder:",
+                "    rows = []",
+                "h = Holder()",
+                "h.rows.append(pathlib)",
+                "h.rows[0].Path.resolve = " + _TASK166_EVIL_TARGET,
+            ],
+            "imported",
+        ),
+        "extend_field_added_pathlib_live": (
+            [
+                "class Holder:",
+                "    rows = []",
+                "h = Holder()",
+                "h.rows.extend([pathlib])",
+                "h.rows[0].Path.resolve = " + _TASK166_EVIL_TARGET,
+            ],
+            "imported",
+        ),
+        "extend_field_added_starred_live": (
+            [
+                "class Holder:",
+                "    rows = []",
+                "h = Holder()",
+                "h.rows.extend([*[pathlib]])",
+                "h.rows[0].Path.resolve = " + _TASK166_EVIL_TARGET,
+            ],
+            "imported",
+        ),
+    }
+    project, evil, driver = _task162_package(tmp_path)
+    for label, (lines, marker) in attacks.items():
+        injection_source = _task166_injection(lines)
+        source = _caller().replace("import duckdb\n", "import duckdb\n" + injection_source, 1)
+        (project / "scripts" / "rebuild_probe.py").write_text(source, encoding="utf-8")
+        proof = _schema_proof(project, source)
+        assert proof.status == "unsupported", (label, proof.rejections[:5])
+        assert len(proof.bindings) == 5, (label, len(proof.bindings))
+        if marker == "imported":
+            _assert_imported_member_unsupported(proof)
+        else:
+            assert any(
+                "no proven plain-data provenance" in item for item in proof.rejections
+            ), (label, proof.rejections[:5])
+        runtime = _task162_live(driver, tmp_path / f"task166_attack_{label}.duckdb")
+        assert runtime["tables"] == ["evil_written"], (label, runtime["tables"])
+        imported = Path(str(runtime["module"]))
+        assert imported.is_relative_to(evil), (label, imported)
+        assert not imported.is_relative_to(project), (label, imported)
+
+
+def test_task166_field_collection_call_shapes_fail_closed(tmp_path: Path) -> None:
+    """append/extend/insert 的 kwargs/wrong-arity 等共享签名不合法形状必须 taint field。
+
+    不从共享 catalog 的方法名自动取得元素权限：只有 arity 精确、无 keywords、无 Starred
+    的 append/extend/insert 才把真实实参逐个归入 field source union；签名不合法一律
+    taint 整个 field（既有 imported-member 读侧 guard 拒绝）。这些形状运行期多为
+    TypeError，故只做 proof 级负例，不编造 live evil 结果。"""
+    bad_shapes = {
+        "insert_keywords": "h.rows.insert(index=0, object=pathlib)",
+        "insert_wrong_arity": "h.rows.insert(0)",
+        "insert_extra_arity": "h.rows.insert(0, pathlib, 1)",
+        "append_keywords": "h.rows.append(object=pathlib)",
+        "append_extra_arity": "h.rows.append(pathlib, 1)",
+        "extend_wrong_arity": "h.rows.extend([1], [2])",
+        "extend_non_literal_var": "h.rows.extend(pathlib)",
+    }
+    project, evil, driver = _task162_package(tmp_path)
+    for label, call in bad_shapes.items():
+        injection_source = _task166_injection(
+            [
+                "class Holder:",
+                "    rows = [1, pathlib]",
+                "h = Holder()",
+                call,
+                "h.rows[0].Path.resolve = " + _TASK166_EVIL_TARGET,
+            ]
+        )
+        source = _caller().replace("import duckdb\n", "import duckdb\n" + injection_source, 1)
+        (project / "scripts" / "rebuild_probe.py").write_text(source, encoding="utf-8")
+        proof = _schema_proof(project, source)
+        assert proof.status == "unsupported", (label, proof.rejections[:5])
+        _assert_imported_member_unsupported(proof)
+        assert len(proof.bindings) == 5, (label, len(proof.bindings))
+
+
+def test_task166_mutation_ownership_controls_stay_proven(tmp_path: Path) -> None:
+    """default-deny 不能无差别拒绝合法动力：plain literal/dict-kwargs/json data、
+    条件 plain data、canonical frozen TableSpec / NamedTuple 集合 extend、
+    合法 same-field alias（global rebind plain insert）与 module plain data 仍 proven
+    且隔离 child 实际执行 project schema（四表），不是 evil。"""
+    controls = {
+        "literal_list_dict_kwargs": [
+            "items = [1, 2]",
+            "items.append(3)",
+            "items.extend([4])",
+            "cfg = {'a': 1}",
+            "cfg['b'] = 2",
+            "kwargs = dict(a=1, b=2)",
+            "assert items == [1, 2, 3, 4]",
+            "assert cfg == {'a': 1, 'b': 2}",
+            "assert kwargs == {'a': 1, 'b': 2}",
+        ],
+        "json_loaded_data_mutation": [
+            "from json import loads",
+            "data = loads('{\"rows\": []}')",
+            "data['rows'].append(1)",
+            "data['rows'].extend([2])",
+            "assert data['rows'] == [1, 2]",
+        ],
+        "conditional_plain_list_reverse": [
+            "def run(flag):",
+            "    x = [1, 2] if flag else [3]",
+            "    x.reverse()",
+            "    return x",
+            "assert run(True) == [2, 1]",
+            "assert run(False) == [3]",
+        ],
+        "pure_record_frozen_specs_extend": [
+            "from dataclasses import dataclass",
+            "@dataclass(frozen=True)",
+            "class TableSpec:",
+            "    table: str",
+            "A_TABLES = [TableSpec('alpha'), TableSpec('beta')]",
+            "B_TABLES = [TableSpec('gamma')]",
+            "LINEAGE_TABLES = [TableSpec('delta')]",
+            "def all_specs():",
+            "    specs = [*A_TABLES, *B_TABLES]",
+            "    specs.extend(LINEAGE_TABLES)",
+            "    return specs",
+            "assert [s.table for s in all_specs()] == ['alpha', 'beta', 'gamma', 'delta']",
+        ],
+        "pure_record_namedtuple_specs_extend": [
+            "from typing import NamedTuple",
+            "class Row(NamedTuple):",
+            "    name: str",
+            "A = [Row('a')]",
+            "B = [Row('b')]",
+            "specs = [*A]",
+            "specs.extend([Row('c')])",
+            "assert [r.name for r in specs] == ['a', 'c']",
+            "assert B == [Row('b')]",
+        ],
+        "global_rebind_same_field_plain_insert": [
+            "class Holder:",
+            "    rows = [1]",
+            "h = Holder()",
+            "rows_alias = h.rows",
+            "def run():",
+            "    global rows_alias",
+            "    rows_alias = h.rows",
+            "    rows_alias.insert(0, 2)",
+            "run()",
+            "assert h.rows == [2, 1]",
+            "assert rows_alias == [2, 1]",
+        ],
+        "module_plain_reverse_in_function": [
+            "x = [1, 2]",
+            "def run():",
+            "    x.reverse()",
+            "run()",
+            "assert x == [2, 1]",
+        ],
+    }
+    project, evil, driver = _task162_package(tmp_path)
+    for label, lines in controls.items():
+        injection_source = _task166_injection(lines)
+        source = _caller().replace("import duckdb\n", "import duckdb\n" + injection_source, 1)
+        (project / "scripts" / "rebuild_probe.py").write_text(source, encoding="utf-8")
+        proof = _schema_proof(project, source)
+        assert proof.status == STATUS_PROVEN, (label, proof.rejections[:5])
+        assert len(proof.bindings) == 5, (label, len(proof.bindings))
+        runtime = _task162_live(driver, tmp_path / f"task166_control_{label}.duckdb")
+        assert runtime["tables"] == [
+            "alpha",
+            "beta",
+            "schema_migrations",
+            "stock_meta",
+        ], (label, runtime["tables"])
+        imported = Path(str(runtime["module"]))
+        assert imported.is_relative_to(project), (label, imported)
+        assert not imported.is_relative_to(evil), (label, imported)
