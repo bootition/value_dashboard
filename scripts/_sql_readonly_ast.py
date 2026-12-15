@@ -1557,6 +1557,46 @@ class _BuiltinIdentity:
         self._dynamic_import_scopes = {
             item.scope_id for item in unproven if item.reason == "dynamic_import"
         }
+        # task170 回修：`__builtins__` 是真正的 builtin 查找映射/模块槽位，不能只查
+        # queried builtin name。任何 binding/import/delete/global/nonlocal/条件声明，
+        # 或对 `__builtins__` 槽位的写/删，都可能替换整个 builtin 映射；无法可信映射
+        # 来源时 bounded deny。`from builtins import __dict__` 暴露真实可变 builtins
+        # mapping，同样按全局 shadow 处理。
+        self._builtins_global_shadow = False
+        self._builtins_shadow_scopes: set[str] = set()
+        module_scope_id = self.inventory.module_scope_id
+        for event in self.inventory.bindings("__builtins__"):
+            if event.kind == "global" or event.scope_id == module_scope_id:
+                self._builtins_global_shadow = True
+                continue
+            self._builtins_shadow_scopes.add(event.scope_id)
+            self._builtins_shadow_scopes.add(event.syntactic_scope_id)
+        for node in ast.walk(tree):
+            if not isinstance(node, ast.ImportFrom) or node.module != "builtins":
+                continue
+            if any(alias.name == "__dict__" for alias in node.names):
+                self._builtins_global_shadow = True
+        for mutation in self.inventory.mutations():
+            if mutation.name != "__builtins__":
+                continue
+            if mutation.namespace in {
+                "globals",
+                "builtins",
+                "builtins_dict",
+                "sys.modules",
+                "module_mapping",
+                "module_dict",
+                "module_attribute",
+                "builtins_module",
+            } or mutation.affected_scope_id == module_scope_id:
+                self._builtins_global_shadow = True
+            elif mutation.namespace in {"local_attribute", "local_mapping"}:
+                self._builtins_shadow_scopes.add(mutation.scope_id)
+                if mutation.affected_scope_id is not None:
+                    self._builtins_shadow_scopes.add(mutation.affected_scope_id)
+            else:
+                # dynamic/object/unknown receiver：无法证明只影响局部对象。
+                self._builtins_global_shadow = True
 
     def _lexical_scope_id(self, node: ast.AST | None) -> str:
         current = self.parents.get(id(node)) if node is not None else None
@@ -1599,11 +1639,13 @@ class _BuiltinIdentity:
         return not self.shadowed(name, node)
 
     def _compute_shadowed(self, name: str, scope_id: str) -> bool:
-        if self._global_shadow_unproven:
+        if self._global_shadow_unproven or self._builtins_global_shadow:
             return True
         chain = self._lexical_chain(scope_id)
         chain_set = set(chain)
         for current in chain:
+            if current in self._builtins_shadow_scopes:
+                return True
             if self.inventory.bindings(name, current):
                 return True
             if current in self._dynamic_import_scopes:
@@ -2035,6 +2077,40 @@ def _provenance_getattr_identity(
     return _provenance_identity(call.args[0], ctx, env, depth + 1)
 
 
+def _provenance_comp_target(
+    target: ast.expr,
+    env: dict[str, ast.expr | None],
+    ctx: _ProvenanceContext,
+    depth: int,
+) -> dict[str, ast.expr | None] | None:
+    """bounded plain comprehension target。
+
+    简单 Name target 在局部 env 绑定 safe placeholder（占位值只用于验证 elt/ifs，
+    不改写共享 ctx）；Attribute/Subscript store target 不绑定名字，但要求根 Name
+    不在 identity 集合或 env 中 identity 实参上。Starred、tuple/list 解构等其它
+    target 形态无法有界证明，fail closed。
+    """
+    if isinstance(target, ast.Name):
+        return {**env, target.id: ast.Constant(value=None)}
+    if not isinstance(target, (ast.Attribute, ast.Subscript)):
+        return None
+    if any(isinstance(item, ast.Starred) for item in ast.walk(target)):
+        return None
+    base: ast.expr = target
+    while isinstance(base, (ast.Attribute, ast.Subscript)):
+        base = base.value
+    if not isinstance(base, ast.Name):
+        return None
+    if base.id in env:
+        actual = env[base.id]
+        if actual is None or not _provenance_plain(actual, ctx, env, depth + 1):
+            return None
+        return env
+    if base.id in ctx.identity_names or base.id in ctx.identity_paths:
+        return None
+    return env
+
+
 def _provenance_plain(
     expr: ast.expr | None,
     ctx: _ProvenanceContext,
@@ -2151,8 +2227,9 @@ def _provenance_plain(
         return all(_provenance_plain(item, ctx, env, depth + 1) for item in expr.elts)
     if isinstance(expr, ast.Dict):
         return all(
-            value is None or _provenance_plain(value, ctx, env, depth + 1)
-            for value in expr.values
+            (key is None or _provenance_plain(key, ctx, env, depth + 1))
+            and (value is None or _provenance_plain(value, ctx, env, depth + 1))
+            for key, value in zip(expr.keys, expr.values, strict=True)
         )
     if isinstance(expr, ast.Starred):
         return _provenance_plain(expr.value, ctx, env, depth + 1)
@@ -2171,10 +2248,32 @@ def _provenance_plain(
             if isinstance(child, ast.expr)
         )
     if isinstance(expr, (ast.DictComp, ast.ListComp, ast.SetComp, ast.GeneratorExp)):
-        return all(
-            _provenance_plain(generator.iter, ctx, env, depth + 1)
-            for generator in expr.generators
-        )
+        # task170 回修：comp 的 elt/key/value、generator iter/ifs/target 都必须
+        # 在局部 lexical env 下证明 plain；target Name 仅作 safe placeholder，
+        # 不把同一 ctx 全局替换。任何 free identity/pathlib attr/helper/list()
+        # 洗白、nested comp、async/解构 target、未知 iterator 均 fail closed。
+        comp_env = dict(env) if env is not None else {}
+        for generator in expr.generators:
+            if generator.is_async:
+                return False
+            if not _provenance_plain(generator.iter, ctx, comp_env, depth + 1):
+                return False
+            bound = _provenance_comp_target(
+                generator.target, comp_env, ctx, depth + 1
+            )
+            if bound is None:
+                return False
+            comp_env = bound
+            if not all(
+                _provenance_plain(condition, ctx, comp_env, depth + 1)
+                for condition in generator.ifs
+            ):
+                return False
+        if isinstance(expr, ast.DictComp):
+            return _provenance_plain(
+                expr.key, ctx, comp_env, depth + 1
+            ) and _provenance_plain(expr.value, ctx, comp_env, depth + 1)
+        return _provenance_plain(expr.elt, ctx, comp_env, depth + 1)
     return False
 
 

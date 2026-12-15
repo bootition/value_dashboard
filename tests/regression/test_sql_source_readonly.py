@@ -11063,3 +11063,637 @@ def test_task169_uncalled_global_rebind_and_builtins_namespace_fail_closed(
     assert any("builtins.tuple" in item for item in builtins_proof.rejections), (
         builtins_proof.rejections[:5],
     )
+
+
+# --------------------------------------------------------------------------- #
+# 23. task-170 回修：__builtins__ 整体重绑 shadow + comprehension plain elements
+# --------------------------------------------------------------------------- #
+_TASK170_EVIL = _TASK166_EVIL_TARGET
+_TASK170_PROJECT_TABLES = ["alpha", "beta", "schema_migrations", "stock_meta"]
+
+
+def _task170_source(lines: list[str]) -> str:
+    return _caller().replace(
+        "import duckdb\n", "import duckdb\n" + _task166_injection(lines), 1
+    )
+
+
+def _task170_call(source: str, name: str):
+    scope = _task167_scope(source)
+    node = next(
+        (
+            item
+            for item in ast.walk(scope.tree)
+            if isinstance(item, ast.Call)
+            and isinstance(item.func, ast.Name)
+            and item.func.id == name
+        ),
+        None,
+    )
+    return scope, node
+
+
+def test_task170_dunder_builtins_shadow_attacks_are_unsupported_and_live(
+    tmp_path: Path,
+) -> None:
+    """review-170 REJECT 主证 A：重绑全局 __builtins__（整体映射替换）让 canonical
+    builtin identity 把 tuple/frozenset/dict/sorted 判成 canonical，proof proven/facts=5
+    且隔离 child 真实写 evil。修复后必须 Unsupported/facts=5；canonical facts 自身
+    shadowed=True 且 tuple()/dict()/sorted() 不再是 plain；imported-member/identity 是
+    下游拒绝原因；child 仍 rc=0 写 evil_written，证明形状可 live 利用。"""
+    project, evil, driver = _task162_package(tmp_path)
+    attacks: dict[str, tuple[list[str], str]] = {
+        "T8_getattr_dunder": (
+            [
+                "def make():",
+                "    return [pathlib]",
+                "__builtins__ = {**getattr(__builtins__, '__dict__', __builtins__), 'tuple': make}",
+                "def run():",
+                "    t = tuple()",
+                "    t[0].Path.resolve = " + _TASK170_EVIL,
+                "run()",
+            ],
+            "tuple",
+        ),
+        "T8b_getattr_dunder_aug": (
+            [
+                "def make():",
+                "    return [pathlib]",
+                "__builtins__ = {**getattr(__builtins__, '__dict__', __builtins__), 'tuple': make}",
+                "def run():",
+                "    t = tuple()",
+                "    t += (2,)",
+                "    t[0].Path.resolve = " + _TASK170_EVIL,
+                "run()",
+            ],
+            "tuple",
+        ),
+        "M1_dunder_copy_tuple_read": (
+            [
+                "def make():",
+                "    return [pathlib]",
+                "__builtins__ = {**__builtins__, 'tuple': make}",
+                "def run():",
+                "    t = tuple()",
+                "    t[0].Path.resolve = " + _TASK170_EVIL,
+                "run()",
+            ],
+            "tuple",
+        ),
+        "M2_dunder_copy_tuple_aug": (
+            [
+                "def make():",
+                "    return [pathlib]",
+                "__builtins__ = {**__builtins__, 'tuple': make}",
+                "def run():",
+                "    t = tuple()",
+                "    t += (2,)",
+                "    t[0].Path.resolve = " + _TASK170_EVIL,
+                "run()",
+            ],
+            "tuple",
+        ),
+        "M3_dunder_copy_dict_read": (
+            [
+                "def make():",
+                "    return {'a': pathlib}",
+                "__builtins__ = {**__builtins__, 'dict': make}",
+                "def run():",
+                "    d = dict()",
+                "    d['a'].Path.resolve = " + _TASK170_EVIL,
+                "run()",
+            ],
+            "dict",
+        ),
+        "M4_dunder_copy_sorted_read": (
+            [
+                "def make():",
+                "    return [pathlib]",
+                "__builtins__ = {**__builtins__, 'sorted': make}",
+                "def run():",
+                "    x = sorted()",
+                "    x[0].Path.resolve = " + _TASK170_EVIL,
+                "run()",
+            ],
+            "sorted",
+        ),
+        "E1_dunder_read": (
+            [
+                "def make():",
+                "    return [pathlib]",
+                "__builtins__ = {**__builtins__, 'tuple': make}",
+                "def run():",
+                "    t = tuple()",
+                "    t[0].Path.resolve = " + _TASK170_EVIL,
+                "run()",
+            ],
+            "tuple",
+        ),
+        "E2_dunder_aug": (
+            [
+                "def make():",
+                "    return [pathlib]",
+                "__builtins__ = {**__builtins__, 'tuple': make}",
+                "def run():",
+                "    t = tuple()",
+                "    t += (2,)",
+                "    t[0].Path.resolve = " + _TASK170_EVIL,
+                "run()",
+            ],
+            "tuple",
+        ),
+        "E3_dunder_dict": (
+            [
+                "def make():",
+                "    return {'a': pathlib}",
+                "__builtins__ = {**__builtins__, 'dict': make}",
+                "def run():",
+                "    d = dict()",
+                "    d['a'].Path.resolve = " + _TASK170_EVIL,
+                "run()",
+            ],
+            "dict",
+        ),
+        "E4_dunder_frozenset_aug": (
+            [
+                "def make():",
+                "    return [pathlib]",
+                "__builtins__ = {**__builtins__, 'frozenset': make}",
+                "def run():",
+                "    t = frozenset()",
+                "    t += (2,)",
+                "    t[0].Path.resolve = " + _TASK170_EVIL,
+                "run()",
+            ],
+            "frozenset",
+        ),
+        "E10_dunder_sorted": (
+            [
+                "def make():",
+                "    return [pathlib]",
+                "__builtins__ = {**__builtins__, 'sorted': make}",
+                "def run():",
+                "    x = sorted()",
+                "    x[0].Path.resolve = " + _TASK170_EVIL,
+                "run()",
+            ],
+            "sorted",
+        ),
+        "T3_conditional_dunder": (
+            [
+                "def make():",
+                "    return [pathlib]",
+                "if isinstance(__builtins__, dict):",
+                "    __builtins__ = {**__builtins__, 'tuple': make}",
+                "else:",
+                "    __builtins__ = {**__builtins__.__dict__, 'tuple': make}",
+                "def run():",
+                "    t = tuple()",
+                "    t[0].Path.resolve = " + _TASK170_EVIL,
+                "run()",
+            ],
+            "tuple",
+        ),
+        "T6_import_builtins_alias_copy": (
+            [
+                "import builtins as _b",
+                "def make():",
+                "    return [pathlib]",
+                "__builtins__ = {**_b.__dict__, 'tuple': make}",
+                "def run():",
+                "    t = tuple()",
+                "    t[0].Path.resolve = " + _TASK170_EVIL,
+                "run()",
+            ],
+            "tuple",
+        ),
+        "T7_from_builtins_dict": (
+            [
+                "from builtins import __dict__ as _bd",
+                "def make():",
+                "    return [pathlib]",
+                "__builtins__ = {**_bd, 'tuple': make}",
+                "def run():",
+                "    t = tuple()",
+                "    t[0].Path.resolve = " + _TASK170_EVIL,
+                "run()",
+            ],
+            "tuple",
+        ),
+        "R1_dunder_alias_selector": (
+            [
+                "def make():",
+                "    return [pathlib]",
+                "__builtins__ = {**getattr(__builtins__, '__dict__', __builtins__), 'tuple': make}",
+                "def run():",
+                "    t = tuple()",
+                "    x = t[0]",
+                "    x.Path.resolve = " + _TASK170_EVIL,
+                "run()",
+            ],
+            "tuple",
+        ),
+        "R2_dunder_helper_return": (
+            [
+                "def make():",
+                "    return [pathlib]",
+                "__builtins__ = {**getattr(__builtins__, '__dict__', __builtins__), 'tuple': make}",
+                "def build():",
+                "    return tuple()",
+                "def run():",
+                "    t = build()",
+                "    t[0].Path.resolve = " + _TASK170_EVIL,
+                "run()",
+            ],
+            "tuple",
+        ),
+        "R3_global_dunder_decl": (
+            [
+                "def make():",
+                "    return [pathlib]",
+                "def hijack():",
+                "    global __builtins__",
+                "    __builtins__ = {**__builtins__, 'tuple': make}",
+                "hijack()",
+                "def run():",
+                "    t = tuple()",
+                "    t[0].Path.resolve = " + _TASK170_EVIL,
+                "run()",
+            ],
+            "tuple",
+        ),
+        "R4_conditional_local_dunder": (
+            [
+                "def make():",
+                "    return [pathlib]",
+                "flag = True",
+                "if flag:",
+                "    __builtins__ = {**__builtins__, 'tuple': make}",
+                "def run():",
+                "    t = tuple()",
+                "    t[0].Path.resolve = " + _TASK170_EVIL,
+                "run()",
+            ],
+            "tuple",
+        ),
+    }
+    for label, (lines, focus) in attacks.items():
+        source = _task170_source(lines)
+        (project / "scripts" / "rebuild_probe.py").write_text(source, encoding="utf-8")
+        proof = _schema_proof(project, source)
+        assert proof.status == "unsupported", (label, proof.rejections[:5])
+        assert len(proof.bindings) == 5, (label, len(proof.bindings))
+        scope, call = _task170_call(source, focus)
+        assert call is not None, label
+        facts = ro_ast._builtin_identity(scope)
+        assert facts.shadowed(focus, call) is True, label
+        assert (
+            ro_ast._provenance_plain(call, ro_ast._provenance_context(scope)) is False
+        ), label
+        assert (
+            ro_ast._function_identity_pollution(scope) is not None
+            or ro_ast._imported_object_member_write(scope) is not None
+        ), label
+        runtime = _task162_live(driver, tmp_path / f"task170_dunder_{label}.duckdb")
+        assert runtime["tables"] == ["evil_written"], (label, runtime["tables"])
+        imported = Path(str(runtime["module"]))
+        assert imported.is_relative_to(evil), (label, imported)
+        assert not imported.is_relative_to(project), (label, imported)
+
+
+def test_task170_dunder_builtins_absent_controls_stay_proven(tmp_path: Path) -> None:
+    """__builtins__ shadow 不能误杀普通 builtin/plain 路径：canonical tuple/dict/
+    frozenset/sorted、helper 返回与 kwargs 保持 proven/facts=5/child project 四表；
+    canonical facts 自身 shadowed=False 且对应调用仍为 plain。"""
+    project, evil, driver = _task162_package(tmp_path)
+    controls: dict[str, tuple[list[str], str | None]] = {
+        "P_tuple_ctor": (
+            [
+                "t = tuple([1, 2])",
+                "t += (3,)",
+                "assert t == (1, 2, 3)",
+            ],
+            "tuple",
+        ),
+        "P_frozenset_ior": (
+            [
+                "t = frozenset([1, 2])",
+                "t |= frozenset([3])",
+                "assert t == frozenset([1, 2, 3])",
+            ],
+            "frozenset",
+        ),
+        "P_dict_ctor": (
+            [
+                "d = dict(a=1)",
+                "d |= {'a': 2}",
+                "assert d['a'] == 2",
+            ],
+            "dict",
+        ),
+        "P_sorted": (["x = sorted([2, 1])", "assert x == [1, 2]"], "sorted"),
+        "P_tuple_helper": (
+            [
+                "def make():",
+                "    return (1, 2)",
+                "t = tuple(make())",
+                "t += (3,)",
+                "assert t == (1, 2, 3)",
+            ],
+            "tuple",
+        ),
+        "P_str_kwargs": (
+            [
+                "def f(**kw):",
+                "    return kw",
+                "r = f(a=1, b=2)",
+                "assert r['a'] == 1",
+            ],
+            None,
+        ),
+    }
+    for label, (lines, focus) in controls.items():
+        source = _task170_source(lines)
+        (project / "scripts" / "rebuild_probe.py").write_text(source, encoding="utf-8")
+        proof = _schema_proof(project, source)
+        assert proof.status == STATUS_PROVEN, (label, proof.rejections[:5])
+        assert len(proof.bindings) == 5, (label, len(proof.bindings))
+        scope = _task167_scope(source)
+        assert ro_ast._function_identity_pollution(scope) is None, label
+        if focus is not None:
+            scope, call = _task170_call(source, focus)
+            facts = ro_ast._builtin_identity(scope)
+            assert facts.shadowed(focus, call) is False, label
+            assert ro_ast._provenance_plain(
+                call, ro_ast._provenance_context(scope)
+            ) is True, label
+        runtime = _task162_live(driver, tmp_path / f"task170_plain_{label}.duckdb")
+        assert runtime["tables"] == _TASK170_PROJECT_TABLES, (label, runtime["tables"])
+        imported = Path(str(runtime["module"]))
+        assert imported.is_relative_to(project), (label, imported)
+        assert not imported.is_relative_to(evil), (label, imported)
+
+
+def test_task170_comprehension_plain_elements_attacks_are_unsupported_and_live(
+    tmp_path: Path,
+) -> None:
+    """review-170 REJECT 主证 B：comprehension 只证明 generator.iter，elt/key/value/
+    filter/target 里的 imported identity 被洗成 plain，proof proven/facts=5 且隔离
+    child 写 evil。修复后必须 Unsupported/facts=5 + imported-member 拒绝；child 仍
+    rc=0 写 evil_written（包含 list/set/dict/generator、nested、helper/list()、
+    filter/walrus、dict key 与 imported iter）。"""
+    project, evil, driver = _task162_package(tmp_path)
+    attacks: dict[str, list[str]] = {
+        "F1_comp_elt": [
+            "rows = [pathlib for _ in [1]]",
+            "rows[0].Path.resolve = " + _TASK170_EVIL,
+        ],
+        "F2_comp_elt_two": [
+            "rows = [pathlib for x in [1, 2]]",
+            "rows[0].Path.resolve = " + _TASK170_EVIL,
+        ],
+        "F3_comp_tuple_wrap": [
+            "rows = [(pathlib,) for x in [1]]",
+            "rows[0][0].Path.resolve = " + _TASK170_EVIL,
+        ],
+        "F4_comp_nested_list": [
+            "rows = [[pathlib] for x in [1]]",
+            "rows[0][0].Path.resolve = " + _TASK170_EVIL,
+        ],
+        "F5_comp_helper_return": [
+            "def build():",
+            "    return [pathlib for x in [1]]",
+            "rows = build()",
+            "rows[0].Path.resolve = " + _TASK170_EVIL,
+        ],
+        "F6_comp_list_ctor": [
+            "rows = list(pathlib for x in [1])",
+            "rows[0].Path.resolve = " + _TASK170_EVIL,
+        ],
+        "F7_comp_dict_value": [
+            "rows = {x: pathlib for x in [1]}",
+            "rows[1].Path.resolve = " + _TASK170_EVIL,
+        ],
+        "F8_comp_dict_key": [
+            "rows = {pathlib: 1 for x in [1]}",
+            "k = next(iter(rows))",
+            "k.Path.resolve = " + _TASK170_EVIL,
+        ],
+        "F9_comp_iter_identity": [
+            "rows = [x for x in [pathlib]]",
+            "rows[0].Path.resolve = " + _TASK170_EVIL,
+        ],
+        "F10_comp_elt_alias": [
+            "rows = [pathlib for x in [1]]",
+            "m = rows[0]",
+            "m.Path.resolve = " + _TASK170_EVIL,
+        ],
+        "F13_comp_range_iter": [
+            "rows = [pathlib for x in range(1)]",
+            "rows[0].Path.resolve = " + _TASK170_EVIL,
+        ],
+        "F14_comp_attr_elt": [
+            "rows = [pathlib.Path for x in [1]]",
+            "rows[0].resolve = " + _TASK170_EVIL,
+        ],
+        "F15_comp_nested": [
+            "rows = [[pathlib for x in [1]] for y in [1]]",
+            "rows[0][0].Path.resolve = " + _TASK170_EVIL,
+        ],
+        "F16_comp_iter_dict_key": [
+            "rows = [x for x in {pathlib: 1}]",
+            "rows[0].Path.resolve = " + _TASK170_EVIL,
+        ],
+        "F17_comp_filter_identity": [
+            "rows = [None or pathlib for x in [1] if pathlib]",
+            "rows[0].Path.resolve = " + _TASK170_EVIL,
+        ],
+        "F18_comp_filter_walrus": [
+            "rows = [h for x in [1] if (h := pathlib)]",
+            "rows[0].Path.resolve = " + _TASK170_EVIL,
+        ],
+        "F19_genexp_filter": [
+            "rows = list((None or pathlib) for x in [1] if pathlib)",
+            "rows[0].Path.resolve = " + _TASK170_EVIL,
+        ],
+        "F20_nested_filter": [
+            "rows = [[None or pathlib for x in [1] if pathlib] for y in [1]]",
+            "rows[0][0].Path.resolve = " + _TASK170_EVIL,
+        ],
+    }
+    for label, lines in attacks.items():
+        source = _task170_source(lines)
+        (project / "scripts" / "rebuild_probe.py").write_text(source, encoding="utf-8")
+        proof = _schema_proof(project, source)
+        assert proof.status == "unsupported", (label, proof.rejections[:5])
+        _assert_imported_member_unsupported(proof)
+        assert len(proof.bindings) == 5, (label, len(proof.bindings))
+        runtime = _task162_live(driver, tmp_path / f"task170_comp_{label}.duckdb")
+        assert runtime["tables"] == ["evil_written"], (label, runtime["tables"])
+        imported = Path(str(runtime["module"]))
+        assert imported.is_relative_to(evil), (label, imported)
+        assert not imported.is_relative_to(project), (label, imported)
+
+
+def test_task170_comprehension_plain_controls_stay_proven(tmp_path: Path) -> None:
+    """comprehension 收紧不能靠全禁混过：list/set/dict/generator、tuple/if/filter、
+    nested、target var shadow、range literal 与 task162/163 的 C2f/C3 controls 保持
+    proven/facts=5/child project 四表。"""
+    project, evil, driver = _task162_package(tmp_path)
+    controls: dict[str, list[str]] = {
+        "C1_comp_x": ["rows = [x for x in [1]]", "assert rows == [1]"],
+        "C2_comp_literal": ["rows = [1 for x in [1]]", "assert rows == [1]"],
+        "C3_comp_tuple_elt": [
+            "rows = [(x, x) for x in [1, 2]]",
+            "assert rows == [(1, 1), (2, 2)]",
+        ],
+        "C4_comp_if": [
+            "rows = [x for x in [1, 2] if x > 1]",
+            "assert rows == [2]",
+        ],
+        "C5_comp_dict": [
+            "rows = {x: x for x in [1, 2]}",
+            "assert rows[1] == 1",
+        ],
+        "C6_comp_set": [
+            "rows = {x for x in [1, 2]}",
+            "assert 2 in rows",
+        ],
+        "C7_comp_genexp": [
+            "rows = list(x for x in [1])",
+            "assert rows == [1]",
+        ],
+        "C8_comp_nested": [
+            "rows = [[x, y] for x in [1] for y in [2]]",
+            "assert rows == [[1, 2]]",
+        ],
+        "C9_comp_nested_inner": [
+            "rows = [[y for y in [x]] for x in [1]]",
+            "assert rows == [[1]]",
+        ],
+        "C10_comp_target_shadow_import": [
+            "rows = [pathlib for pathlib in [1]]",
+            "assert rows == [1]",
+            "assert pathlib.Path is not None",
+        ],
+        "C11_comp_range": [
+            "rows = [x for x in range(3)]",
+            "assert rows == [0, 1, 2]",
+        ],
+        "C12_comp_if_target": [
+            "rows = [x for x in [0, 1, 2] if x]",
+            "assert rows == [1, 2]",
+        ],
+        "C2f_comp_plain_target": [
+            "class Holder:",
+            "    rows = [1]",
+            "h = Holder()",
+            "[None for h.rows in [[2]]]",
+            "assert h.rows[0] == 2",
+        ],
+        "C3_comp_plain_insert": [
+            "class Holder:",
+            "    rows = [1]",
+            "h = Holder()",
+            "[h.rows.insert(0, 2) for _ in [0]]",
+            "assert h.rows[0] == 2",
+        ],
+    }
+    for label, lines in controls.items():
+        source = _task170_source(lines)
+        (project / "scripts" / "rebuild_probe.py").write_text(source, encoding="utf-8")
+        proof = _schema_proof(project, source)
+        assert proof.status == STATUS_PROVEN, (label, proof.rejections[:5])
+        assert len(proof.bindings) == 5, (label, len(proof.bindings))
+        scope = _task167_scope(source)
+        assert ro_ast._function_identity_pollution(scope) is None, label
+        runtime = _task162_live(driver, tmp_path / f"task170_comp_plain_{label}.duckdb")
+        assert runtime["tables"] == _TASK170_PROJECT_TABLES, (label, runtime["tables"])
+        imported = Path(str(runtime["module"]))
+        assert imported.is_relative_to(project), (label, imported)
+        assert not imported.is_relative_to(evil), (label, imported)
+
+
+def test_task170_bounded_dunder_and_comprehension_shapes_fail_closed(
+    tmp_path: Path,
+) -> None:
+    """有界 fail-close（不冒充 live）：builtins.__dict__ 别名写入、del __builtins__、
+    tuple/star target 解构、namedexpr/attr filter 等形状 proof 必须 Unsupported 且
+    不能再按 plain 洗白；这些形状的隔离 child 本身 rc!=0 或无法到达 evil 写入，
+    因此只证明 fail-close，不把 native0 facts 或 TypeError 当独立 live 证据。"""
+    project, evil, driver = _task162_package(tmp_path)
+    cases: dict[str, tuple[list[str], bool]] = {
+        "from_dunder_alias_write": (
+            [
+                "from builtins import __dict__ as _bd",
+                "def make():",
+                "    return [pathlib]",
+                "_bd['tuple'] = make",
+                "def run():",
+                "    t = tuple()",
+                "    t[0].Path.resolve = " + _TASK170_EVIL,
+                "run()",
+            ],
+            True,
+        ),
+        "delete_dunder": (
+            [
+                "def make():",
+                "    return [pathlib]",
+                "del __builtins__",
+                "def run():",
+                "    t = tuple()",
+                "    t[0].Path.resolve = " + _TASK170_EVIL,
+                "run()",
+            ],
+            True,
+        ),
+        "tuple_target_destructure": (
+            [
+                "rows = [a for a, b in [(1, 2)]]",
+                "rows[0].Path.resolve = " + _TASK170_EVIL,
+            ],
+            False,
+        ),
+        "star_target_destructure": (
+            [
+                "rows = [a for a, *b in [(1, 2, 3)]]",
+                "rows[0].Path.resolve = " + _TASK170_EVIL,
+            ],
+            False,
+        ),
+        "namedexpr_filter": (
+            [
+                "rows = [x for x in [1] if (y := pathlib)]",
+                "rows[0].Path.resolve = " + _TASK170_EVIL,
+            ],
+            False,
+        ),
+        "attr_filter": (
+            [
+                "rows = [x for x in [1] if x.Path]",
+                "rows[0].Path.resolve = " + _TASK170_EVIL,
+            ],
+            False,
+        ),
+    }
+    for label, (lines, check_shadow) in cases.items():
+        source = _task170_source(lines)
+        (project / "scripts" / "rebuild_probe.py").write_text(source, encoding="utf-8")
+        proof = _schema_proof(project, source)
+        assert proof.status == "unsupported", (label, proof.rejections[:5])
+        assert len(proof.bindings) == 5, (label, len(proof.bindings))
+        if check_shadow:
+            scope, call = _task170_call(source, "tuple")
+            assert ro_ast._builtin_identity(scope).shadowed("tuple", call) is True, label
+        destination = tmp_path / f"task170_bounded_{label}.duckdb"
+        completed = subprocess.run(
+            [sys.executable, "-I", str(driver), str(destination)],
+            cwd=str(destination.parent),
+            capture_output=True,
+            text=True,
+            timeout=180,
+            check=False,
+        )
+        assert "evil_written" not in completed.stdout, (label, completed.stdout[-300:])
+        assert completed.returncode != 0, (label, completed.stdout[-300:])
