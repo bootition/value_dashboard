@@ -1260,6 +1260,340 @@ def test_newline_suffix_keeps_live_filter_and_only_two_codes() -> None:
     assert rows[1][2] < rows[2][2]
 
 
+
+
+# ---------------------------------------------------------------------------
+# 8. Canonical bootstrap: raw full tree, pre-sliced body and negatives.
+# ---------------------------------------------------------------------------
+
+_BOOTSTRAP_ROOT = "PROJECT_ROOT = Path(__file__).resolve().parents[1]"
+_BOOTSTRAP_IF = "if str(PROJECT_ROOT) not in sys.path:"
+_BOOTSTRAP_INSERT = "    sys.path.insert(0, str(PROJECT_ROOT))"
+_BASE_SOURCE = (SCRIPTS / REPAIR).read_text(encoding="utf-8")
+
+
+def _base_source_terminated() -> str:
+    source = _BASE_SOURCE if _BASE_SOURCE.endswith("\n") else _BASE_SOURCE + "\n"
+    return source
+
+
+def _source_tree(source: str) -> ast.Module:
+    return ast.parse(source, filename=REPAIR)
+
+
+def _line_of(source: str, needle: str) -> int:
+    index = source.index(needle)
+    return source[:index].count("\n") + 1
+
+
+def _replace_once(source: str, old: str, new: str) -> tuple[str, int]:
+    assert old in source, old
+    line = _line_of(source, old)
+    return source.replace(old, new, 1), line
+
+
+def _append_snippet(snippet: str) -> tuple[ast.Module, int]:
+    base = _base_source_terminated()
+    first_line = len(base.splitlines()) + 1
+    return _source_tree(base + snippet + "\n"), first_line
+
+
+def _pre_sliced_bootstrap(tree: ast.Module) -> ast.Module:
+    """Remove only the verified bootstrap If, as the scanner body slice does."""
+    body: list[ast.stmt] = []
+    removed = 0
+    for node in tree.body:
+        if (
+            isinstance(node, ast.If)
+            and not node.orelse
+            and isinstance(node.test, ast.Compare)
+            and isinstance(node.test.left, ast.Call)
+            and isinstance(node.test.left.func, ast.Name)
+            and node.test.left.func.id == "str"
+        ):
+            removed += 1
+            continue
+        body.append(node)
+    assert removed == 1
+    return ast.Module(body=body, type_ignores=[])
+
+
+def test_raw_full_tree_canonical_bootstrap_matches_pre_sliced_body() -> None:
+    full = _tree(REPAIR)
+    sliced = _pre_sliced_bootstrap(full)
+    assert any(isinstance(node, ast.If) for node in full.body)
+    raw = prove_stock_code_in_list(full, "build_update_sql")
+    pre = prove_stock_code_in_list(sliced, "build_update_sql")
+    assert isinstance(raw, StockCodeInListProof), raw
+    assert isinstance(pre, StockCodeInListProof), pre
+    assert raw == pre
+    assert raw.to_dict() == pre.to_dict()
+    assert raw.evidence == pre.evidence
+    assert raw.target_table == "balance_sheet" and raw.target_schema == "main"
+    # The proof nodes are the original full-tree nodes, not a rewritten copy.
+    assert any("code.isdigit()" in item for item in raw.evidence)
+
+
+@pytest.mark.parametrize(
+    "root_expr",
+    [
+        "Path(__file__).resolve().parents[2]",
+        "Path(__file__).resolve().parents[0]",
+        "Path(__file__).resolve().parents[1 + 0]",
+        "Path(__file__).resolve().parents[int('1')]",
+        "Path(__file__).resolve().parents['1']",
+        "Path(__file__).resolve().parent.parent",
+        "Path.cwd()",
+        "Path('/tmp/evil')",
+        "(__import__('pathlib').Path)(__file__).resolve().parents[1]",
+    ],
+)
+def test_noncanonical_bootstrap_root_is_unsupported_on_full_tree(root_expr: str) -> None:
+    source, root_line = _replace_once(
+        _BASE_SOURCE, _BOOTSTRAP_ROOT, f"PROJECT_ROOT = {root_expr}"
+    )
+    proof = prove_stock_code_in_list(_source_tree(source), "build_update_sql")
+    assert isinstance(proof, Unsupported), proof
+    assert "canonical bootstrap rejected" in proof.reason
+    assert f"line {root_line}" in proof.reason
+
+
+@pytest.mark.parametrize(
+    ("old", "new", "marker"),
+    [
+        (
+            _BOOTSTRAP_INSERT,
+            "    sys.path.insert(0, '/tmp/evil')",
+            "strict",
+        ),
+        (
+            _BOOTSTRAP_INSERT,
+            "    sys.path.insert(0, str(Path('/tmp/evil')))",
+            "strict",
+        ),
+        (
+            _BOOTSTRAP_INSERT,
+            "    sys.path.insert(1, str(PROJECT_ROOT))",
+            "strict",
+        ),
+        (
+            _BOOTSTRAP_INSERT,
+            "    sys.path.append(str(PROJECT_ROOT))",
+            "strict",
+        ),
+        (
+            _BOOTSTRAP_IF,
+            "if True:",
+            "strict",
+        ),
+        (
+            _BOOTSTRAP_IF,
+            "if str(PROJECT_ROOT) in sys.path:",
+            "strict",
+        ),
+        (
+            _BOOTSTRAP_IF,
+            "if str(PROJECT_ROOT) not in sys.path and True:",
+            "strict",
+        ),
+    ],
+)
+def test_noncanonical_bootstrap_insert_condition_is_unsupported(
+    old: str, new: str, marker: str,
+) -> None:
+    source, old_line = _replace_once(_BASE_SOURCE, old, new)
+    proof = prove_stock_code_in_list(_source_tree(source), "build_update_sql")
+    assert isinstance(proof, Unsupported), proof
+    assert "canonical bootstrap rejected" in proof.reason
+    assert marker in proof.reason
+    bootstrap_lines = {old_line - 1, old_line, old_line + 1}
+    assert any(f"line {line}" in proof.reason for line in bootstrap_lines), proof.reason
+
+
+def test_bootstrap_else_branch_is_unsupported() -> None:
+    old = _BOOTSTRAP_IF + "\n" + _BOOTSTRAP_INSERT
+    new = (
+        _BOOTSTRAP_IF + "\n" + _BOOTSTRAP_INSERT
+        + "\nelse:\n    sys.path.insert(0, '/tmp/evil')"
+    )
+    source, old_line = _replace_once(_BASE_SOURCE, old, new)
+    proof = prove_stock_code_in_list(_source_tree(source), "build_update_sql")
+    assert isinstance(proof, Unsupported), proof
+    assert "canonical bootstrap rejected" in proof.reason
+    assert f"line {old_line}" in proof.reason
+
+
+@pytest.mark.parametrize(
+    ("snippet", "marker"),
+    [
+        ("import sys as _sys", "sys"),
+        ("from sys import path", "sys"),
+        ("import pathlib", "pathlib"),
+        ("from pathlib import Path as P", "pathlib"),
+        ("import builtins", "guard"),
+        ("len = 6", "guard"),
+        ("str = lambda value: value", "guard"),
+        ("Path = lambda value: value", "Path"),
+        ("sys = object()", "sys"),
+        ("PROJECT_ROOT = Path('/tmp/evil')", "PROJECT_ROOT"),
+        ("PROJECT_ROOT = Path(__file__).resolve().parents[1]", "PROJECT_ROOT"),
+        ("__file__ = '/tmp/evil'", "__file__"),
+        ("FakePath = Path", "alias"),
+        ("from pathlib import Path as FakePath", "pathlib"),
+    ],
+)
+def test_extra_import_shadow_alias_of_bootstrap_names_is_unsupported(
+    snippet: str, marker: str,
+) -> None:
+    tree, first_line = _append_snippet(snippet)
+    proof = prove_stock_code_in_list(tree, "build_update_sql")
+    assert isinstance(proof, Unsupported), proof
+    assert "canonical bootstrap rejected" in proof.reason
+    assert marker in proof.reason
+    assert f"line {first_line}" in proof.reason
+
+
+@pytest.mark.parametrize(
+    ("snippet", "line_offset", "marker"),
+    [
+        ("globals()['len'] = lambda value: 6", 0, "guard"),
+        ("globals()['Path'] = lambda p: p", 0, "reflection"),
+        ("globals()['PROJECT_ROOT'] = object()", 0, "reflection"),
+        ("str.isdigit = lambda value: True", 0, "guard"),
+        ("re.fullmatch = None", 0, "guard"),
+        ("unknown.isdigit = 1", 0, "guard"),
+        ("unknown[key] = 6", 0, "guard"),
+        ("obj = object()\nobj.isdigit = 1", 1, "guard"),
+        ("sys.meta_path.insert(0, object())", 0, "sys.meta_path"),
+        ("sys.modules['x'] = object()", 0, "sys.modules"),
+        ("sys.path.append('/tmp/evil')", 0, "sys.path"),
+        ("sys.path = []", 0, "sys.path"),
+        ("sys.path += ['/tmp/evil']", 0, "sys.path"),
+        ("del sys.path[0]", 0, "sys.path"),
+        ("sys.path.__setitem__(0, '/tmp/evil')", 0, "sys.path"),
+        ("list.insert(sys.path, 0, '/tmp/evil')", 0, "sys.path"),
+        ("_p = sys.path\n_p.append('/tmp/evil')", 0, "sys.path"),
+        ("_s = sys\n_s.path.insert(0, '/tmp/evil')", 0, "sys"),
+        ("_c = (sys.path,)\n_c[0].append('/tmp/evil')", 0, "sys.path"),
+        ("getattr(sys, 'path').append('/tmp/evil')", 0, "sys"),
+        ("import importlib\nimportlib.import_module('evil')", 0, "import"),
+        ("exec('x = 1')", 0, "reflection"),
+        ("__builtins__", 0, "guard"),
+        ("with open('/tmp/evil') as sys:\n    pass", 0, "sys"),
+        ("def f():\n    global sys\n    sys = object()", 1, "sys"),
+        ("sys.path.insert(0, '/tmp/evil')", 0, "sys.path"),
+        ("def helper(path):\n    path.append('/tmp/evil')", 1, "guard"),
+    ],
+)
+def test_bootstrap_context_attacks_stay_unsupported_on_full_tree(
+    snippet: str, line_offset: int, marker: str,
+) -> None:
+    tree, first_line = _append_snippet(snippet)
+    proof = prove_stock_code_in_list(tree, "build_update_sql")
+    assert isinstance(proof, Unsupported), proof
+    assert "canonical bootstrap rejected" in proof.reason
+    assert marker in proof.reason
+    assert f"line {first_line + line_offset}" in proof.reason
+
+
+@pytest.mark.parametrize(
+    ("snippet", "marker"),
+    [
+        ("normalize_codes = lambda codes: codes", "unique top-level function"),
+        (
+            "build_update_sql = lambda codes: 'DELETE FROM balance_sheet'",
+            "unique top-level function",
+        ),
+    ],
+)
+def test_overwriting_proof_function_names_after_bootstrap_is_unsupported(
+    snippet: str, marker: str,
+) -> None:
+    tree, first_line = _append_snippet(snippet)
+    proof = prove_stock_code_in_list(tree, "build_update_sql")
+    assert isinstance(proof, Unsupported), proof
+    assert marker in proof.reason
+
+
+@pytest.mark.parametrize(
+    ("attack_root", "extra"),
+    [
+        ("Path(__file__).resolve().parents[2]", ""),
+        ("Path.cwd()", "PROJECT_ROOT"),
+        ("Path(__file__).resolve().parents[1]", "globals()['len'] = lambda v: 6"),
+        ("Path(__file__).resolve().parents[1]", "sys.path.append('/tmp/evil')"),
+        ("Path(__file__).resolve().parents[1]", "Path = lambda p: p"),
+        ("Path(__file__).resolve().parents[1]", "sys = object()"),
+    ],
+)
+def test_stripping_only_the_bootstrap_if_does_not_make_attacks_green(
+    attack_root: str, extra: str,
+) -> None:
+    source, _ = _replace_once(
+        _BASE_SOURCE, _BOOTSTRAP_ROOT, f"PROJECT_ROOT = {attack_root}"
+    )
+    if extra:
+        base = source if source.endswith("\n") else source + "\n"
+        source = base + extra + "\n"
+    tree = _source_tree(source)
+    stripped = _pre_sliced_bootstrap(tree)
+    proof = prove_stock_code_in_list(stripped, "build_update_sql")
+    assert isinstance(proof, Unsupported), proof
+    assert "canonical bootstrap rejected" in proof.reason
+
+
+def test_removing_only_the_insert_body_does_not_make_raw_checks_green() -> None:
+    source, _ = _replace_once(
+        _BASE_SOURCE, _BOOTSTRAP_INSERT, "    pass"
+    )
+    tree = _source_tree(source)
+    proof = prove_stock_code_in_list(tree, "build_update_sql")
+    assert isinstance(proof, Unsupported), proof
+    assert "canonical bootstrap rejected" in proof.reason
+
+
+@pytest.mark.parametrize(
+    "snippet",
+    [
+        "sys.path.append('/tmp/evil')",
+        "globals()['len'] = lambda v: 6",
+        "iterate = list(sys.path)",
+    ],
+)
+def test_deleting_the_insert_only_still_rejects_other_sys_path_uses(
+    snippet: str,
+) -> None:
+    tree, first_line = _append_snippet(snippet)
+    # Remove only the insert call; the If stays, so the tree is not a valid
+    # canonical slice and the remaining sys.path use must still be refused.
+    body = [
+        node for node in _pre_sliced_bootstrap(tree).body
+    ]
+    # Put back a malformed bootstrap If with no insert body, then re-check.
+    if_source = _BOOTSTRAP_IF + "\n    pass"
+    malformed = ast.parse(if_source).body[0]
+    assert isinstance(malformed, ast.If)
+    body.insert(1, malformed)
+    proof = prove_stock_code_in_list(
+        ast.Module(body=body, type_ignores=[]), "build_update_sql"
+    )
+    assert isinstance(proof, Unsupported), proof
+    assert "canonical bootstrap rejected" in proof.reason
+
+
+def test_sliced_proof_nodes_keep_original_lines_and_evidence() -> None:
+    tree = _tree(REPAIR)
+    builder = _function(tree, "build_update_sql")
+    validator = _function(tree, "normalize_codes")
+    original_builder_line = builder.lineno
+    original_validator_line = validator.lineno
+    full = prove_stock_code_in_list(tree, "build_update_sql")
+    assert isinstance(full, StockCodeInListProof), full
+    # The original full-tree function nodes were not rewritten by slicing.
+    assert _function(_tree(REPAIR), "build_update_sql").lineno == original_builder_line
+    assert _function(_tree(REPAIR), "normalize_codes").lineno == original_validator_line
+
+
 def test_helper_does_not_import_the_scanner_or_execute_code() -> None:
     source = (SCRIPTS / "_sql_literal_ast.py").read_text(encoding="utf-8")
     assert "verify_no_dangerous_maintenance" not in source

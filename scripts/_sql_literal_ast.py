@@ -2842,6 +2842,820 @@ def _safe_early_return(
     )
 
 
+_BOOTSTRAP_REGISTRY_ATTRS = frozenset({
+    "path", "meta_path", "path_hooks", "path_importer_cache", "modules",
+    "__dict__", "addaudithook", "settrace", "setprofile", "_getframe", "audit",
+})
+_BOOTSTRAP_REFLECT_CALLS = frozenset({
+    "eval", "exec", "compile", "__import__", "getattr", "setattr", "delattr",
+    "globals", "locals", "vars", "breakpoint", "import_module",
+})
+_BOOTSTRAP_REFLECT_ATTRS = frozenset({
+    "__import__", "import_module", "find_spec", "reload", "module_from_spec",
+    "spec_from_file_location", "spec_from_loader", "settrace", "setprofile",
+    "_getframe", "addaudithook",
+})
+_BOOTSTRAP_FORBIDDEN_IMPORT_ROOTS = frozenset({
+    "sys", "pathlib", "builtins", "inspect", "ctypes", "import" + "lib",
+})
+_BOOTSTRAP_ALLOWED_UNPROVEN = frozenset({
+    "conditional_binding_unresolved", "dynamic_namespace_key",
+})
+
+
+@dataclass(frozen=True)
+class _BootstrapFacts:
+    """Structural result of one module canonical sys.path bootstrap check.
+
+    present is True for any bootstrap-looking context, problem carries the
+    refusal reason with the original node line, guard_if is the exact verified
+    bootstrap statement and node_ids are the original AST node ids inside it
+    (for consumers that need the same benign-node identity).
+    """
+
+    present: bool
+    problem: str | None
+    guard_if: ast.If | None
+    node_ids: frozenset[int]
+
+
+def _bootstrap_guard_if_ok(node: ast.If) -> bool:
+    if node.orelse:
+        return False
+    test = node.test
+    if not (
+        isinstance(test, ast.Compare)
+        and len(test.ops) == 1
+        and isinstance(test.ops[0], ast.NotIn)
+        and len(test.comparators) == 1
+    ):
+        return False
+    left = test.left
+    if not (
+        isinstance(left, ast.Call)
+        and isinstance(left.func, ast.Name)
+        and left.func.id == "str"
+        and len(left.args) == 1
+        and not left.keywords
+        and isinstance(left.args[0], ast.Name)
+        and left.args[0].id == "PROJECT_ROOT"
+    ):
+        return False
+    right = test.comparators[0]
+    if not (
+        isinstance(right, ast.Attribute)
+        and right.attr == "path"
+        and isinstance(right.value, ast.Name)
+        and right.value.id == "sys"
+    ):
+        return False
+    if len(node.body) != 1 or not isinstance(node.body[0], ast.Expr):
+        return False
+    call = node.body[0].value
+    if not (
+        isinstance(call, ast.Call)
+        and isinstance(call.func, ast.Attribute)
+        and call.func.attr == "insert"
+        and isinstance(call.func.value, ast.Attribute)
+        and call.func.value.attr == "path"
+        and isinstance(call.func.value.value, ast.Name)
+        and call.func.value.value.id == "sys"
+        and len(call.args) == 2
+        and not call.keywords
+    ):
+        return False
+    if not (
+        isinstance(call.args[0], ast.Constant)
+        and type(call.args[0].value) is int
+        and call.args[0].value == 0
+    ):
+        return False
+    second = call.args[1]
+    return (
+        isinstance(second, ast.Call)
+        and isinstance(second.func, ast.Name)
+        and second.func.id == "str"
+        and len(second.args) == 1
+        and not second.keywords
+        and isinstance(second.args[0], ast.Name)
+        and second.args[0].id == "PROJECT_ROOT"
+    )
+
+
+def _file_root_path_expr_ok(expr: ast.expr | None) -> bool:
+    """Exactly Path(__file__).resolve().parents[1] with literal parent 1."""
+    if not isinstance(expr, ast.Subscript):
+        return False
+    if not isinstance(expr.slice, ast.Constant):
+        return False
+    if type(expr.slice.value) is not int or expr.slice.value != 1:
+        return False
+    parent = expr.value
+    if not (isinstance(parent, ast.Attribute) and parent.attr == "parents"):
+        return False
+    resolved = parent.value
+    if not isinstance(resolved, ast.Call) or resolved.args or resolved.keywords:
+        return False
+    if not (
+        isinstance(resolved.func, ast.Attribute)
+        and resolved.func.attr == "resolve"
+    ):
+        return False
+    path_call = resolved.func.value
+    return (
+        isinstance(path_call, ast.Call)
+        and len(path_call.args) == 1
+        and not path_call.keywords
+        and isinstance(path_call.func, ast.Name)
+        and path_call.func.id == "Path"
+        and isinstance(path_call.args[0], ast.Name)
+        and path_call.args[0].id == "__file__"
+    )
+
+
+def _bootstrap_like(tree: ast.Module) -> bool:
+    for node in ast.walk(tree):
+        if isinstance(node, ast.Name) and node.id == "PROJECT_ROOT":
+            return True
+        if (
+            isinstance(node, ast.Attribute)
+            and isinstance(node.value, ast.Name)
+            and node.value.id == "sys"
+            and node.attr in _BOOTSTRAP_REGISTRY_ATTRS
+        ):
+            return True
+    return False
+
+
+def _import_local_names(node: ast.Import | ast.ImportFrom) -> list[str]:
+    if isinstance(node, ast.Import):
+        return [alias.asname or alias.name.split(".")[0] for alias in node.names]
+    return [alias.asname or alias.name for alias in node.names]
+
+
+def _bare_alias_names(expr: ast.expr | None, names: frozenset[str]) -> bool:
+    if isinstance(expr, ast.Name):
+        return expr.id in names
+    if isinstance(expr, (ast.Tuple, ast.List, ast.Set)):
+        return any(_bare_alias_names(item, names) for item in expr.elts)
+    if isinstance(expr, ast.IfExp):
+        return _bare_alias_names(expr.body, names) or _bare_alias_names(
+            expr.orelse, names
+        )
+    if isinstance(expr, ast.BoolOp):
+        return any(_bare_alias_names(item, names) for item in expr.values)
+    return False
+
+
+def _bootstrap_parents(tree: ast.Module) -> dict[int, ast.AST]:
+    parents: dict[int, ast.AST] = {}
+    for parent in ast.walk(tree):
+        for child in ast.iter_child_nodes(parent):
+            parents[id(child)] = parent
+    return parents
+
+
+def _bootstrap_reject(line: int | None, detail: str) -> str:
+    where = f" at line {line}" if line is not None else ""
+    return f"canonical bootstrap rejected{where}: {detail}"
+
+
+def _canonical_bootstrap_facts(tree: ast.Module) -> _BootstrapFacts:
+    """Recognize and fully validate the canonical PROJECT_ROOT bootstrap.
+
+    This is the single structural recognizer shared by the public literal
+    proof and callers that slice the same AST. It never treats a slice as
+    automatically safe: the complete module must first prove canonical
+    import sys, canonical from pathlib import Path, the unique
+    PROJECT_ROOT = Path(__file__).resolve().parents[1] binding and only the
+    strict if str(PROJECT_ROOT) not in sys.path: sys.path.insert(0,
+    str(PROJECT_ROOT)) statement. Any other sys/registry, guard-name,
+    reflection, dynamic-namespace or alias context stays Unsupported.
+    """
+    if not _bootstrap_like(tree):
+        return _BootstrapFacts(False, None, None, frozenset())
+    inventory = BindingInventory(tree)
+    module_scope = inventory.module_scope_id
+
+    # 1. Builtin/guard-name shadowing: the bootstrap itself calls str and
+    # the validator guard relies on len/str; no local rebinding is benign.
+    for name in ("str", "len", "builtins"):
+        events = inventory.bindings(name)
+        if events:
+            return _BootstrapFacts(
+                True,
+                _bootstrap_reject(
+                    events[0].line,
+                    f"guard builtin {name!r} is rebound/shadowed",
+                ),
+                None,
+                frozenset(),
+            )
+    for name in sorted(_GUARD_NAMES - {"str", "len", "re", "builtins"}):
+        events = inventory.bindings(name, owner=module_scope)
+        if events:
+            return _BootstrapFacts(
+                True,
+                _bootstrap_reject(
+                    events[0].line,
+                    f"guard name {name!r} is rebound/shadowed",
+                ),
+                None,
+                frozenset(),
+            )
+    re_events = inventory.bindings("re", owner=module_scope)
+    if re_events and not (
+        len(re_events) == 1
+        and re_events[0].kind == "import"
+        and re_events[0].import_source == "re"
+        and not re_events[0].conditional
+        and re_events[0].unproven is None
+        and re_events[0].escape is None
+    ):
+        return _BootstrapFacts(
+            True,
+            _bootstrap_reject(re_events[0].line, "guard name 're' is rebound"),
+            None,
+            frozenset(),
+        )
+
+    # 2. Canonical imports: one exact import sys and one exact
+    # from pathlib import Path at module top level, no aliases/duplicates.
+    sys_imports = [
+        node for node in tree.body
+        if isinstance(node, ast.Import)
+        and len(node.names) == 1
+        and node.names[0].name == "sys"
+        and node.names[0].asname is None
+    ]
+    path_imports = [
+        node for node in tree.body
+        if isinstance(node, ast.ImportFrom)
+        and node.module == "pathlib"
+        and node.level == 0
+        and len(node.names) == 1
+        and node.names[0].name == "Path"
+        and node.names[0].asname is None
+    ]
+    if not sys_imports or not path_imports:
+        offending_line: int | None = None
+        for node in ast.walk(tree):
+            if isinstance(node, ast.Import) and any(
+                alias.name.split(".")[0] in _BOOTSTRAP_FORBIDDEN_IMPORT_ROOTS
+                for alias in node.names
+            ):
+                offending_line = node.lineno
+                break
+            if isinstance(node, ast.ImportFrom) and node.level == 0 and (
+                (node.module or "").split(".")[0]
+                in _BOOTSTRAP_FORBIDDEN_IMPORT_ROOTS
+            ):
+                offending_line = node.lineno
+                break
+        return _BootstrapFacts(
+            True,
+            _bootstrap_reject(
+                offending_line,
+                "requires exactly one top-level import sys and one "
+                "from pathlib import Path",
+            ),
+            None,
+            frozenset(),
+        )
+    sys_import = sys_imports[0]
+    path_import = path_imports[0]
+    for node in ast.walk(tree):
+        if isinstance(node, ast.Import):
+            for alias in node.names:
+                root = alias.name.split(".")[0]
+                if node is sys_import:
+                    if alias.name != "sys" or alias.asname is not None:
+                        return _BootstrapFacts(
+                            True,
+                            _bootstrap_reject(
+                                node.lineno,
+                                "canonical import sys may not be aliased",
+                            ),
+                            None,
+                            frozenset(),
+                        )
+                    continue
+                if root in _BOOTSTRAP_FORBIDDEN_IMPORT_ROOTS:
+                    if root == "builtins":
+                        return _BootstrapFacts(
+                            True,
+                            _bootstrap_reject(
+                                node.lineno,
+                                "guard name 'builtins' is rebound/shadowed by an "
+                                "extra import",
+                            ),
+                            None,
+                            frozenset(),
+                        )
+                    return _BootstrapFacts(
+                        True,
+                        _bootstrap_reject(
+                            node.lineno,
+                            f"extra non-canonical {root!r} import",
+                        ),
+                        None,
+                        frozenset(),
+                    )
+        elif isinstance(node, ast.ImportFrom):
+            module = (node.module or "").split(".")[0]
+            if node.level != 0:
+                continue
+            if module in _BOOTSTRAP_FORBIDDEN_IMPORT_ROOTS:
+                if node is path_import:
+                    continue
+                if module == "builtins":
+                    return _BootstrapFacts(
+                        True,
+                        _bootstrap_reject(
+                            node.lineno,
+                            "guard name 'builtins' is rebound/shadowed by an "
+                            "extra import",
+                        ),
+                        None,
+                        frozenset(),
+                    )
+                return _BootstrapFacts(
+                    True,
+                    _bootstrap_reject(
+                        node.lineno,
+                        f"extra non-canonical {module!r} import",
+                    ),
+                    None,
+                    frozenset(),
+                )
+            if any(alias.name == "*" for alias in node.names):
+                return _BootstrapFacts(
+                    True,
+                    _bootstrap_reject(
+                        node.lineno,
+                        "star import hides guard/registry names",
+                    ),
+                    None,
+                    frozenset(),
+                )
+            for local in _import_local_names(node):
+                if local in {"PROJECT_ROOT", "__file__"}:
+                    return _BootstrapFacts(
+                        True,
+                        _bootstrap_reject(
+                            node.lineno,
+                            f"import binds protected name {local!r}",
+                        ),
+                        None,
+                        frozenset(),
+                    )
+
+    # 3. Unique bindings for sys/Path/PROJECT_ROOT/__file__ and the unique
+    # canonical root assignment. Original nodes/line numbers stay in the
+    # diagnostics.
+    for name, source_name in (
+        ("sys", "import"),
+        ("Path", "import_from"),
+    ):
+        events = inventory.bindings(name)
+        expected_node = sys_import if name == "sys" else path_import
+        if not (
+            len(events) == 1
+            and events[0].kind == source_name
+            and events[0].scope_id == module_scope
+            and _event_matches(events[0], expected_node)
+            and not events[0].conditional
+            and events[0].unproven is None
+            and events[0].escape is None
+            and (name != "sys" or events[0].import_source == "sys")
+            and (name != "Path" or (
+                events[0].import_source == "pathlib"
+                and events[0].imported_name == "Path"
+            ))
+        ):
+            extra = next(
+                (event for event in events if not _event_matches(event, expected_node)),
+                events[0] if events else None,
+            )
+            line = extra.line if extra is not None else None
+            return _BootstrapFacts(
+                True,
+                _bootstrap_reject(
+                    line,
+                    f"protected name {name!r} is not the single canonical "
+                    f"{source_name}",
+                ),
+                None,
+                frozenset(),
+            )
+    root_stores: list[ast.AST] = []
+    root_assigns: list[ast.Assign] = []
+    for node in ast.walk(tree):
+        if (
+            (
+                isinstance(node, ast.Name)
+                and node.id == "PROJECT_ROOT"
+                and isinstance(node.ctx, (ast.Store, ast.Del))
+            )
+            or (isinstance(node, ast.arg) and node.arg == "PROJECT_ROOT")
+            or (
+                isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef))
+                and node.name == "PROJECT_ROOT"
+            )
+        ):
+            root_stores.append(node)
+        elif (
+            isinstance(node, ast.Assign)
+            and len(node.targets) == 1
+            and isinstance(node.targets[0], ast.Name)
+            and node.targets[0].id == "PROJECT_ROOT"
+        ):
+            root_assigns.append(node)
+    root_events = inventory.bindings("PROJECT_ROOT")
+    if not (
+        len(root_stores) == 1
+        and len(root_assigns) == 1
+        and isinstance(root_stores[0], ast.Name)
+        and root_assigns[0].targets[0] is root_stores[0]
+        and len(root_events) == 1
+        and root_events[0].kind == "assign"
+        and _event_matches(root_events[0], root_assigns[0])
+        and not root_events[0].conditional
+        and root_events[0].unproven is None
+        and root_events[0].escape is None
+    ):
+        canonical_stores = (
+            {root_assigns[0].targets[0]} if root_assigns else set()
+        )
+        extra_store = next(
+            (store for store in root_stores if store not in canonical_stores),
+            None,
+        )
+        extra_event = next(
+            (
+                event for event in root_events
+                if not (root_assigns and _event_matches(event, root_assigns[0]))
+            ),
+            root_events[0] if root_events else None,
+        )
+        line = (
+            extra_store.lineno
+            if extra_store is not None and hasattr(extra_store, "lineno")
+            else (extra_event.line if extra_event is not None else None)
+        )
+        return _BootstrapFacts(
+            True,
+            _bootstrap_reject(
+                line,
+                "PROJECT_ROOT must have exactly one module-level assignment",
+            ),
+            None,
+            frozenset(),
+        )
+    root_assign = root_assigns[0]
+    if not _file_root_path_expr_ok(root_assign.value):
+        return _BootstrapFacts(
+            True,
+            _bootstrap_reject(
+                root_assign.lineno,
+                "PROJECT_ROOT is not bound to the literal "
+                "Path(__file__).resolve().parents[1] root",
+            ),
+            None,
+            frozenset(),
+        )
+
+    # __file__ is the module anchor; any store/delete or dynamic member write
+    # would let a fake root pass the structural shape.
+    for node in ast.walk(tree):
+        if isinstance(node, ast.Name) and node.id == "__file__" and isinstance(
+            node.ctx, (ast.Store, ast.Del)
+        ):
+            return _BootstrapFacts(
+                True,
+                _bootstrap_reject(node.lineno, "__file__ is rebound/deleted"),
+                None,
+                frozenset(),
+            )
+        if isinstance(node, ast.arg) and node.arg == "__file__":
+            return _BootstrapFacts(
+                True,
+                _bootstrap_reject(node.lineno, "__file__ is shadowed"),
+                None,
+                frozenset(),
+            )
+        if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef)) and node.name == "__file__":
+            return _BootstrapFacts(
+                True,
+                _bootstrap_reject(node.lineno, "__file__ is shadowed"),
+                None,
+                frozenset(),
+            )
+        if isinstance(node, ast.Attribute) and node.attr == "__file__" and isinstance(
+            node.ctx, (ast.Store, ast.Del)
+        ):
+            return _BootstrapFacts(
+                True,
+                _bootstrap_reject(node.lineno, "__file__ is rebound"),
+                None,
+                frozenset(),
+            )
+        if isinstance(node, ast.Call) and isinstance(node.func, ast.Name) and node.func.id in {
+            "setattr", "delattr",
+        } and len(node.args) >= 2 and isinstance(node.args[1], ast.Constant) and node.args[1].value == "__file__":
+            return _BootstrapFacts(
+                True,
+                _bootstrap_reject(node.lineno, "__file__ is rebound"),
+                None,
+                frozenset(),
+            )
+
+    # 4. Root assignment ordering and the strict bootstrap If.
+    body_index = {id(node): index for index, node in enumerate(tree.body)}
+    if not (
+        id(sys_import) in body_index
+        and id(path_import) in body_index
+        and id(root_assign) in body_index
+    ):
+        return _BootstrapFacts(
+            True,
+            _bootstrap_reject(None, "bootstrap statements must be module-level"),
+            None,
+            frozenset(),
+        )
+    bootstrap_ifs = [
+        node for node in tree.body
+        if isinstance(node, ast.If) and _bootstrap_guard_if_ok(node)
+    ]
+    registry_present = any(
+        isinstance(node, ast.Attribute)
+        and isinstance(node.value, ast.Name)
+        and node.value.id == "sys"
+        and node.attr in _BOOTSTRAP_REGISTRY_ATTRS
+        for node in ast.walk(tree)
+    )
+    guard_if: ast.If | None = None
+    insert_call: ast.AST | None = None
+    if bootstrap_ifs:
+        if len(bootstrap_ifs) != 1:
+            return _BootstrapFacts(
+                True,
+                _bootstrap_reject(
+                    bootstrap_ifs[1].lineno,
+                    "requires exactly one strict if str(PROJECT_ROOT) not in "
+                    "sys.path: sys.path.insert(0, str(PROJECT_ROOT)) statement",
+                ),
+                None,
+                frozenset(),
+            )
+        guard_if = bootstrap_ifs[0]
+        if not (
+            body_index[id(sys_import)] < body_index[id(root_assign)]
+            and body_index[id(path_import)] < body_index[id(root_assign)]
+            and body_index[id(root_assign)] < body_index[id(guard_if)]
+        ):
+            return _BootstrapFacts(
+                True,
+                _bootstrap_reject(
+                    guard_if.lineno,
+                    "imports/PROJECT_ROOT must precede the guarded sys.path insert",
+                ),
+                None,
+                frozenset(),
+            )
+        insert_call = guard_if.body[0].value
+        if not isinstance(insert_call, ast.Call):
+            return _BootstrapFacts(
+                True,
+                _bootstrap_reject(guard_if.lineno, "bootstrap body is not an insert"),
+                None,
+                frozenset(),
+            )
+    elif registry_present:
+        candidate_if = next(
+            (
+                node for node in tree.body
+                if isinstance(node, ast.If)
+                and any(
+                    isinstance(item, ast.Attribute)
+                    and isinstance(item.value, ast.Name)
+                    and item.value.id == "sys"
+                    for item in ast.walk(node.test)
+                )
+            ),
+            None,
+        )
+        candidate_attr = next(
+            (
+                node for node in ast.walk(tree)
+                if isinstance(node, ast.Attribute)
+                and isinstance(node.value, ast.Name)
+                and node.value.id == "sys"
+            ),
+            None,
+        )
+        failure_line = (
+            candidate_if.lineno
+            if candidate_if is not None
+            else (candidate_attr.lineno if candidate_attr is not None else None)
+        )
+        return _BootstrapFacts(
+            True,
+            _bootstrap_reject(
+                failure_line,
+                "requires exactly one strict if str(PROJECT_ROOT) not in "
+                "sys.path: sys.path.insert(0, str(PROJECT_ROOT)) statement",
+            ),
+            None,
+            frozenset(),
+        )
+
+    # 5. Any other sys/registry operation, alias or reflection/dynamic call
+    # remains Unsupported; only the exact guard_if nodes are benign. An
+    # already-sliced canonical body (imports + unique root binding, no
+    # sys.path operation left) is valid as the scanner's sliced-tree input;
+    # every other check below still applies to that exact body.
+    registry_nodes = (
+        {
+            id(item) for item in ast.walk(guard_if)
+            if isinstance(item, ast.Attribute)
+            and isinstance(item.value, ast.Name)
+            and item.value.id == "sys"
+            and item.attr in _BOOTSTRAP_REGISTRY_ATTRS
+        }
+        if guard_if is not None
+        else set()
+    )
+    for node in ast.walk(tree):
+        if (
+            isinstance(node, ast.Attribute)
+            and isinstance(node.value, ast.Name)
+            and node.value.id == "sys"
+            and node.attr in _BOOTSTRAP_REGISTRY_ATTRS
+            and id(node) not in registry_nodes
+        ):
+            return _BootstrapFacts(
+                True,
+                _bootstrap_reject(
+                    node.lineno,
+                    f"non-canonical sys.{node.attr} operation",
+                ),
+                None,
+                frozenset(),
+            )
+    allowed_sys_names = (
+        {
+            id(item) for item in ast.walk(guard_if)
+            if isinstance(item, ast.Name) and item.id == "sys"
+        }
+        if guard_if is not None
+        else set()
+    )
+    parents = _bootstrap_parents(tree)
+    for node in ast.walk(tree):
+        if isinstance(node, ast.Name) and node.id == "sys" and id(node) not in allowed_sys_names:
+            parent = parents.get(id(node))
+            if isinstance(parent, ast.Attribute) and parent.value is node and parent.attr not in _BOOTSTRAP_REGISTRY_ATTRS:
+                continue
+            return _BootstrapFacts(
+                True,
+                _bootstrap_reject(
+                    node.lineno,
+                    "sys module is aliased/escaped outside the canonical bootstrap",
+                ),
+                None,
+                frozenset(),
+            )
+    for node in ast.walk(tree):
+        if isinstance(node, ast.Call) and (
+            (isinstance(node.func, ast.Name) and node.func.id in _BOOTSTRAP_REFLECT_CALLS)
+            or (isinstance(node.func, ast.Attribute) and node.func.attr in _BOOTSTRAP_REFLECT_ATTRS)
+        ):
+            name = node.func.id if isinstance(node.func, ast.Name) else node.func.attr
+            return _BootstrapFacts(
+                True,
+                _bootstrap_reject(
+                    node.lineno,
+                    f"reflection/dynamic call {name!r} may patch guard names or import hooks",
+                ),
+                None,
+                frozenset(),
+            )
+        if isinstance(node, ast.Name) and node.id == "__builtins__":
+            return _BootstrapFacts(
+                True,
+                _bootstrap_reject(
+                    node.lineno,
+                    "reflection through __builtins__ may patch guard names",
+                ),
+                None,
+                frozenset(),
+            )
+    for node in ast.walk(tree):
+        if isinstance(node, (ast.Assign, ast.AnnAssign, ast.NamedExpr)):
+            targets = node.targets if isinstance(node, ast.Assign) else [node.target]
+            if any(isinstance(target, ast.Name) and target.id in {"Path", "sys"} for target in targets):
+                continue
+            if _bare_alias_names(node.value, frozenset({"Path", "sys"})):
+                return _BootstrapFacts(
+                    True,
+                    _bootstrap_reject(
+                        node.lineno,
+                        "alias assignment of protected Path/sys name",
+                    ),
+                    None,
+                    frozenset(),
+                )
+
+    # 6. Only the exact insert call and local literal mappings are benign
+    # namespace mutations; everything else could patch guard/registry names.
+    for mutation in inventory.mutations():
+        if insert_call is not None and mutation.node is insert_call:
+            continue
+        local_literal = (
+            mutation.receiver_kind == "literal_collection"
+            and mutation.source_kind == "literal"
+            and not mutation.native
+            and mutation.unproven in {None, "dynamic_namespace_key"}
+        )
+        if local_literal:
+            continue
+        target = mutation.target
+        if mutation.name in _GUARD_NAMES:
+            return _BootstrapFacts(
+                True,
+                _bootstrap_reject(
+                    mutation.line,
+                    f"mutation of guard name {mutation.name!r} through "
+                    f"{mutation.receiver_kind}/{mutation.namespace}",
+                ),
+                None,
+                frozenset(),
+            )
+        if isinstance(target, str) and (
+            target.startswith("sys.")
+            or (isinstance(mutation.base, str) and mutation.base.startswith("sys"))
+        ):
+            return _BootstrapFacts(
+                True,
+                _bootstrap_reject(
+                    mutation.line,
+                    f"non-canonical sys registry operation {target!r}",
+                ),
+                None,
+                frozenset(),
+            )
+        return _BootstrapFacts(
+            True,
+            _bootstrap_reject(
+                mutation.line,
+                f"non-canonical namespace mutation {target!r} through "
+                f"{mutation.receiver_kind}/{mutation.namespace} may patch "
+                "guard names",
+            ),
+            None,
+            frozenset(),
+        )
+
+    # 7. Unproven facts: only ordinary validator/function-local call-shape
+    # facts and dynamic dict keys of literal mappings are permitted; the
+    # canonical insert attribute-identity fact is anchored by node.
+    for fact in inventory.unproven():
+        if insert_call is not None and fact.node is insert_call:
+            continue
+        if fact.reason in _BOOTSTRAP_ALLOWED_UNPROVEN:
+            continue
+        return _BootstrapFacts(
+            True,
+            _bootstrap_reject(
+                fact.line,
+                f"unproven {fact.reason} may patch guard names or import hooks",
+            ),
+            None,
+            frozenset(),
+        )
+
+    node_ids = (
+        frozenset(id(item) for item in ast.walk(guard_if))
+        if guard_if is not None
+        else frozenset()
+    )
+    return _BootstrapFacts(True, None, guard_if, node_ids)
+
+
+def _slice_canonical_bootstrap(
+    tree: ast.Module, facts: _BootstrapFacts,
+) -> ast.Module:
+    """Copy only the module body minus the verified bootstrap If node."""
+    guard_if = facts.guard_if
+    if guard_if is None:
+        return ast.Module(body=list(tree.body), type_ignores=list(tree.type_ignores))
+    return ast.Module(
+        body=[node for node in tree.body if node is not guard_if],
+        type_ignores=list(tree.type_ignores),
+    )
+
+
 def prove_stock_code_in_list(
     module: ast.Module,
     function_name: str,
@@ -2855,7 +3669,21 @@ def prove_stock_code_in_list(
     ``AND <column>.stock_code IN ({in_list})`` to a literal module constant that
     already contains a WHERE. Only the clause shape is proven: no concrete code
     value, no row scope, and no authorization (yes/lock) is claimed here.
+
+    A module carrying the canonical PROJECT_ROOT sys.path bootstrap is first
+    validated structurally on the complete tree (canonical imports, unique
+    root binding, strict guarded insert and no other namespace/reflection
+    context) and only then proven on the same body nodes with that one
+    verified If removed; the original nodes, lines and bindings are preserved.
+    A bootstrap-looking but non-canonical context is Unsupported, never
+    silently treated as safe.
     """
+    bootstrap = _canonical_bootstrap_facts(module)
+    if bootstrap.present:
+        if bootstrap.problem is not None:
+            return Unsupported(bootstrap.problem)
+        if bootstrap.guard_if is not None:
+            module = _slice_canonical_bootstrap(module, bootstrap)
     evaluator = _LiteralEvaluator(module)
     inventory = evaluator.inventory
     try:
