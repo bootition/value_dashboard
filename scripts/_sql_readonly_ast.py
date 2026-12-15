@@ -2115,7 +2115,24 @@ def _provenance_helper_actual_sources(
     receiver: ast.expr,
 ) -> list[ast.expr] | None:
     """helper 形参 derived receiver 的实际实参 source；不可归属返回 None。"""
-    sources: list[ast.expr] = []
+    pairs = _provenance_helper_call_actuals(tree, owner, receiver)
+    if pairs is None:
+        return None
+    return [actual for _call, actual in pairs]
+
+
+def _provenance_helper_call_actuals(
+    tree: ast.Module,
+    owner: ast.FunctionDef | ast.AsyncFunctionDef,
+    receiver: ast.expr,
+) -> list[tuple[ast.Call, ast.expr]] | None:
+    """helper 形参 derived receiver 的 (callsite, 实际实参) 对；不可归属返回 None。
+
+    review-167：mutation 授权必须知道实际实参对应的真实 callsite scope，不能用
+    tree-global plain/copy 路径集合或只返回裸表达式；本函数只做语法归属，数据/身份
+    证明由调用方在 callsite scope 上重新计算。
+    """
+    sources: list[tuple[ast.Call, ast.expr]] = []
     found = False
     parameters = {argument.arg for argument in owner.args.posonlyargs + owner.args.args}
     parameters |= {argument.arg for argument in owner.args.kwonlyargs}
@@ -2140,7 +2157,7 @@ def _provenance_helper_actual_sources(
         resolved = _bound_source_exprs(receiver, mapping, tree, aliases)
         if resolved is None:
             return None
-        sources.extend(resolved)
+        sources.extend((call, actual) for actual in resolved)
         found = True
     return sources if found else []
 
@@ -2308,6 +2325,7 @@ def _function_identity_pollution(scope: _Scope) -> str | None:
         owner = owner_of.get(id(target))
         owner_params = parameter_names.get(id(owner)) if owner is not None else None
         if owner_params:
+            owner_aliases = _helper_parameter_alias_roots(owner, set(owner_params))
             if isinstance(target, ast.Subscript):
                 receiver_node: ast.expr | None = target.value
             elif isinstance(target, ast.Call) and isinstance(target.func, ast.Attribute):
@@ -2315,30 +2333,22 @@ def _function_identity_pollution(scope: _Scope) -> str | None:
             else:
                 receiver_node = None
             if receiver_node is not None and any(
-                isinstance(node, ast.Name) and node.id in owner_params
+                isinstance(node, ast.Name)
+                and (node.id in owner_params or node.id in owner_aliases)
                 for node in ast.walk(receiver_node)
             ):
-                actuals = _provenance_helper_actual_sources(
-                    scope.tree, owner, receiver_node
+                # review-167: helper 形参 receiver 的 subscript/mutator 授权改为
+                # caller-local 真实实参 + helper body 新内容 data 的 scope-aware 证明；
+                # tree-global plain/copy 路径集合不再授权。
+                authorized, reason = _scoped_fields()._helper_mutation_authorized(
+                    owner, target
                 )
-                if actuals is None:
+                if not authorized:
                     return (
-                        "helper parameter receiver actual source is not attributable "
-                        f"(may alias module/function identity namespace): {mutation.target}"
+                        "helper parameter receiver has no proven plain-data provenance "
+                        f"({reason}; may alias module/function identity namespace): "
+                        f"{mutation.target}"
                     )
-                for actual in actuals:
-                    if _provenance_identity(actual, ctx):
-                        return (
-                            "helper parameter receiver actual aliases module/function "
-                            f"identity namespace: {mutation.target}"
-                        )
-                    if _provenance_copy(actual, ctx):
-                        continue
-                    if not _provenance_plain(actual, ctx):
-                        return (
-                            "helper parameter receiver actual is not proven plain data: "
-                            f"{mutation.target}"
-                        )
                 continue
         if mutation.kind == "setattr":
             obj = target.args[0] if isinstance(target, ast.Call) and target.args else None
@@ -2357,15 +2367,21 @@ def _function_identity_pollution(scope: _Scope) -> str | None:
                 return (
                     f"function identity namespace is written via mapping: {mutation.target}"
                 )
-            if _provenance_copy(receiver, ctx):
-                # 明确 copy 的顶层 key 写不改原 namespace；嵌套共享值仍另有 guard。
+            # review-167: direct field / plain / top-level copy / F7 registry
+            # ownership 全部 scope-aware；tree-global plain_paths/copy_paths 不再授权。
+            if _registry_receiver(receiver):
                 continue
-            if not _provenance_plain(receiver, ctx):
-                return (
-                    "mutable mapping write has no proven plain-data provenance "
-                    f"(receiver may alias module/function identity namespace): "
-                    f"{mutation.target}"
-                )
+            if _scoped_fields()._field_mutation_receiver(receiver, target) is not None:
+                continue
+            if _scoped_fields()._mutation_receiver_copy(receiver, target):
+                continue
+            if _scoped_fields()._mutator_receiver_data(receiver, target):
+                continue
+            return (
+                "mutable mapping write has no proven plain-data provenance "
+                f"(receiver may alias module/function identity namespace): "
+                f"{mutation.target}"
+            )
         elif isinstance(target, ast.Call) and isinstance(target.func, ast.Attribute):
             receiver = target.func.value
             if _identity_receiver(receiver, aliases) or _provenance_identity(receiver, ctx):
@@ -2399,6 +2415,9 @@ def _function_identity_pollution(scope: _Scope) -> str | None:
                 if _registry_receiver(receiver):
                     continue
                 if _scoped_fields()._mutator_receiver_data(receiver, target):
+                    # review-167：plain-data 容器 receiver 的 mutator 写由
+                    # _LocalObjectFacts 标记 plain 根（读侧 unknown:field），后续写/读不再
+                    # 回落旧 index/旧字面量；canonical data factory（hashlib）保持既有 provenance。
                     continue
                 if _scoped_fields()._field_mutation_receiver(receiver, target) is not None:
                     continue
@@ -2435,44 +2454,40 @@ def _function_identity_pollution(scope: _Scope) -> str | None:
         receiver: ast.expr = target if isinstance(target, ast.Name) else target.value
         owner = owner_of.get(id(node))
         owner_params = parameter_names.get(id(owner)) if owner is not None else None
-        if owner_params and any(
-            isinstance(item, ast.Name) and item.id in owner_params
-            for item in ast.walk(receiver)
-        ):
-            actuals = _provenance_helper_actual_sources(scope.tree, owner, receiver)
-            if not actuals:
-                return (
-                    "in-place operator target helper actual source is not attributable "
-                    "(may alias module/function identity namespace): "
-                    f"{ast.unparse(target)}"
+        if owner_params:
+            owner_aliases = _helper_parameter_alias_roots(owner, set(owner_params))
+            if any(
+                isinstance(item, ast.Name)
+                and (item.id in owner_params or item.id in owner_aliases)
+                for item in ast.walk(receiver)
+            ):
+                authorized, reason = _scoped_fields()._helper_augassign_authorized(
+                    owner, node
                 )
-            for actual in actuals:
-                if _provenance_identity(actual, ctx):
-                    return (
-                        "in-place operator rewrites module/function identity namespace: "
-                        f"{ast.unparse(target)}"
-                    )
-                if _provenance_copy(actual, ctx):
-                    continue
-                if not _provenance_plain(actual, ctx):
+                if not authorized:
                     return (
                         "in-place operator target helper actual has no proven "
-                        f"plain-data provenance: {ast.unparse(target)}"
+                        f"plain-data provenance ({reason}): {ast.unparse(target)}"
                     )
-            continue
+                continue
         if _provenance_identity(target, ctx):
             return (
                 "in-place operator rewrites module/function identity namespace: "
                 f"{ast.unparse(target)}"
             )
-        if _provenance_copy(target, ctx):
+        if _scoped_fields()._mutation_receiver_copy(target, node):
             continue
-        if not _provenance_plain(target, ctx):
-            return (
-                "in-place operator target has no proven plain-data provenance "
-                "(may alias module/function identity namespace): "
-                f"{ast.unparse(target)}"
-            )
+        if isinstance(target, ast.Subscript) and _scoped_fields()._field_mutation_receiver(
+            target.value, node
+        ) is not None:
+            continue
+        if _scoped_fields()._mutator_receiver_data(target, node):
+            continue
+        return (
+            "in-place operator target has no proven plain-data provenance "
+            "(may alias module/function identity namespace): "
+            f"{ast.unparse(target)}"
+        )
     # 结构兜底：inventory 未记录的目标形态（如嵌套 subscript/attribute 链）。
     for node in ast.walk(scope.tree):
         targets: list[ast.expr] = []
@@ -9645,10 +9660,21 @@ def _imported_object_member_write(scope: _Scope) -> str | None:
             # bounded：file-local 实参证明的 helper param slot；未知 bare receiver
             # 的 mutator/slot 写按 caller-owned data；namespace attribute 写
             # （m.Path = ... / setattr(unknown, ...)）不授权，必须 fail closed。
-            if (slot and _param_slot_bounded(receiver, node)) or (
-                isinstance(receiver, ast.Name)
-                and scoped.startswith("unknown:")
-                and ((isinstance(node, ast.Call) and not attribute_write) or slot)
+            # review-167：scope-aware plain/copy 容器的 subscript slot 写由
+            # _record_plain_subscript_mutation 把根标记 tainted，读侧会 unknown:field；
+            # 这里仅对仍能被 scope-aware 证明为 plain data 的 receiver 放行该写本身。
+            plain_receiver = scoped_facts._mutator_receiver_data(receiver, node)
+            if (
+                (slot and _param_slot_bounded(receiver, node))
+                or (
+                    plain_receiver
+                    and (slot or (isinstance(node, ast.Call) and not attribute_write))
+                )
+                or (
+                    isinstance(receiver, ast.Name)
+                    and scoped.startswith("unknown:")
+                    and ((isinstance(node, ast.Call) and not attribute_write) or slot)
+                )
             ):
                 return None
             return f"{ast.unparse(receiver)} (local object/value source is {scoped})"
@@ -9764,6 +9790,11 @@ class _LocalObjectFacts:
         self._classes_by_id = {
             id(node): node for node in ast.walk(scope.tree) if isinstance(node, ast.ClassDef)
         }
+        self._functions_by_id = {
+            id(node): node
+            for node in ast.walk(scope.tree)
+            if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef))
+        }
         self.bindings: dict[tuple[object, str], list[ast.expr]] = {}
         self.classes: dict[tuple[object, str], ast.ClassDef | None] = {}
         self.class_fields: dict[tuple[int, str], list[tuple[ast.AST, ast.expr]]] = {}
@@ -9772,6 +9803,7 @@ class _LocalObjectFacts:
         self._containers: dict[int, tuple[ast.expr, dict, object]] = {}
         self._nominal_cache: dict[int, bool] = {}
         self._precomputed_field_categories: dict[tuple[int, str], list[str]] = {}
+        self._tainted_plain_nodes: set[int] = set()
         self._dynamic_object_classes: set[int] = set()
         self._pure_record_cache: dict[int, bool] = {}
         self._pctx: _ProvenanceContext | None = None
@@ -10400,9 +10432,52 @@ class _LocalObjectFacts:
         else:
             self.instance_fields.setdefault((raw, attr), []).extend(entries)
 
+    def _data_factory_receiver(
+        self,
+        expr: ast.expr,
+        node: ast.AST,
+        depth: int = 0,
+        seen: set[int] | None = None,
+    ) -> bool:
+        """receiver 是否仅可能为 hashlib 等 canonical data factory 结果（hash 对象）。
+        这类对象由既有 provenance 视为 plain data factory；其 update/参数不属于容器
+        新内容授权，保持 repo `digest.update(block)` 既有正向能力。"""
+        if expr is None or depth > _MUTATOR_DATA_DEPTH:
+            return False
+        if seen is None:
+            seen = set()
+        marker = id(expr)
+        if marker in seen:
+            return False
+        seen = seen | {marker}
+        if isinstance(expr, ast.Name):
+            values = self._field_mutation_alias_values(self._scope_key(node), expr.id)
+            if not values or len(values) > _MUTATOR_ALIAS_BUDGET:
+                return False
+            return all(
+                self._data_factory_receiver(value, node, depth + 1, seen)
+                for value in values
+            )
+        if isinstance(expr, ast.Call):
+            func = expr.func
+            ctx = self._plain_context()
+            if isinstance(func, ast.Name):
+                factory = ctx.data_factory_locals.get(func.id)
+                return factory is not None and factory[1] in _PROVENANCE_DATA_FACTORY_MEMBERS.get(
+                    factory[0], frozenset()
+                )
+            if isinstance(func, ast.Attribute) and isinstance(func.value, ast.Name):
+                factory = ctx.data_factory_locals.get(func.value.id)
+                return (
+                    factory is not None
+                    and factory[1] == ""
+                    and func.attr
+                    in _PROVENANCE_DATA_FACTORY_MEMBERS.get(factory[0], frozenset())
+                )
+        return False
     def _record_namespace_write(
         self, target: ast.Subscript, source: ast.expr | None, node: ast.AST
-    ) -> None:
+    ) -> bool:
         """vars(obj)/obj.__dict__ 是 same-object live namespace：literal key 写归入 field。"""
         namespace = target.value
         if isinstance(namespace, ast.Call) and isinstance(namespace.func, ast.Name) and (
@@ -10413,18 +10488,19 @@ class _LocalObjectFacts:
         elif isinstance(namespace, ast.Attribute) and namespace.attr == "__dict__":
             base = namespace.value
         else:
-            return
+            return False
         category = self._resolve_expr(base, self._scope_key(node), None, 0)
         raw = self._class_raw(category) if isinstance(category, str) else None
         if raw is None or not isinstance(category, str) or not category.startswith(
             ("object:", "class:")
         ):
-            return
+            return True
         key = target.slice
         if isinstance(key, ast.Constant) and isinstance(key.value, str):
             self._record_field_source(category, key.value, source, node)
         else:
             self._dynamic_object_classes.add(raw)
+        return True
 
     def _record_namespace_update(
         self, call: ast.Call, node: ast.AST
@@ -10508,7 +10584,64 @@ class _LocalObjectFacts:
             if isinstance(item, ast.Attribute):
                 self._record_attribute_write(item.value, item.attr, item_source, node)
             elif isinstance(item, ast.Subscript):
-                self._record_namespace_write(item, item_source, node)
+                if self._record_namespace_write(item, item_source, node):
+                    continue
+                if self._record_field_subscript_write(item, item_source, node):
+                    continue
+                self._record_plain_subscript_mutation(item)
+
+    def _record_field_subscript_write(
+        self, target: ast.Subscript, source: ast.expr | None, node: ast.AST
+    ) -> bool:
+        """review-167：直接 field 容器 subscript store/delete 进入真实 field source。
+
+        - delete / slice / nested selector：整体 taint（unknown:field），旧 index 的
+          class 字面量不能继续当 plain；
+        - AugAssign：literal key 且 value 真实进入 field source union；未知/slice taint；
+        - store：真实 source 表达式进入 field source union（imported/unknown source
+          在 _field_value 解析为 unsafe 而 fail closed；literal/plain source 使 union
+          与 class container 混合，读侧回落不再取旧 index 字面量）。
+        只有 receiver 精确归属到唯一 caller-owned field 时才处理；ambiguous alias /
+        foreign / getattr 等由 _function_identity_pollution default-deny 拒绝。
+        """
+        found = self._field_mutation_receiver(target.value, node)
+        if found is None:
+            return False
+        category, attr, nested = found
+        if nested:
+            self._taint_field_container(category, attr)
+            return True
+        if isinstance(node, ast.Delete) or source is None:
+            self._taint_field_container(category, attr)
+            return True
+        if isinstance(node, ast.AugAssign):
+            if (
+                isinstance(target.slice, ast.Constant)
+                and isinstance(target.slice.value, (int, str))
+                and not isinstance(target.slice.value, bool)
+            ):
+                self._record_field_source(category, attr, source, node)
+            else:
+                self._taint_field_container(category, attr)
+            return True
+        if isinstance(target.slice, ast.Slice):
+            self._taint_field_container(category, attr)
+            return True
+        self._record_field_source(category, attr, source, node)
+        return True
+
+    def _record_plain_subscript_mutation(self, target: ast.Subscript) -> None:
+        """review-167：plain 容器 subscript 写/删会改变元素身份/顺序。
+
+        记录 receiver 背后的 plain 容器绑定/字面量 AST 根；读侧遇到该根直接
+        unknown:field，不能继续回落旧 index 字面量（如 x[0]=pathlib 后的 x[0].Path）。
+        copy 顶层写保持既有 copy 语义（selector 仍 unknown），不在此扩权。
+        """
+        receiver = target.value
+        if self._mutation_receiver_copy(receiver, target):
+            return
+        if self._mutator_receiver_data(receiver, target):
+            self._collect_plain_roots(receiver, target)
 
     def _index_object_field_writes(self) -> None:
         """全树 field 写事实：post-ctor/container alias/解包/for/with/closure/vars 写。"""
@@ -10809,6 +10942,1408 @@ class _LocalObjectFacts:
             for item in ast.walk(receiver)
         )
 
+    def _literal_expr_values(
+        self,
+        expr: ast.expr,
+        node: ast.AST,
+        depth: int = 0,
+        seen: set[int] | None = None,
+    ) -> list[ast.expr] | None:
+        """有界解析容器字面量/选择器值（scope-aware）；非字面量返回 None。"""
+        if expr is None or depth > _MUTATOR_DATA_DEPTH:
+            return None
+        if seen is None:
+            seen = set()
+        marker = id(expr)
+        if marker in seen:
+            return None
+        seen = seen | {marker}
+        if isinstance(expr, ast.Name):
+            if self._receiver_uses_lambda_local(expr, node):
+                return None
+            if self._comprehension_shadows(expr, expr.id):
+                return None
+            values = self._field_mutation_alias_values(self._scope_key(node), expr.id)
+            if not values or len(values) > _MUTATOR_ALIAS_BUDGET:
+                return None
+            result: list[ast.expr] = []
+            for value in values:
+                sub = self._literal_expr_values(value, node, depth + 1, seen)
+                if sub is None:
+                    return None
+                result.extend(sub)
+            return result
+        if isinstance(expr, ast.Subscript):
+            base_values = self._literal_expr_values(expr.value, node, depth + 1, seen)
+            if base_values is None or isinstance(expr.slice, ast.Slice):
+                return None
+            if not isinstance(expr.slice, ast.Constant):
+                return None
+            result = []
+            for base in base_values:
+                selected = self._literal_element(base, expr.slice)
+                if selected is None:
+                    return None
+                result.append(selected)
+            return result
+        if isinstance(expr, (ast.List, ast.Tuple, ast.Dict, ast.Set)):
+            return [expr]
+        return None
+
+    @staticmethod
+    def _literal_element(base: ast.expr, key: ast.expr) -> ast.expr | None:
+        if not isinstance(key, ast.Constant):
+            return None
+        if isinstance(base, (ast.List, ast.Tuple)):
+            value = key.value
+            if (
+                type(value) is int
+                and not isinstance(value, bool)
+                and 0 <= value < len(base.elts)
+            ):
+                return base.elts[value]
+            return None
+        if isinstance(base, ast.Dict):
+            for item_key, item_value in zip(base.keys, base.values, strict=False):
+                if (
+                    isinstance(item_key, ast.Constant)
+                    and item_key.value == key.value
+                    and item_value is not None
+                ):
+                    return item_value
+            return None
+        return None
+
+    def _literal_selected_plain(
+        self,
+        expr: ast.Subscript,
+        node: ast.AST,
+        depth: int,
+        seen: set[int],
+    ) -> bool:
+        """partial dict 的 selector receiver：literal 路径选中的值必须为 data，
+        或对全 data 的字面量容器做选择（缺 key 也仍保持 plain data 类型）。"""
+        if isinstance(expr.slice, ast.Slice):
+            return False
+        if not (
+            isinstance(expr.slice, ast.Constant)
+            or self._mutator_receiver_data(expr.slice, node, depth + 1, seen)
+        ):
+            return False
+        base_values = self._literal_expr_values(expr.value, node, depth + 1, seen)
+        if base_values is None:
+            return False
+        for base in base_values:
+            selected = self._literal_element(base, expr.slice)
+            if selected is not None:
+                if not self._mutator_receiver_data(selected, node, depth + 1, seen):
+                    return False
+                continue
+            # key 不在字面量里：仅当整个 base 容器本身全 data 时才允许（选择结果
+            # 只能是已有的 plain 值或运行期 KeyError；不会取出未证对象）。
+            if not self._mutator_receiver_data(base, node, depth + 1, seen):
+                return False
+        return True
+
+    def _collect_plain_roots(
+        self,
+        expr: ast.expr,
+        node: ast.AST,
+        depth: int = 0,
+        seen: set[int] | None = None,
+    ) -> None:
+        """记录 receiver 背后的 plain 容器绑定/字面量 AST 根，供读侧 fail-closed。"""
+        if expr is None or depth > _MUTATOR_DATA_DEPTH:
+            return
+        if seen is None:
+            seen = set()
+        marker = id(expr)
+        if marker in seen:
+            return
+        seen = seen | {marker}
+        if isinstance(expr, ast.Name):
+            values = self._field_mutation_alias_values(self._scope_key(node), expr.id)
+            if values:
+                for value in values:
+                    self._collect_plain_roots(value, node, depth + 1, seen)
+            else:
+                self._tainted_plain_nodes.add(id(expr))
+            return
+        if isinstance(expr, (ast.Subscript, ast.Attribute)):
+            self._collect_plain_roots(expr.value, node, depth + 1, seen)
+            return
+        self._tainted_plain_nodes.add(id(expr))
+
+    def _helper_expr_data_with_params(
+        self,
+        expr: ast.expr,
+        owner: ast.FunctionDef | ast.AsyncFunctionDef,
+        anchor: ast.AST,
+        params: set[str],
+        aliases: dict[str, str],
+        depth: int = 0,
+        seen: set[int] | None = None,
+    ) -> bool:
+        """helper content 表达式含形参时：形参 actual 已全为 data，容器内 selector
+        读取仍为 data；Call/Attribute 等无法证明者 fail closed。"""
+        if expr is None or depth > _MUTATOR_DATA_DEPTH:
+            return False
+        if seen is None:
+            seen = set()
+        marker = id(expr)
+        if marker in seen:
+            return False
+        seen = seen | {marker}
+        if isinstance(expr, ast.Name):
+            return expr.id in params or expr.id in aliases
+        if isinstance(expr, ast.Constant):
+            return True
+        if isinstance(expr, (ast.List, ast.Tuple, ast.Set)):
+            return all(
+                self._helper_expr_data_with_params(
+                    item, owner, anchor, params, aliases, depth + 1, seen
+                )
+                for item in expr.elts
+            )
+        if isinstance(expr, ast.Dict):
+            for key, value in zip(expr.keys, expr.values, strict=False):
+                if value is None:
+                    return False
+                if key is not None and not self._helper_expr_data_with_params(
+                    key, owner, anchor, params, aliases, depth + 1, seen
+                ):
+                    return False
+                if not self._helper_expr_data_with_params(
+                    value, owner, anchor, params, aliases, depth + 1, seen
+                ):
+                    return False
+            return True
+        if isinstance(expr, ast.Starred):
+            return self._helper_expr_data_with_params(
+                expr.value, owner, anchor, params, aliases, depth + 1, seen
+            )
+        if isinstance(expr, ast.JoinedStr):
+            return all(
+                self._helper_expr_data_with_params(
+                    value, owner, anchor, params, aliases, depth + 1, seen
+                )
+                for value in expr.values
+            )
+        if isinstance(expr, ast.FormattedValue):
+            return self._helper_expr_data_with_params(
+                expr.value, owner, anchor, params, aliases, depth + 1, seen
+            )
+        if isinstance(expr, ast.IfExp):
+            return self._helper_expr_data_with_params(
+                expr.body, owner, anchor, params, aliases, depth + 1, seen
+            ) and self._helper_expr_data_with_params(
+                expr.orelse, owner, anchor, params, aliases, depth + 1, seen
+            )
+        if isinstance(expr, ast.BoolOp):
+            return all(
+                self._helper_expr_data_with_params(
+                    value, owner, anchor, params, aliases, depth + 1, seen
+                )
+                for value in expr.values
+            )
+        if isinstance(expr, (ast.BinOp, ast.UnaryOp, ast.Compare)):
+            return all(
+                self._helper_expr_data_with_params(
+                    child, owner, anchor, params, aliases, depth + 1, seen
+                )
+                for child in ast.iter_child_nodes(expr)
+                if isinstance(child, ast.expr)
+            )
+        if isinstance(expr, ast.Subscript):
+            if not self._helper_expr_data_with_params(
+                expr.value, owner, anchor, params, aliases, depth + 1, seen
+            ):
+                return False
+            slice_expr = expr.slice
+            if isinstance(slice_expr, ast.Slice):
+                return self._helper_expr_data_with_params(
+                    slice_expr.lower, owner, anchor, params, aliases, depth + 1, seen
+                ) if slice_expr.lower is not None else True
+            return self._helper_expr_data_with_params(
+                slice_expr, owner, anchor, params, aliases, depth + 1, seen
+            )
+        if isinstance(expr, ast.NamedExpr):
+            return self._helper_expr_data_with_params(
+                expr.value, owner, anchor, params, aliases, depth + 1, seen
+            )
+        return False
+    # -- review-167: scope-aware copy / helper ownership ---------------------
+    def _mutation_source_for_target(
+        self, target: ast.Subscript
+    ) -> tuple[bool, ast.expr | None]:
+        """subscript store/delete/aug 的真实 source（Delete=None）；不可归属返回 False。"""
+        parent = self.parents.get(id(target))
+        if isinstance(parent, ast.Delete):
+            return True, None
+        if isinstance(parent, ast.Assign):
+            return True, parent.value
+        if isinstance(parent, ast.AnnAssign):
+            return (parent.value is not None), parent.value
+        if isinstance(parent, ast.AugAssign):
+            return True, parent.value
+        if isinstance(parent, ast.NamedExpr):
+            return True, parent.value
+        return False, None
+
+    def _mutation_namespace_identity(
+        self,
+        expr: ast.expr,
+        node: ast.AST,
+        depth: int = 0,
+        seen: set[int] | None = None,
+    ) -> bool:
+        """scope-aware：表达式是否求值为 live namespace/module/function mapping。"""
+        if expr is None or depth > _MUTATOR_DATA_DEPTH:
+            return False
+        if seen is None:
+            seen = set()
+        marker = id(expr)
+        if marker in seen:
+            return False
+        seen = seen | {marker}
+        if isinstance(expr, ast.Name):
+            if self._receiver_uses_lambda_local(expr, node):
+                return False
+            if self._comprehension_shadows(expr, expr.id):
+                return False
+            values = self._field_mutation_alias_values(self._scope_key(node), expr.id)
+            if values is not None and len(values) <= _MUTATOR_ALIAS_BUDGET:
+                return all(
+                    self._mutation_namespace_identity(value, node, depth + 1, seen)
+                    for value in values
+                )
+            return expr.id in self._plain_context().identity_names
+        if isinstance(expr, ast.Attribute):
+            return expr.attr in _FUNCTION_IDENTITY_SLOTS or expr.attr == "__dict__"
+        if isinstance(expr, ast.Subscript):
+            return False
+        if isinstance(expr, ast.Call):
+            func = expr.func
+            if not isinstance(func, ast.Name) or func.id not in {"globals", "locals", "vars"}:
+                return False
+            if self._shadowed_in_lexical_scope(func.id, node):
+                return False
+            return not (
+                func.id in {"globals", "locals"} and (expr.args or expr.keywords)
+            )
+        return False
+
+    def _mutation_copy_expr(
+        self,
+        expr: ast.expr,
+        node: ast.AST,
+        depth: int = 0,
+        seen: set[int] | None = None,
+    ) -> bool:
+        """top-level copy 构造：dict(ns)/list(ns)/ns.copy()/{**ns}（scope-aware）。"""
+        if expr is None or depth > _MUTATOR_DATA_DEPTH:
+            return False
+        if seen is None:
+            seen = set()
+        marker = id(expr)
+        if marker in seen:
+            return False
+        seen = seen | {marker}
+        if isinstance(expr, ast.Name):
+            if self._receiver_uses_lambda_local(expr, node):
+                return False
+            if self._comprehension_shadows(expr, expr.id):
+                return False
+            values = self._field_mutation_alias_values(self._scope_key(node), expr.id)
+            if not values or len(values) > _MUTATOR_ALIAS_BUDGET:
+                return False
+            return all(
+                self._mutation_copy_expr(value, node, depth + 1, seen)
+                for value in values
+            )
+        if isinstance(expr, ast.Call):
+            func = expr.func
+            if isinstance(func, ast.Name):
+                if (
+                    func.id not in _COPY_CONSTRUCTOR_NAMES
+                    or self._shadowed_in_lexical_scope(func.id, node)
+                    or len(expr.args) != 1
+                    or expr.keywords
+                    or isinstance(expr.args[0], ast.Starred)
+                ):
+                    return False
+                return self._mutation_namespace_identity(
+                    expr.args[0], node, depth + 1, seen
+                )
+            if (
+                isinstance(func, ast.Attribute)
+                and func.attr == "copy"
+                and not expr.args
+                and not expr.keywords
+            ):
+                return self._mutation_namespace_identity(
+                    func.value, node, depth + 1, seen
+                )
+            return False
+        if isinstance(expr, ast.Dict):
+            return any(
+                key is None
+                and value is not None
+                and self._mutation_namespace_identity(value, node, depth + 1, seen)
+                for key, value in zip(expr.keys, expr.values, strict=False)
+            )
+        return False
+
+    def _mutation_receiver_copy(self, receiver: ast.expr, node: ast.AST) -> bool:
+        """顶层 copy receiver 授权；copy 的 selector 仍共享原值，必须 default-deny。"""
+        if isinstance(receiver, ast.Name):
+            if self._receiver_uses_lambda_local(receiver, node):
+                return False
+            if self._comprehension_shadows(receiver, receiver.id):
+                return False
+            values = self._field_mutation_alias_values(
+                self._scope_key(node), receiver.id
+            )
+            if not values or len(values) > _MUTATOR_ALIAS_BUDGET:
+                return False
+            return all(self._mutation_copy_expr(value, node) for value in values)
+        return self._mutation_copy_expr(receiver, node)
+
+    def _lexical_helper_definition(
+        self, name: str, node: ast.AST
+    ) -> ast.FunctionDef | ast.AsyncFunctionDef | None:
+        """按真实 lexical binding 解析唯一的 file-local FunctionDef；不按名字猜。"""
+        candidates = [
+            item for item in self._functions_by_id.values() if item.name == name
+        ]
+        if len(candidates) != 1:
+            return None
+        helper = candidates[0]
+        if name in self.scope.imports:
+            return None
+        helper_parent = self._scope_key(helper)
+        key: object | None = self._scope_key(node)
+        seen: set[object] = set()
+        while key is not None and key not in seen:
+            seen.add(key)
+            kind = key[0]
+            if kind in ("f", "l"):
+                if name in self._global_names.get(key, ()):
+                    key = ("m", 0)
+                    continue
+                if name in self._nonlocal_names.get(key, ()):
+                    target = self._nearest_local_scope(key, name)
+                    if target is None:
+                        return None
+                    key = target
+                    continue
+            if kind == "m":
+                if helper_parent != ("m", 0):
+                    return None
+                if name in self.bindings.get((key, name), ()):
+                    return None
+                if name in self._local_imports.get(key, {}):
+                    return None
+                for stmt in self.tree.body:
+                    if stmt is helper:
+                        continue
+                    if isinstance(
+                        stmt, (ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef)
+                    ) and stmt.name == name:
+                        return None
+                    if isinstance(stmt, (ast.Assign, ast.AnnAssign, ast.AugAssign)):
+                        targets = (
+                            stmt.targets if isinstance(stmt, ast.Assign) else [stmt.target]
+                        )
+                        if any(
+                            name in self._binding_names(target) for target in targets
+                        ):
+                            return None
+                    if isinstance(stmt, (ast.Import, ast.ImportFrom)):
+                        for alias in stmt.names:
+                            local = alias.asname or alias.name.split(".", 1)[0]
+                            if local == name:
+                                return None
+                return helper if name in self._module_names else None
+            if kind == "f":
+                if key == helper_parent:
+                    if name in self.bindings.get((key, name), ()):
+                        return None
+                    if name in self._local_imports.get(key, {}):
+                        return None
+                    owner = self._functions_by_id.get(key[1])
+                    if owner is not None:
+                        arg_names = {
+                            arg.arg
+                            for arg in owner.args.posonlyargs
+                            + owner.args.args
+                            + owner.args.kwonlyargs
+                        }
+                        if name in arg_names:
+                            return None
+                    return helper
+                if name in self.bindings.get((key, name), ()):
+                    return None
+                if name in self._local_imports.get(key, {}):
+                    return None
+                if name in self._scope_locals.get(key, ()):
+                    return None
+                key = self._parent_scope.get(key)
+                continue
+            if kind == "c":
+                if name in self._scope_locals.get(key, ()):
+                    return None
+                key = self._parent_scope.get(key)
+                continue
+            return None
+        return None
+
+    def _expr_has_tainted_plain(
+        self,
+        expr: ast.expr | None,
+        scope_key: object,
+        depth: int = 0,
+        seen: set[int] | None = None,
+    ) -> bool:
+        """表达式是否引用被 subscript/mutator 改写的 plain 容器（含 alias/nested/selector）。
+        """
+        if expr is None:
+            return False
+        if depth > _MUTATOR_DATA_DEPTH:
+            return True
+        if seen is None:
+            seen = set()
+        marker = id(expr)
+        if marker in seen:
+            return False
+        seen = seen | {marker}
+        if id(expr) in self._tainted_plain_nodes:
+            return True
+        if isinstance(expr, ast.Name):
+            values = self._field_mutation_alias_values(scope_key, expr.id)
+            if values:
+                return any(
+                    self._expr_has_tainted_plain(value, scope_key, depth + 1, seen)
+                    for value in values
+                )
+            return False
+        if isinstance(expr, ast.Call) and isinstance(expr.func, ast.Name):
+            helper = self._lexical_helper_definition(expr.func.id, expr)
+            if helper is not None and self._helper_return_tainted(
+                helper, expr, depth + 1, seen
+            ):
+                return True
+        return any(
+            self._expr_has_tainted_plain(child, scope_key, depth + 1, seen)
+            for child in ast.iter_child_nodes(expr)
+            if isinstance(child, ast.expr)
+        )
+
+    def _helper_expr_tainted(
+        self,
+        expr: ast.expr | None,
+        helper: ast.FunctionDef | ast.AsyncFunctionDef,
+        env: dict[str, ast.expr] | None,
+        call_scope: object,
+        depth: int = 0,
+        seen: set[int] | None = None,
+    ) -> bool:
+        if expr is None:
+            return False
+        if depth > _MUTATOR_DATA_DEPTH:
+            return True
+        if seen is None:
+            seen = set()
+        if id(expr) in self._tainted_plain_nodes:
+            return True
+        if isinstance(expr, ast.Name):
+            if env is not None and expr.id in env:
+                return self._expr_has_tainted_plain(
+                    env[expr.id], call_scope, depth + 1, seen
+                )
+            values = self._field_mutation_alias_values(("f", id(helper)), expr.id)
+            if values is not None:
+                return self._expr_has_tainted_plain(
+                    expr, ("f", id(helper)), depth + 1, seen
+                )
+            nested = [
+                item
+                for item in ast.walk(helper)
+                if item is not helper
+                and isinstance(item, (ast.FunctionDef, ast.AsyncFunctionDef))
+                and item.name == expr.id
+            ]
+            if nested:
+                for item in nested:
+                    for own in _provenance_own_nodes(item):
+                        if self._expr_has_tainted_plain(
+                            own, ("f", id(item)), depth + 1, seen
+                        ):
+                            return True
+                return False
+            return self._expr_has_tainted_plain(
+                expr, ("f", id(helper)), depth + 1, seen
+            )
+        marker = id(expr)
+        if marker in seen:
+            return False
+        seen = seen | {marker}
+        if isinstance(expr, ast.Call) and isinstance(expr.func, ast.Name):
+            inner = self._lexical_helper_definition(expr.func.id, expr)
+            if inner is not None and self._helper_return_tainted(
+                inner, expr, depth + 1, seen
+            ):
+                return True
+        return any(
+            self._helper_expr_tainted(
+                child, helper, env, call_scope, depth + 1, seen
+            )
+            for child in ast.iter_child_nodes(expr)
+            if isinstance(child, ast.expr)
+        )
+
+    def _helper_return_tainted(
+        self,
+        helper: ast.FunctionDef | ast.AsyncFunctionDef,
+        call: ast.Call,
+        depth: int = 0,
+        seen: set[int] | None = None,
+    ) -> bool:
+        """helper local/param 容器被 subscript/mutator 改写后，return/selector 是否
+        仍引用 tainted plain 根；是则不得再当 plain data（bounded Unsupported）。"""
+        if call is None:
+            return False
+        if depth > _MUTATOR_DATA_DEPTH:
+            return True
+        if seen is None:
+            seen = set()
+        mapping = _call_argument_bindings(helper, call)
+        call_scope = self._scope_key(call)
+        for node in _provenance_own_nodes(helper):
+            if not isinstance(node, ast.Return) or node.value is None:
+                continue
+            if self._helper_expr_tainted(
+                node.value, helper, mapping, call_scope, depth + 1, seen
+            ):
+                return True
+        return False
+    def _helper_return_data(
+        self,
+        expr: ast.expr,
+        helper: ast.FunctionDef | ast.AsyncFunctionDef,
+        env: dict[str, ast.expr],
+        call_node: ast.AST,
+        anchor: ast.AST,
+        depth: int,
+        seen: set[int],
+    ) -> bool:
+        """helper return 在 helper lexical scope + 形参 env 上的 plain data 证明。"""
+        if expr is None or depth > _MUTATOR_DATA_DEPTH:
+            return False
+        if self._expr_has_tainted_plain(expr, ("f", id(helper))):
+            return False
+        marker = id(expr)
+        if marker in seen:
+            return False
+        seen = seen | {marker}
+        if isinstance(expr, ast.Constant):
+            return True
+        if isinstance(expr, ast.Name):
+            if expr.id in env:
+                if self._expr_has_tainted_plain(
+                    env[expr.id], self._scope_key(call_node)
+                ):
+                    return False
+                return self._mutator_receiver_data(
+                    env[expr.id], call_node, depth + 1, seen
+                )
+            values = self._field_mutation_alias_values(("f", id(helper)), expr.id)
+            if not values or len(values) > _MUTATOR_ALIAS_BUDGET:
+                return False
+            return all(
+                self._helper_return_data(
+                    value, helper, env, call_node, anchor, depth + 1, seen
+                )
+                for value in values
+            )
+        if isinstance(expr, (ast.List, ast.Tuple, ast.Set)):
+            return all(
+                self._helper_return_data(
+                    item, helper, env, call_node, anchor, depth + 1, seen
+                )
+                for item in expr.elts
+            )
+        if isinstance(expr, ast.Dict):
+            for key, value in zip(expr.keys, expr.values, strict=False):
+                if value is None:
+                    return False
+                if key is not None and not self._helper_return_data(
+                    key, helper, env, call_node, anchor, depth + 1, seen
+                ):
+                    return False
+                if not self._helper_return_data(
+                    value, helper, env, call_node, anchor, depth + 1, seen
+                ):
+                    return False
+            return True
+        if isinstance(expr, ast.Starred):
+            return self._helper_return_data(
+                expr.value, helper, env, call_node, anchor, depth + 1, seen
+            )
+        if isinstance(expr, ast.JoinedStr):
+            return all(
+                self._helper_return_data(
+                    value, helper, env, call_node, anchor, depth + 1, seen
+                )
+                for value in expr.values
+            )
+        if isinstance(expr, ast.FormattedValue):
+            return self._helper_return_data(
+                expr.value, helper, env, call_node, anchor, depth + 1, seen
+            )
+        if isinstance(expr, ast.IfExp):
+            return self._helper_return_data(
+                expr.body, helper, env, call_node, anchor, depth + 1, seen
+            ) and self._helper_return_data(
+                expr.orelse, helper, env, call_node, anchor, depth + 1, seen
+            )
+        if isinstance(expr, ast.BoolOp):
+            return all(
+                self._helper_return_data(
+                    value, helper, env, call_node, anchor, depth + 1, seen
+                )
+                for value in expr.values
+            )
+        if isinstance(expr, (ast.BinOp, ast.UnaryOp, ast.Compare)):
+            return all(
+                self._helper_return_data(
+                    child, helper, env, call_node, anchor, depth + 1, seen
+                )
+                for child in ast.iter_child_nodes(expr)
+                if isinstance(child, ast.expr)
+            )
+        if any(isinstance(item, ast.Name) and item.id in env for item in ast.walk(expr)):
+            return False
+        return self._mutator_receiver_data(expr, anchor, depth + 1, seen)
+
+    def _local_helper_returns_data(
+        self,
+        helper: ast.FunctionDef | ast.AsyncFunctionDef,
+        call: ast.Call,
+        node: ast.AST,
+        depth: int,
+        seen: set[int],
+    ) -> bool:
+        """file-local helper 调用的返回值是否 caller-local plain data（scope-aware）。"""
+        if helper.args.vararg is not None or helper.args.kwarg is not None:
+            return False
+        mapping = _call_argument_bindings(helper, call)
+        if mapping is None:
+            return False
+        params = [
+            argument.arg
+            for argument in (
+                helper.args.posonlyargs + helper.args.args + helper.args.kwonlyargs
+            )
+        ]
+        env: dict[str, ast.expr] = {}
+        for name in params:
+            actual = mapping.get(name)
+            if actual is None:
+                return False
+            if not self._mutator_receiver_data(actual, node, depth + 1, seen):
+                return False
+            env[name] = actual
+        returns = [
+            item
+            for item in _provenance_own_nodes(helper)
+            if isinstance(item, ast.Return)
+        ]
+        if not returns:
+            return False
+        for item in returns:
+            if item.value is None:
+                return False
+            if not self._helper_return_data(
+                item.value, helper, env, node, item, depth + 1, seen
+            ):
+                return False
+        return True
+
+    def _helper_scope_data(
+        self,
+        expr: ast.expr | None,
+        owner: ast.FunctionDef | ast.AsyncFunctionDef,
+        anchor: ast.AST,
+        params: set[str],
+        aliases: dict[str, str],
+        depth: int = 0,
+        seen: set[int] | None = None,
+    ) -> bool:
+        """helper body 新增内容证明：形参读取按 caller actual 校验后视为 data，
+        其它名字按 helper 自身 lexical scope 解析；不可归属 fail closed。"""
+        if expr is None or depth > _MUTATOR_DATA_DEPTH:
+            return False
+        if self._expr_has_tainted_plain(expr, ("f", id(owner))):
+            return False
+        if seen is None:
+            seen = set()
+        if any(
+            isinstance(item, ast.Name) and (item.id in params or item.id in aliases)
+            for item in ast.walk(expr)
+        ):
+            return self._helper_expr_data_with_params(
+                expr, owner, anchor, params, aliases, depth + 1, seen
+            )
+        marker = id(expr)
+        if marker in seen:
+            return False
+        seen = seen | {marker}
+        if isinstance(expr, ast.Name):
+            if self._receiver_uses_lambda_local(expr, anchor):
+                return False
+            values = self._field_mutation_alias_values(("f", id(owner)), expr.id)
+            if not values or len(values) > _MUTATOR_ALIAS_BUDGET:
+                return False
+            return all(
+                self._helper_scope_data(
+                    value, owner, anchor, params, aliases, depth + 1, seen
+                )
+                for value in values
+            )
+        if isinstance(expr, ast.Constant):
+            return True
+        if isinstance(expr, (ast.List, ast.Tuple, ast.Set)):
+            return all(
+                self._helper_scope_data(
+                    item, owner, anchor, params, aliases, depth + 1, seen
+                )
+                for item in expr.elts
+            )
+        if isinstance(expr, ast.Dict):
+            for key, value in zip(expr.keys, expr.values, strict=False):
+                if value is None:
+                    return False
+                if key is not None and not self._helper_scope_data(
+                    key, owner, anchor, params, aliases, depth + 1, seen
+                ):
+                    return False
+                if not self._helper_scope_data(
+                    value, owner, anchor, params, aliases, depth + 1, seen
+                ):
+                    return False
+            return True
+        if isinstance(expr, ast.Starred):
+            return self._helper_scope_data(
+                expr.value, owner, anchor, params, aliases, depth + 1, seen
+            )
+        if isinstance(expr, ast.JoinedStr):
+            return all(
+                self._helper_scope_data(
+                    value, owner, anchor, params, aliases, depth + 1, seen
+                )
+                for value in expr.values
+            )
+        if isinstance(expr, ast.FormattedValue):
+            return self._helper_scope_data(
+                expr.value, owner, anchor, params, aliases, depth + 1, seen
+            )
+        if isinstance(expr, ast.IfExp):
+            return self._helper_scope_data(
+                expr.body, owner, anchor, params, aliases, depth + 1, seen
+            ) and self._helper_scope_data(
+                expr.orelse, owner, anchor, params, aliases, depth + 1, seen
+            )
+        if isinstance(expr, ast.BoolOp):
+            return all(
+                self._helper_scope_data(
+                    value, owner, anchor, params, aliases, depth + 1, seen
+                )
+                for value in expr.values
+            )
+        if isinstance(expr, (ast.BinOp, ast.UnaryOp, ast.Compare)):
+            return all(
+                self._helper_scope_data(
+                    child, owner, anchor, params, aliases, depth + 1, seen
+                )
+                for child in ast.iter_child_nodes(expr)
+                if isinstance(child, ast.expr)
+            )
+        if isinstance(expr, (ast.Subscript, ast.Attribute, ast.Call, ast.NamedExpr)):
+            if any(
+                isinstance(item, ast.Name)
+                and (item.id in params or item.id in aliases)
+                for item in ast.walk(expr)
+            ):
+                return False
+            return self._mutator_receiver_data(expr, anchor, depth + 1, seen)
+        return False
+
+    def _helper_alias_names(
+        self, owner: ast.FunctionDef | ast.AsyncFunctionDef
+    ) -> dict[str, object]:
+        """唯一简单别名 p = owner；用共享 BindingInventory 事件核验唯一绑定。
+
+        For/with/walrus/comprehension/param/tuple/import/局部 shadow/rebind/global redirect
+        都会产生额外或非 assign 的 binding event，导致 alias 不被接受（bounded fail close）。
+        """
+        aliases: dict[str, object] = {}
+        for node in ast.walk(self.tree):
+            target_node: ast.Name | None = None
+            value_node: ast.expr | None = None
+            if (
+                isinstance(node, ast.Assign)
+                and len(node.targets) == 1
+                and isinstance(node.targets[0], ast.Name)
+            ):
+                target_node, value_node = node.targets[0], node.value
+            elif (
+                isinstance(node, ast.AnnAssign)
+                and isinstance(node.target, ast.Name)
+                and node.value is not None
+            ):
+                target_node, value_node = node.target, node.value
+            if target_node is None or value_node is None:
+                continue
+            if not (isinstance(value_node, ast.Name) and value_node.id == owner.name):
+                continue
+            alias_name = target_node.id
+            if alias_name == owner.name:
+                continue
+            events = self.scope.inventory.bindings(alias_name)
+            if len(events) != 1:
+                continue
+            event = events[0]
+            if event.kind not in {"assign", "ann_assign"}:
+                continue
+            if not event.value_binding or not event.simple_target:
+                continue
+            if event.conditional or event.scope_id != event.syntactic_scope_id:
+                continue
+            if event.node is not node or event.site is not target_node:
+                continue
+            aliases[alias_name] = self._scope_key(node)
+        return aliases
+
+    def _alias_binds_at(
+        self, alias: str, alias_scope: object, call: ast.Call
+    ) -> bool:
+        """alias 只在词法链逐层无 shadow 时可达；alias_scope 自身也先经 bindings 检查。"""
+        key: object | None = self._scope_key(call)
+        seen: set[object] = set()
+        while key is not None and key not in seen:
+            seen.add(key)
+            if alias in self._bindings_for_scope_names(key):
+                return key == alias_scope
+            key = self._parent_scope.get(key)
+        return False
+
+    def _bindings_for_scope_names(self, key: object) -> set[str]:
+        names = set(self._scope_locals.get(key, ()))
+        names.update(self._local_imports.get(key, {}))
+        names.update(name for (_k, name) in self.bindings if _k == key)
+        return names
+
+    def _direct_helper_calls(
+        self, owner: ast.FunctionDef | ast.AsyncFunctionDef
+    ) -> list[tuple[ast.Call, dict[str, ast.expr]]] | None:
+        calls: list[tuple[ast.Call, dict[str, ast.expr]]] = []
+        aliases = self._helper_alias_names(owner)
+        for call in ast.walk(self.tree):
+            if not isinstance(call, ast.Call):
+                continue
+            if isinstance(call.func, ast.Name) and call.func.id == owner.name:
+                skip_first = False
+            elif isinstance(call.func, ast.Name) and call.func.id in aliases:
+                if not self._alias_binds_at(
+                    call.func.id, aliases[call.func.id], call
+                ):
+                    continue
+                skip_first = False
+            elif isinstance(call.func, ast.Attribute) and call.func.attr == owner.name:
+                skip_first = True
+            else:
+                continue
+            mapping = _call_argument_bindings(owner, call, skip_first=skip_first)
+            if mapping is None:
+                return None
+            calls.append((call, mapping))
+        return calls
+
+    def _helper_name_referenced(
+        self, owner: ast.FunctionDef | ast.AsyncFunctionDef
+    ) -> bool:
+        """helper 名字在 def 之外被读取/赋值/导入/重定义引用（可能间接调用）。"""
+        for node in ast.walk(self.tree):
+            if node is owner:
+                continue
+            if (
+                isinstance(node, ast.Name)
+                and node.id == owner.name
+                and isinstance(node.ctx, ast.Load)
+            ):
+                return True
+            if (
+                isinstance(node, ast.Attribute)
+                and node.attr == owner.name
+                and isinstance(node.ctx, ast.Load)
+            ):
+                return True
+            if isinstance(node, (ast.Assign, ast.AnnAssign, ast.AugAssign)):
+                targets = (
+                    node.targets if isinstance(node, ast.Assign) else [node.target]
+                )
+                if any(
+                    isinstance(item, ast.Name) and item.id == owner.name
+                    for target in targets
+                    for item in ast.walk(target)
+                ):
+                    return True
+            if isinstance(node, (ast.Import, ast.ImportFrom)):
+                for alias in node.names:
+                    if (alias.asname or alias.name.split(".", 1)[0]) == owner.name:
+                        return True
+            if (
+                isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef))
+                and node.name == owner.name
+                and node is not owner
+            ):
+                return True
+        return False
+
+    @staticmethod
+    def _is_fresh_literal_expr(expr: ast.expr) -> bool:
+        """真正的 fresh literal：只含常量/嵌套字面量容器；含 Name/Call/Attribute 不算不可达。"""
+        if isinstance(expr, ast.Constant):
+            return True
+        if isinstance(expr, (ast.List, ast.Tuple, ast.Set)):
+            return all(
+                _LocalObjectFacts._is_fresh_literal_expr(item) for item in expr.elts
+            )
+        if isinstance(expr, ast.Dict):
+            for key, value in zip(expr.keys, expr.values, strict=False):
+                if key is None or value is None:
+                    return False
+                if not _LocalObjectFacts._is_fresh_literal_expr(key):
+                    return False
+                if not _LocalObjectFacts._is_fresh_literal_expr(value):
+                    return False
+            return True
+        return False
+
+    def _helper_unattributed_references(
+        self, owner: ast.FunctionDef | ast.AsyncFunctionDef, aliases: dict[str, object]
+    ) -> bool:
+        """helper/alias 名字是否存在不能归因到直接 call 或已证 alias 的引用。
+
+        For/with/walrus/comprehension/局部 shadow/rebind/作为参数传递/属性逃逸/重定义
+        都会留在引用里，按 bounded Unsupported 拒绝，不猜 callee。"""
+        accepted_aliases: set[int] = set()
+        for node in ast.walk(self.tree):
+            target_node: ast.Name | None = None
+            value_node: ast.expr | None = None
+            if (
+                isinstance(node, ast.Assign)
+                and len(node.targets) == 1
+                and isinstance(node.targets[0], ast.Name)
+            ):
+                target_node, value_node = node.targets[0], node.value
+            elif (
+                isinstance(node, ast.AnnAssign)
+                and isinstance(node.target, ast.Name)
+                and node.value is not None
+            ):
+                target_node, value_node = node.target, node.value
+            if target_node is None or value_node is None:
+                continue
+            if not (isinstance(value_node, ast.Name) and value_node.id == owner.name):
+                continue
+            if (
+                target_node.id in aliases
+                and self._scope_key(node) == aliases[target_node.id]
+            ):
+                accepted_aliases.add(id(node))
+        for node in ast.walk(self.tree):
+            if node is owner:
+                continue
+            if isinstance(node, ast.Name) and node.id == owner.name:
+                if isinstance(node.ctx, ast.Load):
+                    parent = self.parents.get(id(node))
+                    if isinstance(parent, ast.Call) and parent.func is node:
+                        continue
+                    if (
+                        id(parent) in accepted_aliases
+                        and isinstance(parent, (ast.Assign, ast.AnnAssign))
+                        and parent.value is node
+                    ):
+                        continue
+                    return True
+                return True
+            if (
+                isinstance(node, ast.Attribute)
+                and node.attr == owner.name
+                and isinstance(node.ctx, ast.Load)
+            ):
+                parent = self.parents.get(id(node))
+                if isinstance(parent, ast.Call) and parent.func is node:
+                    continue
+                return True
+            if isinstance(node, (ast.Import, ast.ImportFrom)):
+                for alias in node.names:
+                    if (alias.asname or alias.name.split(".", 1)[0]) == owner.name:
+                        return True
+            if (
+                isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef))
+                and node.name == owner.name
+                and node is not owner
+            ):
+                return True
+        return False
+
+    def _helper_params_escape(
+        self,
+        owner: ast.FunctionDef | ast.AsyncFunctionDef,
+        params: set[str],
+        aliases: dict[str, str],
+        target: ast.expr,
+    ) -> bool:
+        """bounded 可达性/逃逸：fresh 容器参数是否可能经 return/yield/raise/嵌套闭包/
+        非参数对象写/外部 call 暴露给 caller。任何不确定形状返回 True（fail closed）。
+        """
+        scope_key = ("f", id(owner))
+        own_nodes = list(_provenance_own_nodes(owner))
+        local_names = set(self._scope_locals.get(scope_key, ()))
+        globals_decl = set(self._global_names.get(scope_key, ()))
+        nonlocals_decl = set(self._nonlocal_names.get(scope_key, ()))
+        tainted = set(params) | set(aliases) | set(aliases.values())
+
+        def mentions(expr: ast.expr | None) -> bool:
+            return expr is not None and any(
+                isinstance(item, ast.Name) and item.id in tainted
+                for item in ast.walk(expr)
+            )
+
+        def root_name(expr: ast.expr) -> str | None:
+            while isinstance(expr, (ast.Attribute, ast.Subscript)):
+                expr = expr.value
+            return expr.id if isinstance(expr, ast.Name) else None
+
+        def target_escape(target_node: ast.expr) -> bool:
+            if isinstance(target_node, ast.Name):
+                if target_node.id in globals_decl or target_node.id in nonlocals_decl:
+                    return True
+                return target_node.id not in local_names
+            if isinstance(target_node, ast.Starred):
+                return target_escape(target_node.value)
+            if isinstance(target_node, (ast.Tuple, ast.List)):
+                return any(target_escape(item) for item in target_node.elts)
+            if isinstance(target_node, ast.Attribute):
+                # 任何 attribute 写都可能落到可观察对象/类 namespace（如 cache.__class__.x）
+                return True
+            if isinstance(target_node, ast.Subscript):
+                root = root_name(target_node.value)
+                return root is None or (root not in tainted and root not in local_names)
+            return True
+
+        # bounded fixpoint：给 helper 本地别名/容器传播 tainted 名
+        changed = True
+        budget = 8
+        while changed and budget:
+            budget -= 1
+            changed = False
+            for node in own_nodes:
+                targets: list[ast.expr] = []
+                value: ast.expr | None = None
+                if isinstance(node, ast.Assign):
+                    targets, value = list(node.targets), node.value
+                elif isinstance(node, (ast.AnnAssign, ast.AugAssign, ast.NamedExpr)):
+                    if isinstance(node, ast.AnnAssign) and node.value is None:
+                        continue
+                    targets, value = [node.target], node.value
+                elif isinstance(node, (ast.For, ast.AsyncFor)):
+                    targets, value = [node.target], node.iter
+                elif isinstance(node, (ast.With, ast.AsyncWith)):
+                    for item in node.items:
+                        if item.optional_vars is None or not mentions(item.context_expr):
+                            continue
+                        for name in self._binding_names(item.optional_vars):
+                            if (
+                                name in local_names
+                                and name not in globals_decl
+                                and name not in nonlocals_decl
+                                and name not in tainted
+                            ):
+                                tainted.add(name)
+                                changed = True
+                    continue
+                else:
+                    continue
+                if not mentions(value):
+                    continue
+                for item_target in targets:
+                    root = root_name(item_target)
+                    if isinstance(item_target, ast.Name):
+                        candidates = [item_target.id]
+                    elif isinstance(item_target, (ast.Tuple, ast.List)):
+                        candidates = list(self._binding_names(item_target))
+                    elif isinstance(item_target, (ast.Attribute, ast.Subscript)) and root is not None:
+                        candidates = [root]
+                    else:
+                        candidates = []
+                    for name in candidates:
+                        if (
+                            name in local_names
+                            and name not in globals_decl
+                            and name not in nonlocals_decl
+                            and name not in tainted
+                        ):
+                            tainted.add(name)
+                            changed = True
+
+        for node in own_nodes:
+            if isinstance(node, ast.Return):
+                if mentions(node.value):
+                    return True
+                continue
+            if isinstance(node, ast.Yield):
+                if mentions(node.value):
+                    return True
+                continue
+            if isinstance(node, ast.YieldFrom):
+                if mentions(node.value):
+                    return True
+                continue
+            if isinstance(node, ast.Raise):
+                if mentions(node.exc) or mentions(node.cause):
+                    return True
+                continue
+            if isinstance(node, ast.Call):
+                if node is target:
+                    continue
+                if (
+                    mentions(node.func)
+                    or any(mentions(argument) for argument in node.args)
+                    or any(mentions(keyword.value) for keyword in node.keywords)
+                ):
+                    return True
+                continue
+            if isinstance(node, ast.Delete):
+                for item_target in node.targets:
+                    if isinstance(item_target, (ast.Attribute, ast.Subscript)) and target_escape(
+                        item_target
+                    ):
+                        return True
+                continue
+            targets = []
+            value = None
+            if isinstance(node, ast.Assign):
+                targets, value = list(node.targets), node.value
+            elif isinstance(node, (ast.AnnAssign, ast.AugAssign, ast.NamedExpr)):
+                if isinstance(node, ast.AnnAssign) and node.value is None:
+                    continue
+                targets, value = [node.target], node.value
+            elif isinstance(node, (ast.For, ast.AsyncFor)):
+                targets, value = [node.target], node.iter
+            elif isinstance(node, (ast.With, ast.AsyncWith)):
+                for item in node.items:
+                    if (
+                        item.optional_vars is not None
+                        and mentions(item.context_expr)
+                        and target_escape(item.optional_vars)
+                    ):
+                        return True
+                continue
+            else:
+                continue
+            if value is not None and mentions(value) and any(
+                target_escape(item_target) for item_target in targets
+            ):
+                return True
+        # 嵌套函数/lambda/class 捕获 tainted 名 → 潜在 closure 逃逸（bounded fail close）
+        for node in ast.walk(owner):
+            if node is owner:
+                continue
+            if isinstance(
+                node, (ast.FunctionDef, ast.AsyncFunctionDef, ast.Lambda, ast.ClassDef)
+            ) and any(
+                    isinstance(item, ast.Name) and item.id in tainted
+                    for item in ast.walk(node)
+            ):
+                return True
+        return False
+
+    def _helper_mutation_authorized(
+        self,
+        owner: ast.FunctionDef | ast.AsyncFunctionDef,
+        target: ast.expr,
+    ) -> tuple[bool, str]:
+        """helper 形参 receiver 的 subscript/mutator 授权。
+
+        真实 caller-local detached plain data + helper body 新内容 data 才允许；field/foreign/
+        module/class/copy/namespace actual、多来源/间接调用或不可归属 callsite 一律 fail close。"""
+        if self.scope.functions.get(owner.name) is not owner:
+            return False, "helper definition is not unique/attributable"
+        alias_map = self._helper_alias_names(owner)
+        calls = self._direct_helper_calls(owner)
+        if calls is None:
+            return False, "call shape is not attributable (starred/unknown **)"
+        if self._helper_unattributed_references(owner, alias_map):
+            return (
+                False,
+                "helper has indirect/unattributed references "
+                "(For/with/walrus/comprehension/shadow/rebind; bounded Unsupported)",
+            )
+        if not calls:
+            return True, ""
+        if owner.args.vararg is not None:
+            return False, "helper has vararg; actuals are not attributable"
+        params = [
+            argument.arg
+            for argument in (
+                owner.args.posonlyargs + owner.args.args + owner.args.kwonlyargs
+            )
+        ]
+        if owner.args.kwarg is not None:
+            params.append(owner.args.kwarg.arg)
+        full_params = set(params)
+        aliases = _helper_parameter_alias_roots(owner, full_params)
+        method_receiver = self._method_receivers.get(("f", id(owner)))
+        for call, mapping in calls:
+            for name in params:
+                actual = mapping.get(name)
+                if actual is None:
+                    if method_receiver is not None and name == method_receiver[1]:
+                        return (
+                            False,
+                            "method self/field receiver helper is conservative Unsupported",
+                        )
+                    return False, "actual parameter is missing/unattributable"
+                if not self._mutator_receiver_data(actual, call):
+                    return (
+                        False,
+                        "actual parameter is not proven caller-local plain data",
+                    )
+            content: list[tuple[ast.expr | None, str]] = []
+            if isinstance(target, ast.Call) and isinstance(target.func, ast.Attribute):
+                content.extend((argument, "mutator argument") for argument in target.args)
+                content.extend(
+                    (keyword.value, "mutator keyword") for keyword in target.keywords
+                )
+            elif isinstance(target, ast.Subscript):
+                if isinstance(target.slice, ast.Slice):
+                    return False, "subscript slice write/delete is bounded Unsupported"
+                content.append((target.slice, "subscript index"))
+                attributable, source = self._mutation_source_for_target(target)
+                if not attributable:
+                    return False, "subscript target statement is not attributable"
+                if source is not None:
+                    content.append((source, "subscript source"))
+            fresh_actuals = all(
+                self._is_fresh_literal_expr(actual)
+                for _call, mapping in calls
+                for actual in mapping.values()
+            )
+            escapes = (
+                False
+                if not fresh_actuals
+                else self._helper_params_escape(owner, full_params, aliases, target)
+            )
+            for expr, label in content:
+                if self._helper_scope_data(
+                    expr, owner, target, full_params, aliases
+                ):
+                    continue
+                # fresh literal actual 仅在 bounded 证明 helper 不把参数容器/内容暴露给
+                # caller（return/yield/raise/嵌套闭包/非参数对象写/外部 call 均逃逸）时，
+                # 才允许本地 class/function/module 等 identity 值进入；否则 fail close。
+                if fresh_actuals and _provenance_identity(expr, self._plain_context()):
+                    if escapes:
+                        return (
+                            False,
+                            "helper fresh actual container may escape via return/yield/"
+                            "closure/global/other call; identity content blocked "
+                            "(bounded Unsupported)",
+                        )
+                    continue
+                return (
+                    False,
+                    f"new content is not proven plain data ({label})",
+                )
+        return True, ""
+
+    def _helper_augassign_authorized(
+        self,
+        owner: ast.FunctionDef | ast.AsyncFunctionDef,
+        node: ast.AugAssign,
+    ) -> tuple[bool, str]:
+        alias_map = self._helper_alias_names(owner)
+        calls = self._direct_helper_calls(owner)
+        if calls is None:
+            return False, "call shape is not attributable (starred/unknown **)"
+        if self._helper_unattributed_references(owner, alias_map):
+            return (
+                False,
+                "helper has indirect/unattributed references "
+                "(For/with/walrus/comprehension/shadow/rebind; bounded Unsupported)",
+            )
+        if not calls:
+            return True, ""
+        if owner.args.vararg is not None:
+            return False, "helper has vararg; actuals are not attributable"
+        params = [
+            argument.arg
+            for argument in (
+                owner.args.posonlyargs + owner.args.args + owner.args.kwonlyargs
+            )
+        ]
+        if owner.args.kwarg is not None:
+            params.append(owner.args.kwarg.arg)
+        full_params = set(params)
+        aliases = _helper_parameter_alias_roots(owner, full_params)
+        method_receiver = self._method_receivers.get(("f", id(owner)))
+        target = node.target
+        if isinstance(target, ast.Attribute) and any(
+            isinstance(item, ast.Name)
+            and (item.id in full_params or item.id in aliases)
+            for item in ast.walk(target)
+        ):
+            return False, "attribute-field in-place helper is conservative Unsupported"
+        for call, mapping in calls:
+            for name in params:
+                actual = mapping.get(name)
+                if actual is None:
+                    if method_receiver is not None and name == method_receiver[1]:
+                        return (
+                            False,
+                            "method self/field receiver helper is conservative Unsupported",
+                        )
+                    return False, "actual parameter is missing/unattributable"
+                if not self._mutator_receiver_data(actual, call):
+                    return (
+                        False,
+                        "actual parameter is not proven caller-local plain data",
+                    )
+            if not self._helper_scope_data(
+                node.value, owner, node, full_params, aliases
+            ):
+                return False, "in-place value is not proven plain data"
+            if isinstance(target, ast.Subscript):
+                if isinstance(target.slice, ast.Slice):
+                    return False, "subscript slice in-place is bounded Unsupported"
+                if any(
+                    isinstance(item, ast.Name)
+                    and (item.id in full_params or item.id in aliases)
+                    for item in ast.walk(target.value)
+                ) and not (
+                    isinstance(target.value, ast.Name)
+                    and (target.value.id in full_params or target.value.id in aliases)
+                ):
+                    return False, "nested helper subscript in-place is conservative Unsupported"
+                if not self._helper_scope_data(
+                    target.slice, owner, node, full_params, aliases
+                ):
+                    return False, "in-place subscript index is not proven plain data"
+        return True, ""
     def _mutator_receiver_data(
         self,
         expr: ast.expr | None,
@@ -10904,7 +12439,9 @@ class _LocalObjectFacts:
                 for value in values
             )
         if isinstance(expr, ast.Subscript):
-            return self._mutator_receiver_data(expr.value, node, depth + 1, seen)
+            if self._mutator_receiver_data(expr.value, node, depth + 1, seen):
+                return True
+            return self._literal_selected_plain(expr, node, depth + 1, seen)
         if isinstance(expr, ast.Call):
             func = expr.func
             ctx = self._plain_context()
@@ -10948,6 +12485,11 @@ class _LocalObjectFacts:
                     ) and all(
                         keyword.arg is not None and _pure_record_value(keyword.value)
                         for keyword in expr.keywords
+                    )
+                helper = self._lexical_helper_definition(func.id, node)
+                if helper is not None:
+                    return self._local_helper_returns_data(
+                        helper, expr, node, depth, seen
                     )
                 return False
             if isinstance(func, ast.Attribute):
@@ -11059,6 +12601,11 @@ class _LocalObjectFacts:
                 args = list(node.args[1:])
             found = self._field_mutation_receiver(receiver, node)
             if found is None:
+                # review-167：plain 容器 mutator call 改动元素/顺序后，读侧不得再回落旧字面量。
+                if self._mutator_receiver_data(receiver, node) and not self._data_factory_receiver(
+                    receiver, node
+                ):
+                    self._collect_plain_roots(receiver, node)
                 continue
             category, attr, nested = found
             # shared fact 的 dynamic/unproven 描述 receiver namespace；caller-owned
@@ -11209,6 +12756,30 @@ class _LocalObjectFacts:
             return _MIXED_DATA
         return "unknown:expr"
 
+    def _tainted_plain_hit(
+        self,
+        expr: ast.expr,
+        scope_key: object,
+        env: dict[str, tuple[str, object]] | None,
+        depth: int = 0,
+    ) -> bool:
+        """读侧：receiver 背后的 plain 容器已被改写过 → 不再把旧 index 字面量当 plain。"""
+        if expr is None or depth > _MUTATOR_DATA_DEPTH:
+            return False
+        if id(expr) in self._tainted_plain_nodes:
+            return True
+        if isinstance(expr, (ast.Subscript, ast.Attribute)):
+            return self._tainted_plain_hit(expr.value, scope_key, env, depth + 1)
+        if isinstance(expr, ast.Name):
+            if env is not None and expr.id in env:
+                return False
+            if self._comprehension_shadows(expr, expr.id):
+                return False
+            values = self._field_mutation_alias_values(scope_key, expr.id)
+            if values:
+                return any(self._tainted_plain_hit(value, scope_key, None, depth + 1) for value in values)
+        return False
+
     def _resolve_expr(
         self,
         expr: ast.expr,
@@ -11216,6 +12787,8 @@ class _LocalObjectFacts:
         env: dict[str, tuple[str, object]] | None,
         depth: int,
     ) -> str | None:
+        if self._tainted_plain_hit(expr, scope_key, env):
+            return "unknown:field"
         if isinstance(expr, ast.Name):
             if env is not None and expr.id in env:
                 kind, payload = env[expr.id]
@@ -11255,6 +12828,10 @@ class _LocalObjectFacts:
                 return self._element(container, expr.slice, {}, scope_key, depth + 1)
             return None
         if isinstance(expr, ast.Call):
+            if isinstance(expr.func, ast.Name):
+                helper = self._lexical_helper_definition(expr.func.id, expr)
+                if helper is not None and self._helper_return_tainted(helper, expr):
+                    return "unknown:field"
             callee = self._resolve_expr(expr.func, scope_key, env, depth + 1)
             if callee is not None and callee.startswith("class:"):
                 klass = self._class_of(callee)

@@ -9140,3 +9140,1237 @@ def test_task166_mutation_ownership_controls_stay_proven(tmp_path: Path) -> None
         imported = Path(str(runtime["module"]))
         assert imported.is_relative_to(project), (label, imported)
         assert not imported.is_relative_to(evil), (label, imported)
+
+# --------------------------------------------------------------------------- #
+# 21. task-167 回修：field 容器直接 subscript store/delete 与 helper 实参来源归属
+# --------------------------------------------------------------------------- #
+def _task167_attack(*lines: str) -> str:
+    return _task166_injection(
+        list(lines) + ["h.rows[0].Path.resolve = " + _TASK166_EVIL_TARGET]
+    )
+
+
+def _task167_scope(source: str):
+    return ro_ast._Scope.build(_parse(source, "scripts/rebuild_probe.py"), "scripts/rebuild_probe.py")
+
+
+def test_task167_field_container_subscript_store_delete_attacks_are_unsupported(
+    tmp_path: Path,
+) -> None:
+    """review-167 REJECT 主证：a4c808b 上 field 容器直接 subscript store/delete
+    （h.rows[0]=pathlib / d[0]=pathlib / del h.rows[0] / del d[0]）因 tree-global
+    plain_paths/copy_paths 诱饵而 proof proven + 5 facts，隔离 child 真实导入 evil
+    schema 并建 evil_written。修复后逐个必须 Unsupported、facts=5、child rc=0 写
+    evil_written；store/delete 已进入真实 field source union / unknown taint，
+    不再以全局路径集合或旧 index 字面量授权。"""
+    attacks: dict[str, tuple[list[str], str]] = {
+        "H2a_field_subscript_attr_decoy": (
+            [
+                "class Holder:",
+                "    rows = [1, pathlib]",
+                "h = Holder()",
+                "def other():",
+                "    h = [3]",
+                "    h.rows = [3]",
+                "h.rows[0] = pathlib",
+            ],
+            "imported",
+        ),
+        "H2b_alias_subscript_var_decoy": (
+            [
+                "class Holder:",
+                "    rows = [1, pathlib]",
+                "h = Holder()",
+                "def other():",
+                "    d = [3]",
+                "    return d",
+                "d = h.rows",
+                "d[0] = pathlib",
+            ],
+            "imported",
+        ),
+        "H2c_field_delete_attr_decoy": (
+            [
+                "class Holder:",
+                "    rows = [1, pathlib]",
+                "h = Holder()",
+                "def other():",
+                "    h = [3]",
+                "    h.rows = [3]",
+                "del h.rows[0]",
+            ],
+            "imported",
+        ),
+        "H2d_subscript_plain_helper_decoy": (
+            [
+                "class Holder:",
+                "    rows = [1, pathlib]",
+                "h = Holder()",
+                "def plain_maker():",
+                "    return [3]",
+                "def other():",
+                "    d = plain_maker()",
+                "d = h.rows",
+                "d[0] = pathlib",
+            ],
+            "imported",
+        ),
+        "H2e_subscript_same_scope_rebind": (
+            [
+                "class Holder:",
+                "    rows = [1, pathlib]",
+                "h = Holder()",
+                "def run():",
+                "    d = [3]",
+                "    d = h.rows",
+                "    d[0] = pathlib",
+                "run()",
+            ],
+            "mutator",
+        ),
+        "H2f_subscript_module_rebind": (
+            [
+                "class Holder:",
+                "    rows = [1, pathlib]",
+                "h = Holder()",
+                "d = [3]",
+                "d = h.rows",
+                "d[0] = pathlib",
+            ],
+            "mutator",
+        ),
+        "H2g_subscript_copy_decoy_attr": (
+            [
+                "class Holder:",
+                "    rows = [1, pathlib]",
+                "h = Holder()",
+                "def other():",
+                "    h = [3]",
+                "    h.rows = dict(globals())",
+                "h.rows[0] = pathlib",
+            ],
+            "imported",
+        ),
+        "H2h_delete_same_scope_rebind": (
+            [
+                "class Holder:",
+                "    rows = [1, pathlib]",
+                "h = Holder()",
+                "def run():",
+                "    d = [3]",
+                "    d = h.rows",
+                "    del d[0]",
+                "run()",
+            ],
+            "mutator",
+        ),
+        "H2i_subscript_plain_helper_same_scope": (
+            [
+                "class Holder:",
+                "    rows = [1, pathlib]",
+                "h = Holder()",
+                "def plain_maker():",
+                "    return [3]",
+                "def run():",
+                "    d = plain_maker()",
+                "    d = h.rows",
+                "    d[0] = pathlib",
+                "run()",
+            ],
+            "mutator",
+        ),
+    }
+    project, evil, driver = _task162_package(tmp_path)
+    for label, (lines, marker) in attacks.items():
+        injection_source = _task167_attack(*lines)
+        source = _caller().replace("import duckdb\n", "import duckdb\n" + injection_source, 1)
+        (project / "scripts" / "rebuild_probe.py").write_text(source, encoding="utf-8")
+        proof = _schema_proof(project, source)
+        assert proof.status == "unsupported", (label, proof.rejections[:5])
+        assert len(proof.bindings) == 5, (label, len(proof.bindings), proof.rejections[:5])
+        if marker == "imported":
+            _assert_imported_member_unsupported(proof)
+        else:
+            assert any(
+                "no proven plain-data provenance" in item for item in proof.rejections
+            ), (label, proof.rejections[:5])
+        runtime = _task162_live(driver, tmp_path / f"task167_attack_{label}.duckdb")
+        assert runtime["tables"] == ["evil_written"], (label, runtime["tables"])
+        imported = Path(str(runtime["module"]))
+        assert imported.is_relative_to(evil), (label, imported)
+        assert not imported.is_relative_to(project), (label, imported)
+
+
+def test_task167_subscript_alias_slice_dynamic_expression_and_depth_fail_closed(
+    tmp_path: Path,
+) -> None:
+    """review-167 后续边界：alias store/delete、slice、动态 index、嵌套 source、
+    getattr/IfExp/BoolOp/list-index/7 层链/条件两 field 都必须 fail closed 且可由
+    child 真实利用；旧 index 字面量更新后不得继续当 plain。
+
+    bounded 说明：field slice 写与动态 index 写当前还会被既有 native preflight 以
+    facts=0 额外拒绝（ownership guard 的 imported 理由仍出现在 rejections），不宣称
+    5-facts closure；helper 形参 slice 写同样按 bounded Unsupported 处理。"""
+    project, evil, driver = _task162_package(tmp_path)
+
+    source_cases = {
+        "alias_store": [
+            "class Holder:",
+            "    rows = [1, pathlib]",
+            "h = Holder()",
+            "rows_alias = h.rows",
+            "rows_alias[0] = pathlib",
+        ],
+        "alias_delete": [
+            "class Holder:",
+            "    rows = [1, pathlib]",
+            "h = Holder()",
+            "rows_alias = h.rows",
+            "del rows_alias[0]",
+        ],
+        "alias_slice_store": [
+            "class Holder:",
+            "    rows = [1, pathlib]",
+            "h = Holder()",
+            "rows_alias = h.rows",
+            "rows_alias[0:1] = [pathlib]",
+        ],
+    }
+    for label, lines in source_cases.items():
+        injection_source = _task167_attack(*lines)
+        source = _caller().replace("import duckdb\n", "import duckdb\n" + injection_source, 1)
+        (project / "scripts" / "rebuild_probe.py").write_text(source, encoding="utf-8")
+        proof = _schema_proof(project, source)
+        assert proof.status == "unsupported", (label, proof.rejections[:5])
+        assert len(proof.bindings) == 5, (label, len(proof.bindings))
+        _assert_imported_member_unsupported(proof)
+        runtime = _task162_live(driver, tmp_path / f"task167_{label}.duckdb")
+        assert runtime["tables"] == ["evil_written"], (label, runtime["tables"])
+        imported = Path(str(runtime["module"]))
+        assert imported.is_relative_to(evil), (label, imported)
+        assert not imported.is_relative_to(project), (label, imported)
+
+    # 嵌套 source：store 的真实值 [pathlib] 进入 field union，旧 index 0 的 class
+    # 字面量不再被当 plain；child 真实走 h.rows[0][0].Path.resolve 写 evil。
+    nested_source = _task166_injection(
+        [
+            "class Holder:",
+            "    rows = [1, pathlib]",
+            "h = Holder()",
+            "h.rows[0] = [pathlib]",
+            "h.rows[0][0].Path.resolve = " + _TASK166_EVIL_TARGET,
+        ]
+    )
+    source = _caller().replace("import duckdb\n", "import duckdb\n" + nested_source, 1)
+    (project / "scripts" / "rebuild_probe.py").write_text(source, encoding="utf-8")
+    proof = _schema_proof(project, source)
+    assert proof.status == "unsupported", proof.rejections[:5]
+    assert len(proof.bindings) == 5, proof.rejections[:5]
+    _assert_imported_member_unsupported(proof)
+    assert "unknown:field" in " ".join(proof.rejections), proof.rejections[:5]
+    runtime = _task162_live(driver, tmp_path / "task167_nested_source.duckdb")
+    assert runtime["tables"] == ["evil_written"], runtime["tables"]
+    imported = Path(str(runtime["module"]))
+    assert imported.is_relative_to(evil) and not imported.is_relative_to(project)
+
+    expression_cases = {
+        "getattr_receiver": [
+            "class Holder:",
+            "    rows = [1, pathlib]",
+            "h = Holder()",
+            "x = getattr(h, \"rows\")",
+            "x[0] = pathlib",
+        ],
+        "ifexp_receiver": [
+            "class Holder:",
+            "    rows = [1, pathlib]",
+            "h = Holder()",
+            "x = h.rows if True else [3]",
+            "x[0] = pathlib",
+        ],
+        "boolop_receiver": [
+            "class Holder:",
+            "    rows = [1, pathlib]",
+            "h = Holder()",
+            "x = h.rows or [3]",
+            "x[0] = pathlib",
+        ],
+        "listindex_receiver": [
+            "class Holder:",
+            "    rows = [1, pathlib]",
+            "h = Holder()",
+            "x = [h.rows][0]",
+            "x[0] = pathlib",
+        ],
+        "chain7_receiver": [
+            "class Holder:",
+            "    rows = [1, pathlib]",
+            "h = Holder()",
+            "a1 = h.rows",
+            "a2 = a1",
+            "a3 = a2",
+            "a4 = a3",
+            "a5 = a4",
+            "a6 = a5",
+            "a7 = a6",
+            "a7[0] = pathlib",
+        ],
+        "conditional_two_fields": [
+            "flag = True",
+            "class Holder:",
+            "    rows = [1, pathlib]",
+            "    other = [2]",
+            "h = Holder()",
+            "def run():",
+            "    if flag:",
+            "        a = h.rows",
+            "    else:",
+            "        a = h.other",
+            "    a[0] = pathlib",
+            "run()",
+        ],
+    }
+    for label, lines in expression_cases.items():
+        injection_source = _task167_attack(*lines)
+        source = _caller().replace("import duckdb\n", "import duckdb\n" + injection_source, 1)
+        (project / "scripts" / "rebuild_probe.py").write_text(source, encoding="utf-8")
+        proof = _schema_proof(project, source)
+        assert proof.status == "unsupported", (label, proof.rejections[:5])
+        assert len(proof.bindings) == 5, (label, len(proof.bindings))
+        assert any(
+            "no proven plain-data provenance" in item for item in proof.rejections
+        ), (label, proof.rejections[:5])
+        runtime = _task162_live(driver, tmp_path / f"task167_{label}.duckdb")
+        assert runtime["tables"] == ["evil_written"], (label, runtime["tables"])
+        imported = Path(str(runtime["module"]))
+        assert imported.is_relative_to(evil), (label, imported)
+        assert not imported.is_relative_to(project), (label, imported)
+
+    bounded_cases = {
+        "slice_store": [
+            "class Holder:",
+            "    rows = [1, pathlib]",
+            "h = Holder()",
+            "def other():",
+            "    h = [3]",
+            "    h.rows = [3]",
+            "h.rows[0:1] = [pathlib]",
+        ],
+        "dynamic_index": [
+            "class Holder:",
+            "    rows = [1, pathlib]",
+            "h = Holder()",
+            "def other():",
+            "    h = [3]",
+            "    h.rows = [3]",
+            "idx = 0",
+            "h.rows[idx] = pathlib",
+        ],
+    }
+    for label, lines in bounded_cases.items():
+        injection_source = _task167_attack(*lines)
+        source = _caller().replace("import duckdb\n", "import duckdb\n" + injection_source, 1)
+        (project / "scripts" / "rebuild_probe.py").write_text(source, encoding="utf-8")
+        proof = _schema_proof(project, source)
+        assert proof.status == "unsupported", (label, proof.rejections[:5])
+        assert len(proof.bindings) in {0, 5}, (label, len(proof.bindings))
+        assert any(
+            "imported object entry is written" in item for item in proof.rejections
+        ), (label, proof.rejections[:5])
+        runtime = _task162_live(driver, tmp_path / f"task167_bounded_{label}.duckdb")
+        assert runtime["tables"] == ["evil_written"], (label, runtime["tables"])
+        imported = Path(str(runtime["module"]))
+        assert imported.is_relative_to(evil), (label, imported)
+        assert not imported.is_relative_to(project), (label, imported)
+
+    # 旧 index 字面量不能继续当 plain：覆盖 index 0 为 plain 2 后读 h.rows[0] 已是
+    # unknown:field，后续 x.Path.resolve 写被 imported guard 拒绝。该形状运行期
+    # 在 x.Path 处 AttributeError（不是 live evil），故只做 proof-level 断言。
+    stale = _task166_injection(
+        [
+            "class Holder:",
+            "    rows = [1, pathlib]",
+            "h = Holder()",
+            "h.rows[0] = 2",
+            "x = h.rows[0]",
+            "x.Path.resolve = " + _TASK166_EVIL_TARGET,
+        ]
+    )
+    source = _caller().replace("import duckdb\n", "import duckdb\n" + stale, 1)
+    stale_proof = _schema_proof(project, source)
+    assert stale_proof.status == "unsupported", stale_proof.rejections[:5]
+    assert len(stale_proof.bindings) == 5, stale_proof.rejections[:5]
+    _assert_imported_member_unsupported(stale_proof)
+    assert "unknown:field" in " ".join(stale_proof.rejections)
+
+
+def test_task167_helper_param_subscript_mutator_source_ownership_fails_closed(
+    tmp_path: Path,
+) -> None:
+    """helper 形参/实际参数的 subscript/mutator 授权必须按真实 caller-local data 或
+    精确 field 归属，不再吃 tree-global plain/copy/helper-return 诱饵。
+    全部反例同时断言 public proof、predicate 自身拒绝原因与隔离 child 真实 evil；
+    同时覆盖 helper body 新内容（pathlib / 参数）与 caller-owned field helper 保守
+    Unsupported；不把 native preflight 的遮挡当作 ownership closure。"""
+    project, evil, driver = _task162_package(tmp_path)
+    helper_mutator = {
+        "H1e_helper_module_decoy": _task167_attack(
+            "class Holder:",
+            "    rows = [1, pathlib]",
+            "h = Holder()",
+            "rows_alias = [3]",
+            "def helper(rows):",
+            "    rows.reverse()",
+            "rows_alias = h.rows",
+            "helper(rows_alias)",
+        ),
+        "H1f_helper_same_scope_decoy": _task167_attack(
+            "class Holder:",
+            "    rows = [1, pathlib]",
+            "h = Holder()",
+            "def helper(rows):",
+            "    rows.reverse()",
+            "def run():",
+            "    rows_alias = [3]",
+            "    rows_alias = h.rows",
+            "    helper(rows_alias)",
+            "run()",
+        ),
+        "H1g_helper_plain_helper_decoy": _task167_attack(
+            "class Holder:",
+            "    rows = [1, pathlib]",
+            "h = Holder()",
+            "def plain_maker():",
+            "    return [3]",
+            "def helper(rows):",
+            "    rows.reverse()",
+            "def run():",
+            "    rows_alias = plain_maker()",
+            "    rows_alias = h.rows",
+            "    helper(rows_alias)",
+            "run()",
+        ),
+        "H1d_helper_copy_decoy": _task167_attack(
+            "class Holder:",
+            "    rows = [1, pathlib]",
+            "h = Holder()",
+            "def other():",
+            "    x = dict(globals())",
+            "    return x",
+            "def helper(rows):",
+            "    rows.reverse()",
+            "x = h.rows",
+            "helper(x)",
+        ),
+        "HJ_content_module_pathlib": _task166_injection(
+            [
+                "def helper(rows):",
+                "    rows.append(pathlib)",
+                "x = [1]",
+                "helper(x)",
+                "x[1].Path.resolve = " + _TASK166_EVIL_TARGET,
+            ]
+        ),
+        "HJ_content_param_pathlib": _task166_injection(
+            [
+                "def helper(rows, val):",
+                "    rows.append(val)",
+                "x = [1]",
+                "helper(x, pathlib)",
+                "x[1].Path.resolve = " + _TASK166_EVIL_TARGET,
+            ]
+        ),
+    }
+    for label, injection_source in helper_mutator.items():
+        source = _caller().replace("import duckdb\n", "import duckdb\n" + injection_source, 1)
+        (project / "scripts" / "rebuild_probe.py").write_text(source, encoding="utf-8")
+        proof = _schema_proof(project, source)
+        assert proof.status == "unsupported", (label, proof.rejections[:5])
+        assert len(proof.bindings) == 5, (label, len(proof.bindings), proof.rejections[:5])
+        assert "helper parameter receiver" in " ".join(proof.rejections), (
+            label,
+            proof.rejections[:6],
+        )
+        identity = ro_ast._function_identity_pollution(_task167_scope(source))
+        assert identity is not None and "helper parameter receiver" in identity, (
+            label,
+            identity,
+        )
+        runtime = _task162_live(driver, tmp_path / f"task167_helper_{label}.duckdb")
+        assert runtime["tables"] == ["evil_written"], (label, runtime["tables"])
+        imported = Path(str(runtime["module"]))
+        assert imported.is_relative_to(evil), (label, imported)
+        assert not imported.is_relative_to(project), (label, imported)
+
+    # helper 形参 subscript 写：field actual / alias decoy 走保守 ownership 拒绝；
+    # 现有 native identity preflight 会先以 facts=0 拒绝其中部分形状，故不宣称
+    # 5-facts closure，但 ownership 理由必须真实出现在 rejections 且 predicate 命中。
+    helper_subscript = {
+        "HJ1_helper_subscript_field_actual": _task167_attack(
+            "class Holder:",
+            "    rows = [1, pathlib]",
+            "h = Holder()",
+            "def helper(rows):",
+            "    rows[0] = pathlib",
+            "helper(h.rows)",
+        ),
+        "Xhist_helper_subscript_alias_decoy": _task167_attack(
+            "class Holder:",
+            "    rows = [1, pathlib]",
+            "h = Holder()",
+            "rows_alias = [3]",
+            "def helper(rows):",
+            "    rows[0] = pathlib",
+            "rows_alias = h.rows",
+            "helper(rows_alias)",
+        ),
+    }
+    for label, injection_source in helper_subscript.items():
+        source = _caller().replace("import duckdb\n", "import duckdb\n" + injection_source, 1)
+        (project / "scripts" / "rebuild_probe.py").write_text(source, encoding="utf-8")
+        proof = _schema_proof(project, source)
+        assert proof.status == "unsupported", (label, proof.rejections[:5])
+        assert len(proof.bindings) in {0, 5}, (label, len(proof.bindings))
+        assert "helper parameter receiver" in " ".join(proof.rejections), (
+            label,
+            proof.rejections[:6],
+        )
+        identity = ro_ast._function_identity_pollution(_task167_scope(source))
+        assert identity is not None and "helper parameter receiver" in identity, (
+            label,
+            identity,
+        )
+        runtime = _task162_live(driver, tmp_path / f"task167_helper_{label}.duckdb")
+        assert runtime["tables"] == ["evil_written"], (label, runtime["tables"])
+        imported = Path(str(runtime["module"]))
+        assert imported.is_relative_to(evil), (label, imported)
+        assert not imported.is_relative_to(project), (label, imported)
+
+    # caller-owned field helper：无法证明 helper body receiver field 归属时保守
+    # Unsupported（不泛化任意 Python，不以 name-only 放行）。child 真实执行 project
+    # schema（无 evil 注入），因此这里不冒充 live evil。
+    field_helper = _task166_injection(
+        [
+            "class Holder:",
+            "    rows = [1, 2]",
+            "h = Holder()",
+            "def helper(rows):",
+            "    rows[0] = 2",
+            "helper(h.rows)",
+            "assert h.rows[0] == 2",
+        ]
+    )
+    source = _caller().replace("import duckdb\n", "import duckdb\n" + field_helper, 1)
+    (project / "scripts" / "rebuild_probe.py").write_text(source, encoding="utf-8")
+    proof = _schema_proof(project, source)
+    assert proof.status == "unsupported", proof.rejections[:5]
+    assert "helper parameter receiver" in " ".join(proof.rejections), proof.rejections[:6]
+    identity = ro_ast._function_identity_pollution(_task167_scope(source))
+    assert identity is not None and "helper parameter receiver" in identity
+    runtime = _task162_live(driver, tmp_path / "task167_helper_field_conservative.duckdb")
+    assert runtime["tables"] == [
+        "alpha",
+        "beta",
+        "schema_migrations",
+        "stock_meta",
+    ], runtime["tables"]
+    imported = Path(str(runtime["module"]))
+    assert imported.is_relative_to(project) and not imported.is_relative_to(evil)
+
+    # bounded：helper 形参 subscript store 对 caller-local plain data 的 ownership
+    # predicate 有明确 allow 路径（不是 name-only），但现有 native preflight 仍以
+    # facts=0 拒绝该 public proof；不宣称 public proven 正例，保持 fail closed。
+    plain_store = _task166_injection(
+        [
+            "def helper(rows):",
+            "    rows[0] = 2",
+            "x = [1, 2]",
+            "helper(x)",
+            "assert x == [2, 2]",
+        ]
+    )
+    source = _caller().replace("import duckdb\n", "import duckdb\n" + plain_store, 1)
+    (project / "scripts" / "rebuild_probe.py").write_text(source, encoding="utf-8")
+    plain_proof = _schema_proof(project, source)
+    assert plain_proof.status == "unsupported", plain_proof.rejections[:5]
+    plain_scope = _task167_scope(source)
+    assert ro_ast._function_identity_pollution(plain_scope) is None
+    assert ro_ast._imported_object_member_write(plain_scope) is None
+    runtime = _task162_live(driver, tmp_path / "task167_helper_plain_store.duckdb")
+    assert runtime["tables"] == [
+        "alpha",
+        "beta",
+        "schema_migrations",
+        "stock_meta",
+    ], runtime["tables"]
+
+
+def test_task167_subscript_and_helper_plain_data_controls_stay_proven(
+    tmp_path: Path,
+) -> None:
+    """修复不能无差别拒绝合法数据：nested plain list/dict/JSON 下标写与删除、
+    field literal/alias 元素更新（保持 plain data 类型、不引进 capability）、
+    helper([literal]) / plain alias / plain helper return / JSON + kwargs / helper
+    subscript delete 都必须 proven 且 child 实际执行 project 四表。"""
+    controls = {
+        "nested_plain_list_update_delete": [
+            "x = [1, 2, 3]",
+            "x[0] = 9",
+            "del x[1]",
+            "assert x == [9, 3]",
+        ],
+        "nested_plain_dict_update_delete": [
+            "d = {'a': [1, 2, 3]}",
+            "d['a'][0] = 9",
+            "del d['a'][1]",
+            "assert d['a'] == [9, 3]",
+        ],
+        "nested_json_update": [
+            "from json import loads",
+            'manifest = loads(\'{"a": [1, 2]}\')',
+            "manifest['a'][0] = 9",
+            "assert manifest['a'] == [9, 2]",
+        ],
+        "field_literal_index_update": [
+            "class Holder:",
+            "    rows = [1, 2]",
+            "h = Holder()",
+            "h.rows[0] = 2",
+            "assert h.rows[0] == 2",
+        ],
+        "field_alias_index_update": [
+            "class Holder:",
+            "    rows = [1, 2]",
+            "h = Holder()",
+            "rows_alias = h.rows",
+            "rows_alias[0] = 2",
+            "assert h.rows[0] == 2",
+        ],
+        "helper_plain_literal_reverse": [
+            "def helper(rows):",
+            "    rows.reverse()",
+            "helper([1, 2])",
+        ],
+        "helper_plain_alias_reverse": [
+            "x = [1, 2]",
+            "def helper(rows):",
+            "    rows.reverse()",
+            "helper(x)",
+            "assert x == [2, 1]",
+        ],
+        "helper_plain_helper_alias_reverse": [
+            "def plain_maker():",
+            "    return [3]",
+            "x = plain_maker()",
+            "def helper(rows):",
+            "    rows.reverse()",
+            "helper(x)",
+            "assert x == [3]",
+        ],
+        "helper_json_kwargs_append": [
+            "from json import loads",
+            "def helper(rows, value):",
+            "    rows.append(value)",
+            "data = loads('[]')",
+            "helper(data, value=1)",
+            "assert data == [1]",
+        ],
+        "helper_literal_kwargs_append": [
+            "def helper(rows):",
+            "    rows.append(1)",
+            "data = [2]",
+            "helper(**{'rows': data})",
+            "assert data == [2, 1]",
+        ],
+        "helper_plain_subscript_delete": [
+            "def helper(rows):",
+            "    del rows[0]",
+            "x = [1, 2]",
+            "helper(x)",
+            "assert x == [2]",
+        ],
+    }
+    project, evil, driver = _task162_package(tmp_path)
+    for label, lines in controls.items():
+        injection_source = _task166_injection(lines)
+        source = _caller().replace("import duckdb\n", "import duckdb\n" + injection_source, 1)
+        (project / "scripts" / "rebuild_probe.py").write_text(source, encoding="utf-8")
+        proof = _schema_proof(project, source)
+        assert proof.status == STATUS_PROVEN, (label, proof.rejections[:5])
+        assert len(proof.bindings) == 5, (label, len(proof.bindings), proof.rejections[:5])
+        runtime = _task162_live(driver, tmp_path / f"task167_control_{label}.duckdb")
+        assert runtime["tables"] == [
+            "alpha",
+            "beta",
+            "schema_migrations",
+            "stock_meta",
+        ], (label, runtime["tables"])
+        imported = Path(str(runtime["module"]))
+        assert imported.is_relative_to(project), (label, imported)
+        assert not imported.is_relative_to(evil), (label, imported)
+def test_task167_plain_container_subscript_mutations_do_not_launder_capability(
+    tmp_path: Path,
+) -> None:
+    """review-167：plain/nested plain/JSON 容器自身下标写/插入把非 plain 值放进去后，
+    旧 index 字面量不能继续被当 plain。修复前 d['a'][0]=pathlib / x[0]=pathlib /
+    JSON / alias / nested source 均 proof proven + child rc0 写 evil_written；修复后
+    根容器被标记 tainted，读侧 unknown:field，imported guard 逐个拒绝（facts=5）。
+    纯 plain 更新/删除仍保持 proven 正例（见 controls test）。"""
+    attacks = {
+        "N1_nested_dict_poison": (
+            [
+                "d = {'a': [1]}",
+                "d['a'][0] = pathlib",
+                "d['a'][0].Path.resolve = " + _TASK166_EVIL_TARGET,
+            ],
+        ),
+        "N2_plain_list_poison": (
+            [
+                "x = [1]",
+                "x[0] = pathlib",
+                "x[0].Path.resolve = " + _TASK166_EVIL_TARGET,
+            ],
+        ),
+        "N4_alias_read_poison": (
+            [
+                "x = [1]",
+                "x[0] = pathlib",
+                "y = x[0]",
+                "y.Path.resolve = " + _TASK166_EVIL_TARGET,
+            ],
+        ),
+        "N5_nested_source_poison": (
+            [
+                "d = {'a': [1]}",
+                "d['a'][0] = [pathlib]",
+                "d['a'][0][0].Path.resolve = " + _TASK166_EVIL_TARGET,
+            ],
+        ),
+        "N6_json_container_poison": (
+            [
+                "from json import loads",
+                "d = loads('{\"a\": [1]}')",
+                "d['a'][0] = pathlib",
+                "d['a'][0].Path.resolve = " + _TASK166_EVIL_TARGET,
+            ],
+        ),
+        "N8_plain_list_insert_poison": (
+            [
+                "x = [1]",
+                "x.insert(0, pathlib)",
+                "x[0].Path.resolve = " + _TASK166_EVIL_TARGET,
+            ],
+        ),
+    }
+    project, evil, driver = _task162_package(tmp_path)
+    for label, (lines,) in attacks.items():
+        injection_source = _task166_injection(lines)
+        source = _caller().replace("import duckdb\n", "import duckdb\n" + injection_source, 1)
+        (project / "scripts" / "rebuild_probe.py").write_text(source, encoding="utf-8")
+        proof = _schema_proof(project, source)
+        assert proof.status == "unsupported", (label, proof.rejections[:5])
+        assert len(proof.bindings) == 5, (label, len(proof.bindings), proof.rejections[:5])
+        assert "unknown:field" in " ".join(proof.rejections), (
+            label,
+            proof.rejections[:5],
+        )
+        runtime = _task162_live(driver, tmp_path / f"task167_plain_{label}.duckdb")
+        assert runtime["tables"] == ["evil_written"], (label, runtime["tables"])
+        imported = Path(str(runtime["module"]))
+        assert imported.is_relative_to(evil), (label, imported)
+        assert not imported.is_relative_to(project), (label, imported)
+
+    # plain 元素覆盖为 plain 值后，旧 index 也不能继续被当 plain（proof-level；
+    # 运行期 x[0]=2 是 int，x.Path 处 AttributeError，不是 live evil）。
+    stale_plain = _task166_injection(
+        [
+            "x = [1]",
+            "x[0] = 2",
+            "x[0].Path.resolve = " + _TASK166_EVIL_TARGET,
+        ]
+    )
+    source = _caller().replace("import duckdb\n", "import duckdb\n" + stale_plain, 1)
+    stale_proof = _schema_proof(project, source)
+    assert stale_proof.status == "unsupported", stale_proof.rejections[:5]
+    assert len(stale_proof.bindings) == 5, stale_proof.rejections[:5]
+    assert "unknown:field" in " ".join(stale_proof.rejections)
+def test_task167_helper_fresh_container_escape_returns_are_unsupported(
+    tmp_path: Path,
+) -> None:
+    """lead 复核：fresh literal 容器被 helper 返回/闭包/global 泄露给 caller 后不再
+    是 outside-unreachable。lead 反例 `def patch(cache): cache['payload']=pathlib;
+    return cache; result=patch({}); result['payload'].Path.resolve=EVIL` 修复前
+    proof proven/facts5/rejections=[]/child evil；修复后 fresh_actuals 仅在 bounded
+    逃逸分析证明参数容器/内容不逃逸时豁免 identity source。nested return、cache
+    element、alias local、closure、yield、global、其他 actual param 全部拒绝；
+    无泄漏原正例（fresh subscript / fresh alias / return 常量）仍 proven/project。"""
+    attacks = {
+        "E1_fresh_return_cache": [
+            "def patch(cache):",
+            "    cache['payload'] = pathlib",
+            "    return cache",
+            "result = patch({})",
+            "result['payload'].Path.resolve = " + _TASK166_EVIL_TARGET,
+        ],
+        "E2_return_nested_dict": [
+            "def patch(cache):",
+            "    cache['payload'] = pathlib",
+            "    return {'r': cache}",
+            "result = patch({})",
+            "result['r']['payload'].Path.resolve = " + _TASK166_EVIL_TARGET,
+        ],
+        "E3_return_list": [
+            "def patch(cache):",
+            "    cache['payload'] = pathlib",
+            "    return [cache]",
+            "result = patch({})",
+            "result[0]['payload'].Path.resolve = " + _TASK166_EVIL_TARGET,
+        ],
+        "E4_return_cache_element": [
+            "def patch(cache):",
+            "    cache['payload'] = pathlib",
+            "    return cache['payload']",
+            "result = patch({})",
+            "result.Path.resolve = " + _TASK166_EVIL_TARGET,
+        ],
+        "E5_return_alias": [
+            "def patch(cache):",
+            "    cache['payload'] = pathlib",
+            "    out = cache",
+            "    return out",
+            "result = patch({})",
+            "result['payload'].Path.resolve = " + _TASK166_EVIL_TARGET,
+        ],
+        "E6_closure": [
+            "def patch(cache):",
+            "    cache['payload'] = pathlib",
+            "    def leak():",
+            "        return cache",
+            "    return leak",
+            "result = patch({})",
+            "result()['payload'].Path.resolve = " + _TASK166_EVIL_TARGET,
+        ],
+        "E7_yield": [
+            "def patch(cache):",
+            "    cache['payload'] = pathlib",
+            "    yield cache",
+            "it = patch({})",
+            "result = next(it)",
+            "result['payload'].Path.resolve = " + _TASK166_EVIL_TARGET,
+        ],
+        "E8_global": [
+            "def patch(cache):",
+            "    global LEAK",
+            "    cache['payload'] = pathlib",
+            "    LEAK = cache",
+            "patch({})",
+            "LEAK['payload'].Path.resolve = " + _TASK166_EVIL_TARGET,
+        ],
+        "E9_other_param": [
+            "def patch(cache, other):",
+            "    cache['payload'] = pathlib",
+            "    other['x'] = cache",
+            "    return other",
+            "result = patch({}, {})",
+            "result['x']['payload'].Path.resolve = " + _TASK166_EVIL_TARGET,
+        ],
+        "E10_element_alias_return": [
+            "def patch(cache):",
+            "    cache['payload'] = pathlib",
+            "    v = cache['payload']",
+            "    return v",
+            "result = patch({})",
+            "result.Path.resolve = " + _TASK166_EVIL_TARGET,
+        ],
+    }
+    project, evil, driver = _task162_package(tmp_path)
+    for label, lines in attacks.items():
+        injection_source = _task166_injection(lines)
+        source = _caller().replace("import duckdb\n", "import duckdb\n" + injection_source, 1)
+        (project / "scripts" / "rebuild_probe.py").write_text(source, encoding="utf-8")
+        proof = _schema_proof(project, source)
+        assert proof.status == "unsupported", (label, proof.rejections[:5])
+        if label != "E6_closure":
+            assert len(proof.bindings) == 5, (label, len(proof.bindings))
+        else:
+            assert len(proof.bindings) in {0, 5}, (label, len(proof.bindings))
+        assert "fresh actual container may escape" in " ".join(proof.rejections), (
+            label,
+            proof.rejections[:5],
+        )
+        if label == "E1_fresh_return_cache":
+            identity = ro_ast._function_identity_pollution(_task167_scope(source))
+            assert identity is not None
+            assert "fresh actual container may escape" in identity, identity
+        runtime = _task162_live(driver, tmp_path / f"task167_escape_{label}.duckdb")
+        assert runtime["tables"] == ["evil_written"], (label, runtime["tables"])
+        imported = Path(str(runtime["module"]))
+        assert imported.is_relative_to(evil), (label, imported)
+        assert not imported.is_relative_to(project), (label, imported)
+
+    # 无泄漏控制：fresh literal actual 被丢弃、无 return/yield/closure/global/call 导出，
+    # 原 fresh subscript / fresh alias 正例与 return 常量控制保持 proven + project 四表。
+    controls = {
+        "C1_no_leak_subscript": [
+            "def patch(cache):",
+            "    cache['payload'] = pathlib",
+            "patch({})",
+        ],
+        "C2_no_leak_alias_call": [
+            "def patch(cache):",
+            "    cache['payload'] = pathlib",
+            "p = patch",
+            "p({})",
+        ],
+        "C3_no_leak_return_const": [
+            "def patch(cache):",
+            "    cache['payload'] = pathlib",
+            "    return 1",
+            "r = patch({})",
+            "assert r == 1",
+        ],
+    }
+    for label, lines in controls.items():
+        injection_source = _task166_injection(lines)
+        source = _caller().replace("import duckdb\n", "import duckdb\n" + injection_source, 1)
+        (project / "scripts" / "rebuild_probe.py").write_text(source, encoding="utf-8")
+        proof = _schema_proof(project, source)
+        assert proof.status == STATUS_PROVEN, (label, proof.rejections[:5])
+        assert len(proof.bindings) == 5, (label, len(proof.bindings))
+        runtime = _task162_live(driver, tmp_path / f"task167_escape_{label}.duckdb")
+        assert runtime["tables"] == [
+            "alpha",
+            "beta",
+            "schema_migrations",
+            "stock_meta",
+        ], (label, runtime["tables"])
+        imported = Path(str(runtime["module"]))
+        assert imported.is_relative_to(project), (label, imported)
+        assert not imported.is_relative_to(evil), (label, imported)
+
+
+def test_task167_helper_alias_substitution_and_rebinding_fail_closed(tmp_path: Path) -> None:
+    """_helper_alias_names 的 bounded 边界：只有共享 BindingInventory 证唯一简单
+    assign/annassign 绑定且无其他引用的 alias 才归因到 helper。For/with/walrus/
+    comprehension/局部 shadow/rebind/tuple alias 等替代 callee 都不得放行；
+    predicate 自身给 indirect/unattributed 拒绝，child 仍真实写 evil。"""
+    attacks = {
+        "A1_for_loop_callee": [
+            "class Holder:",
+            "    rows = [1, pathlib]",
+            "h = Holder()",
+            "def helper(rows):",
+            "    rows.reverse()",
+            "for p in [helper]:",
+            "    p(h.rows)",
+        ],
+        "A2_comprehension_callee": [
+            "class Holder:",
+            "    rows = [1, pathlib]",
+            "h = Holder()",
+            "def helper(rows):",
+            "    rows.reverse()",
+            "[p(h.rows) for p in [helper]]",
+        ],
+        "A3_walrus_callee": [
+            "class Holder:",
+            "    rows = [1, pathlib]",
+            "h = Holder()",
+            "def helper(rows):",
+            "    rows.reverse()",
+            "(p := helper)(h.rows)",
+        ],
+        "A4_local_shadow_rebind": [
+            "class Holder:",
+            "    rows = [1, pathlib]",
+            "h = Holder()",
+            "def helper(rows):",
+            "    rows.reverse()",
+            "p = helper",
+            "def run():",
+            "    p = lambda rows: rows.reverse()",
+            "    p(h.rows)",
+            "run()",
+        ],
+        "A5_with_callee": [
+            "import contextlib",
+            "class Holder:",
+            "    rows = [1, pathlib]",
+            "h = Holder()",
+            "def helper(rows):",
+            "    rows.reverse()",
+            "with contextlib.nullcontext(helper) as p:",
+            "    p(h.rows)",
+        ],
+        "A6_for_rebind_alias": [
+            "class Holder:",
+            "    rows = [1, pathlib]",
+            "h = Holder()",
+            "def helper(rows):",
+            "    rows.reverse()",
+            "p = helper",
+            "def run():",
+            "    for p in [lambda rows: rows.reverse()]:",
+            "        p(h.rows)",
+            "run()",
+        ],
+        "A7_tuple_alias": [
+            "class Holder:",
+            "    rows = [1, pathlib]",
+            "h = Holder()",
+            "def helper(rows):",
+            "    rows.reverse()",
+            "p, q = helper, None",
+            "p(h.rows)",
+        ],
+    }
+    project, evil, driver = _task162_package(tmp_path)
+    for label, lines in attacks.items():
+        injection_source = _task167_attack(*lines)
+        source = _caller().replace("import duckdb\n", "import duckdb\n" + injection_source, 1)
+        (project / "scripts" / "rebuild_probe.py").write_text(source, encoding="utf-8")
+        proof = _schema_proof(project, source)
+        assert proof.status == "unsupported", (label, proof.rejections[:5])
+        assert len(proof.bindings) in {0, 5}, (label, len(proof.bindings))
+        identity = ro_ast._function_identity_pollution(_task167_scope(source))
+        assert identity is not None, (label, identity)
+        assert "indirect/unattributed references" in identity, (label, identity)
+        runtime = _task162_live(driver, tmp_path / f"task167_alias_{label}.duckdb")
+        assert runtime["tables"] == ["evil_written"], (label, runtime["tables"])
+        imported = Path(str(runtime["module"]))
+        assert imported.is_relative_to(evil), (label, imported)
+        assert not imported.is_relative_to(project), (label, imported)
+def test_task167_local_helper_tainted_container_returns_are_unsupported(tmp_path: Path) -> None:
+    """lead 追加：无参数 helper 的 local literal 容器被 subscript/mutator 写入
+    identity 后，`_tainted_plain_nodes` 必须在 helper local return/alias/nested
+    expression 与后续 literal selector 上生效，不能只拦 `return cache(形参)`。
+    原 `def patch(): cache={}; cache['payload']=pathlib; return cache;
+    result=patch(); result['payload'].Path.resolve=EVIL` 修复前 proven/facts5/
+    rejections=[]/child evil；修复后所有 return/alias/nested/selector/closure/
+    outer-inner 变体 public Unsupported + child 实际 evil；plain helper return
+    （[]/literal scalar/未改写 data/unchanged alias/param）仍 proven/project。"""
+    attacks = {
+        "L1_local_return": [
+            "def patch():",
+            "    cache = {}",
+            "    cache['payload'] = pathlib",
+            "    return cache",
+            "result = patch()",
+            "result['payload'].Path.resolve = " + _TASK166_EVIL_TARGET,
+        ],
+        "L2_nested_dict_return": [
+            "def patch():",
+            "    cache = {}",
+            "    cache['payload'] = pathlib",
+            "    return {'r': cache}",
+            "result = patch()",
+            "result['r']['payload'].Path.resolve = " + _TASK166_EVIL_TARGET,
+        ],
+        "L3_list_return": [
+            "def patch():",
+            "    cache = {}",
+            "    cache['payload'] = pathlib",
+            "    return [cache]",
+            "result = patch()",
+            "result[0]['payload'].Path.resolve = " + _TASK166_EVIL_TARGET,
+        ],
+        "L4_alias_return": [
+            "def patch():",
+            "    cache = {}",
+            "    cache['payload'] = pathlib",
+            "    out = cache",
+            "    return out",
+            "result = patch()",
+            "result['payload'].Path.resolve = " + _TASK166_EVIL_TARGET,
+        ],
+        "L5_element_selector_return": [
+            "def patch():",
+            "    cache = {}",
+            "    cache['payload'] = pathlib",
+            "    return cache['payload']",
+            "result = patch()",
+            "result.Path.resolve = " + _TASK166_EVIL_TARGET,
+        ],
+        "L6_alias_local_container": [
+            "def patch():",
+            "    base = {}",
+            "    cache = base",
+            "    cache['payload'] = pathlib",
+            "    return cache",
+            "result = patch()",
+            "result['payload'].Path.resolve = " + _TASK166_EVIL_TARGET,
+        ],
+        "L7_mutator_append_return": [
+            "def patch():",
+            "    cache = []",
+            "    cache.append(pathlib)",
+            "    return cache",
+            "result = patch()",
+            "result[0].Path.resolve = " + _TASK166_EVIL_TARGET,
+        ],
+        "L8_nested_closure": [
+            "def outer():",
+            "    cache = {}",
+            "    cache['payload'] = pathlib",
+            "    def inner():",
+            "        return cache",
+            "    return inner",
+            "result = outer()",
+            "result()['payload'].Path.resolve = " + _TASK166_EVIL_TARGET,
+        ],
+        "L9_return_copy": [
+            "def patch():",
+            "    cache = {}",
+            "    cache['payload'] = pathlib",
+            "    return cache.copy()",
+            "result = patch()",
+            "result['payload'].Path.resolve = " + _TASK166_EVIL_TARGET,
+        ],
+        "L10_nested_return_expr": [
+            "def patch():",
+            "    cache = {}",
+            "    cache['payload'] = pathlib",
+            "    return {'a': [cache]}",
+            "result = patch()",
+            "result['a'][0]['payload'].Path.resolve = " + _TASK166_EVIL_TARGET,
+        ],
+        "L11_element_alias_return": [
+            "def patch():",
+            "    cache = {}",
+            "    cache['payload'] = pathlib",
+            "    v = cache['payload']",
+            "    return v",
+            "result = patch()",
+            "result.Path.resolve = " + _TASK166_EVIL_TARGET,
+        ],
+        "L12_direct_selector_call": [
+            "def patch():",
+            "    cache = {}",
+            "    cache['payload'] = pathlib",
+            "    return cache",
+            "patch()['payload'].Path.resolve = " + _TASK166_EVIL_TARGET,
+        ],
+        "L13_tuple_return": [
+            "def patch():",
+            "    cache = {}",
+            "    cache['payload'] = pathlib",
+            "    return (cache,)",
+            "result = patch()",
+            "result[0]['payload'].Path.resolve = " + _TASK166_EVIL_TARGET,
+        ],
+        "L14_update_mutator_return": [
+            "def patch():",
+            "    cache = {}",
+            "    cache.update({'payload': pathlib})",
+            "    return cache",
+            "result = patch()",
+            "result['payload'].Path.resolve = " + _TASK166_EVIL_TARGET,
+        ],
+        "L15_outer_calls_inner": [
+            "def inner():",
+            "    cache = {}",
+            "    cache['payload'] = pathlib",
+            "    return cache",
+            "def outer():",
+            "    return inner()",
+            "result = outer()",
+            "result['payload'].Path.resolve = " + _TASK166_EVIL_TARGET,
+        ],
+    }
+    project, evil, driver = _task162_package(tmp_path)
+    for label, lines in attacks.items():
+        injection_source = _task166_injection(lines)
+        source = _caller().replace("import duckdb\n", "import duckdb\n" + injection_source, 1)
+        (project / "scripts" / "rebuild_probe.py").write_text(source, encoding="utf-8")
+        proof = _schema_proof(project, source)
+        assert proof.status == "unsupported", (label, proof.rejections[:5])
+        if label in {"L8_nested_closure", "L14_update_mutator_return"}:
+            # 这两个形状既有 native identity preflight 先 facts=0；imported guard
+            # 的 unknown:field/unknown:expr 拒绝理由同样必须在 proof.rejections 中。
+            assert len(proof.bindings) == 0, (label, len(proof.bindings))
+            assert "native identity is patched" in " ".join(proof.rejections), (
+                label,
+                proof.rejections[:5],
+            )
+        else:
+            assert len(proof.bindings) == 5, (label, len(proof.bindings))
+        _assert_imported_member_unsupported(proof)
+        assert "unknown:" in " ".join(proof.rejections), (label, proof.rejections[:5])
+        runtime = _task162_live(driver, tmp_path / f"task167_local_{label}.duckdb")
+        assert runtime["tables"] == ["evil_written"], (label, runtime["tables"])
+        imported = Path(str(runtime["module"]))
+        assert imported.is_relative_to(evil), (label, imported)
+        assert not imported.is_relative_to(project), (label, imported)
+
+    controls = {
+        "C1_local_no_return": [
+            "def patch():",
+            "    cache = {}",
+            "    cache['payload'] = pathlib",
+            "patch()",
+        ],
+        "C2_local_return_const": [
+            "def patch():",
+            "    cache = {}",
+            "    cache['payload'] = pathlib",
+            "    return 1",
+            "r = patch()",
+            "assert r == 1",
+        ],
+        "C3_plain_return_empty": [
+            "def make():",
+            "    return []",
+            "r = make()",
+            "assert r == []",
+        ],
+        "C4_plain_return_scalar": [
+            "def make():",
+            "    return 7",
+            "r = make()",
+            "assert r == 7",
+        ],
+        "C5_plain_return_unchanged_dict": [
+            "def make():",
+            "    cache = {}",
+            "    return cache",
+            "r = make()",
+            "assert r == {}",
+        ],
+        "C6_plain_return_unchanged_alias": [
+            "def make():",
+            "    cache = {}",
+            "    out = cache",
+            "    return out",
+            "r = make()",
+            "assert r == {}",
+        ],
+        "C7_plain_return_param": [
+            "def make(value):",
+            "    return value",
+            "r = make({'a': 1})",
+            "assert r['a'] == 1",
+        ],
+        "C8_plain_unchanged_nested": [
+            "def make():",
+            "    return {'a': [1, 2]}",
+            "r = make()",
+            "assert r['a'] == [1, 2]",
+        ],
+    }
+    for label, lines in controls.items():
+        injection_source = _task166_injection(lines)
+        source = _caller().replace("import duckdb\n", "import duckdb\n" + injection_source, 1)
+        (project / "scripts" / "rebuild_probe.py").write_text(source, encoding="utf-8")
+        proof = _schema_proof(project, source)
+        assert proof.status == STATUS_PROVEN, (label, proof.rejections[:5])
+        assert len(proof.bindings) == 5, (label, len(proof.bindings))
+        runtime = _task162_live(driver, tmp_path / f"task167_local_{label}.duckdb")
+        assert runtime["tables"] == [
+            "alpha",
+            "beta",
+            "schema_migrations",
+            "stock_meta",
+        ], (label, runtime["tables"])
+        imported = Path(str(runtime["module"]))
+        assert imported.is_relative_to(project), (label, imported)
+        assert not imported.is_relative_to(evil), (label, imported)
