@@ -1418,6 +1418,14 @@ def _identity_alias_closure(tree: ast.Module) -> set[str]:
 
 def _identity_target_slot(target: ast.expr) -> str | None:
     """写/删目标自身的 identity slot（含 cell_contents 与 subscript slot receiver）。"""
+    if isinstance(target, ast.Starred):
+        return _identity_target_slot(target.value)
+    if isinstance(target, (ast.Tuple, ast.List)):
+        for item in target.elts:
+            slot = _identity_target_slot(item)
+            if slot is not None:
+                return slot
+        return None
     node = target
     while True:
         if isinstance(node, ast.Attribute):
@@ -1601,6 +1609,28 @@ def _builtins_alias_names(tree: ast.Module) -> set[str]:
             for target in node.targets:
                 if isinstance(target, ast.Name) and isinstance(node.value, ast.Lambda):
                     lambdas[target.id] = node.value
+    classes: dict[str, list[ast.ClassDef]] = {}
+    for node in ast.walk(tree):
+        if isinstance(node, ast.ClassDef):
+            classes.setdefault(node.name, []).append(node)
+    yield_infos: dict[int, list[tuple[str, ast.expr]]] = {}
+    generator_ids: set[int] = set()
+    for infos in functions.values():
+        for fid, node, _params, _returns in infos:
+            yields: list[tuple[str, ast.expr]] = []
+            has_yield = False
+            for item in _provenance_own_nodes(node):
+                if isinstance(item, ast.Yield):
+                    has_yield = True
+                    if item.value is not None:
+                        yields.append(("yield", item.value))
+                elif isinstance(item, ast.YieldFrom):
+                    has_yield = True
+                    yields.append(("yield_from", item.value))
+            if has_yield:
+                generator_ids.add(fid)
+            yield_infos[fid] = yields
+    iterators: set[str] = set()
     always: dict[int, bool] = {}
     depends: dict[int, bool] = {}
 
@@ -1620,6 +1650,21 @@ def _builtins_alias_names(tree: ast.Module) -> set[str]:
             params.add(lam.args.vararg.arg)
         if lam.args.kwarg is not None:
             params.add(lam.args.kwarg.arg)
+        return params
+
+    def function_params(
+        node: ast.FunctionDef | ast.AsyncFunctionDef,
+    ) -> set[str]:
+        params = {
+            argument.arg
+            for argument in (
+                node.args.posonlyargs + node.args.args + node.args.kwonlyargs
+            )
+        }
+        if node.args.vararg is not None:
+            params.add(node.args.vararg.arg)
+        if node.args.kwarg is not None:
+            params.add(node.args.kwarg.arg)
         return params
 
     def expr_alias(expr: ast.expr | None, alias_set: set[str], depth: int = 0) -> bool:
@@ -1672,6 +1717,7 @@ def _builtins_alias_names(tree: ast.Module) -> set[str]:
                 if func.id in {"next", "iter"}:
                     return any(
                         expr_alias(argument, alias_set, depth + 1)
+                        or expr_iter_alias(argument, alias_set, depth + 1)
                         for argument in actuals
                     )
                 if func.id in {"getattr", "vars"}:
@@ -1718,6 +1764,222 @@ def _builtins_alias_names(tree: ast.Module) -> set[str]:
             return False
         return False
 
+    def expr_iter_function_alias(
+        fid: int,
+        params: set[str],
+        returns: list[ast.expr],
+        alias_set: set[str],
+        actuals: list[ast.expr],
+        depth: int,
+    ) -> bool:
+        """调用该函数后，迭代其返回值是否可能产出 builtins 别名。"""
+        if depth > 12:
+            return False
+        if fid in generator_ids:
+            yields = yield_infos.get(fid, ())
+            if any(
+                (
+                    expr_iter_alias(value, alias_set, depth + 1)
+                    if kind == "yield_from"
+                    else False
+                )
+                or expr_alias(value, alias_set, depth + 1)
+                for kind, value in yields
+            ):
+                return True
+            if params and any(
+                expr_alias(a, alias_set, depth + 1)
+                or expr_iter_alias(a, alias_set, depth + 1)
+                for a in actuals
+            ):
+                return any(
+                    (
+                        expr_iter_alias(value, alias_set | params, depth + 1)
+                        if kind == "yield_from"
+                        else False
+                    )
+                    or expr_alias(value, alias_set | params, depth + 1)
+                    for kind, value in yields
+                )
+            return False
+        if any(
+            expr_iter_alias(r, alias_set, depth + 1)
+            or (
+                expr_alias(r, alias_set, depth + 1)
+                and not isinstance(r, ast.GeneratorExp)
+            )
+            for r in returns
+        ):
+            return True
+        if params and any(
+            expr_alias(a, alias_set, depth + 1)
+            or expr_iter_alias(a, alias_set, depth + 1)
+            for a in actuals
+        ):
+            return any(
+                expr_iter_alias(r, alias_set | params, depth + 1)
+                or (
+                    expr_alias(r, alias_set | params, depth + 1)
+                    and not isinstance(r, ast.GeneratorExp)
+                )
+                for r in returns
+            )
+        return False
+
+    def expr_iter_lambda_alias(
+        lam: ast.Lambda,
+        alias_set: set[str],
+        actuals: list[ast.expr],
+        depth: int,
+    ) -> bool:
+        if depth > 12:
+            return False
+        params = lambda_params(lam)
+        body = lam.body
+        if expr_iter_alias(body, alias_set, depth + 1):
+            return True
+        if isinstance(body, ast.GeneratorExp):
+            if any(
+                expr_alias(a, alias_set, depth + 1)
+                or expr_iter_alias(a, alias_set, depth + 1)
+                for a in actuals
+            ):
+                return expr_iter_alias(body, alias_set | params, depth + 1)
+            return False
+        if expr_alias(body, alias_set, depth + 1):
+            return True
+        if params and any(
+            expr_alias(a, alias_set, depth + 1)
+            or expr_iter_alias(a, alias_set, depth + 1)
+            for a in actuals
+        ):
+            return expr_iter_alias(body, alias_set | params, depth + 1) or expr_alias(
+                body, alias_set | params, depth + 1
+            )
+        return False
+
+    def expr_iter_alias(
+        expr: ast.expr | None, alias_set: set[str], depth: int = 0
+    ) -> bool:
+        """迭代 expr 是否可能产出 builtins 别名。
+
+        generator/GeneratorExp 调用本身只是迭代器对象，不因此被宣称成 builtins 值；
+        只在其被迭代的位置（for/next/iter/yield from）传播 yield 出的别名。容器仍按
+        可能在元素中携带别名处理；未知 shape 返回 False，由 binding/写入 guard fail close。
+        """
+        if expr is None or depth > 12:
+            return False
+        if isinstance(expr, ast.Name):
+            return expr.id in iterators or expr.id in alias_set
+        if isinstance(expr, ast.GeneratorExp):
+            return expr_alias(
+                expr.elt, alias_set, depth + 1
+            ) or expr_iter_alias(expr.elt, alias_set, depth + 1)
+        if isinstance(expr, (ast.Yield, ast.YieldFrom)):
+            return expr_iter_alias(
+                expr.value, alias_set, depth + 1
+            ) or expr_alias(expr.value, alias_set, depth + 1)
+        if isinstance(expr, ast.Call):
+            func = expr.func
+            actuals = list(expr.args) + [keyword.value for keyword in expr.keywords]
+            if isinstance(func, ast.Name):
+                if func.id in {"next", "iter"}:
+                    return any(
+                        expr_alias(a, alias_set, depth + 1)
+                        or expr_iter_alias(a, alias_set, depth + 1)
+                        for a in actuals
+                    )
+                for fid, _node, params, returns in functions.get(func.id, ()):
+                    if expr_iter_function_alias(
+                        fid, params, returns, alias_set, actuals, depth
+                    ):
+                        return True
+                lam = lambdas.get(func.id)
+                if lam is not None:
+                    return expr_iter_lambda_alias(lam, alias_set, actuals, depth)
+                return False
+            if isinstance(func, ast.Attribute):
+                for fid, _node, params, returns in functions.get(func.attr, ()):
+                    if expr_iter_function_alias(
+                        fid, params, returns, alias_set, actuals, depth
+                    ):
+                        return True
+                return False
+            return False
+        if isinstance(expr, (ast.List, ast.Tuple, ast.Set)):
+            return any(
+                expr_alias(item, alias_set, depth + 1)
+                or expr_iter_alias(item, alias_set, depth + 1)
+                for item in expr.elts
+            )
+        if isinstance(expr, ast.Dict):
+            return any(
+                value is not None
+                and (
+                    expr_alias(value, alias_set, depth + 1)
+                    or expr_iter_alias(value, alias_set, depth + 1)
+                )
+                for value in expr.values
+            )
+        if isinstance(expr, ast.Starred):
+            return expr_iter_alias(expr.value, alias_set, depth + 1)
+        if isinstance(expr, ast.IfExp):
+            return expr_iter_alias(
+                expr.body, alias_set, depth + 1
+            ) or expr_iter_alias(expr.orelse, alias_set, depth + 1)
+        if isinstance(expr, ast.BoolOp):
+            return any(
+                expr_iter_alias(value, alias_set, depth + 1)
+                for value in expr.values
+            )
+        if isinstance(expr, ast.NamedExpr):
+            return expr_iter_alias(expr.value, alias_set, depth + 1)
+        return False
+
+    def expr_enter_alias(
+        context_expr: ast.expr | None, alias_set: set[str], depth: int = 0
+    ) -> bool:
+        """with Ctx() as b 的 __enter__/__aenter__ 返回是否传播 builtins 别名。"""
+        if depth > 8:
+            return False
+        if not isinstance(context_expr, ast.Call) or not isinstance(
+            context_expr.func, ast.Name
+        ):
+            return False
+        actuals = list(context_expr.args) + [
+            keyword.value for keyword in context_expr.keywords
+        ]
+        for klass in classes.get(context_expr.func.id, ()):
+            for member in klass.body:
+                if not (
+                    isinstance(member, (ast.FunctionDef, ast.AsyncFunctionDef))
+                    and member.name in {"__enter__", "__aenter__"}
+                ):
+                    continue
+                if member.decorator_list:
+                    continue
+                params = function_params(member)
+                returns = [
+                    item.value
+                    for item in _provenance_own_nodes(member)
+                    if isinstance(item, ast.Return) and item.value is not None
+                ]
+                if any(
+                    expr_alias(value, alias_set, depth + 1)
+                    for value in returns
+                ):
+                    return True
+                if params and any(
+                    expr_alias(a, alias_set, depth + 1)
+                    or expr_iter_alias(a, alias_set, depth + 1)
+                    for a in actuals
+                ) and any(
+                    expr_alias(value, alias_set | params, depth + 1)
+                    for value in returns
+                ):
+                    return True
+        return False
+
     budget = 16
     changed = True
     while changed and budget:
@@ -1725,8 +1987,10 @@ def _builtins_alias_names(tree: ast.Module) -> set[str]:
         changed = False
         for _name, infos in functions.items():
             for fid, _node, params, returns in infos:
-                new_always = any(expr_alias(item, aliases) for item in returns)
-                new_depends = (not new_always) and any(
+                new_always = fid not in generator_ids and any(
+                    expr_alias(item, aliases) for item in returns
+                )
+                new_depends = fid not in generator_ids and (not new_always) and any(
                     expr_alias(item, aliases | params) for item in returns
                 )
                 if always.get(fid) != new_always or depends.get(fid) != new_depends:
@@ -1736,31 +2000,48 @@ def _builtins_alias_names(tree: ast.Module) -> set[str]:
         for node in ast.walk(tree):
             if isinstance(node, ast.Assign):
                 for target, source in _provenance_pairs(node):
-                    if not expr_alias(source, aliases):
+                    alias_source = expr_alias(source, aliases)
+                    iter_source = expr_iter_alias(source, aliases)
+                    if not alias_source and not iter_source:
                         continue
                     for path in _alias_target_paths(target):
-                        if path not in aliases:
+                        if alias_source and path not in aliases:
                             aliases.add(path)
                             changed = True
-                if expr_alias(node.value, aliases):
+                        if iter_source and path not in iterators:
+                            iterators.add(path)
+                            changed = True
+                alias_value = expr_alias(node.value, aliases)
+                iter_value = expr_iter_alias(node.value, aliases)
+                if alias_value or iter_value:
                     for target in node.targets:
                         for path in _alias_target_paths(target):
-                            if path not in aliases:
+                            if alias_value and path not in aliases:
                                 aliases.add(path)
+                                changed = True
+                            if iter_value and path not in iterators:
+                                iterators.add(path)
                                 changed = True
             elif (
                 isinstance(node, (ast.AnnAssign, ast.NamedExpr))
                 and node.value is not None
             ):
                 for target, source in _provenance_pairs(node):
-                    if not expr_alias(source, aliases):
+                    alias_source = expr_alias(source, aliases)
+                    iter_source = expr_iter_alias(source, aliases)
+                    if not alias_source and not iter_source:
                         continue
                     for path in _alias_target_paths(target):
-                        if path not in aliases:
+                        if alias_source and path not in aliases:
                             aliases.add(path)
                             changed = True
+                        if iter_source and path not in iterators:
+                            iterators.add(path)
+                            changed = True
             elif isinstance(node, (ast.For, ast.AsyncFor, ast.comprehension)):
-                if expr_alias(node.iter, aliases):
+                if expr_alias(node.iter, aliases) or expr_iter_alias(
+                    node.iter, aliases
+                ):
                     for path in _alias_target_paths(node.target):
                         if path not in aliases:
                             aliases.add(path)
@@ -1769,7 +2050,10 @@ def _builtins_alias_names(tree: ast.Module) -> set[str]:
                 for item in node.items:
                     if item.optional_vars is None:
                         continue
-                    if not expr_alias(item.context_expr, aliases):
+                    if not (
+                        expr_alias(item.context_expr, aliases)
+                        or expr_enter_alias(item.context_expr, aliases)
+                    ):
                         continue
                     for path in _alias_target_paths(item.optional_vars):
                         if path not in aliases:
@@ -1779,7 +2063,13 @@ def _builtins_alias_names(tree: ast.Module) -> set[str]:
                 actuals = list(node.args) + [
                     keyword.value for keyword in node.keywords
                 ]
-                if not any(expr_alias(argument, aliases) for argument in actuals):
+                alias_actuals = any(
+                    expr_alias(argument, aliases) for argument in actuals
+                )
+                iter_actuals = any(
+                    expr_iter_alias(argument, aliases) for argument in actuals
+                )
+                if not alias_actuals and not iter_actuals:
                     continue
                 callee = node.func
                 if isinstance(callee, ast.Name):
@@ -1794,24 +2084,44 @@ def _builtins_alias_names(tree: ast.Module) -> set[str]:
                     mapping = _call_argument_bindings(
                         function, node, skip_first=skip_first
                     )
-                    pending = (
+                    pending_alias = (
                         set(params)
-                        if mapping is None
+                        if mapping is None and alias_actuals
                         else {
                             param
                             for param, actual in mapping.items()
                             if expr_alias(actual, aliases)
                         }
+                        if mapping is not None
+                        else set()
                     )
-                    for param in pending:
+                    pending_iter = (
+                        set(params)
+                        if mapping is None and iter_actuals
+                        else {
+                            param
+                            for param, actual in mapping.items()
+                            if expr_iter_alias(actual, aliases)
+                        }
+                        if mapping is not None
+                        else set()
+                    )
+                    for param in pending_alias:
                         if param not in aliases:
                             aliases.add(param)
+                            changed = True
+                    for param in pending_iter:
+                        if param not in iterators:
+                            iterators.add(param)
                             changed = True
                 lam = lambdas.get(name)
                 if lam is not None:
                     for param in lambda_params(lam):
-                        if param not in aliases:
+                        if alias_actuals and param not in aliases:
                             aliases.add(param)
+                            changed = True
+                        if iter_actuals and param not in iterators:
+                            iterators.add(param)
                             changed = True
     return aliases
 
@@ -2478,6 +2788,94 @@ def _provenance_comp_target(
     return env
 
 
+def _provenance_root_name(expr: ast.expr) -> ast.Name | None:
+    """Attribute/Subscript 链的根 Name（仅静态路径；动态/非 Name 根返回 None）。"""
+    node: ast.expr = expr
+    while isinstance(node, (ast.Attribute, ast.Subscript)):
+        node = node.value
+    return node if isinstance(node, ast.Name) else None
+
+
+def _provenance_for_iter_plain(
+    ctx: _ProvenanceContext,
+    iterable: ast.expr,
+    env: dict[str, ast.expr | None] | None,
+    depth: int,
+) -> bool:
+    """for 的可迭代源是否已证 plain data（literal/只读纯构造器/plain Name）。
+
+    helper 调用不在此按“无 Return 即 all([])=True”放行；generator/未知 helper 一律
+    不算 plain 迭代源，交由 binding guard fail close。
+    """
+    if isinstance(iterable, (ast.List, ast.Tuple, ast.Set)):
+        return all(
+            not isinstance(item, ast.Starred)
+            and _provenance_plain(item, ctx, env, depth + 1)
+            for item in iterable.elts
+        )
+    if isinstance(iterable, ast.Dict):
+        return all(
+            value is not None and _provenance_plain(value, ctx, env, depth + 1)
+            for value in iterable.values
+        )
+    if isinstance(iterable, ast.Name):
+        return _provenance_plain(iterable, ctx, env, depth + 1)
+    if isinstance(iterable, ast.Call):
+        func = iterable.func
+        if isinstance(func, ast.Name) and func.id in _PURE_BUILTIN_CALLS:
+            if not _provenance_builtin_canonical(ctx, func.id, iterable):
+                return False
+            return all(
+                _provenance_plain(argument, ctx, env, depth + 1)
+                for argument in iterable.args
+            ) and all(
+                keyword.arg is not None
+                and _provenance_plain(keyword.value, ctx, env, depth + 1)
+                for keyword in iterable.keywords
+            )
+    return False
+
+
+def _provenance_name_binding_unproven(
+    ctx: _ProvenanceContext,
+    expr: ast.Name,
+    env: dict[str, ast.expr | None] | None,
+    depth: int,
+) -> bool:
+    """Name 的当前 lexical binding 是否被 for/with/except/param 等真实重绑；
+    旧 Assign 的 plain 值不能继续冒充当前 plain 绑定（共享 BindingInventory）。
+    for 源可证 literal/只读数据迭代器时保留 plain binding。"""
+    if env is not None and expr.id in env:
+        return False
+    facts = ctx.builtin_identity
+    if facts is None:
+        return False
+    inventory = facts.inventory
+    scope_id = facts._lexical_scope_id(expr)
+    for current in facts._lexical_chain(scope_id):
+        events = inventory.bindings(expr.id, current)
+        if not events:
+            continue
+        for event in events:
+            if not event.value_binding:
+                if event.kind == "delete":
+                    return True
+                continue
+            if event.kind in {"assign", "ann_assign", "walrus", "aug_assign"}:
+                continue
+            if event.kind in {"for", "async_for"} and isinstance(
+                event.node, (ast.For, ast.AsyncFor)
+            ):
+                if _provenance_for_iter_plain(
+                    ctx, event.node.iter, env, depth
+                ):
+                    continue
+                return True
+            return True
+        return False
+    return False
+
+
 def _provenance_plain(
     expr: ast.expr | None,
     ctx: _ProvenanceContext,
@@ -2497,19 +2895,31 @@ def _provenance_plain(
             return False if actual is None else _provenance_plain(actual, ctx, env, depth + 1)
         if expr.id in ctx.identity_paths or expr.id in ctx.identity_names:
             return False
+        if _provenance_name_binding_unproven(ctx, expr, env, depth):
+            return False
         if expr.id in ctx.plain_paths:
             return True
         return expr.id in ctx.consts
     if isinstance(expr, ast.Attribute):
         path = _identity_path(expr)
-        return bool(path is not None and path in ctx.plain_paths)
+        if path is None or path not in ctx.plain_paths:
+            return False
+        root = _provenance_root_name(expr)
+        return not (
+            root is not None
+            and _provenance_name_binding_unproven(ctx, root, env, depth)
+        )
     if isinstance(expr, ast.Subscript):
         path = _identity_path(expr)
         if path is not None:
             if path in ctx.identity_paths:
                 return False
             if path in ctx.plain_paths:
-                return True
+                root = _provenance_root_name(expr)
+                return not (
+                    root is not None
+                    and _provenance_name_binding_unproven(ctx, root, env, depth)
+                )
         return _provenance_plain(expr.value, ctx, env, depth + 1)
     if isinstance(expr, ast.Call):
         func = expr.func
@@ -9705,6 +10115,21 @@ class _ImportedMemberFacts:
                             break
 
 
+def _store_target_leaves(target: ast.expr) -> list[ast.expr]:
+    """递归展开 store target 的 Tuple/List/Starred 叶子（Attribute/Subscript/Name）。
+
+    赋值、For、comprehension、With、Delete 与函数身份 fallback 共用同一形状遍历，
+    不再只解一层 Tuple；未知/new target kind 原样作为叶子交给调用方判定。"""
+    if isinstance(target, ast.Starred):
+        return _store_target_leaves(target.value)
+    if isinstance(target, (ast.Tuple, ast.List)):
+        leaves: list[ast.expr] = []
+        for item in target.elts:
+            leaves.extend(_store_target_leaves(item))
+        return leaves
+    return [target]
+
+
 def _imported_object_member_write(scope: _Scope) -> str | None:
     """canonical imported 对象/深层 member 的写必须 fail closed（入口 preflight）。"""
     facts = _ImportedMemberFacts(scope.tree, scope.imports, _builtin_identity(scope))
@@ -10367,14 +10792,14 @@ def _imported_object_member_write(scope: _Scope) -> str | None:
     def _target_violation(
         target: ast.expr, node: ast.AST, value: ast.expr | None
     ) -> str | None:
-        items = target.elts if isinstance(target, (ast.Tuple, ast.List)) else [target]
-        for item in items:
-            if isinstance(item, ast.Starred):
-                item = item.value
+        for item in _store_target_leaves(target):
             if isinstance(item, ast.Attribute):
                 found = _receiver_violation(item.value, node)
                 if found is not None:
                     return f"imported object member {item.attr!r} is written: {found}"
+                write_found = scoped_facts.write_target_violation(item, node)
+                if write_found is not None:
+                    return f"unproven writable field target: {write_found}"
             elif isinstance(item, ast.Subscript):
                 if facts.resolve(item.value) == "env":
                     if not _env_scalar_write(value, item.slice):
@@ -10386,6 +10811,9 @@ def _imported_object_member_write(scope: _Scope) -> str | None:
                 found = _receiver_violation(item.value, node, slot=True)
                 if found is not None:
                     return f"imported object entry is written: {found}"
+                write_found = scoped_facts.write_target_violation(item, node)
+                if write_found is not None:
+                    return f"unproven writable field target: {write_found}"
         return None
 
     def _call_violation(call: ast.Call) -> str | None:
@@ -10396,6 +10824,21 @@ def _imported_object_member_write(scope: _Scope) -> str | None:
             found = _receiver_violation(call.args[0], call, attribute_write=True)
             if found is not None:
                 return f"imported identity is rewritten via {func.id}(): {found}"
+            attr_name: str | None = None
+            if (
+                len(call.args) >= 2
+                and isinstance(call.args[1], ast.Constant)
+                and isinstance(call.args[1].value, str)
+            ):
+                attr_name = call.args[1].value
+            write_found = scoped_facts.attribute_write_violation(
+                call.args[0], attr_name, call
+            )
+            if write_found is not None:
+                return (
+                    f"reflective field write target has no proven writable "
+                    f"source: {write_found}"
+                )
             return None
         if isinstance(func, ast.Attribute) and func.attr in _IMPORTED_MEMBER_MUTATORS:
             category = facts.resolve(func.value)
@@ -10425,8 +10868,16 @@ def _imported_object_member_write(scope: _Scope) -> str | None:
             targets, value = [node.target], node.value
         elif isinstance(node, ast.Delete):
             targets, value = list(node.targets), None
-        elif isinstance(node, ast.For):
+        elif isinstance(node, (ast.For, ast.AsyncFor)):
             targets, value = [node.target], None
+        elif isinstance(node, (ast.With, ast.AsyncWith)):
+            for item in node.items:
+                if item.optional_vars is None:
+                    continue
+                violation = _target_violation(item.optional_vars, node, None)
+                if violation is not None:
+                    return violation
+            continue
         elif isinstance(
             node, (ast.ListComp, ast.SetComp, ast.DictComp, ast.GeneratorExp)
         ):
@@ -10495,6 +10946,13 @@ class _LocalObjectFacts:
         self._pure_record_cache: dict[int, bool] = {}
         self._pctx: _ProvenanceContext | None = None
         self._comp_target_auth_active: set[int] = set()
+        self._inventory_scope_ids: dict[object, str] = {}
+        self._unproven_binding_cache: dict[tuple[object, str], bool] = {}
+        self._descriptor_fields_cache: dict[int, set[str]] = {}
+        self._descriptor_protocol_cache: dict[int, bool] = {}
+        self._class_nodes_by_name: dict[str, list[ast.ClassDef]] = {}
+        for item in self._classes_by_id.values():
+            self._class_nodes_by_name.setdefault(item.name, []).append(item)
         self._build()
 
     def _own_scope_nodes(self, root: ast.AST):
@@ -10565,6 +11023,112 @@ class _LocalObjectFacts:
             elif isinstance(node, ast.NamedExpr):
                 names |= self._binding_names(node.target)
         return names
+
+    def _for_iter_plain(self, node: ast.For | ast.AsyncFor) -> bool:
+        """for 迭代器是否已证 plain data（literal/canonical 只读纯构造器）。"""
+        iterable = node.iter
+        if isinstance(iterable, (ast.List, ast.Tuple, ast.Set)):
+            return all(
+                not isinstance(item, ast.Starred) and self._plain(item, None)
+                for item in iterable.elts
+            )
+        if isinstance(iterable, ast.Dict):
+            return all(
+                value is not None and self._plain(value, None)
+                for value in iterable.values
+            )
+        if isinstance(iterable, ast.Name):
+            return self._plain(iterable, None)
+        if isinstance(iterable, ast.Call):
+            func = iterable.func
+            if isinstance(func, ast.Name) and func.id in _PURE_BUILTIN_CALLS:
+                if self._shadowed_in_lexical_scope(func.id, iterable):
+                    return False
+                return all(self._plain(a, None) for a in iterable.args) and all(
+                    keyword.arg is not None
+                    and self._plain(keyword.value, None)
+                    for keyword in iterable.keywords
+                )
+        return False
+
+    @staticmethod
+    def _literal_for_sources(
+        node: ast.For | ast.AsyncFor,
+    ) -> list[tuple[str, ast.expr]]:
+        """literal 容器的 for target 值 source（仅递归 Name 解包；其余不扩权）。"""
+        iterable = node.iter
+        if isinstance(iterable, (ast.List, ast.Tuple, ast.Set)):
+            items = list(iterable.elts)
+        elif isinstance(iterable, ast.Dict):
+            items = [value for value in iterable.values if value is not None]
+        else:
+            return []
+        if not items or any(isinstance(item, ast.Starred) for item in items):
+            return []
+        pairs: list[tuple[str, ast.expr]] = []
+
+        def unpack(target: ast.expr, source: ast.expr) -> None:
+            if isinstance(target, ast.Name):
+                pairs.append((target.id, source))
+                return
+            if isinstance(target, ast.Starred):
+                return
+            if (
+                isinstance(target, (ast.Tuple, ast.List))
+                and isinstance(source, (ast.Tuple, ast.List))
+                and len(target.elts) == len(source.elts)
+                and not any(isinstance(item, ast.Starred) for item in target.elts)
+                and not any(isinstance(item, ast.Starred) for item in source.elts)
+            ):
+                for item_target, item_source in zip(
+                    target.elts, source.elts, strict=True
+                ):
+                    unpack(item_target, item_source)
+
+        for item in items:
+            unpack(node.target, item)
+        return pairs
+
+    @staticmethod
+    def _binding_event_unproven(event) -> bool:
+        """单个 BindingInventory 事件是否让当前 binding 不可证为 plain。"""
+        kind = event.kind
+        if not event.value_binding:
+            return kind == "delete"
+        if kind in ("assign", "ann_assign", "walrus", "aug_assign"):
+            return False
+        if kind in ("for", "async_for"):
+            node = event.node
+            if not isinstance(node, (ast.For, ast.AsyncFor)):
+                return True
+            # for 是否 plain 由调用方按当前 scope 的 plain 证据再判；这里先带出节点。
+            return True
+        return True
+
+    def _scope_binding_unproven(self, key: object, name: str) -> bool:
+        """该 lexical scope 对 name 的当前 binding 是否不可证（for/with/except/
+        comprehension/match/param/delete 等真实重绑，旧 Assign 的 plain 值不能继续
+        冒充当前 plain 绑定）。for 的 literal/canonical 只读数据迭代器保留 plain。"""
+        cache_key = (key, name)
+        cached = self._unproven_binding_cache.get(cache_key)
+        if cached is not None:
+            return cached
+        result = False
+        scope_id = self._inventory_scope_ids.get(key)
+        if scope_id is not None:
+            events = self.scope.inventory.bindings(name, scope_id)
+            if events:
+                result = any(
+                    (
+                        not self._for_iter_plain(event.node)
+                        if event.kind in ("for", "async_for")
+                        and isinstance(event.node, (ast.For, ast.AsyncFor))
+                        else self._binding_event_unproven(event)
+                    )
+                    for event in events
+                )
+        self._unproven_binding_cache[cache_key] = result
+        return result
 
     def _nearest_local_scope(self, scope_key: object, name: str) -> object | None:
         key: object | None = self._parent_scope.get(scope_key)
@@ -10819,6 +11383,27 @@ class _LocalObjectFacts:
                 root = path.split(".", 1)[0].split("[", 1)[0]
                 self.bindings.setdefault(
                     (self._binding_scope_key(node, root), path), []
+                ).append(source)
+        for item in self.scope.inventory.scopes():
+            scope_node = item.node
+            if isinstance(scope_node, ast.Module):
+                scope_key: object = ("m", 0)
+            elif isinstance(scope_node, (ast.FunctionDef, ast.AsyncFunctionDef)):
+                scope_key = ("f", id(scope_node))
+            elif isinstance(scope_node, ast.ClassDef):
+                scope_key = ("c", id(scope_node))
+            else:
+                continue
+            self._inventory_scope_ids[scope_key] = item.scope_id
+        # 可证 literal/canonical 只读数据迭代器产生的 for target Name binding：值 source
+        # 进入 bindings，使 plain data 循环变量仍可作 receiver；未知 iterable 不进入，
+        # 由 _scope_binding_unproven 把当前 binding 判为 unknown，旧 Assign 不再掩盖。
+        for node in ast.walk(tree):
+            if not isinstance(node, (ast.For, ast.AsyncFor)):
+                continue
+            for name, source in self._literal_for_sources(node):
+                self.bindings.setdefault(
+                    (self._binding_scope_key(node, name), name), []
                 ).append(source)
         defined_functions = {
             (self._scope_key(node), node.name)
@@ -11520,6 +12105,8 @@ class _LocalObjectFacts:
                         return None
                     key = target
                     continue
+                if self._scope_binding_unproven(key, name):
+                    return None
                 values = self.bindings.get((key, name))
                 if values is not None:
                     return values
@@ -11528,6 +12115,8 @@ class _LocalObjectFacts:
                 key = self._parent_scope.get(key)
                 continue
             if kind == "c":
+                if self._scope_binding_unproven(key, name):
+                    return None
                 values = self.bindings.get((key, name))
                 if values is not None:
                     return values
@@ -11536,6 +12125,8 @@ class _LocalObjectFacts:
                 key = self._parent_scope.get(key)
                 continue
             if kind == "m":
+                if self._scope_binding_unproven(key, name):
+                    return None
                 return self.bindings.get((key, name))
             return None
         return None
@@ -13427,6 +14018,188 @@ class _LocalObjectFacts:
             self._pctx.comp_target_facts = self
         return self._pctx
 
+    def _class_descriptor_protocol(
+        self, klass: ast.ClassDef, seen: set[int] | None = None
+    ) -> bool:
+        """类实例作为别的 class 字段值时，写该字段是否会触发 data descriptor
+        __set__/__delete__（任意用户代码）。未知 base/metaclass/decorator 一律按
+        可能安装 descriptor 协议处理；pure record 由调用方先证明后放行。"""
+        cached = self._descriptor_protocol_cache.get(id(klass))
+        if cached is not None:
+            return cached
+        if seen is None:
+            seen = set()
+        if id(klass) in seen:
+            return True
+        seen = seen | {id(klass)}
+        result = bool(klass.keywords or klass.decorator_list)
+        if not result:
+            for member in klass.body:
+                if (
+                    isinstance(member, (ast.FunctionDef, ast.AsyncFunctionDef))
+                    and member.name in {"__set__", "__delete__"}
+                ) or (
+                    isinstance(member, ast.Assign)
+                    and any(
+                        isinstance(target, ast.Name)
+                        and target.id in {"__set__", "__delete__"}
+                        for target in member.targets
+                    )
+                ):
+                    result = True
+                    break
+        if not result:
+            for base in klass.bases:
+                base_nodes = (
+                    self._class_nodes_by_name.get(base.id, ())
+                    if isinstance(base, ast.Name)
+                    else ()
+                )
+                if len(base_nodes) != 1:
+                    result = True
+                    break
+                if self._class_descriptor_protocol(base_nodes[0], seen):
+                    result = True
+                    break
+        self._descriptor_protocol_cache[id(klass)] = result
+        return result
+
+    def _field_write_safe(
+        self, value: ast.expr | None, owner_klass: ast.ClassDef
+    ) -> bool:
+        """class body 字段值是否可证非 data descriptor/property setter：只有已证
+        plain 数据、pure record 实例或已证无 __set__/__delete__ 的本地类实例/类对象
+        才允许覆盖写入；其余（未知 descriptor/property/imported 对象）fail close。"""
+        if value is None:
+            return True
+        if _provenance_plain(value, self._plain_context()):
+            return True
+        if isinstance(value, ast.Call) and isinstance(value.func, ast.Name):
+            candidates = self._class_nodes_by_name.get(value.func.id, ())
+            if len(candidates) == 1:
+                klass = candidates[0]
+                if _pure_record_definition(
+                    klass, self.scope.inventory, self.scope.imports
+                ):
+                    return True
+                return not self._class_descriptor_protocol(klass)
+            return False
+        if isinstance(value, ast.Name):
+            candidates = self._class_nodes_by_name.get(value.id, ())
+            if len(candidates) == 1:
+                klass = candidates[0]
+                if klass.keywords or klass.bases or klass.decorator_list:
+                    return False
+                return not self._class_descriptor_protocol(klass)
+            return False
+        return False
+
+    def _field_write_blocked(self, raw: int, attr: str) -> str | None:
+        """对象/类 receiver 写 attr 前需要的真实可写字段来源检查。"""
+        klass = self._classes_by_id.get(raw)
+        if klass is None:
+            return "receiver class is unresolved"
+        if attr.startswith("__") and attr.endswith("__"):
+            return f"dunder attribute {attr!r} is not a plain writable field"
+        # 只阻止写入「类体里被装饰的方法/property」本身；_decorated_fields 还包含
+        # property getter 内赋值的普通实例字段（如 self._sqlite），那些是普通字段写，
+        # 不能因读侧按 unknown 处理就一并禁止写入（Reader sqlite 等保持 proven）。
+        if any(
+            isinstance(member, (ast.FunctionDef, ast.AsyncFunctionDef))
+            and member.name == attr
+            and bool(self._decorators(member) - {"classmethod", "staticmethod"})
+            for member in klass.body
+        ):
+            return f"attribute {attr!r} is a decorated method/property/descriptor"
+        if attr in self._dynamic_fields or raw in self._dynamic_object_classes:
+            return f"attribute {attr!r} has dynamic namespace write provenance"
+        entries: list[ast.expr] = []
+        for member in klass.body:
+            if isinstance(member, ast.Assign):
+                for target in member.targets:
+                    if isinstance(target, ast.Name) and target.id == attr:
+                        entries.append(member.value)
+            elif (
+                isinstance(member, ast.AnnAssign)
+                and isinstance(member.target, ast.Name)
+                and member.target.id == attr
+                and member.value is not None
+            ):
+                entries.append(member.value)
+        for value in entries:
+            if not self._field_write_safe(value, klass):
+                return (
+                    f"attribute {attr!r} has non-plain/descriptor/unknown field "
+                    "source; writing it may run descriptor/property side effects"
+                )
+        return None
+
+    def write_target_violation(
+        self, target: ast.expr, node: ast.AST
+    ) -> str | None:
+        """Attribute/Subscript store target 的 descriptor/可写字段来源检查。
+
+        只约束 object/class receiver 的写入：class body 字段是 data descriptor/
+        property/未知对象时写入会执行用户代码，必须 bounded Unsupported；ordinary
+        plain 字段、undeclared instance 字段和 plain/container 下标写保持授权。"""
+        if not isinstance(target, (ast.Attribute, ast.Subscript)):
+            return None
+        receiver = target.value
+        category = self.category_of(receiver, node)
+        if not (
+            isinstance(category, str)
+            and category.startswith(("object:", "class:"))
+        ):
+            return None
+        raw = self._class_raw(category)
+        if raw is None:
+            return f"{ast.unparse(target)} (receiver class is unresolved)"
+        if isinstance(target, ast.Attribute):
+            blocked = self._field_write_blocked(raw, target.attr)
+            if blocked is not None:
+                return f"{ast.unparse(target)} ({blocked})"
+            return None
+        return (
+            f"{ast.unparse(target)} (subscript write on object/class receiver may run "
+            "custom __setitem__/__delitem__; must stay Unsupported)"
+        )
+
+    def attribute_write_violation(
+        self, receiver: ast.expr, attr: str | None, node: ast.AST
+    ) -> str | None:
+        """reflective setattr/delattr 的字段来源检查（literal name 才可审）。"""
+        category = self.category_of(receiver, node)
+        if not (
+            isinstance(category, str)
+            and category.startswith(("object:", "class:"))
+        ):
+            return None
+        if attr is None:
+            return (
+                "reflective attribute write with non-literal name: "
+                f"{ast.unparse(receiver)}"
+            )
+        raw = self._class_raw(category)
+        if raw is None:
+            return f"{ast.unparse(receiver)}.{attr} (receiver class is unresolved)"
+        blocked = self._field_write_blocked(raw, attr)
+        if blocked is not None:
+            return f"{ast.unparse(receiver)}.{attr} ({blocked})"
+        return None
+
+    def _object_write_authorized(
+        self, target: ast.expr, category: str
+    ) -> bool:
+        raw = self._class_raw(category)
+        if raw is None:
+            return False
+        klass = self._classes_by_id.get(raw)
+        if klass is None or not self._nominal(klass):
+            return False
+        if isinstance(target, ast.Attribute):
+            return self._field_write_blocked(raw, target.attr) is None
+        return False
+
     def comp_target_receiver_authorized(
         self, target: ast.expr, node: ast.AST
     ) -> bool:
@@ -13451,7 +14224,11 @@ class _LocalObjectFacts:
             if self._mutator_receiver_data(receiver, node):
                 return True
             category = self.category_of(receiver, node)
-            return category is not None and not self.flagged(category)
+            if category is None or self.flagged(category):
+                return False
+            if category.startswith(("object:", "class:")):
+                return self._object_write_authorized(target, category)
+            return True
         finally:
             self._comp_target_auth_active.discard(marker)
 
@@ -13525,6 +14302,8 @@ class _LocalObjectFacts:
                         return None
                     key = target
                     continue
+                if self._scope_binding_unproven(key, root):
+                    return None
                 found = self._binding_in(key, path, env, depth)
                 if found is not None:
                     return found
@@ -13533,6 +14312,8 @@ class _LocalObjectFacts:
                 key = self._parent_scope.get(key)
                 continue
             if kind == "c":
+                if self._scope_binding_unproven(key, root):
+                    return None
                 found = self._binding_in(key, path, env, depth)
                 if found is not None:
                     return found
@@ -13541,6 +14322,8 @@ class _LocalObjectFacts:
                 key = self._parent_scope.get(key)
                 continue
             if kind == "m":
+                if self._scope_binding_unproven(key, root):
+                    return None
                 return self._binding_in(key, path, env, depth)
             return None
         return None

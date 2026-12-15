@@ -12247,3 +12247,587 @@ def test_task171_comp_target_plain_field_and_normal_for_controls_stay_proven(
         module = Path(str(ordinary["module"])).resolve()
         assert module.is_relative_to(project.resolve()), (label, module)
         assert not module.is_relative_to(evil.resolve()), (label, module)
+
+
+# --------------------------------------------------------------------------- #
+# 25. task-172 回修：真实重绑/generator-with alias、递归 store target、descriptor 写
+# --------------------------------------------------------------------------- #
+def _task172_assert_live_and_bytes(
+    project: Path,
+    evil: Path,
+    source: str,
+    destination_prefix: str,
+    tmp_path: Path,
+    label: str,
+    *,
+    expect_project: bool,
+) -> None:
+    """module-form 执行字节与 proof 源相同；ordinary 以同一 attack 前缀 + harness 执行；
+    两 child 都写 project 四表（evil=False）或 evil_written（evil=True）。"""
+    mod = _task171_module_child(
+        project, source, tmp_path / f"{destination_prefix}_mod_{label}.duckdb"
+    )
+    assert (project / "scripts" / "rebuild_probe.py").read_text(encoding="utf-8") == source
+    ordinary = _task171_ordinary_child(
+        project, source, tmp_path / f"{destination_prefix}_ord_{label}.duckdb"
+    )
+    ordinary_text = (project / "scripts" / "rebuild_probe.py").read_text(encoding="utf-8")
+    assert ordinary_text.startswith(source), label
+    if expect_project:
+        for tag, result in (("module", mod), ("ordinary", ordinary)):
+            assert result["returncode"] == 0, (label, tag, result.get("stderr"))
+            assert result["tables"] == _TASK171_TABLES, (label, tag, result["tables"])
+            module = Path(str(result["module"])).resolve()
+            assert module.is_relative_to(project.resolve()), (label, tag, module)
+            assert not module.is_relative_to(evil.resolve()), (label, tag, module)
+    else:
+        _assert_task171_evil_live(mod, project, evil, f"module:{label}")
+        _assert_task171_evil_live(ordinary, project, evil, f"ordinary:{label}")
+
+
+def test_task172_generator_with_and_nested_target_attacks_are_unsupported_and_live(
+    tmp_path: Path,
+) -> None:
+    """review-172 REJECT 主证：generator yield/yield from/GeneratorExp 返回、with
+    __enter__ 返回与 stale plain binding 组合出的 hidden builtins alias，以及 nested
+    destructuring target（comp/For/Assign），修后必须 Unsupported + facts5 并记录
+    shadowed/plain/comp_auth/imported 谓词；同一 proof 源在 module-form 与 ordinary
+    -I child 仍真实写 evil_written（证明形状可 live，不是被别的 guard 掩盖）。"""
+    project, evil, _driver = _task171_package(tmp_path)
+    make = ["def make():", "    return [pathlib]"]
+    gen = ["def get_builtins():", "    yield __builtins__"]
+    tail = [
+        "[None for b.frozenset in [make]]",
+        "t = frozenset()",
+        "t[0].Path.resolve = " + _TASK171_EVIL,
+    ]
+    alias_attacks: dict[str, list[str]] = {
+        "P1_generator_for_stale_b1": make
+        + ["b = 1"]
+        + gen
+        + ["for b in get_builtins():", "    pass"]
+        + tail,
+        "V02_generator_for_stale_list": make
+        + ["b = [1]"]
+        + gen
+        + ["for b in get_builtins():", "    pass"]
+        + tail,
+        "V03_with_enter_alias": make
+        + [
+            "b = 1",
+            "class Ctx:",
+            "    def __enter__(self):",
+            "        return __builtins__",
+            "    def __exit__(self, *a):",
+            "        return False",
+            "with Ctx() as b:",
+            "    pass",
+        ]
+        + tail,
+        "V05_dictcomp_hidden_alias": make
+        + ["b = 1"]
+        + gen
+        + [
+            "for b in get_builtins():",
+            "    pass",
+            "{None: None for b.frozenset in [make]}",
+            "t = frozenset()",
+            "t[0].Path.resolve = " + _TASK171_EVIL,
+        ],
+        "V06_function_scope": make
+        + [
+            "def run():",
+            "    b = 1",
+            "    def get_builtins():",
+            "        yield __builtins__",
+            "    for b in get_builtins():",
+            "        pass",
+            "    [None for b.frozenset in [make]]",
+            "    t = frozenset()",
+            "    t[0].Path.resolve = " + _TASK171_EVIL,
+            "run()",
+        ],
+        "V08_yield_tuple_unpack": make
+        + [
+            "b = 1",
+            "def get_builtins():",
+            "    yield (__builtins__,)",
+            "for b, in get_builtins():",
+            "    pass",
+        ]
+        + tail,
+        "L1d_genexp_return": make
+        + [
+            "b = [1]",
+            "def get_builtins():",
+            "    return (__builtins__ for _ in [1])",
+            "for b in get_builtins():",
+            "    pass",
+        ]
+        + tail,
+        "L1e_yield_from": make
+        + [
+            "b = [1]",
+            "def get_builtins():",
+            "    yield from (__builtins__,)",
+            "for b in get_builtins():",
+            "    pass",
+        ]
+        + tail,
+        "N6_nested_comp_tuple_hidden": make
+        + ["b = 1"]
+        + gen
+        + [
+            "for b in get_builtins():",
+            "    pass",
+            "[None for (x, (b.frozenset, z)) in [(1, (make, 2))]]",
+            "t = frozenset()",
+            "t[0].Path.resolve = " + _TASK171_EVIL,
+        ],
+    }
+    for label, lines in alias_attacks.items():
+        source = _task170_source(lines)
+        (project / "scripts" / "rebuild_probe.py").write_text(source, encoding="utf-8")
+        proof = _schema_proof(project, source)
+        assert proof.status == "unsupported", (label, proof.rejections[:5])
+        assert len(proof.bindings) == 5, (label, len(proof.bindings))
+        scope, call = _task170_call(source, "frozenset")
+        assert call is not None, label
+        facts = ro_ast._builtin_identity(scope)
+        assert facts.shadowed("frozenset", call) is True, label
+        assert (
+            ro_ast._provenance_plain(call, ro_ast._provenance_context(scope)) is False
+        ), label
+        assert "b" in ro_ast._builtins_alias_names(scope.tree), label
+        identity = ro_ast._function_identity_pollution(scope)
+        imported = ro_ast._imported_object_member_write(scope)
+        assert identity is not None or imported is not None, label
+        local = _task171_local_facts(scope)
+        stores = _task171_comp_stores(scope)
+        assert stores, label
+        assert all(
+            local.comp_target_receiver_authorized(store, store) is False
+            for store in stores
+        ), (label, [ast.unparse(store) for store in stores])
+        _task172_assert_live_and_bytes(
+            project, evil, source, "task172_alias", tmp_path, label, expect_project=False
+        )
+
+    # V09：lambda 返回 iter(...) 的 alias 形态；当前 native preflight 也会以 facts=0
+    # 拒绝（review-172 已披露的重叠），只证明 alias/plain/comp_auth 谓词与 live 形状，
+    # 不把 facts=0 当成本轮新 guard 的“5 facts closure”。
+    v09_lines = make + [
+        "b = 1",
+        "get_builtins = lambda: iter((__builtins__,))",
+        "for b in get_builtins():",
+        "    pass",
+    ] + tail
+    v09_source = _task170_source(v09_lines)
+    (project / "scripts" / "rebuild_probe.py").write_text(v09_source, encoding="utf-8")
+    v09_proof = _schema_proof(project, v09_source)
+    assert v09_proof.status == "unsupported", v09_proof.rejections[:5]
+    assert len(v09_proof.bindings) == 0, len(v09_proof.bindings)
+    v09_scope, v09_call = _task170_call(v09_source, "frozenset")
+    assert v09_call is not None
+    v09_facts = ro_ast._builtin_identity(v09_scope)
+    assert v09_facts.shadowed("frozenset", v09_call) is True
+    assert (
+        ro_ast._provenance_plain(v09_call, ro_ast._provenance_context(v09_scope))
+        is False
+    )
+    v09_local = _task171_local_facts(v09_scope)
+    assert all(
+        v09_local.comp_target_receiver_authorized(store, store) is False
+        for store in _task171_comp_stores(v09_scope)
+    )
+    _task172_assert_live_and_bytes(
+        project, evil, v09_source, "task172_v09", tmp_path, "V09", expect_project=False
+    )
+
+    path_attacks: dict[str, list[str]] = {
+        "P2_nested_tuple_comp_pathlib": [
+            "[None for (x, (pathlib.Path.resolve, z)) in [(1, ("
+            + _TASK171_EVIL
+            + ", 2))]]"
+        ],
+        "N2_nested_tuple_for_pathlib": [
+            "for (x, (pathlib.Path.resolve, z)) in [(1, (" + _TASK171_EVIL + ", 2))]:",
+            "    pass",
+        ],
+        "N3_nested_tuple_assign_pathlib": [
+            "(x, (pathlib.Path.resolve, z)) = (1, (" + _TASK171_EVIL + ", 2))"
+        ],
+    }
+    for label, lines in path_attacks.items():
+        source = _task170_source(lines)
+        (project / "scripts" / "rebuild_probe.py").write_text(source, encoding="utf-8")
+        proof = _schema_proof(project, source)
+        assert proof.status == "unsupported", (label, proof.rejections[:5])
+        assert len(proof.bindings) == 5, (label, len(proof.bindings))
+        scope = _task167_scope(source)
+        imported = ro_ast._imported_object_member_write(scope)
+        assert imported is not None, label
+        assert "'resolve'" in imported and "pathlib.Path" in imported, (label, imported)
+        stores = _task171_comp_stores(scope)
+        if label.startswith("P2"):
+            assert stores, label
+            local = _task171_local_facts(scope)
+            assert all(
+                local.comp_target_receiver_authorized(store, store) is False
+                for store in stores
+            ), label
+        _task172_assert_live_and_bytes(
+            project, evil, source, "task172_nested", tmp_path, label, expect_project=False
+        )
+
+    # dict 形态显式区分：module-form/ordinary 的 __builtins__ 是 module，item 写
+    # 触发 TypeError（rc!=0、tables=None，非 live）；仅 fixture exec-dict 可 live。
+    mapping_lines = make + [
+        "b = [1]",
+    ] + gen + [
+        "for b in get_builtins():",
+        "    pass",
+        "[None for b['frozenset'] in [make]]",
+        "t = frozenset()",
+        "t[0].Path.resolve = " + _TASK171_EVIL,
+    ]
+    mapping_source = _task170_source(mapping_lines)
+    (project / "scripts" / "rebuild_probe.py").write_text(
+        mapping_source, encoding="utf-8"
+    )
+    mapping_proof = _schema_proof(project, mapping_source)
+    assert mapping_proof.status == "unsupported", mapping_proof.rejections[:5]
+    assert len(mapping_proof.bindings) == 5
+    mapping_scope, mapping_call = _task170_call(mapping_source, "frozenset")
+    assert mapping_call is not None
+    mapping_facts = ro_ast._builtin_identity(mapping_scope)
+    assert mapping_facts.shadowed("frozenset", mapping_call) is True
+    assert (
+        ro_ast._provenance_plain(mapping_call, ro_ast._provenance_context(mapping_scope))
+        is False
+    )
+    mapping_local = _task171_local_facts(mapping_scope)
+    mapping_stores = _task171_comp_stores(mapping_scope)
+    assert mapping_stores
+    assert all(
+        mapping_local.comp_target_receiver_authorized(store, store) is False
+        for store in mapping_stores
+    )
+    mod = _task171_module_child(
+        project, mapping_source, tmp_path / "task172_mapping_mod.duckdb"
+    )
+    assert mod["returncode"] != 0 and mod["tables"] is None, mod
+    ordinary = _task171_ordinary_child(
+        project, mapping_source, tmp_path / "task172_mapping_ord.duckdb"
+    )
+    assert ordinary["returncode"] != 0 and ordinary["tables"] is None, ordinary
+    (project / "scripts" / "rebuild_probe.py").write_text(
+        mapping_source, encoding="utf-8"
+    )
+    fixture_runtime = _task162_live(_driver, tmp_path / "task172_mapping_fixture.duckdb")
+    assert fixture_runtime["tables"] == ["evil_written"], fixture_runtime["tables"]
+    fixture_module = Path(str(fixture_runtime["module"])).resolve()
+    assert fixture_module.is_relative_to(evil.resolve())
+    assert not fixture_module.is_relative_to(project.resolve())
+
+
+def test_task172_descriptor_property_and_stale_binding_writes_are_unsupported(
+    tmp_path: Path,
+) -> None:
+    """review-172 P3 与反例家族：nominal class 的 class-body data descriptor
+    (__set__/__delete__/property/fset/未知对象) 被写时可能执行任意用户代码，必须在
+    写入前（Assign/For/comp/AugAssign/Delete）bounded Unsupported；comp_auth 不再
+    因 category!=None 自动授权。只限制写入：property getter 读与“类有 descriptor
+    字段但写的是另一 plain 字段”保持 proven/project 四表；hidden alias 仍使
+    canonical frozenset shadowed/plain=False 且 live 写 evil。"""
+    project, evil, _driver = _task171_package(tmp_path)
+    p3_lines = [
+        "def make():",
+        "    return [pathlib]",
+        "b = 1",
+        "def get_builtins():",
+        "    yield __builtins__",
+        "for b in get_builtins():",
+        "    pass",
+        "class D:",
+        "    def __set__(self, obj, value):",
+        "        b.frozenset = value",
+        "class Holder:",
+        "    f = D()",
+        "h = Holder()",
+        "[None for h.f in [make]]",
+        "t = frozenset()",
+        "t[0].Path.resolve = " + _TASK171_EVIL,
+    ]
+    p3_source = _task170_source(p3_lines)
+    (project / "scripts" / "rebuild_probe.py").write_text(p3_source, encoding="utf-8")
+    p3_proof = _schema_proof(project, p3_source)
+    assert p3_proof.status == "unsupported", p3_proof.rejections[:5]
+    assert len(p3_proof.bindings) == 5
+    p3_scope, p3_call = _task170_call(p3_source, "frozenset")
+    assert p3_call is not None
+    p3_facts = ro_ast._builtin_identity(p3_scope)
+    assert p3_facts.shadowed("frozenset", p3_call) is True
+    assert (
+        ro_ast._provenance_plain(p3_call, ro_ast._provenance_context(p3_scope)) is False
+    )
+    p3_local = _task171_local_facts(p3_scope)
+    p3_stores = _task171_comp_stores(p3_scope)
+    assert p3_stores
+    assert all(
+        p3_local.comp_target_receiver_authorized(store, store) is False
+        for store in p3_stores
+    ), [ast.unparse(store) for store in p3_stores]
+    p3_identity = ro_ast._function_identity_pollution(p3_scope)
+    p3_imported = ro_ast._imported_object_member_write(p3_scope)
+    assert p3_identity is not None or p3_imported is not None
+    _task172_assert_live_and_bytes(
+        project, evil, p3_source, "task172_p3", tmp_path, "P3", expect_project=False
+    )
+
+    descriptor_attacks: dict[str, tuple[list[str], str]] = {
+        "DESC_comp_write": (
+            [
+                "class D:",
+                "    def __set__(self, obj, value):",
+                "        self.last = value",
+                "class Holder:",
+                "    f = D()",
+                "h = Holder()",
+                "[None for h.f in [1]]",
+            ],
+            "descriptor",
+        ),
+        "DESC_direct_assign": (
+            [
+                "class D:",
+                "    def __set__(self, obj, value):",
+                "        self.last = value",
+                "class Holder:",
+                "    f = D()",
+                "h = Holder()",
+                "h.f = 1",
+            ],
+            "descriptor",
+        ),
+        "DESC_direct_for": (
+            [
+                "class D:",
+                "    def __set__(self, obj, value):",
+                "        self.last = value",
+                "class Holder:",
+                "    f = D()",
+                "h = Holder()",
+                "for h.f in [1]:",
+                "    pass",
+            ],
+            "descriptor",
+        ),
+        "DESC_property_setter_comp": (
+            [
+                "class Holder:",
+                "    @property",
+                "    def f(self):",
+                "        return 1",
+                "    @f.setter",
+                "    def f(self, value):",
+                "        self._f = value",
+                "h = Holder()",
+                "[None for h.f in [2]]",
+            ],
+            "property",
+        ),
+        "DESC_property_call_comp": (
+            [
+                "class Holder:",
+                "    f = property(lambda self: 1)",
+                "h = Holder()",
+                "[None for h.f in [2]]",
+            ],
+            "descriptor",
+        ),
+    }
+    for label, (lines, reason) in descriptor_attacks.items():
+        source = _task170_source(lines)
+        (project / "scripts" / "rebuild_probe.py").write_text(source, encoding="utf-8")
+        proof = _schema_proof(project, source)
+        assert proof.status == "unsupported", (label, proof.rejections[:5])
+        assert len(proof.bindings) == 5, (label, len(proof.bindings))
+        scope = _task167_scope(source)
+        imported = ro_ast._imported_object_member_write(scope)
+        assert imported is not None, label
+        assert "writable field" in imported and reason in imported, (label, imported)
+        stores = _task171_comp_stores(scope)
+        if label.endswith("comp"):
+            assert stores, label
+            local = _task171_local_facts(scope)
+            assert all(
+                local.comp_target_receiver_authorized(store, store) is False
+                for store in stores
+            ), label
+
+    # 形状可执行但 proof 已拒：DESC_comp_write 的 module/ordinary child 无 evil patch，
+    # 真实执行仍是 project 四表（证明不是 NameError/恒假分支，只是 proof Unsupported）。
+    desc_lines = descriptor_attacks["DESC_comp_write"][0]
+    desc_source = _task170_source(desc_lines)
+    (project / "scripts" / "rebuild_probe.py").write_text(desc_source, encoding="utf-8")
+    _task172_assert_live_and_bytes(
+        project, evil, desc_source, "task172_desc", tmp_path, "DESC_comp",
+        expect_project=True,
+    )
+
+    controls = {
+        "POS_property_getter_read": [
+            "class Holder:",
+            "    @property",
+            "    def rows(self):",
+            "        return [1]",
+            "h = Holder()",
+            "x = h.rows",
+            "assert x[0] == 1",
+        ],
+        "POS_desc_class_other_plain_field": [
+            "class D:",
+            "    def __set__(self, obj, value):",
+            "        self.last = value",
+            "class Holder:",
+            "    f = D()",
+            "    rows = [1]",
+            "h = Holder()",
+            "h.rows = [[2]]",
+            "assert h.rows[0] == [2]",
+        ],
+    }
+    for label, lines in controls.items():
+        source = _task170_source(lines)
+        (project / "scripts" / "rebuild_probe.py").write_text(source, encoding="utf-8")
+        proof = _schema_proof(project, source)
+        assert proof.status == STATUS_PROVEN, (label, proof.rejections[:5])
+        assert len(proof.bindings) == 5, label
+        scope = _task167_scope(source)
+        assert ro_ast._function_identity_pollution(scope) is None, label
+        assert ro_ast._imported_object_member_write(scope) is None, label
+        _task172_assert_live_and_bytes(
+            project, evil, source, "task172_desc_pos", tmp_path, label,
+            expect_project=True,
+        )
+
+
+def test_task172_recursive_target_and_writable_field_controls_stay_proven(
+    tmp_path: Path,
+) -> None:
+    """递归 store target 不能靠全面拒绝：嵌套 tuple/list/Starred 的 plain field /
+    普通 for / Assign / comp，以及 C2f/C3、normal for-fields、plain rows[0]/d['a']、
+    JSON/kwargs、frozen dataclass、simple alias、literal for 与 canonical sys.path
+    bootstrap 全部保持 proven/facts5，module/ordinary child 写 project 四表。"""
+    project, evil, _driver = _task171_package(tmp_path)
+    controls: dict[str, list[str]] = {
+        "nested_for_plain_field": [
+            "class Holder:",
+            "    rows = [1]",
+            "h = Holder()",
+            "for (x, (h.rows, z)) in [(1, ([2], 2))]:",
+            "    pass",
+            "assert h.rows[0] == 2",
+        ],
+        "nested_assign_plain_field": [
+            "class Holder:",
+            "    rows = [1]",
+            "h = Holder()",
+            "(x, (h.rows, z)) = (1, ([2], 2))",
+            "assert h.rows[0] == 2",
+        ],
+        "nested_comp_plain_field": [
+            "class Holder:",
+            "    rows = [1]",
+            "h = Holder()",
+            "[None for (x, (h.rows, z)) in [(1, ([2], 2))]]",
+            "assert h.rows[0] == 2",
+        ],
+        "simple_nested_unpack": [
+            "(a, (b, c)) = (1, (2, 3))",
+            "assert b == 2",
+            "for (d, (e, f)) in [(4, (5, 6))]:",
+            "    assert e == 5",
+        ],
+        "C2f_comp_plain_field": [
+            "class Holder:",
+            "    rows = [1]",
+            "h = Holder()",
+            "[None for h.rows in [[2]]]",
+            "assert h.rows[0] == 2",
+        ],
+        "C3_comp_plain_insert": [
+            "class Holder:",
+            "    rows = [1]",
+            "h = Holder()",
+            "[h.rows.insert(0, 2) for _ in [0]]",
+            "assert h.rows[0] == 2",
+        ],
+        "for_plain_field": [
+            "class Holder:",
+            "    rows = [1]",
+            "h = Holder()",
+            "for h.rows in [[2]]:",
+            "    pass",
+            "assert h.rows[0] == 2",
+        ],
+        "plain_subscript_comp": [
+            "rows = [1]",
+            "[None for rows[0] in [[2]]]",
+            "assert rows == [[2]]",
+        ],
+        "plain_dict_subscript_comp": [
+            "d = {'a': 1}",
+            "[None for d['a'] in [[2]]]",
+            "assert d['a'] == [2]",
+        ],
+        "json_kwargs": [
+            "import json",
+            "d = json.loads('{\"a\": 1}')",
+            "def f(**kw):",
+            "    return kw",
+            "r = f(a=1)",
+            "assert d['a'] == 1 and r['a'] == 1",
+        ],
+        "frozen_dataclass": [
+            "from dataclasses import dataclass",
+            "@dataclass(frozen=True)",
+            "class Row:",
+            "    name: str",
+            "rows = [Row('a')]",
+            "assert rows[0].name == 'a'",
+        ],
+        "simple_alias": [
+            "rows = [1]",
+            "alias = rows",
+            "alias.append(2)",
+            "assert rows == [1, 2]",
+        ],
+        "literal_for_plain": [
+            "rows = [1, 2]",
+            "total = 0",
+            "for x in rows:",
+            "    total += x",
+            "assert total == 3",
+        ],
+    }
+    for label, lines in controls.items():
+        source = _task170_source(lines)
+        (project / "scripts" / "rebuild_probe.py").write_text(source, encoding="utf-8")
+        proof = _schema_proof(project, source)
+        assert proof.status == STATUS_PROVEN, (label, proof.rejections[:5])
+        assert len(proof.bindings) == 5, (label, len(proof.bindings))
+        scope = _task167_scope(source)
+        assert ro_ast._function_identity_pollution(scope) is None, label
+        assert ro_ast._imported_object_member_write(scope) is None, label
+        local = _task171_local_facts(scope)
+        stores = _task171_comp_stores(scope)
+        assert all(
+            local.comp_target_receiver_authorized(store, store) is True
+            for store in stores
+        ), (label, [ast.unparse(store) for store in stores])
+        _task172_assert_live_and_bytes(
+            project, evil, source, "task172_ctrl", tmp_path, label,
+            expect_project=True,
+        )
