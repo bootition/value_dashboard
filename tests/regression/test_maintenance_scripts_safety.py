@@ -11,8 +11,12 @@
 from __future__ import annotations
 
 import re
+import sqlite3
+import subprocess
 import sys
 from pathlib import Path
+
+import pytest
 
 PROJECT_ROOT = Path(__file__).resolve().parents[2]
 SCRIPTS_DIR = PROJECT_ROOT / "scripts"
@@ -73,7 +77,8 @@ def test_legacy_dangerous_script_would_be_flagged_if_scanned_directly() -> None:
     findings = scan_script(LEGACY_FILE, root=SCRIPTS_DIR)
 
     assert findings, "隔离脚本里的主表 DELETE 必须能被扫描到"
-    assert all(finding.table == "income_statement" for finding in findings)
+    sql_findings = [finding for finding in findings if finding.table != "<entrypoint>"]
+    assert all(finding.table == "income_statement" for finding in sql_findings)
     assert all(finding.violation for finding in findings), (
         "import_to_db() 没有 --yes/dry_run 守卫，必须判违规"
     )
@@ -130,6 +135,8 @@ def test_verifier_exits_zero_for_guarded_and_allowlisted_deletes(tmp_path: Path)
         tmp_path / "safe.py",
         '''
 def cleanup(conn, dry_run):
+    if dry_run:
+        return
     conn.execute("DELETE FROM indicator_snapshot WHERE stock_code = ?")
 ''',
     )
@@ -168,3 +175,2577 @@ def wipe(conn):
     from scripts.verify_no_dangerous_maintenance import main as verifier_main
 
     assert verifier_main(["--root", str(tmp_path)]) == 0
+
+
+def test_sqlite_dangerous_writes_and_import_calls_are_rejected(tmp_path: Path) -> None:
+    """reports/211: a comment or a confirmation argument cannot authorize import."""
+    _write_script(
+        tmp_path / "danger.py",
+        '''
+def delete_one(conn):
+    conn.execute("DELETE FROM manual_overrides WHERE id = ?")
+
+def select_only(conn):
+    conn.execute("SELECT * FROM manual_overrides WHERE id = ?")
+
+def cleanup(conn):
+    delete_one(conn)
+
+# --yes dry_run in a comment is not an execution guard.
+cleanup(conn)
+''',
+    )
+
+    violations = [finding for finding in scan_script(tmp_path / "danger.py", root=tmp_path) if finding.violation]
+
+    assert any(finding.table == "manual_overrides" for finding in violations)
+    assert sum(finding.module_call for finding in violations) == 1
+    assert any("cleanup(conn)" in finding.sql for finding in violations)
+
+
+def test_verifier_rejects_comment_only_confirmation_end_to_end(tmp_path: Path) -> None:
+    _write_script(
+        tmp_path / "comment_does_not_authorize.py",
+        '''
+def wipe(conn):
+    # --yes dry_run confirm_destructive --execute
+    conn.execute("DELETE FROM manual_overrides")
+''',
+    )
+    verifier = SCRIPTS_DIR / "verify_no_dangerous_maintenance.py"
+    completed = subprocess.run(
+        [sys.executable, str(verifier), "--root", str(tmp_path)],
+        capture_output=True,
+        text=True,
+        timeout=30,
+        check=False,
+    )
+
+    assert completed.returncode == 1, completed.stdout + completed.stderr
+    assert "manual_overrides" in completed.stdout
+
+
+def test_verifier_accepts_sqlite_delete_only_behind_explicit_entrypoint(tmp_path: Path) -> None:
+    _write_script(
+        tmp_path / "safe.py",
+        '''
+def wipe(conn, *, confirmation):
+    if confirmation != "DELETE_PENDING_OVERRIDES":
+        raise ValueError("confirmation required")
+    conn.execute("DELETE FROM manual_overrides WHERE id = ?")
+
+if __name__ == "__main__":
+    wipe(conn, confirmation="DELETE_PENDING_OVERRIDES")
+''',
+    )
+
+    findings = scan_script(tmp_path / "safe.py", root=tmp_path)
+
+    assert len(findings) == 1
+    assert findings[0].table == "manual_overrides"
+    assert findings[0].has_where
+    assert findings[0].has_guard
+    assert not findings[0].violation
+
+
+def test_covered_sqlite_update_and_drop_also_require_real_guards(tmp_path: Path) -> None:
+    _write_script(
+        tmp_path / "writes.py",
+        '''
+def write_metadata(conn):
+    # --yes in a comment must not be treated as a guard.
+    conn.execute("UPDATE manual_overrides SET status = 'published'")
+    conn.execute("DROP TABLE manual_overrides")
+''',
+    )
+
+    findings = scan_script(tmp_path / "writes.py", root=tmp_path)
+
+    assert len(findings) == 2
+    assert all(finding.table == "manual_overrides" for finding in findings)
+    assert all(not finding.has_guard and finding.violation for finding in findings)
+
+
+def test_guard_must_control_delete_not_just_name_docstring_or_sql_comment(tmp_path: Path) -> None:
+    for index, body in enumerate([
+        'def wipe(conn, execute=False):\n    conn.execute("DELETE FROM manual_overrides WHERE id=?")',
+        'def wipe(conn, dry_run=False):\n    # --yes\n    conn.execute("DELETE FROM manual_overrides; -- WHERE id=1")\n    if dry_run:\n        return',
+        'def wipe(conn):\n    """--execute"""\n    conn.execute("DELETE FROM manual_overrides")',
+    ]):
+        _write_script(tmp_path / f"bad_{index}.py", body)
+    from scripts.verify_no_dangerous_maintenance import main as verifier_main
+
+    assert verifier_main(["--root", str(tmp_path)]) == 1
+
+
+def test_main_still_scans_sql_and_reverse_condition_cannot_hide_factory(tmp_path: Path) -> None:
+    _write_script(
+        tmp_path / "entry.py",
+        '''
+from app.core.storage.sqlite_store import SQLiteStore as Store
+if __name__ != "__main__":
+    Store()
+if __name__ == "__main__":
+    conn.executescript("DELETE FROM manual_overrides")
+''',
+    )
+    from scripts.verify_no_dangerous_maintenance import main as verifier_main
+
+    findings = scan_script(tmp_path / "entry.py", root=tmp_path)
+    assert any(finding.table == "manual_overrides" and finding.violation for finding in findings)
+    assert any(finding.sql == "Store()" and finding.violation for finding in findings)
+    assert verifier_main(["--root", str(tmp_path)]) == 1
+
+
+def test_nested_main_call_and_executescript_alias_are_not_exempt(tmp_path: Path) -> None:
+    _write_script(
+        tmp_path / "nested.py",
+        '''
+def wipe(conn):
+    conn.executescript("DELETE FROM manual_overrides; -- WHERE id=1")
+def launch(conn):
+    wipe(conn)
+if __name__ == "__main__":
+    launch(conn)
+''',
+    )
+    from scripts.verify_no_dangerous_maintenance import main as verifier_main
+
+    findings = scan_script(tmp_path / "nested.py", root=tmp_path)
+    assert any(finding.sql == "launch(conn)" and finding.violation for finding in findings)
+    assert verifier_main(["--root", str(tmp_path)]) == 1
+
+
+def test_safe_conditional_write_and_main_guard_are_retained(tmp_path: Path) -> None:
+    _write_script(
+        tmp_path / "safe.py",
+        '''
+def dry_only(conn, dry_run):
+    if dry_run:
+        return
+    from app.core.storage.update_lock import exclusive_update as lock
+    with lock(conn.db_path):
+        conn.execute("UPDATE manual_overrides SET status='published' WHERE id=?")
+
+if __name__ == "__main__":
+    dry_only(conn, dry_run=False)
+''',
+    )
+    from scripts.verify_no_dangerous_maintenance import main as verifier_main
+
+    assert verifier_main(["--root", str(tmp_path)]) == 0
+
+
+def test_quoted_and_schema_qualified_deletes_execute_and_are_flagged(tmp_path: Path) -> None:
+    statements = (
+        'DELETE FROM "manual_overrides"',
+        "DELETE FROM main.manual_overrides",
+        "DELETE FROM [main].[manual_overrides]",
+        "DELETE FROM `main`.`manual_overrides`",
+    )
+    for index, statement in enumerate(statements):
+        with sqlite3.connect(":memory:") as connection:
+            connection.execute("CREATE TABLE manual_overrides (id INTEGER PRIMARY KEY)")
+            connection.execute("INSERT INTO manual_overrides VALUES (1)")
+            connection.execute(statement)
+            remaining = connection.execute("SELECT COUNT(*) FROM manual_overrides").fetchone()[0]
+        assert remaining == 0, f"SQLite must accept this attack fixture: {statement}"
+        _write_script(
+            tmp_path / f"quoted_{index}.py",
+            f"def wipe(conn):\n    conn.execute({statement!r})",
+        )
+
+    findings = [
+        finding
+        for index in range(len(statements))
+        for finding in scan_script(tmp_path / f"quoted_{index}.py", root=tmp_path)
+    ]
+
+    assert len(findings) == len(statements)
+    assert all(finding.table == "manual_overrides" for finding in findings)
+    assert all(finding.violation for finding in findings)
+
+
+def test_sql_parser_ignores_string_examples_and_comments(tmp_path: Path) -> None:
+    _write_script(
+        tmp_path / "read_only.py",
+        '''
+def examples(conn):
+    conn.execute("SELECT 'DELETE FROM manual_overrides' AS example")
+    conn.execute('SELECT "DROP TABLE manual_overrides" AS example')
+    conn.execute(
+        "SELECT * FROM manual_overrides WHERE id = 1 "
+        "/* DELETE FROM watchlist; */ -- UPDATE screening_rules SET id = 2\\n"
+    )
+# conn.execute("DELETE FROM stock_blacklist")
+''',
+    )
+
+    assert scan_script(tmp_path / "read_only.py", root=tmp_path) == []
+
+
+def test_literal_assignment_concatenation_and_unknown_target_fail_closed(
+    tmp_path: Path,
+) -> None:
+    _write_script(
+        tmp_path / "dynamic.py",
+        '''
+_DELETE_PREFIX = "DELETE FROM main."
+_DELETE_TABLE = '"manual_overrides"'
+
+def assigned(conn):
+    statement = _DELETE_PREFIX + _DELETE_TABLE + " WHERE id = ?"
+    conn.execute(statement)
+
+def scripted(conn):
+    statement = "UPDATE " + '"manual_overrides"' + " SET status = 'published'"
+    conn.executescript(statement + "; SELECT 'DELETE FROM watchlist'")
+
+def unknown_target(conn, table):
+    conn.execute("DELETE FROM " + table)
+''',
+    )
+
+    findings = scan_script(tmp_path / "dynamic.py", root=tmp_path)
+
+    assert len(findings) == 3
+    assert [finding.table for finding in findings].count("manual_overrides") == 2
+    unknown = next(finding for finding in findings if finding.table == "<dynamic>")
+    assert unknown.violation
+    assert all(finding.violation for finding in findings)
+
+
+def test_guard_must_dominate_write_and_real_unauthorized_branch_can_delete(
+    tmp_path: Path,
+) -> None:
+    source = '''
+def hidden_guard(conn, execute=False, verbose=False):
+    if verbose:
+        if not execute:
+            raise PermissionError("execution disabled")
+    conn.execute("DELETE FROM manual_overrides WHERE id = 1")
+
+def loop_guard(conn, execute, verbose):
+    while verbose:
+        if not execute:
+            raise PermissionError("execution disabled")
+    conn.execute("DELETE FROM manual_overrides WHERE id = 1")
+
+def dominating_guard(conn, execute, verbose):
+    if not execute:
+        raise PermissionError("execution disabled")
+    if verbose:
+        print("authorized")
+    conn.execute("DELETE FROM manual_overrides WHERE id = 1")
+'''
+    path = tmp_path / "dominance.py"
+    path.write_text(source, encoding="utf-8")
+    namespace: dict[str, object] = {}
+    exec(compile(source, str(path), "exec"), namespace)
+    with sqlite3.connect(":memory:") as connection:
+        connection.execute("CREATE TABLE manual_overrides (id INTEGER PRIMARY KEY)")
+        connection.execute("INSERT INTO manual_overrides VALUES (1)")
+        namespace["hidden_guard"](connection, execute=False, verbose=False)
+        remaining = connection.execute("SELECT COUNT(*) FROM manual_overrides").fetchone()[0]
+    assert remaining == 0, "the nested non-dominating guard really is bypassed"
+
+    findings = scan_script(path, root=tmp_path)
+    by_function = {finding.function: finding for finding in findings}
+
+    assert by_function["hidden_guard"].violation
+    assert by_function["loop_guard"].violation
+    assert not by_function["dominating_guard"].violation
+    assert by_function["dominating_guard"].has_guard
+
+
+def test_branch_conditions_authorize_only_the_executing_path(tmp_path: Path) -> None:
+    _write_script(
+        tmp_path / "branches.py",
+        '''
+def execute_branch(conn, execute):
+    if execute:
+        conn.execute("DELETE FROM manual_overrides WHERE id = ?")
+
+def preview_else_branch(conn, dry_run):
+    if dry_run:
+        print("preview")
+    else:
+        conn.execute("DELETE FROM manual_overrides WHERE id = ?")
+
+def disabled_branch(conn, execute):
+    if not execute:
+        conn.execute("DELETE FROM manual_overrides WHERE id = ?")
+''',
+    )
+
+    by_function = {
+        finding.function: finding
+        for finding in scan_script(tmp_path / "branches.py", root=tmp_path)
+    }
+
+    assert not by_function["execute_branch"].violation
+    assert not by_function["preview_else_branch"].violation
+    assert by_function["disabled_branch"].violation
+
+
+def test_main_function_and_factory_alias_have_no_special_exemption(tmp_path: Path) -> None:
+    _write_script(
+        tmp_path / "main.py",
+        '''
+def main(conn):
+    conn.executescript("DELETE FROM manual_overrides")
+
+if __name__ == "__main__":
+    main(conn)
+''',
+    )
+    _write_script(
+        tmp_path / "factory.py",
+        '''
+import app.core.storage.sqlite_store as storage
+StoreFactory = storage.SQLiteStore
+StoreFactory()
+''',
+    )
+
+    main_findings = scan_script(tmp_path / "main.py", root=tmp_path)
+    factory_findings = scan_script(tmp_path / "factory.py", root=tmp_path)
+
+    assert any(finding.sql == "main(conn)" and finding.violation for finding in main_findings)
+    assert any(finding.sql == "StoreFactory()" and finding.violation for finding in factory_findings)
+
+
+def test_real_cleanup_literal_delete_remains_guarded() -> None:
+    findings = scan_script(SCRIPTS_DIR / "_clean_overrides.py", root=SCRIPTS_DIR)
+
+    deletes = [finding for finding in findings if finding.table == "manual_overrides"]
+    assert len(deletes) == 1
+    assert deletes[0].has_where
+    assert deletes[0].has_guard
+    assert not deletes[0].violation
+    assert all(not finding.violation for finding in findings)
+
+
+# --------------------------------------------------------------------------- #
+# task-50: bounded proofs + real coverage + failure-capable negative fixtures
+# --------------------------------------------------------------------------- #
+def test_repository_scan_has_real_covered_targets_and_zero_violations() -> None:
+    from scripts.verify_no_dangerous_maintenance import scan_repository
+
+    scripts, findings = scan_repository(PROJECT_ROOT)
+
+    assert len(scripts) > 50
+    violations = [finding for finding in findings if finding.violation]
+    assert violations == [], "\n".join(item.describe() for item in violations)
+
+    covered = {
+        (finding.op, finding.table): finding
+        for finding in findings
+        if not finding.violation
+    }
+    # Real destructive SQL that previously left the check set must stay covered.
+    assert ("delete", "stock_beta") in covered
+    assert ("update", "price_daily_raw") in covered
+    assert ("update", "price_daily_qfq") in covered
+    assert all(covered[key].has_where and covered[key].has_guard for key in (
+        ("delete", "stock_beta"), ("update", "price_daily_raw"), ("update", "price_daily_qfq"),
+    ))
+    # CSMAR DML moved into app/core/storage/csmar_atomic.py is still checked.
+    csmar = [finding for finding in findings if finding.table.startswith("csmar_")]
+    assert csmar, "CSMAR runtime DELETE must be in the covered set"
+    assert all(finding.op == "delete" and finding.has_where and finding.has_guard for finding in csmar)
+    assert all("known_tables" in finding.evidence for finding in csmar)
+    # rebuild DELETE only qualifies through dest-refusal + connector-uses-dest.
+    rebuild = covered[("delete", "raw_response_archive_partitions")]
+    assert rebuild.proof == "fresh_destination"
+    assert "refused" in rebuild.evidence and "connector_uses_dest" in rebuild.evidence
+    # cold archive DROP only qualifies through escaped identifier + manifest authorization.
+    cold = covered[("drop", "<derived>")]
+    assert cold.proof == "quoted_identifier+authorized_registry"
+    assert "escaped" in cold.evidence and "rejects None before DDL" in cold.evidence
+    # stock_meta is in the covered set; the existing real full-reload is an
+    # explicit allowlist entry rather than an uncovered table.
+    assert ("delete", "stock_meta") in covered
+    stock_meta_reload = covered[("delete", "stock_meta")]
+    assert stock_meta_reload.allowlisted
+    # Export Reader: two real sink nodes, lazy sqlite receiver + strict select.
+    export_nodes = [
+        finding for finding in findings
+        if finding.path.name == "export_data_package.py" and finding.line == 441
+    ]
+    assert len(export_nodes) == 2
+    assert all(not finding.violation and finding.proof_status == "proven" for finding in export_nodes)
+    sqlite_node = next(finding for finding in export_nodes if finding.proof == "readonly_connection")
+    duck_node = next(finding for finding in export_nodes if finding.proof == "strict_select_cursor")
+    assert "sqlite_lazy_readonly: proven" in sqlite_node.evidence
+    assert "scripts/export_data_package.py::_Reader.sqlite" in sqlite_node.evidence
+    assert "cursor_strict_select: proven" in sqlite_node.evidence
+    assert "chain_bindings=8" in sqlite_node.evidence
+    assert "_Reader._duck" in duck_node.evidence
+    assert "caller_owned_not_readonly" in duck_node.evidence
+    assert "duckdb_read_connection=unsupported" in duck_node.evidence
+    assert "RW fallback" in duck_node.evidence
+    # Rebuild RawStore: two nodes backed by the 808-binding fresh-only proof.
+    rebuild_nodes = [
+        finding for finding in findings
+        if finding.path.name == "rebuild_duckdb.py" and finding.line in {157, 160}
+    ]
+    assert len(rebuild_nodes) == 2
+    assert all(finding.proof == "fresh_only_schema_init" for finding in rebuild_nodes)
+    assert all("bindings=808" in finding.evidence and "dml=55" in finding.evidence for finding in rebuild_nodes)
+    assert all("dml_all_fresh_destination=True" in finding.evidence for finding in rebuild_nodes)
+    assert all("'stock_meta'" in finding.evidence for finding in rebuild_nodes)
+    # Cold switch: create_views (3 statements) and drop_tables (1) descriptors.
+    cold_nodes = {
+        finding.line: finding for finding in findings
+        if finding.path.name == "cold_archive_switch.py" and finding.line in {577, 681}
+    }
+    assert set(cold_nodes) == {577, 681}
+    assert all(finding.proof == "cold_archive_ddl" for finding in cold_nodes.values())
+    assert "descriptors=4" in cold_nodes[577].evidence
+    assert "operations=['create_view', 'alter_table_rename', 'drop_index']" in cold_nodes[577].evidence
+    assert "operations=['drop_table']" in cold_nodes[681].evidence
+    assert "none_rejection_dominates=True" in cold_nodes[577].evidence
+    assert "config.switched_tables()" in cold_nodes[681].evidence
+    # Fetch: symbolic-boolean INSERT ON CONFLICT, never claimed as UPDATE.
+    fetch = [finding for finding in findings if finding.path.name == "fetch_balance_sheet_subjects.py" and finding.line == 456]
+    assert len(fetch) == 1 and not fetch[0].violation
+    assert fetch[0].proof == "literal_sql_builder" and fetch[0].op == "insert"
+    assert fetch[0].table == "balance_sheet" and "conflict=['do_update']" in fetch[0].evidence
+    # Repair liability: public validated-IN builder proof on a bounded slice;
+    # history: main-local caller contract.
+    liability = [finding for finding in findings if finding.path.name == "repair_insurance_contract_liability.py" and finding.line == 271]
+    assert len(liability) == 1 and not liability[0].violation
+    assert liability[0].proof == "validated_in_list_update"
+    assert "canonical_bootstrap_stripped=True" in liability[0].evidence
+    history = [finding for finding in findings if finding.path.name == "repair_insurance_contract_liabilities_history.py" and finding.line == 354]
+    assert len(history) == 1 and not history[0].violation
+    assert history[0].proof == "validated_literal_update" and history[0].op == "update"
+    assert history[0].table == "balance_sheet" and history[0].has_where
+    assert "main_local_update_contract" in history[0].evidence
+    assert "all_call_sites_validated" in history[0].evidence
+    assert "literal six-digit registry[5]" in history[0].evidence
+    # Real stock_meta writers are covered by real guards/proofs, not exceptions.
+    # Locate by table/op/function instead of a brittle source line: revert was
+    # rewritten for default dry-run/--yes/confirm/lock and its UPDATE moved.
+    revert = [
+        finding for finding in findings
+        if finding.path.name == "revert_sse_circ.py"
+        and finding.table == "stock_meta" and finding.op == "update"
+        and finding.function == "main"
+    ]
+    assert len(revert) == 1 and not revert[0].violation and revert[0].has_guard
+    assert revert[0].has_lock and revert[0].requires_lock
+    assert "guard:dominates" in revert[0].evidence
+    assert "lock:dominates" in revert[0].evidence
+    assert "exclusive_update(paths.duckdb_path)" in revert[0].evidence
+    fixture = [finding for finding in findings if finding.path.name == "create_performance_fixture.py" and finding.line == 109]
+    assert len(fixture) == 1 and not fixture[0].violation
+    assert fixture[0].proof == "fresh_external_fixture_target"
+    assert "target.exists() refusal" in fixture[0].evidence
+
+
+def test_fresh_destination_proof_needs_refusal_before_matching_connector(tmp_path: Path) -> None:
+    def _path(name: str, body: str) -> Path:
+        path = tmp_path / name
+        path.write_text("import duckdb\n\n\n" + body, encoding="utf-8")
+        return path
+
+    valid = _path("valid.py", '''
+def _connect(path):
+    return duckdb.connect(str(path))
+
+def cmd_import(dest):
+    if dest.exists():
+        raise SystemExit("refusing to overwrite existing destination")
+    conn = _connect(dest)
+    conn.execute("DELETE FROM stock_beta")
+''')
+    no_refusal = _path("no_refusal.py", '''
+def _connect(path):
+    return duckdb.connect(str(path))
+
+def cmd_import(dest):
+    conn = _connect(dest)
+    conn.execute("DELETE FROM stock_beta")
+''')
+    wrong_connector = _path("wrong_connector.py", '''
+def _connect(path):
+    return duckdb.connect("fixed.duckdb")
+
+def cmd_import(dest):
+    if dest.exists():
+        raise SystemExit("refusing to overwrite existing destination")
+    conn = _connect(dest)
+    conn.execute("DELETE FROM stock_beta")
+''')
+
+    valid_findings = scan_script(valid, root=tmp_path)
+    assert [finding.proof for finding in valid_findings] == ["fresh_destination"]
+    assert not valid_findings[0].violation
+    assert scan_script(no_refusal, root=tmp_path)[0].violation
+    assert scan_script(wrong_connector, root=tmp_path)[0].violation
+
+
+def test_quoted_identifier_proof_needs_escaping_suffix_and_none_rejection(tmp_path: Path) -> None:
+    def _path(name: str, helper: str, rejection: str) -> Path:
+        path = tmp_path / name
+        path.write_text(f'''
+PARKED_SUFFIX = "__cold_parked"
+
+def _ident(name):
+    {helper}
+
+def authorized_write_tables(config):
+    if not config:
+        return None
+    return tuple(config)
+
+def drop(names, args):
+    for name in names:
+        parked = f"{{name}}{{PARKED_SUFFIX}}"
+        conn.execute(f"DROP TABLE {{_ident(parked)}}")
+
+def run(config, args):
+    if not args.yes:
+        return 5
+    authorized = authorized_write_tables(config)
+    {rejection}
+    drop(authorized, args)
+''', encoding="utf-8")
+        return path
+
+    valid = _path(
+        "valid.py",
+        "return '\"' + name.replace('\"', '\"\"') + '\"'",
+        "if authorized is None:\n        return 5",
+    )
+    raw_helper = _path("raw_helper.py", "return name", "if authorized is None:\n        return 5")
+    no_rejection = _path(
+        "no_rejection.py",
+        "return '\"' + name.replace('\"', '\"\"') + '\"'",
+        "pass",
+    )
+
+    valid_findings = scan_script(valid, root=tmp_path)
+    assert len(valid_findings) == 1
+    assert valid_findings[0].table == "<derived>"
+    assert valid_findings[0].proof == "quoted_identifier+authorized_registry"
+    assert valid_findings[0].has_guard and not valid_findings[0].violation
+    assert scan_script(raw_helper, root=tmp_path)[0].violation
+    assert scan_script(no_rejection, root=tmp_path)[0].violation
+
+
+def test_membership_branch_keeps_literal_target_and_outside_is_dynamic(tmp_path: Path) -> None:
+    (tmp_path / "branch.py").write_text('''
+def purge(conn, dry_run):
+    if dry_run:
+        return
+    table = "stock_beta"
+    if table in {"stock_beta"}:
+        conn.execute(f"DELETE FROM {table} WHERE stock_code = ?")
+''', encoding="utf-8")
+    (tmp_path / "dynamic.py").write_text('''
+def purge(conn, dry_run, table):
+    if dry_run:
+        return
+    conn.execute(f"DELETE FROM {table} WHERE stock_code = ?")
+''', encoding="utf-8")
+
+    bounded = scan_script(tmp_path / "branch.py", root=tmp_path)
+    assert [(finding.table, finding.violation) for finding in bounded] == [("stock_beta", False)]
+    dynamic = scan_script(tmp_path / "dynamic.py", root=tmp_path)
+    assert dynamic[0].table == "<dynamic>" and dynamic[0].violation
+
+
+def test_set_defaults_dispatch_is_expanded_and_unguarded_command_fails(tmp_path: Path) -> None:
+    guarded = tmp_path / "guarded.py"
+    guarded.write_text('''
+def cmd_import(args):
+    if not args.yes:
+        return 5
+    conn.execute("DELETE FROM stock_beta WHERE stock_code = ?")
+
+def main():
+    parser.set_defaults(func=cmd_import)
+    args = parser.parse_args()
+    return args.func(args)
+
+if __name__ == "__main__":
+    raise SystemExit(main())
+''', encoding="utf-8")
+    unguarded = tmp_path / "unguarded.py"
+    unguarded.write_text('''
+def cmd_import(args):
+    conn.execute("DELETE FROM stock_beta WHERE stock_code = ?")
+
+def main():
+    parser.set_defaults(func=cmd_import)
+    args = parser.parse_args()
+    return args.func(args)
+
+if __name__ == "__main__":
+    raise SystemExit(main())
+''', encoding="utf-8")
+
+    assert all(not finding.violation for finding in scan_script(guarded, root=tmp_path))
+    violations = [finding for finding in scan_script(unguarded, root=tmp_path) if finding.violation]
+    assert any(finding.table == "<entrypoint>" for finding in violations)
+
+
+def _fresh_case(path: Path, connector: str, caller: str) -> None:
+    _write_script(path, f"""
+def _connect(path):
+    {connector}
+
+def cmd_import(dest):
+    {caller}
+""")
+
+
+def test_fresh_destination_rejects_changed_path_and_early_connection(tmp_path: Path) -> None:
+    valid = tmp_path / "fresh_valid.py"
+    _fresh_case(
+        valid,
+        "return duckdb.connect(str(path))",
+        "if dest.exists():\n        raise SystemExit(1)\n    conn = _connect(dest)\n    conn.execute(\"DELETE FROM stock_beta\")",
+    )
+    assert all(not finding.violation for finding in scan_script(valid, root=tmp_path))
+
+    cases = (
+        (
+            "changed",
+            "return duckdb.connect(path.with_name(\"other.db\"))",
+            "if dest.exists():\n        raise SystemExit(1)\n    conn = _connect(dest)\n    conn.execute(\"DELETE FROM stock_beta\")",
+        ),
+        (
+            "late_check",
+            "return duckdb.connect(str(path))",
+            "conn = _connect(dest)\n    if dest.exists():\n        raise SystemExit(1)\n    conn.execute(\"DELETE FROM stock_beta\")",
+        ),
+        (
+            "directory",
+            "return duckdb.connect(str(path))",
+            "if dest.is_dir():\n        raise SystemExit(1)\n    conn = _connect(dest)\n    conn.execute(\"DELETE FROM stock_beta\")",
+        ),
+    )
+    for name, connector, caller in cases:
+        path = tmp_path / f"{name}.py"
+        _fresh_case(path, connector, caller)
+        assert any(finding.violation for finding in scan_script(path, root=tmp_path)), name
+
+
+def test_fresh_destination_rejects_cross_function_and_rebound_dest(tmp_path: Path) -> None:
+    _write_script(tmp_path / "cross_scope.py", """
+def _connect(path):
+    return duckdb.connect(str(path))
+
+def another_scope(dest):
+    if dest.exists():
+        raise SystemExit(1)
+
+def cmd_import(dest):
+    conn = _connect(dest)
+    conn.execute("DELETE FROM stock_beta")
+""")
+    assert any(finding.violation for finding in scan_script(tmp_path / "cross_scope.py", root=tmp_path))
+
+    _fresh_case(
+        tmp_path / "rebound.py",
+        "return duckdb.connect(str(path))",
+        "if dest.exists():\n        raise SystemExit(1)\n    dest = dest.with_name(\"other.db\")\n    conn = _connect(dest)\n    conn.execute(\"DELETE FROM stock_beta\")",
+    )
+    assert any(finding.violation for finding in scan_script(tmp_path / "rebound.py", root=tmp_path))
+
+
+def test_guard_result_polarity_requires_matching_helper_contract(tmp_path: Path) -> None:
+    source = """
+def _decision(args):
+    {body}
+
+def run(conn, args):
+    guarded = _decision(args)
+    if guarded != 0:
+        return guarded
+    conn.execute("DELETE FROM manual_overrides WHERE id = ?")
+"""
+    bad_bodies = (
+        "if not args.yes:\n        return 0\n    return 1",
+        "if args.yes:\n        return 1\n    return 0",
+        "if args.verbose:\n        if not args.yes:\n            return 1\n    return 0",
+    )
+    for index, body in enumerate(bad_bodies):
+        path = tmp_path / f"bad_guard_{index}.py"
+        _write_script(path, source.format(body=body))
+        assert any(finding.violation for finding in scan_script(path, root=tmp_path)), body
+
+    _write_script(tmp_path / "good_guard.py", source.format(
+        body="if not args.yes:\n        return 1\n    return 0",
+    ))
+    findings = scan_script(tmp_path / "good_guard.py", root=tmp_path)
+    assert len(findings) == 1 and findings[0].has_guard and not findings[0].violation
+
+
+def test_assignment_clears_the_previous_member_proof(tmp_path: Path) -> None:
+    path = tmp_path / "rebound_member.py"
+    _write_script(path, """
+def run(conn, args, table):
+    if not args.yes:
+        return
+    if table in {"stock_beta"}:
+        table = "watchlist"
+        conn.execute(f"DELETE FROM {table} WHERE source = ?")
+""")
+    findings = scan_script(path, root=tmp_path)
+    assert len(findings) == 1 and findings[0].table == "watchlist"
+
+
+# --------------------------------------------------------------------------- #
+# task-79: bound-method receiver mapping + engine-enforced read-only connections
+# --------------------------------------------------------------------------- #
+def _provenance_script(tmp_path: Path, name: str, body: str) -> Path:
+    path = tmp_path / f"{name}.py"
+    path.write_text(
+        "import duckdb\nimport sqlite3\n\n\n" + body,
+        encoding="utf-8",
+    )
+    return path
+
+
+def test_readonly_connection_proof_needs_literal_engine_read_only(tmp_path: Path) -> None:
+    template = """
+class Reader:
+    def __init__(self, path):
+        self._connection = {connect}
+
+    def read_query(self, sql):
+        return self._connection.execute(sql)
+
+
+def run():
+    reader = Reader("probe.duckdb")
+    return reader.read_query({caller})
+"""
+    valid = _provenance_script(
+        tmp_path, "valid_ro", template.format(
+            connect="duckdb.connect(path, read_only=True)",
+            caller='"DELETE FROM income_statement WHERE 1 = 1"',
+        ),
+    )
+    findings = scan_script(valid, root=tmp_path)
+    assert len(findings) == 1
+    assert findings[0].proof == "readonly_connection"
+    assert not findings[0].violation
+
+    # A literal SELECT caller is fully proven: nothing destructive is recorded.
+    select_only = _provenance_script(
+        tmp_path, "select_only", template.format(
+            connect="duckdb.connect(path, read_only=True)",
+            caller='"SELECT 1"',
+        ),
+    )
+    assert scan_script(select_only, root=tmp_path) == []
+
+    for name, connect in (
+        ("missing", "duckdb.connect(path)"),
+        ("false", "duckdb.connect(path, read_only=False)"),
+        ("flag", "duckdb.connect(path, read_only=flag)"),
+        ("read_only_word", "make_connection(path, read_only=True)"),
+    ):
+        path = _provenance_script(
+            tmp_path, f"not_ro_{name}", template.format(
+                connect=connect,
+                caller='"DELETE FROM income_statement WHERE 1 = 1"',
+            ),
+        )
+        findings = scan_script(path, root=tmp_path)
+        assert [finding for finding in findings if finding.violation], name
+        assert all(finding.proof != "readonly_connection" for finding in findings), name
+
+
+def test_bound_receiver_mapping_does_not_shift_free_function_arguments(tmp_path: Path) -> None:
+    bound = _provenance_script(tmp_path, "bound_writer", """
+class Writer:
+    def __init__(self, path):
+        self.conn = duckdb.connect(path)
+
+    def read_query(self, sql):
+        return self.conn.execute(sql)
+
+
+def run():
+    writer = Writer("probe.duckdb")
+    return writer.read_query("SELECT 1")
+""")
+    findings = scan_script(bound, root=tmp_path)
+    assert [finding for finding in findings if finding.violation] == []
+    assert [finding for finding in findings if finding.table == "<dynamic>"] == []
+
+    free = _provenance_script(tmp_path, "free_reader", """
+def read_query(conn, sql):
+    return conn.execute(sql)
+
+
+def run(conn):
+    return read_query(conn, "SELECT 1")
+""")
+    assert scan_script(free, root=tmp_path) == []
+
+    free_danger = _provenance_script(tmp_path, "free_reader_danger", """
+def read_query(conn, sql):
+    return conn.execute(sql)
+
+
+def run(conn):
+    return read_query(conn, "DELETE FROM income_statement WHERE 1 = 1")
+""")
+    violations = [finding for finding in scan_script(free_danger, root=tmp_path) if finding.violation]
+    assert [(finding.table, finding.op) for finding in violations] == [("income_statement", "delete")]
+
+
+def test_same_method_name_is_class_scoped_and_rebinding_clears_proof(tmp_path: Path) -> None:
+    scoped = _provenance_script(tmp_path, "same_method", """
+class First:
+    def __init__(self, path):
+        self.conn = duckdb.connect(path)
+
+    def query(self, sql):
+        return self.conn.execute(sql)
+
+
+class Second:
+    def __init__(self, path):
+        self.conn = duckdb.connect(path)
+
+    def query(self, sql):
+        return self.conn.execute(sql)
+
+
+def call_first():
+    target = First("a.duckdb")
+    return target.query("SELECT 1")
+
+
+def call_second():
+    target = Second("b.duckdb")
+    return target.query("DELETE FROM income_statement WHERE 1 = 1")
+""")
+    violations = [finding for finding in scan_script(scoped, root=tmp_path) if finding.violation]
+    assert len(violations) == 1
+    assert violations[0].table == "income_statement"
+    assert violations[0].function == "query"
+
+    rebound = _provenance_script(tmp_path, "rebound_readonly", """
+class Reader:
+    def __init__(self):
+        self._connection = None
+
+    def open(self, path):
+        self._connection = duckdb.connect(path, read_only=True)
+
+    def read_query(self, sql):
+        return self._connection.execute(sql)
+
+
+def run():
+    reader = Reader()
+    reader.open("probe.duckdb")
+    return reader.read_query("DELETE FROM income_statement WHERE 1 = 1")
+""")
+    rebound_findings = scan_script(rebound, root=tmp_path)
+    assert any(finding.violation for finding in rebound_findings)
+    assert all(finding.proof != "readonly_connection" for finding in rebound_findings)
+
+
+def test_sqlite_mode_ro_proves_only_known_primary_database_sql(tmp_path: Path) -> None:
+    template = """
+class Pack:
+    def __init__(self, path):
+        {connect}
+
+    def lookup(self, sql):
+        return self._sqlite.execute(sql)
+
+
+{caller}
+"""
+    valid = _provenance_script(tmp_path, "sqlite_ro", template.format(
+        connect="self._sqlite = sqlite3.connect(f\"file:{path}?mode=ro\", uri=True)",
+        caller=(
+            "def run():\n"
+            "    pack = Pack('db.sqlite')\n"
+            "    return pack.lookup('DELETE FROM manual_overrides WHERE 1 = 1')"
+        ),
+    ))
+    findings = scan_script(valid, root=tmp_path)
+    assert len(findings) == 1
+    assert findings[0].proof == "readonly_connection"
+    assert not findings[0].violation
+
+    # Unknown SQL cannot be proven primary-database only: ATTACH could be inside.
+    unknown = _provenance_script(tmp_path, "sqlite_ro_unknown", template.format(
+        connect="self._sqlite = sqlite3.connect(f\"file:{path}?mode=ro\", uri=True)",
+        caller="def run(pack, sql):\n    return pack.lookup(sql)",
+    ))
+    assert any(finding.table == "<dynamic>" and finding.violation for finding in scan_script(unknown, root=tmp_path))
+
+    # ATTACH / schema injection is not covered by main-database mode=ro.
+    attach = _provenance_script(tmp_path, "sqlite_ro_attach", template.format(
+        connect="self._sqlite = sqlite3.connect(f\"file:{path}?mode=ro\", uri=True)",
+        caller=(
+            "def run():\n"
+            "    pack = Pack('db.sqlite')\n"
+            "    return pack.lookup("
+            "\"ATTACH DATABASE 'other.sqlite' AS o; "
+            "DELETE FROM manual_overrides WHERE 1 = 1\")"
+        ),
+    ))
+    assert any(finding.violation for finding in scan_script(attach, root=tmp_path))
+
+    for name, connect in (
+        ("rw", "self._sqlite = sqlite3.connect(f\"file:{path}?mode=rw\", uri=True)"),
+        ("no_uri", "self._sqlite = sqlite3.connect(f\"file:{path}?mode=ro\")"),
+    ):
+        path = _provenance_script(tmp_path, f"sqlite_{name}", template.format(
+            connect=connect,
+            caller=(
+                "def run():\n"
+                "    pack = Pack('db.sqlite')\n"
+                "    return pack.lookup('DELETE FROM manual_overrides WHERE 1 = 1')"
+            ),
+        ))
+        assert any(finding.violation for finding in scan_script(path, root=tmp_path)), name
+
+
+def test_engine_read_only_rejects_dml_in_temp_databases(tmp_path: Path) -> None:
+    """The proof relies on real engine behaviour, not on an assumption."""
+    import duckdb
+
+    duckdb_path = tmp_path / "probe.duckdb"
+    seed = duckdb.connect(str(duckdb_path))
+    seed.execute("CREATE TABLE probe (x INTEGER)")
+    seed.execute("CREATE TABLE income_statement (x INTEGER)")
+    seed.close()
+    read_only = duckdb.connect(str(duckdb_path), read_only=True)
+    try:
+        for sql in ("CREATE TABLE another (x INTEGER)", "DELETE FROM income_statement"):
+            try:
+                read_only.execute(sql)
+            except Exception:
+                pass
+            else:
+                raise AssertionError(f"DuckDB read_only must reject: {sql}")
+        try:
+            read_only.execute("ATTACH '" + str(tmp_path / "other.duckdb") + "' AS other")
+        except Exception:
+            pass
+        else:
+            raise AssertionError("DuckDB read_only must reject ATTACH")
+    finally:
+        read_only.close()
+
+    sqlite_path = tmp_path / "probe.sqlite"
+    sqlite3.connect(str(sqlite_path)).close()
+    sqlite_read_only = sqlite3.connect(f"file:{sqlite_path}?mode=ro", uri=True)
+    try:
+        for sql in ("CREATE TABLE probe (x INTEGER)", "DELETE FROM manual_overrides"):
+            try:
+                sqlite_read_only.execute(sql)
+            except sqlite3.OperationalError:
+                pass
+            else:
+                raise AssertionError(f"SQLite mode=ro must reject: {sql}")
+        # Boundary made explicit: mode=ro is per-database, so ATTACH can create
+        # another file. The analyzer therefore never proves ATTACH/unknown SQL.
+        other_sqlite = tmp_path / "other.sqlite"
+        sqlite_read_only.execute(f"ATTACH DATABASE '{other_sqlite}' AS other")
+        assert other_sqlite.exists()
+    finally:
+        sqlite_read_only.close()
+
+
+def test_query_alias_annotations_do_not_authorize_caller_dml(tmp_path: Path) -> None:
+    safe = _provenance_script(tmp_path, "query_alias_safe", """
+Query = Callable[[str, list[Any]], list[dict[str, Any]]]
+
+
+def _run_required(run: Query, sql: str) -> list:
+    return run(sql, [])
+
+
+def _connection_query(conn) -> Query:
+    def run(sql: str, params: list[Any]) -> list[dict[str, Any]]:
+        return conn.execute(sql).fetchall()
+
+    return run
+
+
+def read_all(conn):
+    return _run_required(_connection_query(conn), "SELECT 1")
+""")
+    assert scan_script(safe, root=tmp_path) == []
+
+    unsafe = _provenance_script(tmp_path, "query_alias_danger", """
+Query = Callable[[str, list[Any]], list[dict[str, Any]]]
+
+
+def _run_required(run: Query, sql: str) -> list:
+    return run(sql, [])
+
+
+def _connection_query(conn) -> Query:
+    def run(sql: str, params: list[Any]) -> list[dict[str, Any]]:
+        return conn.execute(sql).fetchall()
+
+    return run
+
+
+def wipe(conn):
+    return _run_required(_connection_query(conn), "DELETE FROM income_statement WHERE 1 = 1")
+""")
+    violations = [finding for finding in scan_script(unsafe, root=tmp_path) if finding.violation]
+    assert [finding.table for finding in violations] == ["income_statement"]
+
+
+# --------------------------------------------------------------------------- #
+# task-80: CTE depth, SQLite ATTACH, bound-method alias callers
+# --------------------------------------------------------------------------- #
+def test_cte_dml_is_detected_without_trusting_the_with_prefix(tmp_path: Path) -> None:
+    direct = _provenance_script(tmp_path, "cte_direct", """
+def wipe(conn):
+    conn.execute(
+        "WITH doomed AS (SELECT 1) DELETE FROM income_statement WHERE 1 = 1"
+    )
+    conn.execute(
+        "WITH doomed AS (SELECT 1) UPDATE income_statement SET stock_code = 'x' "
+        "WHERE report_date = '2025-12-31'"
+    )
+""")
+    findings = scan_script(direct, root=tmp_path)
+    assert [(finding.table, finding.op, finding.violation) for finding in findings] == [
+        ("income_statement", "delete", True),
+        ("income_statement", "update", True),
+    ]
+
+    # A plain SELECT may mention update_cycle; it is not a covered UPDATE.
+    plain = _provenance_script(tmp_path, "plain_select", """
+def read(conn):
+    conn.execute("SELECT update_cycle FROM income_statement WHERE 1 = 1")
+    conn.execute("SELECT 1")
+""")
+    assert scan_script(plain, root=tmp_path) == []
+
+    mixed = _provenance_script(tmp_path, "cte_mixed_reader", """
+def read_query(conn, sql):
+    return conn.execute(sql)
+
+
+def run(conn):
+    read_query(conn, "SELECT 1")
+    read_query(
+        conn,
+        "WITH doomed AS (SELECT 1) DELETE FROM income_statement WHERE 1 = 1",
+    )
+""")
+    violations = [finding for finding in scan_script(mixed, root=tmp_path) if finding.violation]
+    assert [(finding.table, finding.op) for finding in violations] == [("income_statement", "delete")]
+
+
+def test_sqlite_mode_ro_attach_is_never_green(tmp_path: Path) -> None:
+    pack = """
+class Pack:
+    def __init__(self):
+        self._sqlite = sqlite3.connect("file:probe.sqlite?mode=ro", uri=True)
+
+    def run(self, sql):
+        return self._sqlite.execute(sql)
+"""
+    attach_only = _provenance_script(tmp_path, "sqlite_attach_only", pack + """
+
+
+def go():
+    pack = Pack()
+    return pack.run("ATTACH DATABASE 'other.sqlite' AS o")
+""")
+    findings = scan_script(attach_only, root=tmp_path)
+    assert len(findings) == 1
+    assert findings[0].op == "attach" and findings[0].violation
+    assert "ATTACH/DETACH" in findings[0].evidence
+
+    attach_delete = _provenance_script(tmp_path, "sqlite_attach_delete", pack + """
+
+
+def go():
+    pack = Pack()
+    return pack.run(
+        "ATTACH DATABASE 'other.sqlite' AS o; "
+        "DELETE FROM manual_overrides WHERE 1 = 1"
+    )
+""")
+    violations = [finding for finding in scan_script(attach_delete, root=tmp_path) if finding.violation]
+    assert {finding.op for finding in violations} == {"attach", "delete"}
+    assert any(
+        finding.table == "manual_overrides" and finding.op == "delete"
+        and finding.violation for finding in violations
+    )
+
+    # Unknown SQL through a bound alias must not be masked by a safe sibling.
+    unknown_alias = _provenance_script(tmp_path, "sqlite_unknown_alias", pack + """
+
+
+def safe():
+    pack = Pack()
+    return pack.run("SELECT 1")
+
+
+def dispatch(pack, user_sql):
+    handler = pack.run
+    return handler(user_sql)
+""")
+    assert any(
+        finding.table == "<dynamic>" and finding.violation
+        for finding in scan_script(unknown_alias, root=tmp_path)
+    )
+
+
+def test_bound_method_alias_calls_join_all_callers(tmp_path: Path) -> None:
+    repo = """
+class Repo:
+    def __init__(self):
+        self._connection = duckdb.connect("probe.duckdb")
+
+    def read_query(self, sql):
+        return self._connection.execute(sql)
+"""
+    masked = _provenance_script(tmp_path, "bound_alias_masked", repo + """
+
+
+def safe():
+    repo = Repo()
+    return repo.read_query("SELECT 1")
+
+
+def dispatch(user_sql):
+    repo = Repo()
+    handler = repo.read_query
+    return handler(user_sql)
+""")
+    assert any(
+        finding.table == "<dynamic>" and finding.violation
+        for finding in scan_script(masked, root=tmp_path)
+    )
+
+    safe = _provenance_script(tmp_path, "bound_alias_safe", repo + """
+
+
+def read_all():
+    repo = Repo()
+    return repo.read_query("SELECT 1")
+
+
+def read_one():
+    repo = Repo()
+    handler = repo.read_query
+    return handler("SELECT 1")
+""")
+    assert scan_script(safe, root=tmp_path) == []
+
+    dml = _provenance_script(tmp_path, "bound_alias_dml", repo + """
+
+
+def wipe():
+    repo = Repo()
+    handler = repo.read_query
+    return handler("DELETE FROM income_statement WHERE 1 = 1")
+""")
+    violations = [finding for finding in scan_script(dml, root=tmp_path) if finding.violation]
+    assert [(finding.table, finding.op) for finding in violations] == [("income_statement", "delete")]
+
+    unresolved = _provenance_script(tmp_path, "bound_alias_unresolved", repo + """
+
+
+def safe():
+    repo = Repo()
+    return repo.read_query("SELECT 1")
+
+
+def dispatch(repo, user_sql):
+    handler = getattr(repo, "read_query")
+    return handler(user_sql)
+""")
+    assert any(
+        finding.table == "<dynamic>" and finding.violation
+        for finding in scan_script(unresolved, root=tmp_path)
+    )
+
+
+# --------------------------------------------------------------------------- #
+# task-79: unknown receivers, callable aliases, non-primary schema targets
+# --------------------------------------------------------------------------- #
+def test_unknown_receiver_resolves_through_caller_arguments(tmp_path: Path) -> None:
+    repo = '''
+class Repo:
+    def __init__(self):
+        self._connection = duckdb.connect("probe.duckdb")
+
+    def run(self, sql):
+        return self._connection.execute(sql)
+'''
+    duckdb_case = _provenance_script(tmp_path, "unknown_receiver_duckdb", repo + '''
+
+
+def safe():
+    repo = Repo()
+    return repo.run("SELECT * FROM income_statement")
+
+
+def dispatch(repo, user_sql):
+    return repo.run(user_sql)
+
+
+def go():
+    return dispatch(Repo(), "DELETE FROM income_statement WHERE 1 = 1")
+''')
+    findings = scan_script(duckdb_case, root=tmp_path)
+    assert [(finding.table, finding.op, finding.function) for finding in findings if finding.violation] == [
+        ("income_statement", "delete", "run"),
+    ]
+
+    pack = '''
+class Pack:
+    def __init__(self):
+        self._sqlite = sqlite3.connect("file:probe.sqlite?mode=ro", uri=True)
+
+    def run(self, sql):
+        return self._sqlite.execute(sql)
+'''
+    attach_case = _provenance_script(tmp_path, "unknown_receiver_attach", pack + '''
+
+
+def safe():
+    pack = Pack()
+    return pack.run("SELECT 1")
+
+
+def dispatch(pack, user_sql):
+    return pack.run(user_sql)
+
+
+def go():
+    return dispatch(Pack(), "ATTACH DATABASE 'other.sqlite' AS other")
+''')
+    findings = scan_script(attach_case, root=tmp_path)
+    assert len(findings) == 1
+    assert findings[0].op == "attach" and findings[0].violation
+    assert "ATTACH/DETACH" in findings[0].evidence
+
+
+def test_callable_aliases_join_all_caller_arguments(tmp_path: Path) -> None:
+    free = _provenance_script(tmp_path, "free_function_alias", '''
+CONN = duckdb.connect("probe.duckdb")
+
+
+def read_query(sql):
+    return CONN.execute(sql)
+
+
+def safe():
+    read_query("SELECT 1")
+    handler = read_query
+    return handler("SELECT 1")
+
+
+def dispatch(user_sql):
+    handler = read_query
+    return handler(user_sql)
+
+
+def go():
+    return dispatch("DELETE FROM income_statement WHERE 1 = 1")
+''')
+    violations = [finding for finding in scan_script(free, root=tmp_path) if finding.violation]
+    assert [(finding.table, finding.op) for finding in violations] == [
+        ("income_statement", "delete"),
+    ]
+
+    pack = '''
+class Pack:
+    def __init__(self):
+        self._sqlite = sqlite3.connect("file:probe.sqlite?mode=ro", uri=True)
+
+    def run(self, sql):
+        return self._sqlite.execute(sql)
+'''
+    listed = _provenance_script(tmp_path, "list_method_alias", pack + '''
+
+
+def safe():
+    pack = Pack()
+    pack.run("SELECT 1")
+    handlers = [pack.run]
+    return handlers[0]("SELECT 1")
+
+
+def dispatch(handlers, user_sql):
+    return handlers[0](user_sql)
+
+
+def go():
+    return dispatch([Pack().run], "ATTACH DATABASE 'other.sqlite' AS other")
+''')
+    findings = scan_script(listed, root=tmp_path)
+    assert [(finding.op, finding.violation) for finding in findings] == [("attach", True)]
+
+    field = _provenance_script(tmp_path, "field_method_alias", pack + '''
+
+
+class Dispatcher:
+    def __init__(self, pack):
+        self.handler = pack.run
+
+    def dispatch(self, user_sql):
+        return self.handler(user_sql)
+
+
+def safe():
+    pack = Pack()
+    pack.run("SELECT 1")
+    return pack
+
+
+def go():
+    pack = Pack()
+    dispatcher = Dispatcher(pack)
+    return dispatcher.dispatch("ATTACH DATABASE 'other.sqlite' AS other")
+''')
+    findings = scan_script(field, root=tmp_path)
+    assert len(findings) == 1
+    assert findings[0].op == "attach" and findings[0].violation
+
+
+def test_getattr_requires_a_known_receiver_class(tmp_path: Path) -> None:
+    repo = '''
+class Repo:
+    def __init__(self):
+        self._connection = duckdb.connect("probe.duckdb")
+
+    def read_query(self, sql):
+        return self._connection.execute(sql)
+
+
+class Other:
+    def __init__(self):
+        self._connection = duckdb.connect("other.duckdb")
+
+    def read_query(self, sql):
+        return self._connection.execute(sql)
+'''
+    literal = _provenance_script(tmp_path, "getattr_literal", repo + '''
+
+
+def safe():
+    repo = Repo()
+    return repo.read_query("SELECT 1")
+
+
+def read_other():
+    other = Other()
+    return other.read_query("SELECT 1")
+
+
+def dispatch(repo, method_name, user_sql):
+    handler = getattr(repo, method_name)
+    return handler(user_sql)
+
+
+def go():
+    return dispatch(Repo(), "read_query", "DELETE FROM income_statement WHERE 1 = 1")
+''')
+    findings = scan_script(literal, root=tmp_path)
+    assert [(finding.table, finding.op) for finding in findings if finding.violation] == [
+        ("income_statement", "delete"),
+    ]
+
+    # A dynamic attribute name on a known class taints only that class: the
+    # other class keeps its own SELECT-only proof instead of a name-wide merge.
+    dynamic = _provenance_script(tmp_path, "getattr_dynamic", repo + '''
+
+
+def read_other():
+    other = Other()
+    return other.read_query("SELECT 1")
+
+
+def dispatch(user_sql):
+    repo = Repo()
+    name = user_sql.split()[0]
+    return getattr(repo, name)(user_sql)
+''')
+    findings = scan_script(dynamic, root=tmp_path)
+    violations = [finding for finding in findings if finding.violation]
+    assert len(violations) == 1
+    assert violations[0].table == "<dynamic>" and violations[0].op == "delete"
+
+
+def test_sqlite_primary_cap_keeps_schema_identity(tmp_path: Path) -> None:
+    path = _provenance_script(tmp_path, "schema_identity", '''
+class Pack:
+    def __init__(self):
+        self._sqlite = sqlite3.connect("file:probe.sqlite?mode=ro", uri=True)
+
+    def read(self):
+        self._sqlite.execute("DELETE FROM manual_overrides WHERE 1 = 1")
+        self._sqlite.execute("DELETE FROM main.manual_overrides WHERE 1 = 1")
+        self._sqlite.execute("DELETE FROM other.manual_overrides WHERE 1 = 1")
+        self._sqlite.execute('DELETE FROM "other"."manual_overrides" WHERE 1 = 1')
+        self._sqlite.execute("DELETE FROM `other`.`manual_overrides` WHERE 1 = 1")
+''')
+    findings = scan_script(path, root=tmp_path)
+    primary = [finding for finding in findings if finding.schema in {"", "main"}]
+    assert len(primary) == 2
+    assert all(finding.proof == "readonly_connection" and not finding.violation for finding in primary)
+    foreign = [finding for finding in findings if finding.schema == "other"]
+    assert len(foreign) == 3
+    assert all(finding.violation and not finding.proof for finding in foreign)
+    assert {finding.table for finding in foreign} == {"manual_overrides"}
+
+    # On a writable connection every schema stays covered instead of relying on
+    # the read-only capability of a different connection.
+    writable = _provenance_script(tmp_path, "schema_writable", '''
+def wipe(conn):
+    conn.execute("DELETE FROM other.manual_overrides WHERE 1 = 1")
+''')
+    findings = scan_script(writable, root=tmp_path)
+    assert len(findings) == 1
+    assert findings[0].schema == "other" and findings[0].violation
+
+
+def test_query_adapter_field_joins_local_identity_and_keeps_external_boundary(
+    tmp_path: Path,
+) -> None:
+    prefix = '''
+Query = Callable[[str, list[Any]], list[dict[str, Any]]]
+CONN = duckdb.connect("probe.duckdb")
+
+
+def _connection_query(conn) -> Query:
+    def run(sql: str, params: list[Any]) -> list[dict[str, Any]]:
+        return conn.execute(sql).fetchall()
+    return run
+
+
+def _run_required(run: Query, sql: str) -> list:
+    return run(sql, [])
+
+
+class Service:
+    def __init__(self, query: Query):
+        self.query = query
+
+    def read(self, user_sql):
+        return self.query(user_sql, [])
+
+
+def safe():
+    return _run_required(_connection_query(CONN), "SELECT 1")
+'''
+    dml = _provenance_script(tmp_path, "query_field_dml", prefix + '''
+
+
+def go():
+    service = Service(_connection_query(CONN))
+    return service.read("DELETE FROM income_statement WHERE 1 = 1")
+''')
+    violations = [finding for finding in scan_script(dml, root=tmp_path) if finding.violation]
+    assert [(finding.table, finding.op) for finding in violations] == [
+        ("income_statement", "delete"),
+    ]
+
+    unknown = _provenance_script(tmp_path, "query_field_unknown", prefix + '''
+
+
+def dispatch(user_sql):
+    service = Service(_connection_query(CONN))
+    return service.read(user_sql)
+''')
+    violations = [finding for finding in scan_script(unknown, root=tmp_path) if finding.violation]
+    assert [(finding.table, finding.op) for finding in violations] == [("<dynamic>", "delete")]
+
+    direct = _provenance_script(tmp_path, "query_field_direct", prefix + '''
+
+
+class Direct:
+    def __init__(self):
+        self.query = _connection_query(CONN)
+
+    def read(self, user_sql):
+        return self.query(user_sql, [])
+
+
+def go():
+    return Direct().read("DELETE FROM income_statement WHERE 1 = 1")
+''')
+    violations = [finding for finding in scan_script(direct, root=tmp_path) if finding.violation]
+    assert [(finding.table, finding.op) for finding in violations] == [
+        ("income_statement", "delete"),
+    ]
+
+    # A Query parameter forwarded from another function is an explicit external
+    # boundary: it is not fabricated into a proof, but it is documented as such
+    # and never silently swallows a locally visible caller.
+    boundary = _provenance_script(tmp_path, "query_field_boundary", '''
+class External:
+    def __init__(self, run: Query):
+        self._run = run
+
+    def query(self, sql):
+        return self._run(sql, [])
+''')
+    assert scan_script(boundary, root=tmp_path) == []
+
+
+def test_local_class_identity_does_not_mix_with_imported_provider(tmp_path: Path) -> None:
+    local = _provenance_script(tmp_path, "local_store", '''
+class SQLiteStore:
+    def __init__(self):
+        self._connection = duckdb.connect("probe.duckdb")
+
+    def execute(self, sql):
+        return self._connection.execute(sql)
+
+
+def go():
+    return SQLiteStore().execute("DELETE FROM income_statement WHERE 1 = 1")
+''')
+    findings = scan_script(local, root=tmp_path)
+    assert [(finding.table, finding.op) for finding in findings if finding.violation] == [
+        ("income_statement", "delete"),
+    ]
+    assert [finding for finding in findings if finding.table == "<dynamic>"] == []
+
+    external = _provenance_script(tmp_path, "external_store", '''
+from app.core.storage.sqlite_store import SQLiteStore
+
+
+def go(store, user_sql):
+    return store.execute(user_sql)
+''')
+    violations = [finding for finding in scan_script(external, root=tmp_path) if finding.violation]
+    assert [(finding.table, finding.op) for finding in violations] == [("<dynamic>", "delete")]
+
+
+def test_partial_field_identity_keeps_local_factory_targets(tmp_path: Path) -> None:
+    prefix = '''
+Query = Callable[[str, list[Any]], list[dict[str, Any]]]
+CONN = duckdb.connect("probe.duckdb")
+
+
+def _connection_query(conn) -> Query:
+    def run(sql: str, params: list[Any]) -> list[dict[str, Any]]:
+        return conn.execute(sql).fetchall()
+    return run
+
+
+def _run_required(run: Query, sql: str) -> list:
+    return run(sql, [])
+
+
+class Service:
+    def __init__(self, query: Query):
+        self.query = query
+
+    def read(self, user_sql):
+        return self.query(user_sql, [])
+
+
+def safe():
+    return _run_required(_connection_query(CONN), "SELECT 1")
+'''
+
+    def violations(body: str, name: str):
+        path = _provenance_script(tmp_path, name, prefix + body)
+        return [
+            (finding.table, finding.op)
+            for finding in scan_script(path, root=tmp_path)
+            if finding.violation
+        ]
+
+    # Local factory constructor + external Query constructor: the proven local
+    # factory keeps its callers; the external source is only a boundary.
+    assert violations('''
+
+
+def dispatch(ext_query):
+    return Service(ext_query).read("SELECT 1")
+
+
+def go():
+    return Service(_connection_query(CONN)).read("DELETE FROM income_statement WHERE 1 = 1")
+''', "mixed_local_external") == [("income_statement", "delete")]
+
+    # Unknown local argument is still a violation instead of green.
+    assert violations('''
+
+
+def dispatch(ext_query, user_sql):
+    return Service(ext_query).read(user_sql)
+
+
+def go():
+    return Service(_connection_query(CONN)).read("DELETE FROM income_statement WHERE 1 = 1")
+''', "mixed_unknown_argument") == [("<dynamic>", "delete")]
+
+    # Local factory alias keeps its identity.
+    assert violations('''
+
+
+def go():
+    factory = _connection_query
+    return Service(factory(CONN)).read("DELETE FROM income_statement WHERE 1 = 1")
+''', "factory_alias") == [("income_statement", "delete")]
+
+    # Two field assignments (init factory + reset param) do not erase the
+    # proven init source.
+    assert violations('''
+
+
+class Resettable:
+    def __init__(self, query: Query):
+        self.query = query
+
+    def reset(self, fallback: Query):
+        self.query = fallback
+
+    def read(self, user_sql):
+        return self.query(user_sql, [])
+
+
+def go():
+    return Resettable(_connection_query(CONN)).read("DELETE FROM income_statement WHERE 1 = 1")
+''', "two_assignments") == [("income_statement", "delete")]
+
+    # Direct local factory field plus a later external override assignment.
+    assert violations('''
+
+
+class Direct:
+    def __init__(self):
+        self.query = _connection_query(CONN)
+
+    def override(self, external: Query):
+        self.query = external
+
+    def read(self, user_sql):
+        return self.query(user_sql, [])
+
+
+def go():
+    return Direct().read("DELETE FROM income_statement WHERE 1 = 1")
+''', "direct_plus_external") == [("income_statement", "delete")]
+
+    # Pure external boundary (no local factory anywhere) stays an explicit
+    # unverified boundary, not a fabricated proof.
+    boundary = prefix + '''
+
+
+def boundary(ext_query):
+    return Service(ext_query).read("DELETE FROM income_statement WHERE 1 = 1")
+'''
+    assert scan_script(_provenance_script(tmp_path, "pure_boundary", boundary), root=tmp_path) == []
+
+
+# --------------------------------------------------------------------------- #
+# task-81: literal dict.items() binding keeps per-value expression identity
+# --------------------------------------------------------------------------- #
+def test_literal_dict_items_loop_keeps_value_identity_and_fails_closed(
+    tmp_path: Path,
+) -> None:
+    safe = _provenance_script(tmp_path, "dict_items_safe", '''
+def verify(old_conn, new_conn):
+    for label, sql in {
+        "views": "SELECT view_name FROM duckdb_views() ORDER BY view_name",
+        "indexes": "SELECT index_name FROM duckdb_indexes() ORDER BY index_name",
+    }.items():
+        old_conn.execute(sql).fetchall()
+        new_conn.execute(sql).fetchall()
+''')
+    assert scan_script(safe, root=tmp_path) == []
+
+    dangerous = _provenance_script(tmp_path, "dict_items_dangerous", '''
+def wipe(conn):
+    for label, sql in {"rows": "DELETE FROM income_statement"}.items():
+        conn.execute(sql)
+''')
+    violations = [finding for finding in scan_script(dangerous, root=tmp_path) if finding.violation]
+    assert [(finding.table, finding.op) for finding in violations] == [("income_statement", "delete")]
+
+    unknown_value = _provenance_script(tmp_path, "dict_items_unknown", '''
+def run(conn, user_sql):
+    for label, sql in {"rows": user_sql}.items():
+        conn.execute(sql)
+''')
+    assert any(
+        finding.table == "<dynamic>" and finding.violation
+        for finding in scan_script(unknown_value, root=tmp_path)
+    )
+
+    # A local list accumulated with append() is still not a literal dict value:
+    # the statement identity stays unknown and the loop call keeps failing closed.
+    list_return = _provenance_script(tmp_path, "list_return_unproven", '''
+def plan(conn):
+    statements = []
+    statements.append("DROP INDEX IF EXISTS x")
+    return statements, []
+
+
+def apply(conn):
+    statements, actions = plan(conn)
+    for statement in statements:
+        conn.execute(statement)
+''')
+    assert any(
+        finding.table == "<dynamic>" and finding.violation
+        for finding in scan_script(list_return, root=tmp_path)
+    )
+
+
+# --------------------------------------------------------------------------- #
+# task-81: real sinks, stock_meta coverage, proof wiring and failure cases
+# --------------------------------------------------------------------------- #
+def test_sql_argument_recognizes_keyword_sql_and_store_methods(tmp_path: Path) -> None:
+    script = tmp_path / "sinks.py"
+    _write_script(
+        script,
+        '''
+def keyword(conn):
+    conn.execute(sql="DELETE FROM manual_overrides WHERE id = ?")
+
+def store_query(store):
+    store.query("DROP TABLE manual_overrides")
+
+def read_query(duck):
+    duck.read_query("DELETE FROM income_statement WHERE id = ?")
+
+def execute_script(duck):
+    duck.execute_script("TRUNCATE TABLE stock_meta")
+
+def write_query(duck):
+    duck.write_query("UPDATE stock_meta SET name = 'x' WHERE stock_code = '1'")
+
+def alias_query(store):
+    run = store.query
+    run("DELETE FROM screening_results WHERE id = ?")
+''',
+    )
+    findings = scan_script(script, root=tmp_path)
+    assert sorted((finding.table, finding.op) for finding in findings) == [
+        ("income_statement", "delete"),
+        ("manual_overrides", "delete"),
+        ("manual_overrides", "drop"),
+        ("screening_results", "delete"),
+        ("stock_meta", "truncate"),
+        ("stock_meta", "update"),
+    ]
+    assert all(finding.violation for finding in findings)
+
+
+def test_keyword_sql_and_unknown_sinks_fail_closed(tmp_path: Path) -> None:
+    script = tmp_path / "unknown_sinks.py"
+    _write_script(
+        script,
+        '''
+def keyword_alert(conn, user_sql):
+    conn.execute(sql=user_sql)
+
+def store_alert(store, user_sql):
+    store.query(user_sql)
+
+def read_alert(duck, user_sql):
+    duck.read_query(sql=user_sql)
+
+def write_alert(duck, user_sql):
+    duck.write_query(user_sql)
+
+def script_alert(duck, user_sql):
+    duck.execute_script(user_sql)
+''',
+    )
+    findings = scan_script(script, root=tmp_path)
+    assert len(findings) == 5
+    assert all(finding.table == "<dynamic>" and finding.violation for finding in findings)
+
+
+def test_stock_meta_is_covered_and_existing_full_reload_is_explicitly_allowlisted() -> None:
+    from scripts.verify_no_dangerous_maintenance import (
+        COVERED_TABLES,
+        FULL_TABLE_RELOAD_ALLOWLIST,
+        MAIN_TABLES,
+    )
+
+    assert "stock_meta" in COVERED_TABLES
+    assert "import_csmar.py:stock_meta" in FULL_TABLE_RELOAD_ALLOWLIST
+    assert set(MAIN_TABLES) == {
+        "income_statement", "balance_sheet", "cash_flow",
+        "price_daily_raw", "price_daily_qfq", "indicator_snapshot",
+    }
+    findings = [
+        finding
+        for finding in scan_script(SCRIPTS_DIR / "import_csmar.py", root=SCRIPTS_DIR)
+        if finding.table == "stock_meta"
+    ]
+    assert len(findings) == 1
+    assert findings[0].allowlisted and not findings[0].violation
+
+
+def test_receiver_proof_rejects_unproven_reader_and_records_rejection(tmp_path: Path) -> None:
+    script = tmp_path / "bad_reader.py"
+    script.write_text(
+        "import sqlite3\n\n"
+        "class Reader:\n"
+        "    def __init__(self, path):\n"
+        "        self._sqlite = None\n"
+        "        self._path = path\n"
+        "\n"
+        "    @property\n"
+        "    def sqlite(self):\n"
+        "        if self._sqlite is None:\n"
+        "            self._sqlite = sqlite3.connect(self._path)\n"
+        "        return self._sqlite\n"
+        "\n"
+        "    def _cursor(self, sql):\n"
+        "        return self.sqlite.execute(sql)\n"
+        "\n"
+        "\n"
+        "def run(reader, user_sql):\n"
+        "    return reader._cursor(user_sql)\n",
+        encoding="utf-8",
+    )
+    findings = scan_script(script, root=tmp_path)
+    dynamic = [finding for finding in findings if finding.table == "<dynamic>"]
+    assert dynamic and all(finding.violation for finding in dynamic)
+    assert all(finding.proof != "readonly_connection" for finding in findings)
+    rejected = [finding for finding in findings if finding.coverage_kind == "proof_rejected"]
+    assert rejected and all(finding.rejections for finding in rejected)
+    assert any("not proven read-only" in finding.rejections for finding in rejected)
+
+
+def _history_source() -> str:
+    return (SCRIPTS_DIR / "repair_insurance_contract_liabilities_history.py").read_text(encoding="utf-8")
+
+
+def _history_variant(tmp_path: Path, name: str, mutate) -> list:
+    source = _history_source()
+    mutated = mutate(source)
+    if name != "baseline":
+        assert mutated != source, f"fixture mutation {name} did not change source"
+    path = tmp_path / f"history_{name}.py"
+    path.write_text(mutated, encoding="utf-8")
+    return scan_script(path, root=tmp_path)
+
+
+def test_history_contract_baseline_and_witness_sql_shape(tmp_path: Path) -> None:
+    baseline = _history_variant(tmp_path, "baseline", lambda source: source)
+    repaired = [finding for finding in baseline if finding.line == 354]
+    assert len(repaired) == 1
+    assert repaired[0].proof == "validated_literal_update"
+    assert not repaired[0].violation and repaired[0].has_where and repaired[0].has_guard
+
+    from scripts import repair_insurance_contract_liabilities_history as history
+
+    sql = history.update_sql(["601318", "601628"])
+    assert sql.startswith("UPDATE balance_sheet SET contract_liabilities = NULL")
+    assert "stock_code IN ('601318', '601628')" in sql
+    assert "AND contract_liabilities IS NOT NULL" in sql
+    assert "AND contract_liabilities <> 0" in sql
+
+
+def test_history_contract_negative_fixtures_are_failure_capable(tmp_path: Path) -> None:
+    def assert_repair_354_violates(findings: list) -> None:
+        assert any(
+            finding.line == 354 and finding.violation and finding.table == "<dynamic>"
+            for finding in findings
+        )
+
+    assert_repair_354_violates(_history_variant(
+        tmp_path, "no_isdigit",
+        lambda source: source.replace(
+            "if not code.isdigit() or len(code) != 6:",
+            "if len(code) != 6:",
+            1,
+        ),
+    ))
+    assert_repair_354_violates(_history_variant(
+        tmp_path, "no_len",
+        lambda source: source.replace(
+            "if not code.isdigit() or len(code) != 6:",
+            "if not code.isdigit():",
+            1,
+        ),
+    ))
+    assert_repair_354_violates(_history_variant(
+        tmp_path, "validator_bypass",
+        lambda source: source.replace(
+            "    wanted = normalize_codes(codes)\n",
+            "    wanted = codes\n",
+            1,
+        ),
+    ))
+    assert_repair_354_violates(_history_variant(
+        tmp_path, "or_one_equals_one",
+        lambda source: source.replace(
+            '        f"   AND {TARGET_COLUMN} IS NOT NULL\\n"',
+            '        f"   AND {TARGET_COLUMN} IS NOT NULL OR 1 = 1\\n"',
+            1,
+        ),
+    ))
+    assert_repair_354_violates(_history_variant(
+        tmp_path, "other_table",
+        lambda source: source.replace(
+            '        f"UPDATE balance_sheet SET {TARGET_COLUMN} = NULL\\n"',
+            '        f"UPDATE income_statement SET {TARGET_COLUMN} = NULL\\n"',
+            1,
+        ),
+    ))
+    for name, old, new in (
+        ("guard_non_dominating", "    if not yes:\n", "    if not yes and False:\n"),
+        ("guard_inverted", "    if not yes:\n", "    if yes:\n"),
+    ):
+        findings = _history_variant(
+            tmp_path, name, lambda source, old=old, new=new: source.replace(old, new, 1),
+        )
+        target = next(finding for finding in findings if finding.line == 354)
+        assert target.violation and not target.has_guard, name
+    phantom = _history_variant(
+        tmp_path, "phantom_helper",
+        lambda source: source.replace(
+            "def update_sql(codes: Sequence[str]) -> str:",
+            "def update_sql_phantom(codes: Sequence[str]) -> str:",
+            1,
+        ),
+    )
+    assert any(finding.line == 354 and finding.violation for finding in phantom)
+    assert_repair_354_violates(_history_variant(
+        tmp_path, "nonliteral_registry",
+        lambda source: source.replace(
+            'AFFECTED_CODES: tuple[str, ...] = ("601318", "601319", "601336", "601601", "601628")',
+            'AFFECTED_CODES: tuple[str, ...] = ("601318", "601319", "601336", "601601", "evil")',
+            1,
+        ),
+    ))
+    # Any other local call site passing raw unvalidated codes must fail the
+    # whole contract (no partial safe verdict for the repair call).
+    assert_repair_354_violates(_history_variant(
+        tmp_path, "extra_raw_call_site",
+        lambda source: source + "\n\ndef leaky(conn, raw_codes):\n    return conn.execute(update_sql(raw_codes))\n",
+    ))
+    native_findings = _history_variant(
+        tmp_path, "native_namespace_patch",
+        lambda source: source.replace(
+            "logger = logging.getLogger(__name__)\n",
+            "logger = logging.getLogger(__name__)\nstr.isdigit = lambda *args: True\n",
+            1,
+        ),
+    )
+    assert any(
+        finding.function == "repair" and finding.violation
+        for finding in native_findings
+    )
+
+
+# --------------------------------------------------------------------------- #
+# task-81: CSMAR structural parser/gate/lock/registry proofs + failure cases
+# --------------------------------------------------------------------------- #
+_CSMAR_CALLERS = (
+    "import_csmar_statement_items.py",
+    "import_csmar_tables_full.py",
+    "import_csmar_indicator_supplement.py",
+)
+_CSMAR_RUNTIME = Path("app/core/storage/csmar_atomic.py")
+
+
+def _csmar_fixture(tmp_path: Path, name: str = "project") -> Path:
+    root = tmp_path / name
+    scripts = root / "scripts"
+    scripts.mkdir(parents=True)
+    for caller in _CSMAR_CALLERS:
+        (scripts / caller).write_text(
+            (SCRIPTS_DIR / caller).read_text(encoding="utf-8"), encoding="utf-8",
+        )
+    runtime = root / _CSMAR_RUNTIME
+    runtime.parent.mkdir(parents=True)
+    runtime.write_text(
+        (PROJECT_ROOT / _CSMAR_RUNTIME).read_text(encoding="utf-8"), encoding="utf-8",
+    )
+    return root
+
+
+def _csmar_mutate(root: Path, caller: str, old: str, new: str) -> None:
+    path = root / "scripts" / caller
+    source = path.read_text(encoding="utf-8")
+    assert old in source, f"fixture mutation anchor not found in {caller}: {old!r}"
+    path.write_text(source.replace(old, new, 1), encoding="utf-8")
+
+
+def _csmar_violations(root: Path) -> list:
+    from scripts.verify_no_dangerous_maintenance import scan_runtime_sources
+
+    findings = scan_runtime_sources(root)
+    violations = [finding for finding in findings if finding.violation]
+    assert violations, "mutated CSMAR fixture must fail closed"
+    assert all(
+        finding.module_call and finding.table == "<dynamic>" for finding in violations
+    )
+    return violations
+
+
+def _csmar_caller_tables(root: Path) -> set[str]:
+    from scripts.verify_no_dangerous_maintenance import _csmar_known_tables
+
+    tables: set[str] = set()
+    for caller in _CSMAR_CALLERS:
+        found, problem = _csmar_known_tables(root / "scripts" / caller)
+        assert problem == "" and found
+        tables.update(found)
+    return tables
+
+
+def test_csmar_structural_proof_accepts_real_three_callers_in_isolated_project(
+    tmp_path: Path,
+) -> None:
+    from scripts.verify_no_dangerous_maintenance import scan_runtime_sources
+
+    root = _csmar_fixture(tmp_path)
+    tables = _csmar_caller_tables(root)
+    findings = scan_runtime_sources(root)
+    assert len(findings) == len(tables)
+    assert {finding.table for finding in findings} == tables
+    assert all(not finding.violation and finding.proof_status == "proven" for finding in findings)
+    assert all("known_tables" in finding.evidence for finding in findings)
+    assert all("parser --yes action=store_true default=False" in finding.evidence for finding in findings)
+    assert all("with exclusive_update(paths.duckdb_path)" in finding.evidence for finding in findings)
+    assert all("validate_plans" in finding.evidence for finding in findings)
+    assert all("runtime namespace guard clean" in finding.evidence for finding in findings)
+
+
+def test_csmar_comment_only_tokens_and_uncalled_dry_run_fail(tmp_path: Path) -> None:
+    root = _csmar_fixture(tmp_path, "comment_only")
+    caller = "import_csmar_statement_items.py"
+    _csmar_mutate(
+        root, caller,
+        '    ap.add_argument("--yes", action="store_true")\n',
+        '    # ap.add_argument("--yes", action="store_true")\n',
+    )
+    _csmar_mutate(
+        root, caller,
+        "    if not args.yes:\n        _dry_run(prepared)\n        return\n",
+        "    # if not args.yes: _dry_run(prepared); return\n",
+    )
+    text = (root / "scripts" / caller).read_text(encoding="utf-8")
+    # Every token the old substring detector looked for still appears, but only
+    # in comments or in the never-called helper definition.
+    assert "--yes" in text and "_dry_run(" in text and "if not args.yes" in text
+    assert "exclusive_update(" in text and "known_tables=KNOWN_TABLES" in text
+    _csmar_violations(root)
+
+
+def test_csmar_dead_guard_bool_inversion_and_parse_missing_fail(tmp_path: Path) -> None:
+    root = _csmar_fixture(tmp_path, "dead_guard")
+    caller = "import_csmar_tables_full.py"
+    _csmar_mutate(
+        root, caller,
+        "    if not args.yes:\n        _dry_run(prepared)\n        return\n",
+        "    if not args.yes and False:\n        _dry_run(prepared)\n        return\n",
+    )
+    assert "if not args.yes" in (root / "scripts" / caller).read_text(encoding="utf-8")
+    _csmar_violations(root)
+
+    root_inverted = _csmar_fixture(tmp_path, "bool_inversion")
+    _csmar_mutate(
+        root_inverted, caller,
+        '    ap.add_argument("--yes", action="store_true")\n',
+        '    ap.add_argument("--yes", action="store_false")\n',
+    )
+    _csmar_violations(root_inverted)
+
+    root_default = _csmar_fixture(tmp_path, "truthy_default")
+    _csmar_mutate(
+        root_default, caller,
+        '    ap.add_argument("--yes", action="store_true")\n',
+        '    ap.add_argument("--yes", action="store_true", default=True)\n',
+    )
+    _csmar_violations(root_default)
+
+    root_parse = _csmar_fixture(tmp_path, "parse_missing")
+    _csmar_mutate(root_parse, caller, "    args = ap.parse_args()\n", "    args = None\n")
+    _csmar_violations(root_parse)
+
+    root_dry = _csmar_fixture(tmp_path, "dry_run_uncalled")
+    _csmar_mutate(
+        root_dry, caller,
+        "    if not args.yes:\n        _dry_run(prepared)\n        return\n",
+        "    if not args.yes:\n        return\n",
+    )
+    _csmar_violations(root_dry)
+
+
+def test_csmar_guard_after_write_and_execute_outside_lock_fail(tmp_path: Path) -> None:
+    root = _csmar_fixture(tmp_path, "guard_after_write")
+    caller = "import_csmar_statement_items.py"
+    path = root / "scripts" / caller
+    source = path.read_text(encoding="utf-8")
+    guard = "    if not args.yes:\n        _dry_run(prepared)\n        return\n"
+    assert guard in source
+    source = source.replace(guard, "", 1)
+    anchor = "    evidence = {"
+    assert anchor in source
+    source = source.replace(anchor, guard + anchor, 1)
+    path.write_text(source, encoding="utf-8")
+    _csmar_violations(root)
+
+    root_lock = _csmar_fixture(tmp_path, "execute_outside_lock")
+    _csmar_mutate(
+        root_lock, caller,
+        "    with exclusive_update(paths.duckdb_path):\n",
+        "    if True:\n",
+    )
+    _csmar_violations(root_lock)
+
+
+def test_csmar_extra_caller_registry_mutation_and_runtime_tamper_fail(tmp_path: Path) -> None:
+    root = _csmar_fixture(tmp_path, "extra_caller")
+    extra = root / "scripts" / "evil_csmar_caller.py"
+    extra.write_text(
+        "from app.core.storage import csmar_atomic\n"
+        "def main():\n"
+        "    csmar_atomic.execute_atomic_write()\n",
+        encoding="utf-8",
+    )
+    _csmar_violations(root)
+
+    root_registry = _csmar_fixture(tmp_path, "registry_mutation")
+    _csmar_mutate(
+        root_registry, "import_csmar_tables_full.py",
+        "KNOWN_TABLES = frozenset(TABLE_FILES)\n",
+        "KNOWN_TABLES = frozenset(TABLE_FILES)\nKNOWN_TABLES |= {'evil_extra'}\n",
+    )
+    _csmar_violations(root_registry)
+
+    root_runtime = _csmar_fixture(tmp_path, "runtime_tamper")
+    runtime = root_runtime / _CSMAR_RUNTIME
+    runtime_source = runtime.read_text(encoding="utf-8")
+    gate = "if table not in known_tables or not _SIMPLE_IDENT.fullmatch(table):"
+    assert gate in runtime_source
+    runtime.write_text(
+        runtime_source.replace(gate, "if False:"), encoding="utf-8",
+    )
+    _csmar_violations(root_runtime)
+
+    root_guard = _csmar_fixture(tmp_path, "namespace_patch")
+    _csmar_mutate(
+        root_guard, "import_csmar_statement_items.py",
+        "logger = logging.getLogger(__name__)\n",
+        "logger = logging.getLogger(__name__)\nstr.isdigit = lambda *args: True\n",
+    )
+    _csmar_violations(root_guard)
+
+def test_cold_archive_unsupported_fixture_stays_violation(tmp_path: Path) -> None:
+    scripts = tmp_path / "scripts"
+    scripts.mkdir()
+    for name in ("cold_archive_switch.py", "cold_archive_split.py"):
+        (scripts / name).write_text(
+            (SCRIPTS_DIR / name).read_text(encoding="utf-8"), encoding="utf-8",
+        )
+    baseline = scan_script(scripts / "cold_archive_switch.py", root=scripts)
+    assert all(not finding.violation for finding in baseline)
+    assert any(finding.proof == "cold_archive_ddl" for finding in baseline)
+
+    path = scripts / "cold_archive_switch.py"
+    source = path.read_text(encoding="utf-8")
+    guard = "    if authorized is None:\n"
+    assert guard in source
+    path.write_text(source.replace(guard, "    if False:\n", 1), encoding="utf-8")
+    findings = scan_script(path, root=scripts)
+    rejected = [
+        finding for finding in findings
+        if finding.line in {577, 681} and finding.violation
+    ]
+    assert rejected, "cold DDL proof rejection must stay a violation, never covered"
+    assert all(finding.proof != "cold_archive_ddl" for finding in findings)
+    assert any(finding.coverage_kind == "proof_rejected" for finding in rejected)
+
+def test_fresh_fixture_target_proof_rejects_missing_refusal(tmp_path: Path) -> None:
+    root = tmp_path / "scripts"
+    root.mkdir()
+    path = root / "create_performance_fixture.py"
+    source = (SCRIPTS_DIR / "create_performance_fixture.py").read_text(encoding="utf-8")
+    path.write_text(source, encoding="utf-8")
+    covered = scan_script(path, root=root)
+    target = next(finding for finding in covered if finding.line == 109)
+    assert not target.violation and target.proof == "fresh_external_fixture_target"
+
+    refusal = "    if target_root.exists():\n"
+    assert refusal in source
+    path.write_text(source.replace(refusal, "    if False:\n", 1), encoding="utf-8")
+    mutated = scan_script(path, root=root)
+    target = next(finding for finding in mutated if finding.line == 109)
+    assert target.violation and target.proof != "fresh_external_fixture_target"
+
+    outside = "    if target_root == source_root or source_root in target_root.parents:\n"
+    assert outside in source
+    path.write_text(source.replace(outside, "    if False:\n", 1), encoding="utf-8")
+    mutated = scan_script(path, root=root)
+    target = next(finding for finding in mutated if finding.line == 109)
+    assert target.violation and target.proof != "fresh_external_fixture_target"
+
+
+
+
+# --------------------------------------------------------------------------- #
+# task-81/main-write-lock-proof: confirmation vs writer-lock contract
+# --------------------------------------------------------------------------- #
+_LOCK_TARGETS = (
+    "rebuild_share_capital.py",
+    "repair_sse_circ_from_tencent.py",
+    "revert_sse_circ.py",
+)
+_LOCK_WITH = "with exclusive_update(paths.duckdb_path):"
+
+
+def _lock_mutant(tmp_path: Path, script_name: str, mutate) -> list:
+    source = (SCRIPTS_DIR / script_name).read_text(encoding="utf-8")
+    mutated = mutate(source)
+    assert mutated != source, f"mutation on {script_name} did not change source"
+    target = tmp_path / script_name
+    target.write_text(mutated, encoding="utf-8")
+    return scan_script(target, root=tmp_path)
+
+
+def _stock_meta_update(findings: list) -> list:
+    return [
+        finding for finding in findings
+        if finding.table == "stock_meta" and finding.op == "update"
+        and finding.function == "main" and finding.violation
+    ]
+
+
+@pytest.mark.parametrize("script_name", _LOCK_TARGETS)
+def test_cli_writer_lock_and_confirmation_baseline_are_proven(script_name: str) -> None:
+    findings = scan_script(SCRIPTS_DIR / script_name, root=SCRIPTS_DIR)
+    assert findings and all(not finding.violation for finding in findings), [
+        finding.describe() for finding in findings
+    ]
+    target = next(
+        finding for finding in findings
+        if finding.table == "stock_meta" and finding.op == "update"
+        and finding.function == "main"
+    )
+    assert target.has_guard and target.has_lock and target.requires_lock
+    assert "guard:dominates" in target.evidence
+    assert "lock:dominates" in target.evidence
+    assert "exclusive_update(paths.duckdb_path)" in target.evidence
+    assert "confirm=confirm_destructive,yes" in target.evidence
+
+
+def _remove_yes_argument(source: str) -> str:
+    mutated = re.sub(
+        r'    parser\.add_argument\(\n'
+        r'        "--yes", action="store_true", default=False,\n'
+        r'        help="[^"]*",\n'
+        r'    \)\n',
+        "",
+        source,
+        count=1,
+    )
+    assert mutated != source, "remove_yes_argument anchor not found"
+    return mutated
+
+
+def _alias_fake_lock(source: str) -> str:
+    mutated = source.replace(
+        "from app.core.storage.update_lock import UpdateLockError, exclusive_update",
+        "from contextlib import nullcontext\nexclusive_update = nullcontext",
+        1,
+    )
+    assert mutated != source, "alias_fake_lock anchor not found"
+    return mutated
+
+
+def _lock_mutations() -> list[tuple[str, object, str]]:
+    return [
+        (
+            "delete_exclusive_update",
+            lambda source: source.replace(_LOCK_WITH, "if True:", 1),
+            "missing writer lock",
+        ),
+        (
+            "dead_dry_guard",
+            lambda source: source.replace("if not args.yes:", "if not args.yes and False:", 1),
+            "missing dominating --yes/dry-run gate",
+        ),
+        (
+            "delete_dry_guard",
+            lambda source: source.replace("if not args.yes:", "if False:", 1),
+            "missing dominating --yes/dry-run gate",
+        ),
+        (
+            "delete_confirm_gate",
+            lambda source: source.replace("if not confirm_destructive(args.yes):", "if False:", 1),
+            "missing dominating canonical confirm_destructive gate",
+        ),
+        (
+            "store_false",
+            lambda source: source.replace(
+                '"--yes", action="store_true"', '"--yes", action="store_false"', 1,
+            ),
+            "must be literal action=store_true default=False",
+        ),
+        (
+            "default_true",
+            lambda source: re.sub(
+                r'"--yes", action="store_true"(?:, default=False)?',
+                '"--yes", action="store_true", default=True',
+                source,
+                count=1,
+            ),
+            "must be literal action=store_true default=False",
+        ),
+        (
+            "wrong_lock_path",
+            lambda source: source.replace(
+                _LOCK_WITH, "with exclusive_update(Path('other.duckdb')):", 1,
+            ),
+            "missing writer lock",
+        ),
+        ("alias_fake_lock", _alias_fake_lock, "missing writer lock"),
+        (
+            "transaction_is_not_a_lock",
+            lambda source: source.replace(_LOCK_WITH, "with duck.transaction():", 1),
+            "missing writer lock",
+        ),
+        (
+            "parser_never_bound",
+            lambda source: source.replace("args = parser.parse_args(argv)", "args = None", 1),
+            "parser not bound",
+        ),
+        ("remove_yes_argument", _remove_yes_argument, "missing --yes write switch"),
+        (
+            "move_init_out_of_lock",
+            lambda source: source.replace(
+                "        with exclusive_update(paths.duckdb_path):\n"
+                "            init_duckdb_schema(duck)\n",
+                "        init_duckdb_schema(duck)\n"
+                "        with exclusive_update(paths.duckdb_path):\n",
+                1,
+            ),
+            "schema_init@",
+        ),
+    ]
+
+
+@pytest.mark.parametrize("script_name", _LOCK_TARGETS)
+def test_cli_single_point_contract_mutations_fail_closed(tmp_path: Path, script_name: str) -> None:
+    for case_name, mutate, expected in _lock_mutations():
+        findings = _lock_mutant(tmp_path, script_name, mutate)
+        violations = _stock_meta_update(findings)
+        assert violations, (
+            f"{script_name}:{case_name} must be rejected; "
+            f"{[finding.describe() for finding in findings]}"
+        )
+        assert expected in violations[0].contract_problem, (
+            script_name, case_name, violations[0].contract_problem,
+        )
+        assert violations[0].requires_lock
+
+
+def test_cli_lock_coverage_mutations_fail_closed(tmp_path: Path) -> None:
+    for script_name in ("rebuild_share_capital.py", "repair_sse_circ_from_tencent.py"):
+        findings = _lock_mutant(
+            tmp_path, script_name,
+            lambda source: source.replace(
+                "        with exclusive_update(paths.duckdb_path):\n"
+                "            init_duckdb_schema(duck)\n"
+                "            with duck.transaction() as conn:\n",
+                "        with duck.transaction() as conn:\n"
+                "            init_duckdb_schema(duck)\n"
+                "            with exclusive_update(paths.duckdb_path):\n",
+                1,
+            ),
+        )
+        violations = _stock_meta_update(findings)
+        assert violations, script_name
+        assert "transaction@line" in violations[0].contract_problem, violations[0].contract_problem
+
+    revert_backup = _lock_mutant(
+        tmp_path, "revert_sse_circ.py",
+        lambda source: source.replace(
+            "        with exclusive_update(paths.duckdb_path):\n"
+            "            init_duckdb_schema(duck)\n"
+            "            backup_tables(duck, [\"stock_meta\"], tag=\"revert-sse-circ\")\n",
+            "        backup_tables(duck, [\"stock_meta\"], tag=\"revert-sse-circ\")\n"
+            "        with exclusive_update(paths.duckdb_path):\n"
+            "            init_duckdb_schema(duck)\n",
+            1,
+        ),
+    )
+    revert_backup_violations = _stock_meta_update(revert_backup)
+    assert revert_backup_violations
+    assert "backup@line" in revert_backup_violations[0].contract_problem
+
+    revert_tx = _lock_mutant(
+        tmp_path, "revert_sse_circ.py",
+        lambda source: source.replace(
+            "        with exclusive_update(paths.duckdb_path):\n"
+            "            init_duckdb_schema(duck)\n"
+            "            backup_tables(duck, [\"stock_meta\"], tag=\"revert-sse-circ\")\n"
+            "            with duck.transaction() as conn:\n"
+            "                conn.execute(UPDATE_SQL)\n",
+            "        with duck.transaction() as conn:\n"
+            "            with exclusive_update(paths.duckdb_path):\n"
+            "                init_duckdb_schema(duck)\n"
+            "                backup_tables(duck, [\"stock_meta\"], tag=\"revert-sse-circ\")\n"
+            "                conn.execute(UPDATE_SQL)\n",
+            1,
+        ),
+    )
+    revert_tx_violations = _stock_meta_update(revert_tx)
+    assert revert_tx_violations
+    assert "transaction@line" in revert_tx_violations[0].contract_problem
+
+
+@pytest.mark.parametrize(
+    ("script_name", "expected_evidence"),
+    (
+        ("_clean_overrides.py", "lock_factory fallback to canonical exclusive_update"),
+        ("clean-formal-test-residue.py", "lock_factory fallback to canonical exclusive_update"),
+        ("fetch_balance_sheet_subjects.py", "exclusive_update(database_path)"),
+        ("compute_stock_beta.py", "lock:all_call_sites"),
+    ),
+)
+def test_writer_lock_factory_and_caller_paths_are_proven(
+    script_name: str, expected_evidence: str,
+) -> None:
+    findings = scan_script(SCRIPTS_DIR / script_name, root=SCRIPTS_DIR)
+    assert findings and all(not finding.violation for finding in findings), [
+        finding.describe() for finding in findings
+    ]
+    locked = [finding for finding in findings if finding.has_lock]
+    assert locked and all(finding.requires_lock for finding in locked)
+    assert any(expected_evidence in finding.evidence for finding in locked), [
+        finding.evidence for finding in locked
+    ]
+
+
+@pytest.mark.parametrize(
+    "script_name",
+    (
+        "repair_insurance_contract_liability.py",
+        "repair_insurance_contract_liabilities_history.py",
+    ),
+)
+def test_conditional_exclusive_proves_real_caller_and_not_no_lock(script_name: str) -> None:
+    findings = scan_script(SCRIPTS_DIR / script_name, root=SCRIPTS_DIR)
+    assert findings and all(not finding.violation for finding in findings), [
+        finding.describe() for finding in findings
+    ]
+    target = findings[0]
+    assert target.has_lock and target.requires_lock
+    assert "conditional:exclusive_update(lock_path)" in target.evidence
+    assert "callers=all in-file callers pass validated paths through lock_path" in target.evidence
+    assert "no_lock/no-op branch is not authorized as a lock" in target.evidence
+
+
+def test_optional_no_lock_caller_is_not_authorized(tmp_path: Path) -> None:
+    source = '''
+import argparse
+from contextlib import contextmanager
+from app.core.storage.path_policy import require_formal_maintenance_paths
+from app.core.storage.update_lock import exclusive_update
+
+
+@contextmanager
+def _no_lock():
+    yield
+
+
+def repair(duck, *, yes=False, lock_path=None):
+    if not yes:
+        return 0
+    lock = exclusive_update(lock_path) if lock_path is not None else _no_lock()
+    with lock:
+        with duck.transaction() as conn:
+            conn.execute("UPDATE stock_meta SET total_shares = 1 WHERE stock_code = '600001'")
+    return 0
+
+
+def main(argv=None):
+    parser = argparse.ArgumentParser()
+    parser.add_argument("--yes", action="store_true", default=False)
+    args = parser.parse_args(argv)
+    paths = require_formal_maintenance_paths()
+    return repair(None, yes=args.yes, lock_path=paths.duckdb_path)
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())
+'''
+    path = tmp_path / "conditional_lock.py"
+    path.write_text(source, encoding="utf-8")
+    findings = scan_script(path, root=tmp_path)
+    assert findings and all(not finding.violation for finding in findings), [
+        finding.describe() for finding in findings
+    ]
+    assert findings[0].has_lock and findings[0].requires_lock
+    assert "conditional:exclusive_update(lock_path)" in findings[0].evidence
+
+    nullable = source.replace("lock_path=paths.duckdb_path", "lock_path=None")
+    assert nullable != source
+    path.write_text(nullable, encoding="utf-8")
+    findings = scan_script(path, root=tmp_path)
+    violations = [finding for finding in findings if finding.violation]
+    assert violations
+    assert "missing writer lock" in violations[0].contract_problem
+    assert "conditional lock" in violations[0].contract_problem
+
+    no_lock = source.replace(
+        "lock = exclusive_update(lock_path) if lock_path is not None else _no_lock()",
+        "lock = _no_lock()",
+    )
+    assert no_lock != source
+    path.write_text(no_lock, encoding="utf-8")
+    findings = scan_script(path, root=tmp_path)
+    violations = [finding for finding in findings if finding.violation]
+    assert violations and "missing writer lock" in violations[0].contract_problem
+
+
+def test_uncalled_lock_helper_does_not_authorize_writes(tmp_path: Path) -> None:
+    source = '''
+import argparse
+from app.core.storage.path_policy import require_formal_maintenance_paths
+from app.core.storage.update_lock import exclusive_update
+
+
+def _reserve_lock(paths):
+    with exclusive_update(paths.duckdb_path):
+        return None
+
+
+def main(argv=None):
+    parser = argparse.ArgumentParser()
+    parser.add_argument("--yes", action="store_true", default=False)
+    args = parser.parse_args(argv)
+    if not args.yes:
+        return 0
+    paths = require_formal_maintenance_paths()
+    duck.write_query("DELETE FROM stock_beta WHERE stock_code = '600001'")
+    return 0
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())
+'''
+    path = tmp_path / "uncalled_helper.py"
+    path.write_text(source, encoding="utf-8")
+    findings = scan_script(path, root=tmp_path)
+    violations = [finding for finding in findings if finding.violation]
+    assert violations, [finding.describe() for finding in findings]
+    assert any("missing writer lock" in finding.contract_problem for finding in violations)

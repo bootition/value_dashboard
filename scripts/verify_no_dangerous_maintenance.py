@@ -1,74 +1,152 @@
-"""静态检查：`scripts/` 下不得存在未加守卫的主表 DELETE。
+"""Static guards for destructive maintenance SQL and import-time execution.
 
-背景（reports/120 §5.6）
-------------------------
-`scripts/patch_deducted_profit.py` 曾执行
+Coverage is deliberately finite: DELETE/UPDATE/DROP/TRUNCATE against DuckDB main
+tables, stock_beta, raw_response_archive_partitions and the listed SQLite
+metadata tables, plus the CSMAR runtime DML in app/core/storage/csmar_atomic.py.
+A small SQLite lexer handles quoted and schema-qualified names and splits
+statements outside strings/comments. Literal/alias/subscript/items()/keys()
+values and module constants are over-approximated; a visible destructive prefix
+with an unknown table fails closed.
 
-    DELETE FROM income_statement WHERE report_date > '2025-03-31'
+Authorization must dominate the dangerous call: an early unauthorized return or
+raise on every incoming path, an executing-if branch, an enclosing
+exclusive_update context, or a finite guard helper whose body rejects a guard
+flag / write lock. Guards nested in optional branches/loops do not authorize a
+later call. A function whose own SQL is unguarded is only accepted when every
+call site in the file is itself guarded. Names, docstrings, comments and
+post-write assertions do not count as guards. Module-level destructive calls
+and store construction always fail closed. The exact __main__ branch is still
+audited, and argparse set_defaults(func=...) dispatch is expanded; unknown
+dispatch stays conservative.
 
-再从 CSV 回灌。CSV 不完整就会把三表打空。该脚本已移入
-`scripts/legacy_dangerous/`，但同类写法可能被复制回来。本检查把
-"危险维护脚本"变成可执行门禁：
-
-- 扫描范围：`scripts/**/*.py`，递归，跳过 `legacy_dangerous/`；
-- 危险对象：`DELETE FROM <主表>`，主表 =
-  `income_statement | balance_sheet | cash_flow |
-   price_daily_raw | price_daily_qfq | indicator_snapshot`；
-- 守卫启发式（与任务书一致）：
-  * 同一个函数内必须出现 `WHERE`（或命中显式全表重载白名单）；
-  * 同一个函数内必须出现 `--yes` / `dry_run` / `confirm_destructive`
-    等显式确认标记。
-- 任一条件不满足 → 打印违规清单并退出 1。
-
-已知局限（有意为之，避免误报）
-------------------------------
-- 只检查 `xxx.execute("...")` 的第一个参数是字符串常量的调用；
-  变量拼接 / 动态表名（如 `DELETE FROM {table}`）无法静态判定，
-  不在此检查范围——这类脚本需人工评审。
-- 文档字符串里的示例 SQL 不会被当成真实执行（只看 AST Call 参数）。
+Three proof-carrying exceptions are recognized structurally, never by name:
+* fresh destination databases: a dest.exists() refusal precedes a connector
+  call whose body passes that same path to duckdb.connect, so DELETE/DROP on
+  the fresh connection cannot destroy pre-existing data;
+* quoted runtime identifiers derived from an authorized manifest/config table:
+  the helper must escape embedded quotes, the name must carry a literal parked
+  suffix, and the caller must reject a None authorization before the DDL.
+* engine-enforced read-only connections: a class field/property (or one local
+  alias) must be bound to a literal duckdb.connect(..., read_only=True) or a
+  literal sqlite3 "file:...?mode=ro" URI with uri=True, with no rebinding.
+  DuckDB read_only is instance-wide (ATTACH is rejected too); SQLite mode=ro is
+  per-database, so unknown or ATTACH/DETACH statements stay unknown/violation.
+  The proof is recorded on the finding; it never fabricates a WHERE or guard.
 """
 
 from __future__ import annotations
 
 import argparse
 import ast
+import copy
 import re
 import sys
 from dataclasses import dataclass
 from pathlib import Path
 
 PROJECT_ROOT = Path(__file__).resolve().parents[1]
+if str(PROJECT_ROOT) not in sys.path:
+    sys.path.insert(0, str(PROJECT_ROOT))
+
+from scripts import (  # noqa: E402
+    _cold_ddl_ast,
+    _sql_ast_bindings,
+    _sql_literal_ast,
+    _sql_readonly_ast,
+)
+
 DEFAULT_SCRIPTS_ROOT = PROJECT_ROOT / "scripts"
 EXCLUDED_DIR_NAMES = frozenset({"legacy_dangerous", "__pycache__"})
-
 MAIN_TABLES = frozenset({
-    "income_statement",
-    "balance_sheet",
-    "cash_flow",
-    "price_daily_raw",
-    "price_daily_qfq",
-    "indicator_snapshot",
+    "income_statement", "balance_sheet", "cash_flow",
+    "price_daily_raw", "price_daily_qfq", "indicator_snapshot",
 })
-
-# 显式白名单：整表 DELETE 后立即全量重载的导入脚本。
-# 键 = 相对 scripts/ 的 POSIX 路径 + 表名；新增条目必须人工评审后登记。
+SQLITE_DANGEROUS_TABLES = frozenset({
+    "manual_overrides", "watchlist", "stock_blacklist", "blacklist_rules",
+    "blacklist_floating", "blacklist_floating_events", "screening_rules",
+    "screening_results", "screening_drafts", "plans", "config",
+})
+#: Beyond the historical delete-only set: derived beta rows and the archive
+#: registry were moved into checked maintenance SQL, so they stay covered.
+COVERED_EXTRA_TABLES = frozenset(
+    {"stock_meta", "stock_beta", "raw_response_archive_partitions"}
+)
+PROTECTED_TABLES = MAIN_TABLES | SQLITE_DANGEROUS_TABLES
+COVERED_TABLES = PROTECTED_TABLES | COVERED_EXTRA_TABLES
 FULL_TABLE_RELOAD_ALLOWLIST = frozenset({
     "import_csmar.py:balance_sheet",
     "import_csmar.py:income_statement",
     "import_csmar.py:cash_flow",
+    "import_csmar.py:stock_meta",
 })
-
-_DELETE_RE = re.compile(r"\bDELETE\s+FROM\s+([A-Za-z_][A-Za-z0-9_]*)", re.IGNORECASE)
-_WHERE_RE = re.compile(r"\bWHERE\b", re.IGNORECASE)
-_GUARD_RE = re.compile(
-    r"--yes|dry[_-]?run|\bdry_run\b|args\.yes|confirm_destructive",
-    re.IGNORECASE,
+_GUARD_NAMES = frozenset({"dry_run", "yes", "execute", "confirm", "confirmation", "confirm_destructive"})
+_DANGEROUS_FACTORY_NAMES = frozenset({"SQLiteStore", "DuckDBStore"})
+_LOCK_PROBES = frozenset({"any_write_lock_active", "is_write_lock_active", "write_lock_active", "exclusive_update"})
+_CSMAR_CALLER_SCRIPTS = (
+    "import_csmar_statement_items.py",
+    "import_csmar_tables_full.py",
+    "import_csmar_indicator_supplement.py",
 )
+_CSMAR_RUNTIME_RELATIVE = Path("app/core/storage/csmar_atomic.py")
+_DERIVED_PREFIX = "__derived_identifier__"
+_UNKNOWN = object()
+_DangerousOp = tuple[str, str, bool, str]
+#: Deterministic work budget for the bounded legacy provenance resolver.
+#: Exhaustion is conservative: later call sites stay unresolved (fail-closed),
+#: never proven.  This prevents a large module's call graph from turning the
+#: repository scan into an unbounded fixpoint (the old full scan was killed).
+_PROVENANCE_BUDGET = 2500
+
+#: SQL sink method names recognized on explicit receivers (`conn.execute`,
+#: `store.query`, `duck.read_query`, `duck.execute_script`, `duck.write_query`).
+#: The set is shared with the proof modules (cold DDL sink set) instead of
+#: relying on a local short list.
+_SQL_SINK_METHODS = frozenset(
+    {"execute", "executemany", "executescript", "sql", "query", "read_query",
+     "execute_script", "write_query"}
+)
+#: Keyword names accepted for the SQL payload of those sinks (``sql=`` and the
+#: historical ``query=`` keyword). Unknown keywords never carry SQL implicitly.
+_SQL_ARGUMENT_KEYWORDS = ("query", "sql")
+#: Proofs that establish a non-destructive fact by themselves (not a guard,
+#: not an allowlist): strict SELECT SQL shape, engine-enforced read-only
+#: capability, fresh-destination schema init and authorized cold DDL.
+_SAFE_PROOFS = frozenset(
+    {"readonly_connection", "strict_select_cursor", "fresh_only_schema_init", "cold_archive_ddl", "fresh_external_fixture_target"}
+)
+#: Proofs that carry their own non-write authorization and therefore are not
+#: subject to the generic CLI writer-lock contract.  Cold DDL, fresh targets,
+#: engine-enforced read-only connections and the CSMAR runtime registry keep
+#: their dedicated structural proofs (see ``_sql_readonly_ast``,
+#: ``_cold_ddl_ast`` and ``_csmar_*`` in this module).
+_LOCK_EXEMPT_PROOFS = frozenset({
+    "readonly_connection", "strict_select_cursor", "fresh_only_schema_init",
+    "fresh_destination", "fresh_external_fixture_target", "cold_archive_ddl",
+    "quoted_identifier+authorized_registry", "finite_registry+identifier_rejection",
+})
+_LOCK_MODULE = "app.core.storage.update_lock"
+_PATH_POLICY_MODULE = "app.core.storage.path_policy"
+_STORE_MODULES = {
+    "app.core.storage.sqlite_store": {"SQLiteStore"},
+    "app.core.storage.duckdb_store": {"DuckDBStore"},
+}
+_CONTEXT_MODULES = {
+    _PATH_POLICY_MODULE: {
+        "require_formal_maintenance_paths", "resolve_and_validate_paths", "DatabasePathSet",
+    },
+    "app.core.storage.schema": {"init_duckdb_schema"},
+    "scripts._maintenance_safety": {"backup_tables", "confirm_destructive"},
+    "_maintenance_safety": {"backup_tables", "confirm_destructive"},
+    **_STORE_MODULES,
+}
+_PROTECTED_DB_METHODS = frozenset({"transaction", "write_connection"})
+_LOW_LEVEL_FLAGS = frozenset({"yes", "execute", "dry_run"})
+_CONFIRM_FLAGS = frozenset({"confirm", "confirmation"})
 
 
 @dataclass(frozen=True)
 class DeleteFinding:
-    """一条 `DELETE FROM` 主表语句及其守卫判定。"""
+    """One covered SQL operation or an import-time destructive call."""
 
     path: Path
     line: int
@@ -78,67 +156,5845 @@ class DeleteFinding:
     has_where: bool
     has_guard: bool
     allowlisted: bool
+    schema: str = ""
+    module_call: bool = False
+    op: str = "delete"
+    proof: str = ""
+    evidence: str = ""
+    proof_status: str = ""
+    proof_owners: str = ""
+    coverage_kind: str = ""
+    rejections: str = ""
+    has_lock: bool = False
+    requires_lock: bool = False
+    contract_problem: str = ""
+    lock_evidence: str = ""
 
     @property
     def violation(self) -> bool:
-        # 全表重载白名单只替代 WHERE 条件，仍然要求显式 --yes/dry_run。
-        scope_guarded = self.has_where or self.allowlisted
-        return not scope_guarded or not self.has_guard
+        if self.module_call:
+            return True
+        # Real proof results are never inferred from a name or a guard claim.
+        # Only the four proof kinds that establish a non-destructive fact on
+        # their own may bypass the legacy WHERE/guard shape; every other
+        # proof still has to satisfy the rule below.
+        if self.proof in _SAFE_PROOFS:
+            return False
+        # Engine-enforced read-only connections cannot write the database; the
+        # proof records the concrete connect() capability instead of pretending
+        # a WHERE clause or guard exists.
+        if self.proof == "readonly_connection":
+            return False
+        if self.table == "<dynamic>":
+            return True
+        if not (self.has_where or self.allowlisted or self.proof):
+            return True
+        # A real CLI write command must satisfy its structural contract: literal
+        # writer flag, real parser binding, dry-run/confirmation gates and a
+        # writer lock that dominates every protected write/setup call.  The
+        # contract text names the exact missing fact so a rejection is never a
+        # generic exception or a name-based allowlist.
+        if self.contract_problem:
+            return True
+        if self.requires_lock and not self.has_lock:
+            return True
+        return not self.has_guard
 
     def describe(self) -> str:
-        state = "VIOLATION" if self.violation else "ok"
+        extras = []
+        if self.proof_status:
+            extras.append(f"status={self.proof_status}")
+        if self.coverage_kind:
+            extras.append(f"coverage={self.coverage_kind}")
+        if self.proof_owners:
+            extras.append(f"owners={self.proof_owners}")
+        if self.rejections:
+            extras.append(f"rejections={self.rejections}")
         return (
-            f"[{state}] {self.path.name}:{self.line} "
-            f"table={self.table} function={self.function or '<module>'} "
+            f"[{'VIOLATION' if self.violation else 'ok'}] {self.path.name}:{self.line} "
+            f"op={self.op} table={self.table} function={self.function or '<module>'} "
             f"where={self.has_where} guard={self.has_guard} "
-            f"allowlisted={self.allowlisted}"
+            f"lock={self.has_lock} requires_lock={self.requires_lock} "
+            f"allowlisted={self.allowlisted} module={self.module_call}"
+            + (f" schema={self.schema}" if self.schema else "")
+            + (f" proof={self.proof}" if self.proof else "")
+            + (" " + " ".join(extras) if extras else "")
+            + (f" contract={self.contract_problem}" if self.contract_problem else "")
+            + (f" evidence={self.evidence}" if self.evidence else "")
         )
 
 
-def _string_literal(node: ast.AST | None) -> str | None:
-    """Return the literal text of a str / f-string node, or None."""
+# --------------------------------------------------------------------------- #
+# bounded constant evaluation (no arbitrary Python execution)
+# --------------------------------------------------------------------------- #
+def _const_value(node: ast.AST, consts: dict[str, object], depth: int = 0) -> object:
+    if depth > 12:
+        return _UNKNOWN
+    if isinstance(node, ast.Constant):
+        return node.value
+    if isinstance(node, ast.Name):
+        return consts.get(node.id, _UNKNOWN)
+    if isinstance(node, ast.BinOp) and isinstance(node.op, ast.Add):
+        left = _const_value(node.left, consts, depth + 1)
+        right = _const_value(node.right, consts, depth + 1)
+        if isinstance(left, str) and isinstance(right, str):
+            return left + right
+        if isinstance(left, (int, float)) and isinstance(right, (int, float)) and not isinstance(left, bool):
+            return left + right
+        return _UNKNOWN
+    if isinstance(node, ast.JoinedStr):
+        parts: list[str] = []
+        for value in node.values:
+            if isinstance(value, ast.Constant) and isinstance(value.value, str):
+                parts.append(value.value)
+                continue
+            if isinstance(value, ast.FormattedValue):
+                rendered = _const_value(value.value, consts, depth + 1)
+                if isinstance(rendered, str):
+                    parts.append(rendered)
+                    continue
+                if type(rendered) in {str, int, float, bool}:
+                    # Bounded scalar interpolation: thresholds/counts embedded in an
+                    # otherwise literal SELECT do not make it a dynamic query.
+                    parts.append(str(rendered))
+                    continue
+            return _UNKNOWN
+        return "".join(parts)
+    if isinstance(node, ast.Subscript):
+        base = _const_value(node.value, consts, depth + 1)
+        key = _const_value(node.slice, consts, depth + 1)
+        try:
+            if key is not _UNKNOWN:
+                return base[key]  # type: ignore[index]
+        except (KeyError, IndexError, TypeError):
+            return _UNKNOWN
+        return _UNKNOWN
+    if isinstance(node, (ast.List, ast.Tuple, ast.Set)):
+        values = [_const_value(item, consts, depth + 1) for item in node.elts]
+        if any(value is _UNKNOWN for value in values):
+            return _UNKNOWN
+        return tuple(values) if isinstance(node, ast.Tuple) else list(values)
+    if isinstance(node, ast.Dict):
+        result: dict[object, object] = {}
+        for key_node, value_node in zip(node.keys, node.values, strict=True):
+            key = _const_value(key_node, consts, depth + 1) if key_node is not None else _UNKNOWN
+            value = _const_value(value_node, consts, depth + 1)
+            if key is _UNKNOWN or value is _UNKNOWN:
+                return _UNKNOWN
+            result[key] = value
+        return result
+    if isinstance(node, ast.Call) and isinstance(node.func, ast.Name) and len(node.args) == 1 and not node.keywords:
+        argument = _const_value(node.args[0], consts, depth + 1)
+        if node.func.id in {"frozenset", "set"} and isinstance(argument, dict):
+            return frozenset(argument)
+        if node.func.id in {"frozenset", "set"} and isinstance(argument, (list, tuple, set, frozenset)):
+            return frozenset(argument)
+        if node.func.id == "tuple" and isinstance(argument, (list, tuple, set, frozenset)):
+            return tuple(argument)
+        if node.func.id == "str" and isinstance(argument, str):
+            return argument
+        return _UNKNOWN
+    if isinstance(node, (ast.GeneratorExp, ast.ListComp, ast.SetComp)) and len(node.generators) == 1:
+        generator = node.generators[0]
+        iterable = _const_value(generator.iter, consts, depth + 1)
+        if generator.ifs or not isinstance(generator.target, ast.Name):
+            return _UNKNOWN
+        if isinstance(iterable, dict):
+            items: list[object] = list(iterable)
+        elif isinstance(iterable, (list, tuple, set, frozenset)):
+            items = list(iterable)
+        else:
+            return _UNKNOWN
+        collected: list[object] = []
+        for item in items:
+            local = dict(consts)
+            local[generator.target.id] = item
+            value = _const_value(node.elt, local, depth + 1)
+            if value is _UNKNOWN:
+                return _UNKNOWN
+            collected.append(value)
+        return frozenset(collected) if isinstance(node, ast.SetComp) else collected
+    return _UNKNOWN
+
+
+def _module_constants(tree: ast.Module) -> dict[str, object]:
+    consts: dict[str, object] = {}
+    assignments: list[tuple[str, ast.expr]] = []
+    for statement in tree.body:
+        if isinstance(statement, ast.Assign) and len(statement.targets) == 1 and isinstance(statement.targets[0], ast.Name):
+            assignments.append((statement.targets[0].id, statement.value))
+        elif isinstance(statement, ast.AnnAssign) and isinstance(statement.target, ast.Name) and statement.value is not None:
+            assignments.append((statement.target.id, statement.value))
+    for _ in range(6):
+        changed = False
+        for name, value in assignments:
+            resolved = _const_value(value, consts)
+            if resolved is not _UNKNOWN and consts.get(name) != resolved:
+                consts[name] = resolved
+                changed = True
+        if not changed:
+            break
+    return {name: value for name, value in consts.items()}
+
+
+def _is_simple_identifier(name: str) -> bool:
+    return bool(re.fullmatch(r"[A-Za-z_][A-Za-z0-9_]*", name))
+
+
+def _call_name(node: ast.Call | ast.expr, aliases: dict[str, str] | None = None) -> str:
+    parts: list[str] = []
+    current = node.func if isinstance(node, ast.Call) else node
+    while isinstance(current, ast.Attribute):
+        parts.append(current.attr)
+        current = current.value
+    if isinstance(current, ast.Name):
+        parts.append(current.id)
+    elif isinstance(current, ast.Call) and isinstance(current.func, ast.Name):
+        parts.append(current.func.id)
+    name = ".".join(reversed(parts))
+    root, separator, remainder = name.partition(".")
+    canonical = (aliases or {}).get(root, root)
+    return canonical + separator + remainder if canonical is not None else ""
+
+
+def _aliases(tree: ast.Module) -> dict[str, str]:
+    """Resolve import and direct-assignment aliases without executing source."""
+    aliases: dict[str, str] = {}
+    for node in ast.walk(tree):
+        if isinstance(node, ast.ImportFrom):
+            for item in node.names:
+                aliases[item.asname or item.name] = item.name
+        elif isinstance(node, ast.Import):
+            for item in node.names:
+                aliases[item.asname or item.name.split(".")[0]] = item.name
+        elif isinstance(node, ast.Assign) and len(node.targets) == 1:
+            target = node.targets[0]
+            if isinstance(target, ast.Name) and isinstance(node.value, (ast.Name, ast.Attribute)):
+                name = _call_name(node.value)
+                root, separator, remainder = name.partition(".")
+                aliases[target.id] = aliases.get(root, root) + separator + remainder
+    return aliases
+
+
+# --------------------------------------------------------------------------- #
+# bounded SQL lexer (quoted identifiers, strings, comments)
+# --------------------------------------------------------------------------- #
+@dataclass(frozen=True)
+class _SqlToken:
+    kind: str
+    value: str
+
+
+def _quoted_sql_token(sql: str, start: int, closer: str, kind: str) -> tuple[_SqlToken, int]:
+    value: list[str] = []
+    index = start + 1
+    while index < len(sql):
+        char = sql[index]
+        if char != closer:
+            value.append(char)
+            index += 1
+            continue
+        if index + 1 < len(sql) and sql[index + 1] == closer:
+            value.append(closer)
+            index += 2
+            continue
+        return _SqlToken(kind, "".join(value).lower()), index + 1
+    return _SqlToken(kind, "".join(value).lower()), len(sql)
+
+
+def _sqlite_tokens(sql: str) -> list[_SqlToken]:
+    """Tokenize only the SQLite lexical subset needed by the covered writes."""
+    tokens: list[_SqlToken] = []
+    index = 0
+    while index < len(sql):
+        char = sql[index]
+        following = sql[index + 1] if index + 1 < len(sql) else ""
+        if char.isspace():
+            index += 1
+            continue
+        if char == "-" and following == "-":
+            index += 2
+            while index < len(sql) and sql[index] not in "\r\n":
+                index += 1
+            continue
+        if char == "/" and following == "*":
+            end = sql.find("*/", index + 2)
+            index = len(sql) if end < 0 else end + 2
+            continue
+        if char == "'":
+            token, index = _quoted_sql_token(sql, index, "'", "string")
+            tokens.append(token)
+            continue
+        closers = {chr(34): chr(34), "`": "`", "[": "]"}
+        if char in closers:
+            token, index = _quoted_sql_token(sql, index, closers[char], "name")
+            tokens.append(token)
+            continue
+        if char.isalnum() or char in {"_", "$"}:
+            end = index + 1
+            while end < len(sql) and (sql[end].isalnum() or sql[end] in {"_", "$"}):
+                end += 1
+            tokens.append(_SqlToken("word", sql[index:end].lower()))
+            index = end
+            continue
+        tokens.append(_SqlToken("symbol", char))
+        index += 1
+    return tokens
+
+
+def _sql_table(tokens: list[_SqlToken], index: int) -> tuple[str, str, int]:
+    """Return ``(schema, table, next_index)``; ``schema`` is '' when unqualified.
+
+    SQLite ``mode=ro`` protects only the primary database, so the schema is a
+    safety-relevant identity: ``other.manual_overrides`` is a different file.
+    A three-part or non-identifier target cannot be proven and stays dynamic.
+    """
+    if index >= len(tokens):
+        return "", "<dynamic>", index
+    if tokens[index].kind not in {"word", "name"}:
+        return "", "<dynamic>", index + 1
+    first = tokens[index].value
+    index += 1
+    if index < len(tokens) and tokens[index].value == ".":
+        index += 1
+        if index >= len(tokens) or tokens[index].kind not in {"word", "name"}:
+            return first, "<dynamic>", index
+        table = tokens[index].value
+        index += 1
+        if index < len(tokens) and tokens[index].value == ".":
+            return "", "<dynamic>", index
+        return first, table, index
+    return "", first, index
+
+
+def _dangerous_operations(sql: str) -> list[_DangerousOp]:
+    statements: list[list[_SqlToken]] = [[]]
+    for token in _sqlite_tokens(sql):
+        if token.value == ";":
+            statements.append([])
+        else:
+            statements[-1].append(token)
+    result: list[_DangerousOp] = []
+    for statement in statements:
+        depth = 0
+        for index, token in enumerate(statement):
+            if token.value == "(":
+                depth += 1
+                continue
+            if token.value == ")":
+                depth = max(0, depth - 1)
+                continue
+            # Only a statement-level keyword is a covered write. A CTE body is
+            # parenthesized, so WITH ... DELETE must still be seen at depth 0;
+            # a SELECT column named update_cycle (single word token) is not.
+            if token.kind != "word" or depth != 0:
+                continue
+            table_index: int | None = None
+            operation = token.value
+            if token.value == "delete" and index + 1 < len(statement):
+                if statement[index + 1].value == "from":
+                    table_index = index + 2
+            elif token.value == "update":
+                table_index = index + 1
+                if statement[table_index:table_index + 1] and statement[table_index].value == "or":
+                    table_index += 2
+            elif token.value == "drop" and index + 1 < len(statement):
+                if statement[index + 1].value == "table":
+                    table_index = index + 2
+                    if [item.value for item in statement[table_index:table_index + 2]] == ["if", "exists"]:
+                        table_index += 2
+            elif token.value == "truncate":
+                table_index = index + 1
+                if statement[table_index:table_index + 1] and statement[table_index].value == "table":
+                    table_index += 1
+            if table_index is None:
+                continue
+            schema, table, remainder = _sql_table(statement, table_index)
+            if table == _DERIVED_PREFIX:
+                has_where = any(item.kind == "word" and item.value == "where" for item in statement[remainder:])
+                result.append((table, schema, has_where, operation))
+                continue
+            if table != "<dynamic>" and table not in COVERED_TABLES:
+                continue
+            if table in MAIN_TABLES and operation not in {"delete", "update"}:
+                continue
+            if table in COVERED_EXTRA_TABLES and operation not in {"delete", "update", "drop", "truncate"}:
+                continue
+            has_where = any(item.kind == "word" and item.value == "where" for item in statement[remainder:])
+            result.append((table, schema, has_where, operation))
+    return result
+
+
+_READONLY_BANNED_WORDS = frozenset({
+    "insert", "update", "delete", "drop", "create", "alter", "truncate",
+    "attach", "detach", "replace", "merge", "copy", "call", "load", "install",
+})
+_READONLY_SQLITE_MULTI_DB_WORDS = frozenset({"attach", "detach"})
+
+
+def _readonly_query_sql(value: str) -> bool:
+    """A single read-only statement; a SELECT/WITH prefix alone is not enough.
+
+    CTE-DML (WITH ... DELETE) and multi-statement payloads start with a
+    harmless word, so any banned keyword anywhere fails closed.
+    """
+    words = [token.value for token in _sqlite_tokens(value) if token.kind == "word"]
+    if not words or words[0] not in {"select", "with", "show", "explain", "pragma"}:
+        return False
+    if words[0] == "pragma":
+        return not any(word in _READONLY_BANNED_WORDS for word in words[1:])
+    return not any(word in _READONLY_BANNED_WORDS for word in words)
+
+
+def _sqlite_attach_sql(value: str) -> bool:
+    """ATTACH/DETACH can write another file even when main is mode=ro."""
+    return any(
+        token.kind == "word" and token.value in _READONLY_SQLITE_MULTI_DB_WORDS
+        for token in _sqlite_tokens(value)
+    )
+
+
+def _static_string_skeleton(node: ast.expr) -> str | None:
+    """Literal parts of a string expression; unknown inserts become '?'."""
     if isinstance(node, ast.Constant) and isinstance(node.value, str):
         return node.value
     if isinstance(node, ast.JoinedStr):
-        chunks: list[str] = []
+        parts: list[str] = []
         for value in node.values:
             if isinstance(value, ast.Constant) and isinstance(value.value, str):
-                chunks.append(value.value)
+                parts.append(value.value)
+            elif isinstance(value, ast.FormattedValue):
+                parts.append("?")
             else:
-                chunks.append("?")
-        return "".join(chunks)
+                return None
+        return "".join(parts)
+    if isinstance(node, ast.BinOp) and isinstance(node.op, ast.Add):
+        left = _static_string_skeleton(node.left)
+        right = _static_string_skeleton(node.right)
+        if left is None or right is None:
+            return None
+        return left + right
     return None
 
 
-class _DeleteCallVisitor(ast.NodeVisitor):
-    """收集 execute("DELETE FROM ...") 调用及其所在函数。"""
+def _readonly_connect_kind(node: ast.expr, aliases: dict[str, str]) -> str:
+    """Prove a literal engine-enforced read-only connection, never by a name."""
+    if not isinstance(node, ast.Call) or not node.args:
+        return ""
+    call_name = _call_name(node.func, aliases)
+    if call_name == "duckdb.connect":
+        read_only = next((keyword for keyword in node.keywords if keyword.arg == "read_only"), None)
+        if (
+            read_only is not None
+            and isinstance(read_only.value, ast.Constant)
+            and read_only.value.value is True
+            and not any(keyword.arg is None for keyword in node.keywords)
+        ):
+            return "duckdb.connect(read_only=True)"
+        return ""
+    if call_name == "sqlite3.connect":
+        uri = next((keyword for keyword in node.keywords if keyword.arg == "uri"), None)
+        if uri is None or not (isinstance(uri.value, ast.Constant) and uri.value.value is True):
+            return ""
+        skeleton = _static_string_skeleton(node.args[0])
+        if skeleton is None or not skeleton.startswith("file:"):
+            return ""
+        modes = re.findall(r"[?&]mode=(rwc|rw|ro|memory)(?=&|$|#)", skeleton)
+        if modes != ["ro"]:
+            return ""
+        return "sqlite3.connect(mode=ro, uri=True)"
+    return ""
 
-    def __init__(self) -> None:
-        self._function_stack: list[ast.FunctionDef | ast.AsyncFunctionDef] = []
-        self.calls: list[
-            tuple[ast.Call, ast.FunctionDef | ast.AsyncFunctionDef | None, str]
-        ] = []
 
-    def visit_FunctionDef(self, node: ast.FunctionDef) -> None:  # noqa: N802
-        self._function_stack.append(node)
-        self.generic_visit(node)
-        self._function_stack.pop()
+# --------------------------------------------------------------------------- #
+# guard helpers recognized from their bodies, not their names
+# --------------------------------------------------------------------------- #
+def _literal_returns(function: ast.FunctionDef, consts: dict[str, object]) -> list[int] | None:
+    values: list[int] = []
+    for node in ast.walk(function):
+        if isinstance(node, ast.Return):
+            value = _const_value(node.value, consts) if node.value is not None else _UNKNOWN
+            if not isinstance(value, int) or isinstance(value, bool):
+                return None
+            values.append(value)
+    return values
 
-    def visit_AsyncFunctionDef(self, node: ast.AsyncFunctionDef) -> None:  # noqa: N802
-        self._function_stack.append(node)
-        self.generic_visit(node)
-        self._function_stack.pop()
+
+def _permission_flag(node: ast.AST, parameters: frozenset[str]) -> tuple[str, bool] | None:
+    if isinstance(node, ast.UnaryOp) and isinstance(node.op, ast.Not):
+        inner = _permission_flag(node.operand, parameters)
+        return (inner[0], not inner[1]) if inner else None
+    if isinstance(node, ast.Call) and _call_name(node).rsplit(".", 1)[-1] in _LOCK_PROBES:
+        return "locked", True
+    if (
+        isinstance(node, ast.Attribute) and isinstance(node.value, ast.Name)
+        and node.value.id in parameters and node.attr.lower() in _GUARD_NAMES
+    ):
+        return f"{node.value.id}.{node.attr.lower()}", True
+    if isinstance(node, ast.Name) and node.id in parameters and node.id in _GUARD_NAMES:
+        return node.id, True
+    return None
+
+
+def _permission_outcome(
+    statements: list[ast.stmt], consts: dict[str, object],
+    parameters: frozenset[str], flag: str, enabled: bool,
+) -> int | None:
+    if not statements:
+        return None
+    for index, statement in enumerate(statements):
+        if isinstance(statement, ast.Raise):
+            return 1
+        if isinstance(statement, ast.Return):
+            if statement.value is None:
+                return None
+            value = _const_value(statement.value, consts)
+            return value if type(value) is int else None
+        if not isinstance(statement, ast.If):
+            continue
+        rest = statements[index + 1:]
+        test = _permission_flag(statement.test, parameters)
+        if test is not None and test[0] == flag:
+            selected = statement.body if test[1] == enabled else statement.orelse
+            return _permission_outcome([*selected, *rest], consts, parameters, flag, enabled)
+        left = _permission_outcome([*statement.body, *rest], consts, parameters, flag, enabled)
+        right = _permission_outcome([*statement.orelse, *rest], consts, parameters, flag, enabled)
+        if left is None or right is None or left != right:
+            return None
+        return left
+    return None
+
+
+def _guard_helper_functions(tree: ast.Module, consts: dict[str, object]) -> frozenset[str]:
+    helpers: set[str] = set()
+    for function in (node for node in tree.body if isinstance(node, ast.FunctionDef)):
+        parameters = frozenset(argument.arg for argument in function.args.args)
+        flags = {
+            match[0]
+            for node in ast.walk(function)
+            if isinstance(node, (ast.If, ast.While))
+            for match in [_permission_flag(node.test, parameters)]
+            if match is not None
+        }
+        for flag in flags:
+            enabled = flag != "dry_run" and not flag.endswith(".dry_run")
+            allowed = _permission_outcome(function.body, consts, parameters, flag, enabled)
+            refused = _permission_outcome(function.body, consts, parameters, flag, not enabled)
+            if allowed == 0 and refused is not None and refused != 0:
+                helpers.add(function.name)
+                break
+    return frozenset(helpers)
+
+
+def _none_rejecting_functions(tree: ast.Module) -> frozenset[str]:
+    result: set[str] = set()
+    for function in [node for node in tree.body if isinstance(node, ast.FunctionDef)]:
+        has_none = False
+        has_other = False
+        for node in ast.walk(function):
+            if isinstance(node, ast.Return):
+                if node.value is None or (isinstance(node.value, ast.Constant) and node.value.value is None):
+                    has_none = True
+                else:
+                    has_other = True
+        if has_none and has_other:
+            result.add(function.name)
+    return frozenset(result)
+
+
+def _imported_guard_functions(tree: ast.Module) -> frozenset[str]:
+    """Prove the real ``_maintenance_safety.confirm_destructive`` contract.
+
+    Only a literal import from that module is accepted, and only while the
+    helper body still has the exact shape: ``if yes: return True``; every other
+    return is ``False`` except the final True after the explicit interactive
+    ``yes`` check.  A same-named local/other-module function gets no proof.
+    """
+    local_names: set[str] = set()
+    imported = False
+    for node in ast.walk(tree):
+        if isinstance(node, ast.ImportFrom) and node.module in {
+            "_maintenance_safety", "scripts._maintenance_safety",
+        }:
+            for item in node.names:
+                if item.name == "confirm_destructive":
+                    imported = True
+                    local_names.add(item.asname or item.name)
+    if not imported:
+        return frozenset()
+    helper_path = Path(__file__).resolve().parent / "_maintenance_safety.py"
+    try:
+        helper_tree = ast.parse(helper_path.read_text(encoding="utf-8"))
+    except (OSError, SyntaxError):
+        return frozenset()
+    definitions = [
+        node for node in helper_tree.body
+        if isinstance(node, ast.FunctionDef) and node.name == "confirm_destructive"
+    ]
+    if len(definitions) != 1 or definitions[0].decorator_list:
+        return frozenset()
+    function = definitions[0]
+    parameters = [argument.arg for argument in function.args.args]
+    if (
+        parameters != ["yes"]
+        or function.args.vararg or function.args.kwarg
+        or function.args.kwonlyargs or function.args.defaults
+    ):
+        return frozenset()
+    body = [
+        statement for statement in function.body
+        if not (
+            isinstance(statement, ast.Expr)
+            and isinstance(statement.value, ast.Constant)
+            and isinstance(statement.value.value, str)
+        )
+    ]
+    if not body or not isinstance(body[0], ast.If):
+        return frozenset()
+    first = body[0]
+    if not (
+        isinstance(first.test, ast.Name) and first.test.id == "yes"
+        and len(first.body) == 1
+        and isinstance(first.body[0], ast.Return)
+        and isinstance(first.body[0].value, ast.Constant)
+        and first.body[0].value.value is True
+        and not first.orelse
+    ):
+        return frozenset()
+    last = body[-1]
+    if not (
+        isinstance(last, ast.Return)
+        and isinstance(last.value, ast.Constant)
+        and last.value.value is True
+    ):
+        return frozenset()
+    returns = [node for node in ast.walk(function) if isinstance(node, ast.Return)]
+    if len(returns) != 2 + sum(
+        1 for node in returns
+        if isinstance(node.value, ast.Constant) and node.value.value is False
+    ):
+        return frozenset()
+    for node in returns:
+        if node is first.body[0] or node is last:
+            continue
+        if not (
+            isinstance(node.value, ast.Constant) and node.value.value is False
+        ):
+            return frozenset()
+    if not any(
+        isinstance(statement, ast.If)
+        and any(isinstance(item, ast.Return) for item in statement.body)
+        and isinstance(statement.test, ast.Compare)
+        and isinstance(statement.test.comparators[0], ast.Constant)
+        and statement.test.comparators[0].value == "yes"
+        for statement in body
+    ):
+        return frozenset()
+    return frozenset(local_names)
+
+
+def _quoted_identifier_helpers(tree: ast.Module) -> frozenset[str]:
+    helpers: set[str] = set()
+    for function in [node for node in tree.body if isinstance(node, ast.FunctionDef)]:
+        body = [item for item in function.body if not isinstance(item, ast.Expr)]
+        if len(body) != 1 or not isinstance(body[0], ast.Return) or body[0].value is None:
+            continue
+        parts: list[ast.AST] = []
+        stack = [body[0].value]
+        while stack:
+            current = stack.pop()
+            if isinstance(current, ast.BinOp) and isinstance(current.op, ast.Add):
+                stack.extend([current.left, current.right])
+            else:
+                parts.append(current)
+        has_quote_literal = any(isinstance(part, ast.Constant) and part.value == chr(34) for part in parts)
+        escapes_quotes = any(
+            isinstance(part, ast.Call)
+            and isinstance(part.func, ast.Attribute) and part.func.attr == "replace"
+            and [arg.value for arg in part.args if isinstance(arg, ast.Constant)] == [chr(34), chr(34) * 2]
+            for part in parts
+        )
+        if has_quote_literal and escapes_quotes:
+            helpers.add(function.name)
+    return frozenset(helpers)
+
+
+def _path_key(node: ast.AST, aliases: dict[str, str | None]) -> str | None:
+    """A bounded path identity; no filename/name or non-identity transform is trusted."""
+    if isinstance(node, ast.Name):
+        key = aliases.get(node.id, node.id)
+        return _path_key(key, aliases) if isinstance(key, ast.AST) else key
+    if isinstance(node, ast.Attribute):
+        base = _path_key(node.value, aliases)
+        return f"{base}.{node.attr}" if base else None
+    if not isinstance(node, ast.Call):
+        return None
+    if len(node.args) == 1 and not node.keywords and _call_name(node.func, aliases) in {"str", "os.fspath"}:
+        return _path_key(node.args[0], aliases)
+    if (
+        len(node.args) == 1 and not node.keywords
+        and _call_name(node.func, aliases) in {"Path", "pathlib.Path", "PosixPath", "WindowsPath"}
+    ):
+        # A Path wrapper preserves the identity of the underlying path; the
+        # wrapper is kept visible so it cannot collide with the raw argument.
+        inner = _path_key(node.args[0], aliases)
+        return f"Path({inner})" if inner is not None else None
+    if isinstance(node.func, ast.Attribute) and node.func.attr == "as_posix" and not node.args and not node.keywords:
+        return _path_key(node.func.value, aliases)
+    return None
+
+
+def _connector_spec(
+    function: ast.FunctionDef,
+    aliases: dict[str, str],
+    known: dict[str, str],
+) -> str | None:
+    returns = [node for node in ast.walk(function) if isinstance(node, ast.Return)]
+    if len(returns) != 1 or not isinstance(returns[0].value, ast.Call):
+        return None
+    call = returns[0].value
+    parameters = {argument.arg for argument in function.args.args}
+    if not parameters:
+        return None
+    # Rebinding a parameter changes its provenance. A wrapper helper is bounded
+    # to its one return; arbitrary pre-connect side effects are not a summary.
+    for node in ast.walk(function):
+        targets = []
+        if isinstance(node, (ast.Assign, ast.AnnAssign, ast.AugAssign, ast.NamedExpr)):
+            targets = node.targets if isinstance(node, ast.Assign) else [node.target]
+        for target in targets:
+            if any(isinstance(part, ast.Name) and part.id in parameters for part in ast.walk(target)):
+                return None
+    if _call_name(call.func, aliases) == "duckdb.connect":
+        if len(call.args) != 1:
+            return None
+        # Connection *options* are not path identity: read_only/config cannot
+        # retarget which database file is opened, so they are allowed while the
+        # single positional argument must still be the wrapper parameter itself.
+        if any(keyword.arg not in {"read_only", "config"} for keyword in call.keywords):
+            return None
+        path = call.args[0]
+    else:
+        if not isinstance(call.func, ast.Name) or call.func.id not in known:
+            return None
+        spec = known[call.func.id]
+        if len(call.args) != 1 or any(
+            keyword.arg not in {"read_only", "config"} for keyword in call.keywords
+        ):
+            return None
+        path = ast.Call(
+            func=ast.Name(id="str", ctx=ast.Load()),
+            args=[call.args[0]], keywords=[],
+        )
+        child = _path_key(path, {spec: spec})
+        if child != spec:
+            return None
+        return spec if _path_key(call.args[0], {}) == child else None
+    key = _path_key(path, {})
+    return key if key in parameters else None
+
+
+def _connector_summaries(tree: ast.Module, aliases: dict[str, str]) -> dict[str, str]:
+    functions = [node for node in tree.body if isinstance(node, ast.FunctionDef)]
+    known: dict[str, str] = {}
+    # Include one actual duckdb.connect in each finite helper chain. Names alone
+    # never connect a helper to a fresh database.
+    for _ in range(min(4, len(functions) + 1)):
+        before = len(known)
+        for function in functions:
+            spec = _connector_spec(function, aliases, known)
+            if spec is not None:
+                known[function.name] = spec
+        if len(known) == before:
+            break
+    return known
+
+
+def _fresh_destinations(tree: ast.Module, connectors: dict[str, str], aliases: dict[str, str]) -> set[str]:
+    """Return function-local connection names with a *dominating* fresh-path proof."""
+    fresh: set[str] = set()
+    for function in (node for node in tree.body if isinstance(node, ast.FunctionDef)):
+        origins: dict[str, str | None] = {}
+
+        def block(statements: list[ast.stmt], live: set[str], *, function=function, origins=origins) -> set[str]:
+            live = set(live)
+            for statement in statements:
+                if isinstance(statement, ast.If):
+                    test = statement.test
+                    reference = _path_key(test.func.value, origins) if (
+                        isinstance(test, ast.Call)
+                        and isinstance(test.func, ast.Attribute)
+                        and test.func.attr == "exists"
+                        and not test.args and not test.keywords
+                    ) else None
+                    if reference is not None and statement.body and isinstance(statement.body[-1], (ast.Raise, ast.Return)):
+                        live.add(reference)
+                    left = block(statement.body, live)
+                    right = block(statement.orelse, live)
+                    live &= left | right
+                    continue
+                if isinstance(statement, (ast.For, ast.AsyncFor, ast.While)):
+                    # A loop containing the refusal may execute zero times.
+                    block(statement.body, live)
+                    block(statement.orelse, live)
+                    live.clear()
+                    continue
+                if isinstance(statement, (ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef)):
+                    # Nested definitions do not rebind outer locals unless they
+                    # declare global/nonlocal names; only then is the proof lost.
+                    declared = {
+                        name
+                        for node in ast.walk(statement)
+                        if isinstance(node, (ast.Global, ast.Nonlocal))
+                        for name in node.names
+                        if isinstance(name, str)
+                    }
+                    if declared & live:
+                        live.clear()
+                    continue
+                if isinstance(statement, (ast.With, ast.AsyncWith, ast.Try, ast.TryStar)):
+                    live.clear()
+                    continue
+                if isinstance(statement, ast.Assign):
+                    value = statement.value
+                    connection_path = None
+                    if isinstance(value, ast.Call):
+                        if _call_name(value.func, aliases) == "duckdb.connect" and len(value.args) == 1:
+                            connection_path = _path_key(value.args[0], {**aliases, **origins})
+                        elif isinstance(value.func, ast.Name) and value.func.id in connectors:
+                            spec = connectors[value.func.id]
+                            path_expr = next(
+                                (keyword.value for keyword in value.keywords if keyword.arg == spec),
+                                None,
+                            )
+                            if path_expr is None and len(value.args) == 1:
+                                path_expr = value.args[0]
+                            # Extra keyword connection options (read_only/config)
+                            # do not change the path identity; an extra positional
+                            # argument could, so it is not accepted.
+                            if path_expr is not None:
+                                connection_path = _path_key(path_expr, {**aliases, **origins})
+                    for target in statement.targets:
+                        if not isinstance(target, ast.Name):
+                            live.clear()
+                            continue
+                        name = target.id
+                        fresh.discard(f"{function.name}.{name}")
+                        if (
+                            connection_path is not None and connection_path in live
+                            or isinstance(value, ast.Name) and f"{function.name}.{value.id}" in fresh
+                        ):
+                            fresh.add(f"{function.name}.{name}")
+                        # Any re-creation of a path-receiver invalidates the old
+                        # provenance; do not carry it along a same variable name.
+                        origins[name] = connection_path if connection_path is not None else _path_key(value, {**aliases, **origins})
+                        live = {key for key in live if origins.get(key, key) == key}
+            return live
+
+        block(function.body, set())
+    return fresh
+
+
+def _dispatch_targets(tree: ast.Module) -> frozenset[str]:
+    targets: set[str] = set()
+    for node in ast.walk(tree):
+        if not isinstance(node, ast.Call) or not isinstance(node.func, ast.Attribute):
+            continue
+        if node.func.attr != "set_defaults":
+            continue
+        for keyword in node.keywords:
+            if keyword.arg == "func" and isinstance(keyword.value, ast.Name):
+                targets.add(keyword.value.id)
+    return frozenset(targets)
+
+
+# --------------------------------------------------------------------------- #
+# guard-dominance analysis
+def _record_rows_annotation(node: ast.AST | None) -> bool:
+    return (
+        isinstance(node, ast.Subscript)
+        and isinstance(node.value, ast.Name) and node.value.id == "list"
+        and isinstance(node.slice, ast.Subscript)
+        and isinstance(node.slice.value, ast.Name) and node.slice.value.id == "dict"
+        and isinstance(node.slice.slice, ast.Tuple)
+        and [item.id for item in node.slice.slice.elts if isinstance(item, ast.Name)] == ["str", "Any"]
+    )
+
+
+def _read_query_aliases(tree: ast.Module) -> frozenset[str]:
+    result: set[str] = set()
+    for statement in tree.body:
+        if not isinstance(statement, ast.Assign) or len(statement.targets) != 1 or not isinstance(statement.targets[0], ast.Name):
+            continue
+        value = statement.value
+        if not isinstance(value, ast.Subscript) or not isinstance(value.slice, ast.Tuple) or len(value.slice.elts) != 2:
+            continue
+        head, result_type = value.slice.elts
+        if not (
+            isinstance(value.value, (ast.Name, ast.Attribute))
+            and _call_name(value.value).rsplit(".", 1)[-1] == "Callable"
+            and isinstance(head, ast.List) and len(head.elts) == 2
+            and isinstance(head.elts[0], ast.Name) and head.elts[0].id == "str"
+            and isinstance(head.elts[1], ast.Subscript)
+            and isinstance(head.elts[1].value, ast.Name) and head.elts[1].value.id == "list"
+            and isinstance(head.elts[1].slice, ast.Name) and head.elts[1].slice.id == "Any"
+            and _record_rows_annotation(result_type)
+        ):
+            continue
+        result.add(statement.targets[0].id)
+    return frozenset(result)
+
+
+def _readonly_sql_parameters(tree: ast.Module) -> dict[int, set[str]]:
+    """Bound SQL inputs to the declared Query signature, not a function/text name."""
+    aliases = _read_query_aliases(tree)
+    result: dict[int, set[str]] = {}
+    for function in (node for node in ast.walk(tree) if isinstance(node, ast.FunctionDef)):
+        arguments = function.args.args
+        if function.returns is not None and isinstance(function.returns, ast.Name) and function.returns.id in aliases:
+            for child in function.body:
+                if not isinstance(child, ast.FunctionDef) or not _record_rows_annotation(child.returns):
+                    continue
+                args = child.args.args
+                if (
+                    len(args) == 2 and isinstance(args[0].annotation, ast.Name)
+                    and args[0].annotation.id == "str"
+                    and isinstance(args[1].annotation, ast.Subscript)
+                    and isinstance(args[1].annotation.value, ast.Name)
+                    and args[1].annotation.value.id == "list"
+                ):
+                    result[id(child)] = {args[0].arg}
+        for argument in arguments:
+            if (
+                isinstance(argument.annotation, ast.Name) and argument.annotation.id in aliases
+                and _record_rows_annotation(function.returns)
+            ):
+                for sql_argument in arguments:
+                    if isinstance(sql_argument.annotation, ast.Name) and sql_argument.annotation.id == "str":
+                        result.setdefault(id(function), set()).add(sql_argument.arg)
+    return result
+
+
+@dataclass(frozen=True)
+class _CliAudit:
+    """Structural facts for an argparse-based CLI write command.
+
+    A CLI write switch is only real when the literal declaration is
+    ``action=store_true`` with ``default=False``, the parser is actually built
+    and ``parse_args`` is bound to the ``args`` namespace used by the guards,
+    and the entrypoint reaches that binding.  Comments, dead helper bodies or
+    a same-named local boolean never qualify.
+    """
+
+    has_cli: bool
+    parser_flags: dict[str, dict[str, frozenset[str]]]
+    helper_flags: dict[str, frozenset[str]]
+    write_fields: frozenset[str]
+    declared_fields: frozenset[str]
+    confirm_flag: bool
+    args_bound: bool
+    entry_functions: frozenset[str]
+    problems: tuple[str, ...]
+
+
+def _entry_functions(tree: ast.Module, local_functions: set[str]) -> frozenset[str]:
+    entries: set[str] = set()
+    for node in ast.walk(tree):
+        if not isinstance(node, ast.If):
+            continue
+        test = node.test
+        if not (
+            isinstance(test, ast.Compare) and len(test.ops) == 1
+            and isinstance(test.ops[0], ast.Eq) and isinstance(test.left, ast.Name)
+            and test.left.id == "__name__" and len(test.comparators) == 1
+            and isinstance(test.comparators[0], ast.Constant)
+            and test.comparators[0].value == "__main__"
+        ):
+            continue
+        for call in (item for item in ast.walk(node) if isinstance(item, ast.Call)):
+            if isinstance(call.func, ast.Name) and call.func.id in local_functions:
+                entries.add(call.func.id)
+    return frozenset(entries)
+
+
+def _literal_keyword(call: ast.Call, name: str) -> tuple[bool, object]:
+    for keyword in call.keywords:
+        if keyword.arg == name:
+            if isinstance(keyword.value, ast.Constant):
+                return True, keyword.value.value
+            return True, _UNKNOWN
+    return False, _UNKNOWN
+
+
+def _analyze_cli(tree: ast.Module, aliases: dict[str, str]) -> _CliAudit:
+    functions = {
+        node.name: node for node in tree.body
+        if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef))
+    }
+    entries = _entry_functions(tree, set(functions))
+
+    def _scope_nodes(owner: str) -> list[ast.AST]:
+        if owner == "<module>":
+            return [node for node in tree.body if not isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef))]
+        return list(ast.walk(functions[owner]))
+
+    scopes: dict[str, list[ast.AST]] = {"<module>": _scope_nodes("<module>")}
+    scopes.update({name: _scope_nodes(name) for name in functions})
+
+    parser_vars: dict[str, set[str]] = {}
+    parser_fields: dict[str, dict[str, set[str]]] = {}  # owner -> parser var -> valid guard fields
+    declarations: dict[str, list[tuple[bool, str, str, int, str]]] = {}
+    for owner, nodes in scopes.items():
+        vars_for_owner: set[str] = set()
+        for node in nodes:
+            if not (isinstance(node, (ast.Assign, ast.AnnAssign)) and node.value is not None):
+                continue
+            targets = node.targets if isinstance(node, ast.Assign) else [node.target]
+            if len(targets) != 1 or not isinstance(targets[0], ast.Name):
+                continue
+            if not isinstance(node.value, ast.Call):
+                continue
+            name = _call_name(node.value, aliases)
+            if name in {"argparse.ArgumentParser", "ArgumentParser"}:
+                vars_for_owner.add(targets[0].id)
+        parser_vars[owner] = vars_for_owner
+        parser_fields[owner] = {var: set() for var in vars_for_owner}
+
+    for owner, nodes in scopes.items():
+        for node in nodes:
+            if not (
+                isinstance(node, ast.Call) and isinstance(node.func, ast.Attribute)
+                and node.func.attr == "add_argument" and isinstance(node.func.value, ast.Name)
+                and node.func.value.id in parser_vars.get(owner, set())
+                and node.args and isinstance(node.args[0], ast.Constant)
+                and isinstance(node.args[0].value, str)
+            ):
+                continue
+            option = node.args[0].value
+            if not option.startswith("--"):
+                continue
+            field = option[2:].replace("-", "_")
+            if field not in _GUARD_NAMES and field not in _CONFIRM_FLAGS:
+                continue
+            has_action, action = _literal_keyword(node, "action")
+            has_default, default = _literal_keyword(node, "default")
+            has_dest, dest = _literal_keyword(node, "dest")
+            if field in _CONFIRM_FLAGS:
+                valid = True
+                problem = ""
+            else:
+                action_ok = has_action and action == "store_true"
+                default_ok = not has_default or default is False
+                dest_ok = not has_dest or dest == field
+                valid = action_ok and default_ok and dest_ok
+                problem = (
+                    f"--{field}@line {node.lineno} must be literal action=store_true "
+                    f"default=False without dest rewrite "
+                    f"(action={action if has_action else None!r}, "
+                    f"default={default if has_default else None!r})"
+                )
+            declarations.setdefault(field, []).append((valid, problem, owner, node.lineno, node.func.value.id))
+            if valid and field in _GUARD_NAMES:
+                parser_fields[owner][node.func.value.id].add(field)
+
+    problems: list[str] = []
+    declared_fields = frozenset(declarations)
+    write_fields: set[str] = set()
+    confirm_flag = False
+    for field, items in declarations.items():
+        if field in _CONFIRM_FLAGS:
+            confirm_flag = True
+            continue
+        valid_items = [item for item in items if item[0]]
+        if field in _LOW_LEVEL_FLAGS:
+            if not valid_items:
+                problems.append(items[0][1])
+            if len(items) > 1:
+                problems.append(
+                    f"duplicate --{field} declarations at lines {[item[3] for item in items]}"
+                )
+        if field in {"yes", "execute"} and valid_items:
+            write_fields.add(field)
+
+    helper_flags: dict[str, frozenset[str]] = {}
+    for owner, function in functions.items():
+        if not parser_vars.get(owner) and not any(
+            isinstance(node, ast.Call) and isinstance(node.func, ast.Attribute)
+            and node.func.attr == "add_argument" for node in ast.walk(function)
+        ):
+            continue
+        nodes = scopes[owner]
+        returns = [node for node in nodes if isinstance(node, ast.Return)]
+        if not returns:
+            continue
+        parsed_vars: list[str] = []
+        all_parse = True
+        for item in returns:
+            value = item.value
+            if (
+                isinstance(value, ast.Call) and isinstance(value.func, ast.Attribute)
+                and value.func.attr == "parse_args" and isinstance(value.func.value, ast.Name)
+                and value.func.value.id in parser_vars.get(owner, set())
+            ):
+                parsed_vars.append(value.func.value.id)
+            else:
+                all_parse = False
+        if all_parse and parsed_vars:
+            flags: set[str] = set()
+            for var in parsed_vars:
+                flags.update(parser_fields[owner].get(var, set()))
+            helper_flags[owner] = frozenset(flags)
+
+    bound_by: dict[str, frozenset[str]] = {}
+    for owner, nodes in scopes.items():
+        for node in nodes:
+            if not (isinstance(node, (ast.Assign, ast.AnnAssign)) and node.value is not None):
+                continue
+            targets = node.targets if isinstance(node, ast.Assign) else [node.target]
+            if len(targets) != 1 or not isinstance(targets[0], ast.Name):
+                continue
+            target = targets[0].id
+            value = node.value
+            flags: frozenset[str] | None = None
+            if (
+                isinstance(value, ast.Call) and isinstance(value.func, ast.Attribute)
+                and value.func.attr == "parse_args" and isinstance(value.func.value, ast.Name)
+            ):
+                parser_var = value.func.value.id
+                if parser_var in parser_vars.get(owner, set()):
+                    flags = frozenset(parser_fields[owner].get(parser_var, set()))
+            elif (
+                isinstance(value, ast.Call) and isinstance(value.func, ast.Name)
+                and value.func.id in helper_flags
+            ):
+                flags = helper_flags[value.func.id]
+            if flags is not None and target == "args":
+                bound_by[owner] = flags
+
+    has_parser_decl = any(
+        isinstance(node, ast.Call) and isinstance(node.func, ast.Attribute)
+        and node.func.attr == "add_argument"
+        for owner in scopes for node in scopes[owner]
+    )
+    parser_constructed = any(parser_vars.values())
+    has_cli = (has_parser_decl or parser_constructed) and bool(entries)
+    args_bound = bool(entries) and all(entry in bound_by for entry in entries)
+    if has_cli and not args_bound:
+        problems.append(
+            "parser not bound: entrypoint args is not assigned from a real "
+            "parse_args()/local parser helper"
+        )
+    if has_cli and not write_fields and not confirm_flag and "dry_run" not in declared_fields:
+        problems.append("no --yes/--execute/--dry-run CLI switch declared")
+    return _CliAudit(
+        has_cli=has_cli,
+        parser_flags={owner: {var: frozenset(fields) for var, fields in mapping.items()} for owner, mapping in parser_fields.items()},
+        helper_flags=helper_flags,
+        write_fields=frozenset(write_fields),
+        declared_fields=declared_fields,
+        confirm_flag=confirm_flag,
+        args_bound=args_bound,
+        entry_functions=entries,
+        problems=tuple(problems),
+    )
+
+
+def _cli_parser_permissions(tree: ast.Module) -> dict[str, frozenset[str]]:
+    """Compatibility view: valid parser flags keyed by parser variable."""
+    audit = _analyze_cli(tree, _aliases(tree))
+    result: dict[str, frozenset[str]] = {}
+    for mapping in audit.parser_flags.values():
+        for var, flags in mapping.items():
+            result.setdefault(var, frozenset())
+            result[var] = result[var] | flags
+    return result
+
+
+# --------------------------------------------------------------------------- #
+class _GuardAnalyzer(ast.NodeVisitor):
+    """Conservative intraprocedural path analysis for covered authorization idioms."""
+
+    def __init__(
+        self,
+        aliases: dict[str, str],
+        consts: dict[str, object],
+        guard_helpers: frozenset[str],
+        none_rejecting: frozenset[str],
+        cli_parsers: dict[str, frozenset[str]],
+        imported_guards: frozenset[str] = frozenset(),
+        lock_withs: dict[int, str] | None = None,
+        helper_flags: dict[str, frozenset[str]] | None = None,
+        lock_items: dict[int, str] | None = None,
+    ) -> None:
+        self.aliases = aliases
+        self.consts = consts
+        self.guard_helpers = guard_helpers
+        self.none_rejecting = none_rejecting
+        self.paths: list[frozenset[str]] = [frozenset()]
+        self.call_guards: dict[int, bool] = {}
+        self.call_confirm: dict[int, bool] = {}
+        self.call_lock: dict[int, bool] = {}
+        self.call_kinds: dict[int, frozenset[str]] = {}
+        self.var_guards: dict[str, str] = {}
+        self.none_aliases: set[str] = set()
+        self.cli_parsers = cli_parsers
+        self.lock_withs = lock_withs or {}
+        self.lock_items: dict[int, str] = lock_items or {}
+        self.helper_flags = helper_flags or {}
+        self.imported_guards = imported_guards
+        self.cli_namespaces: dict[str, frozenset[str]] = {}
+        self._function_parameters: frozenset[str] = frozenset()
+
+    def _authorize(self, paths: list[frozenset[str]], token: str) -> list[frozenset[str]]:
+        return [path | {token} for path in paths]
+
+    def _authorize_kinds(self, paths: list[frozenset[str]], kinds: frozenset[str]) -> list[frozenset[str]]:
+        if not kinds:
+            return paths
+        return [path | kinds for path in paths]
+
+    @staticmethod
+    def _merge(paths: list[frozenset[str]]) -> list[frozenset[str]]:
+        if not paths:
+            return []
+        common = set(paths[0]).intersection(*(set(path) for path in paths[1:]))
+        return [frozenset(common)]
+
+    def _visit_statements(self, statements: list[ast.stmt]) -> None:
+        for statement in statements:
+            self.visit(statement)
+            if isinstance(statement, (ast.Return, ast.Raise)):
+                self.paths = []
+
+    def _guard_name(self, node: ast.AST) -> str | None:
+        if isinstance(node, ast.Name):
+            if node.id in self.var_guards:
+                return self.var_guards[node.id]
+            if node.id in self._function_parameters and node.id.lower() in _GUARD_NAMES:
+                return node.id.lower()
+        if (
+            isinstance(node, ast.Attribute)
+            and isinstance(node.value, ast.Name)
+            and (
+                node.value.id in self._function_parameters
+                or node.value.id in self.cli_namespaces
+            )
+            and node.attr.lower() in _GUARD_NAMES
+            and (
+                node.value.id not in self.cli_namespaces
+                or node.attr in self.cli_namespaces[node.value.id]
+            )
+        ):
+            return node.attr.lower()
+        if (
+            isinstance(node, ast.Call)
+            and isinstance(node.func, ast.Name)
+            and node.func.id == "bool"
+            and len(node.args) == 1
+            and not node.keywords
+        ):
+            return self._guard_name(node.args[0])
+        if (
+            isinstance(node, ast.Call)
+            and isinstance(node.func, ast.Name)
+            and node.func.id in self.imported_guards
+            and len(node.args) == 1
+            and not node.keywords
+        ):
+            return "confirm_destructive"
+        return None
+
+    def _executing_condition(self, condition: ast.expr) -> bool:
+        if isinstance(condition, ast.BoolOp) and isinstance(condition.op, ast.And):
+            return any(self._executing_condition(value) for value in condition.values)
+        name = self._guard_name(condition)
+        if name is not None and not name.startswith("helper:"):
+            return name != "dry_run"
+        if isinstance(condition, ast.UnaryOp) and isinstance(condition.op, ast.Not):
+            return self._guard_name(condition.operand) == "dry_run"
+        comparison = self._comparison(condition)
+        if comparison is None:
+            return False
+        name, operator, value = comparison
+        if name is None or name.startswith("helper:"):
+            return False
+        if not isinstance(operator, (ast.Eq, ast.Is)):
+            return False
+        return not bool(value) if name == "dry_run" else bool(value)
+
+    def _comparison(self, condition: ast.expr) -> tuple[str | None, ast.cmpop, object] | None:
+        if not isinstance(condition, ast.Compare) or len(condition.ops) != 1 or len(condition.comparators) != 1:
+            return None
+        name = self._guard_name(condition.left)
+        if name is None and isinstance(condition.left, ast.Name) and condition.left.id in self.none_aliases:
+            name = "none"
+        comparator = condition.comparators[0]
+        value = _const_value(comparator, self.consts)
+        if value is _UNKNOWN:
+            if isinstance(comparator, ast.Constant) and comparator.value is None:
+                value = None
+            else:
+                return None
+        return name, condition.ops[0], value
+
+    def _unauthorized_exit(self, condition: ast.expr) -> bool:
+        if isinstance(condition, ast.BoolOp):
+            values = [self._unauthorized_exit(value) for value in condition.values]
+            return all(values) if isinstance(condition.op, ast.And) else any(values)
+        if isinstance(condition, ast.UnaryOp) and isinstance(condition.op, ast.Not):
+            return self._executing_condition(condition.operand)
+        if self._guard_name(condition) == "dry_run":
+            return True
+        comparison = self._comparison(condition)
+        if comparison is None:
+            return False
+        name, operator, value = comparison
+        if name is None:
+            return False
+        if name == "none":
+            return isinstance(operator, (ast.Is, ast.Eq)) and value is None
+        if name.startswith("helper:"):
+            return isinstance(operator, (ast.NotEq, ast.IsNot)) and (value in (0, False) or value is None)
+        if isinstance(operator, ast.NotEq):
+            return name != "dry_run" or not bool(value)
+        if isinstance(operator, (ast.Eq, ast.Is)):
+            return bool(value) if name == "dry_run" else not bool(value)
+        return False
+
+    def _guard_kind_atom(self, node: ast.AST) -> str | None:
+        name = self._guard_name(node)
+        if name is not None:
+            return name
+        comparison = self._comparison(node)
+        if comparison is not None and comparison[0] is not None:
+            return comparison[0]
+        return None
+
+    def _executing_kinds(self, condition: ast.expr) -> frozenset[str]:
+        if isinstance(condition, ast.BoolOp):
+            kinds: set[str] = set()
+            for value in condition.values:
+                if self._executing_condition(value):
+                    nested = self._executing_kinds(value)
+                    if nested:
+                        kinds.update(nested)
+                    else:
+                        kind = self._guard_kind_atom(value)
+                        if kind and not kind.startswith("helper:"):
+                            kinds.add("dry_run" if kind == "dry_run" else kind)
+            return frozenset(kinds)
+        name = self._guard_name(condition)
+        if name is not None and not name.startswith("helper:") and name != "dry_run":
+            return frozenset({name})
+        if isinstance(condition, ast.UnaryOp) and isinstance(condition.op, ast.Not):
+            if self._guard_name(condition.operand) == "dry_run":
+                return frozenset({"dry_run"})
+            return frozenset()
+        comparison = self._comparison(condition)
+        if comparison is not None:
+            name, operator, value = comparison
+            if (
+                name is not None and not name.startswith("helper:")
+                and not isinstance(operator, (ast.NotEq, ast.IsNot))
+                and self._executing_condition(condition)
+            ):
+                return frozenset({name})
+        return frozenset()
+
+    def _exit_kinds(self, condition: ast.expr) -> frozenset[str]:
+        if isinstance(condition, ast.BoolOp):
+            kinds: set[str] = set()
+            for value in condition.values:
+                if self._unauthorized_exit(value):
+                    kinds.update(self._exit_kinds(value))
+            return frozenset(kinds)
+        if isinstance(condition, ast.UnaryOp) and isinstance(condition.op, ast.Not):
+            kind = self._guard_kind_atom(condition.operand)
+            return frozenset({kind}) if kind and not kind.startswith("helper:") else frozenset()
+        name = self._guard_name(condition)
+        if name == "dry_run":
+            return frozenset({"dry_run"})
+        comparison = self._comparison(condition)
+        if comparison is not None:
+            name = comparison[0]
+            if name is not None and name != "none" and not name.startswith("helper:"):
+                return frozenset({name})
+        return frozenset()
 
     def visit_Call(self, node: ast.Call) -> None:  # noqa: N802
-        is_execute = (
-            isinstance(node.func, ast.Attribute)
-            and node.func.attr in {"execute", "executemany"}
-        )
-        sql = _string_literal(node.args[0]) if node.args else None
-        if is_execute and sql is not None:
-            function = self._function_stack[-1] if self._function_stack else None
-            self.calls.append((node, function, sql))
+        if not self.paths:
+            common: set[str] = set()
+        else:
+            common = set.intersection(*(set(path) for path in self.paths))
+        kinds = frozenset(common - {"writer_lock"})
+        self.call_kinds[id(node)] = kinds
+        self.call_lock[id(node)] = "writer_lock" in common
+        self.call_confirm[id(node)] = bool(kinds)
+        self.call_guards[id(node)] = bool(common)
         self.generic_visit(node)
+
+    def visit_AnnAssign(self, node: ast.AnnAssign) -> None:  # noqa: N802
+        if isinstance(node.target, ast.Name) and node.value is not None:
+            guard = self._guard_name(node.value)
+            if guard is not None:
+                self.var_guards[node.target.id] = guard
+            elif isinstance(node.value, ast.Call):
+                callee = _call_name(node.value, self.aliases).rsplit(".", 1)[-1]
+                if callee in self.guard_helpers:
+                    self.var_guards[node.target.id] = "helper:" + callee
+                elif callee in self.none_rejecting:
+                    self.none_aliases.add(node.target.id)
+        self.generic_visit(node)
+
+    def visit_FunctionDef(self, node: ast.FunctionDef) -> None:  # noqa: N802
+        for decorator in node.decorator_list:
+            self.visit(decorator)
+        for default in [*node.args.defaults, *(value for value in node.args.kw_defaults if value)]:
+            self.visit(default)
+
+    visit_AsyncFunctionDef = visit_FunctionDef
+
+    def visit_If(self, node: ast.If) -> None:  # noqa: N802
+        self.visit(node.test)
+        incoming = self.paths
+        executing = self._executing_condition(node.test)
+        if executing:
+            kinds = self._executing_kinds(node.test)
+            self.paths = self._authorize_kinds(incoming, kinds) if kinds else self._authorize(incoming, "guard")
+        else:
+            self.paths = incoming
+        self._visit_statements(node.body)
+        body_paths = self.paths
+        else_paths = incoming
+        continuation_authorized = (
+            self._unauthorized_exit(node.test) and not body_paths
+            or self._guard_name(node.test) == "dry_run" and bool(node.orelse)
+        )
+        if continuation_authorized:
+            if self._unauthorized_exit(node.test) and not body_paths:
+                kinds = self._exit_kinds(node.test)
+            else:
+                kinds = frozenset({"dry_run"})
+            else_paths = self._authorize_kinds(incoming, kinds) if kinds else self._authorize(incoming, "guard")
+        self.paths = else_paths
+        self._visit_statements(node.orelse)
+        self.paths = self._merge([*body_paths, *self.paths])
+
+    def visit_With(self, node: ast.With) -> None:  # noqa: N802
+        incoming = self.paths
+        current = incoming
+        for item in node.items:
+            self.paths = current
+            self.visit(item.context_expr)
+            if id(item) in self.lock_items:
+                current = self._authorize(current, "writer_lock")
+        self.paths = current
+        self._visit_statements(node.body)
+        self.paths = incoming
+
+    visit_AsyncWith = visit_With
+
+    def _non_dominating(self, statements: list[ast.stmt], incoming: list[frozenset[str]]) -> None:
+        self.paths = incoming
+        self._visit_statements(statements)
+
+    def visit_For(self, node: ast.For) -> None:  # noqa: N802
+        self.visit(node.target)
+        self.visit(node.iter)
+        incoming = self.paths
+        self._non_dominating(node.body, incoming)
+        self._non_dominating(node.orelse, incoming)
+        self.paths = incoming
+
+    visit_AsyncFor = visit_For
+
+    def visit_While(self, node: ast.While) -> None:  # noqa: N802
+        self.visit(node.test)
+        incoming = self.paths
+        self._non_dominating(node.body, incoming)
+        self._non_dominating(node.orelse, incoming)
+        self.paths = incoming
+
+    def visit_Try(self, node: ast.Try) -> None:  # noqa: N802
+        incoming = self.paths
+        for statements in [node.body, node.orelse, node.finalbody]:
+            self._non_dominating(statements, incoming)
+        for handler in node.handlers:
+            self._non_dominating(handler.body, incoming)
+        self.paths = incoming
+
+    visit_TryStar = visit_Try
+
+    def visit_Assign(self, node: ast.Assign) -> None:  # noqa: N802
+        if len(node.targets) == 1 and isinstance(node.targets[0], ast.Name):
+            self.var_guards.pop(node.targets[0].id, None)
+            self.none_aliases.discard(node.targets[0].id)
+            self.cli_namespaces.pop(node.targets[0].id, None)
+        if len(node.targets) == 1 and isinstance(node.targets[0], ast.Name):
+            guard = self._guard_name(node.value)
+            if guard is not None:
+                self.var_guards[node.targets[0].id] = guard
+            elif isinstance(node.value, ast.Call):
+                callee = _call_name(node.value, self.aliases).rsplit(".", 1)[-1]
+                if callee in self.guard_helpers:
+                    self.var_guards[node.targets[0].id] = "helper:" + callee
+                elif callee in self.none_rejecting:
+                    self.none_aliases.add(node.targets[0].id)
+                elif (
+                    isinstance(node.value.func, ast.Attribute)
+                    and node.value.func.attr == "parse_args"
+                    and isinstance(node.value.func.value, ast.Name)
+                ):
+                    self.cli_namespaces[node.targets[0].id] = self.cli_parsers.get(
+                        node.value.func.value.id, frozenset(),
+                    )
+                elif (
+                    isinstance(node.value.func, ast.Name)
+                    and node.value.func.id in self.helper_flags
+                ):
+                    self.cli_namespaces[node.targets[0].id] = self.helper_flags[node.value.func.id]
+        self.generic_visit(node)
+
+    def run(self, function: ast.FunctionDef | ast.AsyncFunctionDef) -> _GuardFacts:
+        self._function_parameters = frozenset(
+            argument.arg
+            for argument in [*function.args.posonlyargs, *function.args.args, *function.args.kwonlyargs]
+        )
+        self._visit_statements(function.body)
+        return _GuardFacts(
+            call_guards=self.call_guards,
+            call_confirm=self.call_confirm,
+            call_lock=self.call_lock,
+            call_kinds=self.call_kinds,
+        )
+
+
+@dataclass
+class _GuardFacts:
+    call_guards: dict[int, bool]
+    call_confirm: dict[int, bool]
+    call_lock: dict[int, bool]
+    call_kinds: dict[int, frozenset[str]]
+    _empty: bool = False
+
+    def get(self, call_id: int, default: bool = False) -> bool:
+        return self.call_guards.get(call_id, default)
+
+
+_EMPTY_GUARD_FACTS = _GuardFacts({}, {}, {}, {}, _empty=True)
+
+
+def _guard_map(
+    function: ast.FunctionDef | ast.AsyncFunctionDef | None,
+    aliases: dict[str, str],
+    consts: dict[str, object],
+    guard_helpers: frozenset[str],
+    none_rejecting: frozenset[str],
+    cli_parsers: dict[str, frozenset[str]],
+    imported_guards: frozenset[str] = frozenset(),
+    lock_withs: dict[int, str] | None = None,
+    helper_flags: dict[str, frozenset[str]] | None = None,
+    lock_items: dict[int, str] | None = None,
+) -> _GuardFacts:
+    if function is None:
+        return _EMPTY_GUARD_FACTS
+    return _GuardAnalyzer(
+        aliases, consts, guard_helpers, none_rejecting, cli_parsers, imported_guards,
+        lock_withs, helper_flags, lock_items,
+    ).run(function)
+
+
+# --------------------------------------------------------------------------- #
+# writer-lock / validated-path proof for CLI write commands
+# --------------------------------------------------------------------------- #
+class _CanonicalBindings:
+    """Resolve real canonical imports/aliases and reject shadowed/fake names."""
+
+    def __init__(self, tree: ast.Module, module_symbols: dict[str, set[str]]):
+        self.module_symbols = module_symbols
+        self.symbol_names = {symbol for symbols in module_symbols.values() for symbol in symbols}
+        self.module_aliases: dict[str, str] = {}
+        local_to_symbol: dict[str, str] = {}
+        tainted: set[str] = set()
+        tainted_modules: set[str] = set()
+        for node in ast.walk(tree):
+            if isinstance(node, ast.ImportFrom):
+                module = node.module or ""
+                for item in node.names:
+                    local = item.asname or item.name
+                    if module in module_symbols and item.name in module_symbols[module]:
+                        if local not in tainted:
+                            local_to_symbol[local] = item.name
+                    elif item.name == "*":
+                        for symbol in module_symbols.get(module, set()):
+                            tainted.add(symbol)
+                    elif local in self.symbol_names or local in local_to_symbol:
+                        tainted.add(local)
+            elif isinstance(node, ast.Import):
+                for item in node.names:
+                    if item.asname and item.name in module_symbols:
+                        self.module_aliases[item.asname] = item.name
+            elif isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef)):
+                if node.name in self.symbol_names or node.name in local_to_symbol:
+                    tainted.add(node.name)
+        self.local_to_symbol = local_to_symbol
+        for _ in range(4):
+            changed = False
+            for node in ast.walk(tree):
+                targets: list[ast.expr] = []
+                value: ast.expr | None = None
+                if isinstance(node, ast.Assign):
+                    targets = list(node.targets)
+                    value = node.value
+                elif isinstance(node, (ast.AnnAssign, ast.AugAssign)) and node.value is not None:
+                    targets = [node.target]
+                    value = node.value
+                else:
+                    continue
+                for target in targets:
+                    if (
+                        isinstance(target, ast.Attribute) and isinstance(target.value, ast.Name)
+                        and target.value.id in self.module_aliases
+                        and target.attr in self.symbol_names
+                    ):
+                        if target.value.id not in tainted_modules:
+                            tainted_modules.add(target.value.id)
+                            changed = True
+                        continue
+                    if not isinstance(target, ast.Name):
+                        continue
+                    resolved = self._symbol_expr(value) if value is not None else None
+                    if resolved is not None and target.id not in tainted and target.id not in tainted_modules:
+                        if local_to_symbol.get(target.id) != resolved:
+                            local_to_symbol[target.id] = resolved
+                            changed = True
+                    elif target.id in self.symbol_names or target.id in local_to_symbol or target.id in tainted:
+                        if target.id not in tainted:
+                            tainted.add(target.id)
+                            changed = True
+                        if local_to_symbol.pop(target.id, None) is not None:
+                            changed = True
+            if not changed:
+                break
+        for name in tainted:
+            local_to_symbol.pop(name, None)
+        for name in tainted_modules:
+            self.module_aliases.pop(name, None)
+        self.local_to_symbol = local_to_symbol
+        self.canonical_names = frozenset(local_to_symbol)
+
+    def _symbol_expr(self, expr: ast.expr) -> str | None:
+        if isinstance(expr, ast.Name):
+            return self.local_to_symbol.get(expr.id)
+        if isinstance(expr, ast.Attribute) and isinstance(expr.value, ast.Name):
+            module = self.module_aliases.get(expr.value.id)
+            if module is not None and expr.attr in self.module_symbols.get(module, set()):
+                return expr.attr
+        return None
+
+    def call_target(self, func: ast.expr) -> tuple[str, str] | None:
+        if isinstance(func, ast.Name):
+            symbol = self.local_to_symbol.get(func.id)
+            return (symbol, "") if symbol else None
+        if isinstance(func, ast.Attribute) and isinstance(func.value, ast.Name):
+            module = self.module_aliases.get(func.value.id)
+            if module is not None and func.attr in self.module_symbols.get(module, set()):
+                return func.attr, ""
+            base = self.local_to_symbol.get(func.value.id)
+            if base is not None:
+                return base, func.attr
+        return None
+
+
+def _signature(function: ast.FunctionDef | ast.AsyncFunctionDef) -> tuple[list[str], dict[str, ast.expr | None]]:
+    args = function.args
+    positional = [*args.posonlyargs, *args.args]
+    defaults: dict[str, ast.expr | None] = {
+        argument.arg: None for argument in positional
+    }
+    for argument, default in zip(positional[len(positional) - len(args.defaults):], args.defaults, strict=True):
+        defaults[argument.arg] = default
+    names = [argument.arg for argument in positional]
+    for argument, default in zip(args.kwonlyargs, args.kw_defaults, strict=True):
+        names.append(argument.arg)
+        defaults[argument.arg] = default
+    return names, defaults
+
+
+def _bind_call_args(
+    call: ast.Call, names: list[str], defaults: dict[str, ast.expr | None],
+) -> dict[str, tuple[bool, ast.expr | None]]:
+    bound: dict[str, tuple[bool, ast.expr | None]] = {
+        name: (False, defaults.get(name)) for name in names
+    }
+    for index, node in enumerate(call.args):
+        if index < len(names):
+            bound[names[index]] = (True, node)
+    for keyword in call.keywords:
+        if keyword.arg in bound:
+            bound[keyword.arg] = (True, keyword.value)
+    return bound
+
+
+class _WriterLockAnalysis:
+    """Prove the CLI writer lock from real canonical imports, validated paths,
+    call-site dominance and helper bodies; never from names or transactions."""
+
+    def __init__(self, tree: ast.Module, aliases: dict[str, str]):
+        self.tree = tree
+        self.functions = {
+            node.name: node for node in tree.body
+            if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef))
+        }
+        self.signatures = {name: _signature(function) for name, function in self.functions.items()}
+        self.lock_bindings = _CanonicalBindings(tree, {_LOCK_MODULE: {"exclusive_update"}})
+        self.context_bindings = _CanonicalBindings(tree, _CONTEXT_MODULES)
+        self.sorted_nodes: dict[str, list[ast.AST]] = {
+            name: sorted(ast.walk(function), key=lambda item: getattr(item, "lineno", 0))
+            for name, function in self.functions.items()
+        }
+        self.validators = self._local_path_validators()
+        self.records = self._local_call_records()
+        self.pathset_params: dict[str, set[str]] = {name: set() for name in self.functions}
+        self.dbpath_params: dict[str, set[str]] = {name: set() for name in self.functions}
+        self.store_params: dict[str, set[str]] = {name: set() for name in self.functions}
+        self._propagate_path_params()
+        self.contexts: dict[str, tuple[set[str], set[str], set[str]]] = {}
+        self.locals: dict[str, tuple[set[str], set[str], set[str]]] = {}
+        for name in self.functions:
+            local = self._scan_locals(
+                name, self.pathset_params[name], self.dbpath_params[name], self.store_params[name],
+            )
+            self.locals[name] = local
+            self.contexts[name] = (
+                local[0] | self.pathset_params[name],
+                local[1] | self.dbpath_params[name],
+                local[2] | self.store_params[name],
+            )
+        self.problems: list[str] = []
+        self.lock_factory_params = self._lock_factory_fallbacks()
+        self.cond_locks = self._conditional_locks()
+        self.lock_items: dict[int, str] = {}
+        self.with_locks = self._scan_with_locks()
+        self.lock_sites = self._lock_sites()
+
+    # -- path expressions -------------------------------------------------- #
+    def _is_path_source_call(self, call: ast.Call) -> bool:
+        if isinstance(call.func, ast.Name) and call.func.id in getattr(self, "validators", set()):
+            return True
+        target = self.context_bindings.call_target(call.func)
+        if target:
+            symbol, attr = target
+            if symbol in {"require_formal_maintenance_paths", "resolve_and_validate_paths"} and not attr:
+                return True
+            if symbol == "DatabasePathSet" and attr == "from_env":
+                return True
+        if isinstance(call.func, ast.Attribute) and call.func.attr == "validate":
+            inner = call.func.value
+            if isinstance(inner, ast.Call):
+                inner_target = self.context_bindings.call_target(inner.func)
+                if inner_target and inner_target[0] == "DatabasePathSet":
+                    return True
+        return False
+
+    def _local_path_validators(self) -> set[str]:
+        validators: set[str] = set()
+        for _ in range(6):
+            changed = False
+            for name, function in self.functions.items():
+                if name in validators:
+                    continue
+                returns = [node for node in ast.walk(function) if isinstance(node, ast.Return)]
+                if not returns:
+                    continue
+                if all(
+                    node.value is not None and isinstance(node.value, ast.Call)
+                    and self._is_path_source_call(node.value)
+                    for node in returns
+                ):
+                    validators.add(name)
+                    changed = True
+            if not changed:
+                break
+        return validators
+
+    def _is_store_call(self, call: ast.Call, pathset: set[str], dbpath: set[str], store: set[str]) -> bool:
+        target = self.context_bindings.call_target(call.func)
+        if not target or target[1] or target[0] not in {"SQLiteStore", "DuckDBStore"}:
+            return False
+        paths_expr = next((keyword.value for keyword in call.keywords if keyword.arg == "paths"), None)
+        if paths_expr is None and call.args:
+            paths_expr = call.args[0]
+        if paths_expr is None:
+            return False
+        return self._expr_kind(paths_expr, pathset, dbpath, store) == "paths"
+
+    def _expr_kind(
+        self, expr: ast.expr, pathset: set[str], dbpath: set[str], store: set[str],
+    ) -> str:
+        if isinstance(expr, ast.Name):
+            if expr.id in dbpath:
+                return "dbpath"
+            if expr.id in pathset:
+                return "paths"
+            if expr.id in store:
+                return "store"
+            return "other"
+        if isinstance(expr, ast.Attribute):
+            if expr.attr == "duckdb_path":
+                base = expr.value
+                if isinstance(base, ast.Name) and base.id in pathset:
+                    return "dbpath"
+                if (
+                    isinstance(base, ast.Attribute) and base.attr == "paths"
+                    and isinstance(base.value, ast.Name) and base.value.id in store
+                ):
+                    return "dbpath"
+                if isinstance(base, ast.Call) and self._is_path_source_call(base):
+                    return "dbpath"
+            return "other"
+        if isinstance(expr, ast.Call):
+            if self._is_path_source_call(expr):
+                return "paths"
+            if self._is_store_call(expr, pathset, dbpath, store):
+                return "store"
+        return "other"
+
+    def _scan_locals(
+        self, function_name: str, param_pathset: set[str], param_dbpath: set[str],
+        param_store: set[str],
+    ) -> tuple[set[str], set[str], set[str]]:
+        pathset: set[str] = set()
+        dbpath: set[str] = set()
+        store: set[str] = set()
+        for node in self.sorted_nodes[function_name]:
+            targets: list[ast.expr] = []
+            value: ast.expr | None = None
+            if isinstance(node, ast.Assign):
+                targets = list(node.targets)
+                value = node.value
+            elif isinstance(node, (ast.AnnAssign, ast.AugAssign)) and node.value is not None:
+                targets = [node.target]
+                value = node.value
+            else:
+                continue
+            for target in targets:
+                if not isinstance(target, ast.Name):
+                    continue
+                pathset.discard(target.id)
+                dbpath.discard(target.id)
+                store.discard(target.id)
+                if value is None:
+                    continue
+                kind = self._expr_kind(
+                    value, pathset | param_pathset, dbpath | param_dbpath, store | param_store,
+                )
+                if kind == "paths":
+                    pathset.add(target.id)
+                elif kind == "dbpath":
+                    dbpath.add(target.id)
+                elif kind == "store":
+                    store.add(target.id)
+        return pathset, dbpath, store
+
+    # -- call graph parameter propagation ---------------------------------- #
+    def _enclosing_function(self, node: ast.AST) -> str | None:
+        best: tuple[int, str] | None = None
+        for name, function in self.functions.items():
+            for child in ast.walk(function):
+                if child is node:
+                    span = getattr(function, "end_lineno", 0) - function.lineno
+                    if best is None or span < best[0]:
+                        best = (span, name)
+                    break
+        return best[1] if best else None
+
+    def _local_call_records(self) -> list[tuple[str, str, ast.Call, dict[str, tuple[bool, ast.expr | None]]]]:
+        records: list[tuple[str, str, ast.Call, dict[str, tuple[bool, ast.expr | None]]]] = []
+        for caller, _function in self.functions.items():
+            for node in self.sorted_nodes[caller]:
+                if not (isinstance(node, ast.Call) and isinstance(node.func, ast.Name)):
+                    continue
+                callee = node.func.id
+                if callee not in self.functions:
+                    continue
+                names, defaults = self.signatures[callee]
+                records.append((caller, callee, node, _bind_call_args(node, names, defaults)))
+        return records
+
+    def _propagate_path_params(self) -> None:
+        for _ in range(8):
+            contexts: dict[str, tuple[set[str], set[str], set[str]]] = {}
+            for name in self.functions:
+                local = self._scan_locals(
+                    name, self.pathset_params[name], self.dbpath_params[name],
+                    self.store_params[name],
+                )
+                contexts[name] = (
+                    local[0] | self.pathset_params[name],
+                    local[1] | self.dbpath_params[name],
+                    local[2] | self.store_params[name],
+                )
+            observed: dict[tuple[str, str], list[tuple[bool, str]]] = {}
+            for caller, callee, _call, bound in self.records:
+                pathset, dbpath, store = contexts[caller]
+                for parameter, (present, expression) in bound.items():
+                    if not present or expression is None:
+                        observed.setdefault((callee, parameter), []).append((False, "other"))
+                    else:
+                        observed.setdefault((callee, parameter), []).append(
+                            (True, self._expr_kind(expression, pathset, dbpath, store))
+                        )
+            changed = False
+            for callee in self.functions:
+                for parameter in self.signatures[callee][0]:
+                    values = observed.get((callee, parameter), [])
+                    for kind, target in (
+                        ("paths", self.pathset_params),
+                        ("dbpath", self.dbpath_params),
+                        ("store", self.store_params),
+                    ):
+                        ok = bool(values) and all(present and value == kind for present, value in values)
+                        if ok and parameter not in target[callee]:
+                            target[callee].add(parameter)
+                            changed = True
+                        elif not ok and parameter in target[callee]:
+                            target[callee].discard(parameter)
+                            changed = True
+            if not changed:
+                break
+
+    def _caller_path_problem(
+        self, function_name: str, parameter: str, allowed: frozenset[str],
+    ) -> tuple[bool, str]:
+        sites = [(caller, call, bound) for caller, callee, call, bound in self.records if callee == function_name]
+        if not sites:
+            return False, "no in-file caller proves the validated path"
+        for caller, call, bound in sites:
+            present, expression = bound.get(parameter, (False, None))
+            if not present or expression is None:
+                return False, f"caller line {call.lineno} omits {parameter} (default None/no_lock)"
+            pathset, dbpath, store = self.contexts.get(caller, self.contexts.get(function_name, (set(), set(), set())))
+            if self._expr_kind(expression, pathset, dbpath, store) not in allowed:
+                return False, f"caller line {call.lineno} passes unvalidated path to {parameter}"
+        return True, f"all in-file callers pass validated paths through {parameter}"
+
+    # -- conditional lock / lock factory ----------------------------------- #
+    def _parent_map(self, function: ast.FunctionDef | ast.AsyncFunctionDef) -> dict[int, ast.AST]:
+        parents: dict[int, ast.AST] = {}
+        for parent in ast.walk(function):
+            for child in ast.iter_child_nodes(parent):
+                parents[id(child)] = parent
+        return parents
+
+    def _is_none_test(self, test: ast.expr, parameter: str) -> bool:
+        return (
+            isinstance(test, ast.Compare) and len(test.ops) == 1
+            and isinstance(test.ops[0], (ast.Is, ast.Eq))
+            and len(test.comparators) == 1
+            and isinstance(test.comparators[0], ast.Constant)
+            and test.comparators[0].value is None
+            and isinstance(test.left, ast.Name) and test.left.id == parameter
+        )
+
+    def _is_noop_context(self, expr: ast.expr) -> bool:
+        if not isinstance(expr, ast.Call):
+            return False
+        if isinstance(expr.func, ast.Name) and expr.func.id in self.functions:
+            body = self.functions[expr.func.id].body
+            statements = [
+                statement for statement in body
+                if not (
+                    isinstance(statement, ast.Expr)
+                    and isinstance(statement.value, ast.Constant)
+                    and isinstance(statement.value.value, str)
+                )
+            ]
+            return (
+                len(statements) == 1
+                and isinstance(statements[0], ast.Expr)
+                and isinstance(statements[0].value, ast.Yield)
+            )
+        target = self.context_bindings.call_target(expr.func)
+        return bool(target and target[0] == "nullcontext")
+
+    def _lock_factory_fallbacks(self) -> dict[str, dict[str, str]]:
+        result: dict[str, dict[str, str]] = {}
+        for name, function in self.functions.items():
+            names, defaults = self.signatures[name]
+            parents = self._parent_map(function)
+            for parameter in names:
+                if parameter not in self.lock_bindings.local_to_symbol:
+                    continue
+                default = defaults.get(parameter)
+                if not (isinstance(default, ast.Constant) and default.value is None):
+                    continue
+                found = False
+                for node in self.sorted_nodes[name]:
+                    targets: list[ast.expr] = []
+                    value: ast.expr | None = None
+                    if isinstance(node, ast.Assign):
+                        targets = list(node.targets)
+                        value = node.value
+                    elif isinstance(node, ast.AnnAssign) and node.value is not None:
+                        targets = [node.target]
+                        value = node.value
+                    else:
+                        continue
+                    if value is None or self.lock_bindings._symbol_expr(value) != "exclusive_update":
+                        continue
+                    if not any(isinstance(target, ast.Name) and target.id == parameter for target in targets):
+                        continue
+                    current: ast.AST | None = node
+                    while current is not None:
+                        parent = parents.get(id(current))
+                        if isinstance(parent, ast.If) and self._is_none_test(parent.test, parameter):
+                            found = True
+                            break
+                        current = parent
+                    if found:
+                        break
+                if not found:
+                    continue
+                sites = [(caller, call, bound) for caller, callee, call, bound in self.records if callee == name]
+                if not sites:
+                    self.problems.append(
+                        f"lock_factory fallback {name}({parameter}) has no in-file caller"
+                    )
+                    continue
+                okay = True
+                for _caller, call, bound in sites:
+                    present, expression = bound.get(parameter, (False, None))
+                    if not present or (
+                        isinstance(expression, ast.Constant) and expression.value is None
+                    ):
+                        continue
+                    if expression is not None and self.lock_bindings._symbol_expr(expression) == "exclusive_update":
+                        continue
+                    okay = False
+                    self.problems.append(
+                        f"lock_factory caller line {call.lineno} passes a non-canonical lock to {name}({parameter})"
+                    )
+                    break
+                if okay:
+                    result.setdefault(name, {})[parameter] = (
+                        "lock_factory fallback to canonical exclusive_update; all in-file callers omit/None/canonical"
+                    )
+        return result
+
+    def _conditional_locks(self) -> dict[str, dict[str, str]]:
+        result: dict[str, dict[str, str]] = {}
+        for name, _function in self.functions.items():
+            names = set(self.signatures[name][0])
+            for node in self.sorted_nodes[name]:
+                targets: list[ast.expr] = []
+                value: ast.expr | None = None
+                if isinstance(node, ast.Assign):
+                    targets = list(node.targets)
+                    value = node.value
+                elif isinstance(node, ast.AnnAssign) and node.value is not None:
+                    targets = [node.target]
+                    value = node.value
+                else:
+                    continue
+                if len(targets) != 1 or not isinstance(targets[0], ast.Name):
+                    continue
+                if not isinstance(value, ast.IfExp):
+                    continue
+                conditional = self._conditional_lock_shape(value)
+                if conditional is None:
+                    continue
+                parameter = conditional
+                if parameter not in names:
+                    continue
+                okay, reason = self._caller_path_problem(name, parameter, frozenset({"dbpath"}))
+                if not okay:
+                    self.problems.append(
+                        f"conditional lock at {name}:{node.lineno} cannot authorize writes: {reason}"
+                    )
+                    continue
+                result.setdefault(name, {})[targets[0].id] = (
+                    f"conditional:exclusive_update({parameter}) only when {parameter} is not None; "
+                    f"callers={reason}; no_lock/no-op branch is not authorized as a lock"
+                )
+        return result
+
+    def _conditional_lock_shape(self, value: ast.IfExp) -> str | None:
+        test, body, orelse = value.test, value.body, value.orelse
+        if not (isinstance(test, ast.Compare) and len(test.ops) == 1 and len(test.comparators) == 1):
+            return None
+        if not isinstance(test.left, ast.Name):
+            return None
+        parameter = test.left.id
+        comparator = test.comparators[0]
+        if not (isinstance(comparator, ast.Constant) and comparator.value is None):
+            return None
+        if isinstance(test.ops[0], ast.IsNot):
+            lock_branch, noop_branch = body, orelse
+        elif isinstance(test.ops[0], ast.Is):
+            lock_branch, noop_branch = orelse, body
+        else:
+            return None
+        if not (
+            isinstance(lock_branch, ast.Call) and len(lock_branch.args) == 1
+            and isinstance(lock_branch.args[0], ast.Name)
+            and lock_branch.args[0].id == parameter
+            and self.lock_bindings.call_target(lock_branch.func) == ("exclusive_update", "")
+        ):
+            return None
+        if not self._is_noop_context(noop_branch):
+            return None
+        return parameter
+
+    # -- with-lock detection ----------------------------------------------- #
+    def _lock_arg(self, call: ast.Call) -> ast.expr | None:
+        if call.args:
+            return call.args[0]
+        return next((keyword.value for keyword in call.keywords if keyword.arg == "database_path"), None)
+
+    def _lock_context_reason(
+        self, expression: ast.expr, function_name: str,
+        param_names: set[str], context: tuple[set[str], set[str], set[str]],
+    ) -> str:
+        if isinstance(expression, ast.Name):
+            return self.cond_locks.get(function_name, {}).get(expression.id, "")
+        if not isinstance(expression, ast.Call):
+            return ""
+        func = expression.func
+        if isinstance(func, ast.Name) and func.id in param_names:
+            fallback = self.lock_factory_params.get(function_name, {}).get(func.id)
+            if not fallback:
+                return ""
+            path_expr = self._lock_arg(expression)
+            if path_expr is None or self._expr_kind(path_expr, *context) != "dbpath":
+                return ""
+            return f"{fallback}; path={ast.unparse(path_expr)}"
+        target = self.lock_bindings.call_target(func)
+        if not target or target[0] != "exclusive_update":
+            return ""
+        path_expr = self._lock_arg(expression)
+        if path_expr is None or self._expr_kind(path_expr, *context) != "dbpath":
+            return ""
+        return f"exclusive_update({ast.unparse(path_expr)})"
+
+    def _scan_with_locks(self) -> dict[int, str]:
+        with_locks: dict[int, str] = {}
+        for name, _function in self.functions.items():
+            param_names = set(self.signatures[name][0])
+            context = self.contexts[name]
+            for node in self.sorted_nodes[name]:
+                if not isinstance(node, ast.With):
+                    continue
+                reasons: list[str] = []
+                for item in node.items:
+                    reason = self._lock_context_reason(item.context_expr, name, param_names, context)
+                    if reason:
+                        rendered = f"{name}:{reason}"
+                        self.lock_items[id(item)] = rendered
+                        reasons.append(rendered)
+                if reasons:
+                    with_locks[id(node)] = ";".join(reasons)
+        return with_locks
+
+    def _lock_sites(self) -> list[str]:
+        sites = list(self.with_locks.values())
+        for name, mapping in self.cond_locks.items():
+            sites.extend(f"{name}:{reason}" for reason in mapping.values())
+        for name, mapping in self.lock_factory_params.items():
+            sites.extend(f"{name}:{reason}" for reason in mapping.values())
+        return sites
+
+    # -- protected DB setup/write calls ------------------------------------ #
+    def protected_calls(self) -> list[tuple[ast.Call, str, str]]:
+        result: list[tuple[ast.Call, str, str]] = []
+        for name, _function in self.functions.items():
+            for node in self.sorted_nodes[name]:
+                if not isinstance(node, ast.Call):
+                    continue
+                func = node.func
+                label = ""
+                if isinstance(func, ast.Name):
+                    target = self.context_bindings.call_target(func)
+                    if target and target[0] == "init_duckdb_schema":
+                        label = "schema_init"
+                    elif target and target[0] == "backup_tables":
+                        label = "backup"
+                elif isinstance(func, ast.Attribute) and func.attr in _PROTECTED_DB_METHODS:
+                    label = func.attr
+                if label:
+                    result.append((node, name, label))
+        return result
+
+
+
+def _membership_bound(test: ast.expr, consts: dict[str, object]) -> tuple[str, frozenset[str]] | None:
+    if not (isinstance(test, ast.Compare) and len(test.ops) == 1 and isinstance(test.ops[0], ast.In)):
+        return None
+    if not isinstance(test.left, ast.Name):
+        return None
+    container = _const_value(test.comparators[0], consts)
+    if isinstance(container, dict):
+        values = frozenset(container)
+    elif isinstance(container, (list, tuple, set, frozenset)):
+        if not all(isinstance(value, str) for value in container):
+            return None
+        values = frozenset(container)
+    else:
+        return None
+    if not values or not all(isinstance(value, str) and _is_simple_identifier(value) for value in values):
+        return None
+    return test.left.id, frozenset(values)
+
+
+# --------------------------------------------------------------------------- #
+# SQL call visitor
+# --------------------------------------------------------------------------- #
+
+# --------------------------------------------------------------------------- #
+# Bounded caller-sensitive SQL provenance
+# --------------------------------------------------------------------------- #
+class _LiteralSqlProvenance:
+    """Resolve only explicit expression/call shapes; never infer SQL from a name.
+
+    Query exceptions need both a structural local factory *and* all call arguments.
+    This is deliberately not a general Python evaluator: arbitrary operations,
+    external functions and unknown branches do not acquire a proof.
+    """
+
+    def __init__(
+        self, tree: ast.Module, consts: dict[str, object], aliases: dict[str, str],
+    ) -> None:
+        self.tree = tree
+        self.consts = consts
+        self.aliases = aliases
+        self.functions: dict[str, ast.FunctionDef | ast.AsyncFunctionDef | None] = {}
+        self.functions_by_id: dict[int, ast.FunctionDef | ast.AsyncFunctionDef] = {}
+        self.nested_functions: dict[int, dict[str, ast.FunctionDef | ast.AsyncFunctionDef | None]] = {}
+        self.classes: dict[str, list[ast.ClassDef]] = {}
+        self.methods: dict[int, dict[str, ast.FunctionDef | ast.AsyncFunctionDef]] = {}
+        # Calls are keyed by the *definition identity*: two classes may define the
+        # same method name, and a bound receiver is not a caller argument.
+        self.calls: dict[
+            int,
+            list[tuple[
+                ast.Call, ast.FunctionDef | ast.AsyncFunctionDef | None, int, ast.expr | None,
+                tuple[ast.ClassDef, ...],
+            ]],
+        ] = {}
+        self.locals: dict[int, dict[str, list[ast.expr]]] = {}
+        self.loop_sources: dict[int, dict[str, list[ast.expr]]] = {}
+        self.module_values: dict[str, list[ast.expr]] = {}
+        self.class_fields: dict[
+            int, dict[str, list[tuple[ast.FunctionDef | ast.AsyncFunctionDef, ast.expr]]]
+        ] = {}
+        # Every syntactic call site is retried until receiver/argument facts stop
+        # growing; a call site that never resolves taints the definitions it could
+        # reach instead of silently leaving their parameter proofs complete.
+        self.call_sites: list[
+            tuple[
+                ast.Call, ast.FunctionDef | ast.AsyncFunctionDef | None,
+                tuple[ast.ClassDef, ...], tuple[ast.FunctionDef | ast.AsyncFunctionDef, ...],
+            ]
+        ] = []
+        self.tainted_defs: set[int] = set()
+        self.scope_chain: dict[
+            int, tuple[ast.FunctionDef | ast.AsyncFunctionDef, ...]
+        ] = {}
+        self._recorded_calls: set[tuple[int, int]] = set()
+        self.parameter_cache: dict[tuple[int, str], list[object] | None] = {}
+        self._budget = _PROVENANCE_BUDGET
+        self.query_shapes = _readonly_sql_parameters(tree)
+        self.query_aliases = _read_query_aliases(tree)
+        self.query_returns: dict[int, ast.FunctionDef | ast.AsyncFunctionDef] = {}
+        self.query_implementations: list[ast.FunctionDef | ast.AsyncFunctionDef] = []
+        for node in ast.walk(tree):
+            if isinstance(node, ast.ClassDef):
+                self.classes.setdefault(node.name, []).append(node)
+                self.methods[id(node)] = {
+                    child.name: child for child in node.body
+                    if isinstance(child, (ast.FunctionDef, ast.AsyncFunctionDef))
+                }
+        self.method_names: dict[str, list[ast.FunctionDef | ast.AsyncFunctionDef]] = {}
+        for methods in self.methods.values():
+            for name, method in methods.items():
+                self.method_names.setdefault(name, []).append(method)
+        for statement in tree.body:
+            if not isinstance(statement, (ast.FunctionDef, ast.AsyncFunctionDef)):
+                if isinstance(statement, ast.Assign):
+                    for target in statement.targets:
+                        if isinstance(target, ast.Name):
+                            self.module_values.setdefault(target.id, []).append(statement.value)
+                elif (
+                    isinstance(statement, ast.AnnAssign) and isinstance(statement.target, ast.Name)
+                    and statement.value is not None
+                ):
+                    self.module_values.setdefault(statement.target.id, []).append(statement.value)
+                continue
+            self.functions_by_id[id(statement)] = statement
+            if statement.name in self.functions:
+                self.functions[statement.name] = None
+            else:
+                self.functions[statement.name] = statement
+        for function in ast.walk(tree):
+            if not isinstance(function, (ast.FunctionDef, ast.AsyncFunctionDef)):
+                continue
+            nested: dict[str, ast.FunctionDef | ast.AsyncFunctionDef | None] = {}
+            for child in ast.walk(function):
+                if child is function or not isinstance(child, (ast.FunctionDef, ast.AsyncFunctionDef)):
+                    continue
+                if child.name in nested:
+                    nested[child.name] = None
+                else:
+                    nested[child.name] = child
+            self.nested_functions[id(function)] = nested
+            self.locals[id(function)] = self._local_assignments(function)
+            self.loop_sources[id(function)] = {}
+            for child in ast.walk(function):
+                if isinstance(child, (ast.For, ast.comprehension)) and isinstance(child.target, ast.Name):
+                    self.loop_sources[id(function)].setdefault(child.target.id, []).append(child.iter)
+            for child in function.body:
+                if isinstance(child, ast.FunctionDef) and id(child) in self.query_shapes:
+                    self.query_returns[id(child)] = child
+                    self.query_implementations.append(child)
+        for klass_id, methods in self.methods.items():
+            fields: dict[
+                str, list[tuple[ast.FunctionDef | ast.AsyncFunctionDef, ast.expr]]
+            ] = {}
+            for method in methods.values():
+                for node in ast.walk(method):
+                    targets: list[ast.expr] = []
+                    if isinstance(node, ast.Assign):
+                        targets = [target for target in node.targets if isinstance(target, ast.Attribute)]
+                        if not targets:
+                            continue
+                    elif isinstance(node, ast.AnnAssign) and isinstance(node.target, ast.Attribute):
+                        targets = [node.target]
+                        if node.value is None:
+                            continue
+                    else:
+                        continue
+                    for target in targets:
+                        if (
+                            isinstance(target, ast.Attribute)
+                            and isinstance(target.value, ast.Name)
+                            and target.value.id == "self"
+                        ):
+                            fields.setdefault(target.attr, []).append((method, node.value))
+            self.class_fields[klass_id] = fields
+
+        def visit_calls(
+            node: ast.AST,
+            owner: ast.FunctionDef | ast.AsyncFunctionDef | None = None,
+            class_stack: tuple[ast.ClassDef, ...] = (),
+            scope: tuple[ast.FunctionDef | ast.AsyncFunctionDef, ...] = (),
+        ) -> None:
+            for child in ast.iter_child_nodes(node):
+                if isinstance(child, ast.ClassDef):
+                    visit_calls(child, owner, (*class_stack, child), scope)
+                elif isinstance(child, (ast.FunctionDef, ast.AsyncFunctionDef)):
+                    self.scope_chain[id(child)] = (*scope, child)
+                    visit_calls(child, child, class_stack, (*scope, child))
+                else:
+                    if isinstance(child, ast.Call):
+                        self.call_sites.append((child, owner, class_stack, scope))
+                    visit_calls(child, owner, class_stack, scope)
+        visit_calls(tree)
+        self._finalize_calls()
+
+    def _spend(self) -> bool:
+        if self._budget <= 0:
+            return False
+        self._budget -= 1
+        return True
+
+    def _single_class(self, name: str) -> ast.ClassDef | None:
+        if name in self.aliases:
+            # Imported/aliased names have no single file-local class identity;
+            # mixing a same-named local class with an external provider is exactly
+            # the heuristic this resolver refuses.
+            return None
+        candidates = self.classes.get(name, [])
+        return candidates[0] if len(candidates) == 1 else None
+
+    def _closure_binding(
+        self, owner: ast.FunctionDef | ast.AsyncFunctionDef | None, name: str,
+    ) -> tuple[str, ast.FunctionDef | ast.AsyncFunctionDef, object] | None:
+        """A name captured from an enclosing function's parameter or local."""
+        if owner is None:
+            return None
+        chain = self.scope_chain.get(id(owner), (owner,))
+        for function in reversed(chain[:-1]):
+            if name in {argument.arg for argument in function.args.args}:
+                return "param", function, self._parameter_exprs(function, name, 0)
+            assignments = self.locals.get(id(function), {}).get(name)
+            if assignments:
+                return "local", function, assignments
+        return None
+
+    def _is_query_parameter(self, owner: ast.FunctionDef | ast.AsyncFunctionDef, name: str) -> bool:
+        if name not in {argument.arg for argument in owner.args.args}:
+            return False
+        annotation = next(
+            (argument.annotation for argument in owner.args.args if argument.arg == name), None,
+        )
+        return isinstance(annotation, ast.Name) and annotation.id in self.query_aliases
+
+    @staticmethod
+    def _decorators(function: ast.FunctionDef | ast.AsyncFunctionDef) -> set[str]:
+        return {node.id for node in function.decorator_list if isinstance(node, ast.Name)}
+
+    def _bound_targets(
+        self, klass: ast.ClassDef, attr: str, receiver: ast.expr, *, static_offset: int = 0,
+    ) -> list[tuple[ast.FunctionDef | ast.AsyncFunctionDef, int, ast.expr | None]]:
+        method = self.methods.get(id(klass), {}).get(attr)
+        if method is None:
+            return []
+        decorators = self._decorators(method)
+        if "staticmethod" in decorators:
+            return [(method, 0, None)]
+        if "classmethod" in decorators:
+            return [(method, 1, receiver)]
+        if static_offset:
+            return []
+        return [(method, 1, receiver)]
+
+    def _returned_local_function(
+        self, outer: ast.FunctionDef | ast.AsyncFunctionDef,
+    ) -> ast.FunctionDef | ast.AsyncFunctionDef | None:
+        """A local factory whose body returns exactly one nested function."""
+        children = [
+            child for child in outer.body
+            if isinstance(child, (ast.FunctionDef, ast.AsyncFunctionDef))
+        ]
+        returned = {
+            node.value.id
+            for node in ast.walk(outer)
+            if isinstance(node, ast.Return) and isinstance(node.value, ast.Name)
+        }
+        candidates = [child for child in children if child.name in returned]
+        return candidates[0] if len(candidates) == 1 else None
+
+    def _identity_callable(
+        self, node: ast.expr,
+        owner: ast.FunctionDef | ast.AsyncFunctionDef | None,
+        class_stack: tuple[ast.ClassDef, ...],
+        depth: int,
+    ) -> tuple[list[tuple[ast.FunctionDef | ast.AsyncFunctionDef, int, ast.expr | None]], bool]:
+        """(proven local targets, unverified boundary) for a callable value.
+
+        Each source is resolved independently: a local factory/definition keeps
+        its identity even when a sibling source is a param→param external
+        boundary. That boundary is reported, never silently treated as covered
+        and never allowed to erase the proven local callers.
+        """
+        if depth > 32:
+            return [], True
+        if isinstance(node, ast.Call):
+            if isinstance(node.func, ast.Name):
+                function = self._factory_function(node.func.id, owner, depth + 1)
+                if function is not None:
+                    nested = self._returned_local_function(function)
+                    return ([(nested, 0, None)], False) if nested is not None else ([], True)
+                returned_factory = self._query_return(node.func.id)
+                return ([(returned_factory, 0, None)], False) if returned_factory is not None else ([], True)
+            return [], True
+        if isinstance(node, ast.Name):
+            if owner is not None and node.id in {argument.arg for argument in owner.args.args}:
+                items = self._parameter_exprs(owner, node.id, depth + 1)
+                if not items:
+                    return [], True
+                targets: list[tuple[ast.FunctionDef | ast.AsyncFunctionDef, int, ast.expr | None]] = []
+                unverified = False
+                for value, value_owner, _value_stack in items:
+                    if (
+                        isinstance(value, ast.Name) and value_owner is not None
+                        and value.id in {argument.arg for argument in value_owner.args.args}
+                    ):
+                        # Parameter-to-parameter forwarding: no local identity.
+                        unverified = True
+                        continue
+                    resolved, item_unverified = self._identity_callable(
+                        value, value_owner, class_stack, depth + 1,
+                    )
+                    targets.extend(resolved)
+                    unverified = unverified or item_unverified
+                return targets, unverified
+            if owner is not None:
+                assignments = self.locals.get(id(owner), {}).get(node.id)
+                if assignments:
+                    targets = []
+                    unverified = False
+                    for value in assignments:
+                        resolved, item_unverified = self._identity_callable(
+                            value, owner, class_stack, depth + 1,
+                        )
+                        targets.extend(resolved)
+                        unverified = unverified or item_unverified
+                    return targets, unverified
+            function = self.functions.get(node.id)
+            return ([(function, 0, None)], False) if function is not None else ([], True)
+        if isinstance(node, ast.Attribute):
+            resolved = self._attribute_targets(node, owner, class_stack, depth + 1)
+            return (resolved, False) if resolved else ([], True)
+        if isinstance(node, ast.IfExp):
+            body, body_unverified = self._identity_callable(node.body, owner, class_stack, depth + 1)
+            fallback, fallback_unverified = self._identity_callable(
+                node.orelse, owner, class_stack, depth + 1,
+            )
+            return [*body, *fallback], body_unverified or fallback_unverified
+        return [], True
+
+    def _factory_function(
+        self, name: str,
+        owner: ast.FunctionDef | ast.AsyncFunctionDef | None,
+        depth: int,
+    ) -> ast.FunctionDef | ast.AsyncFunctionDef | None:
+        """A module/nested function, following single-name local/module aliases."""
+        if depth > 32:
+            return None
+        function = self.functions.get(name)
+        if function is not None:
+            return function
+        if owner is not None:
+            assignments = self.locals.get(id(owner), {}).get(name)
+            if assignments is not None:
+                if len(assignments) != 1 or not isinstance(assignments[0], ast.Name):
+                    return None
+                return self._factory_function(assignments[0].id, owner, depth + 1)
+        module_values = self.module_values.get(name)
+        if module_values is not None:
+            if len(module_values) != 1 or not isinstance(module_values[0], ast.Name):
+                return None
+            return self._factory_function(module_values[0].id, None, depth + 1)
+        return None
+
+    def _field_callable_targets(
+        self, klass: ast.ClassDef,
+        fields: list[tuple[ast.FunctionDef | ast.AsyncFunctionDef, ast.expr]],
+        depth: int,
+    ) -> tuple[
+        list[tuple[ast.FunctionDef | ast.AsyncFunctionDef, int, ast.expr | None]], bool,
+    ]:
+        """Per-assignment identity: proven local targets survive a sibling
+        external/unverified source instead of collapsing the whole field.
+
+        A param-to-param or otherwise unverifiable assignment is only an
+        explicit external boundary marker; it never erases proven local callers
+        and never claims they cover every runtime value of the field.
+        """
+        targets: list[tuple[ast.FunctionDef | ast.AsyncFunctionDef, int, ast.expr | None]] = []
+        unverified = False
+        for method, value in fields:
+            resolved, item_unverified = self._identity_callable(value, method, (klass,), depth + 1)
+            targets.extend(resolved)
+            unverified = unverified or item_unverified
+        unique: dict[int, tuple[ast.FunctionDef | ast.AsyncFunctionDef, int, ast.expr | None]] = {}
+        for target in targets:
+            unique.setdefault(id(target[0]), target)
+        return list(unique.values()), unverified
+
+    @staticmethod
+    def _bindings(
+        function: ast.FunctionDef | ast.AsyncFunctionDef,
+        call: ast.Call, offset: int, receiver: ast.expr | None,
+    ) -> dict[str, ast.expr] | None:
+        if any(isinstance(argument, ast.Starred) for argument in call.args):
+            return None
+        if any(keyword.arg is None for keyword in call.keywords):
+            return None
+        positional = [argument.arg for argument in function.args.args]
+        bindings: dict[str, ast.expr] = {}
+        if offset and positional:
+            # A bound receiver is the implicit first parameter, not arg[0].
+            bindings[positional[0]] = receiver if receiver is not None else ast.Constant(value=None)
+        for index, argument in enumerate(call.args, start=offset):
+            if index < len(positional):
+                bindings[positional[index]] = argument
+        defaults_start = len(positional) - len(function.args.defaults)
+        for arg, default in zip(positional[defaults_start:], function.args.defaults, strict=True):
+            bindings.setdefault(arg, default)
+        for keyword in call.keywords:
+            if keyword.arg is not None:
+                bindings[keyword.arg] = keyword.value
+        return bindings
+
+    def _parameter_exprs(
+        self, function: ast.FunctionDef | ast.AsyncFunctionDef, name: str, depth: int,
+    ) -> list[tuple[ast.expr, ast.FunctionDef | ast.AsyncFunctionDef | None, tuple[ast.ClassDef, ...]]] | None:
+        if depth > 32:
+            return None
+        calls = self.calls.get(id(function), [])
+        if not calls:
+            return None
+        items: list[tuple[ast.expr, ast.FunctionDef | ast.AsyncFunctionDef | None, tuple[ast.ClassDef, ...]]] = []
+        for call, caller, offset, receiver, caller_stack in calls:
+            bindings = self._bindings(function, call, offset, receiver)
+            if bindings is None or name not in bindings:
+                return None
+            items.append((bindings[name], caller, caller_stack))
+        return items
+
+    def _instance_classes(
+        self, node: ast.expr,
+        owner: ast.FunctionDef | ast.AsyncFunctionDef | None,
+        class_stack: tuple[ast.ClassDef, ...], depth: int,
+    ) -> list[ast.ClassDef] | None:
+        if depth > 32:
+            return None
+        if isinstance(node, ast.Call):
+            if isinstance(node.func, ast.Name):
+                klass = self._single_class(node.func.id)
+                return [klass] if klass is not None else None
+            if (
+                isinstance(node.func, ast.Attribute) and isinstance(node.func.value, ast.Name)
+                and node.func.value.id in self.aliases
+            ):
+                klass = self._single_class(node.func.attr)
+                return [klass] if klass is not None else None
+            return None
+        if isinstance(node, ast.Name):
+            if owner is not None and node.id in {argument.arg for argument in owner.args.args}:
+                items = self._parameter_exprs(owner, node.id, depth + 1)
+                return self._resolve_instance_items(items, depth + 1) if items is not None else None
+            if owner is not None:
+                assignments = self.locals.get(id(owner), {}).get(node.id)
+                if assignments:
+                    items = [(value, owner, class_stack) for value in assignments]
+                    return self._resolve_instance_items(items, depth + 1)
+            closure = self._closure_binding(owner, node.id)
+            if closure is not None:
+                kind, function, values = closure
+                if kind == "param":
+                    return (
+                        self._resolve_instance_items(values, depth + 1)
+                        if values is not None else None
+                    )
+                return self._resolve_instance_items(
+                    [(value, function, class_stack) for value in values], depth + 1,
+                )
+            module_values = self.module_values.get(node.id)
+            if module_values:
+                return self._resolve_instance_items(
+                    [(value, None, ()) for value in module_values], depth + 1,
+                )
+            return None
+        if isinstance(node, ast.Attribute):
+            if isinstance(node.value, ast.Name) and node.value.id in {"self", "cls"} and class_stack:
+                values = self.class_fields.get(id(class_stack[-1]), {}).get(node.attr)
+                if not values:
+                    return None
+                return self._resolve_instance_items([
+                    (value, method, (class_stack[-1],)) for method, value in values
+                ], depth + 1)
+            return None
+        if isinstance(node, ast.IfExp):
+            left = self._instance_classes(node.body, owner, class_stack, depth + 1)
+            right = self._instance_classes(node.orelse, owner, class_stack, depth + 1)
+            if left is None or right is None:
+                return None
+            return [*left, *right]
+        return None
+
+    def _resolve_instance_items(
+        self,
+        items: list[tuple[ast.expr, ast.FunctionDef | ast.AsyncFunctionDef | None, tuple[ast.ClassDef, ...]]] | None,
+        depth: int,
+    ) -> list[ast.ClassDef] | None:
+        if items is None:
+            return None
+        classes: list[ast.ClassDef] = []
+        for value, value_owner, value_stack in items:
+            resolved = self._instance_classes(value, value_owner, value_stack, depth + 1)
+            if resolved is None:
+                return None
+            classes.extend(resolved)
+        return classes or None
+
+    def _external_instance(
+        self, node: ast.expr,
+        owner: ast.FunctionDef | ast.AsyncFunctionDef | None,
+        class_stack: tuple[ast.ClassDef, ...], depth: int,
+    ) -> bool:
+        """True when the value is provably an instance of a non-local class.
+
+        ``SQLiteStore(paths=...)`` is an external object: an unresolved method on
+        it says nothing about a same-named local class, so it must not taint one.
+        A bare unknown parameter (no call sites) is *not* external.
+        """
+        if depth > 32:
+            return False
+        if isinstance(node, ast.Call):
+            function = node.func
+            if isinstance(function, ast.Name):
+                return (
+                    self._single_class(function.id) is None
+                    and function.id not in self.functions
+                )
+            if isinstance(function, ast.Attribute):
+                root: ast.expr = function
+                while isinstance(root, ast.Attribute):
+                    root = root.value
+                return isinstance(root, ast.Name) and root.id in self.aliases
+            return False
+        if isinstance(node, ast.Name):
+            if owner is not None and node.id in {argument.arg for argument in owner.args.args}:
+                items = self._parameter_exprs(owner, node.id, depth + 1)
+                if not items:
+                    return False
+                return all(
+                    self._external_instance(value, value_owner, value_stack, depth + 1)
+                    for value, value_owner, value_stack in items
+                )
+            if owner is not None:
+                assignments = self.locals.get(id(owner), {}).get(node.id)
+                if assignments:
+                    return all(
+                        self._external_instance(value, owner, class_stack, depth + 1)
+                        for value in assignments
+                    )
+            closure = self._closure_binding(owner, node.id)
+            if closure is not None:
+                kind, function, values = closure
+                if kind == "param":
+                    if not values:
+                        return False
+                    return all(
+                        self._external_instance(value, value_owner, value_stack, depth + 1)
+                        for value, value_owner, value_stack in values
+                    )
+                return all(
+                    self._external_instance(value, function, class_stack, depth + 1)
+                    for value in values
+                )
+            return False
+        if isinstance(node, ast.IfExp):
+            return self._external_instance(node.body, owner, class_stack, depth + 1) and self._external_instance(
+                node.orelse, owner, class_stack, depth + 1,
+            )
+        if isinstance(node, ast.Attribute):
+            if isinstance(node.value, ast.Name) and node.value.id in {"self", "cls"} and class_stack:
+                values = self.class_fields.get(id(class_stack[-1]), {}).get(node.attr)
+                if not values:
+                    return False
+                return all(
+                    self._external_instance(value, method, (class_stack[-1],), depth + 1)
+                    for method, value in values
+                )
+            root: ast.expr = node
+            while isinstance(root, ast.Attribute):
+                root = root.value
+            return isinstance(root, ast.Name) and root.id in self.aliases
+        return False
+
+    def _attribute_targets(
+        self,
+        node: ast.Attribute,
+        owner: ast.FunctionDef | ast.AsyncFunctionDef | None,
+        class_stack: tuple[ast.ClassDef, ...],
+        depth: int,
+    ) -> list[tuple[ast.FunctionDef | ast.AsyncFunctionDef, int, ast.expr | None]] | None:
+        if depth > 32:
+            return None
+        attr = node.attr
+        receiver = node.value
+        if isinstance(receiver, ast.Name) and receiver.id in {"self", "cls"}:
+            if not class_stack:
+                return None
+            klass = class_stack[-1]
+            targets = self._bound_targets(klass, attr, receiver)
+            if targets:
+                return targets
+            field_values = self.class_fields.get(id(klass), {}).get(attr)
+            if field_values is not None:
+                resolved, _unverified = self._field_callable_targets(klass, field_values, depth + 1)
+                if resolved:
+                    # The field holds a locally defined callable/factory result:
+                    # its call arguments belong to the same-definition all-callers
+                    # proof, so a SELECT sibling can never mask a later DML.
+                    return resolved
+                # Identity is not file-local (a Query/parameter forwarded from
+                # another function): explicit external boundary, not a proof.
+                return []
+            return None if attr in self.method_names else []
+        if isinstance(receiver, ast.Name):
+            klass = self._single_class(receiver.id)
+            if klass is not None:
+                return self._bound_targets(klass, attr, receiver, static_offset=1)
+            shadowed = owner is not None and receiver.id in {
+                argument.arg for argument in owner.args.args
+            }
+            if not shadowed and receiver.id in self.aliases:
+                # os.path.join(...) / imported-module attribute: external call.
+                return []
+        classes = self._instance_classes(receiver, owner, class_stack, depth + 1)
+        if classes is not None:
+            targets = []
+            for klass in classes:
+                bound = self._bound_targets(klass, attr, receiver)
+                if not bound and attr in self.methods.get(id(klass), {}):
+                    return None
+                targets.extend(bound)
+            if targets:
+                return targets
+            return None if attr in self.method_names else []
+        if self._external_instance(receiver, owner, class_stack, depth + 1):
+            return []
+        return None if attr in self.method_names else []
+
+    def _resolve_callable_items(
+        self,
+        items: list[tuple[ast.expr, ast.FunctionDef | ast.AsyncFunctionDef | None, tuple[ast.ClassDef, ...]]] | None,
+        scope: tuple[ast.FunctionDef | ast.AsyncFunctionDef, ...],
+        depth: int,
+    ) -> list[tuple[ast.FunctionDef | ast.AsyncFunctionDef, int, ast.expr | None]] | None:
+        if items is None:
+            return None
+        targets: list[tuple[ast.FunctionDef | ast.AsyncFunctionDef, int, ast.expr | None]] = []
+        for value, value_owner, value_stack in items:
+            resolved = self._callable_targets(value, value_owner, value_stack, scope, depth + 1)
+            if resolved is None:
+                return None
+            targets.extend(resolved)
+        return targets
+
+    def _value_expressions(
+        self, node: ast.expr,
+        owner: ast.FunctionDef | ast.AsyncFunctionDef | None,
+        class_stack: tuple[ast.ClassDef, ...], depth: int,
+    ) -> list[tuple[ast.expr, ast.FunctionDef | ast.AsyncFunctionDef | None, tuple[ast.ClassDef, ...]]] | None:
+        if depth > 32:
+            return None
+        if isinstance(node, (ast.List, ast.Tuple, ast.Set, ast.Dict)):
+            return [(node, owner, class_stack)]
+        if isinstance(node, ast.Name):
+            if owner is not None and node.id in {argument.arg for argument in owner.args.args}:
+                return self._parameter_exprs(owner, node.id, depth + 1)
+            if owner is not None:
+                assignments = self.locals.get(id(owner), {}).get(node.id)
+                if assignments:
+                    items: list[tuple[ast.expr, ast.FunctionDef | ast.AsyncFunctionDef | None, tuple[ast.ClassDef, ...]]] = []
+                    for value in assignments:
+                        nested = self._value_expressions(value, owner, class_stack, depth + 1)
+                        if nested is None:
+                            return None
+                        items.extend(nested)
+                    return items
+            closure = self._closure_binding(owner, node.id)
+            if closure is not None:
+                kind, function, values = closure
+                if kind == "param":
+                    return values  # type: ignore[return-value]
+                items = []
+                for value in values:  # type: ignore[union-attr]
+                    nested = self._value_expressions(value, function, class_stack, depth + 1)
+                    if nested is None:
+                        return None
+                    items.extend(nested)
+                return items
+            module_values = self.module_values.get(node.id)
+            if module_values:
+                items = []
+                for value in module_values:
+                    nested = self._value_expressions(value, None, (), depth + 1)
+                    if nested is None:
+                        return None
+                    items.extend(nested)
+                if items:
+                    return items
+            return None
+        if isinstance(node, ast.Attribute):
+            if isinstance(node.value, ast.Name) and node.value.id in {"self", "cls"} and class_stack:
+                values = self.class_fields.get(id(class_stack[-1]), {}).get(node.attr)
+                if values:
+                    items = []
+                    for method, value in values:
+                        nested = self._value_expressions(value, method, (class_stack[-1],), depth + 1)
+                        if nested is None:
+                            return None
+                        items.extend(nested)
+                    return items
+            return None
+        if isinstance(node, ast.IfExp):
+            left = self._value_expressions(node.body, owner, class_stack, depth + 1)
+            right = self._value_expressions(node.orelse, owner, class_stack, depth + 1)
+            if left is None or right is None:
+                return None
+            return [*left, *right]
+        return None
+
+    def _container_values(
+        self, node: ast.Subscript,
+        owner: ast.FunctionDef | ast.AsyncFunctionDef | None,
+        class_stack: tuple[ast.ClassDef, ...], depth: int,
+    ) -> list[tuple[ast.expr, ast.FunctionDef | ast.AsyncFunctionDef | None, tuple[ast.ClassDef, ...]]] | None:
+        if depth > 32:
+            return None
+        containers = self._value_expressions(node.value, owner, class_stack, depth + 1)
+        if containers is None:
+            return None
+        index = node.slice
+        if (
+            isinstance(index, ast.Constant) and isinstance(index.value, (int, str))
+            and not isinstance(index.value, bool)
+        ):
+            key: object = index.value
+        else:
+            key = _UNKNOWN
+        items: list[tuple[ast.expr, ast.FunctionDef | ast.AsyncFunctionDef | None, tuple[ast.ClassDef, ...]]] = []
+        for expr, expr_owner, expr_stack in containers:
+            if isinstance(expr, ast.Dict):
+                matched = [
+                    (value, expr_owner, expr_stack)
+                    for key_node, value in zip(expr.keys, expr.values, strict=True)
+                    if key is _UNKNOWN or (isinstance(key_node, ast.Constant) and key_node.value == key)
+                ]
+            elif isinstance(expr, (ast.List, ast.Tuple)):
+                if key is _UNKNOWN:
+                    matched = [(value, expr_owner, expr_stack) for value in expr.elts]
+                elif isinstance(key, int) and 0 <= key < len(expr.elts):
+                    matched = [(expr.elts[key], expr_owner, expr_stack)]
+                else:
+                    return None
+            else:
+                return None
+            items.extend(matched)
+        return items or None
+
+    def _getattr_targets(
+        self, call: ast.Call,
+        owner: ast.FunctionDef | ast.AsyncFunctionDef | None,
+        class_stack: tuple[ast.ClassDef, ...], depth: int,
+    ) -> list[tuple[ast.FunctionDef | ast.AsyncFunctionDef, int, ast.expr | None]] | None:
+        if depth > 8 or len(call.args) < 2:
+            return None
+        receiver = call.args[0]
+        if isinstance(receiver, ast.Name) and receiver.id in {"self", "cls"} and class_stack:
+            classes: list[ast.ClassDef] | None = [class_stack[-1]]
+        else:
+            classes = self._instance_classes(receiver, owner, class_stack, depth + 1)
+        names = self._string_values(call.args[1], owner, class_stack, depth + 1)
+        if classes is not None and names:
+            targets: list[tuple[ast.FunctionDef | ast.AsyncFunctionDef, int, ast.expr | None]] = []
+            for klass in classes:
+                for name in names:
+                    bound = self._bound_targets(klass, name, receiver)
+                    if not bound:
+                        return None
+                    targets.extend(bound)
+            return targets
+        if self._external_instance(receiver, owner, class_stack, depth + 1):
+            return []
+        return None
+
+    def _string_values(
+        self, node: ast.expr,
+        owner: ast.FunctionDef | ast.AsyncFunctionDef | None,
+        class_stack: tuple[ast.ClassDef, ...], depth: int,
+    ) -> list[str] | None:
+        values = self._values(node, owner, {}, depth)
+        if values is None or not values or not all(isinstance(value, str) for value in values):
+            return None
+        return list(values)
+
+    def _callable_targets(
+        self, node: ast.expr,
+        owner: ast.FunctionDef | ast.AsyncFunctionDef | None,
+        class_stack: tuple[ast.ClassDef, ...],
+        scope: tuple[ast.FunctionDef | ast.AsyncFunctionDef, ...],
+        depth: int,
+    ) -> list[tuple[ast.FunctionDef | ast.AsyncFunctionDef, int, ast.expr | None]] | None:
+        """Resolve a callable expression; None means the target set is unknown."""
+        if depth > 32:
+            return None
+        if not self._spend():
+            return None
+        if isinstance(node, ast.Name):
+            return self._name_targets(node.id, owner, class_stack, scope, depth + 1)
+        if isinstance(node, ast.Attribute):
+            return self._attribute_targets(node, owner, class_stack, depth + 1)
+        if isinstance(node, ast.IfExp):
+            return self._resolve_callable_items([
+                (node.body, owner, class_stack), (node.orelse, owner, class_stack),
+            ], scope, depth + 1)
+        if isinstance(node, ast.Subscript):
+            items = self._container_values(node, owner, class_stack, depth + 1)
+            return self._resolve_callable_items(items, scope, depth + 1)
+        if (
+            isinstance(node, ast.Call) and isinstance(node.func, ast.Name)
+            and node.func.id == "getattr" and len(node.args) >= 2
+        ):
+            return self._getattr_targets(node, owner, class_stack, depth + 1)
+        return None
+
+    def _name_targets(
+        self, name: str,
+        owner: ast.FunctionDef | ast.AsyncFunctionDef | None,
+        class_stack: tuple[ast.ClassDef, ...],
+        scope: tuple[ast.FunctionDef | ast.AsyncFunctionDef, ...],
+        depth: int,
+    ) -> list[tuple[ast.FunctionDef | ast.AsyncFunctionDef, int, ast.expr | None]] | None:
+        if depth > 32:
+            return None
+        if owner is not None and name in {argument.arg for argument in owner.args.args}:
+            if self._is_query_parameter(owner, name):
+                return [(implementation, 0, None) for implementation in self.query_implementations]
+            items = self._parameter_exprs(owner, name, depth + 1)
+            return self._resolve_callable_items(items, scope, depth + 1)
+        if owner is not None:
+            assignments = self.locals.get(id(owner), {}).get(name)
+            if assignments:
+                return self._resolve_callable_items(
+                    [(value, owner, class_stack) for value in assignments], scope, depth + 1,
+                )
+            loop_sources = self.loop_sources.get(id(owner), {}).get(name)
+            if loop_sources:
+                return self._resolve_callable_items(
+                    [(value, owner, class_stack) for value in loop_sources], scope, depth + 1,
+                )
+        if any(name in {argument.arg for argument in function.args.args} for function in scope):
+            # A captured parameter could hold any callable; not a module function.
+            return None
+        for enclosing in reversed(scope):
+            nested = self.nested_functions.get(id(enclosing), {})
+            if name in nested:
+                function = nested[name]
+                return [(function, 0, None)] if function is not None else None
+        function = self.functions.get(name)
+        if function is not None:
+            return [(function, 0, None)]
+        return []
+
+    def _finalize_calls(self) -> None:
+        for _ in range(8):
+            changed = False
+            self.parameter_cache.clear()
+            for call, owner, class_stack, scope in self.call_sites:
+                targets = self._resolve_invoke(call, owner, class_stack, scope, 0)
+                if targets:
+                    for target in targets:
+                        if self._add_call(call, owner, class_stack, target):
+                            changed = True
+            if not changed:
+                break
+        for call, owner, class_stack, scope in self.call_sites:
+            if self._resolve_invoke(call, owner, class_stack, scope, 0) is None:
+                self.tainted_defs.update(
+                    self._candidate_defs(call, owner, class_stack, scope, 0)
+                )
+
+    def _resolve_invoke(
+        self, call: ast.Call,
+        owner: ast.FunctionDef | ast.AsyncFunctionDef | None,
+        class_stack: tuple[ast.ClassDef, ...],
+        scope: tuple[ast.FunctionDef | ast.AsyncFunctionDef, ...],
+        depth: int,
+    ) -> list[tuple[ast.FunctionDef | ast.AsyncFunctionDef, int, ast.expr | None]] | None:
+        if depth > 32:
+            return None
+        if not self._spend():
+            return None
+        if isinstance(call.func, ast.Name):
+            shadowed = any(
+                call.func.id in {argument.arg for argument in function.args.args}
+                for function in scope
+            ) or (owner is not None and call.func.id in self.locals.get(id(owner), {}))
+            if not shadowed:
+                klass = self._single_class(call.func.id)
+                if klass is not None:
+                    init = self.methods.get(id(klass), {}).get("__init__")
+                    return [(init, 1, call)] if init is not None else []
+        return self._callable_targets(call.func, owner, class_stack, scope, depth + 1)
+
+    def _add_call(
+        self, call: ast.Call,
+        owner: ast.FunctionDef | ast.AsyncFunctionDef | None,
+        class_stack: tuple[ast.ClassDef, ...],
+        target: tuple[ast.FunctionDef | ast.AsyncFunctionDef, int, ast.expr | None],
+    ) -> bool:
+        function, offset, receiver = target
+        key = (id(call), id(function))
+        if key in self._recorded_calls:
+            return False
+        self._recorded_calls.add(key)
+        self.calls.setdefault(id(function), []).append(
+            (call, owner, offset, receiver, class_stack)
+        )
+        return True
+
+    def _all_method_ids(self) -> set[int]:
+        return {
+            id(method) for methods in self.method_names.values() for method in methods
+        }
+
+    def _candidate_defs(
+        self, call: ast.Call,
+        owner: ast.FunctionDef | ast.AsyncFunctionDef | None,
+        class_stack: tuple[ast.ClassDef, ...],
+        scope: tuple[ast.FunctionDef | ast.AsyncFunctionDef, ...],
+        depth: int,
+    ) -> set[int]:
+        """Definitions an unresolved call site could reach; they lose proofs."""
+        if not self._spend():
+            return set()
+        func = call.func
+        if isinstance(func, ast.Attribute):
+            attr = func.attr
+            receiver = func.value
+            if isinstance(receiver, ast.Name) and receiver.id in {"self", "cls"} and class_stack:
+                klass = class_stack[-1]
+                method = self.methods.get(id(klass), {}).get(attr)
+                if method is not None:
+                    return {id(method)}
+                fields = self.class_fields.get(id(klass), {}).get(attr)
+                if fields:
+                    resolved, _unverified = self._field_callable_targets(klass, fields, depth + 1)
+                    if resolved:
+                        return {id(target[0]) for target in resolved}
+                    # Externally supplied callable: no file-local candidate.
+                    return set()
+                return self._all_method_ids()
+            if isinstance(receiver, ast.Name):
+                klass = self._single_class(receiver.id)
+                if klass is not None:
+                    method = self.methods.get(id(klass), {}).get(attr)
+                    return {id(method)} if method is not None else set()
+            classes = self._instance_classes(receiver, owner, class_stack, depth + 1)
+            if classes:
+                return {
+                    id(self.methods[id(klass)][attr])
+                    for klass in classes
+                    if attr in self.methods.get(id(klass), {})
+                }
+            if self._external_instance(receiver, owner, class_stack, depth + 1):
+                return set()
+            return {id(method) for method in self.method_names.get(attr, [])}
+        if isinstance(func, ast.Subscript):
+            items = self._container_values(func, owner, class_stack, depth + 1)
+            if not items:
+                return set()
+            result = set()
+            for value, value_owner, value_stack in items:
+                targets = self._callable_targets(value, value_owner, value_stack, scope, depth + 1)
+                if targets:
+                    result.update(id(target[0]) for target in targets)
+                else:
+                    result.update(self._all_method_ids())
+            return result
+        if (
+            isinstance(func, ast.Call) and isinstance(func.func, ast.Name)
+            and func.func.id == "getattr" and len(func.args) >= 2
+        ):
+            return self._getattr_candidates(func, owner, class_stack, scope, depth + 1)
+        if isinstance(func, ast.Name):
+            return self._value_candidates(func, owner, class_stack, scope, depth + 1)
+        return set()
+
+    def _value_candidates(
+        self, node: ast.expr,
+        owner: ast.FunctionDef | ast.AsyncFunctionDef | None,
+        class_stack: tuple[ast.ClassDef, ...],
+        scope: tuple[ast.FunctionDef | ast.AsyncFunctionDef, ...],
+        depth: int,
+    ) -> set[int]:
+        """Definitions a local alias may hold when its value cannot be pinned."""
+        if depth > 32:
+            return set()
+        if isinstance(node, ast.Name):
+            if owner is not None and node.id in {argument.arg for argument in owner.args.args}:
+                items = self._parameter_exprs(owner, node.id, depth + 1)
+                if not items:
+                    return set()
+                return self._items_candidates(items, scope, depth + 1)
+            if owner is not None:
+                assignments = self.locals.get(id(owner), {}).get(node.id)
+                if assignments:
+                    return self._items_candidates(
+                        [(value, owner, class_stack) for value in assignments], scope, depth + 1,
+                    )
+            return set()
+        if isinstance(node, ast.Attribute):
+            receiver = node.value
+            if isinstance(receiver, ast.Name) and receiver.id in {"self", "cls"} and class_stack:
+                klass = class_stack[-1]
+                method = self.methods.get(id(klass), {}).get(node.attr)
+                if method is not None:
+                    return {id(method)}
+                fields = self.class_fields.get(id(klass), {}).get(node.attr)
+                if fields:
+                    resolved, _unverified = self._field_callable_targets(klass, fields, depth + 1)
+                    if resolved:
+                        return {id(target[0]) for target in resolved}
+                    return set()
+                return set()
+            classes = self._instance_classes(receiver, owner, class_stack, depth + 1)
+            if classes:
+                return {
+                    id(self.methods[id(klass)][node.attr])
+                    for klass in classes
+                    if node.attr in self.methods.get(id(klass), {})
+                }
+            if self._external_instance(receiver, owner, class_stack, depth + 1):
+                return set()
+            return {id(method) for method in self.method_names.get(node.attr, [])}
+        if isinstance(node, ast.IfExp):
+            return self._value_candidates(
+                node.body, owner, class_stack, scope, depth + 1,
+            ) | self._value_candidates(node.orelse, owner, class_stack, scope, depth + 1)
+        if isinstance(node, ast.Subscript):
+            items = self._container_values(node, owner, class_stack, depth + 1)
+            return self._items_candidates(items, scope, depth + 1)
+        if (
+            isinstance(node, ast.Call) and isinstance(node.func, ast.Name)
+            and node.func.id == "getattr" and len(node.args) >= 2
+        ):
+            return self._getattr_candidates(node, owner, class_stack, scope, depth + 1)
+        return set()
+
+    def _items_candidates(
+        self,
+        items: list[tuple[ast.expr, ast.FunctionDef | ast.AsyncFunctionDef | None, tuple[ast.ClassDef, ...]]] | None,
+        scope: tuple[ast.FunctionDef | ast.AsyncFunctionDef, ...],
+        depth: int,
+    ) -> set[int]:
+        if not items:
+            return set()
+        result: set[int] = set()
+        for value, value_owner, value_stack in items:
+            targets = self._callable_targets(value, value_owner, value_stack, scope, depth + 1)
+            if targets:
+                result.update(id(target[0]) for target in targets)
+            else:
+                result.update(
+                    self._value_candidates(value, value_owner, value_stack, scope, depth + 1)
+                )
+        return result
+
+    def _getattr_candidates(
+        self, call: ast.Call,
+        owner: ast.FunctionDef | ast.AsyncFunctionDef | None,
+        class_stack: tuple[ast.ClassDef, ...],
+        scope: tuple[ast.FunctionDef | ast.AsyncFunctionDef, ...],
+        depth: int,
+    ) -> set[int]:
+        receiver = call.args[0]
+        if isinstance(receiver, ast.Name) and receiver.id in {"self", "cls"} and class_stack:
+            classes: list[ast.ClassDef] | None = [class_stack[-1]]
+        else:
+            classes = self._instance_classes(receiver, owner, class_stack, depth + 1)
+        names = self._string_values(call.args[1], owner, class_stack, depth + 1)
+        if classes is not None:
+            if names:
+                return {
+                    id(self.methods[id(klass)][name])
+                    for klass in classes for name in names
+                    if name in self.methods.get(id(klass), {})
+                }
+            return {
+                id(method) for klass in classes
+                for method in self.methods.get(id(klass), {}).values()
+            }
+        if self._external_instance(receiver, owner, class_stack, depth + 1):
+            return set()
+        if names:
+            return {
+                id(method) for name in names for method in self.method_names.get(name, [])
+            }
+        return self._all_method_ids()
+
+    @staticmethod
+    def _local_assignments(function: ast.FunctionDef | ast.AsyncFunctionDef) -> dict[str, list[ast.expr]]:
+        result: dict[str, list[ast.expr]] = {}
+        for node in ast.walk(function):
+            if isinstance(node, ast.Assign):
+                for target in node.targets:
+                    if isinstance(target, ast.Name):
+                        result.setdefault(target.id, []).append(node.value)
+            elif isinstance(node, ast.AnnAssign) and isinstance(node.target, ast.Name) and node.value is not None:
+                result.setdefault(node.target.id, []).append(node.value)
+        return result
+
+    def sql_values(self, node: ast.expr, owner: ast.FunctionDef | ast.AsyncFunctionDef | None) -> list[str] | None:
+        if not self._spend():
+            return None
+        values = self._values(node, owner, {}, depth=0)
+        if values is None or not values or not all(isinstance(value, str) for value in values):
+            return None
+        return list(values)
+
+    def call_targets(
+        self, call: ast.Call,
+        owner: ast.FunctionDef | ast.AsyncFunctionDef | None,
+        class_stack: tuple[ast.ClassDef, ...],
+    ) -> list[tuple[ast.FunctionDef | ast.AsyncFunctionDef, int, ast.expr | None]] | None:
+        """Local definitions a call resolves to, or None/[] for unknown/external."""
+        if not self._spend():
+            return None
+        return self._callable_targets(call.func, owner, class_stack, (), 0)
+
+    def readonly_parameters(self) -> dict[int, set[str]]:
+        result: dict[int, set[str]] = {}
+        for function in ast.walk(self.tree):
+            if self._budget <= 0:
+                break
+            if not isinstance(function, (ast.FunctionDef, ast.AsyncFunctionDef)):
+                continue
+            if id(function) in self.tainted_defs:
+                continue
+            for argument in function.args.args:
+                values = self._parameter_values(function, argument.arg)
+                if values and all(
+                    isinstance(value, str) and _readonly_query_sql(value)
+                    for value in values
+                ):
+                    result.setdefault(id(function), set()).add(argument.arg)
+        return result
+
+    def _parameter_values(self, function: ast.FunctionDef | ast.AsyncFunctionDef, name: str) -> list[object] | None:
+        if not self._spend():
+            return None
+        key = (id(function), name)
+        if key in self.parameter_cache:
+            return self.parameter_cache[key]
+        self.parameter_cache[key] = None  # recursion/unknown fails closed
+        if id(function) in self.tainted_defs:
+            # An unresolved call site could reach this definition: its callers
+            # are not enumerable, so no parameter may acquire a proof.
+            return None
+        calls = self.calls.get(id(function), [])
+        if not calls:
+            return None
+        result: list[object] = []
+        for call, owner, offset, receiver, _class_stack in calls:
+            if function in self.query_returns.values() and isinstance(call.func, ast.Name):
+                references = self._values(ast.Name(id=function.name, ctx=ast.Load()), owner, {}, depth=0)
+                if references is None or function not in references:
+                    return None
+            bindings = self._bindings(function, call, offset, receiver)
+            if bindings is None or name not in bindings:
+                return None
+            values = self._values(bindings[name], owner, {}, depth=0)
+            if values is None:
+                return None
+            result.extend(values)
+        self.parameter_cache[key] = result or None
+        return result or None
+
+    def _query_return(self, name: str) -> ast.FunctionDef | ast.AsyncFunctionDef | None:
+        outer = self.functions.get(name)
+        if outer is None:
+            return None
+        children = [child for child in outer.body if isinstance(child, ast.FunctionDef) and id(child) in self.query_shapes]
+        if len(children) != 1:
+            return None
+        child = children[0]
+        if any(isinstance(node, ast.Return) and isinstance(node.value, ast.Name) and node.value.id == child.name for node in outer.body):
+            return child
+        return None
+
+    def _local_call(self, call: ast.Call, owner: ast.FunctionDef | ast.AsyncFunctionDef | None, depth: int) -> list[object] | None:
+        if depth >= 16 or not isinstance(call.func, ast.Name):
+            return None
+        returned_factory = self._query_return(call.func.id)
+        if returned_factory is not None:
+            return [returned_factory]
+        function = self.functions.get(call.func.id)
+        if function is None or any(isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef)) for node in function.body):
+            return None
+        names = [argument.arg for argument in function.args.args]
+        environment: dict[str, ast.expr] = dict(zip(
+            names[len(names)-len(function.args.defaults):], function.args.defaults, strict=True,
+        ))
+        offset = 1 if names and names[0] in {"self", "cls"} else 0
+        for index, argument in enumerate(call.args):
+            if index >= len(names) - offset:
+                return None
+            environment[names[index + offset]] = argument
+        for keyword in call.keywords:
+            if keyword.arg is None:
+                return None
+            environment[keyword.arg] = keyword.value
+        values: list[object] = []
+        for node in ast.walk(function):
+            if not isinstance(node, ast.Return) or node.value is None:
+                continue
+            value = self._values(node.value, function, environment, depth=depth + 1)
+            if value is None:
+                return None
+            values.extend(value)
+        return values or None
+
+    def _values(
+        self, node: ast.expr, owner: ast.FunctionDef | ast.AsyncFunctionDef | None,
+        environment: dict[str, ast.expr], depth: int,
+    ) -> list[object] | None:
+        if depth >= 16:
+            return None
+        if not self._spend():
+            return None
+        if isinstance(node, ast.Constant):
+            return [node.value] if type(node.value) in {str, int, float, bool} or node.value is None else None
+        if isinstance(node, (ast.Tuple, ast.List, ast.Set)):
+            values: list[object] = []
+            for element in node.elts:
+                value = self._values(element, owner, environment, depth + 1)
+                if value is None:
+                    return None
+                values.extend(value)
+            return values
+        if isinstance(node, ast.Name):
+            if node.id in environment:
+                return self._values(environment[node.id], owner, {}, depth + 1)
+            if owner is not None and node.id in self.locals.get(id(owner), {}):
+                values: list[object] = []
+                for expression in self.locals[id(owner)][node.id]:
+                    value = self._values(expression, owner, environment, depth + 1)
+                    if value is None:
+                        return None
+                    values.extend(value)
+                return values
+            if (
+                owner is not None and node.id not in {argument.arg for argument in owner.args.args}
+                and node.id in self.loop_sources.get(id(owner), {})
+            ):
+                values: list[object] = []
+                for expression in self.loop_sources[id(owner)][node.id]:
+                    value = self._values(expression, owner, environment, depth + 1)
+                    if value is None:
+                        return None
+                    values.extend(value)
+                return values
+            if owner is not None and node.id in {argument.arg for argument in owner.args.args}:
+                return self._parameter_values(owner, node.id)
+            value = self.consts.get(node.id, _UNKNOWN)
+            if isinstance(value, str) or type(value) in {int, float, bool}:
+                return [value]
+            if isinstance(value, (tuple, list, set, frozenset)) and all(isinstance(item, str) for item in value):
+                return list(value)
+            return None
+        if isinstance(node, ast.JoinedStr):
+            parts: list[list[object]] = []
+            for part in node.values:
+                if isinstance(part, ast.Constant):
+                    parts.append([part.value] if isinstance(part.value, str) else ["?"])
+                elif isinstance(part, ast.FormattedValue):
+                    value = self._values(part.value, owner, environment, depth + 1)
+                    if value is None:
+                        return None
+                    parts.append(value)
+            result = [""]
+            for part in parts:
+                if not part or len(result) * len(part) > 64:
+                    return None
+                result = [prefix + str(value) for prefix in result for value in part]
+            return result
+        if isinstance(node, ast.BinOp) and isinstance(node.op, (ast.Mult, ast.Div, ast.Mod, ast.Pow, ast.Sub)):
+            # Keep a numeric SQL token when the expression can only produce a scalar.
+            return [1]
+        if isinstance(node, ast.BinOp) and isinstance(node.op, ast.Add):
+            def numeric(value: ast.AST) -> bool:
+                return (
+                    isinstance(value, ast.Constant) and type(value.value) in {int, float, bool}
+                    or isinstance(value, ast.Call) and isinstance(value.func, ast.Name)
+                    and value.func.id in {"int", "float"} and len(value.args) == 1
+                    or isinstance(value, ast.BinOp) and numeric(value.left) and numeric(value.right)
+                )
+            if numeric(node):
+                return [1]
+            left = self._values(node.left, owner, environment, depth + 1)
+            right = self._values(node.right, owner, environment, depth + 1)
+            if left is None or right is None or not all(isinstance(value, str) for value in [*left, *right]):
+                return None
+            if len(left) * len(right) > 64:
+                return None
+            return [a + b for a in left for b in right]
+        if isinstance(node, ast.IfExp):
+            body = self._values(node.body, owner, environment, depth + 1)
+            fallback = self._values(node.orelse, owner, environment, depth + 1)
+            return None if body is None or fallback is None else [*body, *fallback]
+        if isinstance(node, ast.Call):
+            if (
+                isinstance(node.func, ast.Attribute) and node.func.attr == "join"
+                and isinstance(node.func.value, ast.Constant) and isinstance(node.func.value.value, str)
+                and len(node.args) == 1 and isinstance(node.args[0], ast.GeneratorExp)
+            ):
+                return self._joined_generator(node.func.value.value, node.args[0], owner, environment, depth + 1)
+            if (
+                isinstance(node.func, ast.Attribute) and node.func.attr in {"strip", "lstrip", "rstrip"}
+                and len(node.args) <= 1 and (not node.args or isinstance(node.args[0], ast.Constant))
+            ):
+                source = self._values(node.func.value, owner, environment, depth + 1)
+                if source is None or len(source) != 1 or not isinstance(source[0], str):
+                    return None
+                result = source[0].strip() if node.func.attr == "strip" else (
+                    source[0].lstrip() if node.func.attr == "lstrip" else source[0].rstrip()
+                )
+                if node.args:
+                    result = result.strip(node.args[0].value) if node.func.attr == "strip" else (
+                        result.lstrip(node.args[0].value) if node.func.attr == "lstrip" else result.rstrip(node.args[0].value)
+                    )
+                return [result]
+            if (
+                isinstance(node.func, ast.Attribute) and node.func.attr == "as_posix"
+                and not node.args and not node.keywords
+            ):
+                # Path presentation only; not a SQL escaping/authority proof.
+                return None
+            if isinstance(node.func, ast.Name) and node.func.id in {"int", "float"} and len(node.args) == 1:
+                return [1]
+            if isinstance(node.func, ast.Name) and node.func.id == "str" and len(node.args) == 1:
+                return self._values(node.args[0], owner, environment, depth + 1)
+            if isinstance(node.func, ast.Name) and node.func.id in {"tuple", "list", "set", "frozenset", "sorted"} and len(node.args) == 1:
+                return self._values(node.args[0], owner, environment, depth + 1)
+            return self._local_call(node, owner, depth)
+        return None
+
+    def _joined_generator(
+        self, separator: str, node: ast.GeneratorExp, owner: ast.FunctionDef | ast.AsyncFunctionDef | None,
+        environment: dict[str, ast.expr], depth: int,
+    ) -> list[object] | None:
+        if depth >= 16 or len(node.generators) != 1 or node.generators[0].ifs:
+            return None
+        generator = node.generators[0]
+        if isinstance(node.elt, ast.Constant) and node.elt.value == "?":
+            return ["?"]
+        choices = self._values(generator.iter, owner, environment, depth + 1)
+        if not choices or not isinstance(generator.target, ast.Name) or len(choices) * len(environment) > 64:
+            return None
+        pieces: list[str] = []
+        for choice in choices:
+            local_environment = dict(environment)
+            local_environment[generator.target.id] = ast.Constant(value=choice)
+            value = self._values(node.elt, owner, local_environment, depth + 1)
+            if value is None or len(value) != 1 or not isinstance(value[0], str):
+                return None
+            pieces.append(value[0])
+        return [separator.join(pieces)]
+
+
+class _ReadOnlyConnections:
+    """Prove an execute() receiver is an engine-enforced read-only connection.
+
+    Authority is the literal connect() expression bound to a class-valued field
+    or property. Class names, docstrings, attribute names, a read_only word in
+    an unrelated expression or a settings/update-cycle field are not authority.
+    Any rebinding of the field clears the proof.
+    """
+
+    def __init__(self, tree: ast.Module, aliases: dict[str, str]) -> None:
+        self.aliases = aliases
+        self.fields: dict[int, dict[str, str]] = {}
+        self.properties: dict[int, dict[str, str]] = {}
+        self.assignments: dict[int, dict[str, list[ast.expr]]] = {
+            id(function): self._assignments(function)
+            for function in ast.walk(tree)
+            if isinstance(function, (ast.FunctionDef, ast.AsyncFunctionDef))
+        }
+        for node in ast.walk(tree):
+            if isinstance(node, ast.ClassDef):
+                self._collect_fields(node)
+                self._collect_properties(node)
+
+    @staticmethod
+    def _assignments(function: ast.FunctionDef | ast.AsyncFunctionDef) -> dict[str, list[ast.expr]]:
+        result: dict[str, list[ast.expr]] = {}
+        for node in ast.walk(function):
+            if isinstance(node, ast.Assign):
+                for target in node.targets:
+                    if isinstance(target, ast.Name):
+                        result.setdefault(target.id, []).append(node.value)
+            elif isinstance(node, ast.AnnAssign) and isinstance(node.target, ast.Name) and node.value is not None:
+                result.setdefault(node.target.id, []).append(node.value)
+        return result
+
+    def _collect_fields(self, klass: ast.ClassDef) -> None:
+        raw: dict[str, list[ast.expr]] = {}
+        for node in ast.walk(klass):
+            if isinstance(node, ast.Assign):
+                for target in node.targets:
+                    if (
+                        isinstance(target, ast.Attribute) and isinstance(target.value, ast.Name)
+                        and target.value.id == "self"
+                    ):
+                        raw.setdefault(target.attr, []).append(node.value)
+        proven: dict[str, str] = {}
+        for name, values in raw.items():
+            kinds = [_readonly_connect_kind(value, self.aliases) for value in values]
+            if kinds and all(kind == kinds[0] for kind in kinds) and kinds[0]:
+                proven[name] = kinds[0]
+        self.fields[id(klass)] = proven
+
+    def _collect_properties(self, klass: ast.ClassDef) -> None:
+        proven: dict[str, str] = {}
+        for child in klass.body:
+            if not isinstance(child, (ast.FunctionDef, ast.AsyncFunctionDef)):
+                continue
+            if not any(
+                isinstance(decorator, ast.Name) and decorator.id == "property"
+                for decorator in child.decorator_list
+            ):
+                continue
+            returns = [node.value for node in ast.walk(child) if isinstance(node, ast.Return) and node.value is not None]
+            if len(returns) != 1:
+                continue
+            value = returns[0]
+            kind = _readonly_connect_kind(value, self.aliases)
+            if not kind and isinstance(value, ast.Attribute) and isinstance(value.value, ast.Name) and value.value.id == "self":
+                kind = self.fields.get(id(klass), {}).get(value.attr, "")
+            if kind:
+                proven[child.name] = kind
+        self.properties[id(klass)] = proven
+
+    def _expr_kind(
+        self,
+        node: ast.expr,
+        function: ast.FunctionDef | ast.AsyncFunctionDef | None,
+        class_stack: tuple[ast.ClassDef, ...],
+        seen: frozenset[str],
+    ) -> str:
+        direct = _readonly_connect_kind(node, self.aliases)
+        if direct:
+            return direct
+        if (
+            isinstance(node, ast.Attribute) and isinstance(node.value, ast.Name)
+            and node.value.id == "self" and class_stack
+        ):
+            klass = class_stack[-1]
+            return self.properties.get(id(klass), {}).get(node.attr, "") or self.fields.get(id(klass), {}).get(node.attr, "")
+        if isinstance(node, ast.Name) and function is not None and node.id not in seen:
+            if node.id in {argument.arg for argument in function.args.args}:
+                return ""
+            assignments = self.assignments.get(id(function), {}).get(node.id, [])
+            if not assignments:
+                return ""
+            kinds = {
+                self._expr_kind(value, function, class_stack, seen | {node.id})
+                for value in assignments
+            }
+            if len(kinds) == 1:
+                return next(iter(kinds))
+        return ""
+
+    def execute_kind(
+        self,
+        call: ast.Call,
+        function: ast.FunctionDef | ast.AsyncFunctionDef,
+        class_stack: tuple[ast.ClassDef, ...],
+    ) -> str:
+        if not isinstance(call.func, ast.Attribute):
+            return ""
+        return self._expr_kind(call.func.value, function, class_stack, frozenset())
+
+
+# --------------------------------------------------------------------------- #
+# proof-module wiring: only real public results, never name-based exemptions
+# --------------------------------------------------------------------------- #
+@dataclass(frozen=True)
+class _ProofOverlay:
+    """Per-call proof metadata; ``covered`` requires a real proven result."""
+
+    covered: bool
+    table: str = ""
+    op: str = ""
+    has_where: bool | None = None
+    sql: str = ""
+    proof: str = ""
+    evidence: str = ""
+    proof_status: str = ""
+    proof_owners: str = ""
+    coverage_kind: str = ""
+    rejections: str = ""
+
+
+_PROOF_MEMO: dict[tuple[object, ...], object] = {}
+
+
+def _file_key(path: Path) -> tuple[str, int, int]:
+    stat = path.stat()
+    return (str(path.resolve()), stat.st_mtime_ns, stat.st_size)
+
+
+def _memo(key: tuple[object, ...], factory):
+    if key in _PROOF_MEMO:
+        return _PROOF_MEMO[key]
+    value = factory()
+    _PROOF_MEMO[key] = value
+    return value
+
+
+def _proof_project_root(path: Path, root: Path) -> Path:
+    """Locate the project root that owns app/core/storage/schema.py."""
+    candidates: list[Path] = []
+    if root.name == "scripts":
+        candidates.append(root.parent)
+    candidates.extend((root, PROJECT_ROOT))
+    for candidate in candidates:
+        checker = candidate / "app" / "core" / "storage" / "schema.py"
+        if checker.is_file():
+            return candidate.resolve()
+    return root.resolve()
+
+
+def _proof_module_name(path: Path, project_root: Path) -> str:
+    try:
+        return path.resolve().relative_to(project_root).as_posix()
+    except ValueError:
+        return path.name
+
+
+def _parents(tree: ast.Module) -> dict[int, ast.AST]:
+    parents: dict[int, ast.AST] = {}
+    for node in ast.walk(tree):
+        for child in ast.iter_child_nodes(node):
+            parents[id(child)] = node
+    return parents
+
+
+def _enclosing_function(
+    parents: dict[int, ast.AST], node: ast.AST,
+) -> ast.FunctionDef | ast.AsyncFunctionDef | None:
+    current: ast.AST | None = node
+    while current is not None:
+        current = parents.get(id(current))
+        if isinstance(current, (ast.FunctionDef, ast.AsyncFunctionDef)):
+            return current
+    return None
+
+
+def _sql_argument_of_call(call: ast.Call) -> ast.expr | None:
+    if call.args:
+        return call.args[0]
+    return next(
+        (keyword.value for keyword in call.keywords if keyword.arg in _SQL_ARGUMENT_KEYWORDS),
+        None,
+    )
+
+
+def _top_functions(tree: ast.Module) -> dict[str, list[ast.FunctionDef]]:
+    result: dict[str, list[ast.FunctionDef]] = {}
+    for node in tree.body:
+        if isinstance(node, ast.FunctionDef):
+            result.setdefault(node.name, []).append(node)
+    return result
+
+
+def _proof_bindings_summary(proof) -> tuple[int, dict[str, int], int]:
+    kinds: dict[str, int] = {}
+    chain = 0
+    for binding in proof.bindings:
+        kinds[binding.sql.kind] = kinds.get(binding.sql.kind, 0) + 1
+        if not binding.callee.endswith("::_Reader.export"):
+            chain += 1
+    return chain, kinds, len(proof.bindings)
+
+
+def _symbolic_call_sql(
+    tree: ast.Module, call: ast.Call, consts: dict[str, object],
+) -> str | None:
+    """Render a pure local SQL-string builder for SELECT-side reads only.
+
+    This is deliberately narrow: it follows literal strings, module constants,
+    single-assignment locals and nested local string builders.  Unknown values
+    render as ``?`` and the final text must be classified as a read-only SQL
+    fact by the real ``_sql_readonly_ast.readonly_sql_fact`` classifier.  Any
+    destructive statement is left unproven (``None``), so it still fails closed.
+    """
+    if not (isinstance(call.func, ast.Name) and isinstance(call.func.id, str)):
+        return None
+    functions = _top_functions(tree)
+    rendered = _render_symbolic_function_call(
+        functions, call.func.id, call, consts, stack=(), depth=0,
+    )
+    if not rendered:
+        return None
+    if _dangerous_operations(rendered):
+        return None
+    head = rendered.lstrip().split(None, 1)[0].lower() if rendered.strip() else ""
+    if head not in {"select", "with", "pragma", "show", "explain", "values", "describe"}:
+        return None
+    fact = _sql_readonly_ast.readonly_sql_fact(rendered)
+    if fact is not None and fact.kind not in {"select", "readonly_pragma"}:
+        return None
+    return rendered
+
+
+def _named_mutations(inventory, name: str):
+    """Only mutations that explicitly target ``name`` (not undirected ones)."""
+    return tuple(
+        mutation for mutation in inventory.mutations()
+        if mutation.name == name
+    )
+
+
+def _render_symbolic_function_call(
+    functions: dict[str, list[ast.FunctionDef]],
+    name: str,
+    call: ast.Call,
+    consts: dict[str, object],
+    *,
+    stack: tuple[str, ...],
+    depth: int,
+) -> str | None:
+    definitions = functions.get(name, [])
+    if len(definitions) != 1 or name in stack or depth > 8:
+        return None
+    function = definitions[0]
+    if function.decorator_list or function.args.vararg or function.args.kwarg:
+        return None
+    positional_params = [argument.arg for argument in function.args.args]
+    keyword_params = [argument.arg for argument in function.args.kwonlyargs]
+    all_params = positional_params + keyword_params
+    env: dict[str, str] = {}
+    positional = list(call.args)
+    if len(positional) > len(positional_params):
+        return None
+    for index, argument in enumerate(positional):
+        rendered = _render_symbolic_expr(
+            argument, {}, consts, functions, stack, depth + 1,
+        )
+        env[positional_params[index]] = rendered if rendered is not None else "?"
+    for keyword in call.keywords:
+        if keyword.arg is None or keyword.arg not in all_params or keyword.arg in env:
+            return None
+        rendered = _render_symbolic_expr(
+            keyword.value, {}, consts, functions, stack, depth + 1,
+        )
+        env[keyword.arg] = rendered if rendered is not None else "?"
+    positional_defaults = function.args.defaults
+    for index, param in enumerate(positional_params):
+        if param in env:
+            continue
+        default_index = index - (len(positional_params) - len(positional_defaults))
+        if 0 <= default_index < len(positional_defaults):
+            rendered = _render_symbolic_expr(
+                positional_defaults[default_index], {}, consts, functions, stack, depth + 1,
+            )
+            env[param] = rendered if rendered is not None else "?"
+        else:
+            return None
+    for index, param in enumerate(keyword_params):
+        if param in env:
+            continue
+        default = function.args.kw_defaults[index]
+        if default is None:
+            return None
+        rendered = _render_symbolic_expr(
+            default, {}, consts, functions, stack, depth + 1,
+        )
+        env[param] = rendered if rendered is not None else "?"
+    local_env = dict(env)
+    returned: str | None = None
+    for statement in function.body:
+        if isinstance(statement, ast.Expr) and isinstance(statement.value, ast.Constant) and isinstance(statement.value.value, str):
+            continue
+        if isinstance(statement, ast.Assign) and len(statement.targets) == 1 and isinstance(statement.targets[0], ast.Name):
+            rendered = _render_symbolic_expr(
+                statement.value, local_env, consts, functions, stack + (name,), depth + 1,
+            )
+            local_env[statement.targets[0].id] = rendered if rendered is not None else "?"
+            continue
+        if isinstance(statement, ast.AnnAssign) and isinstance(statement.target, ast.Name) and statement.value is not None:
+            rendered = _render_symbolic_expr(
+                statement.value, local_env, consts, functions, stack + (name,), depth + 1,
+            )
+            local_env[statement.target.id] = rendered if rendered is not None else "?"
+            continue
+        if isinstance(statement, ast.Return):
+            if statement.value is None:
+                return None
+            rendered = _render_symbolic_expr(
+                statement.value, local_env, consts, functions, stack + (name,), depth + 1,
+            )
+            if rendered is None:
+                return None
+            if returned is not None:
+                return None
+            returned = rendered
+            continue
+        return None
+    return returned
+
+
+def _render_symbolic_expr(
+    node: ast.expr,
+    env: dict[str, str],
+    consts: dict[str, object],
+    functions: dict[str, list[ast.FunctionDef]],
+    stack: tuple[str, ...],
+    depth: int,
+) -> str | None:
+    if depth > 12:
+        return None
+    if isinstance(node, ast.Constant):
+        if isinstance(node.value, str):
+            return node.value
+        if node.value is None:
+            return "?"
+        if isinstance(node.value, (int, float, bool)):
+            return str(node.value)
+        return "?"
+    if isinstance(node, ast.Name):
+        if node.id in env:
+            return env[node.id]
+        value = consts.get(node.id, _UNKNOWN)
+        if isinstance(value, str):
+            return value
+        if isinstance(value, (int, float, bool)):
+            return str(value)
+        return "?"
+    if isinstance(node, ast.JoinedStr):
+        parts: list[str] = []
+        for value in node.values:
+            if isinstance(value, ast.Constant) and isinstance(value.value, str):
+                parts.append(value.value)
+            elif isinstance(value, ast.FormattedValue):
+                rendered = _render_symbolic_expr(
+                    value.value, env, consts, functions, stack, depth + 1,
+                )
+                parts.append(rendered if rendered is not None else "?")
+            else:
+                return None
+        return "".join(parts)
+    if isinstance(node, ast.BinOp) and isinstance(node.op, ast.Add):
+        left = _render_symbolic_expr(node.left, env, consts, functions, stack, depth + 1)
+        right = _render_symbolic_expr(node.right, env, consts, functions, stack, depth + 1)
+        if left is None or right is None:
+            return None
+        return left + right
+    if (
+        isinstance(node, ast.Call)
+        and isinstance(node.func, ast.Attribute)
+        and node.func.attr in {"strip", "lstrip", "rstrip"}
+        and not node.args and not node.keywords
+    ):
+        return _render_symbolic_expr(node.func.value, env, consts, functions, stack, depth + 1)
+    if isinstance(node, ast.Call) and isinstance(node.func, ast.Name):
+        return _render_symbolic_function_call(
+            functions, node.func.id, node, consts, stack=stack, depth=depth + 1,
+        )
+    if isinstance(node, ast.Call):
+        # Unknown helpers (including str.join over runtime values) stay opaque.
+        return "?"
+    return "?"
+
+
+def _factory_returns_function(tree: ast.Module, name: str) -> bool:
+    definitions = [
+        node for node in tree.body
+        if isinstance(node, ast.FunctionDef) and node.name == name
+    ]
+    if len(definitions) != 1:
+        return False
+    nested = {
+        child.name for child in definitions[0].body if isinstance(child, ast.FunctionDef)
+    }
+    if not nested:
+        return False
+    return any(
+        isinstance(node.value, ast.Name) and node.value.id in nested
+        for node in ast.walk(definitions[0]) if isinstance(node, ast.Return)
+    )
+
+
+def _annotation_is_query(annotation: ast.expr | None) -> bool:
+    if annotation is None:
+        return False
+    text = ast.unparse(annotation)
+    return "Query" in text or "Callable" in text
+
+
+def _class_field_callable_adapter(
+    tree: ast.Module, klass: ast.ClassDef, attr: str,
+) -> bool:
+    """A class field holding a local/typed Query callable is a SQL adapter."""
+    parameters: dict[str, ast.expr | None] = {}
+    for node in ast.walk(klass):
+        if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef)):
+            for argument in [*node.args.args, *node.args.kwonlyargs, *node.args.posonlyargs]:
+                parameters.setdefault(argument.arg, argument.annotation)
+    for method in (item for item in klass.body if isinstance(item, ast.FunctionDef)):
+        for node in ast.walk(method):
+            targets: list[ast.expr] = []
+            if isinstance(node, ast.Assign):
+                targets = list(node.targets)
+            elif isinstance(node, ast.AnnAssign) and node.value is not None:
+                targets = [node.target]
+            for target in targets:
+                if not (
+                    isinstance(target, ast.Attribute)
+                    and isinstance(target.value, ast.Name)
+                    and target.value.id == "self"
+                    and target.attr == attr
+                ):
+                    continue
+                value = node.value
+                if isinstance(value, ast.Name) and _annotation_is_query(
+                    parameters.get(value.id)
+                ):
+                    return True
+                if (
+                    isinstance(value, ast.Call)
+                    and isinstance(value.func, ast.Name)
+                    and _factory_returns_function(tree, value.func.id)
+                ):
+                    return True
+    return False
+
+
+class _DeleteCallVisitor(ast.NodeVisitor):
+    def __init__(
+        self,
+        aliases: dict[str, str],
+        consts: dict[str, object],
+        quoted_helpers: frozenset[str],
+        dispatch_targets: frozenset[str],
+    ) -> None:
+        self.aliases = aliases
+        self.consts = consts
+        self.quoted_helpers = quoted_helpers
+        self.dispatch_targets = dispatch_targets
+        self._function_stack: list[ast.FunctionDef | ast.AsyncFunctionDef] = []
+        self.calls: list[tuple[ast.Call, ast.FunctionDef | ast.AsyncFunctionDef | None, list[str]]] = []
+        self.all_calls: list[tuple[ast.Call, str, str]] = []
+        self._sql_scopes: list[dict[str, list[ast.expr]]] = [{}]
+        self.functions: dict[str, ast.FunctionDef | ast.AsyncFunctionDef] = {}
+        self.module_calls: list[ast.Call] = []
+        self.entrypoint_calls: list[ast.Call] = []
+        self.entrypoint: ast.FunctionDef | None = None
+        self._bounds: list[dict[str, frozenset[str]]] = [{}]
+        self.sql_identifier_proofs: dict[int, dict[str, str]] = {}
+        self._current_sql_call: int | None = None
+        self.archive_sources: set[int] = set()
+        self._manifest_vars: list[set[str]] = [set()]
+        self._archive_narrow: list[bool] = [False]
+        self._unknown_sql: set[int] = set()
+        self._bound_executors: list[dict[str, str]] = [{}]
+        self._class_stack: list[ast.ClassDef] = []
+        self.readonly_connections: _ReadOnlyConnections | None = None
+        self.literal_provenance: _LiteralSqlProvenance | None = None
+        self.readonly_execute_calls: dict[int, str] = {}
+        self.sqlite_other_db_calls: list[tuple[ast.Call, ast.FunctionDef | None]] = []
+        self.tree: ast.Module | None = None
+
+    def visit_ClassDef(self, node: ast.ClassDef) -> None:  # noqa: N802
+        for decorator in node.decorator_list:
+            self.visit(decorator)
+        for base in node.bases:
+            self.visit(base)
+        self._class_stack.append(node)
+        for statement in node.body:
+            self.visit(statement)
+        self._class_stack.pop()
+
+    def visit_For(self, node: ast.For) -> None:  # noqa: N802
+        iterator = node.iter
+        is_manifest = False
+        if isinstance(iterator, ast.Call) and isinstance(iterator.func, ast.Attribute):
+            target = iterator.func.value
+            is_manifest = (
+                iterator.func.attr in {"items", "keys"}
+                and isinstance(target, ast.Subscript)
+                and isinstance(target.slice, ast.Constant)
+                and target.slice.value == "tables"
+            )
+        names: set[str] = set()
+        if is_manifest and isinstance(node.target, ast.Name):
+            names.add(node.target.id)
+        elif (
+            is_manifest and isinstance(node.target, (ast.Tuple, ast.List))
+            and node.target.elts and isinstance(node.target.elts[0], ast.Name)
+        ):
+            names.add(node.target.elts[0].id)
+        self.visit(iterator)
+        self._manifest_vars.append(names)
+        bindings = self._loop_bindings(node)
+        self._sql_scopes.append({name: list(expressions) for name, expressions in bindings.items()})
+        for statement in node.body:
+            self.visit(statement)
+        self._sql_scopes.pop()
+        self._manifest_vars.pop()
+        for statement in node.orelse:
+            self.visit(statement)
+
+    def _loop_bindings(self, node: ast.For) -> dict[str, list[ast.expr]]:
+        """Bind an iterated dict literal's items/keys/values to the loop target.
+
+        This is deliberately finite: only a literal dict in the same expression is
+        bound, and each dict value keeps its own expression identity. A dict whose
+        value is unknown stays '?' and any unknown element fails closed.
+        """
+        iterator = node.iter
+        if (
+            isinstance(iterator, ast.Call) and isinstance(iterator.func, ast.Attribute)
+            and isinstance(iterator.func.value, ast.Dict)
+        ):
+            mapping = iterator.func.value
+            attribute = iterator.func.attr
+            keys = [key for key in mapping.keys if key is not None]
+            values = list(mapping.values)
+            target = node.target
+            if (
+                attribute == "items" and isinstance(target, (ast.Tuple, ast.List))
+                and len(target.elts) == 2 and all(isinstance(item, ast.Name) for item in target.elts)
+            ):
+                return {target.elts[0].id: keys, target.elts[1].id: values}
+            if attribute == "keys" and isinstance(target, ast.Name):
+                return {target.id: keys}
+            if attribute == "values" and isinstance(target, ast.Name):
+                return {target.id: values}
+        return {}
+
+    def visit_FunctionDef(self, node: ast.FunctionDef) -> None:  # noqa: N802
+        for decorator in node.decorator_list:
+            self.visit(decorator)
+        for default in [*node.args.defaults, *(value for value in node.args.kw_defaults if value)]:
+            self.visit(default)
+        self.functions[node.name] = node
+        self._function_stack.append(node)
+        self._sql_scopes.append({})
+        self._bounds.append({})
+        self._bound_executors.append({})
+        for statement in node.body:
+            self.visit(statement)
+        self._bounds.pop()
+        self._bound_executors.pop()
+        self._sql_scopes.pop()
+        self._function_stack.pop()
+
+    visit_AsyncFunctionDef = visit_FunctionDef
+
+    def _visit_entrypoint(self, body: list[ast.stmt]) -> None:
+        entrypoint = ast.FunctionDef(
+            name="<entrypoint>", body=body, decorator_list=[], returns=None,
+            args=ast.arguments(posonlyargs=[], args=[], kwonlyargs=[], kw_defaults=[], defaults=[]),
+            type_comment=None,
+        )
+        self.entrypoint = entrypoint
+        self.functions[entrypoint.name] = entrypoint
+        self._sql_scopes.append({})
+        self._bounds.append({})
+        self._function_stack.append(entrypoint)
+        for statement in body:
+            self.visit(statement)
+        self._function_stack.pop()
+        self._bounds.pop()
+        self._bound_executors.pop()
+        self._sql_scopes.pop()
+
+    def visit_If(self, node: ast.If) -> None:  # noqa: N802
+        is_entrypoint = (
+            isinstance(node.test, ast.Compare)
+            and len(node.test.ops) == len(node.test.comparators) == 1
+            and isinstance(node.test.ops[0], ast.Eq)
+            and isinstance(node.test.left, ast.Name)
+            and node.test.left.id == "__name__"
+            and isinstance(node.test.comparators[0], ast.Constant)
+            and node.test.comparators[0].value == "__main__"
+        )
+        if self._function_stack or not is_entrypoint or self.entrypoint is not None:
+            self.visit(node.test)
+            bound = _membership_bound(node.test, self.consts)
+            if bound is not None:
+                self._bounds[-1][bound[0]] = bound[1]
+            test = node.test
+            bounded_archive = False
+            if (
+                isinstance(test, ast.Compare) and len(test.ops) == len(test.comparators) == 1
+                and isinstance(test.ops[0], (ast.In, ast.Eq))
+                and isinstance(test.left, ast.Name)
+                and any(test.left.id in names for names in reversed(self._manifest_vars))
+            ):
+                registry = _const_value(test.comparators[0], self.consts)
+                if isinstance(registry, str):
+                    bounded_archive = registry == "raw_response_archive_partitions"
+                elif isinstance(registry, (list, tuple, set, frozenset)):
+                    bounded_archive = "raw_response_archive_partitions" in registry
+            self._archive_narrow.append(bounded_archive)
+            for statement in node.body:
+                self.visit(statement)
+            self._archive_narrow.pop()
+            if bound is not None:
+                self._bounds[-1].pop(bound[0], None)
+            for statement in node.orelse:
+                self.visit(statement)
+            return
+        self._visit_entrypoint(node.body)
+        for statement in node.orelse:
+            self.visit(statement)
+
+    def _join_sql_parts(self, parts: list[list[str]]) -> list[str]:
+        result = [""]
+        for part in parts:
+            result = [prefix + value for prefix in result for value in part]
+        return result
+
+    def _quoted_identifier_value(self, node: ast.expr) -> str | None:
+        if not (isinstance(node, ast.Call) and isinstance(node.func, ast.Name) and len(node.args) == 1):
+            return None
+        if node.func.id not in self.quoted_helpers:
+            return None
+        argument_parts = self._sql_values(node.args[0])
+        suffixes: list[str] = []
+        for value in argument_parts:
+            marker = value.split("?")
+            if len(marker) != 2 or not marker[1]:
+                return None
+            suffixes.append(marker[1])
+        if not suffixes or len(set(suffixes)) != 1:
+            return None
+        suffix = suffixes[0]
+        if not _is_simple_identifier(suffix.lstrip("_")):
+            return None
+        if self._current_sql_call is not None:
+            self.sql_identifier_proofs[self._current_sql_call] = {"helper": node.func.id, "suffix": suffix}
+        return _DERIVED_PREFIX
+
+    def _sql_values(self, node: ast.expr, seen: frozenset[str] = frozenset()) -> list[str]:
+        if isinstance(node, ast.Constant):
+            return [node.value] if isinstance(node.value, str) else ["?"]
+        if isinstance(node, ast.JoinedStr):
+            parts: list[list[str]] = []
+            for value in node.values:
+                if isinstance(value, ast.Constant) and isinstance(value.value, str):
+                    parts.append([value.value])
+                elif isinstance(value, ast.FormattedValue):
+                    rendered = self._quoted_identifier_value(value.value)
+                    parts.append([rendered] if rendered else self._sql_values(value.value, seen))
+                else:
+                    parts.append(["?"])
+            return self._join_sql_parts(parts)
+        if isinstance(node, ast.BinOp) and isinstance(node.op, ast.Add):
+            return self._join_sql_parts([self._sql_values(node.left, seen), self._sql_values(node.right, seen)])
+        if isinstance(node, ast.Name):
+            if node.id in seen:
+                return ["?"]
+            for scope in reversed(self._bounds):
+                if node.id in scope:
+                    return sorted(scope[node.id])
+            for scope in reversed(self._sql_scopes):
+                assignments = scope.get(node.id)
+                if assignments is None:
+                    continue
+                nested_seen = seen | {node.id}
+                return [value for assignment in assignments for value in self._sql_values(assignment, nested_seen)]
+            if isinstance(self.consts.get(node.id), str):
+                return [self.consts[node.id]]
+            provenance = getattr(self, "literal_provenance", None)
+            if provenance is not None:
+                values = provenance.sql_values(node, self._function_stack[-1] if self._function_stack else None)
+                if values is not None:
+                    return values
+            return ["?"]
+        if (
+            isinstance(node, ast.Call) and isinstance(node.func, ast.Attribute)
+            and node.func.attr == "strip" and not node.args and not node.keywords
+        ):
+            return self._sql_values(node.func.value, seen)
+        provenance = getattr(self, "literal_provenance", None)
+        if provenance is not None:
+            values = provenance.sql_values(node, self._function_stack[-1] if self._function_stack else None)
+            if values is not None:
+                return values
+        resolved = _const_value(node, self.consts)
+        if isinstance(resolved, str):
+            return [resolved]
+        if (
+            isinstance(node, ast.Call) and isinstance(node.func, ast.Name)
+            and self.tree is not None
+        ):
+            rendered = _symbolic_call_sql(self.tree, node, self.consts)
+            if rendered is not None:
+                return [rendered]
+        return ["?"]
+
+    def _record_assignment(self, name: str, value: ast.expr) -> None:
+        for scope in self._bounds:
+            scope.pop(name, None)
+        self._sql_scopes[-1].setdefault(name, []).append(value)
+
+    def visit_Assign(self, node: ast.Assign) -> None:  # noqa: N802
+        for target in node.targets:
+            if not isinstance(target, ast.Name):
+                continue
+            self._record_assignment(target.id, node.value)
+            if isinstance(node.value, ast.Attribute):
+                self._bound_executors[-1][target.id] = _call_name(node.value, self.aliases)
+            else:
+                self._bound_executors[-1].pop(target.id, None)
+        self.generic_visit(node)
+
+    def visit_AnnAssign(self, node: ast.AnnAssign) -> None:  # noqa: N802
+        if isinstance(node.target, ast.Name) and node.value is not None:
+            self._record_assignment(node.target.id, node.value)
+        self.generic_visit(node)
+
+    def visit_AugAssign(self, node: ast.AugAssign) -> None:  # noqa: N802
+        if isinstance(node.target, ast.Name) and isinstance(node.op, ast.Add):
+            reference = ast.Name(id=node.target.id, ctx=ast.Load())
+            combined = ast.BinOp(left=reference, op=ast.Add(), right=node.value)
+            self._record_assignment(node.target.id, combined)
+        self.generic_visit(node)
+
+    def _callee_names(self, node: ast.Call) -> list[str]:
+        name = _call_name(node, self.aliases)
+        if name.endswith(".func"):
+            return sorted(self.dispatch_targets) or ["<dynamic-dispatch>"]
+        return [name]
+
+    def _sql_argument(self, node: ast.Call) -> tuple[bool, ast.expr | None]:
+        supported = isinstance(node.func, ast.Attribute) and node.func.attr in _SQL_SINK_METHODS
+        if isinstance(node.func, ast.Name):
+            for aliases in reversed(self._bound_executors):
+                method = aliases.get(node.func.id, "")
+                supported = method.rsplit(".", 1)[-1] in _SQL_SINK_METHODS
+                if supported:
+                    break
+        # Positional payload first, then the explicit ``query=`` / ``sql=``
+        # keywords.  A SQL-looking keyword on an unrecognized method, or an
+        # unknown receiver/attribute, is never treated as proven safe: it is
+        # recorded below as an unproven/dynamic sink just like any other.
+        argument = node.args[0] if node.args else next(
+            (keyword.value for keyword in node.keywords if keyword.arg in _SQL_ARGUMENT_KEYWORDS),
+            None,
+        )
+        return supported, argument
+
+    def visit_Call(self, node: ast.Call) -> None:  # noqa: N802
+        if self._archive_narrow[-1]:
+            self.archive_sources.add(id(node))
+        function = self._function_stack[-1] if self._function_stack else None
+        supported, argument = self._sql_argument(node)
+        if (
+            supported
+            and isinstance(node.func, ast.Attribute)
+            and node.func.attr in {"query", "read_query", "execute_script", "write_query"}
+            and self._class_stack
+            and self.tree is not None
+            and (
+                (
+                    isinstance(node.func.value, ast.Name)
+                    and node.func.value.id == "self"
+                    and _class_field_callable_adapter(
+                        self.tree, self._class_stack[-1], node.func.attr
+                    )
+                )
+                or (
+                    isinstance(node.func.value, ast.Attribute)
+                    and isinstance(node.func.value.value, ast.Name)
+                    and node.func.value.value.id == "self"
+                    and _class_field_callable_adapter(
+                        self.tree, self._class_stack[-1], node.func.value.attr
+                    )
+                )
+            )
+        ):
+            # ``self.query(...)`` holding a Query adapter is a callable field,
+            # not a SQLite/DuckDB store sink; the adapter's own execute sink is
+            # still audited separately.
+            supported = False
+        if (
+            supported and function is not None and self.literal_provenance is not None
+        ):
+            # A file-local wrapper (e.g. a Store-style execute method) is audited
+            # at its own SQL sink with the bound arguments; counting the call site
+            # again would duplicate the same operation.
+            targets = self.literal_provenance.call_targets(
+                node, function, tuple(self._class_stack)
+            )
+            if targets:
+                supported = False
+        readonly_parameter = (
+            function is not None and isinstance(argument, ast.Name)
+            and argument.id in getattr(self, "readonly_sql_parameters", {}).get(id(function), set())
+        )
+        sql_values = self._sql_values(argument) if argument is not None else []
+        readonly_kind = ""
+        sqlite_readonly_receiver = False
+        if supported and function is not None and self.readonly_connections is not None:
+            readonly_kind = self.readonly_connections.execute_kind(
+                node, function, tuple(self._class_stack),
+            )
+            if readonly_kind.startswith("sqlite"):
+                sqlite_readonly_receiver = True
+                attach_statements = [
+                    value for value in sql_values
+                    if isinstance(value, str) and _sqlite_attach_sql(value)
+                ]
+                if attach_statements:
+                    # mode=ro protects one database only: ATTACH/DETACH can
+                    # create or write another file/schema, so record it as a
+                    # violation instead of just dropping the proof.
+                    self.sqlite_other_db_calls.append((node, function))
+                    readonly_kind = ""
+                elif sql_values == ["?"]:
+                    # An unknown statement could be ATTACH; keep it unknown.
+                    readonly_kind = ""
+            if readonly_kind:
+                self.readonly_execute_calls[id(node)] = readonly_kind
+        if (
+            supported and sql_values == ["?"] and not readonly_kind
+            and (sqlite_readonly_receiver or not readonly_parameter)
+        ):
+            self._unknown_sql.add(id(node))
+        if supported and argument is not None and sql_values:
+            previous = self._current_sql_call
+            self._current_sql_call = id(node)
+            self._sql_values(argument)
+            self._current_sql_call = previous
+            self.calls.append((node, function, sql_values))
+        caller = function.name if function is not None else "<module>"
+        for callee in self._callee_names(node):
+            self.all_calls.append((node, caller, callee))
+        if function is None:
+            self.module_calls.append(node)
+        elif function is self.entrypoint:
+            self.entrypoint_calls.append(node)
+        self.generic_visit(node)
+
+
+# --------------------------------------------------------------------------- #
+# scanning
+# --------------------------------------------------------------------------- #
+def _bindings_summary(proof, class_name: str) -> tuple[int, dict[str, int], int]:
+    kinds: dict[str, int] = {}
+    chain = 0
+    suffix = f"::{class_name}.export"
+    for binding in proof.bindings:
+        kinds[binding.sql.kind] = kinds.get(binding.sql.kind, 0) + 1
+        if not binding.callee.endswith(suffix):
+            chain += 1
+    return chain, kinds, len(proof.bindings)
+
+
+def _receiver_proof_overlays(
+    tree: ast.Module, path: Path, root: Path,
+) -> dict[int, list[_ProofOverlay]]:
+    """Wire the real lazy-readonly and strict-select proofs onto read sinks."""
+    overlays: dict[int, list[_ProofOverlay]] = {}
+    project_root = _proof_project_root(path, root)
+    module = _proof_module_name(path, project_root)
+    for klass in (node for node in tree.body if isinstance(node, ast.ClassDef)):
+        properties: dict[str, ast.FunctionDef] = {}
+        for statement in klass.body:
+            if not (
+                isinstance(statement, ast.FunctionDef)
+                and any(isinstance(item, ast.Name) and item.id == "property" for item in statement.decorator_list)
+            ):
+                continue
+            returns = [item for item in ast.walk(statement) if isinstance(item, ast.Return)]
+            if (
+                len(returns) == 1
+                and isinstance(returns[0].value, ast.Attribute)
+                and isinstance(returns[0].value.value, ast.Name)
+                and returns[0].value.value.id == "self"
+            ):
+                properties[statement.name] = statement
+        if not properties:
+            continue
+        for method in (item for item in klass.body if isinstance(item, ast.FunctionDef)):
+            params = {argument.arg for argument in method.args.args}
+            sink_calls: list[tuple[ast.Call, str, str]] = []
+            for call in ast.walk(method):
+                if not (
+                    isinstance(call, ast.Call)
+                    and isinstance(call.func, ast.Attribute)
+                    and call.func.attr in _SQL_SINK_METHODS
+                ):
+                    continue
+                argument = _sql_argument_of_call(call)
+                receiver = call.func.value
+                if not (
+                    isinstance(receiver, ast.Attribute)
+                    and isinstance(receiver.value, ast.Name)
+                    and receiver.value.id == "self"
+                    and isinstance(argument, ast.Name)
+                    and argument.id in params
+                ):
+                    continue
+                sink_calls.append((call, receiver.attr, argument.id))
+            if not sink_calls:
+                continue
+            property_names = [name for name in properties if name in {item[1] for item in sink_calls}]
+            if not property_names:
+                continue
+            property_name = property_names[0]
+            # ``prove_strict_select_cursor`` internally proves the sqlite
+            # receiver property with ``prove_sqlite_lazy_readonly`` and carries
+            # that result in its owners/evidence.  Calling both public proofs
+            # separately duplicated ~40s of whole-tree work on the real export
+            # script, so the lazy result is consumed from this real proof result.
+            cursor = _memo(
+                ("cursor", _file_key(path), module, klass.name, method.name, property_name, str(project_root)),
+                lambda klass=klass, method=method, property_name=property_name: _sql_readonly_ast.prove_strict_select_cursor(
+                    tree, module=module, class_name=klass.name,
+                    method_name=method.name, connection_property=property_name,
+                    project_root=project_root,
+                ),
+            )
+            chain_count, kinds, total = _bindings_summary(cursor, klass.name)
+            chain_bindings = [
+                binding for binding in cursor.bindings
+                if not binding.callee.endswith(f"::{klass.name}.export")
+            ]
+            all_select = bool(chain_bindings) and all(
+                binding.sql.kind in {"select", "readonly_pragma"}
+                and binding.sql.statements == 1 and binding.sql.main_only
+                for binding in chain_bindings
+            )
+            proven = cursor.ok and all_select
+            if proven:
+                lazy_owner = cursor.owners[1] if len(cursor.owners) > 1 else cursor.owners[0]
+                lazy_receiver_line = next(
+                    (item for item in cursor.evidence if item.startswith("sqlite receiver:")),
+                    f"sqlite receiver: {lazy_owner}",
+                )
+                lazy_factory_line = next(
+                    (
+                        item for item in cursor.evidence
+                        if "open_readonly_sqlite" in item or "factory:" in item
+                    ),
+                    "factory evidence recorded in cursor proof",
+                )
+                lazy_evidence = (
+                    "sqlite_lazy_readonly: proven (nested receiver proof in "
+                    f"prove_strict_select_cursor) owner={lazy_owner}; "
+                    f"{lazy_receiver_line}; {lazy_factory_line}"
+                )
+                cursor_evidence = (
+                    f"cursor_strict_select: proven owners={'|'.join(cursor.owners)} "
+                    f"chain_bindings={chain_count} kinds={kinds} total={total} "
+                    "all_select_or_readonly_pragma=True"
+                )
+                duck_proof = None
+                if any(receiver != property_name for _call, receiver, _arg in sink_calls):
+                    duck_proof = _memo(
+                        ("duck", _file_key(path), module, str(project_root)),
+                        lambda: _sql_readonly_ast.prove_duckdb_read_connection(
+                            tree, caller_module=module, project_root=project_root,
+                        ),
+                    )
+                for call, receiver, argument_name in sink_calls:
+                    if receiver == property_name:
+                        overlay = _ProofOverlay(
+                            covered=True, table="<proven_sql>", op="select",
+                            has_where=False, sql=f"strict SELECT/PRAGMA at {method.name}({argument_name})",
+                            proof="readonly_connection",
+                            evidence=(
+                                f"{lazy_evidence}; {cursor_evidence}; "
+                                f"receiver_owner={module}::{klass.name}.{receiver}; "
+                                f"sql_owner={module}::{klass.name}.{method.name}.{argument_name}"
+                            ),
+                            proof_status="proven",
+                            proof_owners=f"{lazy_owner}|{cursor.owners[0]}",
+                            coverage_kind="readonly_sql_cursor",
+                        )
+                    else:
+                        duck_evidence = "duckdb_read_connection=not-run"
+                        if duck_proof is not None:
+                            reject_text = "; ".join(duck_proof.rejections) or "none"
+                            duck_evidence = (
+                                f"duckdb_read_connection={duck_proof.status} "
+                                f"owners={'|'.join(duck_proof.owners)} rejections={reject_text}"
+                            )
+                        overlay = _ProofOverlay(
+                            covered=True, table="<proven_sql>", op="select",
+                            has_where=False, sql=f"strict SELECT/PRAGMA at {method.name}({argument_name})",
+                            proof="strict_select_cursor",
+                            evidence=(
+                                f"{cursor_evidence}; receiver_owner={module}::{klass.name}.{receiver} "
+                                "caller_owned_not_readonly (statement shape only, not a read-only connection); "
+                                f"{duck_evidence}"
+                            ),
+                            proof_status="proven", proof_owners="|".join(cursor.owners),
+                            coverage_kind="strict_select_sql_caller_owned_receiver",
+                        )
+                    overlays.setdefault(id(call), []).append(overlay)
+            else:
+                rejections = []
+                if not cursor.ok:
+                    rejections.append("cursor_strict_select: " + "; ".join(cursor.rejections))
+                if cursor.ok and not all_select:
+                    rejections.append("cursor_strict_select: bindings are not strict SELECT/readonly_pragma")
+                owners = "|".join(cursor.owners)
+                for call, _receiver, _argument in sink_calls:
+                    overlays.setdefault(id(call), []).append(
+                        _ProofOverlay(
+                            covered=False, proof_status="unsupported",
+                            proof_owners=owners, coverage_kind="proof_rejected",
+                            rejections="; ".join(rejections),
+                            evidence="readonly/cursor proof attempted but not proven; SQL stays fail-closed",
+                        )
+                    )
+    return overlays
+
+
+def _fresh_schema_overlays(
+    tree: ast.Module, path: Path, root: Path,
+) -> dict[int, list[_ProofOverlay]]:
+    """Wire the real fresh-destination schema-init proof onto RawStore sinks."""
+    overlays: dict[int, list[_ProofOverlay]] = {}
+    imports_schema = any(
+        isinstance(node, ast.ImportFrom)
+        and node.module == "app.core.storage.schema"
+        and any(item.name == "init_duckdb_schema" for item in node.names)
+        for node in ast.walk(tree)
+    )
+    has_connect = any(
+        isinstance(node, ast.FunctionDef) and node.name == "_connect" for node in tree.body
+    )
+    if not (imports_schema and has_connect):
+        return overlays
+    candidates: list[tuple[ast.Call, str, str]] = []
+    for klass in (node for node in ast.walk(tree) if isinstance(node, ast.ClassDef)):
+        for method in (item for item in klass.body if isinstance(item, ast.FunctionDef)):
+            params = {argument.arg for argument in method.args.args}
+            for call in ast.walk(method):
+                if not (
+                    isinstance(call, ast.Call)
+                    and isinstance(call.func, ast.Attribute)
+                    and call.func.attr in _SQL_SINK_METHODS
+                ):
+                    continue
+                argument = _sql_argument_of_call(call)
+                receiver = call.func.value
+                if (
+                    isinstance(receiver, ast.Attribute)
+                    and isinstance(receiver.value, ast.Name)
+                    and receiver.value.id == "self"
+                    and isinstance(argument, ast.Name)
+                    and argument.id in params
+                ):
+                    candidates.append((call, method.name, argument.id))
+    if not candidates:
+        return overlays
+    project_root = _proof_project_root(path, root)
+    module = _proof_module_name(path, project_root)
+    proof = _memo(
+        ("fresh", _file_key(path), module, str(project_root)),
+        lambda: _sql_readonly_ast.prove_schema_init_fresh_store(
+            tree, caller_module=module, project_root=project_root,
+        ),
+    )
+    if proof.ok:
+        dml = [binding for binding in proof.bindings if binding.sql.kind == "dml"]
+        ddl = [binding for binding in proof.bindings if binding.sql.kind == "ddl"]
+        scripts = [binding for binding in proof.bindings if binding.sql.kind == "ddl_script"]
+        selects = [binding for binding in proof.bindings if binding.sql.kind == "select"]
+        all_fresh = bool(dml) and all(
+            "fresh_destination" in binding.sql.permissions and binding.sql.main_only
+            and binding.sql.targets for binding in dml
+        )
+        bounded = all(
+            binding.sql.has_where
+            for binding in dml if binding.sql.operation in {"update", "delete"}
+        )
+        targets = sorted({target for binding in dml for target in binding.sql.targets})
+        if all_fresh and bounded:
+            evidence = (
+                f"fresh_only_schema_init: proven owner={proof.owners[0]} "
+                f"bindings={len(proof.bindings)} dml={len(dml)} ddl={len(ddl)} "
+                f"ddl_script={len(scripts)} select={len(selects)} "
+                f"dml_all_fresh_destination={all_fresh} dml_targets={targets} "
+                f"update_delete_all_where={bounded}"
+            )
+            for call, method_name, argument_name in candidates:
+                overlays.setdefault(id(call), []).append(
+                    _ProofOverlay(
+                        covered=True, table="<fresh_destination>", op="schema_init",
+                        has_where=False,
+                        sql=f"schema init statements via {method_name}({argument_name})",
+                        proof="fresh_only_schema_init", evidence=evidence,
+                        proof_status="proven", proof_owners="|".join(proof.owners),
+                        coverage_kind="fresh_destination_schema_init",
+                    )
+                )
+        else:
+            rejection = "fresh_only_schema_init: DML not all fresh/bounded"
+            for call, _method, _arg in candidates:
+                overlays.setdefault(id(call), []).append(
+                    _ProofOverlay(covered=False, proof_status="unsupported",
+                                  rejections=rejection, coverage_kind="proof_rejected",
+                                  proof_owners="|".join(proof.owners))
+                )
+    else:
+        rejections = "; ".join(proof.rejections)
+        for call, _method, _arg in candidates:
+            overlays.setdefault(id(call), []).append(
+                _ProofOverlay(
+                    covered=False, proof_status="unsupported",
+                    proof_owners="|".join(proof.owners),
+                    coverage_kind="proof_rejected", rejections=rejections,
+                    evidence="fresh schema proof attempted but not proven; SQL stays fail-closed",
+                )
+            )
+    return overlays
+
+
+def _cold_ddl_overlays(
+    tree: ast.Module, path: Path,
+) -> dict[int, list[_ProofOverlay]]:
+    """Wire the real cold-archive DDL proof onto the switch execute sites."""
+    overlays: dict[int, list[_ProofOverlay]] = {}
+    has_loader = any(
+        isinstance(node, ast.FunctionDef) and node.name == "_load_split_module"
+        for node in tree.body
+    )
+    mentions_split = any(
+        isinstance(node, ast.Constant) and isinstance(node.value, str)
+        and "cold_archive_split.py" in node.value
+        for node in ast.walk(tree)
+    )
+    if not (has_loader and mentions_split):
+        return overlays
+    dynamic_sinks: list[ast.Call] = []
+    for function in (node for node in tree.body if isinstance(node, ast.FunctionDef)):
+        for call in ast.walk(function):
+            if not (
+                isinstance(call, ast.Call)
+                and isinstance(call.func, ast.Attribute)
+                and call.func.attr in _SQL_SINK_METHODS
+            ):
+                continue
+            argument = _sql_argument_of_call(call)
+            if not isinstance(argument, ast.Constant):
+                dynamic_sinks.append(call)
+    if not dynamic_sinks:
+        return overlays
+    proof = _memo(
+        ("cold", _file_key(path)),
+        lambda: _cold_ddl_ast.prove_cold_archive_ddl(path),
+    )
+    if not proof.proved or not proof.descriptors:
+        rejections = "; ".join(proof.unsupported) or "cold proof unsupported"
+        for call in dynamic_sinks:
+            overlays.setdefault(id(call), []).append(
+                _ProofOverlay(
+                    covered=False, proof_status="unsupported",
+                    proof_owners="cold_archive_switch.py",
+                    coverage_kind="proof_rejected", rejections=rejections,
+                    evidence="cold archive DDL proof attempted but not proven; SQL stays fail-closed",
+                )
+            )
+        return overlays
+    by_line: dict[int, list[dict]] = {}
+    for descriptor in proof.descriptors:
+        line = int(descriptor.get("site", {}).get("execute_line", 0))
+        by_line.setdefault(line, []).append(descriptor)
+    calls_by_line: dict[int, ast.Call] = {
+        call.lineno: call for call in dynamic_sinks
+    }
+    for line, descriptors in by_line.items():
+        call = calls_by_line.get(line)
+        if call is None:
+            continue
+        operations = [str(item.get("operation", "")) for item in descriptors]
+        entrypoints = sorted({
+            str(item.get("authority", {}).get("entrypoint", "")) for item in descriptors
+        })
+        none_dominates = all(
+            bool(item.get("authority", {}).get("none_rejection_dominates")) for item in descriptors
+        )
+        dry_run_gates = [
+            str(item.get("authority", {}).get("dry_run_gate"))
+            for item in descriptors if item.get("authority", {}).get("dry_run_gate")
+        ]
+        table_sets = sorted({
+            str(item.get("authority", {}).get("table_set", "")) for item in descriptors
+        })
+        evidence = (
+            f"cold_archive_ddl: status=proved descriptors={len(proof.descriptors)} "
+            f"at_line={len(descriptors)} operations={operations} entrypoints={entrypoints} "
+            f"table_set={table_sets} none_rejection_dominates={none_dominates} "
+            f"dry_run_gate={dry_run_gates or 'not-applicable-create-views'}"
+        )
+        overlays.setdefault(id(call), []).append(
+            _ProofOverlay(
+                covered=True, table="<authorized_table>",
+                op="ddl" if len(operations) > 1 else operations[0].replace("_", "_"),
+                has_where=False,
+                sql=f"cold DDL at {line}: {','.join(operations)}",
+                proof="cold_archive_ddl", evidence=evidence,
+                proof_status="proven", proof_owners="scripts/cold_archive_switch.py",
+                coverage_kind="cold_archive_ddl_authorized",
+            )
+        )
+    return overlays
+
+
+def _canonical_bootstrap_ids(tree: ast.Module) -> set[int]:
+    """Node ids of the exact harmless sys.path bootstrap at module import."""
+    ids: set[int] = set()
+    has_project_root = any(
+        isinstance(node, (ast.Assign, ast.AnnAssign))
+        and isinstance(
+            node.targets[0] if isinstance(node, ast.Assign) else node.target,
+            ast.Name,
+        )
+        and (node.targets[0] if isinstance(node, ast.Assign) else node.target).id == "PROJECT_ROOT"
+        for node in tree.body
+    )
+    if not has_project_root:
+        return ids
+    for node in tree.body:
+        if not isinstance(node, ast.If) or node.orelse:
+            continue
+        test = node.test
+        if not (
+            isinstance(test, ast.Compare)
+            and len(test.ops) == 1
+            and isinstance(test.ops[0], ast.NotIn)
+            and isinstance(test.left, ast.Call)
+            and isinstance(test.left.func, ast.Name)
+            and test.left.func.id == "str"
+            and len(test.left.args) == 1
+            and isinstance(test.left.args[0], ast.Name)
+            and isinstance(test.comparators[0], ast.Attribute)
+            and isinstance(test.comparators[0].value, ast.Name)
+            and test.comparators[0].value.id == "sys"
+            and test.comparators[0].attr == "path"
+        ):
+            continue
+        if len(node.body) != 1 or not isinstance(node.body[0], ast.Expr):
+            continue
+        call = node.body[0].value
+        if not (
+            isinstance(call, ast.Call)
+            and isinstance(call.func, ast.Attribute)
+            and call.func.attr == "insert"
+            and isinstance(call.func.value, ast.Attribute)
+            and isinstance(call.func.value.value, ast.Name)
+            and call.func.value.value.id == "sys"
+            and call.func.value.attr == "path"
+            and len(call.args) == 2
+            and isinstance(call.args[0], ast.Constant)
+            and call.args[0].value == 0
+        ):
+            continue
+        second = call.args[1]
+        if not (
+            isinstance(second, ast.Call)
+            and isinstance(second.func, ast.Name)
+            and second.func.id == "str"
+            and len(second.args) == 1
+            and isinstance(second.args[0], ast.Name)
+            and second.args[0].id == "PROJECT_ROOT"
+        ):
+            continue
+        ids.update(id(item) for item in ast.walk(node))
+        ids.update(id(item) for item in ast.walk(node.body[0]))
+    return ids
+
+
+def _canonical_bootstrap_nodes(tree: ast.Module) -> list[ast.If]:
+    ids = _canonical_bootstrap_ids(tree)
+    return [
+        node for node in tree.body
+        if isinstance(node, ast.If) and id(node) in ids
+    ]
+
+
+def _literal_slice_tree(tree: ast.Module) -> ast.Module | None:
+    """Copy only the module *body list* minus the exact canonical bootstrap."""
+    bootstrap = _canonical_bootstrap_nodes(tree)
+    if not bootstrap:
+        return None
+    bootstrap_ids = {id(node) for node in bootstrap}
+    body = [node for node in tree.body if id(node) not in bootstrap_ids]
+    return ast.Module(body=body, type_ignores=[])
+
+
+def _guard_namespace_problem(
+    inventory, scopes: set[str], bootstrap_ids: set[int], protected: set[str],
+) -> str | None:
+    """Bounded namespace guard check; only the canonical bootstrap is benign."""
+    for name in ("str", "len"):
+        for scope in scopes:
+            if inventory.bindings(name, owner=scope):
+                return f"guard builtin {name!r} is rebound/shadowed"
+    for mutation in inventory.mutations():
+        relevant = (
+            mutation.scope_id in scopes
+            or mutation.affected_scope_id in scopes
+            or mutation.native
+        )
+        if not relevant:
+            continue
+        if mutation.receiver_kind == "literal_collection" and mutation.source_kind == "literal":
+            # A single plain local literal mapping cannot patch guard names.
+            continue
+        if mutation.name in protected:
+            return (
+                f"mutation of guard/registry name {mutation.name!r} through "
+                f"{mutation.receiver_kind}/{mutation.namespace}"
+            )
+        if (
+            mutation.receiver_kind == "unknown"
+            and not mutation.native
+            and id(mutation.node) in bootstrap_ids
+        ):
+            continue
+        if mutation.dynamic and (
+            mutation.receiver_kind in {"unknown", "object"}
+            or mutation.unproven is not None
+        ):
+            return (
+                f"dynamic namespace mutation of {mutation.name or '<dynamic>'} "
+                f"through {mutation.receiver_kind}/{mutation.namespace}"
+            )
+        if mutation.native or mutation.namespace in {
+            "module_dict", "builtins", "builtins_dict", "sys.modules",
+        }:
+            return (
+                f"native namespace mutation through "
+                f"{mutation.receiver_kind}/{mutation.namespace}"
+            )
+        if mutation.name is None and (
+            mutation.dynamic
+            or mutation.unproven is not None
+            or mutation.receiver_kind in {"unknown", "object"}
+        ):
+            return (
+                f"dynamic namespace mutation may patch guards through "
+                f"{mutation.receiver_kind}/{mutation.namespace}"
+            )
+    hard = getattr(_sql_literal_ast, "_HARD_UNPROVEN_REASONS", frozenset())
+    for unproven in inventory.unproven():
+        if unproven.scope_id not in scopes:
+            continue
+        if id(unproven.node) in bootstrap_ids:
+            continue
+        if unproven.reason in hard:
+            return f"unproven namespace fact: {unproven.reason}"
+    return None
+
+
+def _builder_identity_clean(
+    tree: ast.Module, name: str, functions: dict[str, list[ast.FunctionDef]],
+) -> bool:
+    if len(functions.get(name, [])) != 1:
+        return False
+    call_funcs = {
+        id(node.func)
+        for node in ast.walk(tree)
+        if isinstance(node, ast.Call) and isinstance(node.func, ast.Name) and node.func.id == name
+    }
+    for node in ast.walk(tree):
+        if isinstance(node, ast.Name) and node.id == name:
+            if isinstance(node.ctx, ast.Store):
+                return False
+            if id(node) not in call_funcs:
+                return False
+        if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef)) and node.name != name:
+            parameters = {
+                argument.arg
+                for argument in [*node.args.args, *node.args.posonlyargs, *node.args.kwonlyargs]
+            }
+            if name in parameters:
+                return False
+        if isinstance(node, ast.alias) and (node.asname or node.name) == name:
+            return False
+    return True
+
+
+def _verify_quoted_join(
+    expression: ast.expr, codes_name: str, join_var: str, inventory, builder,
+) -> bool:
+    if not (
+        isinstance(expression, ast.Call)
+        and isinstance(expression.func, ast.Attribute)
+        and expression.func.attr == "join"
+        and not expression.keywords
+        and len(expression.args) == 1
+        and isinstance(expression.func.value, ast.Constant)
+        and isinstance(expression.func.value.value, str)
+    ):
+        return False
+    generator = expression.args[0]
+    if not isinstance(generator, (ast.GeneratorExp, ast.ListComp)):
+        return False
+    if len(generator.generators) != 1:
+        return False
+    clause = generator.generators[0]
+    if clause.ifs or not isinstance(clause.target, ast.Name):
+        return False
+    if not (isinstance(clause.iter, ast.Name) and clause.iter.id == codes_name):
+        return False
+    code_name = clause.target.id
+    element = generator.elt
+    if not (
+        isinstance(element, ast.JoinedStr)
+        and len(element.values) == 3
+        and isinstance(element.values[0], ast.Constant)
+        and element.values[0].value == "'"
+        and isinstance(element.values[1], ast.FormattedValue)
+        and isinstance(element.values[1].value, ast.Name)
+        and element.values[1].value.id == code_name
+        and element.values[1].conversion == -1
+        and element.values[1].format_spec is None
+        and isinstance(element.values[2], ast.Constant)
+        and element.values[2].value == "'"
+    ):
+        return False
+    scope = inventory.scope_id_of(builder)
+    if scope is None:
+        return False
+    codes_events = inventory.bindings(codes_name, owner=scope)
+    if len(codes_events) != 1 or codes_events[0].kind != "param" or codes_events[0].conditional:
+        return False
+    join_events = inventory.bindings(join_var, owner=scope, value_only=True)
+    if len(join_events) != 1 or join_events[0].conditional or join_events[0].unproven:
+        return False
+    if _named_mutations(inventory, join_var) or _named_mutations(inventory, codes_name):
+        return False
+    return not (
+        inventory.ambiguity(join_var, owner=scope)
+        or inventory.ambiguity(codes_name, owner=scope)
+    )
+
+
+
+def _numeric_normalizer_proof(
+    tree: ast.Module,
+    functions: dict[str, list[ast.FunctionDef]],
+    consts: dict[str, object],
+    inventory,
+    name: str,
+    bootstrap_ids: set[int],
+) -> str | None:
+    """Reuse the literal module's strict validator proof on a bounded slice.
+
+    The original validator's strict loop/guard/append/return shape is passed
+    through ``_sql_literal_ast._prove_six_digit_validator``.  The only
+    transformation is the six-digit default branch, which is first proven here
+    from the *original* module literal registry (never guessed or invented).
+    """
+    definitions = functions.get(name, [])
+    if len(definitions) != 1:
+        return None
+    function = definitions[0]
+    if (
+        function.decorator_list
+        or function.args.vararg
+        or function.args.kwarg
+        or function.args.posonlyargs
+        or function.args.kwonlyargs
+        or len(function.args.args) != 1
+    ):
+        return None
+    scope = inventory.scope_id_of(function)
+    if scope is None:
+        return None
+    problem = _guard_namespace_problem(
+        inventory, {"<module>", scope}, bootstrap_ids, {"str", "len", name},
+    )
+    if problem is not None:
+        return None
+    input_name = function.args.args[0].arg
+    body = [
+        statement for statement in function.body
+        if not (
+            isinstance(statement, ast.Expr)
+            and isinstance(statement.value, ast.Constant)
+            and isinstance(statement.value.value, str)
+        )
+    ]
+    default_evidence = "no default branch"
+    default_if_index: int | None = None
+    default_literal: tuple[str, ...] | None = None
+    for index, statement in enumerate(body):
+        if not isinstance(statement, ast.If):
+            continue
+        if default_if_index is not None:
+            return None
+        if statement.orelse:
+            return None
+        if not (
+            isinstance(statement.test, ast.UnaryOp)
+            and isinstance(statement.test.op, ast.Not)
+            and isinstance(statement.test.operand, ast.Name)
+            and statement.test.operand.id == input_name
+            and len(statement.body) == 1
+            and isinstance(statement.body[0], ast.Return)
+            and statement.body[0].value is not None
+        ):
+            return None
+        default_if_index = index
+        returned = statement.body[0].value
+        if isinstance(returned, ast.List) and not returned.elts:
+            default_evidence = "empty input defaults to empty list"
+            continue
+        if (
+            isinstance(returned, ast.Call)
+            and isinstance(returned.func, ast.Name)
+            and returned.func.id in {"sorted", "list", "tuple", "set"}
+            and len(returned.args) == 1
+            and not returned.keywords
+            and isinstance(returned.args[0], ast.Name)
+        ):
+            registry = returned.args[0].id
+            registry_events = inventory.bindings(registry, owner=None)
+            if (
+                len(registry_events) != 1
+                or registry_events[0].scope_id != inventory.module_scope_id
+                or registry_events[0].kind not in {"assign", "ann_assign"}
+                or registry_events[0].conditional
+                or registry_events[0].unproven
+                or registry_events[0].escape
+                or _named_mutations(inventory, registry)
+                or inventory.ambiguity(registry)
+            ):
+                return None
+            value = consts.get(registry, _UNKNOWN)
+            if not isinstance(value, (tuple, list, frozenset, set)):
+                return None
+            raw_values = list(value)
+            if not all(
+                isinstance(item, str) and re.fullmatch(r"[0-9]{6}", item)
+                for item in raw_values
+            ):
+                return None
+            if returned.func.id == "sorted":
+                raw_values = sorted(raw_values)
+            default_literal = tuple(raw_values)
+            default_evidence = (
+                f"empty input defaults to {returned.func.id}({registry}) literal "
+                f"six-digit registry[{len(default_literal)}]"
+            )
+            continue
+        constants = _sql_literal_ast._six_digit_constants(returned)
+        if constants is None:
+            return None
+        default_literal = (
+            tuple(constants) if isinstance(returned, (ast.Tuple, ast.List, ast.Set)) else None
+        )
+        default_evidence = f"empty input defaults to six-digit literals {constants!r}"
+    if default_if_index is not None and default_literal is not None:
+        proof_function = copy.deepcopy(function)
+        proof_body = [
+            statement for statement in proof_function.body
+            if not (
+                isinstance(statement, ast.Expr)
+                and isinstance(statement.value, ast.Constant)
+                and isinstance(statement.value.value, str)
+            )
+        ]
+        target_if = proof_body[default_if_index]
+        assert isinstance(target_if, ast.If)
+        target_return = target_if.body[0]
+        assert isinstance(target_return, ast.Return)
+        literal = ast.Tuple(
+            elts=[ast.Constant(value=value) for value in default_literal],
+            ctx=ast.Load(),
+        )
+        ast.copy_location(literal, target_return.value)
+        ast.fix_missing_locations(literal)
+        target_return.value = literal
+    else:
+        proof_function = copy.deepcopy(function)
+    slice_tree = ast.Module(body=[proof_function], type_ignores=[])
+    try:
+        evidence = _sql_literal_ast._prove_six_digit_validator(slice_tree, proof_function)
+    except _sql_literal_ast._Refused:
+        return None
+    return (
+        f"normalize_codes: _prove_six_digit_validator strict loop+guard+append "
+        f"({'; '.join(evidence)}); {default_evidence}"
+    )
+
+
+
+def _numeric_argument_proof(
+    tree: ast.Module,
+    expression: ast.expr,
+    owner: ast.FunctionDef | ast.AsyncFunctionDef | None,
+    *,
+    functions: dict[str, list[ast.FunctionDef]],
+    consts: dict[str, object],
+    inventory,
+    bootstrap_ids: set[int],
+    project_root: Path,
+    parents: dict[int, ast.AST],
+    depth: int = 0,
+    seen: tuple[str, ...] = (),
+    strict_local: bool = False,
+) -> str | None:
+    """Prove an argument is normalized digits at every local source path."""
+    if depth > 8:
+        return None
+    if isinstance(expression, ast.Call):
+        if not isinstance(expression.func, ast.Name):
+            return None
+        name = expression.func.id
+        if len(functions.get(name, [])) != 1:
+            return None
+        if expression.keywords or len(expression.args) != 1:
+            return None
+        return _numeric_normalizer_proof(
+            tree, functions, consts, inventory, name, bootstrap_ids,
+        )
+    if not isinstance(expression, ast.Name):
+        return None
+    if owner is None:
+        return None
+    owner_parameters = {
+        argument.arg
+        for argument in [*owner.args.args, *owner.args.posonlyargs, *owner.args.kwonlyargs]
+    }
+    if expression.id in owner_parameters:
+        if owner.name in seen:
+            return None
+        call_sites = [
+            node for node in ast.walk(tree)
+            if isinstance(node, ast.Call)
+            and isinstance(node.func, ast.Name)
+            and node.func.id == owner.name
+        ]
+        if not call_sites:
+            return None
+        loads = [
+            node for node in ast.walk(tree)
+            if isinstance(node, ast.Name) and node.id == owner.name
+            and isinstance(node.ctx, ast.Load)
+        ]
+        call_funcs = {id(call.func) for call in call_sites}
+        if len(loads) != len(call_sites) or any(id(node) not in call_funcs for node in loads):
+            return None
+        parameter_names = [
+            argument.arg
+            for argument in [*owner.args.args, *owner.args.posonlyargs, *owner.args.kwonlyargs]
+        ]
+        position = parameter_names.index(expression.id)
+        evidences: list[str] = []
+        for call in call_sites:
+            if call.keywords and any(keyword.arg is None for keyword in call.keywords):
+                return None
+            keyword = next(
+                (item for item in call.keywords if item.arg == expression.id), None,
+            )
+            if keyword is not None:
+                argument = keyword.value
+            elif position < len(call.args):
+                argument = call.args[position]
+            else:
+                return None
+            caller_owner = _enclosing_function(parents, call)
+            proof = _numeric_argument_proof(
+                tree, argument, caller_owner,
+                functions=functions, consts=consts, inventory=inventory,
+                bootstrap_ids=bootstrap_ids, project_root=project_root,
+                parents=parents, depth=depth + 1, seen=seen + (owner.name,),
+                strict_local=False,
+            )
+            if proof is None:
+                return None
+            evidences.append(f"{call.lineno}:{ast.unparse(argument)} <- {proof}")
+        return f"{owner.name}.{expression.id} all_call_sites[" + "; ".join(evidences) + "]"
+    events = inventory.bindings(expression.id, owner=owner, value_only=True)
+    if len(events) != 1:
+        return None
+    event = events[0]
+    if (
+        event.kind not in {"assign", "ann_assign"}
+        or event.conditional
+        or event.unproven
+        or event.escape
+    ):
+        return None
+    if _named_mutations(inventory, expression.id):
+        return None
+    if inventory.ambiguity(expression.id, owner=owner):
+        return None
+    node = event.node
+    if isinstance(node, ast.Assign):
+        if (
+            len(node.targets) != 1
+            or not isinstance(node.targets[0], ast.Name)
+            or node.targets[0].id != expression.id
+            or node.value is None
+        ):
+            return None
+        value = node.value
+    elif isinstance(node, ast.AnnAssign):
+        if (
+            not isinstance(node.target, ast.Name)
+            or node.target.id != expression.id
+            or node.value is None
+        ):
+            return None
+        value = node.value
+    else:
+        return None
+    if strict_local and not (
+            isinstance(value, ast.Call)
+            and isinstance(value.func, ast.Name)
+            and len(functions.get(value.func.id, [])) == 1
+            and not value.keywords
+            and len(value.args) == 1
+            and isinstance(value.args[0], ast.Name)
+            and value.args[0].id in owner_parameters
+        ):
+        return None
+    proof = _numeric_argument_proof(
+        tree, value, owner,
+        functions=functions, consts=consts, inventory=inventory,
+        bootstrap_ids=bootstrap_ids, project_root=project_root,
+        parents=parents, depth=depth + 1, seen=seen,
+        strict_local=strict_local,
+    )
+    if proof is None:
+        return None
+    return f"{expression.id}<-line{node.lineno}:{proof}"
+
+
+
+def _local_update_contract_overlay(
+    tree: ast.Module,
+    arg_call: ast.Call,
+    builder_def: ast.FunctionDef,
+    owner: ast.FunctionDef | ast.AsyncFunctionDef,
+    builder: str,
+    *,
+    module: str,
+    consts: dict[str, object],
+    functions: dict[str, list[ast.FunctionDef]],
+    parents: dict[int, ast.AST],
+    project_root: Path,
+) -> _ProofOverlay | None:
+    """Main-local contract for the history UPDATE builder call site.
+
+    Requires, all structural: exact one-statement UPDATE shape on a covered
+    table with bounded non-null/non-zero AND predicates and the only dynamic
+    slot inside a quoted IN list; every local call site passes an argument that
+    comes solely from the strict 6-digit normalizer; the original validator
+    and default registry are proven without inventing values.
+    """
+    if builder_def.decorator_list or builder_def.args.vararg or builder_def.args.kwarg:
+        return None
+    params = [argument.arg for argument in builder_def.args.args]
+    if (
+        len(params) != 1
+        or builder_def.args.defaults
+        or builder_def.args.posonlyargs
+        or builder_def.args.kwonlyargs
+    ):
+        return None
+    if not _builder_identity_clean(tree, builder, functions):
+        return None
+    codes_name = params[0]
+    body = [
+        statement for statement in builder_def.body
+        if not (
+            isinstance(statement, ast.Expr)
+            and isinstance(statement.value, ast.Constant)
+            and isinstance(statement.value.value, str)
+        )
+    ]
+    if len(body) != 2:
+        return None
+    assignment, returned = body
+    if not (
+        isinstance(assignment, ast.Assign)
+        and len(assignment.targets) == 1
+        and isinstance(assignment.targets[0], ast.Name)
+        and isinstance(returned, ast.Return)
+        and returned.value is not None
+    ):
+        return None
+    join_var = assignment.targets[0].id
+    inventory = _sql_ast_bindings.BindingInventory(tree)
+    if not _verify_quoted_join(assignment.value, codes_name, join_var, inventory, builder_def):
+        return None
+    evaluator = _sql_literal_ast._LiteralEvaluator(tree)
+    rendered = _sql_literal_ast._render_symbolic_sql(evaluator, returned.value, frozenset())
+    if not isinstance(rendered, str) or rendered.count("?") != 1:
+        return None
+    if not re.search(r"\bIN\s*\(\s*\?\s*\)", rendered, re.IGNORECASE):
+        return None
+    parsed = _sql_literal_ast._parse_update_base_sql(rendered)
+    if parsed is None or parsed.schema != "main" or parsed.table not in COVERED_TABLES:
+        return None
+    operations = _dangerous_operations(rendered)
+    if len(operations) != 1:
+        return None
+    table_op, schema_op, has_where_op, operation = operations[0]
+    if (
+        operation != "update"
+        or table_op != parsed.table
+        or schema_op not in {"", "main"}
+        or not has_where_op
+    ):
+        return None
+    upper = rendered.upper()
+    where_at = upper.find("WHERE")
+    if where_at < 0:
+        return None
+    where = rendered[where_at:]
+    set_match = re.search(r"\bSET\s+([A-Za-z_]\w*)\s*=\s*NULL\b", rendered, re.IGNORECASE | re.DOTALL)
+    if set_match is None:
+        return None
+    column = set_match.group(1)
+    if parsed.table != "balance_sheet" or column != "contract_liabilities":
+        return None
+    set_clause = rendered[set_match.start(1): where_at]
+    if not re.fullmatch(rf"{re.escape(column)}\s*=\s*NULL\s*", set_clause, re.IGNORECASE | re.DOTALL):
+        return None
+    if re.search(r"\bOR\b", where, re.IGNORECASE):
+        return None
+    if not re.search(rf"\b{re.escape(column)}\s+IS\s+NOT\s+NULL\b", where, re.IGNORECASE):
+        return None
+    if not re.search(rf"\b{re.escape(column)}\s*(?:<>|!=)\s*0\b", where, re.IGNORECASE):
+        return None
+    bootstrap_ids = _canonical_bootstrap_ids(tree)
+    call_sites = [
+        node for node in ast.walk(tree)
+        if isinstance(node, ast.Call)
+        and isinstance(node.func, ast.Name)
+        and node.func.id == builder
+    ]
+    if arg_call not in call_sites:
+        return None
+    site_evidence: list[str] = []
+    for call in call_sites:
+        if len(call.args) != 1 or call.keywords:
+            return None
+        call_owner = _enclosing_function(parents, call)
+        if call_owner is None:
+            return None
+        call_owner_parameters = {
+            argument.arg
+            for argument in [
+                *call_owner.args.args, *call_owner.args.posonlyargs,
+                *call_owner.args.kwonlyargs,
+            ]
+        }
+        strict_local = not (
+            isinstance(call.args[0], ast.Name)
+            and call.args[0].id in call_owner_parameters
+        )
+        proof = _numeric_argument_proof(
+            tree, call.args[0], call_owner,
+            functions=functions, consts=consts, inventory=inventory,
+            bootstrap_ids=bootstrap_ids, project_root=project_root,
+            parents=parents, strict_local=strict_local,
+        )
+        if proof is None:
+            return None
+        site_evidence.append(f"line{call.lineno}:{proof}")
+    evidence = (
+        f"main_local_update_contract: builder={module}::{builder} "
+        f"literal_shape=[{rendered.strip()}] target={parsed.schema}.{parsed.table} "
+        f"set_column={column} where=IN(?) AND {column} IS NOT NULL AND {column} <> 0 "
+        f"no_OR=True placeholder_count=1; runtime_validated_numeric: "
+        f"all_call_sites_validated=[" + "; ".join(site_evidence) + "]; "
+        "sourced_caller=local builder call only; dominating_gate=required "
+        "(guard analyzer must still prove dominance; otherwise violation)"
+    )
+    return _ProofOverlay(
+        covered=True, table=parsed.table, op="update", has_where=True,
+        sql=rendered.strip(), proof="validated_literal_update",
+        evidence=evidence, proof_status="proven",
+        proof_owners=f"{module}::{builder}",
+        coverage_kind="local_literal_update_contract",
+    )
+
+
+
+def _literal_builder_overlays(
+    tree: ast.Module, path: Path, root: Path,
+) -> dict[int, list[_ProofOverlay]]:
+    """Wire literal / validated-IN / main-local local-builder proof results."""
+    overlays: dict[int, list[_ProofOverlay]] = {}
+    functions = _top_functions(tree)
+    consts = _module_constants(tree)
+    parents = _parents(tree)
+    project_root = _proof_project_root(path, root)
+    module = _proof_module_name(path, project_root)
+    for call in ast.walk(tree):
+        if not (
+            isinstance(call, ast.Call)
+            and isinstance(call.func, ast.Attribute)
+            and call.func.attr in _SQL_SINK_METHODS
+        ):
+            continue
+        argument = _sql_argument_of_call(call)
+        if not (isinstance(argument, ast.Call) and isinstance(argument.func, ast.Name)):
+            continue
+        builder = argument.func.id
+        definitions = functions.get(builder, [])
+        if len(definitions) != 1 or not _builder_identity_clean(tree, builder, functions):
+            continue
+        owner = _enclosing_function(parents, call)
+        if owner is None:
+            continue
+        owner_params = {
+            item.arg
+            for item in [*owner.args.args, *owner.args.posonlyargs, *owner.args.kwonlyargs]
+        }
+        supplied = {
+            name: _sql_literal_ast.UnknownArgument(f"{module}::{owner.name}.{name}")
+            for name in sorted(
+                {
+                    node.id for node in ast.walk(argument)
+                    if isinstance(node, ast.Name) and node.id in owner_params
+                }
+            )
+        }
+        literal = _sql_literal_ast.evaluate_call_site_sql(
+            tree, argument, owner, supplied or None,
+        )
+        if isinstance(literal, _sql_literal_ast.ProvenSql):
+            operations = [
+                operation
+                for candidate in literal.candidates
+                for operation in _dangerous_operations(candidate)
+            ]
+            if operations:
+                continue
+            targets: list[str] = []
+            valid = True
+            parsed_inserts: list[_sql_literal_ast.InsertTarget] = []
+            for candidate in literal.candidates:
+                parsed_insert = _sql_literal_ast.parse_insert_target(candidate)
+                if not isinstance(parsed_insert, _sql_literal_ast.InsertTarget):
+                    valid = False
+                    break
+                if parsed_insert.table not in COVERED_TABLES or parsed_insert.schema not in {None, "main"}:
+                    valid = False
+                    break
+                targets.append(parsed_insert.table)
+                parsed_inserts.append(parsed_insert)
+            if valid and targets and len(set(targets)) == 1:
+                table = targets[0]
+                conflicts = sorted({str(item.conflict_action) for item in parsed_inserts})
+                overlay = _ProofOverlay(
+                    covered=True, table=table, op="insert", has_where=False,
+                    sql=f"INSERT target {table} (ON CONFLICT {','.join(conflicts)})",
+                    proof="literal_sql_builder",
+                    evidence=(
+                        f"literal_sql: builder={module}::{builder} owner={module}::{owner.name} "
+                        f"candidates={len(literal.candidates)} conditions={literal.conditions} "
+                        f"insert_target={table} conflict={conflicts} "
+                        "dangerous_statement_ops=0"
+                    ),
+                    proof_status="proven", proof_owners=f"{module}::{builder}",
+                    coverage_kind="literal_insert_sql",
+                )
+                overlays.setdefault(id(call), []).append(overlay)
+                continue
+        validated = _sql_literal_ast.prove_stock_code_in_list(tree, builder)
+        bootstrap_stripped = False
+        if not isinstance(validated, _sql_literal_ast.StockCodeInListProof):
+            slice_tree = _literal_slice_tree(tree)
+            if slice_tree is not None:
+                candidate = _sql_literal_ast.prove_stock_code_in_list(slice_tree, builder)
+                if isinstance(candidate, _sql_literal_ast.StockCodeInListProof):
+                    inventory = _sql_ast_bindings.BindingInventory(tree)
+                    validator_defs = functions.get(candidate.validator, [])
+                    validator_scope = (
+                        inventory.scope_id_of(validator_defs[0])
+                        if len(validator_defs) == 1 else None
+                    )
+                    builder_scope = inventory.scope_id_of(definitions[0])
+                    scopes = {"<module>"}
+                    if validator_scope:
+                        scopes.add(validator_scope)
+                    if builder_scope:
+                        scopes.add(builder_scope)
+                    problem = _guard_namespace_problem(
+                        inventory, scopes, _canonical_bootstrap_ids(tree),
+                        {"str", "len", builder, candidate.validator},
+                    )
+                    if problem is None:
+                        validated = candidate
+                        bootstrap_stripped = True
+        if isinstance(validated, _sql_literal_ast.StockCodeInListProof):
+            if (
+                validated.target_table not in COVERED_TABLES
+                or validated.target_schema not in {"main", None}
+            ):
+                continue
+            base_sql = consts.get(validated.base_constant) if validated.base_constant else None
+            base_ops = _dangerous_operations(base_sql) if isinstance(base_sql, str) else []
+            if isinstance(base_sql, str) and (not base_ops or any(
+                op[0] != validated.target_table or op[3] != "update" or not op[2]
+                for op in base_ops
+            )):
+                continue
+            overlay = _ProofOverlay(
+                covered=True, table=validated.target_table, op="update", has_where=True,
+                sql=(
+                    f"UPDATE {validated.target_schema + '.' if validated.target_schema else ''}"
+                    f"{validated.target_table} base={validated.base_constant} "
+                    f"narrowing=AND {validated.column} IN (validated 6-digit codes)"
+                ),
+                proof="validated_in_list_update",
+                evidence=(
+                    f"validated_literal_update: prove_stock_code_in_list({builder}) "
+                    f"validator={validated.validator} parameter={validated.parameter} "
+                    f"column={validated.column} separator={validated.separator!r} "
+                    f"element={validated.element_template} narrowing={validated.narrowing} "
+                    f"base_constant={validated.base_constant} "
+                    f"target={validated.target_schema}.{validated.target_table}; "
+                    f"canonical_bootstrap_stripped={bootstrap_stripped} "
+                    "(original module namespace guard clean, only exact PROJECT_ROOT "
+                    "sys.path bootstrap classified); "
+                    f"proof=['" + " | ".join(validated.evidence) + "']"
+                ),
+                proof_status="proven", proof_owners=f"{module}::{builder}",
+                coverage_kind="validated_literal_update",
+            )
+            overlays.setdefault(id(call), []).append(overlay)
+            continue
+        contract = _local_update_contract_overlay(
+            tree, argument, definitions[0], owner, builder,
+            module=module, consts=consts, functions=functions, parents=parents,
+            project_root=project_root,
+        )
+        if contract is not None:
+            overlays.setdefault(id(call), []).append(contract)
+    return overlays
+
+
+
+def _fresh_external_fixture_target_overlays(
+    tree: ast.Module, path: Path, root: Path,
+) -> dict[int, list[_ProofOverlay]]:
+    """Prove writes go only to fresh non-formal fixture target copies."""
+    overlays: dict[int, list[_ProofOverlay]] = {}
+    inventory = _sql_ast_bindings.BindingInventory(tree)
+    parents = _parents(tree)
+    project_root = _proof_project_root(path, root)
+    module = _proof_module_name(path, project_root)
+    for function in (node for node in ast.walk(tree) if isinstance(node, ast.FunctionDef)):
+        scope = inventory.scope_id_of(function)
+        if scope is None:
+            continue
+        parameters = [argument.arg for argument in function.args.args]
+        if (
+            len(parameters) != 2 or function.args.vararg or function.args.kwarg
+            or function.args.kwonlyargs or function.decorator_list
+        ):
+            continue
+        resolved: dict[str, ast.Assign] = {}
+        for statement in function.body:
+            if (
+                isinstance(statement, ast.Assign)
+                and len(statement.targets) == 1
+                and isinstance(statement.targets[0], ast.Name)
+                and isinstance(statement.value, ast.Call)
+                and isinstance(statement.value.func, ast.Attribute)
+                and statement.value.func.attr == "resolve"
+                and isinstance(statement.value.func.value, ast.Name)
+                and statement.value.func.value.id == statement.targets[0].id
+                and statement.targets[0].id in parameters
+                and not statement.value.args and not statement.value.keywords
+            ):
+                resolved[statement.targets[0].id] = statement
+        if len(resolved) != 2:
+            continue
+        param_ok = True
+        for name in resolved:
+            events = inventory.bindings(name, owner=scope)
+            if (
+                len(events) != 2
+                or sum(1 for event in events if event.kind == "assign") != 1
+                or any(event.conditional or event.unproven or event.escape for event in events)
+                or _named_mutations(inventory, name)
+            ):
+                param_ok = False
+                break
+            if any(
+                isinstance(node, (ast.Assign, ast.AnnAssign, ast.AugAssign))
+                and node is not resolved[name]
+                and any(
+                    isinstance(part, ast.Name) and part.id == name
+                    and isinstance(part.ctx, ast.Store)
+                    for target in (
+                        node.targets if isinstance(node, ast.Assign) else [node.target]
+                    )
+                    for part in ast.walk(target)
+                )
+                for node in ast.walk(function)
+            ):
+                param_ok = False
+                break
+        if not param_ok:
+            continue
+        target_name = None
+        exists_guard = None
+        separate_guard = None
+        for name in resolved:
+            for statement in function.body:
+                if not isinstance(statement, ast.If) or statement.orelse:
+                    continue
+                test = statement.test
+                if (
+                    isinstance(test, ast.Call)
+                    and isinstance(test.func, ast.Attribute)
+                    and test.func.attr == "exists"
+                    and isinstance(test.func.value, ast.Name)
+                    and test.func.value.id == name
+                    and not test.args and not test.keywords
+                    and any(isinstance(item, ast.Raise) for item in statement.body)
+                ):
+                    target_name = name
+                    exists_guard = statement
+                if (
+                    isinstance(test, ast.BoolOp) and isinstance(test.op, ast.Or)
+                    and len(test.values) == 2
+                    and any(isinstance(item, ast.Raise) for item in statement.body)
+                ):
+                    separate_guard = statement
+        if target_name is None or exists_guard is None or separate_guard is None:
+            continue
+        others = [name for name in resolved if name != target_name]
+        if len(others) != 1:
+            continue
+        source_name = others[0]
+        eq_ok = False
+        parents_ok = False
+        for value in separate_guard.test.values:
+            if not (isinstance(value, ast.Compare) and len(value.ops) == 1):
+                continue
+            left = value.left
+            right = value.comparators[0]
+            if (
+                isinstance(value.ops[0], ast.Eq)
+                and isinstance(left, ast.Name) and isinstance(right, ast.Name)
+                and {left.id, right.id} == {target_name, source_name}
+            ):
+                eq_ok = True
+            if (
+                isinstance(value.ops[0], ast.In)
+                and isinstance(left, ast.Name) and left.id == source_name
+                and isinstance(right, ast.Attribute) and right.attr == "parents"
+                and isinstance(right.value, ast.Name) and right.value.id == target_name
+            ):
+                parents_ok = True
+        if not (eq_ok and parents_ok):
+            continue
+        guard_lines = [exists_guard.lineno, separate_guard.lineno]
+        resolve_lines = [resolved[target_name].lineno, resolved[source_name].lineno]
+        if min(guard_lines) <= max(resolve_lines):
+            continue
+        target_files: set[str] = set()
+        for statement in function.body:
+            if (
+                isinstance(statement, ast.Assign)
+                and len(statement.targets) == 1
+                and isinstance(statement.targets[0], ast.Name)
+                and isinstance(statement.value, ast.BinOp)
+                and isinstance(statement.value.op, ast.Div)
+                and isinstance(statement.value.left, ast.Name)
+                and statement.value.left.id == target_name
+                and isinstance(statement.value.right, ast.Constant)
+                and isinstance(statement.value.right.value, str)
+                and statement.lineno > max(guard_lines)
+            ):
+                target_files.add(statement.targets[0].id)
+        if not target_files:
+            continue
+        sink_calls: list[tuple[ast.Call, ast.With | None]] = []
+        for node in ast.walk(function):
+            if not (
+                isinstance(node, ast.Call)
+                and isinstance(node.func, ast.Attribute)
+                and node.func.attr in _SQL_SINK_METHODS
+            ):
+                continue
+            current: ast.AST | None = node
+            enclosing: ast.With | None = None
+            while current is not None:
+                current = parents.get(id(current))
+                if isinstance(current, (ast.FunctionDef, ast.AsyncFunctionDef)) and current is not function:
+                    break
+                if isinstance(current, ast.With) and any(
+                        isinstance(item.context_expr, ast.Call)
+                        and isinstance(item.context_expr.func, ast.Attribute)
+                        and item.context_expr.func.attr == "connect"
+                        and isinstance(item.context_expr.func.value, ast.Name)
+                        and item.context_expr.func.value.id in {"duckdb", "sqlite3"}
+                        for item in current.items
+                ):
+                    enclosing = current
+                    break
+            sink_calls.append((node, enclosing))
+        if not sink_calls:
+            continue
+        valid = True
+        for sink_call, enclosing in sink_calls:
+            if enclosing is None:
+                valid = False
+                break
+            connect_call = next(
+                (
+                    item.context_expr for item in enclosing.items
+                    if isinstance(item.context_expr, ast.Call)
+                    and isinstance(item.context_expr.func, ast.Attribute)
+                    and item.context_expr.func.attr == "connect"
+                ),
+                None,
+            )
+            if connect_call is None:
+                valid = False
+                break
+            path_expression = connect_call.args[0] if len(connect_call.args) == 1 else None
+            if path_expression is None or _path_key(path_expression, {}) not in target_files:
+                valid = False
+                break
+            receiver = sink_call.func.value
+            if not (
+                isinstance(receiver, ast.Name)
+                and any(
+                    isinstance(item.optional_vars, ast.Name)
+                    and item.optional_vars.id == receiver.id
+                    for item in enclosing.items
+                )
+            ):
+                valid = False
+                break
+        if not valid:
+            continue
+        evidence = (
+            f"fresh_external_fixture_target: {module}::{function.name} "
+            f"target={target_name} refused when equal to/in source root={source_name} "
+            "and target.exists() refusal raises before writes; "
+            f"fresh target files={sorted(target_files)} under target root; "
+            "every SQL sink in the function uses only connections opened from those "
+            "target files; source is attached READ_ONLY"
+        )
+        for sink_call, _enclosing in sink_calls:
+            argument = _sql_argument_of_call(sink_call)
+            if not (isinstance(argument, ast.Constant) and isinstance(argument.value, str)):
+                continue
+            for table, _schema, has_where, operation in _dangerous_operations(argument.value):
+                if table not in COVERED_TABLES:
+                    continue
+                overlays.setdefault(id(sink_call), []).append(
+                    _ProofOverlay(
+                        covered=True, table=table, op=operation, has_where=has_where,
+                        sql=argument.value, proof="fresh_external_fixture_target",
+                        evidence=evidence, proof_status="proven",
+                        proof_owners=f"{module}::{function.name}",
+                        coverage_kind="fresh_external_fixture_target",
+                    )
+                )
+    return overlays
+
+
+def _collect_proof_overlays(
+    tree: ast.Module, path: Path, root: Path,
+) -> dict[int, list[_ProofOverlay]]:
+    overlays: dict[int, list[_ProofOverlay]] = {}
+    for mapping in (
+        _receiver_proof_overlays(tree, path, root),
+        _fresh_schema_overlays(tree, path, root),
+        _cold_ddl_overlays(tree, path),
+        _fresh_external_fixture_target_overlays(tree, path, root),
+        _literal_builder_overlays(tree, path, root),
+    ):
+        for key, items in mapping.items():
+            overlays.setdefault(key, []).extend(items)
+    return overlays
 
 
 def _relative_key(path: Path, root: Path) -> str:
@@ -149,106 +6005,1554 @@ def _relative_key(path: Path, root: Path) -> str:
 
 
 def scan_script(path: Path, *, root: Path) -> list[DeleteFinding]:
-    """Return every main-table DELETE found in one script (may be empty)."""
     try:
         source = path.read_text(encoding="utf-8")
         tree = ast.parse(source, filename=str(path))
     except (OSError, SyntaxError) as error:
         raise ValueError(f"cannot parse {path}: {error}") from error
-
-    visitor = _DeleteCallVisitor()
+    aliases = _aliases(tree)
+    consts = _module_constants(tree)
+    guard_helpers = _guard_helper_functions(tree, consts)
+    none_rejecting = _none_rejecting_functions(tree)
+    imported_guards = _imported_guard_functions(tree)
+    quoted_helpers = _quoted_identifier_helpers(tree)
+    dispatch_targets = _dispatch_targets(tree)
+    connectors = _connector_summaries(tree, aliases)
+    fresh_connections = _fresh_destinations(tree, connectors, aliases)
+    visitor = _DeleteCallVisitor(aliases, consts, quoted_helpers, dispatch_targets)
+    provenance = _LiteralSqlProvenance(tree, consts, aliases)
+    visitor.literal_provenance = provenance
+    visitor.readonly_sql_parameters = provenance.readonly_parameters()
+    visitor.readonly_connections = _ReadOnlyConnections(tree, aliases)
+    visitor.tree = tree
     visitor.visit(tree)
+    overlays = _collect_proof_overlays(tree, path, root)
+    cli_audit = _analyze_cli(tree, aliases)
+    lock_analysis = _WriterLockAnalysis(tree, aliases)
+    guard_maps: dict[int, _GuardFacts] = {}
+
+    def guards_for(function: ast.FunctionDef | ast.AsyncFunctionDef | None) -> _GuardFacts:
+        if function is None:
+            return _EMPTY_GUARD_FACTS
+        return guard_maps.setdefault(
+            id(function), _guard_map(
+                function, aliases, consts, guard_helpers, none_rejecting,
+                cli_audit.parser_flags.get(function.name, {}),
+                imported_guards, lock_analysis.with_locks, cli_audit.helper_flags,
+                lock_analysis.lock_items,
+            )
+        )
+
+    direct: list[
+        tuple[ast.Call, ast.FunctionDef | None, str, bool, str, str, str, str]
+    ] = []
+    for call, function, sql_values in visitor.calls:
+        readonly_kind = visitor.readonly_execute_calls.get(id(call), "")
+        if id(call) in visitor._unknown_sql:
+            direct.append((call, function, "?", False, "delete", "<dynamic>", "", readonly_kind))
+            continue
+        if readonly_kind and sql_values == ["?"]:
+            # Keep the engine-enforced capability visible instead of silently
+            # dropping an unknown statement.
+            direct.append((call, function, "?", False, "delete", "<dynamic>", "", readonly_kind))
+            continue
+        for sql in sql_values:
+            for table, schema, has_where, operation in _dangerous_operations(sql):
+                effective_readonly = readonly_kind
+                if effective_readonly.startswith("sqlite") and not (
+                    schema in {"", "main"} and table != "<dynamic>"
+                ):
+                    # SQLite mode=ro protects one database file; a non-primary
+                    # schema (or an unproven target) is not covered by it.
+                    effective_readonly = ""
+                direct.append(
+                    (call, function, sql, has_where, operation, table, schema, effective_readonly)
+                )
+
+    public_functions = {node.name for node in tree.body if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef))}
+    unsafe: set[str] = set()
+    for call, function, _sql, _where, _op, table, _schema, readonly_kind in direct:
+        if function is None or guards_for(function).get(id(call), False):
+            continue
+        if readonly_kind:
+            continue
+        call_overlays = [item for item in overlays.get(id(call), []) if item.covered]
+        if call_overlays and all(item.proof in _SAFE_PROOFS for item in call_overlays):
+            continue
+        if table.startswith(_DERIVED_PREFIX) and operation == "drop" and _module_registry_authorized(tree, aliases):
+            continue
+        receiver = call.func.value.id if isinstance(call.func, ast.Attribute) and isinstance(call.func.value, ast.Name) else ""
+        if f"{function.name}.{receiver}" in fresh_connections and (
+            table != "raw_response_archive_partitions" or id(call) in visitor.archive_sources
+        ):
+                continue
+        unsafe.add(function.name)
+
+    call_records: list[tuple[str, str, bool]] = []
+    call_facts_records: list[tuple[ast.Call, str, str, frozenset[str], bool]] = []
+    for call, caller, callee in visitor.all_calls:
+        caller_function = visitor.functions.get(caller) if caller != "<module>" else None
+        facts = guards_for(caller_function) if caller_function is not None else _EMPTY_GUARD_FACTS
+        guarded = facts.call_guards.get(id(call), False)
+        call_records.append((caller, callee.rsplit(".", 1)[-1], guarded))
+        call_facts_records.append((
+            call, caller, callee.rsplit(".", 1)[-1],
+            facts.call_kinds.get(id(call), frozenset()),
+            facts.call_lock.get(id(call), False),
+        ))
+
+    changed = True
+    while changed:
+        changed = False
+        for caller, callee, guarded in call_records:
+            if not guarded and callee in unsafe and caller in public_functions and caller not in unsafe:
+                unsafe.add(caller)
+                changed = True
+
+    # A subscript dispatch such as ``importers[table](...)`` can reach any
+    # module-local command; propagate the caller's dominating facts to every
+    # public function so guard coverage is not lost at the dynamic edge.
+    for call, caller, _callee in visitor.all_calls:
+        if not isinstance(call.func, ast.Subscript) or caller == "<module>":
+            continue
+        caller_function = visitor.functions.get(caller)
+        facts = guards_for(caller_function) if caller_function is not None else _EMPTY_GUARD_FACTS
+        kinds = facts.call_kinds.get(id(call), frozenset())
+        lock = facts.call_lock.get(id(call), False)
+        for function_name in public_functions:
+            call_facts_records.append((call, caller, function_name, kinds, lock))
+
+    caller_kinds: dict[str, frozenset[str]] = {}
+    caller_locks: dict[str, bool] = {}
+    for _ in range(12):
+        changed = False
+        for function_name in public_functions:
+            sites = [
+                (caller, kinds, lock)
+                for _call, caller, callee, kinds, lock in call_facts_records
+                if callee == function_name and caller != "<module>"
+            ]
+            if not sites:
+                continue
+            common_kinds: frozenset[str] | None = None
+            common_lock = True
+            for caller, kinds, lock in sites:
+                effective_kinds = kinds | caller_kinds.get(caller, frozenset())
+                effective_lock = lock or caller_locks.get(caller, False)
+                common_kinds = effective_kinds if common_kinds is None else (common_kinds & effective_kinds)
+                common_lock = common_lock and effective_lock
+            new_kinds = common_kinds or frozenset()
+            if caller_kinds.get(function_name) != new_kinds:
+                caller_kinds[function_name] = new_kinds
+                changed = True
+            if caller_locks.get(function_name) != common_lock:
+                caller_locks[function_name] = common_lock
+                changed = True
+        if not changed:
+            break
+
+    top_functions = {
+        node.name: node for node in tree.body
+        if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef))
+    }
+    confirm_used = bool(imported_guards)
+
+    def _contains_yes_negation(node: ast.AST) -> bool:
+        if isinstance(node, ast.UnaryOp) and isinstance(node.op, ast.Not):
+            operand = node.operand
+            if isinstance(operand, ast.Name) and operand.id == "yes":
+                return True
+            if isinstance(operand, ast.Attribute) and operand.attr == "yes":
+                return True
+        return any(_contains_yes_negation(child) for child in ast.iter_child_nodes(node))
+
+    has_yes_guard_syntax = any(
+        isinstance(node, ast.If) and _contains_yes_negation(node.test)
+        for node in ast.walk(tree)
+    )
+
+    def _protected_lock_problems() -> list[str]:
+        problems: list[str] = []
+        # The optional/conditional lock owner (history/liability) keeps its
+        # pre-lock backup as an accepted design: the caller path for the
+        # writer lock is proven, and the database write itself is under it.
+        # A direct exclusive_update owner (rebuild/repair/revert) has no such
+        # exception: moving init/backup/transaction outside the lock is a gap.
+        conditional_owners = set(lock_analysis.cond_locks)
+        for call, function_name, label in lock_analysis.protected_calls():
+            if label == "backup" and function_name in conditional_owners:
+                continue
+            function = top_functions.get(function_name)
+            facts = guards_for(function) if function is not None else _EMPTY_GUARD_FACTS
+            internal_lock = facts.call_lock.get(id(call), False)
+            if not (internal_lock or caller_locks.get(function_name, False)):
+                problems.append(
+                    f"{label}@line {call.lineno} in {function_name or '<module>'} is not dominated by writer lock"
+                )
+        return problems
+
+    coverage_problems = _protected_lock_problems() if cli_audit.has_cli else []
+
+    def _contract_problem(proof: str, kinds: frozenset[str], has_lock: bool, requires_lock: bool) -> str:
+        if not requires_lock:
+            return ""
+        problems: list[str] = []
+        problems.extend(cli_audit.problems)
+        problems.extend(lock_analysis.problems)
+        if confirm_used and "yes" not in cli_audit.declared_fields:
+            problems.append("missing --yes write switch (canonical confirm_destructive requires it)")
+        if (
+            "yes" in cli_audit.write_fields and "yes" not in kinds
+            and not (
+                confirm_used and "dry_run" in cli_audit.declared_fields
+                and not has_yes_guard_syntax
+            )
+        ):
+            problems.append("missing dominating --yes/dry-run gate")
+        if "execute" in cli_audit.write_fields and "execute" not in kinds:
+            problems.append("missing dominating --execute gate")
+        if cli_audit.confirm_flag and "confirmation" not in kinds:
+            problems.append("missing dominating explicit confirmation token gate")
+        if confirm_used and "confirm_destructive" not in kinds:
+            problems.append("missing dominating canonical confirm_destructive gate")
+        if (
+            not cli_audit.write_fields and not cli_audit.confirm_flag
+            and "dry_run" not in cli_audit.declared_fields
+            and not (kinds & {"yes", "execute", "dry_run"})
+        ):
+            problems.append("missing explicit dry-run/write confirmation gate")
+        if not has_lock:
+            problems.append("missing writer lock: no dominating canonical exclusive_update with validated DB path")
+        problems.extend(coverage_problems)
+        return "; ".join(dict.fromkeys(item for item in problems if item))
+
+    def _effective_facts(call: ast.Call, function: ast.FunctionDef | None) -> tuple[
+        str, bool, bool, frozenset[str], bool, bool, bool, bool, bool
+    ]:
+        function_name = function.name if function is not None else "<module>"
+        facts = guards_for(function) if function is not None else _EMPTY_GUARD_FACTS
+        internal_kinds = facts.call_kinds.get(id(call), frozenset())
+        internal_lock = facts.call_lock.get(id(call), False)
+        kinds = internal_kinds | caller_kinds.get(function_name, frozenset())
+        has_lock = internal_lock or caller_locks.get(function_name, False)
+        has_confirm = bool(kinds)
+        # ``has_guard`` keeps its historical confirmation meaning; the writer
+        # lock is a separate fact (``has_lock``) so deleting a confirmation
+        # gate is visible even when the lock remains in place.
+        has_guard = has_confirm
+        internal_guard = bool(internal_kinds)
+        return (
+            function_name, internal_kinds, internal_lock, kinds,
+            has_confirm, has_lock, has_guard, internal_guard, internal_lock,
+        )
+
+    def _lock_evidence(function_name: str, internal_lock: bool) -> str:
+        if not internal_lock:
+            return "lock:all_call_sites"
+        matching = [
+            site for site in lock_analysis.lock_sites
+            if site.startswith(function_name + ":")
+        ]
+        return "lock:dominates" + (f":{matching[0]}" if matching else "")
 
     findings: list[DeleteFinding] = []
-    for call, function, sql in visitor.calls:
-        matches = list(_DELETE_RE.finditer(sql))
-        if not matches:
-            continue
-        if function is not None:
-            function_source = ast.get_source_segment(source, function) or ""
-            function_name = function.name
-        else:
-            function_source = source
-            function_name = "<module>"
-        has_where = _WHERE_RE.search(function_source) is not None
-        has_guard = _GUARD_RE.search(function_source) is not None
-        for match in matches:
-            table = match.group(1).lower()
-            if table not in MAIN_TABLES:
-                continue
-            findings.append(
-                DeleteFinding(
-                    path=path,
-                    line=call.lineno,
-                    table=table,
-                    function=function_name,
-                    sql=sql.strip(),
-                    has_where=has_where,
-                    has_guard=has_guard,
+    for call, function, sql, has_where, operation, table, schema, readonly_kind in direct:
+        (
+            function_name, internal_kinds, internal_lock, kinds, has_confirm,
+            has_lock, has_guard, internal_guard, _,
+        ) = _effective_facts(call, function)
+        if readonly_kind:
+            has_guard = True
+        overlay_items = overlays.get(id(call), [])
+        covered_overlays = [item for item in overlay_items if item.covered]
+        if covered_overlays:
+            for overlay in covered_overlays:
+                finding_table = overlay.table or table
+                finding_op = overlay.op or operation
+                finding_where = has_where if overlay.has_where is None else overlay.has_where
+                finding_sql = overlay.sql or sql
+                evidence_parts: list[str] = []
+                if internal_guard:
+                    evidence_parts.append("guard:dominates")
+                elif has_guard:
+                    evidence_parts.append("guard:all_call_sites")
+                if has_lock:
+                    evidence_parts.append(_lock_evidence(function_name, internal_lock))
+                if kinds:
+                    evidence_parts.append("confirm=" + ",".join(sorted(kinds)))
+                if overlay.evidence:
+                    evidence_parts.append(overlay.evidence)
+                requires_lock = cli_audit.has_cli and overlay.proof not in _LOCK_EXEMPT_PROOFS
+                contract = _contract_problem(overlay.proof, kinds, has_lock, requires_lock)
+                findings.append(DeleteFinding(
+                    path=path, line=call.lineno, table=finding_table,
+                    function=function_name, sql=finding_sql.strip(),
+                    has_where=finding_where, has_guard=has_guard,
                     allowlisted=(
-                        f"{_relative_key(path, root)}:{table}"
+                        f"{_relative_key(path, root)}:{finding_table}"
                         in FULL_TABLE_RELOAD_ALLOWLIST
                     ),
+                    schema=schema, module_call=False, op=finding_op,
+                    proof=overlay.proof, evidence=";".join(evidence_parts),
+                    proof_status=overlay.proof_status,
+                    proof_owners=overlay.proof_owners,
+                    coverage_kind=overlay.coverage_kind,
+                    rejections=overlay.rejections,
+                    has_lock=has_lock,
+                    requires_lock=requires_lock,
+                    contract_problem=contract,
+                    lock_evidence=_lock_evidence(function_name, internal_lock) if has_lock else "",
+                ))
+            continue
+        rejected_overlays = [item for item in overlay_items if not item.covered]
+        proof = ""
+        evidence_parts = []
+        if readonly_kind:
+            proof = "readonly_connection"
+            has_guard = True
+            evidence_parts.append(f"readonly_connection:{readonly_kind}")
+        receiver = call.func.value.id if isinstance(call.func, ast.Attribute) and isinstance(call.func.value, ast.Name) else ""
+        if not readonly_kind and f"{function_name}.{receiver}" in fresh_connections and (
+            table != "raw_response_archive_partitions" or id(call) in visitor.archive_sources
+        ):
+                proof = "fresh_destination"
+                has_guard = True
+                evidence_parts.append(
+                    "fresh_destination:refused_existing_destination+connector_uses_dest+parameter_identity"
                 )
+        if table.startswith(_DERIVED_PREFIX) and not readonly_kind:
+            suffix = str(visitor.sql_identifier_proofs.get(id(call), {}).get("suffix", ""))
+            proof_info = visitor.sql_identifier_proofs.get(id(call), {})
+            registry = _module_registry_authorized(tree, aliases)
+            if operation != "drop":
+                has_guard = False
+            if proof_info and registry:
+                proof = "quoted_identifier+authorized_registry"
+                evidence_parts.append(
+                    f"identifier:{proof_info.get('helper')}:escaped; suffix:{suffix}; registry:{registry}; rejects None before DDL"
+                )
+            else:
+                has_guard = False
+                evidence_parts.append("identifier:unproven")
+            table = "<derived>"
+        if internal_guard:
+            evidence_parts.append("guard:dominates")
+        elif has_guard:
+            evidence_parts.append("guard:all_call_sites")
+        if has_lock:
+            evidence_parts.append(_lock_evidence(function_name, internal_lock))
+        if kinds:
+            evidence_parts.append("confirm=" + ",".join(sorted(kinds)))
+        if function is None:
+            evidence_parts.append("module-level")
+        for rejected in rejected_overlays:
+            if rejected.evidence:
+                evidence_parts.append(rejected.evidence)
+        requires_lock = cli_audit.has_cli and proof not in _LOCK_EXEMPT_PROOFS
+        contract = _contract_problem(proof, kinds, has_lock, requires_lock)
+        findings.append(DeleteFinding(
+            path=path, line=call.lineno, table=table, function=function_name,
+            sql=sql.strip(), has_where=has_where, has_guard=has_guard,
+            allowlisted=f"{_relative_key(path, root)}:{table}" in FULL_TABLE_RELOAD_ALLOWLIST,
+            schema=schema, module_call=function is None, op=operation, proof=proof,
+            evidence=";".join(evidence_parts),
+            proof_status=rejected_overlays[0].proof_status if rejected_overlays else "",
+            proof_owners=rejected_overlays[0].proof_owners if rejected_overlays else "",
+            coverage_kind=rejected_overlays[0].coverage_kind if rejected_overlays else "",
+            rejections=rejected_overlays[0].rejections if rejected_overlays else "",
+            has_lock=has_lock,
+            requires_lock=requires_lock,
+            contract_problem=contract,
+            lock_evidence=_lock_evidence(function_name, internal_lock) if has_lock else "",
+        ))
+
+    for call, function in visitor.sqlite_other_db_calls:
+        findings.append(DeleteFinding(
+            path=path, line=call.lineno, table="<dynamic>",
+            function=function.name if function is not None else "<module>",
+            sql=ast.unparse(call), has_where=False, has_guard=False,
+            allowlisted=False, module_call=False, op="attach",
+            evidence=(
+                "readonly_connection:sqlite mode=ro covers only the primary "
+                "database; ATTACH/DETACH targets another file or schema"
+            ),
+        ))
+
+    for call in visitor.module_calls:
+        names = {_call_name(call, aliases).rsplit(".", 1)[-1], *_callee_basenames(call, aliases)}
+        if _is_dangerous_factory(_call_name(call, aliases)) or names & unsafe:
+            findings.append(DeleteFinding(
+                path=path, line=call.lineno, table="<connection>", function="<module>",
+                sql=ast.unparse(call), has_where=False, has_guard=False,
+                allowlisted=False, module_call=True, op="call",
+                evidence="module-level destructive call",
+            ))
+    for call in visitor.entrypoint_calls:
+        callees = set(_callee_basenames(call, aliases))
+        has_guard = guards_for(visitor.entrypoint).get(id(call), False)
+        if (callees & unsafe) and not has_guard:
+            findings.append(DeleteFinding(
+                path=path, line=call.lineno, table="<entrypoint>", function="<entrypoint>",
+                sql=ast.unparse(call), has_where=False, has_guard=False,
+                allowlisted=False, module_call=True, op="call",
+                evidence=f"unguarded destructive dispatch: {sorted(callees & unsafe)}",
+            ))
+    return sorted(findings, key=lambda finding: (finding.line, finding.table, finding.sql))
+
+
+def _callee_basenames(call: ast.Call, aliases: dict[str, str]) -> set[str]:
+    name = _call_name(call, aliases)
+    if name.endswith(".func"):
+        return set()
+    return {name.rsplit(".", 1)[-1]}
+
+
+def _is_dangerous_factory(name: str) -> bool:
+    return name.rsplit(".", 1)[-1] in _DANGEROUS_FACTORY_NAMES
+
+
+def _manifest_key_source(node: ast.AST) -> bool:
+    if isinstance(node, ast.Subscript):
+        return isinstance(node.value, ast.Name) and isinstance(node.slice, ast.Constant) and node.slice.value == "tables"
+    if isinstance(node, ast.Call):
+        if isinstance(node.func, ast.Attribute) and node.func.attr == "keys":
+            return _manifest_key_source(node.func.value)
+        if len(node.args) == 1 and isinstance(node.func, ast.Name) and node.func.id == "set":
+            value = node.args[0]
+            if isinstance(value, ast.BoolOp) and isinstance(value.op, ast.Or):
+                value = value.values[0]
+            if isinstance(value, ast.Subscript):
+                return _manifest_key_source(value)
+            return (
+                isinstance(value, ast.Call) and isinstance(value.func, ast.Attribute)
+                and value.func.attr == "get" and value.args
+                and isinstance(value.args[0], ast.Constant) and value.args[0].value == "tables"
             )
-    return findings
+    return False
+
+
+def _scope_difference(node: ast.AST, left: str, right: str) -> bool:
+    if (
+        isinstance(node, ast.Call) and isinstance(node.func, ast.Name)
+        and node.func.id in {"sorted", "set", "tuple"} and len(node.args) == 1
+    ):
+        node = node.args[0]
+    def identity(part: ast.AST) -> str | None:
+        if isinstance(part, ast.Name):
+            return part.id
+        if (
+            isinstance(part, ast.Call) and isinstance(part.func, ast.Name)
+            and part.func.id == "set" and len(part.args) == 1
+            and isinstance(part.args[0], ast.Name)
+        ):
+            return part.args[0].id
+        return None
+    return (
+        isinstance(node, ast.BinOp) and isinstance(node.op, ast.Sub)
+        and identity(node.left) == left and identity(node.right) == right
+    )
+
+
+def _manifest_scope_helpers(tree: ast.Module) -> frozenset[str]:
+    helpers: set[str] = set()
+    for function in (node for node in tree.body if isinstance(node, ast.FunctionDef)):
+        values: dict[str, ast.expr] = {}
+        for statement in function.body:
+            if not isinstance(statement, (ast.Assign, ast.AnnAssign)):
+                continue
+            targets = statement.targets if isinstance(statement, ast.Assign) else [statement.target]
+            if len(targets) == 1 and isinstance(targets[0], ast.Name) and statement.value:
+                values[targets[0].id] = statement.value
+        if not values.get("present") or not _manifest_key_source(values["present"]):
+            continue
+        if not _scope_difference(values.get("missing"), "required", "present"):
+            continue
+        if not _scope_difference(values.get("extra"), "present", "allowed"):
+            continue
+        if any(
+            isinstance(node, ast.Return) and isinstance(node.value, ast.Tuple)
+            and {part.id for part in node.value.elts if isinstance(part, ast.Name)} == {"missing", "extra"}
+            for node in function.body
+        ):
+            helpers.add(function.name)
+    return frozenset(helpers)
+
+
+def _table_inventory(node: ast.AST, state: str) -> bool:
+    if isinstance(node, ast.Name):
+        return False
+    for _ in range(3):
+        if not (isinstance(node, ast.Call) and isinstance(node.func, ast.Name) and node.func.id in {"tuple", "sorted", "list"}):
+            break
+        if len(node.args) != 1:
+            return False
+        node = node.args[0]
+    if not isinstance(node, ast.GeneratorExp) or len(node.generators) != 1:
+        return False
+    source = node.generators[0].iter
+    selector = source.func if isinstance(source, ast.Call) else source
+    return (
+        isinstance(selector, ast.Attribute) and selector.attr == state
+        and not node.generators[0].ifs
+    )
+
+
+def _scope_authorizers(tree: ast.Module) -> dict[str, int]:
+    helpers = _manifest_scope_helpers(tree)
+    result: dict[str, int] = {}
+    for function in (node for node in tree.body if isinstance(node, ast.FunctionDef)):
+        values: dict[str, ast.expr] = {}
+        calls: list[ast.Call] = []
+        returns: list[ast.Return] = []
+        rejects_scope_error = False
+        for statement in function.body:
+            if isinstance(statement, (ast.Assign, ast.AnnAssign)):
+                targets = statement.targets if isinstance(statement, ast.Assign) else [statement.target]
+                if len(targets) == 1 and isinstance(targets[0], ast.Name) and statement.value:
+                    values[targets[0].id] = statement.value
+                if isinstance(statement.value, ast.Call):
+                    calls.append(statement.value)
+            if isinstance(statement, ast.If):
+                names = {child.id for child in ast.walk(statement.test) if isinstance(child, ast.Name)}
+                if names == {"missing", "extra"} and statement.body and isinstance(statement.body[-1], (ast.Raise, ast.Return)):
+                    rejects_scope_error = True
+            if isinstance(statement, ast.Return):
+                returns.append(statement)
+        if not returns or not isinstance(returns[-1].value, ast.Name):
+            continue
+        authorized = returns[-1].value.id
+        source = values.get(authorized)
+        if not source or not _table_inventory(source, "switched_tables") or not rejects_scope_error:
+            continue
+        for call in calls:
+            if isinstance(call.func, ast.Name) and call.func.id not in helpers or not call.args:
+                continue
+            if isinstance(call.args[0], ast.Name) and any(
+                keyword.arg == "required" and isinstance(keyword.value, ast.Name)
+                and values.get(keyword.value.id) is source
+                for keyword in call.keywords
+            ) and any(
+                keyword.arg == "allowed" and isinstance(keyword.value, ast.Name)
+                and _table_inventory(values.get(keyword.value.id), "tables")
+                for keyword in call.keywords
+            ):
+                result[function.name] = call.lineno
+                break
+    return result
+
+
+
+def _literal_none_registries(tree: ast.Module) -> dict[str, int]:
+    """A bounded rejection contract, not a name-based guard registry.
+
+    The helper must have two alternatives, an explicit None rejection and a
+    collection form of a single parameter. JSON access, unions and field swaps do
+    not establish the same table scope. The caller still must prove None dominance
+    and yes/execute permission before its DROP is reachable.
+    """
+    result: dict[str, int] = {}
+    for function in (node for node in tree.body if isinstance(node, ast.FunctionDef)):
+        returns = [node for node in ast.walk(function) if isinstance(node, ast.Return)]
+        has_none_rejection = any(node.value is None or (isinstance(node.value, ast.Constant) and node.value.value is None) for node in returns)
+        if len(returns) < 2 or not has_none_rejection:
+            continue
+        if not any(node.value is not None and not (isinstance(node.value, ast.Constant) and node.value.value is None) for node in returns):
+            continue
+        parameter_names = {argument.arg for argument in function.args.args}
+        accepted = False
+        for statement in ast.walk(function):
+            if not isinstance(statement, ast.Return) or statement.value is None:
+                continue
+            value = statement.value
+            if isinstance(value, ast.Constant) and value.value is None:
+                continue
+            if not (
+                isinstance(value, ast.Call) and isinstance(value.func, ast.Name)
+                and value.func.id in {"tuple", "list", "set"} and len(value.args) == 1
+                and isinstance(value.args[0], ast.Name) and value.args[0].id in parameter_names
+            ):
+                accepted = False
+                break
+            accepted = True
+        if accepted:
+            result[function.name] = function.lineno
+    return result
+
+def _statement_blocks(statement: ast.stmt) -> list[list[ast.stmt]]:
+    """Statement sequences nested directly in one compound statement.
+
+    ``ast.iter_child_nodes`` flattens body/orelse lists into individual nodes;
+    walking them one-by-one would lose the ordering that a dominating rejection
+    depends on, so the sequences are handed back whole.
+    """
+    blocks: list[list[ast.stmt]] = []
+    for name in ("body", "orelse", "finalbody"):
+        value = getattr(statement, name, None)
+        if isinstance(value, list) and value and all(isinstance(item, ast.stmt) for item in value):
+            blocks.append(value)
+    handlers = getattr(statement, "handlers", None)
+    if isinstance(handlers, list):
+        for handler in handlers:
+            body = getattr(handler, "body", None)
+            if isinstance(body, list) and body and all(isinstance(item, ast.stmt) for item in body):
+                blocks.append(body)
+    return blocks
+
+
+def _module_registry_authorized(tree: ast.Module, aliases: dict[str, str]) -> str:
+    authorizers = {**_literal_none_registries(tree), **_scope_authorizers(tree)}
+    if not authorizers:
+        return ""
+    visitor = _DeleteCallVisitor(aliases, _module_constants(tree), _quoted_identifier_helpers(tree), _dispatch_targets(tree))
+    visitor.visit(tree)
+    sql_helpers = {
+        function.name
+        for call, function, values in visitor.calls
+        if function is not None and any(
+            _dangerous_operations(value) and visitor.sql_identifier_proofs.get(id(call))
+            for value in values
+        )
+    }
+    for function in (node for node in tree.body if isinstance(node, ast.FunctionDef)):
+        bound: set[str] = set()
+
+        def block(statements: list[ast.stmt], proved: set[str], bound=bound) -> bool:
+            proved = set(proved)
+            for statement in statements:
+                for call in (child for child in ast.walk(statement) if isinstance(child, ast.Call)):
+                    if not isinstance(call.func, ast.Name) or call.func.id not in sql_helpers:
+                        continue
+                    arguments = [*call.args, *(keyword.value for keyword in call.keywords if keyword.arg == "names")]
+                    if any(isinstance(argument, ast.Name) and argument.id in proved for argument in arguments):
+                        return True
+                if isinstance(statement, (ast.Assign, ast.AnnAssign)):
+                    targets = statement.targets if isinstance(statement, ast.Assign) else [statement.target]
+                    if len(targets) == 1 and isinstance(targets[0], ast.Name) and statement.value:
+                        name = targets[0].id
+                        # Rebinding clears both the authorization kind and the
+                        # dominating None-rejection proof for that name.
+                        bound.discard(name)
+                        proved.discard(name)
+                        if isinstance(statement.value, ast.Call) and isinstance(statement.value.func, ast.Name):
+                            if statement.value.func.id in authorizers:
+                                bound.add(name)
+                        elif isinstance(statement.value, ast.Name) and statement.value.id in proved:
+                            proved.add(name)
+                if isinstance(statement, ast.If):
+                    test = statement.test
+                    if (
+                        isinstance(test, ast.Compare) and len(test.ops) == len(test.comparators) == 1
+                        and isinstance(test.ops[0], ast.Is) and isinstance(test.left, ast.Name)
+                        and test.left.id in bound and isinstance(test.comparators[0], ast.Constant)
+                        and test.comparators[0].value is None
+                        and statement.body and isinstance(statement.body[-1], (ast.Raise, ast.Return))
+                    ):
+                        if block(statement.body, set(proved)):
+                            return True
+                        proved.add(test.left.id)
+                    if block(statement.orelse, set(proved)):
+                        return True
+                    for nested in _statement_blocks(statement):
+                        if block(nested, set(proved)):
+                            return True
+                    continue
+                if isinstance(statement, (ast.FunctionDef, ast.AsyncFunctionDef)):
+                    continue
+                for nested in _statement_blocks(statement):
+                    if block(nested, set(proved)):
+                        return True
+            return False
+
+
+        if block(function.body, set()):
+            return f"manifest.tables+required/present/allowed+switched+dominating_None ({function.name})"
+    return ""
+
+
+# --------------------------------------------------------------------------- #
+# CSMAR runtime coverage: shared core + finite caller registries
+# --------------------------------------------------------------------------- #
+def _parse(path: Path) -> ast.Module | None:
+    try:
+        return ast.parse(path.read_text(encoding="utf-8"), filename=str(path))
+    except (OSError, SyntaxError):
+        return None
+
+
+def _module_binding_clean(inventory, name: str, kinds: set[str]):
+    events = inventory.bindings(name, owner=None)
+    if len(events) != 1:
+        return None
+    event = events[0]
+    if (
+        event.scope_id != inventory.module_scope_id
+        or event.kind not in kinds
+        or event.conditional
+        or event.unproven
+        or event.escape
+    ):
+        return None
+    return event
+
+
+def _module_import_clean(inventory, local: str, module: str, imported: str) -> bool:
+    events = inventory.bindings(local, owner=None)
+    if len(events) != 1:
+        return False
+    event = events[0]
+    if event.kind not in {"import", "import_from"}:
+        return False
+    if event.conditional or event.unproven or event.escape:
+        return False
+    return event.import_source == module and event.imported_name == imported
+
+
+def _top_statement_containing(body: list[ast.stmt], node: ast.AST) -> ast.stmt | None:
+    for statement in body:
+        if any(item is node for item in ast.walk(statement)):
+            return statement
+    return None
+
+
+def _call_receiver_name(call: ast.Call) -> str | None:
+    if isinstance(call.func, ast.Attribute) and isinstance(call.func.value, ast.Name):
+        return call.func.value.id
+    return None
+
+
+def _forbidden_write_call(call: ast.Call, local_functions: set[str]) -> bool:
+    if isinstance(call.func, ast.Attribute):
+        return call.func.attr in {
+            "execute", "executemany", "executescript", "write_query",
+            "write_connection", "execute_script", "exclusive_update",
+            "execute_atomic_write", "init_duckdb_schema", "guard_writable_or_exit",
+        }
+    if isinstance(call.func, ast.Name):
+        return call.func.id in {
+            "exclusive_update", "execute_atomic_write", "init_duckdb_schema",
+            "guard_writable_or_exit", "DuckDBStore",
+        } or call.func.id in local_functions
+    return False
+
+
+def _write_free_body(
+    body: list[ast.stmt], functions: dict[str, list[ast.FunctionDef]],
+    seen: set[str] | None = None,
+) -> bool:
+    seen = set() if seen is None else seen
+    for statement in body:
+        for node in ast.walk(statement):
+            if not isinstance(node, ast.Call):
+                continue
+            if isinstance(node.func, ast.Attribute):
+                if node.func.attr in {
+                    "execute", "executemany", "executescript", "write_query",
+                    "write_connection", "execute_script", "exclusive_update",
+                    "execute_atomic_write", "init_duckdb_schema", "guard_writable_or_exit",
+                }:
+                    return False
+                if node.func.attr == "transaction":
+                    return False
+                continue
+            if not isinstance(node.func, ast.Name):
+                continue
+            name = node.func.id
+            if name in {
+                "exclusive_update", "execute_atomic_write", "init_duckdb_schema",
+                "guard_writable_or_exit", "DuckDBStore",
+            }:
+                return False
+            definitions = functions.get(name, [])
+            if len(definitions) == 1 and name not in seen:
+                seen.add(name)
+                if not _write_free_body(definitions[0].body, functions, seen):
+                    return False
+    return True
+
+
+def _registry_sources(expression: ast.expr) -> set[str] | None:
+    sources: set[str] = set()
+
+    def collect(node: ast.AST, *, skip: set[str] | None = None) -> bool:
+        skip = skip or set()
+        for item in ast.walk(node):
+            if isinstance(item, ast.Name) and isinstance(item.ctx, ast.Load):
+                if item.id not in skip:
+                    sources.add(item.id)
+            elif isinstance(item, (ast.GeneratorExp, ast.ListComp, ast.SetComp)):
+                for generator in item.generators:
+                    if isinstance(generator.target, ast.Name):
+                        skip.add(generator.target.id)
+        return True
+
+    if isinstance(expression, ast.Call) and isinstance(expression.func, ast.Name) and expression.func.id in {
+        "frozenset", "set", "tuple", "list",
+    } and len(expression.args) == 1 and not expression.keywords:
+        inner = expression.args[0]
+    else:
+        inner = expression
+    if isinstance(inner, (ast.Name, ast.Dict, ast.List, ast.Tuple, ast.Set, ast.GeneratorExp, ast.ListComp, ast.SetComp)):
+        if isinstance(inner, ast.Name):
+            sources.add(inner.id)
+        elif isinstance(inner, (ast.GeneratorExp, ast.ListComp, ast.SetComp)):
+            skip = {
+                generator.target.id
+                for generator in inner.generators
+                if isinstance(generator.target, ast.Name)
+            }
+            for generator in inner.generators:
+                collect(generator.iter, skip=skip)
+            collect(inner.elt, skip=skip)
+        elif isinstance(inner, ast.Dict):
+            for key, value in zip(inner.keys, inner.values, strict=True):
+                if key is not None:
+                    collect(key)
+                collect(value)
+        else:
+            for element in inner.elts:
+                collect(element)
+        return sources
+    return None
+
+
+def _csmar_registry_proof(
+    script: Path, tree: ast.Module, inventory,
+) -> tuple[frozenset[str] | None, str, str]:
+    consts = _module_constants(tree)
+    event = _module_binding_clean(inventory, "KNOWN_TABLES", {"assign", "ann_assign"})
+    if event is None:
+        return None, f"{script.name}: KNOWN_TABLES binding is not a unique module assignment", ""
+    expression = None
+    node = event.node
+    if (
+        isinstance(node, ast.Assign) and len(node.targets) == 1
+        and isinstance(node.targets[0], ast.Name)
+    ) or (isinstance(node, ast.AnnAssign) and isinstance(node.target, ast.Name)):
+        expression = node.value
+    if expression is None:
+        return None, f"{script.name}: KNOWN_TABLES has no literal value", ""
+    sources = _registry_sources(expression)
+    if not sources:
+        return None, f"{script.name}: KNOWN_TABLES is not built from literal/frozenset sources", ""
+    bootstrap_ids = _canonical_bootstrap_ids(tree)
+    queue = list(sources)
+    checked: set[str] = set()
+    while queue:
+        source = queue.pop()
+        if source in checked or source == "KNOWN_TABLES":
+            continue
+        checked.add(source)
+        source_event = _module_binding_clean(inventory, source, {"assign", "ann_assign"})
+        if source_event is None:
+            return None, f"{script.name}: registry source {source!r} is not a unique module literal binding", ""
+        if _named_mutations(inventory, source):
+            return None, f"{script.name}: registry source {source!r} is mutated", ""
+        source_node = source_event.node
+        source_expression = (
+            source_node.value if isinstance(source_node, (ast.Assign, ast.AnnAssign)) else None
+        )
+        if source_expression is not None:
+            nested = _registry_sources(source_expression)
+            if nested:
+                for item in nested:
+                    if item != source and item not in checked:
+                        queue.append(item)
+        if consts.get(source, _UNKNOWN) is _UNKNOWN:
+            return None, f"{script.name}: registry source {source!r} is not a finite literal", ""
+    protected = {"str", "len", "KNOWN_TABLES", *checked}
+    problem = _guard_namespace_problem(
+        inventory, {"<module>"}, bootstrap_ids, protected,
+    )
+    if problem is not None:
+        return None, f"{script.name}: registry namespace guard: {problem}", ""
+    value = consts.get("KNOWN_TABLES")
+    if not isinstance(value, frozenset) or not value:
+        return None, f"{script.name}: KNOWN_TABLES is not a finite non-empty frozenset", ""
+    if not all(isinstance(item, str) and _is_simple_identifier(item) for item in value):
+        return None, f"{script.name}: KNOWN_TABLES contains a non-identifier", ""
+    if _named_mutations(inventory, "KNOWN_TABLES"):
+        return None, f"{script.name}: KNOWN_TABLES is mutated", ""
+    evidence = (
+        f"{script.name}: known_tables=KNOWN_TABLES frozenset[{len(value)}] "
+        f"from module literal sources {sorted(checked)}; unique module binding, "
+        "no named/native namespace mutation"
+    )
+    return frozenset(value), "", evidence
+
+
+def _csmar_caller_proof(script: Path) -> tuple[frozenset[str] | None, str, str]:
+    tree = _parse(script)
+    if tree is None:
+        return None, f"{script.name}: unreadable", ""
+    inventory = _sql_ast_bindings.BindingInventory(tree)
+    functions = _top_functions(tree)
+    name = script.name
+    mains = [node for node in tree.body if isinstance(node, ast.FunctionDef) and node.name == "main"]
+    if len(mains) != 1 or mains[0].decorator_list or mains[0].args.args or mains[0].args.kwonlyargs:
+        return None, f"{name}: main() is not a unique undecorated local entrypoint", ""
+    main = mains[0]
+    if not _module_import_clean(inventory, "argparse", "argparse", "argparse"):
+        return None, f"{name}: argparse import is not a clean module import", ""
+    yes_calls = [
+        node for node in ast.walk(tree)
+        if isinstance(node, ast.Call)
+        and isinstance(node.func, ast.Attribute)
+        and node.func.attr == "add_argument"
+        and node.args
+        and isinstance(node.args[0], ast.Constant)
+        and node.args[0].value == "--yes"
+    ]
+    if len(yes_calls) != 1:
+        return None, f"{name}: expected exactly one --yes declaration, got {len(yes_calls)}", ""
+    yes_call = yes_calls[0]
+    yes_statement = _top_statement_containing(main.body, yes_call)
+    if not (
+        isinstance(yes_statement, ast.Expr)
+        and yes_statement.value is yes_call
+        and isinstance(yes_call.func, ast.Attribute)
+        and isinstance(yes_call.func.value, ast.Name)
+    ):
+        return None, f"{name}: --yes is not registered unconditionally in main", ""
+    parser_name = yes_call.func.value.id
+    keywords = {keyword.arg: keyword.value for keyword in yes_call.keywords if keyword.arg}
+    action = keywords.get("action")
+    default = keywords.get("default")
+    dest = keywords.get("dest")
+    if not (isinstance(action, ast.Constant) and action.value == "store_true"):
+        return None, f"{name}: --yes action is not literal store_true", ""
+    if default is not None and not (isinstance(default, ast.Constant) and default.value is False):
+        return None, f"{name}: --yes default is not literal False", ""
+    if dest is not None and not (isinstance(dest, ast.Constant) and dest.value == "yes"):
+        return None, f"{name}: --yes dest is not literal 'yes'", ""
+    parser_events = inventory.bindings(parser_name, owner=main, value_only=True)
+    if len(parser_events) != 1:
+        return None, f"{name}: parser binding {parser_name!r} is not unique", ""
+    parser_event = parser_events[0]
+    parser_assign = parser_event.node
+    if not (isinstance(parser_assign, ast.Assign) and isinstance(parser_assign.value, ast.Call)):
+        return None, f"{name}: parser is not a local ArgumentParser assignment", ""
+    parser_call = parser_assign.value
+    if not (
+        isinstance(parser_call.func, ast.Attribute)
+        and isinstance(parser_call.func.value, ast.Name)
+        and parser_call.func.value.id == "argparse"
+        and parser_call.func.attr == "ArgumentParser"
+    ):
+        return None, f"{name}: parser is not argparse.ArgumentParser", ""
+    if parser_event.conditional or parser_event.unproven or parser_event.escape:
+        return None, f"{name}: parser binding is conditional/unproven", ""
+    parser_statement = _top_statement_containing(main.body, parser_assign)
+    if parser_statement is None or parser_statement is not parser_assign:
+        return None, f"{name}: parser assignment is not a main top-level statement", ""
+    parse_calls = [
+        node for node in ast.walk(main)
+        if isinstance(node, ast.Call)
+        and isinstance(node.func, ast.Attribute)
+        and node.func.attr == "parse_args"
+    ]
+    if len(parse_calls) != 1:
+        return None, f"{name}: expected exactly one parse_args call, got {len(parse_calls)}", ""
+    parse_call = parse_calls[0]
+    if not (
+        isinstance(parse_call.func.value, ast.Name)
+        and parse_call.func.value.id == parser_name
+    ):
+        return None, f"{name}: parse_args is not bound to the unique --yes parser", ""
+    args_assignments = []
+    for statement in main.body:
+        if isinstance(statement, ast.Assign) and len(statement.targets) == 1:
+            target = statement.targets[0]
+            if isinstance(target, ast.Name) and isinstance(statement.value, ast.Call) and statement.value is parse_call:
+                args_assignments.append(statement)
+    if len(args_assignments) != 1:
+        return None, f"{name}: parse_args result is not assigned once at main top level", ""
+    args_assign = args_assignments[0]
+    args_name = args_assign.targets[0].id
+    args_events = inventory.bindings(args_name, owner=main, value_only=True)
+    if len(args_events) != 1 or args_events[0].node is not args_assign or args_events[0].conditional:
+        return None, f"{name}: args binding is not the unique parse result", ""
+    if inventory.ambiguity(args_name, owner=main):
+        return None, f"{name}: args name is rebound/ambiguous", ""
+    args_attribute_writes = [
+        node for node in ast.walk(tree)
+        if isinstance(node, ast.Attribute)
+        and isinstance(node.value, ast.Name)
+        and node.value.id == args_name
+        and isinstance(node.ctx, ast.Store)
+    ]
+    if args_attribute_writes:
+        return None, f"{name}: args attributes are written", ""
+    yes_reads = [
+        node for node in ast.walk(tree)
+        if isinstance(node, ast.Attribute)
+        and node.attr == "yes"
+        and isinstance(node.value, ast.Name)
+        and node.value.id == args_name
+        and isinstance(node.ctx, ast.Load)
+    ]
+    if len(yes_reads) != 1:
+        return None, f"{name}: args.yes must have exactly one read (the guard), got {len(yes_reads)}", ""
+    guards = [
+        statement for statement in main.body
+        if isinstance(statement, ast.If)
+        and isinstance(statement.test, ast.UnaryOp)
+        and isinstance(statement.test.op, ast.Not)
+        and isinstance(statement.test.operand, ast.Attribute)
+        and statement.test.operand.attr == "yes"
+        and isinstance(statement.test.operand.value, ast.Name)
+        and statement.test.operand.value.id == args_name
+    ]
+    if len(guards) != 1:
+        return None, f"{name}: expected exactly one dominating 'if not args.yes' guard in main", ""
+    guard = guards[0]
+    if guard.orelse or not guard.body:
+        return None, f"{name}: dry-run guard has an else branch or empty body", ""
+    dry_calls = [
+        node for node in ast.walk(guard)
+        if isinstance(node, ast.Call) and isinstance(node.func, ast.Name)
+        and node.func.id == "_dry_run"
+    ]
+    if len(dry_calls) != 1:
+        return None, f"{name}: dry-run guard does not call the local _dry_run helper", ""
+    if not any(isinstance(statement, (ast.Return, ast.Raise)) for statement in guard.body):
+        return None, f"{name}: dry-run guard has no return/raise before any write", ""
+    dry_defs = functions.get("_dry_run", [])
+    if len(dry_defs) != 1 or dry_defs[0].decorator_list:
+        return None, f"{name}: _dry_run is not a unique local helper", ""
+    if not _write_free_body(dry_defs[0].body, functions):
+        return None, f"{name}: _dry_run helper performs a write", ""
+    guard_index = next((index for index, statement in enumerate(main.body) if statement is guard), None)
+    if guard_index is None:
+        return None, f"{name}: dry-run guard is not a main top-level statement", ""
+    if not _write_free_body(main.body[:guard_index], functions):
+        return None, f"{name}: a write-capable call precedes the dry-run guard", ""
+    for local_name in {
+        node.func.id for statement in main.body[:guard_index]
+        for node in ast.walk(statement)
+        if isinstance(node, ast.Call) and isinstance(node.func, ast.Name)
+    }:
+        definitions = functions.get(local_name, [])
+        if len(definitions) == 1 and definitions[0].decorator_list:
+            return None, f"{name}: pre-guard local helper {local_name!r} is decorated", ""
+    if not _module_import_clean(inventory, "exclusive_update", "app.core.storage.update_lock", "exclusive_update"):
+        return None, f"{name}: exclusive_update import is not clean", ""
+    if not _module_import_clean(inventory, "require_formal_maintenance_paths", "app.core.storage.path_policy", "require_formal_maintenance_paths"):
+        return None, f"{name}: require_formal_maintenance_paths import is not clean", ""
+    if not _module_import_clean(inventory, "PathIsolationError", "app.core.storage.path_policy", "PathIsolationError"):
+        return None, f"{name}: PathIsolationError import is not clean", ""
+    withs = [
+        statement for statement in main.body
+        if isinstance(statement, ast.With)
+        and any(
+            isinstance(item.context_expr, ast.Call)
+            and isinstance(item.context_expr.func, ast.Name)
+            and item.context_expr.func.id == "exclusive_update"
+            for item in statement.items
+        )
+    ]
+    if len(withs) != 1:
+        return None, f"{name}: expected exactly one with exclusive_update in main", ""
+    lock_with = withs[0]
+    lock_call = next(
+        item.context_expr for item in lock_with.items
+        if isinstance(item.context_expr, ast.Call)
+        and isinstance(item.context_expr.func, ast.Name)
+        and item.context_expr.func.id == "exclusive_update"
+    )
+    if lock_call.keywords or len(lock_call.args) != 1:
+        return None, f"{name}: exclusive_update argument is not the single validated path", ""
+    lock_argument = lock_call.args[0]
+    if not (
+        isinstance(lock_argument, ast.Attribute)
+        and lock_argument.attr == "duckdb_path"
+        and isinstance(lock_argument.value, ast.Name)
+        and lock_argument.value.id == "paths"
+    ):
+        return None, f"{name}: exclusive_update path is not paths.duckdb_path", ""
+    paths_events = inventory.bindings("paths", owner=main)
+    if len(paths_events) != 1 or paths_events[0].kind != "assign":
+        return None, f"{name}: paths binding is not the unique validated assignment", ""
+    paths_assign = paths_events[0].node
+    if not (
+        isinstance(paths_assign, ast.Assign)
+        and len(paths_assign.targets) == 1
+        and isinstance(paths_assign.targets[0], ast.Name)
+        and paths_assign.targets[0].id == "paths"
+        and isinstance(paths_assign.value, ast.Call)
+        and isinstance(paths_assign.value.func, ast.Name)
+        and paths_assign.value.func.id == "require_formal_maintenance_paths"
+        and not paths_assign.value.keywords and not paths_assign.value.args
+    ):
+        return None, f"{name}: paths is not bound directly from require_formal_maintenance_paths()", ""
+    if _named_mutations(inventory, "paths"):
+        return None, f"{name}: paths is mutated", ""
+    if any(
+        isinstance(node, ast.Attribute)
+        and isinstance(node.value, ast.Name)
+        and node.value.id == "paths"
+        and node.attr == "duckdb_path"
+        and isinstance(node.ctx, ast.Store)
+        for node in ast.walk(main)
+    ):
+        return None, f"{name}: paths.duckdb_path is written", ""
+    try_blocks = [
+        statement for statement in main.body
+        if isinstance(statement, ast.Try) and statement is not None
+    ]
+    validated = False
+    for block in try_blocks:
+        if not (
+            len(block.body) == 1
+            and block.body[0] is paths_assign
+            and len(block.handlers) == 1
+            and not block.orelse and not block.finalbody
+        ):
+            continue
+        handler = block.handlers[0]
+        if not (isinstance(handler.type, ast.Name) and handler.type.id == "PathIsolationError"):
+            continue
+        handler_calls = [
+            node for node in ast.walk(handler)
+            if isinstance(node, ast.Call)
+        ]
+        if any(
+            isinstance(call.func, ast.Attribute)
+            and call.func.attr == "error"
+            and isinstance(call.func.value, ast.Name)
+            and call.func.value.id == parser_name
+            for call in handler_calls
+        ) or any(isinstance(node, (ast.Raise,)) for node in ast.walk(handler)):
+            validated = True
+            break
+    if not validated:
+        return None, f"{name}: paths assignment is not wrapped in the canonical PathIsolationError handler", ""
+    atomic_module_ok = _module_import_clean(inventory, "csmar_atomic", "app.core.storage", "csmar_atomic")
+    atomic_direct_ok = _module_import_clean(
+        inventory, "execute_atomic_write", "app.core.storage.csmar_atomic", "execute_atomic_write",
+    )
+    atomic_calls = []
+    for node in ast.walk(lock_with):
+        if not isinstance(node, ast.Call):
+            continue
+        if (
+            atomic_module_ok
+            and isinstance(node.func, ast.Attribute)
+            and node.func.attr == "execute_atomic_write"
+            and isinstance(node.func.value, ast.Name)
+            and node.func.value.id == "csmar_atomic"
+        ) or (
+            atomic_direct_ok
+            and isinstance(node.func, ast.Name)
+            and node.func.id == "execute_atomic_write"
+        ):
+            atomic_calls.append(node)
+    all_atomic_calls = [
+        node for node in ast.walk(tree)
+        if isinstance(node, ast.Call) and (
+            (isinstance(node.func, ast.Attribute) and node.func.attr == "execute_atomic_write")
+            or (isinstance(node.func, ast.Name) and node.func.id == "execute_atomic_write")
+        )
+    ]
+    if len(atomic_calls) != 1 or len(all_atomic_calls) != 1:
+        return None, f"{name}: execute_atomic_write is not exactly one call inside exclusive_update", ""
+    atomic_call = atomic_calls[0]
+    known_keyword = next(
+        (keyword for keyword in atomic_call.keywords if keyword.arg == "known_tables"), None,
+    )
+    if known_keyword is None or not (isinstance(known_keyword.value, ast.Name) and known_keyword.value.id == "KNOWN_TABLES"):
+        return None, f"{name}: execute_atomic_write does not pass known_tables=KNOWN_TABLES", ""
+    if _module_binding_clean(inventory, "KNOWN_TABLES", {"assign", "ann_assign"}) is None:
+        return None, f"{name}: KNOWN_TABLES is not a clean module binding", ""
+    registry, problem, registry_evidence = _csmar_registry_proof(script, tree, inventory)
+    if registry is None:
+        return None, problem, ""
+    evidence = (
+        f"{name}: parser --yes action=store_true default=False unique local parser binding; "
+        f"args=parse_args() unique unconditional binding; args.yes read once; "
+        "dominating if not args.yes -> _dry_run(prepared) + return before any write "
+        "(pre-guard reachable helpers write-free); with exclusive_update(paths.duckdb_path) "
+        "where paths=require_formal_maintenance_paths() under canonical PathIsolationError handler; "
+        "execute_atomic_write called once inside lock with known_tables=KNOWN_TABLES; "
+        + registry_evidence
+    )
+    return registry, "", evidence
+
+
+def _csmar_known_tables(script: Path) -> tuple[frozenset[str] | None, str]:
+    tables, problem, _evidence = _csmar_caller_proof(script)
+    return tables, problem
+
+
+
+def _is_csmar_table_gate(test: ast.expr) -> bool:
+    if not (isinstance(test, ast.BoolOp) and isinstance(test.op, ast.Or) and len(test.values) == 2):
+        return False
+    checks = test.values
+    membership = False
+    regex_gate = False
+    for check in checks:
+        if (
+            isinstance(check, ast.Compare)
+            and len(check.ops) == 1
+            and isinstance(check.ops[0], ast.NotIn)
+            and isinstance(check.left, ast.Name) and check.left.id == "table"
+            and isinstance(check.comparators[0], ast.Name)
+            and check.comparators[0].id == "known_tables"
+        ):
+            membership = True
+        if (
+            isinstance(check, ast.UnaryOp) and isinstance(check.op, ast.Not)
+            and isinstance(check.operand, ast.Call)
+            and isinstance(check.operand.func, ast.Attribute)
+            and check.operand.func.attr == "fullmatch"
+            and isinstance(check.operand.func.value, ast.Name)
+            and check.operand.func.value.id == "_SIMPLE_IDENT"
+            and len(check.operand.args) == 1
+            and isinstance(check.operand.args[0], ast.Name)
+            and check.operand.args[0].id == "table"
+            and not check.operand.keywords
+        ):
+            regex_gate = True
+    return membership and regex_gate
+
+
+def _csmar_delete_sql_shape(call: ast.Call) -> bool:
+    if not (isinstance(call.func, ast.Attribute) and call.func.attr == "execute"):
+        return False
+    if call.keywords or len(call.args) < 1 or len(call.args) > 2:
+        return False
+    sql = call.args[0]
+    if not (
+        isinstance(sql, ast.JoinedStr)
+        and len(sql.values) == 3
+        and isinstance(sql.values[0], ast.Constant)
+        and sql.values[0].value == "DELETE FROM "
+        and isinstance(sql.values[1], ast.FormattedValue)
+        and isinstance(sql.values[1].value, ast.Name)
+        and sql.values[1].value.id == "table"
+        and isinstance(sql.values[2], ast.Constant)
+        and sql.values[2].value == " WHERE source = ?"
+    ):
+        return False
+    if len(call.args) == 2:
+        params = call.args[1]
+        if not (
+            isinstance(params, ast.List) and len(params.elts) == 1
+            and isinstance(params.elts[0], ast.Name)
+            and params.elts[0].id == "SOURCE"
+        ):
+            return False
+    return True
+
+
+def _csmar_sql_proof(runtime: Path, registry: frozenset[str]) -> tuple[bool, str]:
+    tree = _parse(runtime)
+    if tree is None:
+        return False, f"{runtime.name}: unreadable"
+    inventory = _sql_ast_bindings.BindingInventory(tree)
+    consts = _module_constants(tree)
+    functions = _top_functions(tree)
+    bootstrap_ids = _canonical_bootstrap_ids(tree)
+    source_event = _module_binding_clean(inventory, "SOURCE", {"assign", "ann_assign"})
+    if source_event is None or consts.get("SOURCE") != "csmar" or _named_mutations(inventory, "SOURCE"):
+        return False, "SOURCE is not a unique immutable literal 'csmar'"
+    ident_event = _module_binding_clean(inventory, "_SIMPLE_IDENT", {"assign", "ann_assign"})
+    if ident_event is None or _named_mutations(inventory, "_SIMPLE_IDENT"):
+        return False, "_SIMPLE_IDENT is not a unique module binding"
+    ident_value_node = ident_event.node.value if isinstance(ident_event.node, (ast.Assign, ast.AnnAssign)) else None
+    identifier_source = ""
+    if (
+        isinstance(ident_value_node, ast.Call)
+        and isinstance(ident_value_node.func, ast.Attribute)
+        and ident_value_node.func.attr == "compile"
+        and ident_value_node.args
+        and isinstance(ident_value_node.args[0], ast.Constant)
+        and isinstance(ident_value_node.args[0].value, str)
+    ):
+        identifier_source = ident_value_node.args[0].value
+    if not identifier_source:
+        return False, "_SIMPLE_IDENT is not a literal re.compile pattern"
+    try:
+        pattern = re.compile(identifier_source)
+    except re.error:
+        return False, "_SIMPLE_IDENT is not a valid regex"
+    if not pattern.fullmatch("safe_table") or pattern.fullmatch("x; DROP TABLE t"):
+        return False, "_SIMPLE_IDENT does not reject SQL metacharacters"
+    delete_defs = functions.get("delete_source_rows", [])
+    if len(delete_defs) != 1 or delete_defs[0].decorator_list:
+        return False, "delete_source_rows is not a unique undecorated function"
+    delete_function = delete_defs[0]
+    write_defs = functions.get("_write_table", [])
+    if len(write_defs) != 1 or write_defs[0].decorator_list:
+        return False, "_write_table is not a unique undecorated function"
+    write_table = write_defs[0]
+    execute_defs = functions.get("execute_atomic_write", [])
+    if len(execute_defs) != 1 or execute_defs[0].decorator_list:
+        return False, "execute_atomic_write is not a unique undecorated function"
+    execute_function = execute_defs[0]
+    delete_scope = inventory.scope_id_of(delete_function)
+    write_scope = inventory.scope_id_of(write_table)
+    execute_scope = inventory.scope_id_of(execute_function)
+    if not delete_scope or not write_scope or not execute_scope:
+        return False, "CSMAR runtime scopes are not visible to BindingInventory"
+    for scope, parameter in ((delete_scope, "table"), (delete_scope, "known_tables"), (write_scope, "known_tables"), (execute_scope, "known_tables")):
+        events = inventory.bindings(parameter, owner=scope)
+        if (
+            len(events) != 1 or events[0].kind != "param"
+            or events[0].conditional or events[0].unproven or events[0].escape
+            or _named_mutations(inventory, parameter)
+        ):
+            return False, f"runtime parameter {parameter!r} is not a single clean parameter binding"
+    delete_body = [
+        statement for statement in delete_function.body
+        if not (
+            isinstance(statement, ast.Expr)
+            and isinstance(statement.value, ast.Constant)
+            and isinstance(statement.value.value, str)
+        )
+    ]
+    if len(delete_body) != 2 or not isinstance(delete_body[0], ast.If):
+        return False, "delete_source_rows is not exactly [gate-if, DELETE execute]"
+    gate = delete_body[0]
+    if (
+        gate.orelse or not _is_csmar_table_gate(gate.test)
+        or len(gate.body) != 1 or not isinstance(gate.body[0], ast.Raise)
+    ):
+        return False, "delete_source_rows gate is not (table in known_tables OR identifier reject) -> raise"
+    execute_calls = [
+        node for node in ast.walk(delete_function)
+        if isinstance(node, ast.Call) and isinstance(node.func, ast.Attribute)
+        and (node.func.attr == "execute" or node.func.attr in _SQL_SINK_METHODS)
+    ]
+    if len(execute_calls) != 1 or execute_calls[0] is not delete_body[1].value if isinstance(delete_body[1], ast.Expr) else True:
+        return False, "delete_source_rows has an extra or missing SQL sink"
+    sql_call = execute_calls[0]
+    if not _csmar_delete_sql_shape(sql_call):
+        return False, "DELETE sink is not DELETE FROM {table} WHERE source = ? [SOURCE]"
+    if not (
+        isinstance(sql_call.func.value, ast.Name) and sql_call.func.value.id == "connection"
+    ):
+        return False, "DELETE sink receiver is not the connection parameter"
+    protected = {
+        "str", "len", "SOURCE", "_SIMPLE_IDENT", "delete_source_rows",
+        "_write_table", "execute_atomic_write",
+    }
+    problem = _guard_namespace_problem(
+        inventory, {"<module>", delete_scope, write_scope, execute_scope},
+        bootstrap_ids, protected,
+    )
+    if problem is not None:
+        return False, f"runtime namespace guard: {problem}"
+    delete_calls = [
+        node for node in ast.walk(tree)
+        if isinstance(node, ast.Call) and isinstance(node.func, ast.Name)
+        and node.func.id == "delete_source_rows"
+    ]
+    if len(delete_calls) != 1:
+        return False, f"delete_source_rows call sites must be exactly one, got {len(delete_calls)}"
+    delete_call = delete_calls[0]
+    parents = _parents(tree)
+    if _enclosing_function(parents, delete_call) is not write_table:
+        return False, "delete_source_rows is not called from _write_table"
+    if not any(
+        keyword.arg == "known_tables"
+        and isinstance(keyword.value, ast.Name) and keyword.value.id == "known_tables"
+        for keyword in delete_call.keywords
+    ):
+        return False, "delete_source_rows does not forward known_tables=known_tables"
+    write_calls = [
+        node for node in ast.walk(tree)
+        if isinstance(node, ast.Call) and isinstance(node.func, ast.Name)
+        and node.func.id == "_write_table"
+    ]
+    if len(write_calls) != 1:
+        return False, f"_write_table call sites must be exactly one, got {len(write_calls)}"
+    write_call = write_calls[0]
+    if _enclosing_function(parents, write_call) is not execute_function:
+        return False, "_write_table is not called from execute_atomic_write"
+    if not any(
+        keyword.arg == "known_tables"
+        and isinstance(keyword.value, ast.Name) and keyword.value.id == "known_tables"
+        for keyword in write_call.keywords
+    ):
+        return False, "_write_table does not forward known_tables=known_tables"
+    enclosed_with = None
+    current: ast.AST | None = write_call
+    while current is not None:
+        current = parents.get(id(current))
+        if isinstance(current, ast.With) and current is not None and any(
+                isinstance(item.context_expr, ast.Call)
+                and isinstance(item.context_expr.func, ast.Attribute)
+                and item.context_expr.func.attr == "transaction"
+                for item in current.items
+        ):
+            enclosed_with = current
+            break
+    if enclosed_with is None:
+        return False, "_write_table is not inside duck.transaction()"
+    validate_calls = [
+        node for node in ast.walk(execute_function)
+        if isinstance(node, ast.Call) and isinstance(node.func, ast.Name)
+        and node.func.id == "validate_plans"
+    ]
+    if len(validate_calls) != 1 or validate_calls[0].lineno >= enclosed_with.lineno:
+        return False, "validate_plans does not dominate the transaction write"
+    validate_call = validate_calls[0]
+    if not any(
+        isinstance(argument, ast.Name) and argument.id == "known_tables"
+        for argument in [*validate_call.args, *(keyword.value for keyword in validate_call.keywords)]
+    ):
+        return False, "validate_plans does not receive known_tables"
+    return True, (
+        f"{runtime.name}: delete tables in known_tables({len(registry)}) "
+        "AND table-not-in-known_tables OR _SIMPLE_IDENT.fullmatch -> raise dominates "
+        "DELETE FROM {table} WHERE source = ? [SOURCE]; "
+        "delete_source_rows called once from _write_table; _write_table called once inside "
+        "execute_atomic_write under duck.transaction() after validate_plans(..., known_tables); "
+        "runtime namespace guard clean"
+    )
+
+
+def _csmar_other_callers(project_root: Path) -> list[str]:
+    scripts_root = project_root / "scripts"
+    allowed = set(_CSMAR_CALLER_SCRIPTS)
+    candidates: list[Path] = []
+    if scripts_root.is_dir():
+        candidates.extend(sorted(scripts_root.rglob("*.py")))
+    candidates.extend(sorted(project_root.glob("*.py")))
+    offenders: list[str] = []
+    for path in candidates:
+        if path.name in allowed or path.name == "verify_no_dangerous_maintenance.py":
+            continue
+        try:
+            tree = ast.parse(path.read_text(encoding="utf-8"))
+        except (OSError, SyntaxError):
+            continue
+        for node in ast.walk(tree):
+            if not isinstance(node, ast.Call):
+                continue
+            name = ""
+            if isinstance(node.func, ast.Name):
+                name = node.func.id
+            elif isinstance(node.func, ast.Attribute):
+                name = node.func.attr
+            if name == "execute_atomic_write":
+                offenders.append(str(path.relative_to(project_root)))
+                break
+    return sorted(offenders)
+
+
+def scan_runtime_sources(project_root: Path = PROJECT_ROOT) -> list[DeleteFinding]:
+    """Cover CSMAR DML in the shared storage core via structural caller proofs."""
+    scripts_root = project_root / "scripts"
+    runtime = project_root / _CSMAR_RUNTIME_RELATIVE
+    registry: set[str] = set()
+    problems: list[str] = []
+    caller_evidence: list[str] = []
+    for name in _CSMAR_CALLER_SCRIPTS:
+        script = scripts_root / name
+        if not script.is_file():
+            problems.append(f"{name}: missing CSMAR entrypoint")
+            continue
+        tables, problem, evidence = _csmar_caller_proof(script)
+        if tables is None:
+            problems.append(problem)
+        else:
+            registry.update(tables)
+            caller_evidence.append(evidence)
+    extra = _csmar_other_callers(project_root)
+    if extra:
+        problems.append(f"unexpected execute_atomic_write callers outside the three owners: {extra}")
+    if problems:
+        return [DeleteFinding(
+            path=runtime, line=1, table="<dynamic>", function="<runtime>",
+            sql="CSMAR runtime registry", has_where=False, has_guard=False,
+            allowlisted=False, module_call=True, op="delete",
+            evidence=";".join(problems), proof_status="unsupported",
+            coverage_kind="proof_rejected", rejections="; ".join(problems),
+        )]
+    proof_ok, evidence = _csmar_sql_proof(runtime, frozenset(registry))
+    if not proof_ok:
+        return [DeleteFinding(
+            path=runtime, line=1, table="<dynamic>", function="<runtime>",
+            sql="CSMAR runtime delete", has_where=False, has_guard=False,
+            allowlisted=False, module_call=True, op="delete", evidence=evidence,
+            proof_status="unsupported", coverage_kind="proof_rejected",
+            rejections=evidence,
+        )]
+    combined = evidence + "; " + "; ".join(caller_evidence)
+    return [
+        DeleteFinding(
+            path=runtime, line=1, table=table, function="delete_source_rows",
+            sql=f"DELETE FROM {table} WHERE source = ?", has_where=True, has_guard=True,
+            allowlisted=False, module_call=False, op="delete",
+            proof="finite_registry+identifier_rejection", evidence=combined,
+            proof_status="proven", proof_owners="app.core.storage.csmar_atomic::delete_source_rows",
+            coverage_kind="csmar_finite_registry",
+        )
+        for table in sorted(registry)
+    ]
+
+
 
 
 def _iter_scripts(root: Path) -> list[Path]:
     if not root.is_dir():
         raise ValueError(f"scripts root not found: {root}")
-    scripts: list[Path] = []
-    for path in sorted(root.rglob("*.py")):
-        relative_parts = path.relative_to(root).parts
-        if any(part in EXCLUDED_DIR_NAMES for part in relative_parts):
-            continue
-        scripts.append(path)
-    return scripts
+    return [
+        path for path in sorted(root.rglob("*.py"))
+        if not any(part in EXCLUDED_DIR_NAMES for part in path.relative_to(root).parts)
+    ]
 
 
 def scan_directory(root: Path = DEFAULT_SCRIPTS_ROOT) -> tuple[list[Path], list[DeleteFinding]]:
-    """Scan all maintenance scripts; returns (files, findings)."""
     scripts = _iter_scripts(root)
-    findings: list[DeleteFinding] = []
-    for path in scripts:
-        findings.extend(scan_script(path, root=root))
+    return scripts, [finding for path in scripts for finding in scan_script(path, root=root)]
+
+
+def scan_repository(project_root: Path = PROJECT_ROOT) -> tuple[list[Path], list[DeleteFinding]]:
+    scripts_root = project_root / "scripts"
+    scripts = _iter_scripts(scripts_root)
+    findings = [finding for path in scripts for finding in scan_script(path, root=scripts_root)]
+    findings.extend(scan_runtime_sources(project_root))
     return scripts, findings
 
 
-def main(argv: list[str] | None = None) -> int:
-    parser = argparse.ArgumentParser(
-        description="检查 scripts/ 下主表 DELETE 是否带 WHERE + 显式确认守卫",
-    )
-    parser.add_argument(
-        "--root",
-        type=Path,
-        default=DEFAULT_SCRIPTS_ROOT,
-        help=f"要扫描的 scripts 根目录（默认 {DEFAULT_SCRIPTS_ROOT}）",
-    )
-    args = parser.parse_args(argv)
+def _print_coverage(findings: list[DeleteFinding]) -> None:
+    covered = [finding for finding in findings if not finding.violation]
+    print(f"[COVERAGE] {len(covered)} covered operations")
+    for finding in covered:
+        print(
+            f"  [COVERED] op={finding.op} table={finding.table} "
+            f"where={finding.has_where} guard={finding.has_guard} "
+            f"proof={finding.proof or '-'} {finding.path.name}:{finding.line}"
+            + (f" evidence={finding.evidence}" if finding.evidence else "")
+        )
 
+
+def main(argv: list[str] | None = None) -> int:
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--root", type=Path, default=DEFAULT_SCRIPTS_ROOT)
+    args = parser.parse_args(argv)
     try:
-        scripts, findings = scan_directory(args.root.resolve())
+        resolved = args.root.resolve()
+        if resolved == DEFAULT_SCRIPTS_ROOT.resolve():
+            scripts, findings = scan_repository(PROJECT_ROOT)
+        else:
+            scripts, findings = scan_directory(resolved)
     except ValueError as error:
         print(f"[ERROR] {error}", file=sys.stderr)
         return 1
-
     violations = [finding for finding in findings if finding.violation]
-    print(
-        f"扫描 {len(scripts)} 个脚本，发现 {len(findings)} 条主表 DELETE，"
-        f"违规 {len(violations)} 条"
-    )
+    print(f"Scanned {len(scripts)} scripts: {len(findings)} findings, {len(violations)} violations")
     for finding in findings:
         print(f"  {finding.describe()}")
+    _print_coverage(findings)
     for finding in violations:
-        print(
-            f"[FAIL] {finding.path}:{finding.line} `{finding.sql}` 缺少 "
-            "`WHERE` 和/或 `--yes`/`dry_run` 守卫（同一函数内）",
-            file=sys.stderr,
-        )
+        print(f"[FAIL] {finding.path}:{finding.line} {finding.sql}", file=sys.stderr)
     if violations:
         return 1
-    print("[OK] scripts/ 下没有未守卫的主表 DELETE")
+    print("[OK] no unguarded covered SQL or import-time database side effects")
     return 0
 
 
