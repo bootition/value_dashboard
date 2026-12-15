@@ -238,6 +238,12 @@ def repair(
     ``duck.db_path`` 相同的显式写锁路径和一个真实 ``duck.transaction()``；
     ``backup=False``/``lock_path=None`` 只允许 dry-run，事务内 before/after
     计数仍非零即抛 ``TargetPostconditionError`` 回滚。"""
+    resolved_lock: Path | None = None
+    if yes:
+        # 写契约校验必须先于候选读取与任何锁/备份/写：批准写库却给了
+        # backup=False / lock_path=None / 错配路径时，即使当前真零候选也必须
+        # 显式拒绝，不能让 no_candidates 伪装成合法终态（task-216 F1）。
+        resolved_lock = _require_write_contract(duck, backup=backup, lock_path=lock_path)
     rows = select_repair_rows(duck, codes=codes)
     report: dict = {
         "dry_run": not yes,
@@ -254,7 +260,8 @@ def repair(
         return report
     if not yes:
         return report
-    lock_path = _require_write_contract(duck, backup=backup, lock_path=lock_path)
+    assert resolved_lock is not None  # yes=True 已在上方通过 _require_write_contract
+    lock_path = resolved_lock
     with exclusive_update(lock_path):
         report["lock_path"] = str(lock_path)
         lock_rows = select_repair_rows(duck, codes=codes)

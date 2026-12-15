@@ -87,6 +87,20 @@ def _seed_target_fixture(duck: DuckDBStore) -> None:
     _seed_balance(duck, "600519", "2025-12-31", contract_liabilities=8_006_739_780.94, total_liabilities=49_875_590_112.37)
 
 
+def _seed_zero_candidate_fixture(duck: DuckDBStore) -> None:
+    """没有任何行命中清理判据；但每行都是必须完整保留的 canary。
+
+    - 601318：保险股，但早于 CAS25（旧准则口径，必须保留）
+    - 601318：保险股，CAS25 后但占比 < 0.25（真实合同负债，必须保留）
+    - 600519：非保险股且高占比（行业判据外，必须保留）
+    """
+    _seed_stock(duck, "601318", "中国平安")
+    _seed_stock(duck, "600519", "贵州茅台", sw_level2=None)
+    _seed_balance(duck, "601318", "2013-12-31", contract_liabilities=49_156_000_000, total_liabilities=537_217_000_000)
+    _seed_balance(duck, "601318", "2024-06-30", contract_liabilities=1_000_000_000, total_liabilities=10_000_000_000)
+    _seed_balance(duck, "600519", "2025-12-31", contract_liabilities=40_000_000_000, total_liabilities=49_875_590_112.37)
+
+
 def _snapshot(duck: DuckDBStore) -> dict[str, float | None]:
     rows = duck.read_query(
         "SELECT stock_code, CAST(report_date AS VARCHAR) AS d, contract_liabilities "
@@ -121,6 +135,31 @@ def _redirect_backup_root(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> Pa
     root.mkdir()
     monkeypatch.setattr(_maintenance_safety, "PROJECT_ROOT", root)
     return root
+
+
+def _update_execute_lineno() -> int:
+    """当前 AST 中 repair() 内唯一 `execute(build_update_sql(...))` 的行号。
+
+    不写死源码行：写契约检查/注释等改动会让行号平移，但 scanner finding 必须
+    仍按 path/table/op 语义选中真实 SQL 执行点（task-216 F3）。
+    """
+    tree = ast.parse(REPAIR_SOURCE.read_text(encoding="utf-8"))
+    repair_fn = next(
+        node for node in tree.body
+        if isinstance(node, ast.FunctionDef) and node.name == "repair"
+    )
+    update_calls = [
+        node for node in ast.walk(repair_fn)
+        if isinstance(node, ast.Call)
+        and isinstance(node.func, ast.Attribute)
+        and node.func.attr == "execute"
+        and node.args
+        and isinstance(node.args[0], ast.Call)
+        and isinstance(node.args[0].func, ast.Name)
+        and node.args[0].func.id == "build_update_sql"
+    ]
+    assert len(update_calls) == 1, "repair() must contain exactly one execute(build_update_sql(...))"
+    return update_calls[0].lineno
 
 
 class _ObservedConn:
@@ -167,6 +206,14 @@ class _ObservedStore:
                 yield _ObservedConn(conn, self._events, self._lock_file)
         finally:
             self._events.append(("transaction_exit", self._lock_file.exists()))
+
+
+class _ReadObservedStore(_ObservedStore):
+    """在 `_ObservedStore` 基础上记录候选读取：不安全写参数必须在读候选之前拒绝。"""
+
+    def read_query(self, *args: Any, **kwargs: Any) -> Any:
+        self._events.append(("read_query", args))
+        return self._inner.read_query(*args, **kwargs)
 
 
 class _FaultConn(_ObservedConn):
@@ -378,6 +425,90 @@ def test_unsafe_write_flags_are_rejected_without_target_write(
         assert not (backup_root / ".planning").exists(), kwargs
 
 
+def test_zero_candidates_unsafe_write_flags_raise_before_db_read_lock_backup_or_write(
+    duckdb_store: DuckDBStore, database_paths: DatabasePathSet,
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path,
+) -> None:
+    """零候选（task-216 F1）：三个不安全写参数仍必须显式 ValueError。
+
+    不仅不能 no_candidates 兜底，还必须在候选 DB 读取、锁、备份、写之前失败；
+    canary 行完整，非法 lock 路径不被续用/转换。
+    """
+    _assert_isolated(database_paths)
+    _seed_zero_candidate_fixture(duckdb_store)
+    backup_root = _redirect_backup_root(monkeypatch, tmp_path)
+    before = _snapshot(duckdb_store)
+    lock_file = _lock_file(database_paths)
+    illegal_lock = (tmp_path / "other.duckdb").resolve()
+    events: list[tuple[Any, ...]] = []
+    observed = _ReadObservedStore(duckdb_store, events, lock_file)
+
+    assert insurance.select_repair_rows(duckdb_store) == [], "fixture must have zero candidates"
+    assert set(before) == {
+        "601318@2013-12-31", "601318@2024-06-30", "600519@2025-12-31",
+    }, "zero-candidate canary rows must exist before the unsafe matrix"
+    events.clear()
+
+    cases = [
+        ({"backup": False, "lock_path": database_paths.duckdb_path}, "backup=False"),
+        ({"backup": True, "lock_path": None}, "lock_path=None"),
+        ({"backup": True, "lock_path": illegal_lock}, "does not match"),
+    ]
+    for kwargs, match in cases:
+        with pytest.raises(ValueError, match=match):
+            insurance.repair(observed, yes=True, **kwargs)
+        assert events == [], f"unsafe args must reject before candidate DB read: {kwargs}"
+        assert _snapshot(duckdb_store) == pytest.approx(before), kwargs
+        assert not lock_file.exists(), kwargs
+        assert not illegal_lock.exists(), "illegal lock path must not be reused or converted"
+        assert not (backup_root / ".planning").exists(), kwargs
+
+
+def test_zero_candidates_valid_write_contract_finishes_without_lock_backup_or_dml(
+    duckdb_store: DuckDBStore, database_paths: DatabasePathSet,
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path,
+) -> None:
+    """合法写契约 + 真零候选：真实 no_candidates 自由收尾，不取锁/不备份/无 DML；
+    同一零候选库的 preview（yes=False，backup=False/lock_path=None）仍只读可 plan。"""
+    _assert_isolated(database_paths)
+    _seed_zero_candidate_fixture(duckdb_store)
+    backup_root = _redirect_backup_root(monkeypatch, tmp_path)
+    before = _snapshot(duckdb_store)
+    lock_file = _lock_file(database_paths)
+    events: list[tuple[Any, ...]] = []
+    observed = _ObservedStore(duckdb_store, events, lock_file)
+
+    def forbidden(*args: Any, **kwargs: Any) -> Any:
+        raise AssertionError(f"zero-candidate write path called write-side helper: {args!r} {kwargs!r}")
+
+    monkeypatch.setattr(insurance, "exclusive_update", forbidden)
+    monkeypatch.setattr(insurance, "backup_tables", forbidden)
+
+    report = insurance.repair(
+        observed, yes=True, backup=True, lock_path=database_paths.duckdb_path,
+    )
+    assert report["status"] == "no_candidates"
+    assert report["mode"] == "write"
+    assert report["dry_run"] is False
+    assert report["selected"]["rows"] == 0
+    assert report["written"] == 0
+    assert report["backup_dir"] is None
+    assert _snapshot(duckdb_store) == pytest.approx(before)
+    assert not lock_file.exists()
+    assert not (backup_root / ".planning").exists()
+    assert events == [], "valid zero-candidate write must not enter write/tx/execute paths"
+
+    preview = insurance.repair(observed, yes=False, backup=False, lock_path=None)
+    assert preview["mode"] == "dry_run"
+    assert preview["dry_run"] is True
+    assert preview["selected"]["rows"] == 0
+    assert preview["written"] == 0
+    assert _snapshot(duckdb_store) == pytest.approx(before)
+    assert not lock_file.exists()
+    assert not (backup_root / ".planning").exists()
+    assert events == []
+
+
 def test_external_update_lock_blocks_before_backup_and_write(
     duckdb_store: DuckDBStore, database_paths: DatabasePathSet,
     monkeypatch: pytest.MonkeyPatch, tmp_path: Path,
@@ -513,6 +644,6 @@ def test_scanner_accepts_validated_in_list_update_with_real_tx_backup_and_lock()
     assert finding.proof == "validated_in_list_update"
     assert finding.contract_problem == ""
     assert finding.has_lock and finding.requires_lock
-    assert finding.line == 271
+    assert finding.line == _update_execute_lineno()
     assert "exclusive_update(lock_path)" in finding.evidence
     assert "validated_literal_update" in finding.evidence

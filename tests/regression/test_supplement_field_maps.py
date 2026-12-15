@@ -868,8 +868,9 @@ def test_repair_script_is_idempotent_and_scoped(duckdb_store, database_paths, mo
     assert report["transaction_committed"] is True
     assert _backup_snapshot(duckdb_store, report["backup_dir"]) == pytest.approx(initial)
     again = repair_script.repair(
-        duckdb_store, yes=True, backup=False, lock_path=database_paths.duckdb_path,
+        duckdb_store, yes=True, backup=True, lock_path=database_paths.duckdb_path,
     )
+    assert again["status"] == "no_candidates"
     assert again["written"] == 0
     assert again["selected"]["rows"] == 0
 
