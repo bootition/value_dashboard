@@ -74,6 +74,10 @@ from app.core.storage.update_lock import (  # noqa: E402
     UpdateLockError,
     exclusive_update,
 )
+from scripts._maintenance_safety import (  # noqa: E402
+    reserve_backup_cohort,
+    resolve_backup_root,
+)
 
 logging.basicConfig(
     level=logging.INFO, format="%(asctime)s [%(levelname)s] %(message)s", datefmt="%H:%M:%S"
@@ -309,10 +313,19 @@ def main() -> None:
         logger.info("[DRY RUN] 未写库；加 --yes 执行")
         return
 
-    backup_dir = (
-        PROJECT_ROOT / ".planning" / f"maintenance-backup-star-volume-rows-{datetime.now():%Y%m%d_%H%M%S}"
-    )
-    backup_dir.mkdir(parents=True, exist_ok=True)
+    # 固定备份根：仍是 <project>/.planning，但走共享锚点事实（task-232）。
+    # 纯校验在拿锁/建目录/COPY/UPDATE 之前完成；非法根有界 exit 2。
+    backup_root = PROJECT_ROOT / ".planning"
+    try:
+        resolve_backup_root(
+            backup_root,
+            env=paths.env,
+            run_root=paths.run_root,
+            project_root=PROJECT_ROOT,
+        )
+    except PathIsolationError as error:
+        logger.error("[ERROR] 备份路径校验失败: %s", error)
+        raise SystemExit(2) from error
     affected: set[str] = {str(r["stock_code"]) for r in raw_plan}
     affected.update(str(r["stock_code"]) for r in qfq_plan)
     stats: dict[str, int] = {}
@@ -321,6 +334,20 @@ def main() -> None:
         # 外层单写者锁 + 真 store.transaction()：备份、raw/qfq 联动、可选 avg_volume
         # 与提交前终检全部属于同一个 cohort / 同一个 BEGIN…COMMIT（或 ROLLBACK）。
         with exclusive_update(paths.duckdb_path), duck.transaction() as conn:
+            try:
+                backup_dir = reserve_backup_cohort(
+                    backup_root,
+                    env=paths.env,
+                    run_root=paths.run_root,
+                    project_root=PROJECT_ROOT,
+                    stem=(
+                        "maintenance-backup-star-volume-rows-"
+                        f"{datetime.now():%Y%m%d_%H%M%S}"
+                    ),
+                )
+            except PathIsolationError as error:
+                logger.error("[ERROR] 备份目录校验/创建失败: %s", error)
+                raise SystemExit(2) from error
             raw_where = f"""
                 {_star_where('price_daily_raw')}
                   AND turnover IS NOT NULL AND volume > 0 AND close > 0

@@ -142,11 +142,16 @@ from app.core.storage.duckdb_store import (  # noqa: E402
 from app.core.storage.path_policy import (  # noqa: E402
     DatabasePathSet,
     PathIsolationError,
+    VdEnv,
     resolve_and_validate_paths,
 )
 from app.core.storage.update_lock import (  # noqa: E402
     UpdateLockError,
     exclusive_update,
+)
+from scripts._maintenance_safety import (  # noqa: E402
+    reserve_backup_attempt,
+    resolve_backup_root,
 )
 
 logging.basicConfig(level=logging.INFO, format="%(asctime)s [%(levelname)s] %(message)s", datefmt="%H:%M:%S")
@@ -553,25 +558,32 @@ def turnover_health(duck: DuckDBStore) -> list[dict[str, Any]]:
 # ─── 写库 ──────────────────────────────────────────────────────────────
 
 
-def _backup_dir(root: Path) -> Path:
-    """为**一次** apply/restore attempt 建独占备份目录。
+def _backup_dir(root: Path, *, paths: DatabasePathSet | None = None) -> Path:
+    """为**一次** apply/restore attempt 建独占备份目录（task-232 接入共享事实）。
 
-    旧实现是秒级时间戳 + ``exist_ok=True``：同一秒内的两次尝试复用同一目录，
-    后一次直接覆盖前一次的 ``plan.json`` / ``*.before-restore.parquet``（旧件
-    丢失且无法回溯）。现在保留 ``maintenance-backup-star-volume-`` 前缀与默认根
-    目录约定，但追加随机后缀并用 ``exist_ok=False`` 原子创建；碰撞就换后缀重试，
-    绝不覆盖、不删旧文件、不 sleep。
+    保留 ``maintenance-backup-star-volume-`` 前缀与随机后缀命名（同一秒/随机碰撞
+    都会继续换后缀重试），但锚点校验与原子唯一分配统一走
+    ``scripts._maintenance_safety.reserve_backup_attempt``：不覆盖、不删旧文件、
+    不 sleep。生产调用必须传 ``paths``（可信锚点来自已验证档位）；仅旧单元测试
+    直接调用时以 ``root`` 自身作为临时锚点（不用于正式写路径）。
     """
-    root.mkdir(parents=True, exist_ok=True)
+    if paths is not None:
+        env, run_root, project_root = paths.env, paths.run_root, PROJECT_ROOT
+    else:
+        env, run_root, project_root = VdEnv.TEST, root, root
     stamp = datetime.now().strftime("%Y%m%d_%H%M%S")
-    for _attempt in range(64):
-        path = root / f"{_BACKUP_PREFIX}{stamp}-{uuid.uuid4().hex[:12]}"
-        try:
-            path.mkdir(exist_ok=False)
-        except FileExistsError:
-            continue
-        return path
-    raise RuntimeError(f"无法为 {root} 分配唯一备份目录（64 次尝试均碰撞）")
+
+    def _name(_ordinal: int) -> str:
+        return f"{_BACKUP_PREFIX}{stamp}-{uuid.uuid4().hex[:12]}"
+
+    return reserve_backup_attempt(
+        root,
+        env=env,
+        run_root=run_root,
+        project_root=project_root,
+        name_factory=_name,
+        max_attempts=64,
+    )
 
 
 def _create_keys_table(conn: Any, table: str, plan: TablePlan) -> None:
@@ -796,10 +808,16 @@ def apply_plan(
     backup_root: Path,
     recompute_avg_volume: bool,
 ) -> Path:
-    directory = _backup_dir(backup_root)
+    guard_root = resolve_backup_root(
+        backup_root,
+        env=paths.env,
+        run_root=paths.run_root,
+        project_root=PROJECT_ROOT,
+    )
     multiplier = _require_positive_finite("INFLATION", INFLATION)
     try:
         with exclusive_update(paths.duckdb_path), duck.transaction() as conn:
+            directory = _backup_dir(guard_root, paths=paths)
             backed_up: dict[str, int] = {}
             for plan in plans:
                 _create_keys_table(conn, plan.table, plan)
@@ -1253,7 +1271,13 @@ def _verify_restore_table(
         )
 
 
-def restore_backup(duck: DuckDBStore, paths: DatabasePathSet, directory: Path) -> None:
+def restore_backup(
+    duck: DuckDBStore,
+    paths: DatabasePathSet,
+    directory: Path,
+    *,
+    backup_root: Path | None = None,
+) -> None:
     """用同目录 plan.json + parquet 把 volume 逐值写回原值。
 
     校验、写前快照、更新、恢复后复查都在**同一把单写者锁 + 同一事务**内；
@@ -1261,6 +1285,31 @@ def restore_backup(duck: DuckDBStore, paths: DatabasePathSet, directory: Path) -
     绝不允许"缺件跳过 + warning + 报成功"；plan.json 的逐股
     ``(stock_code, boundary, rows)`` 是恢复校验的一部分，不是注释。
     """
+    # 只读恢复来源（directory）与写前快照输出（guard_dir）分开：
+    # restore 来源可以是受信任根之外的合法快照证据（只读、不改、不在其父目录写）；
+    # 写前当前值快照只能落到可信备份根内的新建唯一目录。
+    if backup_root is not None:
+        guard_root = resolve_backup_root(
+            backup_root,
+            env=paths.env,
+            run_root=paths.run_root,
+            project_root=PROJECT_ROOT,
+        )
+    else:
+        try:
+            guard_root = resolve_backup_root(
+                directory.parent,
+                env=paths.env,
+                run_root=paths.run_root,
+                project_root=PROJECT_ROOT,
+            )
+        except PathIsolationError:
+            guard_root = resolve_backup_root(
+                PROJECT_ROOT / ".planning",
+                env=paths.env,
+                run_root=paths.run_root,
+                project_root=PROJECT_ROOT,
+            )
     guard_dir: Path | None = None
     try:
         with exclusive_update(paths.duckdb_path), duck.transaction() as conn:
@@ -1270,7 +1319,7 @@ def restore_backup(duck: DuckDBStore, paths: DatabasePathSet, directory: Path) -
                 source = directory / f"{_dml_table(table)}.parquet"
                 _validate_restore_table(conn, table, source, plans[table])
                 sources[table] = source
-            guard_dir = _backup_dir(directory.parent)
+            guard_dir = _backup_dir(guard_root, paths=paths)
             for table in TABLES:
                 _copy_current_values(
                     conn,
@@ -1323,8 +1372,8 @@ def _parse_args(argv: Sequence[str] | None) -> argparse.Namespace:
                         help="顺带重算 indicator_snapshot.avg_volume（仅整窗污染时精确）")
     parser.add_argument("--restore", metavar="DIR", default=None,
                         help="用指定备份目录把 volume 复原（同样需要 --yes）")
-    parser.add_argument("--backup-root", default=str(PROJECT_ROOT / ".planning"),
-                        help="备份根目录")
+    parser.add_argument("--backup-root", default=None,
+                        help="备份根目录（缺省 <project>/.planning）")
     parser.add_argument("--json-out", default=None, help="将判定结果另存为 JSON（只读）")
     return parser.parse_args(argv)
 
@@ -1361,14 +1410,18 @@ def main(argv: Sequence[str] | None = None) -> int:
         if not args.yes:
             logger.info("[DRY RUN] 将从 %s 回滚 volume；加 --yes 执行", directory)
             return 0
+        explicit_backup_root = Path(args.backup_root) if args.backup_root else None
         try:
-            restore_backup(duck, paths, directory)
+            restore_backup(duck, paths, directory, backup_root=explicit_backup_root)
         except RestoreIntegrityError as error:
             logger.error(
                 "[RESTORE][ABORT] 备份/计划/库不一致，已整体回滚、未写入任何行：%s",
                 error,
             )
             return 4
+        except PathIsolationError as error:
+            logger.error("[ERROR] 备份路径校验失败: %s", error)
+            return 2
         _log_health(duck, "回滚后")
         return 0
 
@@ -1391,8 +1444,9 @@ def main(argv: Sequence[str] | None = None) -> int:
     if total_rows == 0:
         logger.info("没有需要修复的行（幂等：已修复过或本库无该问题）")
         return 0
+    backup_root = Path(args.backup_root) if args.backup_root else PROJECT_ROOT / ".planning"
     if not args.yes:
-        logger.info("[DRY RUN] 未写库；加 --yes 执行（写前会 COPY 备份受影响行到 %s/）", args.backup_root)
+        logger.info("[DRY RUN] 未写库；加 --yes 执行（写前会 COPY 备份受影响行到 %s/）", backup_root)
         return 0
 
     try:
@@ -1401,9 +1455,12 @@ def main(argv: Sequence[str] | None = None) -> int:
             paths,
             plans,
             options=options,
-            backup_root=Path(args.backup_root),
+            backup_root=backup_root,
             recompute_avg_volume=args.recompute_avg_volume,
         )
+    except PathIsolationError as error:
+        logger.error("[ERROR] 备份路径校验失败: %s", error)
+        return 2
     except StalePlanError as error:
         logger.error(
             "[WRITE][ABORT] 取锁后重验失败，未写入任何行（事务已回滚）：%s", error

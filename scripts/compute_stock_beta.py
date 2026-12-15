@@ -101,6 +101,11 @@ from app.core.storage.update_lock import (  # noqa: E402
     any_write_lock_active,
     exclusive_update,
 )
+from scripts._maintenance_safety import (  # noqa: E402
+    reserve_backup_cohort,
+    reserve_custom_backup_dir,
+    resolve_backup_root,
+)
 
 logging.basicConfig(
     level=logging.INFO,
@@ -647,6 +652,8 @@ def backup_table(duck: DuckDBStore, backup_dir: Path) -> dict[str, Any]:
     """整表备份到 parquet，并把备份读回与表行数对账（备份≠表即中止写入）。"""
     backup_dir.mkdir(parents=True, exist_ok=True)
     target_path = backup_dir / f"{TABLE}.parquet"
+    if target_path.exists():
+        raise FileExistsError(f"备份目标已存在，拒绝覆盖：{target_path}")
     quoted = str(target_path).replace("'", "''")
     with duck.transaction() as conn:
         source_rows = int(conn.execute(f"SELECT COUNT(*) FROM {TABLE}").fetchone()[0])
@@ -814,12 +821,54 @@ def main(argv: list[str] | None = None) -> int:
     write_report: dict[str, Any] | None = None
     backup_info: dict[str, Any] | None = None
     if write and rows:
-        backup_dir = (
-            Path(args.backup_dir) if args.backup_dir
-            else PROJECT_ROOT / ".planning" / f"maintenance-backup-stock-beta-{datetime.now():%Y%m%d_%H%M%S}"
-        )
+        backup_stem = f"maintenance-backup-stock-beta-{datetime.now():%Y%m%d_%H%M%S}"
+        if args.backup_dir:
+            backup_root: Path | None = None
+            try:
+                backup_root = resolve_backup_root(
+                    args.backup_dir,
+                    env=paths.env,
+                    run_root=paths.run_root,
+                    project_root=PROJECT_ROOT,
+                )
+            except PathIsolationError as error:
+                print(f"[ABORT] --backup-dir 校验失败，未写库：{error}", file=sys.stderr)
+                return 2
+        else:
+            backup_root = PROJECT_ROOT / ".planning"
+            try:
+                resolve_backup_root(
+                    backup_root,
+                    env=paths.env,
+                    run_root=paths.run_root,
+                    project_root=PROJECT_ROOT,
+                )
+            except PathIsolationError as error:
+                print(f"[ABORT] 备份路径校验失败，未写库：{error}", file=sys.stderr)
+                return 2
         try:
             with exclusive_update(paths.duckdb_path):
+                try:
+                    if args.backup_dir:
+                        assert backup_root is not None
+                        backup_dir = reserve_custom_backup_dir(
+                            backup_root,
+                            env=paths.env,
+                            run_root=paths.run_root,
+                            project_root=PROJECT_ROOT,
+                            stem=backup_stem,
+                        )
+                    else:
+                        backup_dir = reserve_backup_cohort(
+                            backup_root,
+                            env=paths.env,
+                            run_root=paths.run_root,
+                            project_root=PROJECT_ROOT,
+                            stem=backup_stem,
+                        )
+                except PathIsolationError as error:
+                    print(f"[ABORT] 备份目录校验/分配失败，未写库：{error}", file=sys.stderr)
+                    return 2
                 try:
                     backup_info = backup_table(duck, backup_dir)
                 except Exception as error:  # noqa: BLE001 - 备份失败必须中止写入

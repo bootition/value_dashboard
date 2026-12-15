@@ -63,12 +63,18 @@ from app.core.storage.cold_archive_guard import guard_writable_or_exit  # noqa: 
 from app.core.storage.duckdb_store import DuckDBStore  # noqa: E402
 from app.core.storage.path_policy import (  # noqa: E402
     PathIsolationError,
+    VdEnv,
     require_formal_maintenance_paths,
 )
 from app.core.storage.update_lock import (  # noqa: E402
     UpdateLockError,
     any_write_lock_active,
     exclusive_update,
+)
+from scripts._maintenance_safety import (  # noqa: E402
+    reserve_backup_cohort,
+    resolve_backup_destination,
+    resolve_backup_root,
 )
 
 logging.basicConfig(level=logging.INFO, format="%(asctime)s [%(levelname)s] %(message)s", datefmt="%H:%M:%S")
@@ -142,11 +148,24 @@ def _build_plan(csmar: pd.DataFrame, targets: pd.DataFrame) -> pd.DataFrame:
 
 
 def _backup(duck: DuckDBStore, tag: str) -> Path:
-    out = PROJECT_ROOT / ".planning" / f"maintenance-backup-{tag}-{datetime.now():%Y%m%d_%H%M%S}"
-    out.mkdir(parents=True, exist_ok=True)
+    root = PROJECT_ROOT / ".planning"
+    out = reserve_backup_cohort(
+        root,
+        env=VdEnv.FORMAL,
+        run_root=None,
+        project_root=PROJECT_ROOT,
+        stem=f"maintenance-backup-{tag}-{datetime.now():%Y%m%d_%H%M%S}",
+    )
     with duck.write_connection() as conn:
         for table in ("income_statement", "source_audit", "fetch_batch"):
-            conn.execute(f"COPY {table} TO '{str(out / (table + '.parquet')).replace(chr(39), chr(39)*2)}' (FORMAT PARQUET)")
+            target = resolve_backup_destination(
+                out / f"{table}.parquet",
+                env=VdEnv.FORMAL,
+                run_root=None,
+                project_root=PROJECT_ROOT,
+            )
+            target_sql = str(target).replace("'", "''")
+            conn.execute(f"COPY {table} TO '{target_sql}' (FORMAT PARQUET)")
     logger.info("[BACKUP] 受影响表已备份到 %s", out)
     return out
 
@@ -276,6 +295,20 @@ def main(argv: list[str] | None = None) -> int:
         logger.info("没有可回填的行，退出。")
         return 0
 
+    # 固定快照根仍是 <project>/.planning；写前（拿锁/COPY 之前）校验锚点，
+    # 非法根有界返回 2，不建目录、不写库。
+    backup_root = PROJECT_ROOT / ".planning"
+    try:
+        resolve_backup_root(
+            backup_root,
+            env=paths.env,
+            run_root=paths.run_root,
+            project_root=PROJECT_ROOT,
+        )
+    except PathIsolationError as error:
+        logger.error("[ERROR] 备份路径校验失败: %s", error)
+        return 2
+
     guard_writable_or_exit(
         duck, ("income_statement", "source_audit", "fetch_batch"), logger=logger
     )
@@ -284,6 +317,9 @@ def main(argv: list[str] | None = None) -> int:
         with exclusive_update(paths.duckdb_path):
             backup_dir = _backup(duck, "csmar-deducted-profit")
             result = _apply(duck, plan, backup_dir)
+    except PathIsolationError as error:
+        logger.error("[ERROR] 备份目录校验/分配失败: %s", error)
+        return 2
     except UpdateLockError as error:
         logger.error("检测到其他写者持锁，拒绝并发写入: %s", error)
         raise SystemExit(3) from None

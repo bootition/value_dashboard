@@ -21,6 +21,7 @@ from __future__ import annotations
 import os
 import re
 import stat
+from collections.abc import Callable
 from datetime import datetime
 from pathlib import Path
 
@@ -235,6 +236,53 @@ def resolve_backup_root(
     )
 
 
+def reserve_backup_attempt(
+    raw_root: str | Path,
+    *,
+    env: VdEnv,
+    run_root: Path | None,
+    project_root: Path,
+    name_factory: Callable[[int], str],
+    max_attempts: int = _MAX_COHORT_ATTEMPTS,
+) -> Path:
+    """Reserve one new, unique backup directory using a caller-provided naming rule.
+
+    Every attempt first validates the candidate through the same pure
+    ``resolve_backup_destination`` facts (trusted anchor, no ``..``, no
+    links/junctions on any existing component, no non-directory parent), then
+    atomically claims it with ``mkdir(parents=True, exist_ok=False)``.  An
+    existing directory is treated as a collision and the next name is tried;
+    an existing file, a file parent, or a link is rejected before any COPY.
+    No overwrite/reuse, no sleep.  This is the single uniqueness/reservation
+    rule shared by every caller (task-232); callers never reimplement it.
+    """
+    if not callable(name_factory):
+        raise PathIsolationError(f"name_factory 必须可调用: {name_factory!r}")
+    if max_attempts < 1:
+        raise PathIsolationError(f"max_attempts 必须 >= 1: {max_attempts!r}")
+    for ordinal in range(max_attempts):
+        name = name_factory(ordinal)
+        _validate_component(name, what="备份目录名")
+        if len(name) > _MAX_COMPONENT_CHARS:
+            raise PathIsolationError(f"备份目录名过长 (>{_MAX_COMPONENT_CHARS}): {name!r}")
+        destination = resolve_backup_destination(
+            raw_root,
+            env=env,
+            run_root=run_root,
+            project_root=project_root,
+            components=(name,),
+        )
+        try:
+            destination.mkdir(parents=True, exist_ok=False)
+        except FileExistsError:
+            continue
+        return destination
+    raise PathIsolationError(
+        f"无法为备份创建唯一目录（连续 {max_attempts} 个候选已存在）: "
+        f"{name_factory(0)}"
+    )
+
+
 def reserve_backup_cohort(
     raw_root: str | Path,
     *,
@@ -256,24 +304,68 @@ def reserve_backup_cohort(
     _validate_component(stem, what="备份目录名")
     if len(stem) > _MAX_COHORT_STEM_CHARS:
         raise PathIsolationError(f"备份目录名前缀过长 (>{_MAX_COHORT_STEM_CHARS}): {stem!r}")
-    for ordinal in range(_MAX_COHORT_ATTEMPTS):
-        name = stem if ordinal == 0 else f"{stem}-{ordinal}"
-        if len(name) > _MAX_COMPONENT_CHARS:
-            raise PathIsolationError(f"备份目录名过长 (>{_MAX_COMPONENT_CHARS}): {name!r}")
-        destination = resolve_backup_destination(
-            raw_root,
-            env=env,
-            run_root=run_root,
-            project_root=project_root,
-            components=(name,),
-        )
+
+    def _name(ordinal: int) -> str:
+        return stem if ordinal == 0 else f"{stem}-{ordinal}"
+
+    return reserve_backup_attempt(
+        raw_root,
+        env=env,
+        run_root=run_root,
+        project_root=project_root,
+        name_factory=_name,
+    )
+
+
+def reserve_custom_backup_dir(
+    raw_root: str | Path,
+    *,
+    env: VdEnv,
+    run_root: Path | None,
+    project_root: Path,
+    stem: str,
+) -> Path:
+    """Reserve a user-supplied final backup directory without overwriting old data.
+
+    ``raw_root`` is the exact directory the user asked for (e.g. a
+    ``--backup-dir`` argument).  It is validated through the same trusted
+    anchor facts.  When the exact directory is absent it is created atomically
+    and returned as the actual destination; a concurrent winner makes the
+    loser fall through to the existing-directory rule.  When the exact
+    directory already exists and is empty, it is used as-is.  When it already
+    holds data (old parquet or any other file), the caller never overwrites it:
+    a unique cohort named ``stem`` / ``stem-1`` / ... is reserved **inside**
+    it through the shared generator, so consecutive backups all keep old
+    fields.  Callers must report the returned path, not the raw argument, and
+    must call this while holding the single-writer lock so reusing an existing
+    empty directory cannot race another writer.
+    """
+    _validate_component(stem, what="备份目录名")
+    if len(stem) > _MAX_COHORT_STEM_CHARS:
+        raise PathIsolationError(f"备份目录名前缀过长 (>{_MAX_COHORT_STEM_CHARS}): {stem!r}")
+    exact = resolve_backup_destination(
+        raw_root,
+        env=env,
+        run_root=run_root,
+        project_root=project_root,
+    )
+    if not exact.exists():
         try:
-            destination.mkdir(parents=True, exist_ok=False)
+            exact.mkdir(parents=True, exist_ok=False)
         except FileExistsError:
-            continue
-        return destination
-    raise PathIsolationError(
-        f"无法为备份创建唯一目录（连续 {_MAX_COHORT_ATTEMPTS} 个候选已存在）: {stem}"
+            pass
+        else:
+            return exact
+    if not exact.is_dir():
+        raise PathIsolationError(f"备份目录已存在但不是目录: {exact}")
+    if not any(exact.iterdir()):
+        return exact
+    return reserve_backup_cohort(
+        exact,
+        env=env,
+        run_root=run_root,
+        project_root=project_root,
+        stem=stem,
     )
 
 
