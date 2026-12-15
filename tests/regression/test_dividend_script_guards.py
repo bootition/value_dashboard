@@ -5,13 +5,20 @@ monkeypatched to the fixture-validated temp DatabasePathSet; backups write to a
 temp project_root (never the repository .planning); real helper functions
 (exclusive_update, backup_tables, init_duckdb_schema, duck.transaction) are
 wrapped by recording spies, never replaced with bare lock=True assertions.
+
+Task-195: the single-line old-default repair mutant is never executed in this
+pytest process; it runs only in a private scratch-project copy under tmp_path
+via a bounded system-python child (real PathPolicy, temp DuckDB/SQLite, lock,
+backup and transaction), while the parent asserts process/path separation.
 """
 from __future__ import annotations
 
 import contextlib
-import importlib.util
+import hashlib
 import json
 import os
+import shutil
+import subprocess
 import sys
 import time
 from pathlib import Path
@@ -31,6 +38,7 @@ from app.core.storage.path_policy import (  # noqa: E402
     PathIsolationError,
     VdEnv,
     canonicalize_path,
+    shared_data_roots,
 )
 from scripts import _maintenance_safety  # noqa: E402
 from scripts import apply_dividend_history as apply_mod  # noqa: E402
@@ -62,6 +70,13 @@ def _assert_isolated_temp(paths: DatabasePathSet) -> Path:
     project = canonicalize_path(PROJECT_ROOT)
     assert root != project and project not in root.parents, f"refusing non-temp root: {root}"
     return root
+
+
+def _is_within(path: str | Path, root: str | Path) -> bool:
+    """True when ``path`` equals ``root`` or lives below it (canonicalized)."""
+    resolved = canonicalize_path(path)
+    resolved_root = canonicalize_path(root)
+    return resolved == resolved_root or resolved_root in resolved.parents
 
 
 def _update_lock(paths: DatabasePathSet) -> Path:
@@ -963,39 +978,679 @@ def test_single_guard_mutations_are_rejected_by_scanner(name: str, tmp_path: Pat
     assert any(f.violation for f in findings), f"{name} was not rejected: {[f.describe() for f in findings]}"
 
 
+_ISOLATED_CHILD_SCRIPT = r'''"""Task-195 isolated child: run the old-default repair mutant on a private scratch layout."""
+from __future__ import annotations
+
+import contextlib
+import io
+import json
+import os
+import sys
+from pathlib import Path
+
+
+def _inside(child: Path, parent: Path) -> bool:
+    child_s = os.path.normcase(str(child)).rstrip("\\/")
+    parent_s = os.path.normcase(str(parent)).rstrip("\\/")
+    return child_s == parent_s or child_s.startswith(parent_s + os.sep)
+
+
+def _audit_guard(work: Path, forbidden: tuple[Path, ...]):
+    violations: list[str] = []
+    write_flags = os.O_WRONLY | os.O_RDWR | os.O_CREAT | os.O_TRUNC | os.O_APPEND
+    mutating = {
+        "os.mkdir", "os.rmdir", "os.remove", "os.rename", "os.replace",
+        "os.link", "os.symlink", "os.truncate", "shutil.copyfile", "shutil.rmtree",
+    }
+
+    def _path(raw):
+        if isinstance(raw, (str, bytes, os.PathLike)):
+            try:
+                text = os.fspath(raw)
+                if isinstance(text, bytes):
+                    text = os.fsdecode(text)
+                return Path(os.path.abspath(text))
+            except (OSError, ValueError):
+                return None
+        return None
+
+    def _deny_path(action: str, raw) -> None:
+        path = _path(raw)
+        if path is None:
+            return
+        for root in forbidden:
+            if _inside(path, root):
+                violations.append(f"formal:{action}:{path}")
+                raise PermissionError(f"child may not touch formal path: {path}")
+        if not _inside(path, work):
+            violations.append(f"outside:{action}:{path}")
+            raise PermissionError(f"child mutation outside work: {path}")
+
+    def hook(event: str, args: tuple) -> None:
+        if event == "open":
+            raw, mode, flags = args
+            path = _path(raw)
+            if path is None:
+                return
+            for root in forbidden:
+                if _inside(path, root):
+                    violations.append(f"formal:open:{path}")
+                    raise PermissionError(f"child may not open formal path: {path}")
+            is_write = (isinstance(mode, str) and any(ch in mode for ch in "wax+")) or (
+                isinstance(flags, int) and bool(flags & write_flags)
+            )
+            if is_write:
+                _deny_path("open-write", raw)
+        elif event in mutating:
+            for raw in args[:2]:
+                _deny_path(event, raw)
+
+    return hook, violations
+
+
+def _report_from_stdout(text: str) -> dict:
+    decoder = json.JSONDecoder()
+    pos = len(text)
+    while True:
+        pos = text.rfind("{", 0, pos)
+        if pos < 0:
+            break
+        try:
+            obj, _ = decoder.raw_decode(text[pos:])
+        except ValueError:
+            continue
+        if isinstance(obj, dict) and "mode" in obj and "status" in obj:
+            return obj
+    raise AssertionError(f"no JSON report in captured main stdout: {text!r}")
+
+
+def main() -> int:
+    work = Path(sys.argv[1]).resolve()
+    scratch = Path(sys.argv[2]).resolve()
+    repo = Path(sys.argv[3]).resolve()
+    parent_pid = int(sys.argv[4])
+    base_tmp = Path(sys.argv[5]).resolve()
+    forbidden = tuple(Path(value).resolve() for value in sys.argv[6:])
+
+    checks: list[dict[str, object]] = []
+
+    def check(name: str, ok: bool, detail: object = "") -> None:
+        checks.append({"check": name, "ok": bool(ok), "detail": str(detail)[:400]})
+        if not ok:
+            raise AssertionError(f"isolation check failed: {name}: {detail}")
+
+    check("child_pid_distinct_from_parent", os.getpid() != parent_pid, os.getpid())
+    check("work_under_test_tmp", work != base_tmp and base_tmp in work.parents, (work, base_tmp))
+    check("work_outside_source_repo", work != repo and repo not in work.parents, "source repo not an ancestor")
+    check("scratch_inside_work", scratch != work and work in scratch.parents, "scratch project under work")
+    check("scratch_outside_source_repo", scratch != repo and repo not in scratch.parents, "scratch not source")
+    outside = [str(root) for root in forbidden if root in work.parents or work == root or root in scratch.parents or scratch == root]
+    check("work_and_scratch_outside_formal_roots", not outside, outside)
+    check("forbidden_roots_nonempty", len(forbidden) >= 2, len(forbidden))
+
+    env_duck = Path(os.environ["VD_DUCKDB_PATH"]).resolve()
+    env_sqlite = Path(os.environ["VD_SQLITE_PATH"]).resolve()
+    data_root = scratch / "data"
+    check(
+        "env_formal_scratch_profile",
+        os.environ.get("VD_ENV") == "formal" and os.environ.get("VD_FORMAL_ACK") == "confirmed",
+        (os.environ.get("VD_ENV"), os.environ.get("VD_FORMAL_ACK")),
+    )
+    check(
+        "env_db_paths_only_in_scratch_layout",
+        env_duck == data_root / "valuedashboard.duckdb" and env_sqlite == data_root / "valuedashboard.sqlite",
+        "DB/SQLite paths under scratch/data",
+    )
+    check(
+        "env_db_paths_not_formal",
+        all(not _inside(env_duck, root) and not _inside(env_sqlite, root) for root in forbidden),
+        "env paths outside all forbidden roots",
+    )
+
+    hook, violations = _audit_guard(work, forbidden)
+    sys.addaudithook(hook)
+
+    cleaned = []
+    for entry in sys.path:
+        if not entry:
+            continue
+        try:
+            resolved = Path(entry).resolve()
+        except OSError:
+            continue
+        if resolved == repo or _inside(resolved, repo):
+            continue
+        cleaned.append(entry)
+    sys.path[:] = cleaned
+    sys.path.insert(0, str(scratch))
+    check(
+        "sys_path_has_no_source_repo_entry",
+        all(not _inside(Path(entry).resolve(), repo) for entry in sys.path if entry),
+        "source repo removed from sys.path",
+    )
+
+    import pandas as pd  # noqa: E402
+
+    import app  # noqa: E402
+    from app.core.storage.duckdb_store import DuckDBStore  # noqa: E402
+    from app.core.storage.path_policy import VdEnv  # noqa: E402
+    from app.core.storage.schema import init_duckdb_schema, init_sqlite_schema  # noqa: E402
+    from app.core.storage.sqlite_store import SQLiteStore  # noqa: E402
+    from scripts import _maintenance_safety  # noqa: E402
+    from scripts import repair_dividend_announcement_dates as mutant  # noqa: E402
+
+    import importlib
+    policy_mod = importlib.import_module("app.core.storage.path_policy")
+    script_roots = [Path(entry).resolve() for entry in getattr(__import__("scripts"), "__path__", [])]
+    check("app_package_loaded_from_scratch", _inside(Path(app.__file__).resolve(), scratch), "app under scratch")
+    check(
+        "scripts_package_prefers_scratch_and_avoids_repo",
+        bool(script_roots)
+        and _inside(script_roots[0], scratch)
+        and not any(_inside(entry, repo) for entry in script_roots),
+        (str(script_roots[0]) if script_roots else "", len(script_roots)),
+    )
+    check("policy_module_loaded_from_scratch", _inside(Path(policy_mod.__file__).resolve(), scratch), "policy under scratch")
+    check("policy_project_root_is_scratch", policy_mod.project_root() == scratch, policy_mod.project_root())
+    check("policy_data_root_is_scratch", policy_mod.data_root() == data_root, policy_mod.data_root())
+    check("mutant_source_loaded_from_scratch", _inside(Path(mutant.__file__).resolve(), scratch), "mutant under scratch")
+    check("maintenance_safety_loaded_from_scratch",
+          _inside(Path(_maintenance_safety.__file__).resolve(), scratch) and _maintenance_safety.PROJECT_ROOT == scratch,
+          _maintenance_safety.PROJECT_ROOT)
+
+    app_repo_modules = []
+    for name, module in list(sys.modules.items()):
+        if not (name == "app" or name.startswith("app.") or name == "scripts" or name.startswith("scripts.")):
+            continue
+        module_file = getattr(module, "__file__", None)
+        if module_file and _inside(Path(module_file).resolve(), repo):
+            app_repo_modules.append(name)
+    check("no_app_or_scripts_module_from_source_repo", not app_repo_modules, app_repo_modules)
+
+    paths = policy_mod.require_formal_maintenance_paths()
+    check("path_policy_validated_formal_scratch", paths.env is VdEnv.FORMAL, paths.env)
+    check("path_policy_run_root_is_scratch_data", paths.run_root == data_root, paths.run_root)
+    check("path_policy_db_paths_match_env", paths.duckdb_path == env_duck and paths.sqlite_path == env_sqlite,
+          "path policy matches env")
+    check("path_policy_paths_outside_formal_roots",
+          all(not _inside(paths.duckdb_path, root) and not _inside(paths.sqlite_path, root)
+              and not _inside(paths.run_root, root) for root in forbidden),
+          "validated paths outside forbidden roots")
+
+    data_root.mkdir(parents=True, exist_ok=True)
+    sqlite_store = SQLiteStore(paths=paths)
+    init_sqlite_schema(sqlite_store)
+    store = DuckDBStore(paths=paths)
+    init_duckdb_schema(store)
+    with store.write_connection() as conn:
+        conn.execute(
+            "INSERT INTO dividends (stock_code, ex_date, announcement_date, dividend_per_share) "
+            "VALUES (?, CAST(? AS DATE), NULL, ?)",
+            ["600008", "2024-06-30", 0.5],
+        )
+
+    calls: list[tuple[str, str]] = []
+
+    def fake_cninfo(symbol: str):
+        calls.append(("cninfo", symbol))
+        return pd.DataFrame([{"除权日": "2024-06-30", "实施方案公告日期": "2024-05-01"}])
+
+    def fake_empty(source: str):
+        def inner(symbol: str):
+            calls.append((source, symbol))
+            return pd.DataFrame()
+        return inner
+
+    mutant.ak.stock_dividend_cninfo = fake_cninfo
+    mutant.ak.stock_fhps_detail_em = fake_empty("eastmoney")
+    mutant.ak.stock_fhps_detail_ths = fake_empty("ths")
+
+    lock_file = data_root / ".value-dashboard.update.lock"
+    events: list[tuple] = []
+    real_lock = mutant.exclusive_update
+
+    @contextlib.contextmanager
+    def lock_spy(path):
+        events.append(("lock_enter", lock_file.exists(), str(path)))
+        try:
+            with real_lock(path):
+                events.append(("lock_held", lock_file.exists(), str(path)))
+                yield
+        finally:
+            events.append(("lock_exit", lock_file.exists(), str(path)))
+
+    mutant.exclusive_update = lock_spy
+
+    real_confirm = mutant.confirm_destructive
+
+    def confirm_spy(yes: bool) -> bool:
+        events.append(("confirm_enter", lock_file.exists(), bool(yes)))
+        ok = real_confirm(yes)
+        events.append(("confirm_exit", lock_file.exists(), bool(ok)))
+        return ok
+
+    mutant.confirm_destructive = confirm_spy
+
+    real_init = mutant.init_duckdb_schema
+
+    def init_spy(target) -> None:
+        events.append(("init_schema", lock_file.exists()))
+        real_init(target)
+
+    mutant.init_duckdb_schema = init_spy
+
+    real_backup = mutant.backup_tables
+
+    def backup_spy(duck, tables, tag):
+        events.append(("backup", lock_file.exists(), list(tables), tag))
+        return real_backup(duck, tables, tag)
+
+    mutant.backup_tables = backup_spy
+
+    real_repair = mutant.repair
+
+    def repair_spy(duck, init, planned_codes=None):
+        events.append(("repair_enter", lock_file.exists()))
+        try:
+            outcome = real_repair(duck, init, planned_codes=planned_codes)
+        finally:
+            events.append(("repair_exit", lock_file.exists()))
+        return outcome
+
+    mutant.repair = repair_spy
+
+    out = io.StringIO()
+    with contextlib.redirect_stdout(out):
+        rc = mutant.main([])
+    main_stdout = out.getvalue()
+    report = _report_from_stdout(main_stdout)
+
+    rows = store.read_query(
+        "SELECT CAST(announcement_date AS VARCHAR) AS ann FROM dividends WHERE stock_code = '600008'"
+    )
+    row_ann = rows[0]["ann"] if rows else None
+    backup_root = scratch / ".planning"
+    backups = sorted(backup_root.glob("maintenance-backup-repair-dividend-announcement-dates-*/"))
+    backup_dir = backups[0] if backups else None
+    backup_tables_found = sorted(path.name for path in backup_dir.glob("*.parquet")) if backup_dir else []
+
+    event_kinds = [event[0] for event in events]
+    lock_events_ok = (
+        [event[0] for event in events if event[0].startswith("lock_")]
+        == ["lock_enter", "lock_held", "lock_exit"]
+        and all(event[1] is True for event in events if event[0] in {
+            "init_schema", "backup", "repair_enter", "repair_exit",
+        })
+        and next(event[1] for event in events if event[0] == "lock_enter") is False
+        and next(event[1] for event in events if event[0] == "lock_exit") is False
+    )
+    called_in_child = (
+        os.getpid() != parent_pid
+        and any(event[0] == "repair_enter" for event in events)
+        and row_ann == "2024-05-01"
+    )
+
+    check("mutant_repair_called_under_lock", lock_events_ok, event_kinds)
+    check("target_write_expected_value", row_ann == "2024-05-01", row_ann)
+    check("mutant_called_in_child_separation", called_in_child, (os.getpid(), os.getppid(), row_ann))
+    check("lock_released_after_run", not lock_file.exists(), lock_file.exists())
+    check("only_cninfo_mock_called", calls == [("cninfo", "600008")], calls)
+    check("real_backup_written_inside_scratch", backup_dir is not None and _inside(backup_dir, scratch), backup_dir)
+    check("audit_no_formal_or_outside_violation", not violations, violations)
+
+    result = {
+        "child_pid": os.getpid(),
+        "parent_pid": parent_pid,
+        "work_root": str(work),
+        "scratch_project": str(scratch),
+        "duckdb_path": str(env_duck),
+        "sqlite_path": str(env_sqlite),
+        "child_ppid": os.getppid(),
+        "rc": rc,
+        "mutant_argv": [],
+        "status": report.get("status"),
+        "mode": report.get("mode"),
+        "updated": report.get("updated"),
+        "applied_rows": report.get("applied_rows"),
+        "remaining_null": report.get("remaining_null"),
+        "row_announcement_date": row_ann,
+        "exclusive_lock_released": not lock_file.exists(),
+        "lock_events": events,
+        "calls": calls,
+        "backup_dir": str(backup_dir) if backup_dir else None,
+        "backup_tables_found": backup_tables_found,
+        "main_stdout": main_stdout,
+        "report": report,
+        "mutant_called_in_child": called_in_child,
+        "isolation_checks": checks,
+        "formal_access_violations": violations,
+    }
+    result_path = work / "child_result.json"
+    result["result_file"] = str(result_path)
+    result_path.write_text(json.dumps(result, ensure_ascii=False), encoding="utf-8")
+    return result
+
+
+if __name__ == "__main__":
+    try:
+        child_result = main()
+    except BaseException as error:
+        import traceback
+        traceback.print_exc()
+        print("TASK195_CHILD_ERROR " + repr(error), file=sys.stderr)
+        raise SystemExit(1)
+    print("TASK195_CHILD_RESULT " + json.dumps(child_result, ensure_ascii=False))
+'''
+
+
+def _child_forbidden_roots(project: Path) -> list[Path]:
+    """Formal/code base paths the child must neither read from nor write into."""
+    resolved_project = canonicalize_path(project)
+    roots = {
+        canonicalize_path(resolved_project / name)
+        for name in ("app", "scripts", "config", "data", ".planning", ".git")
+    }
+    for data_root in shared_data_roots():
+        resolved_data = canonicalize_path(data_root)
+        roots.add(resolved_data)
+        main_root = canonicalize_path(resolved_data.parent)
+        roots.update(
+            canonicalize_path(main_root / name)
+            for name in ("app", "scripts", "config", ".planning", ".git")
+        )
+    return sorted(roots)
+
+
 def test_old_default_repair_mutation_really_writes_under_default_plan(
-    monkeypatch: pytest.MonkeyPatch, database_paths: DatabasePathSet, duckdb_store: DuckDBStore,
-    tmp_path: Path, capsys: pytest.CaptureFixture[str],
+    database_paths: DatabasePathSet, duckdb_store: DuckDBStore, tmp_path: Path,
 ) -> None:
-    """Mutant check without Binder: old default (no --yes) really writes the temp DB."""
-    _assert_isolated_temp(database_paths)
+    """Task-195: old default (no --yes) really writes, but only inside an isolated child WORK.
+
+    The old-default attack source is never exec'd/imported in this pytest process.
+    The child runs a copied scratch project (app/scripts) with the single old-default
+    mutation, real PathPolicy rooted at scratch/data, real temp DuckDB/SQLite, real
+    lock/backup/transaction and a CNINFO-only mock; parent asserts observable child
+    results, process separation and untouched source/parent/formal resources.
+    """
+    root = _assert_isolated_temp(database_paths)
+    project = canonicalize_path(PROJECT_ROOT)
+    tmp_root = canonicalize_path(tmp_path)
+    assert tmp_root == root, f"pytest tmp_path must equal validated test root: {tmp_root} != {root}"
+    source_repair = project / "scripts" / "repair_dividend_announcement_dates.py"
+    source_policy = project / "app" / "core" / "storage" / "path_policy.py"
+    assert source_repair.is_file() and source_policy.is_file(), "source project files must be readable"
+    assert _is_within(source_repair, project) and _is_within(source_policy, project)
+    assert not _is_within(tmp_root, project) and not _is_within(project, tmp_root)
+    assert not _is_within(source_repair, tmp_root), "source and scratch paths must not cross"
+
+    formal_list = _child_forbidden_roots(project)
+    assert formal_list and all(not _is_within(tmp_root, item) for item in formal_list)
+    assert all(not _is_within(project, item) for item in formal_list)
+    source_repair_hash = hashlib.sha256(source_repair.read_bytes()).hexdigest()
+
     _seed_dividends(duckdb_store, [("600008", "2024-06-30", None, 0.5)])
-    filename, source = MUTATIONS["repair_old_default"]
-    mutant_path = tmp_path / filename
-    mutant_path.write_text(source, encoding="utf-8")
-    module_name = "test_dividend_guard_old_default_mutant"
-    spec = importlib.util.spec_from_file_location(module_name, mutant_path)
-    assert spec and spec.loader
-    mutant = importlib.util.module_from_spec(spec)
-    sys.modules[module_name] = mutant
-    spec.loader.exec_module(mutant)
-    calls: dict[str, list[str]] = {"cninfo": [], "eastmoney": [], "ths": []}
-    _mock_sources(monkeypatch, calls)
-    events: list[tuple[Any, ...]] = []
-    lock_file = _update_lock(database_paths)
-    temp_project = database_paths.run_root / "project-root"
-    temp_project.mkdir(exist_ok=True)
-    monkeypatch.setattr(_maintenance_safety, "PROJECT_ROOT", temp_project)
-    monkeypatch.setattr(mutant, "require_formal_maintenance_paths", lambda: database_paths)
-    monkeypatch.setattr(mutant, "confirm_destructive", lambda yes: True)
-    monkeypatch.setattr(mutant, "init_duckdb_schema", lambda store: events.append(("init_schema", lock_file.exists())))
-    real_backup = _maintenance_safety.backup_tables
-    monkeypatch.setattr(mutant, "backup_tables", lambda store, tables, tag: events.append(("backup", lock_file.exists())) or real_backup(store, tables, tag))
-    _install_lock_spy(monkeypatch, mutant, database_paths, events, lock_file)
-    monkeypatch.setattr(mutant, "DuckDBStore", _event_store_factory(database_paths, events, lock_file))
-    assert mutant.main([]) == 0  # no --yes: old default writes
-    capsys.readouterr()
-    rows = _dividend_rows(duckdb_store)
-    assert rows[0][2] == "2024-05-01", f"old default mutant must actually write: {rows}"
-    assert any(e[0] == "execute" and _norm_sql(e[2]) == _norm_sql(UPDATE_ANNOUNCEMENT_SQL) for e in events)
-    assert lock_file.exists() is False
+    parent_rows_before = _dividend_rows(duckdb_store)
+    canary = tmp_path / "task195-parent-canary.txt"
+    canary.write_text("parent-only\n", encoding="ascii")
+    canary_hash = hashlib.sha256(canary.read_bytes()).hexdigest()
+    repo_planning = project / ".planning"
+    repo_backups_before = (
+        {path.name for path in repo_planning.glob("maintenance-backup-*")}
+        if repo_planning.is_dir()
+        else set()
+    )
+
+    work_root = canonicalize_path(tmp_path / "task195-work")
+    scratch_project = canonicalize_path(work_root / "project")
+    assert not work_root.exists(), f"stale task195 work root: {work_root}"
+    assert not _is_within(work_root, project) and not _is_within(project, work_root)
+    assert all(not _is_within(work_root, item) for item in formal_list)
+    work_root.mkdir(parents=True)
+    for package in ("app", "scripts"):
+        shutil.copytree(
+            project / package,
+            scratch_project / package,
+            ignore=shutil.ignore_patterns("__pycache__", "*.pyc", "*.pyo"),
+        )
+    assert not _is_within(scratch_project, project) and not _is_within(project, scratch_project)
+    scratch_data = scratch_project / "data"
+    scratch_data.mkdir()
+    child_tmp = work_root / "tmp"
+    child_tmp.mkdir()
+    assert all(not _is_within(scratch_data, item) for item in formal_list)
+
+    original_repair = source_repair.read_text(encoding="utf-8")
+    filename, mutant_source = MUTATIONS["repair_old_default"]
+    assert filename == source_repair.name
+    expected_mutant = _mutated_source(
+        original_repair,
+        '    if not args.yes:\n        logger.info("模式: DRY RUN',
+        '    if False:\n        logger.info("模式: DRY RUN',
+    )
+    assert mutant_source == expected_mutant, "old-default mutation must be the exact single-point rewrite"
+    assert mutant_source != original_repair
+    scratch_repair = scratch_project / "scripts" / source_repair.name
+    assert _is_within(scratch_repair, scratch_project)
+    scratch_repair.write_text(mutant_source, encoding="utf-8")
+    child_script = work_root / "task195_child.py"
+    child_script.write_text(_ISOLATED_CHILD_SCRIPT, encoding="utf-8")
+
+    child_duck = canonicalize_path(scratch_data / "valuedashboard.duckdb")
+    child_sqlite = canonicalize_path(scratch_data / "valuedashboard.sqlite")
+    assert all(
+        not _is_within(child_duck, item) and not _is_within(child_sqlite, item)
+        for item in formal_list
+    )
+    child_env = dict(os.environ)
+    child_env.update({
+        "VD_ENV": "formal",
+        "VD_FORMAL_ACK": "confirmed",
+        "VD_DUCKDB_PATH": str(child_duck),
+        "VD_SQLITE_PATH": str(child_sqlite),
+        "PYTHONDONTWRITEBYTECODE": "1",
+        "PYTHONIOENCODING": "utf-8",
+        "TMP": str(child_tmp),
+        "TEMP": str(child_tmp),
+        "TMPDIR": str(child_tmp),
+    })
+    for name in ("VD_TEST_RUN_ROOT", "VD_STAGING_ROOT", "PYTHONPATH"):
+        child_env.pop(name, None)
+
+    timeout_s = 120
+    command = [
+        sys.executable,
+        str(child_script),
+        str(work_root),
+        str(scratch_project),
+        str(project),
+        str(os.getpid()),
+        str(tmp_root),
+        *[str(item) for item in formal_list],
+    ]
+    try:
+        completed = subprocess.run(
+            command,
+            cwd=str(work_root),
+            env=child_env,
+            input="yes\n",
+            capture_output=True,
+            text=True,
+            encoding="utf-8",
+            errors="replace",
+            timeout=timeout_s,
+            check=False,
+        )
+    except subprocess.TimeoutExpired as error:
+        raise AssertionError(
+            f"task-195 isolated child timed out after {timeout_s}s\n"
+            f"STDOUT:\n{error.stdout}\nSTDERR:\n{error.stderr}"
+        ) from error
+    child_stdout = completed.stdout or ""
+    child_stderr = completed.stderr or ""
+    if (
+        completed.returncode != 0
+        or "TASK195_CHILD_RESULT " not in child_stdout
+        or "Traceback (most recent call last)" in child_stderr
+    ):
+        raise AssertionError(
+            f"task-195 isolated child failed (rc={completed.returncode}, timeout={timeout_s}s)\n"
+            f"STDOUT:\n{child_stdout}\nSTDERR:\n{child_stderr}"
+        )
+    result_lines = [line for line in child_stdout.splitlines() if line.startswith("TASK195_CHILD_RESULT ")]
+    assert len(result_lines) == 1, f"expected exactly one child result line: {child_stdout!r}"
+    child = json.loads(result_lines[0].split(" ", 1)[1])
+    child_result_file = work_root / "child_result.json"
+    persisted = (
+        json.loads(child_result_file.read_text(encoding="utf-8")) if child_result_file.is_file() else None
+    )
+    source_repair_hash_after = hashlib.sha256(source_repair.read_bytes()).hexdigest()
+    print(
+        "TASK195_CHILD_EVIDENCE "
+        + json.dumps(
+            {
+                "child_rc": completed.returncode,
+                "parent_pid": os.getpid(),
+                "child_pid": child["child_pid"],
+                "child_ppid": child["child_ppid"],
+                "child_stdout": child_stdout,
+                "child_stderr": child_stderr,
+                "work_root": str(work_root),
+                "scratch_project": str(scratch_project),
+                "duckdb_path": child["duckdb_path"],
+                "sqlite_path": child["sqlite_path"],
+                "backup_dir": child["backup_dir"],
+                "child_result_file": str(child_result_file),
+                "child_result_file_matches": persisted == child,
+                "source_repair_sha256_before": source_repair_hash,
+                "source_repair_sha256_after": source_repair_hash_after,
+                "isolation_checks": child["isolation_checks"],
+                "formal_access_violations": child["formal_access_violations"],
+            },
+            ensure_ascii=False,
+        )
+    )
+
+    assert source_repair_hash_after == source_repair_hash, "source project repair script changed during isolated child"
+    assert child["child_pid"] != os.getpid(), "old-default mutant must execute in a separate child process"
+    assert isinstance(child["child_ppid"], int)
+    assert child["parent_pid"] == os.getpid()
+    assert canonicalize_path(child["work_root"]) == work_root
+    assert canonicalize_path(child["scratch_project"]) == scratch_project
+    checks = {entry["check"]: entry["ok"] for entry in child["isolation_checks"]}
+    required_checks = {
+        "child_pid_distinct_from_parent",
+        "work_under_test_tmp",
+        "work_outside_source_repo",
+        "scratch_inside_work",
+        "scratch_outside_source_repo",
+        "work_and_scratch_outside_formal_roots",
+        "env_formal_scratch_profile",
+        "env_db_paths_only_in_scratch_layout",
+        "env_db_paths_not_formal",
+        "sys_path_has_no_source_repo_entry",
+        "app_package_loaded_from_scratch",
+        "scripts_package_prefers_scratch_and_avoids_repo",
+        "policy_module_loaded_from_scratch",
+        "policy_project_root_is_scratch",
+        "policy_data_root_is_scratch",
+        "mutant_source_loaded_from_scratch",
+        "maintenance_safety_loaded_from_scratch",
+        "no_app_or_scripts_module_from_source_repo",
+        "path_policy_validated_formal_scratch",
+        "path_policy_run_root_is_scratch_data",
+        "path_policy_db_paths_match_env",
+        "path_policy_paths_outside_formal_roots",
+        "mutant_repair_called_under_lock",
+        "target_write_expected_value",
+        "mutant_called_in_child_separation",
+        "lock_released_after_run",
+        "only_cninfo_mock_called",
+        "real_backup_written_inside_scratch",
+        "audit_no_formal_or_outside_violation",
+    }
+    assert required_checks <= set(checks), f"missing isolation checks: {sorted(required_checks - set(checks))}"
+    failed_checks = sorted(name for name in required_checks if not checks[name])
+    assert not failed_checks, f"isolation checks failed: {failed_checks}"
+    assert child["formal_access_violations"] == []
+    assert persisted == child, "child stdout result and child_result.json must match"
+    assert _is_within(child_result_file, work_root)
+    assert str(child["result_file"]) == str(child_result_file)
+
+    assert child["rc"] == 0
+    assert child["mutant_argv"] == []
+    assert child["mode"] == "write" and child["status"] == "completed"
+    assert child["updated"] == 1 and child["applied_rows"] == 1 and child["remaining_null"] == 0
+    assert child["row_announcement_date"] == "2024-05-01"
+    assert child["mutant_called_in_child"] is True
+    assert child["exclusive_lock_released"] is True
+    assert child["calls"] == [["cninfo", "600008"]], child["calls"]
+    report = child["report"]
+    assert report["mode"] == "write" and report["status"] == "completed"
+    assert report["schema_init_ran"] is True and report["backup_completed"] is True
+    assert report["preview_stocks"] == 1 and report["locked_candidates"] == 1
+
+    events = child["lock_events"]
+    kinds = [event[0] for event in events]
+    assert [kind for kind in kinds if kind.startswith("lock_")] == ["lock_enter", "lock_held", "lock_exit"]
+    by_kind: dict[str, list[list[Any]]] = {}
+    for event in events:
+        by_kind.setdefault(event[0], []).append(event)
+    assert by_kind["confirm_enter"] == [["confirm_enter", False, False]]
+    assert by_kind["confirm_exit"] == [["confirm_exit", False, True]]
+    assert by_kind["lock_enter"][0][1] is False and by_kind["lock_exit"][0][1] is False
+    assert by_kind["lock_held"] and all(event[1] is True for event in by_kind["lock_held"])
+    for kind in ("init_schema", "backup", "repair_enter", "repair_exit"):
+        assert by_kind[kind] and all(event[1] is True for event in by_kind[kind]), (kind, by_kind.get(kind))
+    assert {event[2] for event in events if event[0].startswith("lock_")} == {str(child_duck)}
+    assert by_kind["backup"][0][2] == list(repair_mod.BACKUP_TABLES)
+    assert by_kind["backup"][0][3] == repair_mod.BACKUP_TAG
+
+    assert child["backup_dir"], "real backup directory must be reported"
+    backup_dir = canonicalize_path(child["backup_dir"])
+    expected_tables = sorted(f"{table}.parquet" for table in repair_mod.BACKUP_TABLES)
+    assert _is_within(backup_dir, scratch_project / ".planning")
+    assert backup_dir.name.startswith(f"maintenance-backup-{repair_mod.BACKUP_TAG}-")
+    assert sorted(path.name for path in backup_dir.glob("*.parquet")) == expected_tables
+    assert child["backup_tables_found"] == expected_tables
+    assert _is_within(backup_dir, work_root) and not _is_within(backup_dir, project)
+
+    assert child["duckdb_path"] == str(child_duck) and child["sqlite_path"] == str(child_sqlite)
+    assert child_duck.is_file() and child_sqlite.is_file() and child_duck != database_paths.duckdb_path
+    child_paths = DatabasePathSet(
+        env=VdEnv.TEST,
+        duckdb_path=child_duck,
+        sqlite_path=child_sqlite,
+        run_root=child_duck.parent,
+    ).validate()
+    child_store = DuckDBStore(paths=child_paths)
+    written = child_store.read_query(
+        "SELECT stock_code, CAST(announcement_date AS VARCHAR) AS ann, dividend_per_share "
+        "FROM dividends ORDER BY stock_code"
+    )
+    assert [(row["stock_code"], row["ann"], row["dividend_per_share"]) for row in written] == [
+        ("600008", "2024-05-01", 0.5)
+    ]
+
+    leaked = sorted(
+        name
+        for name, module in sys.modules.items()
+        if getattr(module, "__file__", None) and _is_within(Path(module.__file__), work_root)
+    )
+    assert leaked == [], f"mutant/child modules must not load into pytest process: {leaked}"
+    assert "test_dividend_guard_old_default_mutant" not in sys.modules
+    repo_repair_module = sys.modules["scripts.repair_dividend_announcement_dates"]
+    assert repo_repair_module is repair_mod
+    assert not _is_within(Path(repo_repair_module.__file__), work_root)
+    assert _is_within(Path(repo_repair_module.__file__), project)
+
+    assert _dividend_rows(duckdb_store) == parent_rows_before
+    assert _count(duckdb_store, "dividends_quarantine") == 0
+    assert hashlib.sha256(canary.read_bytes()).hexdigest() == canary_hash
+    assert not (tmp_path / "child_result.json").exists()
+    assert not (tmp_path / ".planning").exists()
+    repo_backups_after = (
+        {path.name for path in repo_planning.glob("maintenance-backup-*")}
+        if repo_planning.is_dir()
+        else set()
+    )
+    assert repo_backups_after == repo_backups_before
