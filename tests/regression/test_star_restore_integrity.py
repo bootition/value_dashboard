@@ -45,8 +45,11 @@ exit 3。动态 SQL 表名只允许两张价格表，倍率/阈值必须有限�
 
 from __future__ import annotations
 
+import hashlib
 import json
 import logging
+import re
+import shutil
 from datetime import date, datetime
 from pathlib import Path
 
@@ -55,7 +58,13 @@ import pytest
 
 import scripts.repair_star_volume_x100 as repair_module
 from app.core.storage.duckdb_store import DuckDBStore, DuckDBWriteLockError
-from app.core.storage.path_policy import resolve_and_validate_paths
+from app.core.storage.path_policy import (
+    DatabasePathSet,
+    PathIsolationError,
+    VdEnv,
+    canonicalize_path,
+    resolve_and_validate_paths,
+)
 from app.core.storage.update_lock import UpdateLockError
 from scripts.repair_star_volume_x100 import (
     DEFAULT_SINCE,
@@ -103,6 +112,28 @@ def repair_env(monkeypatch: pytest.MonkeyPatch, database_paths, tmp_path: Path) 
     monkeypatch.setenv("VD_SQLITE_PATH", str(database_paths.sqlite_path))
     monkeypatch.setenv("VD_TEST_RUN_ROOT", str(database_paths.run_root))
     return tmp_path / "backup"
+
+
+_BACKUP_NAME = re.compile(r"maintenance-backup-star-volume-\d{8}_\d{6}-[0-9a-f]{12}")
+
+
+def _assert_isolated_test_paths(paths: DatabasePathSet) -> Path:
+    """先自证这是真实、已验证且与正式 data 隔离的 TEST 路径上下文。"""
+    assert paths.env is VdEnv.TEST
+    run_root = canonicalize_path(paths.run_root)
+    assert run_root == canonicalize_path(paths.duckdb_path.parent)
+    assert run_root == canonicalize_path(paths.sqlite_path.parent)
+    repo = canonicalize_path(Path(__file__).resolve().parents[2])
+    formal_data = canonicalize_path(repo / "data")
+    assert run_root != repo and repo not in run_root.parents
+    assert run_root != formal_data and formal_data not in run_root.parents
+    assert canonicalize_path(paths.duckdb_path) != canonicalize_path(
+        formal_data / "valuedashboard.duckdb"
+    )
+    assert canonicalize_path(paths.sqlite_path) != canonicalize_path(
+        formal_data / "valuedashboard.sqlite"
+    )
+    return run_root
 
 
 # ─── 真实修复路径：seed / 读数 ─────────────────────────────────────────
@@ -1018,26 +1049,40 @@ def test_apply_plan_rejects_stale_plan_after_lock(
             assert after[key] == pytest.approx(value), (table, key)
 
 
-# ─── 备份目录：每次 attempt 唯一，不覆盖同秒旧件 ─────────────────────
+# ─── 备份目录：真实 TEST paths 上下文 + 唯一/不覆盖 + 缺省拒绝 ─────────
 
 
-def test_backup_dir_is_unique_per_attempt(tmp_path: Path) -> None:
+def _snapshot_tree(root: Path) -> tuple[list[str], str | None]:
+    """记录目录树（仅临时 scratch）：条目名 + 哨兵 raw 字节哈希。"""
+    if not root.exists():
+        return [], None
+    entries = sorted(str(path.relative_to(root)) for path in root.rglob("*"))
+    sentinel = root / "valuable-formal.bin"
+    digest = hashlib.sha256(sentinel.read_bytes()).hexdigest() if sentinel.is_file() else None
+    return entries, digest
+
+
+def test_backup_dir_is_unique_per_attempt(
+    tmp_path: Path, database_paths: DatabasePathSet
+) -> None:
+    _assert_isolated_test_paths(database_paths)
     root = tmp_path / "backups"
-    first = _backup_dir(root)
+    first = _backup_dir(root, paths=database_paths)
     (first / "plan.json").write_text("{}", encoding="utf-8")
-    second = _backup_dir(root)
-    third = _backup_dir(root)
+    second = _backup_dir(root, paths=database_paths)
+    third = _backup_dir(root, paths=database_paths)
     assert len({first, second, third}) == 3
     for path in (first, second, third):
         assert path.is_dir()
-        assert path.name.startswith("maintenance-backup-star-volume-")
+        assert _BACKUP_NAME.fullmatch(path.name), path.name
     assert (first / "plan.json").read_text(encoding="utf-8") == "{}", "旧文件只增不删"
 
 
 def test_backup_dir_is_unique_within_same_second(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    tmp_path: Path, database_paths: DatabasePathSet, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     """冻结时钟到同一秒：旧实现会返回同一个目录（exist_ok=True），新实现必须唯一。"""
+    _assert_isolated_test_paths(database_paths)
 
     class _FixedDateTime(datetime):
         @classmethod
@@ -1046,16 +1091,19 @@ def test_backup_dir_is_unique_within_same_second(
 
     monkeypatch.setattr(repair_module, "datetime", _FixedDateTime)
     root = tmp_path / "frozen-backups"
-    first = _backup_dir(root)
-    second = _backup_dir(root)
+    first = _backup_dir(root, paths=database_paths)
+    second = _backup_dir(root, paths=database_paths)
     assert first != second
     assert first.is_dir() and second.is_dir()
+    for path in (first, second):
+        assert _BACKUP_NAME.fullmatch(path.name), path.name
 
 
 def test_backup_dir_retries_on_name_collision(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    tmp_path: Path, database_paths: DatabasePathSet, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     """同一秒 + 同一随机后缀 = 目录名碰撞：必须换后缀重试，绝不覆盖既有目录。"""
+    _assert_isolated_test_paths(database_paths)
 
     class _FixedDateTime(datetime):
         @classmethod
@@ -1070,12 +1118,130 @@ def test_backup_dir_retries_on_name_collision(
     monkeypatch.setattr(repair_module, "datetime", _FixedDateTime)
     monkeypatch.setattr(repair_module.uuid, "uuid4", lambda: _FakeUuid(next(suffixes)))
     root = tmp_path / "collision-backups"
-    first = _backup_dir(root)
-    second = _backup_dir(root)
+    first = _backup_dir(root, paths=database_paths)
+    second = _backup_dir(root, paths=database_paths)
     assert first != second
     assert first.name.endswith("aaaaaaaaaaaa")
     assert second.name.endswith("bbbbbbbbbbbb")
     assert first.is_dir() and second.is_dir()
+
+
+def test_backup_dir_bounded_64_collisions_never_overwrite(
+    tmp_path: Path, database_paths: DatabasePathSet, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """连续 64 个候选名都碰撞：必须有界失败，既有目录字节/条目原样保留。"""
+    _assert_isolated_test_paths(database_paths)
+
+    class _FixedDateTime(datetime):
+        @classmethod
+        def now(cls, tz=None):  # noqa: ANN001, ANN206 - 与 datetime.now 签名一致
+            return cls(2026, 12, 13, 12, 0, 0)
+
+    class _FakeUuid:
+        def __init__(self, hex_value: str) -> None:
+            self.hex = hex_value
+
+    monkeypatch.setattr(repair_module, "datetime", _FixedDateTime)
+    monkeypatch.setattr(
+        repair_module.uuid, "uuid4", lambda: _FakeUuid("cccccccccccc")
+    )
+    root = tmp_path / "bounded-backups"
+    existing = root / "maintenance-backup-star-volume-20261213_120000-cccccccccccc"
+    existing.mkdir(parents=True)
+    (existing / "plan.json").write_text("OLD-KEEP", encoding="utf-8")
+    before = _snapshot_tree(root)
+
+    with pytest.raises(PathIsolationError, match="连续 64 个候选已存在"):
+        _backup_dir(root, paths=database_paths)
+
+    assert _snapshot_tree(root) == before
+    assert (existing / "plan.json").read_text(encoding="utf-8") == "OLD-KEEP"
+    assert sorted(path.name for path in root.iterdir()) == [existing.name]
+
+
+def test_backup_dir_without_paths_fails_closed_and_creates_nothing(
+    tmp_path: Path, database_paths: DatabasePathSet, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """旧 API _backup_dir(root) 不再把 root 自授权成 run_root/project_root。"""
+    run_root = _assert_isolated_test_paths(database_paths)
+    project = tmp_path / "scratch-project"
+    data = project / "data"
+    nested = data / "nested"
+    nested.mkdir(parents=True)
+    sentinel = data / "valuable-formal.bin"
+    sentinel.write_bytes(b"FORMAL-DATA-SENTINEL")
+    outside = tmp_path.parent / f"{tmp_path.name}-outside"
+    outside.mkdir()
+    (outside / "valuable-outside.bin").write_bytes(b"OUTSIDE-KEEP")
+    monkeypatch.setattr(repair_module, "PROJECT_ROOT", project)
+    before = {
+        "project": _snapshot_tree(project),
+        "data": _snapshot_tree(data),
+        "nested": _snapshot_tree(nested),
+        "outside": _snapshot_tree(outside),
+        "run_root": _snapshot_tree(run_root),
+    }
+    try:
+        for root in (project, data, nested, outside, run_root):
+            with pytest.raises(PathIsolationError, match="缺少已验证路径上下文"):
+                _backup_dir(root)
+        after = {
+            "project": _snapshot_tree(project),
+            "data": _snapshot_tree(data),
+            "nested": _snapshot_tree(nested),
+            "outside": _snapshot_tree(outside),
+            "run_root": _snapshot_tree(run_root),
+        }
+        assert after == before
+        assert not (project / ".planning").exists()
+        assert not any(project.rglob("maintenance-backup-star-volume-*"))
+    finally:
+        shutil.rmtree(outside, ignore_errors=True)
+
+
+def test_backup_dir_with_paths_rejects_formal_data_root_and_descendant(
+    tmp_path: Path, database_paths: DatabasePathSet, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """真实 TEST paths + scratch project：project/data 与 data/nested 都不得创建。"""
+    _assert_isolated_test_paths(database_paths)
+    project = tmp_path / "scratch-project"
+    data = project / "data"
+    nested = data / "nested"
+    nested.mkdir(parents=True)
+    sentinel = data / "valuable-formal.bin"
+    sentinel.write_bytes(b"FORMAL-DATA-SENTINEL")
+    monkeypatch.setattr(repair_module, "PROJECT_ROOT", project)
+    assert canonicalize_path(project) != canonicalize_path(Path(__file__).resolve().parents[2])
+    before_data = _snapshot_tree(data)
+    before_nested = _snapshot_tree(nested)
+
+    for root in (data, nested):
+        with pytest.raises(PathIsolationError, match="正式 data 根"):
+            _backup_dir(root, paths=database_paths)
+
+    assert _snapshot_tree(data) == before_data
+    assert _snapshot_tree(nested) == before_nested
+    assert not (project / ".planning").exists()
+    assert not any(project.rglob("maintenance-backup-star-volume-*"))
+
+
+def test_backup_dir_with_paths_allows_planning_root(
+    tmp_path: Path, database_paths: DatabasePathSet, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """root=<scratch project>/.planning 经真实 TEST paths 合法，命名/唯一性保持。"""
+    _assert_isolated_test_paths(database_paths)
+    project = tmp_path / "scratch-project"
+    planning = project / ".planning"
+    monkeypatch.setattr(repair_module, "PROJECT_ROOT", project)
+
+    first = _backup_dir(planning, paths=database_paths)
+    second = _backup_dir(planning, paths=database_paths)
+    assert first != second
+    for path in (first, second):
+        assert path.is_dir()
+        assert _BACKUP_NAME.fullmatch(path.name), path.name
+        assert path.parent == planning
+    assert canonicalize_path(project) != canonicalize_path(Path(__file__).resolve().parents[2])
 
 
 def test_two_restores_get_independent_guard_dirs(

@@ -17,6 +17,7 @@
 """
 from __future__ import annotations
 
+import hashlib
 import json
 import os
 import shutil
@@ -457,6 +458,86 @@ def test_x100_apply_explicit_root_keeps_old_and_collision_uses_actual_unique_pat
     assert _x100_volumes(duckdb_store)[("688111", "2026-07-31")] == pytest.approx(28_736_925.0)
     messages = [record.getMessage() for record in caplog.records]
     assert any(str(actual) in message for message in messages), messages
+
+
+def test_x100_cli_rejects_formal_data_root_and_descendant_before_lock(
+    monkeypatch: pytest.MonkeyPatch,
+    x100_env: DatabasePathSet,
+    duckdb_store,
+    tmp_path: Path,
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    """真实 CLI --backup-root 指向 scratch project/data 及其后代：exit 2、零新建、零写库。"""
+    _assert_isolated(x100_env)
+    _seed_x100(duckdb_store)
+    before = _x100_volumes(duckdb_store)
+    project = tmp_path / "project"
+    data = project / "data"
+    nested = data / "nested"
+    nested.mkdir(parents=True)
+    sentinel = data / "valuable.bin"
+    sentinel.write_bytes(b"keep")
+    sentinel_hash = hashlib.sha256(sentinel.read_bytes()).hexdigest()
+    data_entries = sorted(str(path.relative_to(data)) for path in data.rglob("*"))
+    lock_calls: list[str] = []
+
+    def forbidden(*_args, **_kwargs):
+        lock_calls.append("lock")
+        raise AssertionError("unsafe backup root must fail before exclusive_update")
+
+    monkeypatch.setattr(x100, "PROJECT_ROOT", project)
+    monkeypatch.setattr(x100, "exclusive_update", forbidden)
+    caplog.set_level("ERROR", logger="repair_star_volume_x100")
+    for raw in (data, nested):
+        assert x100.main(["--backup-root", str(raw), "--yes"]) == 2, raw
+    assert lock_calls == []
+    assert _x100_volumes(duckdb_store) == before
+    assert hashlib.sha256(sentinel.read_bytes()).hexdigest() == sentinel_hash
+    assert sorted(str(path.relative_to(data)) for path in data.rglob("*")) == data_entries
+    assert not (project / ".planning").exists()
+    assert not any(project.rglob("maintenance-backup-star-volume-*"))
+    assert not any(path.exists() for path in _locks(x100_env))
+    messages = [record.getMessage() for record in caplog.records]
+    assert sum("备份路径校验失败" in message for message in messages) == 2, messages
+
+
+def test_x100_default_backup_root_stays_project_planning(
+    monkeypatch: pytest.MonkeyPatch,
+    x100_env: DatabasePathSet,
+    duckdb_store,
+    tmp_path: Path,
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    """默认根保持 <project>/.planning：dry-run 打印真实路径，--yes 经真实 TEST paths 落盘。"""
+    _assert_isolated(x100_env)
+    _seed_x100(duckdb_store)
+    project = tmp_path / "project"
+    project.mkdir()
+    monkeypatch.setattr(x100, "PROJECT_ROOT", project)
+    assert x100._parse_args([]).backup_root is None
+    assert x100._parse_args(["--yes"]).backup_root is None
+    explicit = tmp_path.parent / f"{tmp_path.name}-explicit-root"
+    assert x100._parse_args(["--backup-root", str(explicit)]).backup_root == str(explicit)
+    before = _x100_volumes(duckdb_store)
+    planning = project / ".planning"
+    caplog.set_level("INFO", logger="repair_star_volume_x100")
+
+    assert x100.main([]) == 0
+    messages = [record.getMessage() for record in caplog.records]
+    assert any(str(planning) in message for message in messages), messages
+    assert not any("None" in message for message in messages), messages
+    assert not planning.exists()
+    assert _x100_volumes(duckdb_store) == before
+    assert not any(path.exists() for path in _locks(x100_env))
+
+    caplog.clear()
+    assert x100.main(["--yes"]) == 0
+    backups = sorted(planning.glob("maintenance-backup-star-volume-*"))
+    assert len(backups) == 1 and backups[0].is_dir()
+    messages = [record.getMessage() for record in caplog.records]
+    assert any(str(backups[0]) in message for message in messages), messages
+    assert _x100_volumes(duckdb_store)[("688111", "2026-07-31")] == pytest.approx(28_736_925.0)
+    assert not any(path.exists() for path in _locks(x100_env))
 
 
 def _write_x100_backup(directory: Path, rows: list[tuple[str, str, float]]) -> Path:

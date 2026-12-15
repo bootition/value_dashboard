@@ -142,7 +142,6 @@ from app.core.storage.duckdb_store import (  # noqa: E402
 from app.core.storage.path_policy import (  # noqa: E402
     DatabasePathSet,
     PathIsolationError,
-    VdEnv,
     resolve_and_validate_paths,
 )
 from app.core.storage.update_lock import (  # noqa: E402
@@ -564,13 +563,28 @@ def _backup_dir(root: Path, *, paths: DatabasePathSet | None = None) -> Path:
     保留 ``maintenance-backup-star-volume-`` 前缀与随机后缀命名（同一秒/随机碰撞
     都会继续换后缀重试），但锚点校验与原子唯一分配统一走
     ``scripts._maintenance_safety.reserve_backup_attempt``：不覆盖、不删旧文件、
-    不 sleep。生产调用必须传 ``paths``（可信锚点来自已验证档位）；仅旧单元测试
-    直接调用时以 ``root`` 自身作为临时锚点（不用于正式写路径）。
+    不 sleep。
+
+    task-236 安全契约（**公共 API 兼容性变化**）：旧签名 ``_backup_dir(root)``
+    不再把 ``root`` 自授权成 ``run_root``/``project_root``。缺少经过
+    ``DatabasePathSet.validate()`` 校验的真实 ``paths`` 时直接抛
+    ``PathIsolationError``；缺省不会回退到正式 env，也不会重算 data 根。
+    生产 ``apply_plan``/``restore_backup`` 均传入 ``resolve_and_validate_paths()``
+    得到的真实 ``paths``；只读恢复来源 ``directory`` 与写靶 ``guard_root`` 的
+    分离保持不变。
     """
-    if paths is not None:
-        env, run_root, project_root = paths.env, paths.run_root, PROJECT_ROOT
-    else:
-        env, run_root, project_root = VdEnv.TEST, root, root
+    if paths is None:
+        raise PathIsolationError(
+            "备份目录缺少已验证路径上下文（paths）：拒绝把 root 自授权为 "
+            "run_root/project_root；请传入经 DatabasePathSet.validate() 校验的 "
+            "TEST/STAGING/正式 DatabasePathSet"
+        )
+    if not isinstance(paths, DatabasePathSet):
+        raise PathIsolationError(
+            f"备份目录的 paths 必须是已验证 DatabasePathSet，实际 {type(paths).__name__}"
+        )
+    paths.validate()
+    env, run_root, project_root = paths.env, paths.run_root, PROJECT_ROOT
     stamp = datetime.now().strftime("%Y%m%d_%H%M%S")
 
     def _name(_ordinal: int) -> str:
