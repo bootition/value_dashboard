@@ -10577,9 +10577,80 @@ class _LocalObjectFacts:
             return
         self._record_field_source(category, attr, source, node)
 
+    def _aug_name_kind(
+        self,
+        expr: ast.expr | None,
+        node: ast.AST,
+        depth: int = 0,
+        seen: set[int] | None = None,
+    ) -> str:
+        """bounded 动态类型证据：Name/alias 绑定当前指向 mutable container / immutable
+        scalar / unknown。只有明确的 mutable 或 unknown 才按就地改写处理；tuple/str/int
+        等 immutable 合法 rebind 必须看 RHS 是否仍为 plain data。"""
+        if expr is None or depth > _MUTATOR_DATA_DEPTH:
+            return "unknown"
+        if seen is None:
+            seen = set()
+        marker = id(expr)
+        if marker in seen:
+            return "unknown"
+        seen = seen | {marker}
+        if isinstance(expr, ast.Constant):
+            return "immutable"
+        if isinstance(expr, (ast.Tuple, ast.JoinedStr)):
+            return "immutable"
+        if isinstance(expr, (ast.List, ast.Dict, ast.Set)):
+            return "mutable"
+        if isinstance(expr, (ast.ListComp, ast.SetComp, ast.DictComp)):
+            return "mutable"
+        if isinstance(expr, ast.Name):
+            values = self._field_mutation_alias_values(self._scope_key(node), expr.id)
+            if not values:
+                return "unknown"
+            kinds = [
+                self._aug_name_kind(value, node, depth + 1, seen) for value in values
+            ]
+            if "mutable" in kinds:
+                return "mutable"
+            if all(kind == "immutable" for kind in kinds):
+                return "immutable"
+            return "unknown"
+        if isinstance(expr, ast.Call) and isinstance(expr.func, ast.Name):
+            if expr.func.id in {"list", "dict", "set", "bytearray"}:
+                return "mutable"
+            if expr.func.id in {"frozenset", "tuple"}:
+                return "immutable"
+            if expr.func.id in self._plain_context().json_loaders:
+                return "mutable"
+        return "unknown"
+
+    def _record_name_augassign(
+        self, target: ast.Name, source: ast.expr | None, node: ast.AugAssign
+    ) -> None:
+        """Name/alias/helper-local target 的增强赋值：就地 operator 会改写当前指向
+        的对象。只对真实 binding 证据下结论；mutable/unknown 直接把 plain root 标 tainted
+        （读侧不再回落旧 literal/plain:data），field alias 则 taint field；immutable
+        scalar/tuple 且 RHS 为 plain data 的合法 rebind 保留。"""
+        if self._field_mutation_receiver(target, node) is not None:
+            category, attr, _nested = self._field_mutation_receiver(target, node)  # type: ignore[misc]
+            self._taint_field_container(category, attr)
+            return
+        if self._mutation_receiver_copy(target, node):
+            return
+        values = self._field_mutation_alias_values(self._scope_key(node), target.id)
+        if not values:
+            return
+        kind = self._aug_name_kind(target, node)
+        if kind == "immutable" and self._mutator_receiver_data(source, node):
+            return
+        self._collect_plain_roots(target, node)
+
     def _record_target_write(
         self, target: ast.expr, source: ast.expr | None, node: ast.AST
     ) -> None:
+        if isinstance(node, ast.AugAssign) and isinstance(target, ast.Name):
+            self._record_name_augassign(target, source, node)
+            return
         for item, item_source in self._unpack_write_pairs(target, source):
             if isinstance(item, ast.Attribute):
                 self._record_attribute_write(item.value, item.attr, item_source, node)
@@ -11966,6 +12037,45 @@ class _LocalObjectFacts:
         for node in ast.walk(self.tree):
             if node is owner:
                 continue
+            if isinstance(node, ast.Name) and node.id in aliases:
+                alias_scope = aliases[node.id]
+                parent = self.parents.get(id(node))
+                if isinstance(node.ctx, ast.Load):
+                    if (
+                        isinstance(parent, ast.Call)
+                        and parent.func is node
+                        and self._alias_binds_at(node.id, alias_scope, node)
+                    ):
+                        continue
+                    return True
+                if isinstance(node.ctx, ast.Store):
+                    if id(parent) in accepted_aliases and isinstance(
+                        parent, (ast.Assign, ast.AnnAssign)
+                    ):
+                        allowed = (
+                            isinstance(parent, ast.Assign)
+                            and len(parent.targets) == 1
+                            and parent.targets[0] is node
+                        ) or (
+                            isinstance(parent, ast.AnnAssign)
+                            and parent.target is node
+                        )
+                        if allowed:
+                            continue
+                    return True
+                return True
+            if isinstance(node, (ast.Import, ast.ImportFrom)):
+                for alias in node.names:
+                    local = alias.asname or alias.name.split(".", 1)[0]
+                    if local == owner.name or local in aliases:
+                        return True
+                continue
+            if (
+                isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef))
+                and node.name in aliases
+                and node is not owner
+            ):
+                return True
             if isinstance(node, ast.Name) and node.id == owner.name:
                 if isinstance(node.ctx, ast.Load):
                     parent = self.parents.get(id(node))
