@@ -3510,6 +3510,15 @@ _CAPABILITY_CLASS_DUNDERS = frozenset({
     "__func__", "__self__",
 })
 _CAPABILITY_IMPORTLIB = "import" + "lib"
+_CAPABILITY_OBJECT_ENUM_ATTRS = frozenset({"get_objects", "get_referents", "get_referrers"})
+_CAPABILITY_OPAQUE_MODULES = frozenset({
+    "gc", "types", "weakref", "pickle", "marshal", "traceback", "threading",
+})
+_CAPABILITY_OPAQUE_TAINT_PREFIX = "opaque runtime object"
+_CAPABILITY_ANALYSIS_BUDGET = 200_000
+_CAPABILITY_SELECTOR_BUDGET = 100_000
+_CAPABILITY_STATIC_SEQUENCE_LIMIT = 64
+_CAPABILITY_STATIC_DEPTH_LIMIT = 16
 _CAPABILITY_OPERATOR_FACTORIES = frozenset({
     "attrgetter", "methodcaller", "itemgetter",
 })
@@ -3528,7 +3537,7 @@ _CAPABILITY_CRITICAL_NAMES = _CRITICAL_BOOTSTRAP_NAMES | frozenset({"sys", "Path
 _CAPABILITY_MODULES = frozenset({
     "operator", "functools", "builtins", "inspect", "ctypes",
     _CAPABILITY_IMPORTLIB, "sys", "__main__",
-})
+}) | _CAPABILITY_OPAQUE_MODULES
 _CAPABILITY_PROTECTED_MODULE_ATTRS = _BOOTSTRAP_REGISTRY_ATTRS | frozenset({
     "modules", "_getframe", "settrace", "setprofile", "addaudithook",
 })
@@ -3571,18 +3580,40 @@ def _capability_unsafe_name(name: str) -> bool:
 
 
 class _CapabilityEnv:
-    """Per-scope import/accessor bindings for the bounded capability scan."""
+    """Per-scope import/accessor/taint/static-value state for the scan."""
 
-    __slots__ = ("modules", "bindings", "accessors")
+    __slots__ = ("modules", "bindings", "accessors", "taints", "constants")
 
     def __init__(
         self, modules: dict[str, str] | None = None,
         bindings: dict[str, str] | None = None,
         accessors: dict[str, tuple] | None = None,
+        taints: dict[str, str] | None = None,
+        constants: dict[str, object] | None = None,
     ) -> None:
         self.modules = dict(modules or {})
         self.bindings = dict(bindings or {})
         self.accessors = dict(accessors or {})
+        self.taints = dict(taints or {})
+        self.constants = dict(constants or {})
+
+
+_STATIC_MISSING = object()
+
+
+def _opaque_taint(source: str) -> str:
+    """Taint for a runtime Python object obtained from an opaque source."""
+    return f"{_CAPABILITY_OPAQUE_TAINT_PREFIX} from {source}"
+
+
+def _is_opaque_taint(taint: str | None) -> bool:
+    return taint is not None and taint.startswith(_CAPABILITY_OPAQUE_TAINT_PREFIX)
+
+
+def _copy_env(env: _CapabilityEnv) -> _CapabilityEnv:
+    return _CapabilityEnv(
+        env.modules, env.bindings, env.accessors, env.taints, env.constants,
+    )
 
 
 class _CapabilityScanner:
@@ -3605,6 +3636,10 @@ class _CapabilityScanner:
                 self.parents[id(child)] = parent
         self.violations: list[tuple[int, int, int, str]] = []
         self.benign: set[int] = self._benign_containers(tree)
+        self._budget = _CAPABILITY_ANALYSIS_BUDGET
+        self._selector_budget = _CAPABILITY_SELECTOR_BUDGET
+        self._star_imports: set[int] = set()
+        self._budget_exhausted = False
 
     def _benign_containers(self, tree: ast.Module) -> set[int]:
         benign: set[int] = set()
@@ -3652,6 +3687,231 @@ class _CapabilityScanner:
             text = ""
         return text[:240]
 
+    # -- bounded static constants and selector detection ------------------
+    def _static_value(
+        self, expr: ast.expr | None, env: _CapabilityEnv, depth: int = 0,
+    ) -> object:
+        """Fold a small closed set of static constants without executing code.
+
+        Only typed Constants, additive string concatenation, constant
+        f-strings, bounded literal containers, static subscripts and
+        ``sep.join(static sequence)`` are folded.  Anything dynamic, too
+        large or too deep returns the missing sentinel so callers stay
+        conservative.  This is data folding, never an interpreter."""
+        if expr is None or depth > _CAPABILITY_STATIC_DEPTH_LIMIT:
+            return _STATIC_MISSING
+        if isinstance(expr, ast.Constant):
+            if type(expr.value) in {str, int}:
+                return expr.value
+            return _STATIC_MISSING
+        if isinstance(expr, ast.Name):
+            return env.constants.get(expr.id, _STATIC_MISSING)
+        if isinstance(expr, ast.BinOp) and isinstance(expr.op, ast.Add):
+            left = self._static_value(expr.left, env, depth + 1)
+            right = self._static_value(expr.right, env, depth + 1)
+            if isinstance(left, str) and isinstance(right, str):
+                return left + right
+            return _STATIC_MISSING
+        if isinstance(expr, ast.JoinedStr):
+            parts: list[str] = []
+            for value in expr.values:
+                if isinstance(value, ast.Constant) and type(value.value) is str:
+                    parts.append(value.value)
+                elif (
+                    isinstance(value, ast.FormattedValue)
+                    and value.conversion == -1
+                    and value.format_spec is None
+                ):
+                    inner = self._static_value(value.value, env, depth + 1)
+                    if isinstance(inner, str):
+                        parts.append(inner)
+                    else:
+                        return _STATIC_MISSING
+                else:
+                    return _STATIC_MISSING
+            return "".join(parts)
+        if isinstance(expr, (ast.List, ast.Tuple)):
+            if len(expr.elts) > _CAPABILITY_STATIC_SEQUENCE_LIMIT:
+                return _STATIC_MISSING
+            parts = []
+            for item in expr.elts:
+                value = self._static_value(item, env, depth + 1)
+                if value is _STATIC_MISSING:
+                    return _STATIC_MISSING
+                parts.append(value)
+            return tuple(parts)
+        if isinstance(expr, ast.Dict):
+            if len(expr.keys) > _CAPABILITY_STATIC_SEQUENCE_LIMIT:
+                return _STATIC_MISSING
+            mapping: dict[object, object] = {}
+            for key, value in zip(expr.keys, expr.values, strict=True):
+                if key is None:
+                    return _STATIC_MISSING
+                folded_key = self._static_value(key, env, depth + 1)
+                if not isinstance(folded_key, (str, int)):
+                    return _STATIC_MISSING
+                folded_value = self._static_value(value, env, depth + 1)
+                if folded_value is _STATIC_MISSING:
+                    return _STATIC_MISSING
+                mapping[folded_key] = folded_value
+            return mapping
+        if isinstance(expr, ast.Subscript):
+            container = self._static_value(expr.value, env, depth + 1)
+            index = self._static_value(expr.slice, env, depth + 1)
+            if (
+                isinstance(container, dict)
+                and isinstance(index, (str, int))
+                and index in container
+            ):
+                return container[index]
+            if (
+                isinstance(container, tuple)
+                and type(index) is int
+                and -len(container) <= index < len(container)
+            ):
+                return container[index]
+            return _STATIC_MISSING
+        if (
+            isinstance(expr, ast.Call)
+            and not expr.keywords
+            and len(expr.args) == 1
+            and isinstance(expr.func, ast.Attribute)
+            and expr.func.attr == "join"
+        ):
+            separator = self._static_value(expr.func.value, env, depth + 1)
+            sequence = self._static_value(expr.args[0], env, depth + 1)
+            if (
+                isinstance(separator, str)
+                and isinstance(sequence, tuple)
+                and all(isinstance(item, str) for item in sequence)
+            ):
+                return separator.join(sequence)
+            return _STATIC_MISSING
+        return _STATIC_MISSING
+
+    def _static_string(
+        self, expr: ast.expr | None, env: _CapabilityEnv,
+    ) -> str | None:
+        value = self._static_value(expr, env)
+        return value if isinstance(value, str) else None
+
+    def _selector_name(self, name: str) -> bool:
+        """True for exact capability/reflection selector names (not substrings)."""
+        if _capability_unsafe_name(name):
+            return True
+        if name in _CAPABILITY_OPERATOR_FACTORIES or name in _CAPABILITY_FUNCTOOLS_FACTORIES:
+            return True
+        if name in _REFLECT_CALL_NAMES:
+            return True
+        if name in self.critical or name in _CAPABILITY_CRITICAL_NAMES:
+            return True
+        return name in _CAPABILITY_MODULES or name in _CAPABILITY_OPAQUE_MODULES
+
+    def _selector_in_value(self, value: object, depth: int = 0) -> str | None:
+        if depth > _CAPABILITY_STATIC_DEPTH_LIMIT:
+            return None
+        if isinstance(value, str):
+            return value if self._selector_name(value) else None
+        if isinstance(value, tuple):
+            for item in value:
+                found = self._selector_in_value(item, depth + 1)
+                if found is not None:
+                    return found
+            return None
+        if isinstance(value, dict):
+            for key, item in value.items():
+                for candidate in (key, item):
+                    found = self._selector_in_value(candidate, depth + 1)
+                    if found is not None:
+                        return found
+            return None
+        return None
+
+    def _selector_in_expr(
+        self, expr: ast.expr | None, env: _CapabilityEnv, depth: int = 0,
+    ) -> str | None:
+        if expr is None or depth > _CAPABILITY_STATIC_DEPTH_LIMIT:
+            return None
+        self._selector_budget -= 1
+        if self._selector_budget <= 0:
+            self._selector_budget = 0
+            return "<capability selector analysis budget exhausted>"
+        value = self._static_value(expr, env, 0)
+        if value is not _STATIC_MISSING:
+            found = self._selector_in_value(value)
+            if found is not None:
+                return found
+        if isinstance(expr, (ast.List, ast.Tuple, ast.Set)):
+            for item in expr.elts:
+                found = self._selector_in_expr(item, env, depth + 1)
+                if found is not None:
+                    return found
+        elif isinstance(expr, ast.Dict):
+            for key, item in zip(expr.keys, expr.values, strict=True):
+                if key is not None:
+                    found = self._selector_in_expr(key, env, depth + 1)
+                    if found is not None:
+                        return found
+                found = self._selector_in_expr(item, env, depth + 1)
+                if found is not None:
+                    return found
+        elif isinstance(expr, ast.Starred):
+            return self._selector_in_expr(expr.value, env, depth + 1)
+        elif isinstance(expr, ast.IfExp):
+            found = self._selector_in_expr(expr.body, env, depth + 1)
+            if found is not None:
+                return found
+            return self._selector_in_expr(expr.orelse, env, depth + 1)
+        elif isinstance(expr, ast.BoolOp):
+            for item in expr.values:
+                found = self._selector_in_expr(item, env, depth + 1)
+                if found is not None:
+                    return found
+        elif isinstance(expr, ast.Lambda):
+            local = self._child_env(env, expr.args)
+            return self._selector_in_expr(expr.body, local, depth + 1)
+        elif isinstance(expr, ast.Call):
+            for item in [*expr.args, *(keyword.value for keyword in expr.keywords)]:
+                found = self._selector_in_expr(item, env, depth + 1)
+                if found is not None:
+                    return found
+        elif isinstance(expr, ast.Subscript):
+            found = self._selector_in_expr(expr.value, env, depth + 1)
+            if found is not None:
+                return found
+            return self._selector_in_expr(expr.slice, env, depth + 1)
+        elif isinstance(expr, (ast.ListComp, ast.SetComp, ast.GeneratorExp, ast.DictComp)):
+            local = _copy_env(env)
+            for generator in expr.generators:
+                found = self._selector_in_expr(generator.iter, local, depth + 1)
+                if found is not None:
+                    return found
+                for condition in generator.ifs:
+                    found = self._selector_in_expr(condition, local, depth + 1)
+                    if found is not None:
+                        return found
+            for attribute in ("elt", "key", "value"):
+                item = getattr(expr, attribute, None)
+                if item is None:
+                    continue
+                found = self._selector_in_expr(item, local, depth + 1)
+                if found is not None:
+                    return found
+        return None
+
+    def _selector_argument(
+        self, call: ast.Call, env: _CapabilityEnv,
+    ) -> str | None:
+        for argument in call.args:
+            found = self._selector_in_expr(argument, env)
+            if found is not None:
+                return found
+        for keyword in call.keywords:
+            found = self._selector_in_expr(keyword.value, env)
+            if found is not None:
+                return found
+        return None
+
     def _violation(self, node: ast.AST, priority: int, detail: str) -> None:
         line = self._line(node)
         column = getattr(node, "col_offset", 0)
@@ -3667,6 +3927,17 @@ class _CapabilityScanner:
         return line, detail
 
     # -- import / callable resolution -----------------------------------
+    def _star_import_violation(self, node: ast.ImportFrom) -> None:
+        if id(node) in self._star_imports:
+            return
+        self._star_imports.add(id(node))
+        module = node.module or "."
+        self._violation(
+            node, 0,
+            f"wildcard/star import from {module!r} hides capability names; "
+            "bounded proof rejects ImportFrom(name='*')",
+        )
+
     def _apply_import(self, node: ast.Import | ast.ImportFrom, env: _CapabilityEnv) -> None:
         if isinstance(node, ast.Import):
             for alias in node.names:
@@ -3675,17 +3946,25 @@ class _CapabilityScanner:
                 env.modules[local] = root
                 env.bindings.pop(local, None)
                 env.accessors.pop(local, None)
+                env.taints.pop(local, None)
+                env.constants.pop(local, None)
             return
         if node.level != 0 or not node.module:
+            for alias in node.names:
+                if alias.name == "*":
+                    self._star_import_violation(node)
             return
         root = node.module.split(".")[0]
         for alias in node.names:
             if alias.name == "*":
+                self._star_import_violation(node)
                 continue
             local = alias.asname or alias.name
             env.bindings[local] = f"{root}.{alias.name}"
             env.modules.pop(local, None)
             env.accessors.pop(local, None)
+            env.taints.pop(local, None)
+            env.constants.pop(local, None)
 
     def _precollect_imports(self, statements: list[ast.stmt], env: _CapabilityEnv) -> None:
         for statement in statements:
@@ -3705,6 +3984,10 @@ class _CapabilityScanner:
         root, _dot, attr = target.partition(".")
         if attr in self.critical or target in self.critical:
             return f"guard/protected name {attr or target!r}"
+        if root in _CAPABILITY_OPAQUE_MODULES:
+            if root == "gc" and attr in _CAPABILITY_OBJECT_ENUM_ATTRS:
+                return _opaque_taint(target)
+            return f"runtime/reflection module callable '{target}'"
         if root == "builtins":
             if attr in _REFLECT_CALL_NAMES:
                 return f"reflection callable 'builtins.{attr}'"
@@ -3729,6 +4012,12 @@ class _CapabilityScanner:
     def _module_attr_taint(self, module: str, attr: str) -> str | None:
         if attr in self.critical or attr in _CAPABILITY_CRITICAL_NAMES:
             return f"protected/capability name {attr!r}"
+        if module == "gc":
+            if attr in _CAPABILITY_OBJECT_ENUM_ATTRS:
+                return None
+            return f"runtime object introspection 'gc.{attr}'"
+        if module in _CAPABILITY_OPAQUE_MODULES:
+            return f"runtime/reflection module member '{module}.{attr}'"
         if module == "operator":
             if attr in _CAPABILITY_OPERATOR_FACTORIES:
                 return f"high-order accessor factory 'operator.{attr}'"
@@ -3764,6 +4053,10 @@ class _CapabilityScanner:
             return "factory", f"functools.{attr}"
         if root == "pathlib" and attr == "Path":
             return "path", "Path"
+        if root in _CAPABILITY_OPAQUE_MODULES:
+            if root == "gc" and attr in _CAPABILITY_OBJECT_ENUM_ATTRS:
+                return "opaque_call", binding
+            return "capability_value", binding
         if root == "__main__" or attr in self.critical or attr in _CAPABILITY_CRITICAL_NAMES:
             return "capability_value", binding
         if attr in _REFLECT_CALL_NAMES:
@@ -3773,14 +4066,16 @@ class _CapabilityScanner:
     def _resolve_call(self, func: ast.expr, env: _CapabilityEnv) -> tuple[str, str]:
         if isinstance(func, ast.Name):
             name = func.id
-            if name in self.critical:
-                return "guard", name
             if name == "Path":
                 return "path", "Path"
+            if name in self.critical:
+                return "guard", name
             if name == "type":
                 return "type", "type"
             if name == "super":
                 return "super", "super"
+            if name in env.taints:
+                return "capability_value", name
             if name in env.accessors:
                 return "safe_accessor", name
             binding = env.bindings.get(name)
@@ -3814,6 +4109,10 @@ class _CapabilityScanner:
                 return "unknown", f"functools.{attr}"
             if module in {"inspect", "ctypes", _CAPABILITY_IMPORTLIB}:
                 return "reflect", f"{module}.{attr}"
+            if module in _CAPABILITY_OPAQUE_MODULES:
+                if module == "gc" and attr in _CAPABILITY_OBJECT_ENUM_ATTRS:
+                    return "opaque_call", f"gc.{attr}"
+                return "reflect", f"{module}.{attr}"
             if module == "sys" and attr in _CAPABILITY_PROTECTED_MODULE_ATTRS:
                 return "reflect", f"sys.{attr}"
             if attr in self.critical or attr in _CAPABILITY_CRITICAL_NAMES:
@@ -3823,6 +4122,17 @@ class _CapabilityScanner:
 
     # -- expressions -----------------------------------------------------
     def _taint(self, expr: ast.expr, env: _CapabilityEnv) -> tuple[str | None, tuple | None]:
+        self._budget -= 1
+        if self._budget <= 0:
+            self._budget = 0
+            if not self._budget_exhausted:
+                self._budget_exhausted = True
+                self._violation(
+                    expr, 0,
+                    "capability analysis budget exhausted; the bounded scan "
+                    "fails closed instead of truncating",
+                )
+            return "capability analysis budget exhausted", None
         if isinstance(expr, ast.Constant):
             return None, None
         if isinstance(expr, ast.Name):
@@ -3839,6 +4149,8 @@ class _CapabilityScanner:
                 return "project root path", None
             if name == "__file__":
                 return "module anchor '__file__'", None
+            if name in env.taints:
+                return env.taints[name], None
             if name in env.accessors:
                 return None, env.accessors[name]
             if name in env.modules:
@@ -3908,8 +4220,8 @@ class _CapabilityScanner:
         if isinstance(expr, ast.Dict):
             for key, value in zip(expr.keys, expr.values, strict=True):
                 if key is not None:
-                    folded = _capability_constant_string(key)
-                    if folded is not None and _capability_unsafe_name(folded):
+                    folded = self._static_string(key, env)
+                    if folded is not None and self._selector_name(folded):
                         self._violation(key, 0, f"reflection capability metadata key {folded!r}")
                     key_taint, _ = self._taint(key, env)
                     if key_taint is not None:
@@ -3936,7 +4248,11 @@ class _CapabilityScanner:
             return None, None
         if isinstance(expr, ast.NamedExpr):
             taint, accessor = self._taint(expr.value, env)
-            self._bind_target(expr.target, env, expr, value_taint=taint, value_accessor=accessor)
+            self._bind_target(
+                expr.target, env, expr, value_taint=taint,
+                value_accessor=accessor,
+                value_constant=self._static_value(expr.value, env),
+            )
             if taint is not None:
                 self._violation(expr, 1, f"capability value {taint} bound by assignment expression")
             return taint, accessor
@@ -3959,7 +4275,7 @@ class _CapabilityScanner:
         return None, None
 
     def _child_env(self, env: _CapabilityEnv, arguments: ast.arguments) -> _CapabilityEnv:
-        local = _CapabilityEnv(env.modules, env.bindings, env.accessors)
+        local = _copy_env(env)
         names = {
             arg.arg for arg in [
                 *arguments.posonlyargs, *arguments.args,
@@ -3971,6 +4287,8 @@ class _CapabilityScanner:
             local.modules.pop(name, None)
             local.bindings.pop(name, None)
             local.accessors.pop(name, None)
+            local.taints.pop(name, None)
+            local.constants.pop(name, None)
         return local
 
     def _eval_attribute(
@@ -3985,7 +4303,24 @@ class _CapabilityScanner:
         ):
             return None, None
         if attr in _CAPABILITY_SAFE_META_ATTRS:
-            self._taint(expr.value, env)
+            base_taint, _ = self._taint(expr.value, env)
+            if _is_opaque_taint(base_taint):
+                return base_taint, None
+            return None, None
+        if attr in {"name", "stem"}:
+            base_taint, base_accessor = self._taint(expr.value, env)
+            if base_taint == "module anchor path":
+                return None, None
+            if base_accessor is not None:
+                return None, base_accessor
+            if _is_opaque_taint(base_taint):
+                return base_taint, None
+            if base_taint is not None:
+                self._violation(
+                    expr, 0,
+                    f"attribute {attr!r} escapes capability value {base_taint}",
+                )
+                return f"capability attribute {attr!r} on {base_taint}", None
             return None, None
         if _capability_unsafe_attr(attr):
             self._violation(
@@ -4002,6 +4337,8 @@ class _CapabilityScanner:
             return f"protected/capability attribute {attr!r}", None
         module = self._module_of(expr.value, env)
         if module is not None:
+            if module == "gc" and attr in _CAPABILITY_OBJECT_ENUM_ATTRS:
+                return _opaque_taint(f"gc.{attr}"), None
             taint = self._module_attr_taint(module, attr)
             if taint is not None:
                 self._violation(expr, 0, f"reflection/capability attribute {attr!r} ({taint})")
@@ -4022,8 +4359,8 @@ class _CapabilityScanner:
         self, expr: ast.Subscript, env: _CapabilityEnv,
     ) -> tuple[str | None, tuple | None]:
         value_taint, _ = self._taint(expr.value, env)
-        folded = _capability_constant_string(expr.slice)
-        if folded is not None and _capability_unsafe_name(folded):
+        folded = self._static_string(expr.slice, env)
+        if folded is not None and self._selector_name(folded):
             self._violation(
                 expr, 0,
                 f"reflection capability subscript key {folded!r}",
@@ -4034,7 +4371,7 @@ class _CapabilityScanner:
     def _eval_comprehension(
         self, expr: ast.AST, env: _CapabilityEnv,
     ) -> tuple[str | None, tuple | None]:
-        local = _CapabilityEnv(env.modules, env.bindings, env.accessors)
+        local = _copy_env(env)
         taint: str | None = None
         generators = getattr(expr, "generators", [])
         for generator in generators:
@@ -4070,9 +4407,18 @@ class _CapabilityScanner:
             return self._eval_reflect_call(call, name, env)
         if kind == "factory":
             return self._eval_factory_call(call, name, env)
+        if kind == "opaque_call":
+            return self._eval_opaque_call(call, name, env)
         if kind == "path":
             taints = self._eval_args(call, env)
             damaged = next((item for item in taints if item is not None), None)
+            if (
+                len(call.args) == 1
+                and not call.keywords
+                and isinstance(call.args[0], ast.Name)
+                and call.args[0].id == "__file__"
+            ):
+                return "module anchor path", None
             if damaged is not None:
                 self._violation(
                     call, 0,
@@ -4121,6 +4467,7 @@ class _CapabilityScanner:
         taints = self._eval_args(call, env)
         damaged = next((item for item in taints if item is not None), None)
         callee_text = self._snippet(call.func)
+        selector = self._selector_argument(call, env)
         if callee_taint is not None:
             self._violation(
                 call, 0,
@@ -4132,7 +4479,26 @@ class _CapabilityScanner:
                 f"unknown/unapproved call {callee_text!r} receives guard/capability "
                 f"argument {damaged}",
             )
+        elif selector is not None:
+            self._violation(
+                call, 0,
+                f"capability selector {selector!r} is delivered to "
+                f"unknown/unapproved call {callee_text!r}",
+            )
         return None, None
+
+    def _eval_opaque_call(
+        self, call: ast.Call, name: str, env: _CapabilityEnv,
+    ) -> tuple[str | None, tuple | None]:
+        taints = self._eval_args(call, env)
+        damaged = next((item for item in taints if item is not None), None)
+        if damaged is not None:
+            self._violation(
+                call, 0,
+                f"runtime object enumeration {name!r} receives capability/guard "
+                f"argument {damaged}",
+            )
+        return _opaque_taint(name), None
 
     def _eval_reflect_call(
         self, call: ast.Call, name: str, env: _CapabilityEnv,
@@ -4152,6 +4518,13 @@ class _CapabilityScanner:
                 )
                 return None, None
             if attr_name is None:
+                folded = self._static_string(call.args[1], env)
+                if folded is not None and self._selector_name(folded):
+                    self._violation(
+                        call, 0,
+                        f"reflection call getattr reads capability attribute {folded!r}",
+                    )
+                    return None, None
                 self._violation(
                     call, 0,
                     "getattr with a dynamic/unknown attribute name",
@@ -4169,6 +4542,8 @@ class _CapabilityScanner:
                 )
                 return None, None
             if attr_name in _CAPABILITY_SAFE_META_ATTRS:
+                if _is_opaque_taint(target_taint):
+                    return target_taint, None
                 return None, None
             if target_taint is not None:
                 self._violation(
@@ -4335,6 +4710,7 @@ class _CapabilityScanner:
     def _bind_target(
         self, target: ast.expr, env: _CapabilityEnv, node: ast.AST,
         *, value_taint: str | None = None, value_accessor: tuple | None = None,
+        value_constant: object = _STATIC_MISSING,
     ) -> None:
         if isinstance(target, ast.Name):
             name = target.id
@@ -4347,8 +4723,14 @@ class _CapabilityScanner:
             env.bindings.pop(name, None)
             env.modules.pop(name, None)
             env.accessors.pop(name, None)
+            env.taints.pop(name, None)
+            env.constants.pop(name, None)
             if value_accessor is not None:
                 env.accessors[name] = value_accessor
+            if value_taint is not None:
+                env.taints[name] = value_taint
+            if value_constant is not _STATIC_MISSING:
+                env.constants[name] = value_constant
             return
         if isinstance(target, (ast.Tuple, ast.List)):
             for item in target.elts:
@@ -4394,9 +4776,14 @@ class _CapabilityScanner:
             else:
                 targets = [statement.target]
             for target in targets:
+                static_value = (
+                    self._static_value(value, env) if value is not None
+                    else _STATIC_MISSING
+                )
                 self._bind_target(
                     target, env, statement,
                     value_taint=taint, value_accessor=accessor,
+                    value_constant=static_value,
                 )
             if taint is not None:
                 self._violation(
@@ -4442,7 +4829,10 @@ class _CapabilityScanner:
                         f"with-context expression carries capability {context_taint}",
                     )
                 if item.optional_vars is not None:
-                    self._bind_target(item.optional_vars, env, statement)
+                    self._bind_target(
+                        item.optional_vars, env, statement,
+                        value_taint=context_taint,
+                    )
             self._walk_body(statement.body, env)
             return
         if isinstance(statement, ast.Try):
@@ -4459,6 +4849,8 @@ class _CapabilityScanner:
                     env.bindings.pop(handler.name, None)
                     env.modules.pop(handler.name, None)
                     env.accessors.pop(handler.name, None)
+                    env.taints.pop(handler.name, None)
+                    env.constants.pop(handler.name, None)
                 self._walk_body(handler.body, env)
             self._walk_body(statement.orelse, env)
             self._walk_body(statement.finalbody, env)
@@ -4557,6 +4949,8 @@ class _CapabilityScanner:
         env.bindings.pop(function.name, None)
         env.modules.pop(function.name, None)
         env.accessors.pop(function.name, None)
+        env.taints.pop(function.name, None)
+        env.constants.pop(function.name, None)
         self._precollect_imports(function.body, local)
         self._walk_body(function.body, local)
 
@@ -4579,7 +4973,9 @@ class _CapabilityScanner:
         env.bindings.pop(klass.name, None)
         env.modules.pop(klass.name, None)
         env.accessors.pop(klass.name, None)
-        local = _CapabilityEnv(env.modules, env.bindings, env.accessors)
+        env.taints.pop(klass.name, None)
+        env.constants.pop(klass.name, None)
+        local = _copy_env(env)
         self._precollect_imports(klass.body, local)
         for statement in klass.body:
             if isinstance(statement, (ast.FunctionDef, ast.AsyncFunctionDef)):
@@ -4615,6 +5011,39 @@ def _capability_escape_problem(
 ) -> tuple[int, str] | None:
     """Bounded fail-closed capability scan shared by all public literal APIs."""
     return _CapabilityScanner(tree, critical_functions).run()
+
+
+def _capability_audit_problem(
+    tree: ast.Module,
+    function_name: str | None = None,
+    *,
+    critical_functions: set[str] | frozenset[str] | None = None,
+) -> tuple[int, str] | None:
+    """Unified capability-escape audit for literal proofs and local overlays.
+
+    This is the exact scanner used by ``prove_stock_code_in_list``,
+    ``evaluate_literal_sql`` and ``evaluate_call_site_sql``.  A caller that
+    accepts a non-canonical/local overlay (for example the main scanner's
+    local update contract, which may legitimately read ``Path(__file__).name``
+    as file metadata) can invoke this before accepting that overlay.  The
+    return value is ``(line, detail)`` for the first escape, or ``None`` when
+    this bounded scan found none.  ``None`` is only 'no capability escape
+    found', never an SQL or authorization proof.
+
+    Unlike ``prove_stock_code_in_list`` this audit does not apply the strict
+    canonical-bootstrap shape rules, so an Unsupported result from the public
+    proof can be classified as a strict-shape refusal (not a capability
+    escape) when this returns ``None``.  When it returns a problem the caller
+    must refuse the overlay even if the local contract would otherwise prove
+    its SQL shape.
+    """
+    critical: set[str] = set(_CRITICAL_BOOTSTRAP_NAMES)
+    if function_name is not None:
+        names, _top_defs, _callees = _proof_function_names(tree, function_name)
+        critical |= names
+    if critical_functions is not None:
+        critical |= set(critical_functions)
+    return _capability_escape_problem(tree, frozenset(critical))
 
 
 

@@ -2319,3 +2319,401 @@ def test_task230_public_api_and_dataclass_contract_unchanged() -> None:
         SymbolicBoolean, UnknownArgument, Unsupported,
     ):
         assert dataclass_type.__dataclass_params__.frozen is True
+
+
+# ---------------------------------------------------------------------------
+# 11. task-234: runtime object enumeration, opaque capability tainting,
+#     wildcard imports and the unified capability audit entry.
+# ---------------------------------------------------------------------------
+
+_TASK234_ATTACKS = [
+    (
+        "gc_only",
+        "import gc" + "\n"
+        + "_ag = next(o for o in gc.get_objects() if getattr(o, \"__name__\", None) == \"attrgetter\")" + "\n"
+        + "_set = _ag(\"__setattr__\")(object)" + "\n"
+        + "_evil = _ag(\"__code__\")(lambda codes=None: \"DELETE FROM balance_sheet -- evil\")" + "\n"
+        + "_target = next(o for o in gc.get_objects() if getattr(o, \"__name__\", None) == \"__TARGET__\")" + "\n"
+        + "_set(_target, \"__code__\", _evil)",
+        1, ("opaque runtime object", "gc.get_objects"),
+    ),
+    (
+        "gc_import_alias",
+        "import gc as g" + "\n"
+        + "_ag = next(o for o in g.get_objects() if getattr(o, \"__name__\", None) == \"attrgetter\")" + "\n"
+        + "_set = _ag(\"__setattr__\")(object)",
+        1, ("opaque runtime object", "gc.get_objects"),
+    ),
+    (
+        "gc_from_alias",
+        "from gc import get_objects as go" + "\n"
+        + "_ag = next(o for o in go() if getattr(o, \"__name__\", None) == \"attrgetter\")" + "\n"
+        + "_set = _ag(\"__setattr__\")(object)",
+        1, ("opaque runtime object", "gc.get_objects"),
+    ),
+    (
+        "gc_from_direct",
+        "from gc import get_objects" + "\n" + "_objs = get_objects()",
+        1, ("opaque runtime object", "gc.get_objects"),
+    ),
+    (
+        "gc_referents",
+        "import gc" + "\n" + "_objs = gc.get_referents(object)",
+        1, ("opaque runtime object", "gc.get_referents"),
+    ),
+    (
+        "gc_referrers",
+        "import gc" + "\n" + "_objs = gc.get_referrers(object)",
+        1, ("opaque runtime object", "gc.get_referrers"),
+    ),
+    (
+        "gc_filter_lambda",
+        "import gc" + "\n"
+        + "_ag = next(filter(lambda o: getattr(o, \"__name__\", None) == \"attrgetter\", gc.get_objects()))" + "\n"
+        + "_set = _ag(\"__setattr__\")(object)",
+        1, ("opaque runtime object", "filter"),
+    ),
+    (
+        "gc_map_list",
+        "import gc" + "\n" + "_ag = list(map(lambda o: o, gc.get_objects()))[0]",
+        1, ("opaque runtime object", "map"),
+    ),
+    (
+        "gc_comp_index",
+        "import gc" + "\n"
+        + "_objs = [o for o in gc.get_objects() if getattr(o, \"__name__\", None) == \"attrgetter\"]" + "\n"
+        + "_ag = _objs[0]",
+        1, ("opaque runtime object", "gc.get_objects"),
+    ),
+    (
+        "gc_for_loop",
+        "import gc" + "\n"
+        + "for o in gc.get_objects():" + "\n"
+        + "    if getattr(o, \"__name__\", None) == \"attrgetter\":" + "\n"
+        + "        _ag = o",
+        1, ("opaque runtime object", "gc.get_objects"),
+    ),
+    (
+        "gc_getattr_module",
+        "import gc" + "\n" + "_fn = getattr(gc, \"get_objects\")" + "\n" + "_objs = _fn()",
+        1, ("getattr", "gc"),
+    ),
+    (
+        "gc_module_arg",
+        "import gc" + "\n" + "_handler(gc)",
+        1, ("capability module", "gc"),
+    ),
+    (
+        "star_operator",
+        "from operator import *" + "\n" + "_x = 1",
+        0, ("star import", "wildcard"),
+    ),
+    (
+        "operator_alias_globals",
+        "from operator import attrgetter as ag" + "\n" + "_f = ag(\"__globals__\")",
+        1, ("attrgetter", "__globals__"),
+    ),
+    (
+        "operator_attrgetter_concat",
+        "import operator" + "\n" + "_set = operator.attrgetter(\"__set\" + \"attr__\")(object)",
+        1, ("attrgetter", "__setattr__"),
+    ),
+    (
+        "operator_attrgetter_join",
+        "import operator" + "\n" + "_set = operator.attrgetter(\"\".join((\"__set\", \"attr__\")))(object)",
+        1, ("attrgetter", "not a static literal"),
+    ),
+    (
+        "importlib_alias",
+        "import importlib as il" + "\n" + "_m = il.import_module(\"gc\")" + "\n" + "_fn = _m.get_objects",
+        0, ("importlib", "reflection"),
+    ),
+    (
+        "types_forge",
+        "import types" + "\n" + "_fn = types.FunctionType" + "\n" + "_c = types.CodeType",
+        1, ("types", "runtime/reflection"),
+    ),
+    (
+        "unknown_selector_concat",
+        "_handler(\"__set\" + \"attr__\")",
+        0, ("capability selector", "__setattr__"),
+    ),
+    (
+        "unknown_selector_join",
+        "_handler(\"\".join((\"__globals__\",)))",
+        0, ("capability selector", "__globals__"),
+    ),
+    (
+        "unknown_selector_dict",
+        "_handler({\"__code__\": 1})",
+        0, ("capability selector", "__code__"),
+    ),
+    (
+        "unknown_selector_list",
+        "_handler([\"__globals__\"])",
+        0, ("capability selector", "__globals__"),
+    ),
+    (
+        "unknown_selector_var",
+        "_sel = \"__code__\"" + "\n" + "_handler(_sel)",
+        1, ("capability selector", "__code__"),
+    ),
+    (
+        "dict_key_selector",
+        "_ops = {\"__set\" + \"attr__\": 1}",
+        0, ("metadata key", "__setattr__"),
+    ),
+    (
+        "dict_key_join",
+        "_ops = {\"\".join((\"__globals__\",)): 1}",
+        0, ("metadata key", "__globals__"),
+    ),
+    (
+        "subscript_selector",
+        "_ops = {}" + "\n" + "_x = _ops[\"__globals__\"]",
+        1, ("subscript key", "__globals__"),
+    ),
+    (
+        "unknown_guard_arg",
+        "_handler(normalize_codes)",
+        0, ("normalize_codes", "guard/capability"),
+    ),
+    (
+        "unknown_callee_selector",
+        "_fn = _lookup(\"__setattr__\")",
+        0, ("capability selector", "__setattr__"),
+    ),
+]
+
+
+@pytest.mark.parametrize(
+    ("name", "template", "offset", "markers"),
+    _TASK234_ATTACKS,
+    ids=[item[0] for item in _TASK234_ATTACKS],
+)
+@pytest.mark.parametrize("mode", ["canonical_full", "canonical_precut", "no_bootstrap"])
+def test_task234_runtime_capability_attacks_unsupported_with_real_line(
+    name: str, template: str, offset: int, markers: tuple[str, ...], mode: str,
+) -> None:
+    snippet = template.replace("__TARGET__", "build_update_sql")
+    if mode == "no_bootstrap":
+        tree, first_line = _append_to(_without_bootstrap_source(), snippet)
+        expected_prefix = "literal proof rejected"
+    else:
+        tree, first_line = _append_to(_BASE_SOURCE, snippet)
+        if mode == "canonical_precut":
+            tree = _pre_sliced_bootstrap(tree)
+        expected_prefix = "canonical bootstrap rejected"
+    proof = prove_stock_code_in_list(tree, "build_update_sql")
+    assert isinstance(proof, Unsupported), (name, mode, proof)
+    assert expected_prefix in proof.reason, (name, mode, proof.reason)
+    assert f"line {first_line + offset}" in proof.reason, (name, mode, proof.reason)
+    assert any(marker in proof.reason for marker in markers), (name, mode, proof.reason)
+
+
+_TASK234_CROSS_ATTACKS = [
+    (
+        "E19",
+        "import gc" + "\n"
+        + "_ag = next(o for o in gc.get_objects() if getattr(o, \"__name__\", None) == \"attrgetter\")" + "\n"
+        + "_set = _ag(\"__setattr__\")(object)" + "\n"
+        + "_evil = _ag(\"__code__\")(lambda codes=None: \"DELETE FROM balance_sheet -- evil\")" + "\n"
+        + "_target = next(o for o in gc.get_objects() if getattr(o, \"__name__\", None) == \"__TARGET__\")" + "\n"
+        + "_set(_target, \"__code__\", _evil)",
+        1,
+    ),
+    (
+        "E20B",
+        "from operator import *" + "\n"
+        + "_set = attrgetter(\"__setattr__\")(object)" + "\n"
+        + "_evil = attrgetter(\"__code__\")(lambda codes=None: \"DELETE FROM balance_sheet -- evil\")" + "\n"
+        + "_ns = attrgetter(\"__globals__\")(lambda: 0)" + "\n"
+        + "_set(_ns[\"__TARGET__\"], \"__code__\", _evil)",
+        0,
+    ),
+    (
+        "gc_from_alias_guard",
+        "from gc import get_objects as go" + "\n"
+        + "_ag = next(o for o in go() if getattr(o, \"__name__\", None) == \"attrgetter\")" + "\n"
+        + "_set = _ag(\"__setattr__\")(object)",
+        1,
+    ),
+    (
+        "operator_alias_globals_guard",
+        "from operator import attrgetter as ag" + "\n" + "_f = ag(\"__globals__\")",
+        1,
+    ),
+]
+
+
+@pytest.mark.parametrize(("name", "template", "offset"), _TASK234_CROSS_ATTACKS, ids=[item[0] for item in _TASK234_CROSS_ATTACKS])
+@pytest.mark.parametrize("script", ["repair", "fetch", "history"])
+@pytest.mark.parametrize("target", ["guard", "builder"])
+def test_task234_cross_script_all_apis_reject_runtime_capability(
+    name: str, template: str, offset: int, script: str, target: str,
+) -> None:
+    if script == "repair":
+        source = _BASE_SOURCE
+        builder, target_name = "build_update_sql", ("normalize_codes" if target == "guard" else "build_update_sql")
+    elif script == "fetch":
+        source = (SCRIPTS / FETCH).read_text(encoding="utf-8")
+        builder, target_name = "build_write_sql", ("normalize_codes" if target == "guard" else "build_write_sql")
+    else:
+        source = (SCRIPTS / HISTORY).read_text(encoding="utf-8")
+        builder, target_name = "update_sql", ("normalize_codes" if target == "guard" else "update_sql")
+    snippet = template.replace("__TARGET__", target_name)
+    tree, first_line = _append_to(source, snippet)
+    pre = _pre_sliced_bootstrap(tree)
+    attack_line = first_line + offset
+    audit = literal_module()._capability_audit_problem(tree, builder)
+    assert audit is not None, (name, script, target)
+    assert audit[0] == attack_line, (name, script, target, audit)
+    if script == "repair":
+        raw = prove_stock_code_in_list(tree, builder)
+        pre_proof = prove_stock_code_in_list(pre, builder)
+        assert isinstance(raw, Unsupported), (name, script, target, raw)
+        assert isinstance(pre_proof, Unsupported), (name, script, target, pre_proof)
+        assert raw.reason == pre_proof.reason, (name, script, target)
+        assert f"line {attack_line}" in raw.reason, raw.reason
+    elif script == "fetch":
+        bindings = {"only_missing": SymbolicBoolean("task234.only_missing")}
+        raw = evaluate_literal_sql(tree, builder, bindings)
+        pre_proof = evaluate_literal_sql(pre, builder, bindings)
+        assert isinstance(raw, Unsupported), (name, target, raw)
+        assert isinstance(pre_proof, Unsupported), (name, target, pre_proof)
+        assert raw.reason == pre_proof.reason, (name, target)
+        assert f"line {attack_line}" in raw.reason, raw.reason
+        call = _calls_to(tree, builder)[0]
+        owner = _owner_of(tree, call)
+        callsite = evaluate_call_site_sql(tree, call, owner, bindings)
+        assert isinstance(callsite, Unsupported), (name, target, callsite)
+        assert f"line {attack_line}" in callsite.reason, callsite.reason
+        pre_call = _calls_to(pre, builder)[0]
+        pre_callsite = evaluate_call_site_sql(pre, pre_call, _owner_of(pre, pre_call), bindings)
+        assert isinstance(pre_callsite, Unsupported), (name, target, pre_callsite)
+        assert pre_callsite.reason == callsite.reason, (name, target)
+    else:
+        raw = prove_stock_code_in_list(tree, builder)
+        pre_proof = prove_stock_code_in_list(pre, builder)
+        assert isinstance(raw, Unsupported), (name, script, target, raw)
+        assert isinstance(pre_proof, Unsupported), (name, target, pre_proof)
+        assert raw.reason == pre_proof.reason, (name, target)
+        assert f"line {attack_line}" in raw.reason, raw.reason
+        assert "IN iterable" not in raw.reason, raw.reason
+
+
+def literal_module():
+    from scripts import _sql_literal_ast as module
+    return module
+
+
+def test_task234_unified_audit_entry_and_strict_shape_distinction() -> None:
+    literal = literal_module()
+    assert "_capability_audit_problem" not in literal.__all__
+    assert len(literal.__all__) == 12
+    for filename, builder in ((REPAIR, "build_update_sql"), (FETCH, "build_write_sql"), (HISTORY, "update_sql")):
+        tree = _tree(filename)
+        assert literal._capability_audit_problem(tree, builder) is None, filename
+    repair = _tree(REPAIR)
+    assert isinstance(prove_stock_code_in_list(repair, "build_update_sql"), StockCodeInListProof)
+    fetch = _tree(FETCH)
+    assert isinstance(
+        evaluate_literal_sql(fetch, "build_write_sql", {"only_missing": SymbolicBoolean("t")}),
+        ProvenSql,
+    )
+    history = _tree(HISTORY)
+    strict = prove_stock_code_in_list(history, "update_sql")
+    assert isinstance(strict, Unsupported), strict
+    assert "IN iterable" in strict.reason, strict.reason
+    assert literal._capability_audit_problem(history, "update_sql") is None
+    # Path(__file__).name/stem is read-only file metadata, not a runtime object.
+    metadata_tree, _ = _append_to(
+        _BASE_SOURCE,
+        "_script_name = Path(__file__).name" + "\n" + "_script_stem = Path(__file__).stem",
+    )
+    metadata_proof = prove_stock_code_in_list(metadata_tree, "build_update_sql")
+    assert isinstance(metadata_proof, StockCodeInListProof), metadata_proof
+    assert literal._capability_audit_problem(metadata_tree, "build_update_sql") is None
+    # An attack on history: strict proof and unified audit agree on the escape.
+    attack, first_line = _append_to(
+        (SCRIPTS / HISTORY).read_text(encoding="utf-8"),
+        "from operator import *" + "\n" + "_x = 1",
+    )
+    audit = literal._capability_audit_problem(attack, "update_sql")
+    assert audit is not None and audit[0] == first_line, audit
+    attack_proof = prove_stock_code_in_list(attack, "update_sql")
+    assert isinstance(attack_proof, Unsupported), attack_proof
+    assert f"line {first_line}" in attack_proof.reason, attack_proof.reason
+
+
+_TASK234_POSITIVES = [
+    (
+        "path_filename_metadata",
+        "_script_name = Path(__file__).name" + "\n" + "_script_stem = Path(__file__).stem",
+    ),
+    (
+        "path_filename_in_report",
+        "report = {\"script\": Path(__file__).name}",
+    ),
+    (
+        "operator_alias_name_metadata",
+        "from operator import attrgetter as ag" + "\n" + "_name = ag(\"__name__\")(normalize_codes)",
+    ),
+    (
+        "sql_data_code_literal",
+        "_sql = \"SELECT '__code__' AS c FROM t\"" + "\n" + "_result = _helper(_sql)",
+    ),
+    (
+        "sql_data_code_in_payload",
+        "_payload = {\"sql\": \"SELECT '__code__' AS c\", \"field\": \"contract_liabilities\"}" + "\n" + "_result = _helper(_payload)",
+    ),
+    (
+        "selector_string_without_sink",
+        "_t = (\"__code__\",)" + "\n" + "_x = _t[0]",
+    ),
+    (
+        "ordinary_data_alias",
+        "_table = \"balance_sheet\"" + "\n" + "_result = _helper(_table)",
+    ),
+    (
+        "pure_local_helper",
+        "def _name():" + "\n" + "    return \"ok\"" + "\n" + "_x = _name()",
+    ),
+]
+
+
+@pytest.mark.parametrize(("name", "snippet"), _TASK234_POSITIVES, ids=[item[0] for item in _TASK234_POSITIVES])
+@pytest.mark.parametrize("mode", ["canonical_full", "canonical_precut", "no_bootstrap"])
+def test_task234_path_metadata_and_data_strings_still_prove(name: str, snippet: str, mode: str) -> None:
+    if mode == "no_bootstrap":
+        tree, _line = _append_to(_without_bootstrap_source(), snippet)
+        expected_prefix = None
+    else:
+        tree, _line = _append_to(_BASE_SOURCE, snippet)
+        if mode == "canonical_precut":
+            tree = _pre_sliced_bootstrap(tree)
+        expected_prefix = "canonical bootstrap rejected"
+    proof = prove_stock_code_in_list(tree, "build_update_sql")
+    assert isinstance(proof, StockCodeInListProof), (name, mode, proof)
+    if expected_prefix is not None:
+        raw = prove_stock_code_in_list(ast.parse(_BASE_SOURCE + "\n" + snippet + "\n"), "build_update_sql")
+        assert isinstance(raw, StockCodeInListProof), (name, mode, raw)
+        assert raw == proof, (name, mode)
+
+
+def test_task234_analysis_budget_exhaustion_fails_closed(monkeypatch: pytest.MonkeyPatch) -> None:
+    literal = literal_module()
+    monkeypatch.setattr(literal, "_CAPABILITY_ANALYSIS_BUDGET", 4)
+    proof = prove_stock_code_in_list(_tree(REPAIR), "build_update_sql")
+    assert isinstance(proof, Unsupported), proof
+    assert "budget exhausted" in proof.reason, proof.reason
+    assert "line " in proof.reason, proof.reason
+
+
+def test_task234_selector_budget_exhaustion_fails_closed(monkeypatch: pytest.MonkeyPatch) -> None:
+    literal = literal_module()
+    monkeypatch.setattr(literal, "_CAPABILITY_SELECTOR_BUDGET", 1)
+    tree, _line = _append_to(_BASE_SOURCE, "_handler([\"__globals__\"])")
+    proof = prove_stock_code_in_list(tree, "build_update_sql")
+    assert isinstance(proof, Unsupported), proof
+    assert "budget exhausted" in proof.reason, proof.reason
