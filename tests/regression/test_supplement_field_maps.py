@@ -777,11 +777,40 @@ def _seed_repair_fixture(duck) -> None:
     )
 
 
-def test_repair_script_dry_run_then_yes(duckdb_store, database_paths) -> None:
+def _backup_snapshot(duck, backup_dir: str) -> dict[str, float | None]:
+    parquet = Path(backup_dir) / "balance_sheet.parquet"
+    assert parquet.is_file(), f"canonical backup missing: {parquet}"
+    path_sql = str(parquet).replace("'", "''")
+    rows = duck.read_query(
+        "SELECT stock_code, CAST(report_date AS VARCHAR) AS d, contract_liabilities "
+        f"FROM read_parquet('{path_sql}') ORDER BY stock_code, report_date"
+    )
+    return {f"{row['stock_code']}@{str(row['d'])[:10]}": row["contract_liabilities"] for row in rows}
+
+
+def _repair_snapshot(duck) -> dict[str, float | None]:
+    rows = duck.read_query(
+        "SELECT stock_code, CAST(report_date AS VARCHAR) AS d, contract_liabilities "
+        "FROM balance_sheet ORDER BY stock_code, report_date"
+    )
+    return {f"{row['stock_code']}@{str(row['d'])[:10]}": row["contract_liabilities"] for row in rows}
+
+
+def _redirect_repair_backup_root(monkeypatch, tmp_path: Path) -> Path:
+    from scripts import _maintenance_safety
+
+    root = tmp_path / "backup-project-root"
+    root.mkdir()
+    monkeypatch.setattr(_maintenance_safety, "PROJECT_ROOT", root)
+    return root
+
+
+def test_repair_script_dry_run_then_yes(duckdb_store, database_paths, monkeypatch, tmp_path) -> None:
     """dry-run 一行不动；--yes 只清保险那 2 行，非保险行与 pre-CAS25 行保留。"""
     from scripts import repair_insurance_contract_liability as repair_script
 
     _seed_repair_fixture(duckdb_store)
+    backup_root = _redirect_repair_backup_root(monkeypatch, tmp_path)
 
     def _snapshot() -> dict[str, float | None]:
         rows = duckdb_store.read_query(
@@ -805,11 +834,15 @@ def test_repair_script_dry_run_then_yes(duckdb_store, database_paths) -> None:
     assert _snapshot() == before, "dry-run 绝不能写库"
 
     report = repair_script.repair(
-        duckdb_store, yes=True, backup=False, lock_path=database_paths.duckdb_path,
+        duckdb_store, yes=True, backup=True, lock_path=database_paths.duckdb_path,
     )
     assert report["written"] == 2
+    assert report["selected_before"] == 2
     assert report["remaining_after"] == 0
     assert report["scope_breach_rows"] == 0
+    assert report["transaction_committed"] is True
+    assert backup_root in Path(report["backup_dir"]).parents
+    assert _backup_snapshot(duckdb_store, report["backup_dir"]) == pytest.approx(before)
 
     after = _snapshot()
     assert after["601318@2025-12-31"] is None
@@ -820,15 +853,20 @@ def test_repair_script_dry_run_then_yes(duckdb_store, database_paths) -> None:
     assert after["601318@2013-12-31"] == pytest.approx(49_156_000_000.0)
 
 
-def test_repair_script_is_idempotent_and_scoped(duckdb_store, database_paths) -> None:
+def test_repair_script_is_idempotent_and_scoped(duckdb_store, database_paths, monkeypatch, tmp_path) -> None:
     """重复跑不再改动；`--codes` 能把范围收窄到指定股票。"""
     from scripts import repair_insurance_contract_liability as repair_script
 
     _seed_repair_fixture(duckdb_store)
+    _redirect_repair_backup_root(monkeypatch, tmp_path)
+    initial = _repair_snapshot(duckdb_store)
     report = repair_script.repair(
-        duckdb_store, yes=True, backup=False, lock_path=database_paths.duckdb_path,
+        duckdb_store, yes=True, backup=True, lock_path=database_paths.duckdb_path,
     )
     assert report["written"] == 2
+    assert report["selected_before"] == 2
+    assert report["transaction_committed"] is True
+    assert _backup_snapshot(duckdb_store, report["backup_dir"]) == pytest.approx(initial)
     again = repair_script.repair(
         duckdb_store, yes=True, backup=False, lock_path=database_paths.duckdb_path,
     )
@@ -844,11 +882,15 @@ def test_repair_script_is_idempotent_and_scoped(duckdb_store, database_paths) ->
         """UPDATE balance_sheet SET contract_liabilities = 5360910000000
            WHERE stock_code = '601318'"""
     )
+    before_scoped = _repair_snapshot(duckdb_store)
     scoped = repair_script.repair(
-        duckdb_store, yes=True, codes=["601628"], backup=False,
+        duckdb_store, yes=True, codes=["601628"], backup=True,
         lock_path=database_paths.duckdb_path,
     )
     assert scoped["written"] == 1
+    assert scoped["selected_before"] == 1
+    assert scoped["transaction_committed"] is True
+    assert _backup_snapshot(duckdb_store, scoped["backup_dir"]) == pytest.approx(before_scoped)
     left = duckdb_store.read_query(
         """SELECT stock_code, contract_liabilities FROM balance_sheet
            WHERE report_date = DATE '2025-12-31' ORDER BY stock_code"""

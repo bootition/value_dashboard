@@ -51,7 +51,11 @@
     python scripts/repair_insurance_contract_liability.py --yes --codes 601318,601628
 
 写库前自动 `COPY balance_sheet TO …parquet` 备份到 `.planning/`，并持有单写者锁；
-整个过程单事务，失败整体回滚。
+写路径只接受 `backup=True` 且 `lock_path` 与 `duck.db_path` 相同的调用：在
+`exclusive_update(lock_path)` 内先做 `balance_sheet` 备份，再用一次真实
+`duck.transaction()` 执行清理；事务内按同一谓词做 before/after 计数，若仍有
+选中行则抛 `TargetPostconditionError` 触发回滚。`backup=False` / `lock_path=None`
+只允许 dry-run，真实写入会显式拒绝（不再有 no-lock/no-backup fallback）。
 
 清理 SQL（与脚本内 `SELECT_REPAIR_SQL` 逐字一致）
 -------------------------------------------------
@@ -80,8 +84,6 @@ from __future__ import annotations
 import argparse
 import logging
 import sys
-from collections.abc import Iterator
-from contextlib import contextmanager
 from datetime import UTC, datetime
 from pathlib import Path
 
@@ -192,12 +194,6 @@ WHERE COALESCE(m.sw_level2, '') <> '{INSURANCE_SW_LEVEL2}'
 """
 
 
-@contextmanager
-def _no_lock() -> Iterator[None]:
-    """不额外加锁（测试用；正式路径必须传 `lock_path`）。"""
-    yield
-
-
 def select_repair_rows(
     duck: DuckDBStore, *, codes: list[str] | None = None,
 ) -> list[dict]:
@@ -238,48 +234,103 @@ def repair(
     backup: bool = True,
     lock_path: Path | None = None,
 ) -> dict:
-    """执行（或演练）修复，返回可核对的结果字典。
-
-    Args:
-        duck: 已打开的 DuckDBStore（测试用临时库；CLI 用正式库）。
-        yes: False = dry-run，只读不写。
-        codes: 只处理这些股票（None = 判据命中的全部）。
-        backup: 写库前是否备份 `balance_sheet`（CLI 恒为 True）。
-        lock_path: 单写者锁的库路径；None = 不额外加锁（仅限测试/演练）。
-    """
+    """执行（或演练）修复；真写需要 canonical ``balance_sheet`` 备份、与
+    ``duck.db_path`` 相同的显式写锁路径和一个真实 ``duck.transaction()``；
+    ``backup=False``/``lock_path=None`` 只允许 dry-run，事务内 before/after
+    计数仍非零即抛 ``TargetPostconditionError`` 回滚。"""
     rows = select_repair_rows(duck, codes=codes)
-    summary = summarize(rows)
     report: dict = {
         "dry_run": not yes,
         "mode": "dry_run" if not yes else "write",
-        "selected": summary,
+        "selected": summarize(rows),
         "scope_breach_rows": None,
         "written": 0,
         "backup_dir": None,
         "finished_at": datetime.now(UTC).isoformat(),
     }
     if not rows:
+        if yes:
+            report["status"] = "no_candidates"
         return report
     if not yes:
         return report
-
-    if backup:
+    lock_path = _require_write_contract(duck, backup=backup, lock_path=lock_path)
+    with exclusive_update(lock_path):
+        report["lock_path"] = str(lock_path)
+        lock_rows = select_repair_rows(duck, codes=codes)
+        report["selected"] = summarize(lock_rows)
+        if not lock_rows:
+            report["status"] = "no_candidates_at_lock"
+            report["finished_at"] = datetime.now(UTC).isoformat()
+            return report
         report["backup_dir"] = str(backup_tables(duck, ["balance_sheet"], "p06-contract-liab"))
-    try:
-        lock = exclusive_update(lock_path) if lock_path is not None else _no_lock()
-        with lock, duck.write_connection() as conn:
+        with duck.transaction() as conn:
+            before_rows = _select_repair_rows_on_connection(conn, codes=codes)
+            before_count = len(before_rows)
+            # UPDATE 与 before/after 计数同在一个真实 transaction 内；SQL 仍由原 builder 生成。
             conn.execute(build_update_sql(codes))
-    except UpdateLockError:
-        raise
-    # `written` 必须只统计**本判据选中**的行（用全库非空数之差会被别的股票带偏）。
-    remaining = select_repair_rows(duck, codes=codes)
-    report["written"] = len(rows) - len(remaining)
-    report["remaining_after"] = len(remaining)
-    report["scope_breach_rows"] = int(duck.read_query(SELECT_SCOPE_BREACH_SQL)[0]["n"])
+            after_rows = _select_repair_rows_on_connection(conn, codes=codes)
+            after_count = len(after_rows)
+            if after_count:
+                raise TargetPostconditionError(
+                    f"postcondition failed: selected rows before={before_count}, "
+                    f"after={after_count} (codes={normalize_codes(codes) or 'all'}); "
+                    "write transaction rolled back"
+                )
+            scope_breach = int(conn.execute(SELECT_SCOPE_BREACH_SQL).fetchone()[0])
+        report["selected"] = summarize(before_rows)
+        report["selected_before"] = before_count
+        report["written"] = before_count - after_count
+        report["remaining_after"] = after_count
+        report["scope_breach_rows"] = scope_breach
+        report["transaction_committed"] = True
+        report["backup_tables"] = ["balance_sheet"]
+        report["status"] = "completed" if before_count else "no_candidates_at_write"
+        report["finished_at"] = datetime.now(UTC).isoformat()
     return report
 
 
-def main() -> None:
+class TargetPostconditionError(RuntimeError):
+    """写事务内清理后同谓词仍选中行：必须回滚而不是宣称完成。"""
+
+
+def _select_repair_rows_on_connection(conn, *, codes: list[str] | None = None) -> list[dict]:
+    """在已开启的写事务连接上执行原 ``SELECT_REPAIR_SQL``（同事务 before/after 计数）。"""
+    cursor = conn.execute(SELECT_REPAIR_SQL)
+    names = [description[0] for description in cursor.description]
+    rows = [dict(zip(names, record, strict=True)) for record in cursor.fetchall()]
+    wanted = normalize_codes(codes)
+    if not wanted:
+        return rows
+    wanted_set = set(wanted)
+    return [row for row in rows if str(row["stock_code"]) in wanted_set]
+
+
+def _require_write_contract(
+    duck: DuckDBStore, *, backup: bool, lock_path: Path | None,
+) -> Path:
+    """真写必须显式 canonical backup + 与 store 同一已验证 DB 路径的写锁。"""
+    if not backup:
+        raise ValueError(
+            "canonical balance_sheet backup is mandatory for repair writes; "
+            "backup=False is only allowed for dry-run"
+        )
+    if lock_path is None:
+        raise ValueError(
+            "explicit validated lock_path (same as duck.db_path) is required for "
+            "repair writes; lock_path=None is only allowed for dry-run"
+        )
+    resolved_lock = Path(lock_path).resolve()
+    resolved_db = Path(duck.db_path).resolve()
+    if resolved_lock != resolved_db:
+        raise ValueError(
+            f"lock_path {resolved_lock} does not match duck.db_path {resolved_db}; "
+            "writer lock and target store must bind the same validated DB path"
+        )
+    return resolved_lock
+
+
+def main(argv: list[str] | None = None) -> None:
     ap = argparse.ArgumentParser(
         description="修复保险股「保险合同负债」误写入 balance_sheet.contract_liabilities",
     )
@@ -289,7 +340,7 @@ def main() -> None:
         "--codes", default="",
         help="只处理这些股票代码（逗号分隔；默认按判据全量）",
     )
-    args = ap.parse_args()
+    args = ap.parse_args(argv)
 
     if args.sql:
         print("-- 选中行（自证判据）--")
@@ -336,6 +387,9 @@ def main() -> None:
     except UpdateLockError as error:
         logger.error("自动更新正在持锁，稍后重试：%s", error)
         raise SystemExit(3) from error
+    except TargetPostconditionError as error:
+        logger.error("事务内终检失败，已回滚，未提交任何修改：%s", error)
+        raise SystemExit(4) from error
 
     logger.info("[BACKUP] %s", report["backup_dir"])
     logger.info("已清空 %d 行；复核剩余 %d 行", report["written"], report.get("remaining_after", 0))

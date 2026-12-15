@@ -20,6 +20,13 @@
 - 写前把**受影响行**（含 7 个补采列）导出成 Parquet 备份到 `.planning/maintenance-backup-*`，
   备份路径写进证据 JSON（第二轮验收指出「备份里没有这 7 列、无法回滚」）；
 - 改前/改后用**同一谓词**各数一遍，不采信驱动返回值（AGENTS R2）。
+- 2026-12-16（task-205）：备份 COPY 与两条目标 UPDATE 收进同一个真实
+  `store.transaction()`（BEGIN/COMMIT；第一或第二条 UPDATE 失败、或写后
+  复核非零时整体 ROLLBACK，不再让第一条 UPDATE 单独提交）。只有提交成功
+  后才输出证据/成功；失败输出有界错误且不打印完成。
+- `--backup-root` 只接受已验证的 scratch 路径：相对路径按正式档的项目根
+  （`.planning`）或测试/暂存档的 `run_root` 解析；其它绝对路径/目录穿越
+  在拿锁前返回 2，不写任何文件。COPY 路径中的单引号仍按 SQL 字面量转义。
 
 用法
 ----
@@ -31,14 +38,21 @@ from __future__ import annotations
 
 import argparse
 import json
+import os
 import sys
 from datetime import UTC, datetime
 from pathlib import Path
 
 from app.core.financial_period import cn_today
-from app.core.storage.duckdb_store import DuckDBStore
-from app.core.storage.path_policy import DatabasePathSet
-from app.core.storage.update_lock import exclusive_update
+from app.core.storage.duckdb_store import DuckDBStore, DuckDBWriteLockError
+from app.core.storage.path_policy import (
+    DatabasePathSet,
+    PathIsolationError,
+    VdEnv,
+    canonicalize_path,
+    project_root,
+)
+from app.core.storage.update_lock import UpdateLockError, exclusive_update
 
 #: 1) 银行模板无「累计折旧」列 → 该列一律不可信（**只针对银行**，券商有真值）
 SQL_BANK_ACCUM_COUNT = """
@@ -89,14 +103,60 @@ WHERE (b.accumulated_depreciation IS NOT NULL AND COALESCE(m.sw_level1, '') = '�
 """
 
 
-def main() -> int:
+def _sql_literal(value: str | Path) -> str:
+    """Escape a filesystem path for a single-quoted SQL string literal."""
+    text = value.as_posix() if isinstance(value, Path) else value
+    return text.replace("'", "''")
+
+
+def _resolve_backup_root(raw_root: str, paths: DatabasePathSet) -> Path:
+    """Resolve --backup-root and require a validated scratch path.
+
+    Formal profile: relative roots live under project_root() and only
+    project_root()/.planning is an allowed scratch destination.
+    Test/staging profile: relative roots live under the validated run_root and
+    both run_root and project_root()/.planning are allowed.  Anything else
+    (absolute escape, .. traversal, symlink target outside) fails closed before
+    any lock, backup or target write.
+    """
+    non_formal = paths.env in {VdEnv.TEST, VdEnv.STAGING}
+    base = canonicalize_path(paths.run_root if non_formal else project_root())
+    candidate = Path(raw_root).expanduser()
+    if not candidate.is_absolute():
+        candidate = base / candidate
+    resolved = canonicalize_path(candidate)
+    allowed = [canonicalize_path(project_root() / ".planning")]
+    if non_formal:
+        allowed.append(canonicalize_path(paths.run_root))
+    def _within(child: Path, parent: Path) -> bool:
+        # normcase on Windows keeps drive/case comparisons exact; the
+        # os.sep suffix rejects sibling-prefix escapes such as .planning-evil.
+        child_text = os.path.normcase(str(child)).rstrip("\\/")
+        parent_text = os.path.normcase(str(parent)).rstrip("\\/")
+        return child_text == parent_text or child_text.startswith(parent_text + os.sep)
+
+    if not any(_within(resolved, root) for root in allowed):
+        raise PathIsolationError(
+            f"--backup-root 不是已验证的 scratch 路径: {resolved}；允许: "
+            + ", ".join(str(root) for root in allowed)
+        )
+    if resolved.exists() and not resolved.is_dir():
+        raise PathIsolationError(f"--backup-root 已存在但不是目录: {resolved}")
+    return resolved
+
+
+def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(description="清理补采科目脏值（默认 dry-run）")
     parser.add_argument("--yes", action="store_true", help="真正写库（需要单写者锁）")
     parser.add_argument("--json-out", default="", help="把证据 JSON 写到指定路径")
     parser.add_argument("--backup-root", default=".planning", help="备份根目录（默认 .planning）")
-    args = parser.parse_args()
+    args = parser.parse_args(argv)
 
-    paths = DatabasePathSet.from_env()
+    try:
+        paths = DatabasePathSet.from_env()
+    except PathIsolationError as error:
+        print(f"[ERROR] 路径校验失败: {error}", file=sys.stderr)
+        return 2
     store = DuckDBStore(paths=paths)
     evidence: dict[str, object] = {
         "mode": "WRITE" if args.yes else "DRY-RUN",
@@ -120,17 +180,42 @@ def main() -> int:
         return 0
 
     # 备份受影响行（含 7 个补采列），第二轮验收指出旧版备份缺这些列 → 无法回滚
-    backup_dir = Path(args.backup_root) / f"maintenance-backup-bs-subjects-{datetime.now():%Y%m%d_%H%M%S}"
-    backup_dir.mkdir(parents=True, exist_ok=True)
+    try:
+        backup_root = _resolve_backup_root(args.backup_root, paths)
+    except PathIsolationError as error:
+        print(f"[ERROR] {error}", file=sys.stderr)
+        return 2
+    backup_dir = backup_root / f"maintenance-backup-bs-subjects-{datetime.now():%Y%m%d_%H%M%S}"
     backup_path = backup_dir / "balance_sheet_subjects.parquet"
-    with exclusive_update(paths.duckdb_path):
-        write_store = DuckDBStore(paths=paths)
-        with write_store.write_connection() as conn:
-            conn.execute(
-                f"COPY ({SQL_AFFECTED_ROWS}) TO '{backup_path.as_posix()}' (FORMAT PARQUET)"
-            )
-            conn.execute(SQL_BANK_ACCUM_APPLY)
-            conn.execute(SQL_IMPLAUSIBLE_APPLY)
+    backup_path_sql = _sql_literal(backup_path)
+    try:
+        with exclusive_update(paths.duckdb_path):
+            backup_dir.mkdir(parents=True, exist_ok=True)
+            # 同一真实事务：先 COPY 备份（失败时 parquet 仍保留写前快照），
+            # 再执行原两条 UPDATE；任一失败或写后复核非零 -> 整体 ROLLBACK。
+            with store.transaction() as conn:
+                conn.execute(
+                    f"COPY ({SQL_AFFECTED_ROWS}) TO '{backup_path_sql}' (FORMAT PARQUET)"
+                )
+                conn.execute(SQL_BANK_ACCUM_APPLY)
+                conn.execute(SQL_IMPLAUSIBLE_APPLY)
+                after_bank_in_tx = int(conn.execute(SQL_BANK_ACCUM_COUNT).fetchone()[0])
+                after_impl_in_tx = int(conn.execute(SQL_IMPLAUSIBLE_COUNT).fetchone()[0])
+                if after_bank_in_tx != 0 or after_impl_in_tx != 0:
+                    raise RuntimeError(
+                        "写后复核失败："
+                        f"bank={after_bank_in_tx}, implausible={after_impl_in_tx}，事务回滚"
+                    )
+    except (UpdateLockError, DuckDBWriteLockError) as error:
+        print(f"[ERROR] 检测到写锁生效，拒绝并发写入: {error}", file=sys.stderr)
+        return 3
+    except Exception as error:  # noqa: BLE001 - 事务失效必须回滚并给出有界错误
+        print(
+            f"[ABORT] 写库失败，事务已回滚，未写入任何行: {error}；"
+            f"备份目标: {backup_path}",
+            file=sys.stderr,
+        )
+        return 1
     after_bank = int(store.read_query(SQL_BANK_ACCUM_COUNT)[0]["n"])
     after_impl = int(store.read_query(SQL_IMPLAUSIBLE_COUNT)[0]["n"])
     evidence["after"] = {
@@ -138,7 +223,7 @@ def main() -> int:
         "implausible_gross_lt_net_rows": after_impl,
     }
     evidence["backup"] = {"path": str(backup_path), "restore_hint": (
-        "CREATE TABLE _restore AS SELECT * FROM read_parquet('" + backup_path.as_posix() + "');"
+        "CREATE TABLE _restore AS SELECT * FROM read_parquet('" + backup_path_sql + "');"
         " 再按 (stock_code, report_date) 回填 7 个补采列"
     )}
     print(json.dumps(evidence, ensure_ascii=False, indent=2))

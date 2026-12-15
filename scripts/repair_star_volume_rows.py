@@ -34,6 +34,13 @@
 修完后逐股复查：raw 侧不允许再有成交额比值落在污染区间；
 raw 与 qfq 的成交量比值不允许再有 >50 或 <0.02 的行。
 "修完还留不一致却报成功"是本项目反复出现过的事故形态，故此处硬失败。
+终检与全部 UPDATE（raw / qfq / 可选 avg_volume）在同一把单写者锁、同一个
+真实数据库事务里执行，且在 COMMIT 之前完成；终检失败或中途任一 UPDATE
+失败都会整体 ROLLBACK（含 indicator_snapshot.avg_volume）。备份是写前文件
+artifact：按验证过的受影响 code cohort 用有界 SELECT COPY 落 parquet；
+`--recompute-avg-volume` 时第三张目标表 indicator_snapshot（仅目标代码且
+avg_volume IS NOT NULL 的行）同样备份；未勾选该参数或目标为空/无非空
+avg_volume 时 helper 不写 indicator_snapshot，也不会虚构该表为写入目标。
 
 用法
 ----
@@ -86,6 +93,25 @@ STAR_FILTER = " AND ".join(f"stock_code LIKE '{p}%'" for p in STAR_PREFIXES)
 
 def _star_where(alias: str) -> str:
     return "(" + " OR ".join(f"{alias}.stock_code LIKE '{p}%'" for p in STAR_PREFIXES) + ")"
+
+
+#: 判据 B 的两条 qfq 更新 SQL（谓词/字段/时间键与原实现逐字一致）；提取为模块常量
+#: 只为回归测试能注入"第二条 qfq UPDATE 失败"并验证事务整体回滚。仍由下方
+#: `qfq_join` 用完全相同的谓词先计数，不用 UPDATE rowcount。
+_QFQ_DIV100_UPDATE_SQL = (
+    "UPDATE price_daily_qfq AS q SET volume = q.volume / 100.0 "
+    "FROM price_daily_raw AS r "
+    "WHERE q.stock_code = r.stock_code AND q.trade_date = r.trade_date "
+    f"AND {_star_where('r')} AND r.volume > 0 AND q.volume > 0 "
+    "AND q.volume / r.volume BETWEEN ? AND ?"
+)
+_QFQ_X100_UPDATE_SQL = (
+    "UPDATE price_daily_qfq AS q SET volume = q.volume * 100.0 "
+    "FROM price_daily_raw AS r "
+    "WHERE q.stock_code = r.stock_code AND q.trade_date = r.trade_date "
+    f"AND {_star_where('r')} AND r.volume > 0 AND q.volume > 0 "
+    "AND q.volume / r.volume BETWEEN ? AND ?"
+)
 
 
 def audit(duck: DuckDBStore) -> None:
@@ -163,25 +189,40 @@ def plan_qfq(duck: DuckDBStore) -> list[dict]:
     )
 
 
-def terminal_check(duck: DuckDBStore) -> dict:
-    """终检：两侧都不允许再有量纲离群行。"""
-    raw_bad = duck.read_query(
-        f"""
+class TerminalCheckFailed(RuntimeError):
+    """终检未通过：携带事务内终检结果与统计，供回滚后如实报错（仍退出码 4）。"""
+
+    def __init__(self, post: dict, stats: dict[str, int]) -> None:
+        super().__init__("terminal check failed")
+        self.post = post
+        self.stats = stats
+
+
+def terminal_check(duck: DuckDBStore, conn=None) -> dict:
+    """终检：两侧都不允许再有量纲离群行；原判据/阈值/字段不变。
+
+    ``conn`` 可选：传入时在**同一个写事务连接**上执行（COMMIT 前终检）；
+    不传时保持原有只读调用方式（``duck.read_query``），供 dry-run/修复前审计
+    与既有调用方兼容。
+    """
+    raw_sql = f"""
         SELECT COUNT(*) AS n FROM price_daily_raw
         WHERE {_star_where('price_daily_raw')}
           AND turnover IS NOT NULL AND volume > 0 AND close > 0
           AND turnover/(volume*close) BETWEEN ? AND ?
-        """,
-        list(VWAP_POLLUTED),
-    )[0]["n"]
-    cross_bad = duck.read_query(
-        f"""
+    """
+    cross_sql = f"""
         SELECT COUNT(*) AS n
         FROM price_daily_raw r JOIN price_daily_qfq q USING(stock_code, trade_date)
         WHERE {_star_where('r')} AND r.volume > 0 AND q.volume > 0
           AND (q.volume/r.volume > 50 OR q.volume/r.volume < 0.02)
-        """
-    )[0]["n"]
+    """
+    if conn is None:
+        raw_bad = duck.read_query(raw_sql, list(VWAP_POLLUTED))[0]["n"]
+        cross_bad = duck.read_query(cross_sql)[0]["n"]
+    else:
+        raw_bad = conn.execute(raw_sql, list(VWAP_POLLUTED)).fetchone()[0]
+        cross_bad = conn.execute(cross_sql).fetchone()[0]
     return {"raw_vwap_outliers": int(raw_bad), "cross_unit_outliers": int(cross_bad)}
 
 
@@ -270,24 +311,94 @@ def main() -> None:
     )
     backup_dir.mkdir(parents=True, exist_ok=True)
     affected: set[str] = {str(r["stock_code"]) for r in raw_plan}
+    affected.update(str(r["stock_code"]) for r in qfq_plan)
+    target_codes = sorted(affected)
     stats: dict[str, int] = {}
 
     try:
-        with exclusive_update(paths.duckdb_path), duck.write_connection() as conn:
-            for table in ("price_daily_raw", "price_daily_qfq"):
-                target = str(backup_dir / f"{table}.parquet").replace("'", "''")
-                conn.execute(f"COPY {table} TO '{target}' (FORMAT PARQUET, COMPRESSION ZSTD)")
-            logger.info("[BACKUP] %s", backup_dir)
-
-            def _count(sql: str, params: list) -> int:
-                """DuckDB 的 UPDATE 不返回 rowcount（实测 -1），只能先按同一谓词数一遍。"""
-                return int(conn.execute(sql, params).fetchone()[0] or 0)
-
+        # 外层单写者锁 + 真 store.transaction()：备份、raw/qfq 联动、可选 avg_volume
+        # 与提交前终检全部属于同一个 cohort / 同一个 BEGIN…COMMIT（或 ROLLBACK）。
+        with exclusive_update(paths.duckdb_path), duck.transaction() as conn:
             raw_where = f"""
                 {_star_where('price_daily_raw')}
                   AND turnover IS NOT NULL AND volume > 0 AND close > 0
                   AND turnover/(volume*close) BETWEEN ? AND ?
             """
+            qfq_join = f"""
+                FROM price_daily_raw AS r
+                JOIN price_daily_qfq AS q
+                  ON q.stock_code = r.stock_code AND q.trade_date = r.trade_date
+                WHERE {_star_where('r')} AND r.volume > 0 AND q.volume > 0
+                  AND q.volume / r.volume BETWEEN ? AND ?
+            """
+
+            # 写前备份使用「受验证 code cohort」：计划 cohort ∪ 事务内按与 UPDATE 完全
+            # 相同谓词重新查出的实际目标代码；按代码有界 SELECT COPY，绝不整表无界 COPY。
+            # raw 目标代码 + 修复前 qfq 目标代码覆盖 raw 修复后新进入判据 B 的联动目标。
+            raw_target_codes = {
+                str(row[0])
+                for row in conn.execute(
+                    f"SELECT DISTINCT stock_code FROM price_daily_raw WHERE {raw_where}",
+                    list(VWAP_POLLUTED),
+                ).fetchall()
+            }
+            qfq_target_codes: set[str] = set()
+            for cross_params in (CROSS_X100, CROSS_DIV100):
+                qfq_target_codes.update(
+                    str(row[0])
+                    for row in conn.execute(
+                        "SELECT DISTINCT r.stock_code " + qfq_join,
+                        list(cross_params),
+                    ).fetchall()
+                )
+            backup_codes = sorted(affected | raw_target_codes | qfq_target_codes)
+            if any(not code.startswith(STAR_PREFIXES) for code in backup_codes):
+                raise ValueError(f"拒绝把非科创板代码纳入备份 cohort：{backup_codes!r}")
+            for table in ("price_daily_raw", "price_daily_qfq"):
+                target = str(backup_dir / f"{table}.parquet").replace("'", "''")
+                if backup_codes:
+                    slots = ", ".join("?" for _ in backup_codes)
+                    conn.execute(
+                        f"COPY (SELECT * FROM {table} WHERE stock_code IN ({slots}) "
+                        f"ORDER BY stock_code, trade_date) TO '{target}' "
+                        "(FORMAT PARQUET, COMPRESSION ZSTD)",
+                        backup_codes,
+                    )
+                else:
+                    conn.execute(
+                        f"COPY (SELECT * FROM {table} WHERE FALSE) TO '{target}' "
+                        "(FORMAT PARQUET, COMPRESSION ZSTD)"
+                    )
+            if args.recompute_avg_volume:
+                # 第三 target（indicator_snapshot）只在显式 --recompute-avg-volume 时由
+                # helper 写入，且只更新 target_codes 中 avg_volume IS NOT NULL 的行；
+                # 备份与写入谓词同界（目标 code、非空 avg_volume）。未勾选/目标为空时
+                # 不虚构该表写入：helper 在 codes 为空时直接返回 0。
+                target = str(backup_dir / "indicator_snapshot.parquet").replace("'", "''")
+                if target_codes:
+                    slots = ", ".join("?" for _ in target_codes)
+                    conn.execute(
+                        f"COPY (SELECT * FROM indicator_snapshot WHERE stock_code IN ({slots}) "
+                        "AND avg_volume IS NOT NULL ORDER BY stock_code, report_date) "
+                        f"TO '{target}' (FORMAT PARQUET, COMPRESSION ZSTD)",
+                        target_codes,
+                    )
+                else:
+                    conn.execute(
+                        f"COPY (SELECT * FROM indicator_snapshot WHERE FALSE) TO '{target}' "
+                        "(FORMAT PARQUET, COMPRESSION ZSTD)"
+                    )
+            logger.info(
+                "[BACKUP] %s (cohort_codes=%d; indicator_snapshot=%s)",
+                backup_dir,
+                len(backup_codes),
+                f"cohort_codes={len(target_codes)}" if args.recompute_avg_volume else "untouched",
+            )
+
+            def _count(sql: str, params: list) -> int:
+                """DuckDB 的 UPDATE 不返回 rowcount（实测 -1），只能先按同一谓词数一遍。"""
+                return int(conn.execute(sql, params).fetchone()[0] or 0)
+
             # —— 第一遍：判据 A 修 raw ——
             stats["raw_rows_fixed"] = _count(
                 f"SELECT COUNT(*) FROM price_daily_raw WHERE {raw_where}",
@@ -299,51 +410,34 @@ def main() -> None:
             )
 
             # —— 第二遍：判据 B 修 qfq（此时 raw 已正确，比值才有意义）——
-            qfq_join = f"""
-                FROM price_daily_raw AS r
-                JOIN price_daily_qfq AS q
-                  ON q.stock_code = r.stock_code AND q.trade_date = r.trade_date
-                WHERE {_star_where('r')} AND r.volume > 0 AND q.volume > 0
-                  AND q.volume / r.volume BETWEEN ? AND ?
-            """
             stats["qfq_rows_div100"] = _count("SELECT COUNT(*) " + qfq_join, list(CROSS_X100))
-            conn.execute(
-                "UPDATE price_daily_qfq AS q SET volume = q.volume / 100.0 "
-                "FROM price_daily_raw AS r "
-                "WHERE q.stock_code = r.stock_code AND q.trade_date = r.trade_date "
-                f"AND {_star_where('r')} AND r.volume > 0 AND q.volume > 0 "
-                "AND q.volume / r.volume BETWEEN ? AND ?",
-                list(CROSS_X100),
-            )
+            conn.execute(_QFQ_DIV100_UPDATE_SQL, list(CROSS_X100))
             stats["qfq_rows_x100"] = _count("SELECT COUNT(*) " + qfq_join, list(CROSS_DIV100))
-            conn.execute(
-                "UPDATE price_daily_qfq AS q SET volume = q.volume * 100.0 "
-                "FROM price_daily_raw AS r "
-                "WHERE q.stock_code = r.stock_code AND q.trade_date = r.trade_date "
-                f"AND {_star_where('r')} AND r.volume > 0 AND q.volume > 0 "
-                "AND q.volume / r.volume BETWEEN ? AND ?",
-                list(CROSS_DIV100),
-            )
-
-            for row in qfq_plan:
-                affected.add(str(row["stock_code"]))
+            conn.execute(_QFQ_X100_UPDATE_SQL, list(CROSS_DIV100))
 
             if args.recompute_avg_volume:
-                target_codes = sorted(affected)
                 stats["avg_volume_targets"] = len(target_codes)
                 stats["avg_volume_rows"] = recompute_avg_volume(conn, target_codes)
 
-        post = terminal_check(duck)
+            # —— 终检：必须在同一写事务连接上、COMMIT 之前执行（raw/qfq 与可选
+            # avg_volume 都已写入）；任一离群 → 抛异常让 duck.transaction() 整体回滚。
+            post = terminal_check(duck, conn=conn)
+            if post["raw_vwap_outliers"] or post["cross_unit_outliers"]:
+                raise TerminalCheckFailed(post=post, stats=stats)
+
         logger.info("修复结果：%s", stats)
         logger.info("修复后终检：%s", post)
-        if post["raw_vwap_outliers"] or post["cross_unit_outliers"]:
-            logger.error(
-                "终检未通过：仍有 raw 成交额离群 %d 行、双表量纲离群 %d 行。"
-                "不报成功——请检查判据区间或是否存在第三种错法。",
-                post["raw_vwap_outliers"], post["cross_unit_outliers"],
-            )
-            raise SystemExit(4)
         logger.info("终检通过：raw 与 qfq 量纲一致，且与成交额自洽。")
+    except TerminalCheckFailed as failure:
+        logger.error("修复结果（事务内，已回滚未提交）：%s", failure.stats)
+        logger.error("修复后终检（事务内，已回滚未提交）：%s", failure.post)
+        logger.error(
+            "终检未通过：仍有 raw 成交额离群 %d 行、双表量纲离群 %d 行。"
+            "事务已整体回滚，raw/qfq/indicator_snapshot 保持修复前状态；"
+            "不报成功——请检查判据区间或是否存在第三种错法。",
+            failure.post["raw_vwap_outliers"], failure.post["cross_unit_outliers"],
+        )
+        raise SystemExit(4) from failure
     except UpdateLockError as error:
         logger.error("自动更新正在持锁，稍后重试：%s", error)
         raise SystemExit(3) from error

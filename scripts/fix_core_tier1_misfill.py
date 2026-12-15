@@ -34,6 +34,10 @@
 - --yes 是唯一写开关（literal store_true / default False）。写路径先备份
   非空行到 .planning，再执行原 UPDATE；备份与 UPDATE 都在同一个
   exclusive_update(paths.duckdb_path) 内、且备份先于目标写。
+- 2026-12-16（task-205）：备份 COPY 与目标 UPDATE 收进同一个
+  duck.transaction()（真实 BEGIN/COMMIT；异常时 ROLLBACK）。原 UPDATE
+  仍是唯一目标写，SQL/判据/备份列不变；写后非空计数在同一事务内复核，
+  非零即抛错回滚，只有提交成功后才打印 [OK]/[EVIDENCE]。
 - 锁冲突（UpdateLockError）明确失败退出 3；不再用 any_write_lock_active
   探针代替锁（探针无原子性，且放进锁内会与自身锁误冲突）。
 """
@@ -50,7 +54,7 @@ PROJECT_ROOT = Path(__file__).resolve().parents[1]
 if str(PROJECT_ROOT) not in sys.path:
     sys.path.insert(0, str(PROJECT_ROOT))
 
-from app.core.storage.duckdb_store import DuckDBStore  # noqa: E402
+from app.core.storage.duckdb_store import DuckDBStore, DuckDBWriteLockError  # noqa: E402
 from app.core.storage.path_policy import (  # noqa: E402
     PathIsolationError,
     project_root,
@@ -59,6 +63,11 @@ from app.core.storage.path_policy import (  # noqa: E402
 from app.core.storage.update_lock import UpdateLockError, exclusive_update  # noqa: E402
 
 COLUMN = "core_tier1_capital_adequacy_ratio"
+
+
+def _sql_literal(value: str) -> str:
+    """Escape a filesystem path for a single-quoted SQL string literal."""
+    return value.replace("'", "''")
 
 
 def main(argv: list[str] | None = None) -> int:
@@ -127,23 +136,28 @@ def main(argv: list[str] | None = None) -> int:
         with exclusive_update(paths.duckdb_path):
             backup_dir = project_root() / ".planning" / f"maintenance-backup-core-tier1-null-{datetime.now():%Y%m%d_%H%M%S}"
             backup_dir.mkdir(parents=True, exist_ok=True)
-            backup_path = str(backup_dir / "balance_sheet_core_tier1.parquet").replace("'", "''")
-            with duck.write_connection() as conn:
+            backup_path = _sql_literal(str(backup_dir / "balance_sheet_core_tier1.parquet"))
+            started = time.monotonic()
+            with duck.transaction() as conn:
                 conn.execute(
                     f"""COPY (select stock_code, report_date, {COLUMN}
                                from balance_sheet where {COLUMN} is not null)
                         TO '{backup_path}' (FORMAT PARQUET)"""
                 )
-            print(f"[BACKUP] {backup_path}")
-
-            started = time.monotonic()
-            with duck.write_connection() as conn:
+                print(f"[BACKUP] {backup_path}")
                 before = conn.execute(f"select count({COLUMN}) from balance_sheet").fetchone()[0]
                 conn.execute(f"update balance_sheet set {COLUMN} = null where {COLUMN} is not null")
                 after = conn.execute(f"select count({COLUMN}) from balance_sheet").fetchone()[0]
-    except UpdateLockError as error:
+                if after != 0:
+                    raise RuntimeError(
+                        f"写后复核失败：{COLUMN} 仍有 {after} 行非空，事务回滚"
+                    )
+    except (UpdateLockError, DuckDBWriteLockError) as error:
         print(f"检测到写锁生效，拒绝并发写入: {error}", file=sys.stderr)
         return 3
+    except Exception as error:  # noqa: BLE001 - 事务失效必须回滚并给出有界错误
+        print(f"[ABORT] 写库失败，事务已回滚，未写入任何行: {error}", file=sys.stderr)
+        return 1
     print(f"[OK] {COLUMN}: {before} -> {after} 行非空，用时 {time.monotonic() - started:.1f}s")
     print(f"[EVIDENCE] {datetime.now(UTC).isoformat()} backup={backup_path}")
     return 0
