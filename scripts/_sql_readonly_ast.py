@@ -1508,6 +1508,314 @@ _CONDITIONAL_DYNAMIC_CALL_PREFIXES = (
 )
 
 
+def _builtin_alias_is_sys_modules_builtins(expr: ast.expr) -> bool:
+    """sys.modules['builtins']（任意 sys 别名）是 builtins module 的可写别名。"""
+    return (
+        isinstance(expr, ast.Subscript)
+        and isinstance(expr.slice, ast.Constant)
+        and expr.slice.value == "builtins"
+        and isinstance(expr.value, ast.Attribute)
+        and expr.value.attr == "modules"
+    )
+
+
+def _alias_target_paths(target: ast.expr) -> list[str]:
+    """赋值/循环/推导式 target 上可能承载 namespace 别名的 Name/精确路径。"""
+    if isinstance(target, ast.Name):
+        return [target.id]
+    if isinstance(target, (ast.Attribute, ast.Subscript)):
+        path = _identity_path(target)
+        return [path] if path is not None else []
+    if isinstance(target, ast.Starred):
+        return _alias_target_paths(target.value)
+    if isinstance(target, (ast.Tuple, ast.List)):
+        paths: list[str] = []
+        for item in target.elts:
+            paths.extend(_alias_target_paths(item))
+        return paths
+    return []
+
+
+def _builtin_alias_base(base: str | None, aliases: set[str]) -> bool:
+    """mutation.base 或其前缀是否落在 builtins 别名集合（含字段/下标承载路径）。"""
+    if not base:
+        return False
+    if base in aliases:
+        return True
+    parts = base.split(".")
+    for index in range(1, len(parts) + 1):
+        prefix = ".".join(parts[:index])
+        if prefix in aliases:
+            return True
+        root = prefix.split("[", 1)[0]
+        if root in aliases:
+            return True
+    return False
+
+
+def _builtins_alias_names(tree: ast.Module) -> set[str]:
+    """有界语法 alias 闭包：哪些名字/路径可能持有 builtins 可变 namespace/mapping。
+
+    覆盖 __builtins__ Load、import builtins / from builtins import ...、
+    sys.modules['builtins']、file-local helper 返回/形参实参、next/iter、
+    for/解包/推导式 target、容器承载与 alias 链；显式 copy（dict(...)、.copy()）
+    不并入。只按 AST 结构传播，不执行代码；用于 builtin canonical shadow 与
+    provenance identity 的保守种子（未知 alias 仍由各写 guard fail closed）。
+    """
+    aliases: set[str] = {"__builtins__"}
+    functions: dict[
+        str,
+        list[tuple[int, ast.FunctionDef | ast.AsyncFunctionDef, set[str], list[ast.expr]]],
+    ] = {}
+    for node in ast.walk(tree):
+        if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef)):
+            params = {
+                argument.arg
+                for argument in (
+                    node.args.posonlyargs + node.args.args + node.args.kwonlyargs
+                )
+            }
+            if node.args.vararg is not None:
+                params.add(node.args.vararg.arg)
+            if node.args.kwarg is not None:
+                params.add(node.args.kwarg.arg)
+            returns = [
+                item.value
+                for item in _provenance_own_nodes(node)
+                if isinstance(item, ast.Return) and item.value is not None
+            ]
+            functions.setdefault(node.name, []).append(
+                (id(node), node, params, returns)
+            )
+        elif isinstance(node, ast.Import):
+            for alias in node.names:
+                if alias.name == "builtins":
+                    aliases.add(alias.asname or "builtins")
+        elif isinstance(node, ast.ImportFrom) and node.module == "builtins":
+            for alias in node.names:
+                if alias.name in {"__dict__", "builtins"}:
+                    aliases.add(alias.asname or alias.name)
+    lambdas: dict[str, ast.Lambda] = {}
+    for node in ast.walk(tree):
+        if isinstance(node, ast.Assign):
+            for target in node.targets:
+                if isinstance(target, ast.Name) and isinstance(node.value, ast.Lambda):
+                    lambdas[target.id] = node.value
+    always: dict[int, bool] = {}
+    depends: dict[int, bool] = {}
+
+    def constant_str(expr: ast.expr | None) -> str | None:
+        if isinstance(expr, ast.Constant) and isinstance(expr.value, str):
+            return expr.value
+        return None
+
+    def lambda_params(lam: ast.Lambda) -> set[str]:
+        params = {
+            argument.arg
+            for argument in (
+                lam.args.posonlyargs + lam.args.args + lam.args.kwonlyargs
+            )
+        }
+        if lam.args.vararg is not None:
+            params.add(lam.args.vararg.arg)
+        if lam.args.kwarg is not None:
+            params.add(lam.args.kwarg.arg)
+        return params
+
+    def expr_alias(expr: ast.expr | None, alias_set: set[str], depth: int = 0) -> bool:
+        if expr is None or depth > 12:
+            return False
+        if isinstance(expr, ast.Name):
+            return expr.id in alias_set
+        if isinstance(expr, ast.Attribute):
+            path = _identity_path(expr)
+            if path is not None and path in alias_set:
+                return True
+            return expr.attr == "__dict__" and expr_alias(
+                expr.value, alias_set, depth + 1
+            )
+        if isinstance(expr, ast.Subscript):
+            path = _identity_path(expr)
+            if path is not None and path in alias_set:
+                return True
+            if _builtin_alias_is_sys_modules_builtins(expr):
+                return True
+            if constant_str(expr.slice) == "__builtins__":
+                return True
+            return expr_alias(expr.value, alias_set, depth + 1)
+        if isinstance(expr, ast.Starred):
+            return expr_alias(expr.value, alias_set, depth + 1)
+        if isinstance(expr, (ast.List, ast.Tuple, ast.Set)):
+            return any(expr_alias(item, alias_set, depth + 1) for item in expr.elts)
+        if isinstance(expr, ast.Dict):
+            return any(
+                (key is not None and expr_alias(key, alias_set, depth + 1))
+                or (value is not None and expr_alias(value, alias_set, depth + 1))
+                for key, value in zip(expr.keys, expr.values, strict=False)
+            )
+        if isinstance(expr, ast.IfExp):
+            return expr_alias(expr.body, alias_set, depth + 1) or expr_alias(
+                expr.orelse, alias_set, depth + 1
+            )
+        if isinstance(expr, ast.BoolOp):
+            return any(
+                expr_alias(value, alias_set, depth + 1) for value in expr.values
+            )
+        if isinstance(expr, ast.NamedExpr):
+            return expr_alias(expr.value, alias_set, depth + 1)
+        if isinstance(expr, ast.Call):
+            func = expr.func
+            actuals = list(expr.args) + [
+                keyword.value for keyword in expr.keywords
+            ]
+            if isinstance(func, ast.Name):
+                if func.id in {"next", "iter"}:
+                    return any(
+                        expr_alias(argument, alias_set, depth + 1)
+                        for argument in actuals
+                    )
+                if func.id in {"getattr", "vars"}:
+                    return bool(actuals) and expr_alias(
+                        actuals[0], alias_set, depth + 1
+                    )
+                if func.id == "__import__":
+                    return bool(actuals) and constant_str(actuals[0]) == "builtins"
+                for fid, _node, _params, _returns in functions.get(func.id, ()):
+                    if always.get(fid):
+                        return True
+                    if depends.get(fid) and any(
+                        expr_alias(argument, alias_set, depth + 1)
+                        for argument in actuals
+                    ):
+                        return True
+                lam = lambdas.get(func.id)
+                if lam is not None:
+                    if expr_alias(lam.body, alias_set, depth + 1):
+                        return True
+                    params = lambda_params(lam)
+                    if any(
+                        expr_alias(argument, alias_set, depth + 1)
+                        for argument in actuals
+                    ) and expr_alias(lam.body, alias_set | params, depth + 1):
+                        return True
+                return False
+            if isinstance(func, ast.Attribute):
+                if (
+                    func.attr == "import_module"
+                    and actuals
+                    and constant_str(actuals[0]) == "builtins"
+                ):
+                    return True
+                for fid, _node, _params, _returns in functions.get(func.attr, ()):
+                    if always.get(fid):
+                        return True
+                    if depends.get(fid) and any(
+                        expr_alias(argument, alias_set, depth + 1)
+                        for argument in actuals
+                    ):
+                        return True
+                return False
+            return False
+        return False
+
+    budget = 16
+    changed = True
+    while changed and budget:
+        budget -= 1
+        changed = False
+        for _name, infos in functions.items():
+            for fid, _node, params, returns in infos:
+                new_always = any(expr_alias(item, aliases) for item in returns)
+                new_depends = (not new_always) and any(
+                    expr_alias(item, aliases | params) for item in returns
+                )
+                if always.get(fid) != new_always or depends.get(fid) != new_depends:
+                    always[fid] = new_always
+                    depends[fid] = new_depends
+                    changed = True
+        for node in ast.walk(tree):
+            if isinstance(node, ast.Assign):
+                for target, source in _provenance_pairs(node):
+                    if not expr_alias(source, aliases):
+                        continue
+                    for path in _alias_target_paths(target):
+                        if path not in aliases:
+                            aliases.add(path)
+                            changed = True
+                if expr_alias(node.value, aliases):
+                    for target in node.targets:
+                        for path in _alias_target_paths(target):
+                            if path not in aliases:
+                                aliases.add(path)
+                                changed = True
+            elif (
+                isinstance(node, (ast.AnnAssign, ast.NamedExpr))
+                and node.value is not None
+            ):
+                for target, source in _provenance_pairs(node):
+                    if not expr_alias(source, aliases):
+                        continue
+                    for path in _alias_target_paths(target):
+                        if path not in aliases:
+                            aliases.add(path)
+                            changed = True
+            elif isinstance(node, (ast.For, ast.AsyncFor, ast.comprehension)):
+                if expr_alias(node.iter, aliases):
+                    for path in _alias_target_paths(node.target):
+                        if path not in aliases:
+                            aliases.add(path)
+                            changed = True
+            elif isinstance(node, (ast.With, ast.AsyncWith)):
+                for item in node.items:
+                    if item.optional_vars is None:
+                        continue
+                    if not expr_alias(item.context_expr, aliases):
+                        continue
+                    for path in _alias_target_paths(item.optional_vars):
+                        if path not in aliases:
+                            aliases.add(path)
+                            changed = True
+            if isinstance(node, ast.Call):
+                actuals = list(node.args) + [
+                    keyword.value for keyword in node.keywords
+                ]
+                if not any(expr_alias(argument, aliases) for argument in actuals):
+                    continue
+                callee = node.func
+                if isinstance(callee, ast.Name):
+                    name = callee.id
+                    skip_first = False
+                elif isinstance(callee, ast.Attribute):
+                    name = callee.attr
+                    skip_first = True
+                else:
+                    continue
+                for _fid, function, params, _returns in functions.get(name, ()):
+                    mapping = _call_argument_bindings(
+                        function, node, skip_first=skip_first
+                    )
+                    pending = (
+                        set(params)
+                        if mapping is None
+                        else {
+                            param
+                            for param, actual in mapping.items()
+                            if expr_alias(actual, aliases)
+                        }
+                    )
+                    for param in pending:
+                        if param not in aliases:
+                            aliases.add(param)
+                            changed = True
+                lam = lambdas.get(name)
+                if lam is not None:
+                    for param in lambda_params(lam):
+                        if param not in aliases:
+                            aliases.add(param)
+                            changed = True
+    return aliases
+
+
 class _BuiltinIdentity:
     """Per-_Scope canonical builtin identity facts（共享 BindingInventory）。
 
@@ -1597,6 +1905,21 @@ class _BuiltinIdentity:
             else:
                 # dynamic/object/unknown receiver：无法证明只影响局部对象。
                 self._builtins_global_shadow = True
+        # task-171 回修：__builtins__ 经 helper 返回、next(iter(...))、for target、
+        # tuple 解包、sys.modules['builtins']、容器/字段承载与 alias 链得到可变
+        # namespace 别名时，对别名的 member/item 写就是在改共享 builtins mapping。
+        # 只按 AST 语法 alias 闭包识别 receiver；若写入名字具体则 shadow 该 builtin，
+        # 名字未知（动态 key/update 无字面量）则全局 shadow；写入非 builtin 名不扩权。
+        self.builtin_aliases = _builtins_alias_names(tree)
+        self._shadowed_global_names: set[str] = set()
+        for mutation in self.inventory.mutations():
+            base = mutation.base or ""
+            if not _builtin_alias_base(base, self.builtin_aliases):
+                continue
+            if mutation.name is None or mutation.name in {"__builtins__", "__dict__"}:
+                self._builtins_global_shadow = True
+            else:
+                self._shadowed_global_names.add(mutation.name)
 
     def _lexical_scope_id(self, node: ast.AST | None) -> str:
         current = self.parents.get(id(node)) if node is not None else None
@@ -1639,7 +1962,11 @@ class _BuiltinIdentity:
         return not self.shadowed(name, node)
 
     def _compute_shadowed(self, name: str, scope_id: str) -> bool:
-        if self._global_shadow_unproven or self._builtins_global_shadow:
+        if (
+            self._global_shadow_unproven
+            or self._builtins_global_shadow
+            or name in self._shadowed_global_names
+        ):
             return True
         chain = self._lexical_chain(scope_id)
         chain_set = set(chain)
@@ -1705,6 +2032,36 @@ class _ProvenanceContext:
     identity_paths: set[str] = field(default_factory=set)
     plain_paths: set[str] = field(default_factory=set)
     copy_paths: set[str] = field(default_factory=set)
+    scope: _Scope | None = None
+    comp_target_facts: object | None = None
+
+
+_COMP_TARGET_FACTS_BUILDING = object()
+
+
+def _provenance_comp_facts(ctx: _ProvenanceContext):
+    """comprehension Attribute/Subscript target 的 scope-aware 字段/来源判据。
+
+    仅在需要 positive plain/caller-local 字段授权时懒构建 _LocalObjectFacts；与
+    _LocalObjectFacts._plain_context 共享同一实例避免递归，构建中重入则 fail closed。
+    """
+    if ctx.comp_target_facts is not None:
+        if ctx.comp_target_facts is _COMP_TARGET_FACTS_BUILDING:
+            return None
+        return ctx.comp_target_facts
+    if ctx.scope is None:
+        return None
+    ctx.comp_target_facts = _COMP_TARGET_FACTS_BUILDING
+    try:
+        imported = _ImportedMemberFacts(
+            ctx.scope.tree, ctx.scope.imports, ctx.builtin_identity
+        )
+        facts = _LocalObjectFacts(ctx.scope, imported)
+    finally:
+        if ctx.comp_target_facts is _COMP_TARGET_FACTS_BUILDING:
+            ctx.comp_target_facts = None
+    ctx.comp_target_facts = facts
+    return facts
 
 
 def _provenance_own_nodes(root: ast.AST):
@@ -1822,6 +2179,7 @@ def _provenance_context(scope: _Scope) -> _ProvenanceContext:
             data_factory_locals[local] = (entry.module, "")
         elif entry.name in factory_members:
             data_factory_locals[local] = (entry.module, entry.name)
+    builtin_identity = _builtin_identity(scope)
     return _ProvenanceContext(
         tree=scope.tree,
         imports=scope.imports,
@@ -1835,7 +2193,9 @@ def _provenance_context(scope: _Scope) -> _ProvenanceContext:
         json_loaders=json_loaders,
         identity_names=set(scope.functions) | set(scope.classes) | set(scope.imports),
         data_factory_locals=data_factory_locals,
-        builtin_identity=_builtin_identity(scope),
+        builtin_identity=builtin_identity,
+        identity_paths=set(builtin_identity.builtin_aliases),
+        scope=scope,
     )
 
 
@@ -2107,6 +2467,13 @@ def _provenance_comp_target(
             return None
         return env
     if base.id in ctx.identity_names or base.id in ctx.identity_paths:
+        return None
+    # task-171 回修：generator 的 Attribute/Subscript STORE 与普通 store 走同一
+    # scope-aware 来源判定；receiver 必须是已证 plain/copy 数据或 caller-owned
+    # object/class/field，未知 receiver/alias/hidden namespace 一律 default deny，
+    # 不再把“root 名字不在 identity 集合”当作可写。
+    facts = _provenance_comp_facts(ctx)
+    if facts is None or not facts.comp_target_receiver_authorized(target, target):
         return None
     return env
 
@@ -10060,6 +10427,17 @@ def _imported_object_member_write(scope: _Scope) -> str | None:
             targets, value = list(node.targets), None
         elif isinstance(node, ast.For):
             targets, value = [node.target], None
+        elif isinstance(
+            node, (ast.ListComp, ast.SetComp, ast.DictComp, ast.GeneratorExp)
+        ):
+            # task-171 回修：comprehension generator 的隐式 Attribute/Subscript STORE
+            # 与普通 Attribute/For target 走同一 scope-local receiver/来源判定，
+            # 不能只扫 Assign/For/Call 而漏掉 comp target 写 imported/未知 namespace。
+            for generator in node.generators:
+                violation = _target_violation(generator.target, node, None)
+                if violation is not None:
+                    return violation
+            continue
         elif isinstance(node, ast.Call):
             violation = _call_violation(node)
             if violation is not None:
@@ -10116,6 +10494,7 @@ class _LocalObjectFacts:
         self._dynamic_object_classes: set[int] = set()
         self._pure_record_cache: dict[int, bool] = {}
         self._pctx: _ProvenanceContext | None = None
+        self._comp_target_auth_active: set[int] = set()
         self._build()
 
     def _own_scope_nodes(self, root: ast.AST):
@@ -13044,7 +13423,37 @@ class _LocalObjectFacts:
     def _plain_context(self) -> _ProvenanceContext:
         if self._pctx is None:
             self._pctx = _provenance_context(self.scope)
+            self._pctx.scope = self.scope
+            self._pctx.comp_target_facts = self
         return self._pctx
+
+    def comp_target_receiver_authorized(
+        self, target: ast.expr, node: ast.AST
+    ) -> bool:
+        """comprehension Attribute/Subscript target 的 positive 授权。
+
+        receiver 必须是已证 plain/copy 数据（含被自身 subscript 写 taint 前的
+        scope-local 数据根）或 caller-owned object/class/field；未知 receiver/
+        imported member/alias/hidden namespace 一律 deny。
+        """
+        if not isinstance(target, (ast.Attribute, ast.Subscript)):
+            return True
+        marker = id(target)
+        if marker in self._comp_target_auth_active:
+            return False
+        self._comp_target_auth_active.add(marker)
+        try:
+            receiver = target.value
+            if self._receiver_uses_lambda_local(receiver, node):
+                return False
+            if self._mutation_receiver_copy(receiver, node):
+                return True
+            if self._mutator_receiver_data(receiver, node):
+                return True
+            category = self.category_of(receiver, node)
+            return category is not None and not self.flagged(category)
+        finally:
+            self._comp_target_auth_active.discard(marker)
 
     @staticmethod
     def _plain_env(env: dict[str, tuple[str, object]] | None) -> dict[str, ast.expr | None]:
