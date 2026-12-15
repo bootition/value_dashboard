@@ -52,9 +52,13 @@
 因此**只有 `stock_meta.is_listed = TRUE` 的股票才允许走这两个删除分支**；非在市/
 未知股票一律进 `kept_coverage_gap`（保留隔离行，reason 改 `source_coverage_gap`）。
 `stock_meta` 读不到时按"全部未知"处理（fail-closed，宁可不删）。
-4. 写库前：`update_lock.any_write_lock_active()` 检查 → `COPY` 备份
-   `dividends` / `dividends_quarantine` 到
-   `.planning/maintenance-backup-dividend-<ts>/` → **单事务**写入 → 打印四类计数。
+4. 写库（仅 `--yes`）：先取 `exclusive_update(paths.duckdb_path)` 单写者锁；锁内
+   重新读取当前 `dividends` / `dividends_quarantine` / `stock_meta` 计算 plan
+   （dry-run 只是预览；预览后消失的候选不会写）→ 用既有
+   `_maintenance_safety.backup_tables` 把两表真实 `COPY` 备份到
+   `.planning/maintenance-backup-dividend-<ts>/`（先于任何目标写）→
+   `execute_plan` 在**单个事务**里写库 → 打印四类计数。锁冲突/写连接不可用
+   返回 3；事务失败回滚且异常传播，不会把失败报告成写库完成。
 
 单位
 ----
@@ -88,9 +92,13 @@ PROJECT_ROOT = Path(__file__).resolve().parents[1]
 if str(PROJECT_ROOT) not in sys.path:  # 允许 `python scripts/xxx.py` 直接运行
     sys.path.insert(0, str(PROJECT_ROOT))
 
-from app.core.storage.duckdb_store import DuckDBStore  # noqa: E402
+from app.core.storage.duckdb_store import (  # noqa: E402
+    DuckDBReadLockedError,
+    DuckDBStore,
+    DuckDBWriteLockError,
+)
 from app.core.storage.path_policy import resolve_and_validate_paths  # noqa: E402
-from app.core.storage.update_lock import any_write_lock_active  # noqa: E402
+from app.core.storage.update_lock import UpdateLockError, exclusive_update  # noqa: E402
 
 # 与 fetch 脚本同名常量：两边必须一致（隔离区 reason 是它们之间的协议）
 STATUS_OK = "ok"
@@ -860,9 +868,51 @@ def format_report(plan: Mapping[str, Any], mode: str) -> str:
 
 
 # --------------------------------------------------------------------------- #
+def _build_plan(
+    duck: DuckDBStore,
+    events: list[dict[str, Any]],
+    coverage: dict[str, str],
+    args: argparse.Namespace,
+) -> dict[str, Any]:
+    """Read current dividends/quarantine/stock_meta and compute the pending plan."""
+    listed_stocks = load_listed_stocks(duck)
+    print(
+        f"参与判定的在市股票（stock_meta.is_listed=TRUE）: {len(listed_stocks)} 只"
+        f"（不在其中的股票只走有正面证据的分支）",
+        flush=True,
+    )
+    return plan_apply(
+        events=events,
+        existing=load_existing_dividends(duck),
+        quarantine=load_quarantine(duck),
+        coverage=coverage,
+        listed_stocks=listed_stocks,
+        tolerance=args.tolerance,
+        keep_period_missing=args.keep_period_missing,
+        fill_nulls=not args.no_fill_nulls,
+        sample_size=args.sample,
+    )
+
+
+def _write_todo(counts: Mapping[str, Any]) -> int:
+    return (
+        counts["dividend_inserted"]
+        + counts["dividend_updated"]
+        + counts["dividend_null_filled"]
+        + counts["matched"]
+        + counts["deleted_fake"]
+        + counts["deleted_empty"]
+        + counts["unavailable"]
+        + counts["kept_amount_mismatch"]
+        + counts["kept_coverage_gap"]
+        - counts["kept_coverage_gap_already"]
+    )
+
+
+# --------------------------------------------------------------------------- #
 # CLI
 # --------------------------------------------------------------------------- #
-def build_parser() -> argparse.ArgumentParser:
+def main(argv: Sequence[str] | None = None) -> int:
     parser = argparse.ArgumentParser(
         description="把分红历史 JSONL 写进 dividends 并清理 dividends_quarantine",
         formatter_class=argparse.RawDescriptionHelpFormatter,
@@ -874,7 +924,12 @@ def build_parser() -> argparse.ArgumentParser:
         default=None,
         help="覆盖度 sidecar（默认取 <in 去后缀>.coverage.jsonl；缺失则只能判 matched/empty 无法区分）",
     )
-    parser.add_argument("--yes", action="store_true", help="确认写库（不加则只读 dry-run）")
+    parser.add_argument(
+        "--yes",
+        action="store_true",
+        default=False,
+        help="确认写库（不加则只读 dry-run）",
+    )
     parser.add_argument(
         "--tolerance", type=float, default=DEFAULT_TOLERANCE, help=f"金额容差（默认 {DEFAULT_TOLERANCE}）"
     )
@@ -890,12 +945,7 @@ def build_parser() -> argparse.ArgumentParser:
     )
     parser.add_argument("--sample", type=int, default=5, help="每类打印几条样例（默认 5）")
     parser.add_argument("--evidence-out", type=Path, default=None, help="可选：把摘要 JSON 写到指定路径")
-    return parser
-
-
-def main(argv: Sequence[str] | None = None) -> int:
-    args = build_parser().parse_args(argv)
-    write_mode = bool(args.yes)
+    args = parser.parse_args(argv)
     paths = resolve_and_validate_paths()
 
     coverage_path = args.coverage or coverage_path_for(args.input_path)
@@ -923,33 +973,15 @@ def main(argv: Sequence[str] | None = None) -> int:
         )
 
     duck = DuckDBStore(paths=paths)
-    listed_stocks = load_listed_stocks(duck)
-    print(
-        f"参与判定的在市股票（stock_meta.is_listed=TRUE）: {len(listed_stocks)} 只"
-        f"（不在其中的股票只走有正面证据的分支）",
-        flush=True,
-    )
-    plan = plan_apply(
-        events=events,
-        existing=load_existing_dividends(duck),
-        quarantine=load_quarantine(duck),
-        coverage=coverage,
-        listed_stocks=listed_stocks,
-        tolerance=args.tolerance,
-        keep_period_missing=args.keep_period_missing,
-        fill_nulls=not args.no_fill_nulls,
-        sample_size=args.sample,
-    )
-    counts = plan["counts"]
-    mode = "写库模式（--yes）" if write_mode else "只读 dry-run（不写库）"
-    print(format_report(plan, mode), flush=True)
-    print("\n样例:\n" + json.dumps(plan["samples"], ensure_ascii=False, indent=2, default=str), flush=True)
 
-    if not counts["quarantine_reconciles"]:
-        print("[ABORT] 隔离区分账不闭合，拒绝写库。", flush=True)
-        return 4
-
-    if not write_mode:
+    if not args.yes:
+        plan = _build_plan(duck, events, coverage, args)
+        counts = plan["counts"]
+        print(format_report(plan, "只读 dry-run（不写库）"), flush=True)
+        print("\n样例:\n" + json.dumps(plan["samples"], ensure_ascii=False, indent=2, default=str), flush=True)
+        if not counts["quarantine_reconciles"]:
+            print("[ABORT] 隔离区分账不闭合，拒绝写库。", flush=True)
+            return 4
         print(
             "\n只读 dry-run：未写库。确认无误后加 --yes 执行"
             "（写前自动 COPY 备份 dividends + dividends_quarantine 到 .planning/）。",
@@ -957,33 +989,47 @@ def main(argv: Sequence[str] | None = None) -> int:
         )
         return 0
 
-    todo = (
-        counts["dividend_inserted"]
-        + counts["dividend_updated"]
-        + counts["dividend_null_filled"]
-        + counts["matched"]
-        + counts["deleted_fake"]
-        + counts["deleted_empty"]
-        + counts["unavailable"]
-        + counts["kept_amount_mismatch"]
-        + counts["kept_coverage_gap"]
-        - counts["kept_coverage_gap_already"]
-    )
-    if todo <= 0:
-        print("\n没有需要写库的变更（幂等：第二次跑同一份 JSONL 计数应为全 0），跳过写库。", flush=True)
-        return 0
+    # --yes: one exclusive_update(paths.duckdb_path) covers the locked re-plan,
+    # the existing COPY backup helper and execute_plan's single transaction.
+    # Re-planning under the writer lock means candidates that vanished/changed
+    # since a dry-run are not written and written counts match the locked state.
+    plan: dict[str, Any] = {}
+    backup_dir: Path | None = None
+    written: dict[str, int] = {}
+    try:
+        with exclusive_update(paths.duckdb_path):
+            plan = _build_plan(duck, events, coverage, args)
+            counts = plan["counts"]
+            print(format_report(plan, "写库模式（--yes）"), flush=True)
+            print("\n样例:\n" + json.dumps(plan["samples"], ensure_ascii=False, indent=2, default=str), flush=True)
+            if not counts["quarantine_reconciles"]:
+                print("[ABORT] 隔离区分账不闭合，拒绝写库。", flush=True)
+                return 4
+            if _write_todo(counts) <= 0:
+                print("\n没有需要写库的变更（幂等：第二次跑同一份 JSONL 计数应为全 0），跳过写库。", flush=True)
+                return 0
 
-    if any_write_lock_active(paths.duckdb_path):
-        print("[ABORT] 检测到写锁活跃（自动更新/其它维护脚本正在写库），拒绝运行。", flush=True)
+            from scripts._maintenance_safety import (  # 延迟导入：只读路径不碰 .planning
+                backup_tables,
+            )
+
+            backup_dir = backup_tables(duck, ["dividends", "dividends_quarantine"], "dividend")
+            print(f"[BACKUP] 已备份到: {backup_dir}", flush=True)
+
+            written = execute_plan(duck, plan)
+            print("\n写库完成:\n" + json.dumps(written, ensure_ascii=False, indent=2), flush=True)
+    except (UpdateLockError, DuckDBWriteLockError, DuckDBReadLockedError) as error:
+        print(
+            f"[ABORT] 检测到写锁活跃或写连接不可用（自动更新/其它维护脚本正在写库），拒绝运行: {error}",
+            flush=True,
+        )
         return 3
-
-    from scripts._maintenance_safety import backup_tables  # 延迟导入：只读路径不碰 .planning
-
-    backup_dir = backup_tables(duck, ["dividends", "dividends_quarantine"], "dividend")
-    print(f"[BACKUP] 已备份到: {backup_dir}", flush=True)
-
-    written = execute_plan(duck, plan)
-    print("\n写库完成:\n" + json.dumps(written, ensure_ascii=False, indent=2), flush=True)
+    except Exception as error:
+        print(
+            f"[ERROR] 写库失败，事务已回滚、写锁已释放: {type(error).__name__}: {error}",
+            flush=True,
+        )
+        raise
 
     if args.evidence_out:
         args.evidence_out.parent.mkdir(parents=True, exist_ok=True)
