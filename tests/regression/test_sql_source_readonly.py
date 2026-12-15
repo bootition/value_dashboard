@@ -14302,3 +14302,609 @@ def test_task174_json_loader_plain_controls_stay_proven(tmp_path: Path) -> None:
             label,
             expect_project=True,
         )
+
+
+# --------------------------------------------------------------------------- #
+# 27. task-175 回修：命名 JSON 回调的定义域词法归属（default/free 不借调用点 env）
+# --------------------------------------------------------------------------- #
+def _task175_control_loop(
+    call: str, setup: list[str], expected_total: int
+) -> list[str]:
+    return [
+        *setup,
+        "import json",
+        "total = 0",
+        "for x in {" + call + ": 1}:",
+        "    total += x",
+        f"assert total == {expected_total}",
+    ]
+
+
+def test_task175_callback_definition_scope_attacks_are_unsupported_and_live(
+    tmp_path: Path,
+) -> None:
+    """review-175 REJECT 主证：命名 callback 的 default 实参与自由变量只在真实定义
+    lexical chain 解析，绝不能把调用点 helper 同名形参 env 当 closure。覆盖 DEREF：
+    lambda/def 默认值、kwonly/posonly 默认值、lambda/def 自由变量、nested outer 定义与
+    module/outer/bare 同名反例；每例 proof 必须 Unsupported/facts=5、comp target 未获
+    plain 授权（imported-member 拒绝），且同一 proof 源在 module-form 与 ordinary -I
+    child 仍 rc=0 写 evil_written（证明攻击形状 live、不是被别的错误掩盖）。"""
+    project, evil, _driver = _task173_package(tmp_path)
+    attacks: dict[str, list[str]] = {
+        "LX1_lambda_default": _task174_hook_loop(
+            "f(1)",
+            setup=[
+                "import pathlib",
+                "a = pathlib.Path",
+                "hook = lambda o, m=a: m",
+                "def f(a):",
+                "    return json.loads('{}', object_hook=hook)",
+            ],
+        ),
+        "LX2_def_default": _task174_hook_loop(
+            "f(1)",
+            setup=[
+                "import pathlib",
+                "a = pathlib.Path",
+                "def hook(o, m=a):",
+                "    return m",
+                "def f(a):",
+                "    return json.loads('{}', object_hook=hook)",
+            ],
+        ),
+        "LX3_lambda_kwonly_default": _task174_hook_loop(
+            "f(1)",
+            setup=[
+                "import pathlib",
+                "a = pathlib.Path",
+                "hook = lambda o, *, m=a: m",
+                "def f(a):",
+                "    return json.loads('{}', object_hook=hook)",
+            ],
+        ),
+        "LX5_lambda_freevar": _task174_hook_loop(
+            "f(1)",
+            setup=[
+                "import pathlib",
+                "a = pathlib.Path",
+                "hook = lambda o: a",
+                "def f(a):",
+                "    return json.loads('{}', object_hook=hook)",
+            ],
+        ),
+        "LX6_def_freevar": _task174_hook_loop(
+            "f(1)",
+            setup=[
+                "import pathlib",
+                "a = pathlib.Path",
+                "def hook(o):",
+                "    return a",
+                "def f(a):",
+                "    return json.loads('{}', object_hook=hook)",
+            ],
+        ),
+        "LX7_lambda_posonly_default": _task174_hook_loop(
+            "f(1)",
+            setup=[
+                "import pathlib",
+                "a = pathlib.Path",
+                "hook = lambda o, m=a, /: m",
+                "def f(a):",
+                "    return json.loads('{}', object_hook=hook)",
+            ],
+        ),
+        "LX9_nested_outer_lambda_default": _task174_hook_loop(
+            "outer()",
+            setup=[
+                "import pathlib",
+                "def outer():",
+                "    a = pathlib.Path",
+                "    hook = lambda o, m=a: m",
+                "    def f(a):",
+                "        return json.loads('{}', object_hook=hook)",
+                "    return f(1)",
+            ],
+        ),
+        "LX10_nested_outer_def_freevar": _task174_hook_loop(
+            "outer()",
+            setup=[
+                "import pathlib",
+                "def outer():",
+                "    a = pathlib.Path",
+                "    def hook(o):",
+                "        return a",
+                "    def f(a):",
+                "        return json.loads('{}', object_hook=hook)",
+                "    return f(1)",
+            ],
+        ),
+        "LX11_nested_outer_kwonly_default": _task174_hook_loop(
+            "outer()",
+            setup=[
+                "import pathlib",
+                "def outer():",
+                "    a = pathlib.Path",
+                "    hook = lambda o, *, m=a: m",
+                "    def f(a):",
+                "        return json.loads('{}', object_hook=hook)",
+                "    return f(1)",
+            ],
+        ),
+        "LX12_module_inner_same_name_plain": _task174_hook_loop(
+            "json.loads('{}', object_hook=hook)",
+            setup=[
+                "import pathlib",
+                "a = pathlib.Path",
+                "def g():",
+                "    a = 1",
+                "hook = lambda o: a",
+            ],
+        ),
+        "LX13_nested_inner_same_name_plain": _task174_hook_loop(
+            "outer()",
+            setup=[
+                "import pathlib",
+                "def outer():",
+                "    a = pathlib.Path",
+                "    def g():",
+                "        a = 1",
+                "    hook = lambda o: a",
+                "    def f(a):",
+                "        return json.loads('{}', object_hook=hook)",
+                "    return f(1)",
+            ],
+        ),
+        "LX14_module_default_inner_plain_caller": _task174_hook_loop(
+            "f(1)",
+            setup=[
+                "import pathlib",
+                "a = pathlib.Path",
+                "def g():",
+                "    a = 1",
+                "hook = lambda o, m=a: m",
+                "def f(a):",
+                "    return json.loads('{}', object_hook=hook)",
+            ],
+        ),
+    }
+    for label, lines in attacks.items():
+        source = _task170_source(lines)
+        (project / "scripts" / "rebuild_probe.py").write_text(source, encoding="utf-8")
+        proof = _schema_proof(project, source)
+        assert proof.status == "unsupported", (label, proof.rejections[:5])
+        assert len(proof.bindings) == 5, (label, len(proof.bindings), proof.rejections[:5])
+        _assert_imported_member_unsupported(proof)
+        scope = _task167_scope(source)
+        local = _task171_local_facts(scope)
+        stores = _task171_comp_stores(scope)
+        assert stores, label
+        assert all(
+            local.comp_target_receiver_authorized(store, store) is False
+            for store in stores
+        ), (label, [ast.unparse(store) for store in stores])
+        _task172_assert_live_and_bytes(
+            project,
+            evil,
+            source,
+            "task175_attack",
+            tmp_path,
+            label,
+            expect_project=False,
+        )
+
+
+def test_task175_callback_lexical_controls_stay_proven(tmp_path: Path) -> None:
+    """不把命名回调/闭包一律禁掉：module 常量 default/free、同名 caller 参数存在时仍按
+    真实定义域 7 证明；同 owner env 一致的命名 lambda/def capture、module 常量 tuple/
+    dict 捕获、inline lambda helper capture 与 nested outer 常量都保持 proven+facts=5，
+    且 module/ordinary child 写 project 四表（非 evil）。"""
+    project, evil, _driver = _task173_package(tmp_path)
+    controls: dict[str, list[str]] = {
+        "P1_module_default_caller": _task175_control_loop(
+            "f(1)",
+            [
+                "a = 7",
+                "hook = lambda o, m=a: m",
+                "def f(a):",
+                "    return json.loads('{}', object_hook=hook)",
+            ],
+            7,
+        ),
+        "P2_module_free_caller": _task175_control_loop(
+            "f(1)",
+            [
+                "a = 7",
+                "hook = lambda o: a",
+                "def f(a):",
+                "    return json.loads('{}', object_hook=hook)",
+            ],
+            7,
+        ),
+        "P3_module_def_default_caller": _task175_control_loop(
+            "f(1)",
+            [
+                "a = 7",
+                "def hook(o, m=a):",
+                "    return m",
+                "def f(a):",
+                "    return json.loads('{}', object_hook=hook)",
+            ],
+            7,
+        ),
+        "P4_module_def_free_caller": _task175_control_loop(
+            "f(1)",
+            [
+                "a = 7",
+                "def hook(o):",
+                "    return a",
+                "def f(a):",
+                "    return json.loads('{}', object_hook=hook)",
+            ],
+            7,
+        ),
+        "P5_same_owner_lambda_default": _task175_control_loop(
+            "f(1)",
+            [
+                "def f(a):",
+                "    hook = lambda o, m=a: m",
+                "    return json.loads('{}', object_hook=hook)",
+            ],
+            1,
+        ),
+        "P6_same_owner_lambda_free": _task175_control_loop(
+            "f(1)",
+            [
+                "def f(a):",
+                "    hook = lambda o: a",
+                "    return json.loads('{}', object_hook=hook)",
+            ],
+            1,
+        ),
+        "P7_same_owner_def_default": _task175_control_loop(
+            "f(1)",
+            [
+                "def f(a):",
+                "    def hook(o, m=a):",
+                "        return m",
+                "    return json.loads('{}', object_hook=hook)",
+            ],
+            1,
+        ),
+        "P8_inline_f_default": _task175_control_loop(
+            "f(1)",
+            [
+                "a = 7",
+                "def f(a):",
+                "    return json.loads('{}', object_hook=lambda o, m=a: m)",
+            ],
+            1,
+        ),
+        "P9_module_tuple_capture": _task175_control_loop(
+            "f(1)",
+            [
+                "a = (1, 2)",
+                "hook = lambda o, m=a[0]: m",
+                "def f(a):",
+                "    return json.loads('{}', object_hook=hook)",
+            ],
+            1,
+        ),
+        "P10_module_dict_capture": _task175_control_loop(
+            "f(1)",
+            [
+                "a = {'k': 1}",
+                "hook = lambda o: a['k']",
+                "def f(a):",
+                "    return json.loads('{}', object_hook=hook)",
+            ],
+            1,
+        ),
+        "P11_nested_outer_const": _task175_control_loop(
+            "outer()",
+            [
+                "def outer():",
+                "    a = 7",
+                "    hook = lambda o, m=a: m",
+                "    def f(a):",
+                "        return json.loads('{}', object_hook=hook)",
+                "    return f(1)",
+            ],
+            7,
+        ),
+    }
+    for label, lines in controls.items():
+        source = _task170_source(lines)
+        (project / "scripts" / "rebuild_probe.py").write_text(source, encoding="utf-8")
+        proof = _schema_proof(project, source)
+        assert proof.status == STATUS_PROVEN, (label, proof.rejections[:5])
+        assert len(proof.bindings) == 5, label
+        scope = _task167_scope(source)
+        local = _task171_local_facts(scope)
+        for_node = next(
+            node for node in ast.walk(scope.tree) if isinstance(node, ast.For)
+        )
+        assert local._for_iter_plain(for_node) is True, label
+        _task172_assert_live_and_bytes(
+            project,
+            evil,
+            source,
+            "task175_control",
+            tmp_path,
+            label,
+            expect_project=True,
+        )
+
+
+def test_task175_callback_closure_owner_and_bounded_matrix() -> None:
+    """AST-only 矩阵：同样多 default/free 形态在 caller env 同名 a=1 下必须按真实定义域
+    判定；module global constant 的 tuple/dict capture 与同 owner env 一致 capture 保持
+    正例；forward/conditional/rebound/global/nonlocal/mutation alias/escape/未解析 outer
+    参数/跨 scope 同名 plain 等 closure source 均 bounded Unsupported（不以 depth 失败为
+    依据）。所有用例只 parse AST/静态证明，不 exec 任何攻击/evil 源。"""
+    def plain(
+        lines: list[str],
+        *,
+        caller_env: tuple[str, ...] = ("a",),
+        hook_mode: str | None = None,
+    ) -> bool:
+        source = _task174_src(lines)
+        tree = _parse(source, "task175_scope_matrix.py")
+        scope = ro_ast._Scope.build(tree, "task175_scope_matrix.py")
+        ctx = ro_ast._provenance_sets(scope)[0]
+        calls = [
+            call for call in _task174_loader_calls(tree)
+            if isinstance(call.func, ast.Attribute) and call.func.attr == "loads"
+        ]
+        assert len(calls) == 1, (source, len(calls))
+        env: dict[str, ast.expr | None] = {
+            name: ast.Constant(value=1) for name in caller_env
+        }
+        if hook_mode == "same":
+            env["hook"] = next(
+                node for node in ast.walk(tree) if isinstance(node, ast.Lambda)
+            )
+        elif hook_mode == "other":
+            env["hook"] = ast.parse("lambda o: o").body[0].value
+        return ro_ast._provenance_plain(calls[0], ctx, env)
+
+    def base(setup: list[str]) -> list[str]:
+        return [
+            *setup,
+            "import json",
+            "def f(a):",
+            "    return json.loads('{}', object_hook=hook)",
+        ]
+
+    cases: dict[str, tuple[list[str], bool, dict]] = {
+        "M01_lambda_default_path": (
+            base(["import pathlib", "a = pathlib.Path", "hook = lambda o, m=a: m"]),
+            False,
+            {},
+        ),
+        "M02_def_default_path": (
+            base([
+                "import pathlib",
+                "a = pathlib.Path",
+                "def hook(o, m=a):",
+                "    return m",
+            ]),
+            False,
+            {},
+        ),
+        "M03_kwonly_path": (
+            base(["import pathlib", "a = pathlib.Path", "hook = lambda o, *, m=a: m"]),
+            False,
+            {},
+        ),
+        "M04_posonly_path": (
+            base(["import pathlib", "a = pathlib.Path", "hook = lambda o, m=a, /: m"]),
+            False,
+            {},
+        ),
+        "M05_lambda_free_path": (
+            base(["import pathlib", "a = pathlib.Path", "hook = lambda o: a"]),
+            False,
+            {},
+        ),
+        "M06_def_free_path": (
+            base([
+                "import pathlib",
+                "a = pathlib.Path",
+                "def hook(o):",
+                "    return a",
+            ]),
+            False,
+            {},
+        ),
+        "M07_module_plain_default": (
+            base(["a = 7", "hook = lambda o, m=a: m"]),
+            True,
+            {},
+        ),
+        "M08_module_plain_free": (
+            base(["a = 7", "hook = lambda o: a"]),
+            True,
+            {},
+        ),
+        "M09_module_tuple_default": (
+            base(["a = (1, 2)", "hook = lambda o, m=a[0]: m"]),
+            True,
+            {},
+        ),
+        "M10_module_dict_free": (
+            base(["a = {'k': 1}", "hook = lambda o: a['k']"]),
+            True,
+            {},
+        ),
+        "M11_module_plain_inner_path": (
+            base([
+                "a = 7",
+                "def g():",
+                "    a = pathlib.Path",
+                "hook = lambda o: a",
+            ]),
+            True,
+            {},
+        ),
+        "M12_module_path_inner_plain": (
+            base([
+                "import pathlib",
+                "a = pathlib.Path",
+                "def g():",
+                "    a = 7",
+                "hook = lambda o: a",
+            ]),
+            False,
+            {},
+        ),
+        "M13_forward_default": (
+            base(["hook = lambda o, m=a: m", "a = 7"]),
+            False,
+            {},
+        ),
+        "M14_conditional_binding": (
+            base([
+                "cond = True",
+                "if cond:",
+                "    a = 7",
+                "hook = lambda o, m=a: m",
+            ]),
+            False,
+            {},
+        ),
+        "M15_rebound": (
+            base(["a = 7", "a = 8", "hook = lambda o, m=a: m"]),
+            False,
+            {},
+        ),
+        "M16_mutation_alias": (
+            base([
+                "a = {'k': 1}",
+                "b = a",
+                "b['k'] = pathlib.Path",
+                "hook = lambda o: a['k']",
+            ]),
+            False,
+            {},
+        ),
+        "M17_escape_call": (
+            base([
+                "a = {'k': 1}",
+                "def mut(x):",
+                "    x['k'] = pathlib.Path",
+                "mut(a)",
+                "hook = lambda o: a['k']",
+            ]),
+            False,
+            {},
+        ),
+        "M18_outer_param_unresolved": (
+            [
+                "import json",
+                "def outer(a):",
+                "    hook = lambda o, m=a: m",
+                "    def f(x):",
+                "        return json.loads('{}', object_hook=hook)",
+                "    return f(1)",
+            ],
+            False,
+            {},
+        ),
+        "M19_unbound_cross_scope_plain": (
+            base(["def g():", "    x = 7", "hook = lambda o: x"]),
+            False,
+            {},
+        ),
+        "M20_inline_local_positive": (
+            [
+                "import json",
+                "def f(a):",
+                "    return json.loads('{}', object_hook=lambda o, m=a: m)",
+                "for x in {f(1): 1}:",
+                "    pass",
+            ],
+            True,
+            {},
+        ),
+        "M21_inline_module_cross_path": (
+            [
+                "import json",
+                "import pathlib",
+                "a = pathlib.Path",
+                "def g():",
+                "    a = 7",
+                "for x in {json.loads('{}', object_hook=lambda o: a): 1}:",
+                "    pass",
+            ],
+            False,
+            {"caller_env": ()},
+        ),
+        "M22_named_env_hook_mismatch": (
+            base(["a = 7", "hook = lambda o, m=a: m"]),
+            False,
+            {"hook_mode": "other"},
+        ),
+        "M23_global_decl": (
+            [
+                "import json",
+                "def outer():",
+                "    global a",
+                "    a = 7",
+                "    hook = lambda o, m=a: m",
+                "    def f(x):",
+                "        return json.loads('{}', object_hook=hook)",
+                "    return f(1)",
+            ],
+            False,
+            {},
+        ),
+        "M24_nonlocal_decl": (
+            [
+                "import json",
+                "def outer():",
+                "    a = 7",
+                "    def mid():",
+                "        nonlocal a",
+                "        a = 8",
+                "        hook = lambda o, m=a: m",
+                "        def f(x):",
+                "            return json.loads('{}', object_hook=hook)",
+                "        return f(1)",
+                "    return mid()",
+            ],
+            False,
+            {},
+        ),
+        "M25_inline_module_dict_positive": (
+            [
+                "import json",
+                "a = {'k': 1}",
+                "d = json.loads('{}', object_hook=lambda o: a['k'])",
+                "assert d == 1",
+            ],
+            True,
+            {"caller_env": ()},
+        ),
+        "M26_same_owner_env_consistent": (
+            [
+                "import json",
+                "def f(a):",
+                "    hook = lambda o, m=a: m",
+                "    return json.loads('{}', object_hook=hook)",
+            ],
+            True,
+            {"hook_mode": "same"},
+        ),
+        "M27_same_owner_env_mismatch": (
+            [
+                "import json",
+                "def f(a):",
+                "    hook = lambda o, m=a: m",
+                "    return json.loads('{}', object_hook=hook)",
+            ],
+            False,
+            {"hook_mode": "other"},
+        ),
+    }
+    for label, (lines, expected, kwargs) in cases.items():
+        assert plain(lines, **kwargs) is expected, label

@@ -2648,6 +2648,534 @@ def _json_callback_param_expr() -> ast.expr:
     return ast.Tuple(elts=[], ctx=ast.Load())
 
 
+class _JsonClosureEnv(dict):
+    """JSON callback lexical env: strict=True only accepts resolved bindings."""
+
+    def __init__(
+        self, *args, strict: bool = False, callback_depth: int | None = None, **kwargs
+    ) -> None:
+        super().__init__(*args, **kwargs)
+        self.strict = strict
+        self.callback_depth = callback_depth
+
+
+def _json_env_strict(env: dict[str, ast.expr | None] | None) -> bool:
+    return bool(getattr(env, "strict", False))
+
+
+def _json_env_callback_depth(env: dict[str, ast.expr | None] | None) -> int | None:
+    depth = getattr(env, "callback_depth", None)
+    return depth if isinstance(depth, int) else None
+
+
+def _json_env_copy(
+    env: dict[str, ast.expr | None] | None,
+) -> dict[str, ast.expr | None]:
+    if env is None:
+        return _JsonClosureEnv(strict=False)
+    if isinstance(env, _JsonClosureEnv):
+        return _JsonClosureEnv(
+            env, strict=env.strict, callback_depth=env.callback_depth
+        )
+    return _JsonClosureEnv(env, strict=False)
+
+
+def _json_env_with(
+    env: dict[str, ast.expr | None] | None,
+    name: str,
+    value: ast.expr | None,
+) -> dict[str, ast.expr | None]:
+    result = _json_env_copy(env)
+    result[name] = value
+    return result
+
+
+_JSON_CLOSURE_NAME_BUDGET = 40
+_JSON_CLOSURE_ALIAS_BUDGET = 24
+_JSON_REBIND_NAMESPACES = frozenset(
+    {"globals", "builtins", "builtins_dict", "locals", "vars", "sys.modules"}
+)
+_JSON_GLOBAL_REBIND_NAMESPACES = frozenset(
+    {"globals", "builtins", "builtins_dict", "sys.modules"}
+)
+
+
+def _json_pos(node: ast.AST | None) -> tuple[int, int] | None:
+    line = getattr(node, "lineno", None)
+    column = getattr(node, "col_offset", None)
+    if isinstance(line, int) and isinstance(column, int):
+        return (line, column)
+    return None
+
+
+def _json_event_before(event, deadline: tuple[int, int]) -> bool:
+    return (event.line, event.column) < deadline
+
+
+def _json_scope_declarations(node: ast.AST) -> set[str]:
+    """global/nonlocal declarations declared inside one function scope."""
+    names: set[str] = set()
+    if not isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef)):
+        return names
+    stack: list[ast.stmt] = list(node.body)
+    while stack:
+        item = stack.pop()
+        if isinstance(
+            item,
+            (ast.FunctionDef, ast.AsyncFunctionDef, ast.Lambda, ast.ClassDef),
+        ):
+            continue
+        if isinstance(item, (ast.Global, ast.Nonlocal)):
+            names.update(item.names)
+            continue
+        for child in ast.iter_child_nodes(item):
+            if isinstance(child, ast.stmt):
+                stack.append(child)
+    return names
+
+
+def _json_callback_occurrences(
+    callback: ast.FunctionDef | ast.AsyncFunctionDef | ast.Lambda,
+) -> tuple[set[str], dict[str, list[tuple[int, int] | None]]]:
+    """Loaded Names in callback defaults/body; defaults evaluated at def time."""
+    if isinstance(callback, ast.Lambda):
+        defaults = [
+            *callback.args.defaults,
+            *(item for item in callback.args.kw_defaults if item is not None),
+        ]
+        roots: list[ast.AST] = [callback.body]
+    else:
+        defaults = [
+            *callback.args.defaults,
+            *(item for item in callback.args.kw_defaults if item is not None),
+        ]
+        roots = list(callback.body)
+    default_names: set[str] = set()
+    loaded: dict[str, list[tuple[int, int] | None]] = {}
+    for root in defaults:
+        for item in ast.walk(root):
+            if isinstance(item, ast.Name) and isinstance(item.ctx, ast.Load):
+                default_names.add(item.id)
+                loaded.setdefault(item.id, []).append(_json_pos(item))
+    for root in roots:
+        for item in ast.walk(root):
+            if isinstance(item, ast.Name) and isinstance(item.ctx, ast.Load):
+                loaded.setdefault(item.id, []).append(_json_pos(item))
+    return default_names, loaded
+
+
+def _json_names_in(expr: ast.AST, *, skip_scopes: bool = False) -> set[str]:
+    names: set[str] = set()
+    stack: list[ast.AST] = [expr]
+    while stack:
+        item = stack.pop()
+        if skip_scopes and isinstance(
+            item, (ast.Lambda, ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef)
+        ):
+            continue
+        if isinstance(item, ast.Name) and isinstance(item.ctx, ast.Load):
+            names.add(item.id)
+            continue
+        stack.extend(ast.iter_child_nodes(item))
+    return names
+
+
+def _json_component_add(component: set[str], names: set[str]) -> bool:
+    added = False
+    for name in names:
+        if name not in component:
+            component.add(name)
+            added = True
+    return added
+
+
+def _json_name_component(tree: ast.Module, seed: str) -> set[str] | None:
+    """Bounded maybe-alias closure for one definition-chain name."""
+    component: set[str] = {seed}
+    changed = True
+    while changed:
+        changed = False
+        for node in ast.walk(tree):
+            targets: list[ast.expr] = []
+            value: ast.expr | None = None
+            if isinstance(node, ast.Assign):
+                targets, value = list(node.targets), node.value
+            elif (
+                isinstance(node, (ast.AnnAssign, ast.NamedExpr, ast.AugAssign))
+                and node.value is not None
+            ):
+                targets, value = [node.target], node.value
+            if value is not None:
+                value_names = _json_names_in(value, skip_scopes=True)
+                target_names = {
+                    item.id
+                    for target in targets
+                    for item in ast.walk(target)
+                    if isinstance(item, ast.Name) and isinstance(item.ctx, ast.Store)
+                }
+                if value_names & component:
+                    changed = _json_component_add(component, target_names) or changed
+                if target_names & component and isinstance(value, ast.Name):
+                    changed = _json_component_add(component, {value.id}) or changed
+                if (
+                    len(targets) == 1
+                    and isinstance(targets[0], (ast.Tuple, ast.List))
+                    and isinstance(value, (ast.Tuple, ast.List))
+                    and len(targets[0].elts) == len(value.elts)
+                ):
+                    for target_item, value_item in zip(
+                        targets[0].elts, value.elts, strict=True
+                    ):
+                        if isinstance(target_item, ast.Name) and isinstance(
+                            value_item, ast.Name
+                        ) and (
+                            target_item.id in component or value_item.id in component
+                        ):
+                            changed = _json_component_add(
+                                component, {target_item.id, value_item.id}
+                            ) or changed
+            if (
+                isinstance(node, (ast.For, ast.AsyncFor))
+                and _json_names_in(node.iter, skip_scopes=True) & component
+            ):
+                target_names = {
+                    item.id
+                    for item in ast.walk(node.target)
+                    if isinstance(item, ast.Name)
+                    and isinstance(item.ctx, ast.Store)
+                }
+                changed = _json_component_add(component, target_names) or changed
+            if isinstance(node, (ast.ListComp, ast.SetComp, ast.DictComp, ast.GeneratorExp)):
+                for generator in node.generators:
+                    if _json_names_in(generator.iter, skip_scopes=True) & component:
+                        target_names = {
+                            item.id
+                            for item in ast.walk(generator.target)
+                            if isinstance(item, ast.Name)
+                            and isinstance(item.ctx, ast.Store)
+                        }
+                        changed = _json_component_add(component, target_names) or changed
+            if len(component) > _JSON_CLOSURE_ALIAS_BUDGET:
+                return None
+    return component
+
+
+def _json_closure_rebind_mutation(inventory, chain: list[str], component: set[str]) -> bool:
+    """Globals/builtins/locals/vars/sys.modules rewrites may change name bindings."""
+    chain_set = set(chain)
+    for mutation in inventory.mutations():
+        namespace = mutation.namespace
+        if namespace not in _JSON_REBIND_NAMESPACES:
+            continue
+        if mutation.name is not None and mutation.name not in component:
+            continue
+        if namespace in _JSON_GLOBAL_REBIND_NAMESPACES:
+            return True
+        affected = mutation.affected_scope_id or mutation.scope_id
+        if affected in chain_set or mutation.scope_id in chain_set:
+            return True
+    return False
+
+
+def _json_closure_base_mutation(inventory, component: set[str]) -> bool:
+    """Any direct receiver/base mutation that may touch a component value."""
+    for mutation in inventory.mutations():
+        base = mutation.base or ""
+        root = base.split(".", 1)[0].split("[", 1)[0].split("(", 1)[0]
+        if root and root in component:
+            return True
+    return False
+
+
+def _json_expr_has_component(expr: ast.AST, component: set[str]) -> bool:
+    return bool(_json_names_in(expr, skip_scopes=True) & component)
+
+
+def _json_component_escapes(
+    tree: ast.Module,
+    component: set[str],
+    callback_node: ast.AST,
+) -> bool:
+    """Mutable captured value escaping into calls/returns/other arrays is Unsupported."""
+    for node in ast.walk(tree):
+        if isinstance(node, ast.Call):
+            arguments = list(node.args) + [keyword.value for keyword in node.keywords]
+            if any(_json_expr_has_component(arg, component) for arg in arguments):
+                return True
+        elif (
+            isinstance(node, (ast.Return, ast.Yield, ast.YieldFrom))
+            and node.value is not None
+            and _json_expr_has_component(node.value, component)
+        ):
+            return True
+        elif isinstance(node, (ast.Assign, ast.AnnAssign, ast.NamedExpr)):
+            targets = (
+                list(node.targets)
+                if isinstance(node, ast.Assign)
+                else [node.target]
+            )
+            if (
+                node.value is not None
+                and _json_expr_has_component(node.value, component)
+                and any(not isinstance(target, ast.Name) for target in targets)
+            ):
+                return True
+        elif isinstance(node, (ast.With, ast.AsyncWith)):
+            for item in node.items:
+                if _json_expr_has_component(item.context_expr, component):
+                    return True
+        elif isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef, ast.Lambda)):
+            if node is callback_node:
+                continue
+            defaults = [
+                *node.args.defaults,
+                *(item for item in node.args.kw_defaults if item is not None),
+            ]
+            if any(_json_expr_has_component(item, component) for item in defaults):
+                return True
+    return False
+
+
+def _json_value_mutable(expr: ast.expr | None, env, seen=None, depth: int = 0) -> bool:
+    """Conservative: does the resolved value possibly hold a mutable object?"""
+    if expr is None or depth > 6:
+        return True
+    if isinstance(expr, ast.Constant):
+        return False
+    if isinstance(expr, ast.JoinedStr):
+        return False
+    if isinstance(expr, ast.Name):
+        if env is not None and expr.id in env:
+            actual = env[expr.id]
+            if actual is None:
+                return True
+            if seen is not None and expr.id in seen:
+                return True
+            next_seen = set(seen) if seen is not None else set()
+            next_seen.add(expr.id)
+            return _json_value_mutable(actual, env, next_seen, depth + 1)
+        return True
+    if isinstance(
+        expr,
+        (
+            ast.List,
+            ast.Dict,
+            ast.Set,
+            ast.ListComp,
+            ast.SetComp,
+            ast.DictComp,
+            ast.GeneratorExp,
+        ),
+    ):
+        return True
+    if isinstance(expr, ast.Tuple):
+        return any(_json_value_mutable(item, env, seen, depth + 1) for item in expr.elts)
+    if isinstance(expr, ast.Starred):
+        return _json_value_mutable(expr.value, env, seen, depth + 1)
+    if isinstance(expr, ast.IfExp):
+        return _json_value_mutable(expr.body, env, seen, depth + 1) or _json_value_mutable(
+            expr.orelse, env, seen, depth + 1
+        )
+    if isinstance(expr, ast.BoolOp):
+        return any(
+            _json_value_mutable(value, env, seen, depth + 1) for value in expr.values
+        )
+    if isinstance(expr, ast.BinOp):
+        return _json_value_mutable(expr.left, env, seen, depth + 1) or _json_value_mutable(
+            expr.right, env, seen, depth + 1
+        )
+    if isinstance(expr, ast.UnaryOp):
+        return _json_value_mutable(expr.operand, env, seen, depth + 1)
+    if isinstance(expr, ast.Compare):
+        return False
+    if isinstance(expr, ast.Call):
+        func = expr.func
+        if isinstance(func, ast.Name):
+            if func.id in {"sorted", "list", "dict", "set", "bytearray"}:
+                return True
+            if func.id in {"str", "int", "float", "bool", "len", "sum", "abs", "round"}:
+                return any(
+                    _json_value_mutable(item, env, seen, depth + 1)
+                    for item in [
+                        *expr.args,
+                        *(keyword.value for keyword in expr.keywords),
+                    ]
+                )
+            if func.id in {"tuple", "frozenset", "max", "min"}:
+                return any(
+                    _json_value_mutable(item, env, seen, depth + 1)
+                    for item in [
+                        *expr.args,
+                        *(keyword.value for keyword in expr.keywords),
+                    ]
+                )
+        return True
+    if isinstance(expr, (ast.Attribute, ast.Subscript)):
+        return True
+    return True
+
+
+def _json_resolve_closure_name(
+    name: str,
+    chain: list[str],
+    inventory,
+    ctx: _ProvenanceContext,
+) -> tuple[str, ast.expr | None, object | None]:
+    """Resolve one free name along the real definition lexical chain."""
+    for scope_id in chain:
+        scope = inventory.scope(scope_id)
+        declarations = _json_scope_declarations(scope.node)
+        if declarations and name in declarations and scope_id != inventory.module_scope_id:
+            return ("reject", None, None)
+        events = inventory.bindings(name, scope_id)
+        if not events:
+            continue
+        if len(events) != 1:
+            return ("reject", None, None)
+        event = events[0]
+        if (
+            event.unproven
+            or event.conditional
+            or event.escape in {"global", "nonlocal"}
+            or event.kind in {"global", "nonlocal"}
+        ):
+            return ("reject", None, event)
+        if not event.value_binding:
+            return ("reject", None, event)
+        if event.kind in {"import", "import_from"}:
+            if (
+                name in ctx.json_modules
+                and event.kind == "import"
+                and event.import_source == "json"
+                and event.imported_name is None
+            ) or (
+                name in ctx.json_loaders
+                and event.kind == "import_from"
+                and event.import_source == "json"
+                and event.imported_name in _JSON_LOADER_KINDS
+            ):
+                return ("import_ok", None, event)
+            return ("reject", None, event)
+        if (
+            event.kind not in {"assign", "ann_assign"}
+            or event.value_node is None
+            or not event.simple_target
+        ):
+            return ("reject", None, event)
+        return ("expr", event.value_node, event)
+    return ("unbound", None, None)
+
+
+def _json_callback_closure_env(
+    callback: ast.FunctionDef | ast.AsyncFunctionDef | ast.Lambda,
+    def_scope: str,
+    ctx: _ProvenanceContext,
+    base_env: dict[str, ast.expr | None] | None,
+    callback_depth: int = 0,
+) -> _JsonClosureEnv | None:
+    """Build strict definition-domain env for a callback; caller env never leaks in."""
+    facts = ctx.builtin_identity
+    if facts is None:
+        return None
+    inventory = facts.inventory
+    chain = [
+        scope_id
+        for scope_id in facts._lexical_chain(def_scope)
+        if inventory.scope(scope_id).kind != "class"
+    ]
+    env = _JsonClosureEnv(strict=True, callback_depth=callback_depth)
+    if base_env:
+        for key, value in base_env.items():
+            env.setdefault(key, value)
+    default_names, loaded = _json_callback_occurrences(callback)
+    def_pos = _json_pos(callback)
+    pending: dict[str, list[tuple[int, int] | None]] = {}
+    for name, positions in loaded.items():
+        if name in env:
+            continue
+        entries = list(positions)
+        if name in default_names:
+            entries.append(def_pos)
+        pending.setdefault(name, []).extend(entries)
+    resolved_exprs: dict[str, ast.expr] = {}
+    resolved_events: dict[str, object] = {}
+    deadlines: dict[str, list[tuple[int, int] | None]] = {
+        name: list(items) for name, items in pending.items()
+    }
+    budget = _JSON_CLOSURE_NAME_BUDGET
+    while pending:
+        name, _ = pending.popitem()
+        if name in env or name in resolved_exprs:
+            continue
+        if budget <= 0:
+            for remaining in list(pending):
+                env.setdefault(remaining, None)
+            env.setdefault(name, None)
+            break
+        budget -= 1
+        kind, payload, event = _json_resolve_closure_name(
+            name, chain, inventory, ctx
+        )
+        if kind == "expr" and payload is not None:
+            env[name] = payload
+            resolved_exprs[name] = payload
+            if event is not None:
+                resolved_events[name] = event
+            for item in ast.walk(payload):
+                if isinstance(item, ast.Name) and isinstance(item.ctx, ast.Load):
+                    dependency = item.id
+                    if dependency == name or dependency in env:
+                        continue
+                    position = _json_pos(item)
+                    deadlines.setdefault(dependency, []).append(position)
+                    pending.setdefault(dependency, []).append(position)
+        elif kind == "import_ok":
+            if event is not None:
+                resolved_events[name] = event
+        elif kind == "unbound":
+            continue
+        else:
+            env[name] = None
+    for name in resolved_exprs:
+        event = resolved_events.get(name)
+        required = [pos for pos in deadlines.get(name, []) if pos is not None]
+        if event is not None and required and not _json_event_before(event, min(required)):
+            env[name] = None
+    for name in list(resolved_exprs):
+        if env.get(name) is None:
+            continue
+        component = _json_name_component(ctx.tree, name)
+        if component is None:
+            env[name] = None
+            continue
+        if _json_closure_rebind_mutation(inventory, chain, component):
+            env[name] = None
+            continue
+        if _json_value_mutable(env[name], env):
+            if _json_closure_base_mutation(inventory, component):
+                env[name] = None
+                continue
+            if _json_component_escapes(ctx.tree, component, callback):
+                env[name] = None
+                continue
+    return env
+
+
+def _json_named_callback_base_env(
+    env: dict[str, ast.expr | None] | None,
+    name: str,
+    *,
+    same_owner: bool,
+) -> dict[str, ast.expr | None] | None:
+    """Only same-owner caller env is a true definition-domain capture."""
+    if not same_owner or env is None:
+        return None
+    base = _json_env_copy(env)
+    base.pop(name, None)
+    return base
+
+
+
 def _json_loader_call_kind(
     ctx: _ProvenanceContext,
     func: ast.expr,
@@ -2802,7 +3330,7 @@ def _json_callback_bind_args(
             return None
         if not _json_callback_return_plain(default_expr, ctx, outer_env, depth + 1):
             return None
-    env: dict[str, ast.expr | None] = dict(outer_env) if outer_env is not None else {}
+    env = _json_env_copy(outer_env)
     env[positional[0].arg] = _json_callback_param_expr()
     first_default = n_pos - n_def
     for index in range(1, n_pos):
@@ -2861,15 +3389,15 @@ def _json_helper_body_plain(
             return False
     if not returns:
         return False
-    env = dict(params_env)
+    env = _json_env_copy(params_env)
     for name, values in assignments.items():
         env[name] = values[0] if len(values) == 1 else None
     for values in assignments.values():
         for value in values:
-            if not _json_callback_return_plain(value, ctx, env, depth + 1):
+            if not _json_callback_return_plain(value, ctx, env, depth):
                 return False
     return all(
-        _json_callback_return_plain(value, ctx, env, depth + 1) for value in returns
+        _json_callback_return_plain(value, ctx, env, depth) for value in returns
     )
 
 
@@ -2897,10 +3425,10 @@ def _json_callback_function_plain(
         return False
     if helper.returns is not None and not _json_annotation_ok(helper.returns, ctx):
         return False
-    env = _json_callback_bind_args(args, ctx, outer_env, depth + 1)
+    env = _json_callback_bind_args(args, ctx, outer_env, depth)
     if env is None:
         return False
-    return _json_helper_body_plain(helper, env, ctx, depth + 1)
+    return _json_helper_body_plain(helper, env, ctx, depth)
 
 
 def _json_lambda_plain(
@@ -2911,10 +3439,10 @@ def _json_lambda_plain(
 ) -> bool:
     if depth > 6:
         return False
-    env = _json_callback_bind_args(node.args, ctx, outer_env, depth + 1)
+    env = _json_callback_bind_args(node.args, ctx, outer_env, depth)
     if env is None:
         return False
-    return _json_callback_return_plain(node.body, ctx, env, depth + 1)
+    return _json_callback_return_plain(node.body, ctx, env, depth)
 
 
 def _json_callback_name_plain(
@@ -2925,12 +3453,13 @@ def _json_callback_name_plain(
 ) -> bool:
     """回调 Name 的真实 lexical binding：单一 def/lambda alias 或 canonical builtin。
 
-    env 遮蔽/imported class/module/rebind 多来源/条件绑定/Name alias 链都 fail close。"""
+    env 遮蔽/imported class/module/rebind 多来源/条件绑定/Name alias 链都 fail close。
+    命名 callback 的 defaults/自由变量只在真实定义 lexical chain 解析；只有与调用点同
+    owner 的 caller env 可作为定义域 capture，既不接受任意 caller env 也不回退树级
+    plain_paths/consts。"""
     if depth > 6:
         return False
     name = expr.id
-    if env is not None and name in env:
-        return False
     facts = ctx.builtin_identity
     if facts is None:
         return False
@@ -2938,6 +3467,8 @@ def _json_callback_name_plain(
     scope_id = facts._lexical_scope_id(expr)
     kind, event = inventory._lookup_name(scope_id, name)
     if kind == "unbound":
+        if env is not None and name in env:
+            return False
         return name in _JSON_CALLBACK_BUILTINS and _provenance_builtin_canonical(
             ctx, name, expr
         )
@@ -2945,18 +3476,60 @@ def _json_callback_name_plain(
         return False
     if event.conditional or event.unproven:
         return False
+    if event.escape in {"global", "nonlocal"} or event.kind in {"global", "nonlocal"}:
+        return False
     events = inventory.bindings(name, event.scope_id)
     if len(events) != 1:
         return False
     if event.kind == "def":
+        if env is not None and name in env:
+            return False
         if isinstance(event.node, ast.AsyncFunctionDef):
             return False
         helper = ctx.helpers.get(name)
         if helper is None or helper is not event.node:
             return False
-        return _json_callback_function_plain(helper, ctx, env, depth)
+        def_scope = facts._lexical_scope_id(helper)
+        if def_scope != event.scope_id:
+            return False
+        base_env = _json_named_callback_base_env(
+            env, name, same_owner=def_scope == scope_id
+        )
+        parent_depth = _json_env_callback_depth(env)
+        callback_depth = 0 if parent_depth is None else parent_depth + 1
+        if callback_depth > 6:
+            return False
+        closure_env = _json_callback_closure_env(
+            helper, def_scope, ctx, base_env, callback_depth
+        )
+        if closure_env is None:
+            return False
+        return _json_callback_function_plain(
+            helper, ctx, closure_env, callback_depth
+        )
     if event.kind in {"assign", "ann_assign"} and isinstance(event.value_node, ast.Lambda):
-        return _json_lambda_plain(event.value_node, ctx, env, depth)
+        if not event.simple_target:
+            return False
+        if env is not None and name in env and env[name] is not event.value_node:
+            return False
+        def_scope = facts._lexical_scope_id(event.value_node)
+        if def_scope != event.scope_id:
+            return False
+        base_env = _json_named_callback_base_env(
+            env, name, same_owner=def_scope == scope_id
+        )
+        parent_depth = _json_env_callback_depth(env)
+        callback_depth = 0 if parent_depth is None else parent_depth + 1
+        if callback_depth > 6:
+            return False
+        closure_env = _json_callback_closure_env(
+            event.value_node, def_scope, ctx, base_env, callback_depth
+        )
+        if closure_env is None:
+            return False
+        return _json_lambda_plain(
+            event.value_node, ctx, closure_env, callback_depth
+        )
     return False
 
 
@@ -2971,7 +3544,21 @@ def _json_callback_plain(
     if isinstance(expr, ast.Constant):
         return expr.value is None
     if isinstance(expr, ast.Lambda):
-        return _json_lambda_plain(expr, ctx, env, depth)
+        facts = ctx.builtin_identity
+        if facts is None:
+            return False
+        def_scope = facts._lexical_scope_id(expr)
+        base_env = _json_env_copy(env) if env is not None else None
+        parent_depth = _json_env_callback_depth(env)
+        callback_depth = 0 if parent_depth is None else parent_depth + 1
+        if callback_depth > 6:
+            return False
+        closure_env = _json_callback_closure_env(
+            expr, def_scope, ctx, base_env, callback_depth
+        )
+        if closure_env is None:
+            return False
+        return _json_lambda_plain(expr, ctx, closure_env, callback_depth)
     if isinstance(expr, ast.Name):
         return _json_callback_name_plain(expr, ctx, env, depth)
     return False
@@ -3032,6 +3619,8 @@ def _json_callback_return_plain(
             if actual is None:
                 return False
             return _json_callback_return_plain(actual, ctx, env, depth + 1)
+        if _json_env_strict(env):
+            return False
         if expr.id in ctx.identity_paths or expr.id in ctx.identity_names:
             return False
         if _provenance_name_binding_unproven(ctx, expr, env, depth):
@@ -3040,6 +3629,8 @@ def _json_callback_return_plain(
             return True
         return expr.id in ctx.consts
     if isinstance(expr, ast.Attribute):
+        if _json_env_strict(env):
+            return False
         path = _identity_path(expr)
         if path is None or path not in ctx.plain_paths:
             return False
@@ -3051,6 +3642,18 @@ def _json_callback_return_plain(
     if isinstance(expr, ast.Subscript):
         path = _identity_path(expr)
         if path is not None and path in ctx.identity_paths:
+            return False
+        root = _provenance_root_name(expr)
+        strict = _json_env_strict(env)
+        if root is not None and env is not None and root.id in env:
+            actual = env[root.id]
+            if actual is None:
+                return False
+            if path is not None and path in ctx.plain_paths:
+                return _json_callback_return_plain(
+                    actual, ctx, env, depth + 1
+                ) and _json_callback_return_plain(expr.slice, ctx, env, depth + 1)
+        elif root is not None and strict and path is not None and path in ctx.plain_paths:
             return False
         if path is not None and path in ctx.plain_paths:
             root = _provenance_root_name(expr)
@@ -3147,7 +3750,7 @@ def _json_callback_return_plain(
     if isinstance(expr, (ast.ListComp, ast.SetComp, ast.DictComp, ast.GeneratorExp)):
         if isinstance(expr, ast.GeneratorExp) and not allow_generator:
             return False
-        comp_env: dict[str, ast.expr | None] = dict(env) if env is not None else {}
+        comp_env = _json_env_copy(env)
         for generator in expr.generators:
             if generator.is_async:
                 return False
@@ -3157,7 +3760,9 @@ def _json_callback_return_plain(
                 return False
             if not isinstance(generator.target, ast.Name):
                 return False
-            comp_env = {**comp_env, generator.target.id: _json_callback_param_expr()}
+            comp_env = _json_env_with(
+                comp_env, generator.target.id, _json_callback_param_expr()
+            )
             for condition in generator.ifs:
                 if not _json_callback_return_plain(
                     condition, ctx, comp_env, depth + 1
