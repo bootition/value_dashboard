@@ -396,7 +396,7 @@ def test_scoped_include_legacy_cleans_only_old_legit_legacy(tmp_path: Path) -> N
     )
     assert code == 0
     assert not legacy_a.exists() and not legacy_b.exists(), "开启后应清合法 legacy 前缀的旧根"
-    assert unknown.exists(), "vd-foo-no-owner 不在 LEGACY_PREFIXES，开启也不能猜删"
+    assert unknown.exists(), "vd-foo-no-owner 不匹配有界 legacy 模式，开启也不能猜删"
     assert foreign.exists(), "别人的目录永远不动"
     assert recent.exists() and active.exists(), "recent/active 的 legacy 也必须保留"
     assert _scratch_leftovers(tmp_path) == []
@@ -874,4 +874,519 @@ def test_scoped_refuses_root_swapped_to_junction(tmp_path: Path) -> None:
     root = seen["root"]
     assert (root / "keep.txt").read_text(encoding="utf-8") == "keep"
     assert os.path.lexists(root) and (tmp_path / "moved-run-root").exists()
+    assert "cleanup_failed" in str(excinfo.value)
+
+
+# ─── 6. 2026-12-16 task-264：F1 同父隔离反例、F2 有界 legacy、F3 PID 上界、F4 ACTIVE 顺序 ──
+
+
+def test_include_legacy_uses_bounded_history_and_preserves_foreign_lookalikes(
+    tmp_path: Path,
+) -> None:
+    """F2：宽前缀会误删 foreign；有界完整匹配只回收明确历史命名。"""
+    legit = [
+        "vd-r3", "vd-r3-old", "vd-r4b", "vd-L1b", "vd-L4b-old", "vd-M1", "vd-M3b",
+        "vd-p0789k-1794887393",
+    ]
+    foreign = [
+        "vd-random-foreign", "vd-payment-cache", "vd-LegacyApp-data", "vd-MyApp-cache",
+        "vd-foo-no-owner", "someone-elses-cache",
+    ]
+    paths = {name: _make_legacy_dir(tmp_path, name) for name in [*legit, *foreign]}
+    removed_default = hygiene.prune(
+        tmp_path, older_than_minutes=60, dry_run=False, active_grace_seconds=0.0
+    )
+    assert removed_default == [], "未开 include_legacy 时 legacy/foreign 都不能被按名字猜删"
+    assert all(path.exists() for path in paths.values())
+
+    removed = hygiene.prune(
+        tmp_path, older_than_minutes=60, dry_run=False, include_legacy=True,
+        active_grace_seconds=0.0,
+    )
+    assert sorted(c.path.name for c in removed) == sorted(legit)
+    assert all(not paths[name].exists() for name in legit), "合法历史命名应在 owner/age 检查后回收"
+    for name in foreign:
+        assert paths[name].exists(), f"foreign 无主目录 {name} 被宽前缀误删"
+        assert (paths[name] / "payload.bin").read_bytes() == b"l" * 512
+
+
+def test_oversized_malformed_pids_stay_active_and_never_call_os_kill(
+    tmp_path: Path, monkeypatch,
+) -> None:
+    """F3：超 DWORD/未知格式 PID 必须保守 active；死亡只能由只读查询+独立缺失证明。"""
+    kill_calls: list[tuple[object, ...]] = []
+
+    def kill_trap(*args: object) -> None:
+        kill_calls.append(args)
+        raise AssertionError("os.kill 绝不能被调用（Windows 上可能真的终止进程）")
+
+    monkeypatch.setattr(os, "kill", kill_trap)
+    dead_pid = _find_nonexistent_pid()
+    assert hygiene.pid_is_alive(os.getpid()) is True, "当前 PID 永远活着"
+    assert hygiene.pid_is_alive(dead_pid) is False, "只有存在性查询+独立缺失证明才能判死"
+    bad_pids: list[object] = [
+        0, -1, True, False, 1.5, float("nan"), float("inf"), float("-inf"), "123", None,
+        2**32, 2**32 + dead_pid, 2**32 + os.getpid(), 2**33 + dead_pid,
+    ]
+    for bad in bad_pids:
+        assert hygiene.pid_is_alive(bad) is None, f"{bad!r} 必须返回未知，不得截断后查询 WinAPI"
+
+    bad_markers = [
+        f"pid={2**32}\n", f"pid={2**32 + dead_pid}\n", f"pid={2**32 + os.getpid()}\n",
+        f"pid={2**33 + dead_pid}\n", "pid=99999999999999999999\n", "pid=１２３\n",
+        "pid=²\n", "pid=0\n", "pid=-1\n", "pid=true\n",
+    ]
+    for index, content in enumerate(bad_markers):
+        fact = hygiene._parse_active_marker(content)
+        assert not fact.well_formed and fact.pid is None, content
+        path = _make_owned_dir(tmp_path, f"vd-scoped-bigpid-{index}")
+        (path / hygiene.ACTIVE_MARKER).write_text(
+            f"{content}updated={time.time() - 5 * 3600:.3f}\n", encoding="utf-8"
+        )
+        _age_tree(path)
+    removed = hygiene.prune(
+        tmp_path, older_than_minutes=60, dry_run=False, active_grace_seconds=0.0
+    )
+    assert removed == [], "越界/畸形 PID 的旧 active 根不得被回收"
+    bigpid_dirs = [p for p in tmp_path.iterdir() if p.name.startswith("vd-scoped-bigpid-")]
+    assert len(bigpid_dirs) == len(bad_markers)
+    assert all(hygiene._is_active(path, active_grace_seconds=0.0) for path in bigpid_dirs)
+    assert kill_calls == [], "整个校验/回收流程不得调用 os.kill"
+
+
+def test_prune_root_swap_to_junction_before_quarantine_preserves_victim(
+    tmp_path: Path, monkeypatch,
+) -> None:
+    """F1：root 在删除前被换成 junction → 只移动链接本身并回滚，不跟随删 victim。"""
+    victim = tmp_path / "victim-keep"
+    victim.mkdir()
+    (victim / "keep.txt").write_bytes(b"victim-keep-bytes")
+    candidate = _make_owned_dir(tmp_path, "vd-scoped-root-swap")
+    moved = tmp_path / "moved-original-root"
+    real_replace = os.replace
+    state = {"swapped": False}
+
+    def replace_hook(src, dst, *args, **kwargs):  # noqa: ANN001, ANN002, ANN003, ANN202
+        if not state["swapped"] and Path(src) == candidate:
+            state["swapped"] = True
+            real_replace(candidate, moved)
+            if not _make_junction(candidate, victim):
+                raise OSError("无法创建 junction")
+        return real_replace(src, dst, *args, **kwargs)
+
+    monkeypatch.setattr(os, "replace", replace_hook)
+    with pytest.raises(hygiene.CleanupFailedError) as excinfo:
+        hygiene.prune(tmp_path, older_than_minutes=60, dry_run=False, active_grace_seconds=0.0)
+    assert state["swapped"], "探针没有触发交换：测试前提不成立"
+    assert (victim / "keep.txt").read_bytes() == b"victim-keep-bytes"
+    assert sorted(p.name for p in victim.iterdir()) == ["keep.txt"]
+    assert os.path.lexists(candidate), "交换进来的 junction 必须回滚，不能把候选报成已删除"
+    assert moved.exists() and (moved / hygiene.OWNER_MARKER).is_file()
+    assert excinfo.value.removed == []
+    assert [failure.path.name for failure in excinfo.value.failures] == ["vd-scoped-root-swap"]
+
+
+def test_prune_root_replaced_by_foreign_directory_before_quarantine_preserves_foreign(
+    tmp_path: Path, monkeypatch,
+) -> None:
+    """F1：root 在隔离前被换成 foreign 目录 → device/inode 不匹配，原样回滚并 cleanup_failed。"""
+    foreign = tmp_path / "foreign-root-replacement"
+    foreign.mkdir()
+    (foreign / "keep.txt").write_bytes(b"foreign-keep-bytes")
+    candidate = _make_owned_dir(tmp_path, "vd-scoped-foreign-swap")
+    moved = tmp_path / "moved-original-root"
+    real_replace = os.replace
+    state = {"swapped": False}
+
+    def replace_hook(src, dst, *args, **kwargs):  # noqa: ANN001, ANN002, ANN003, ANN202
+        if not state["swapped"] and Path(src) == candidate:
+            state["swapped"] = True
+            real_replace(candidate, moved)
+            real_replace(foreign, candidate)
+        return real_replace(src, dst, *args, **kwargs)
+
+    monkeypatch.setattr(os, "replace", replace_hook)
+    with pytest.raises(hygiene.CleanupFailedError) as excinfo:
+        hygiene.prune(tmp_path, older_than_minutes=60, dry_run=False, active_grace_seconds=0.0)
+    assert state["swapped"]
+    assert (candidate / "keep.txt").read_bytes() == b"foreign-keep-bytes"
+    assert sorted(p.name for p in candidate.iterdir()) == ["keep.txt"]
+    assert moved.exists() and (moved / hygiene.OWNER_MARKER).is_file()
+    assert excinfo.value.removed == []
+
+
+def test_prune_child_swap_to_junction_before_quarantine_preserves_victim(
+    tmp_path: Path, monkeypatch,
+) -> None:
+    """F1：子目录隔离前被换成 junction → 链接只移动/回滚，victim 字节不变。"""
+    victim = tmp_path / "victim-keep"
+    victim.mkdir()
+    (victim / "keep.txt").write_bytes(b"victim-keep-bytes")
+    candidate = _make_owned_dir(tmp_path, "vd-scoped-child-swap")
+    sub = candidate / "sub"
+    sub.mkdir()
+    (sub / "inner.txt").write_bytes(b"inner-bytes")
+    _age_tree(candidate)
+    moved = tmp_path / "moved-original-sub"
+    real_replace = os.replace
+    state = {"swapped": False}
+
+    def replace_hook(src, dst, *args, **kwargs):  # noqa: ANN001, ANN002, ANN003, ANN202
+        source = Path(src)
+        if (
+            not state["swapped"]
+            and source.name == "sub"
+            and source.parent.name.startswith(".vd-quarantine-")
+        ):
+            state["swapped"] = True
+            real_replace(source, moved)
+            if not _make_junction(source, victim):
+                raise OSError("无法创建 junction")
+        return real_replace(src, dst, *args, **kwargs)
+
+    monkeypatch.setattr(os, "replace", replace_hook)
+    with pytest.raises(hygiene.CleanupFailedError) as excinfo:
+        hygiene.prune(tmp_path, older_than_minutes=60, dry_run=False, active_grace_seconds=0.0)
+    assert state["swapped"]
+    assert (victim / "keep.txt").read_bytes() == b"victim-keep-bytes"
+    assert sorted(p.name for p in victim.iterdir()) == ["keep.txt"]
+    assert candidate.exists(), "根应回滚到原路径供取证"
+    assert os.path.lexists(candidate / "sub"), "回滚后的子树位置仍是 junction，不能算删净"
+    assert moved.exists() and (moved / "inner.txt").read_bytes() == b"inner-bytes"
+    assert excinfo.value.removed == []
+    assert [failure.path.name for failure in excinfo.value.failures] == ["vd-scoped-child-swap"]
+
+
+def test_prune_root_swap_at_quarantine_scandir_preserves_victim(
+    tmp_path: Path, monkeypatch,
+) -> None:
+    """F1 原探针形态：lstat→scandir 窗口换 junction；隔离路径的 scandir 前后复核必须拒绝。"""
+    victim = tmp_path / "victim-keep"
+    victim.mkdir()
+    (victim / "keep.txt").write_bytes(b"victim-keep-bytes")
+    candidate = _make_owned_dir(tmp_path, "vd-scoped-root-scan-swap")
+    moved = tmp_path / "moved-quarantine-root"
+    state = {"armed": False, "swapped": False}
+    real_scandir = os.scandir
+    real_replace = os.replace
+    original_active = hygiene._is_active
+
+    def scandir_hook(path="."):  # noqa: ANN001, ANN202
+        target = Path(os.fspath(path))
+        if (
+            state["armed"]
+            and not state["swapped"]
+            and target.parent == tmp_path
+            and target.name.startswith(".vd-quarantine-dir-")
+        ):
+            state["swapped"] = True
+            real_replace(target, moved)
+            if not _make_junction(target, victim):
+                raise OSError("无法创建 junction")
+        return real_scandir(path)
+
+    def active_arm(path, *, active_grace_seconds):  # noqa: ANN001, ANN202
+        if Path(path) == candidate:
+            state["armed"] = True
+        return original_active(path, active_grace_seconds=active_grace_seconds)
+
+    monkeypatch.setattr(os, "scandir", scandir_hook)
+    monkeypatch.setattr(hygiene, "_is_active", active_arm)
+    with pytest.raises(hygiene.CleanupFailedError) as excinfo:
+        hygiene.prune(tmp_path, older_than_minutes=60, dry_run=False, active_grace_seconds=0.0)
+    assert state["swapped"]
+    assert (victim / "keep.txt").read_bytes() == b"victim-keep-bytes"
+    assert sorted(p.name for p in victim.iterdir()) == ["keep.txt"]
+    assert os.path.lexists(candidate)
+    assert moved.exists() and (moved / hygiene.OWNER_MARKER).is_file()
+    assert excinfo.value.removed == []
+    assert [failure.path.name for failure in excinfo.value.failures] == ["vd-scoped-root-scan-swap"]
+
+
+def test_prune_nested_dir_swap_at_quarantine_scandir_preserves_victim(
+    tmp_path: Path, monkeypatch,
+) -> None:
+    """F1 子目录版本：嵌套隔离目录在 scandir 窗口被换 junction，victim 必须原样保留。"""
+    victim = tmp_path / "victim-keep"
+    victim.mkdir()
+    (victim / "keep.txt").write_bytes(b"victim-keep-bytes")
+    candidate = _make_owned_dir(tmp_path, "vd-scoped-nested-scan")
+    sub = candidate / "sub"
+    sub.mkdir()
+    (sub / "inner.txt").write_bytes(b"inner-bytes")
+    _age_tree(candidate)
+    moved = tmp_path / "moved-nested-quarantine"
+    state = {"swapped": False}
+    real_scandir = os.scandir
+    real_replace = os.replace
+
+    def scandir_hook(path="."):  # noqa: ANN001, ANN202
+        target = Path(os.fspath(path))
+        if (
+            not state["swapped"]
+            and target.name.startswith(".vd-quarantine-dir-")
+            and target.parent.name.startswith(".vd-quarantine-dir-")
+        ):
+            state["swapped"] = True
+            real_replace(target, moved)
+            if not _make_junction(target, victim):
+                raise OSError("无法创建 junction")
+        return real_scandir(path)
+
+    monkeypatch.setattr(os, "scandir", scandir_hook)
+    with pytest.raises(hygiene.CleanupFailedError) as excinfo:
+        hygiene.prune(tmp_path, older_than_minutes=60, dry_run=False, active_grace_seconds=0.0)
+    assert state["swapped"]
+    assert (victim / "keep.txt").read_bytes() == b"victim-keep-bytes"
+    assert sorted(p.name for p in victim.iterdir()) == ["keep.txt"]
+    assert candidate.exists(), "失败后根应回滚到原路径"
+    assert moved.exists() and (moved / "inner.txt").read_bytes() == b"inner-bytes"
+    assert excinfo.value.removed == []
+
+
+def test_prune_leaf_swap_to_junction_at_unlink_preserves_victim(
+    tmp_path: Path, monkeypatch,
+) -> None:
+    """F1 叶子替换：待删文件在被 unlink 前换成 junction → 无论是否中止都不得跟随/不删 victim。"""
+    victim = tmp_path / "victim-keep"
+    victim.mkdir()
+    (victim / "keep.txt").write_bytes(b"victim-keep-bytes")
+    candidate = _make_owned_dir(tmp_path, "vd-scoped-leaf-swap")
+    real_unlink = os.unlink
+    state = {"swapped": False}
+
+    def unlink_hook(path, *args, **kwargs):  # noqa: ANN001, ANN002, ANN003, ANN202
+        target = Path(os.fspath(path))
+        if (
+            not state["swapped"]
+            and target.parent.name.startswith(".vd-quarantine-dir-")
+            and target.name.startswith(".vd-quarantine-file-")
+        ):
+            state["swapped"] = True
+            real_unlink(target)
+            if not _make_junction(target, victim):
+                raise OSError("无法创建 junction")
+        return real_unlink(path, *args, **kwargs)
+
+    monkeypatch.setattr(os, "unlink", unlink_hook)
+    try:
+        removed = hygiene.prune(
+            tmp_path, older_than_minutes=60, dry_run=False, active_grace_seconds=0.0
+        )
+    except hygiene.CleanupFailedError as error:
+        assert error.removed == []
+        assert candidate.exists(), "失败时必须回滚原路径供取证"
+    else:
+        assert [c.path.name for c in removed] == ["vd-scoped-leaf-swap"]
+        assert not os.path.lexists(candidate)
+    assert state["swapped"]
+    assert (victim / "keep.txt").read_bytes() == b"victim-keep-bytes"
+    assert sorted(p.name for p in victim.iterdir()) == ["keep.txt"]
+
+
+def test_prune_leaf_replaced_by_junction_before_quarantine_preserves_victim(
+    tmp_path: Path, monkeypatch,
+) -> None:
+    """F1 叶子替换（隔离前）：payload 在 os.replace 前变成 junction → 隔离后类型不匹配即回滚。"""
+    victim = tmp_path / "victim-keep"
+    victim.mkdir()
+    (victim / "keep.txt").write_bytes(b"victim-keep-bytes")
+    candidate = _make_owned_dir(tmp_path, "vd-scoped-leaf-replace")
+    real_replace = os.replace
+    state = {"swapped": False}
+
+    def replace_hook(src, dst, *args, **kwargs):  # noqa: ANN001, ANN002, ANN003, ANN202
+        source = Path(src)
+        if (
+            not state["swapped"]
+            and source.name == "payload.bin"
+            and source.parent.name.startswith(".vd-quarantine-dir-")
+        ):
+            state["swapped"] = True
+            os.unlink(source)
+            if not _make_junction(source, victim):
+                raise OSError("无法创建 junction")
+        return real_replace(src, dst, *args, **kwargs)
+
+    monkeypatch.setattr(os, "replace", replace_hook)
+    with pytest.raises(hygiene.CleanupFailedError) as excinfo:
+        hygiene.prune(tmp_path, older_than_minutes=60, dry_run=False, active_grace_seconds=0.0)
+    assert state["swapped"]
+    assert (victim / "keep.txt").read_bytes() == b"victim-keep-bytes"
+    assert sorted(p.name for p in victim.iterdir()) == ["keep.txt"]
+    assert candidate.exists(), "失败后根应回滚到原路径"
+    assert os.path.lexists(candidate / "payload.bin")
+    assert excinfo.value.removed == []
+
+
+def test_prune_leaf_replaced_by_victim_hardlink_preserves_bytes(
+    tmp_path: Path, monkeypatch,
+) -> None:
+    """F1 叶子身份变化：叶子被换成指向 victim 文件的 hardlink → 隔离后 inode 不匹配即回滚。"""
+    victim = tmp_path / "victim-hardlink"
+    victim.mkdir()
+    precious = victim / "precious.bin"
+    precious.write_bytes(b"precious-victim-bytes")
+    try:
+        probe = tmp_path / "link-probe.bin"
+        os.link(precious, probe)
+        os.unlink(probe)
+    except OSError:
+        pytest.skip("文件系统不支持硬链接")
+    precious_identity = (precious.stat().st_dev, precious.stat().st_ino)
+    candidate = _make_owned_dir(tmp_path, "vd-scoped-hardlink-swap")
+    real_replace = os.replace
+    state = {"swapped": False}
+
+    def replace_hook(src, dst, *args, **kwargs):  # noqa: ANN001, ANN002, ANN003, ANN202
+        source = Path(src)
+        if (
+            not state["swapped"]
+            and source.name == "payload.bin"
+            and source.parent.name.startswith(".vd-quarantine-dir-")
+        ):
+            state["swapped"] = True
+            os.unlink(source)
+            os.link(precious, source)
+        return real_replace(src, dst, *args, **kwargs)
+
+    monkeypatch.setattr(os, "replace", replace_hook)
+    with pytest.raises(hygiene.CleanupFailedError) as excinfo:
+        hygiene.prune(tmp_path, older_than_minutes=60, dry_run=False, active_grace_seconds=0.0)
+    assert state["swapped"]
+    assert precious.read_bytes() == b"precious-victim-bytes"
+    assert sorted(p.name for p in victim.iterdir()) == ["precious.bin"]
+    assert (precious.stat().st_dev, precious.stat().st_ino) == precious_identity
+    assert candidate.exists()
+    assert excinfo.value.removed == []
+
+
+def test_prune_rejects_new_unknown_child_during_delete(
+    tmp_path: Path, monkeypatch,
+) -> None:
+    """F1 新/未知子项：删除过程中目录里多出未在快照中的项 → 立即中止并回滚。"""
+    candidate = _make_owned_dir(tmp_path, "vd-scoped-unknown-child")
+    real_unlink = os.unlink
+    state = {"injected": False}
+
+    def unlink_hook(path, *args, **kwargs):  # noqa: ANN001, ANN002, ANN003, ANN202
+        target = Path(os.fspath(path))
+        if (
+            not state["injected"]
+            and target.parent.name.startswith(".vd-quarantine-dir-")
+            and target.name.startswith(".vd-quarantine-file-")
+        ):
+            state["injected"] = True
+            (target.parent / "unknown-child.bin").write_bytes(b"unknown-bytes")
+        return real_unlink(path, *args, **kwargs)
+
+    monkeypatch.setattr(os, "unlink", unlink_hook)
+    with pytest.raises(hygiene.CleanupFailedError) as excinfo:
+        hygiene.prune(tmp_path, older_than_minutes=60, dry_run=False, active_grace_seconds=0.0)
+    assert state["injected"]
+    assert candidate.exists()
+    matches = list(candidate.rglob("unknown-child.bin"))
+    assert len(matches) == 1 and matches[0].read_bytes() == b"unknown-bytes"
+    assert excinfo.value.removed == []
+    assert "未知子项" in excinfo.value.failures[0].reason
+
+
+def test_prune_failure_restores_original_names_and_leaf_bytes(
+    tmp_path: Path, monkeypatch,
+) -> None:
+    """F1 失败回滚：删除失败时隔离项必须回滚到原路径/原名，字节保留且 cleanup_failed。"""
+    candidate = _make_owned_dir(tmp_path, "vd-scoped-locked")
+    payload_bytes = (candidate / "payload.bin").read_bytes()
+    real_unlink = os.unlink
+
+    def unlink_trap(path, *args, **kwargs):  # noqa: ANN001, ANN002, ANN003, ANN202
+        target = Path(os.fspath(path))
+        if target.name.startswith(".vd-quarantine-file-"):
+            raise PermissionError("injected unlink failure")
+        return real_unlink(path, *args, **kwargs)
+
+    monkeypatch.setattr(os, "unlink", unlink_trap)
+    with pytest.raises(hygiene.CleanupFailedError) as excinfo:
+        hygiene.prune(tmp_path, older_than_minutes=60, dry_run=False, active_grace_seconds=0.0)
+    assert candidate.exists()
+    assert (candidate / hygiene.OWNER_MARKER).is_file()
+    assert (candidate / "payload.bin").read_bytes() == payload_bytes
+    assert excinfo.value.removed == []
+    assert not any(p.name.startswith(".vd-quarantine-") for p in tmp_path.iterdir())
+
+
+def test_scoped_swap_between_validations_preserves_foreign_active_and_keep(
+    tmp_path: Path, monkeypatch,
+) -> None:
+    """F4：第一次校验→第二次校验间换成 foreign 目录；foreign ACTIVE/keep 都不得被提前删除。"""
+    foreign = tmp_path / "foreign-with-active"
+    foreign.mkdir()
+    (foreign / "keep.txt").write_bytes(b"foreign-keep-bytes")
+    (foreign / hygiene.ACTIVE_MARKER).write_text(
+        f"pid={os.getpid()}\nupdated={time.time():.3f}\ntoken=foreign\n", encoding="utf-8"
+    )
+    seen: dict[str, Path] = {}
+    moved = tmp_path / "moved-our-root"
+    real_assert = scoped._assert_owned_run_root
+    calls = {"count": 0}
+
+    def assert_then_swap(base, root, token):  # noqa: ANN001, ANN202
+        result = real_assert(base, root, token)
+        calls["count"] += 1
+        if calls["count"] == 1:
+            seen["root"] = root
+            os.replace(root, moved)
+            os.replace(foreign, root)
+        return result
+
+    monkeypatch.setattr(scoped, "_assert_owned_run_root", assert_then_swap)
+    with pytest.raises(hygiene.CleanupFailedError) as excinfo:
+        scoped.run_scoped([], runner=lambda env, args: 0, temp_dir=tmp_path)
+    root = seen["root"]
+    assert calls["count"] == 1
+    assert (root / "keep.txt").read_bytes() == b"foreign-keep-bytes"
+    assert (root / hygiene.ACTIVE_MARKER).exists(), "foreign .vd-active 在二次校验前绝不能被 unlink"
+    assert moved.exists() and (moved / hygiene.OWNER_MARKER).is_file()
+    assert "cleanup_failed" in str(excinfo.value)
+
+
+def test_scoped_swap_after_validation_preserves_foreign_active_and_keep(
+    tmp_path: Path, monkeypatch,
+) -> None:
+    """F4：二次校验后、隔离删除前换成 foreign 目录；身份不匹配即回滚，foreign ACTIVE 保留。"""
+    foreign = tmp_path / "foreign-with-active"
+    foreign.mkdir()
+    (foreign / "keep.txt").write_bytes(b"foreign-keep-bytes")
+    (foreign / hygiene.ACTIVE_MARKER).write_text(
+        f"pid={os.getpid()}\nupdated={time.time():.3f}\ntoken=foreign\n", encoding="utf-8"
+    )
+    seen: dict[str, Path] = {}
+    moved = tmp_path / "moved-our-root"
+    real_replace = os.replace
+    state = {"swapped": False}
+
+    def replace_hook(src, dst, *args, **kwargs):  # noqa: ANN001, ANN002, ANN003, ANN202
+        source = Path(src)
+        if (
+            not state["swapped"]
+            and source.parent == tmp_path
+            and source.name.startswith(scoped.SCRATCH_PREFIX)
+        ):
+            state["swapped"] = True
+            real_replace(source, moved)
+            real_replace(foreign, source)
+        return real_replace(src, dst, *args, **kwargs)
+
+    def runner(env, args):  # noqa: ANN001, ANN202
+        seen["root"] = Path(env["VD_TEST_RUN_ROOT"])
+        return 0
+
+    monkeypatch.setattr(os, "replace", replace_hook)
+    with pytest.raises(hygiene.CleanupFailedError) as excinfo:
+        scoped.run_scoped([], runner=runner, temp_dir=tmp_path)
+    root = seen["root"]
+    assert state["swapped"]
+    assert (root / "keep.txt").read_bytes() == b"foreign-keep-bytes"
+    assert (root / hygiene.ACTIVE_MARKER).exists(), "foreign .vd-active 必须保留"
+    assert moved.exists() and (moved / hygiene.OWNER_MARKER).is_file()
     assert "cleanup_failed" in str(excinfo.value)

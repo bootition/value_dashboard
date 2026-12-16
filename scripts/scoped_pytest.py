@@ -22,6 +22,13 @@ VD_ENV=test VD_TEST_RUN_ROOT="$RUN" ... pytest <files> -q --basetemp="$RUN/tmp"
   （runner 原本的异常保留为 cause），CLI 返回非零；不再有 `ignore_errors=True` 的假"已删除"。
 - `keep=True` 是显式保留请求：只记"已保留、未删除"，不计入删除，也不假装成功清理。
 
+## 2026-12-16（task-264）续修
+
+- 不再在二次校验前单独 `unlink(.vd-active)`；先完成两次归属校验并记录 root/base 的
+  device/inode，再通过 `temp_hygiene.expected_removal(...)` 交给同一份同父隔离+身份校验
+  的删除实现。整棵 owned 树安全删除时才带走活性标记，foreign 目录的 `.vd-active` 与
+  `keep.txt` 在整个校验/删除窗口中都不会被提前修改。
+
 ## 用法
 
 ```bash
@@ -92,15 +99,28 @@ def _default_runner(env: dict[str, str], pytest_args: list[str]) -> int:
     return completed.returncode
 
 
-def _assert_owned_run_root(base: Path, root: Path, token: str) -> None:
-    """删除前校验：直接子目录 + 非链接/重解析 + owner token 匹配（防 rename 后误删）。"""
+def _assert_owned_run_root(
+    base: Path, root: Path, token: str
+) -> tuple[tuple[int, int], tuple[int, int]] | None:
+    """删除前校验：直接子目录 + 非链接/重解析 + owner token 匹配（防 rename 后误删）。
+
+    返回 ``((root_dev, root_ino), (base_dev, base_ino))``；root 已不存在时返回 None。
+    不会修改任何文件（尤其不再提前 unlink `.vd-active`）。
+    """
     if not temp_hygiene._is_direct_child(base, root):
         raise temp_hygiene.UnsafePathError(f"运行根不是临时根的直接子目录: {root}")
     if not root.name.startswith(SCRATCH_PREFIX) or root.name in temp_hygiene.SCRATCH_PREFIXES:
         raise temp_hygiene.UnsafePathError(f"运行根名字不符合 scratch 前缀: {root.name!r}")
     temp_hygiene._validate_temp_root(base)
+    try:
+        base_info = os.lstat(base)
+    except OSError as error:
+        raise temp_hygiene.UnsafePathError(f"临时根不可访问: {base}: {error}") from error
+    if temp_hygiene._stat_is_link_like(base_info) or not stat.S_ISDIR(base_info.st_mode):
+        raise temp_hygiene.UnsafeTempRootError(f"临时根已变成链接/非目录: {base}")
+    base_identity = (int(base_info.st_dev), int(base_info.st_ino))
     if not os.path.lexists(root):
-        return
+        return None
     info = os.lstat(root)
     if temp_hygiene._stat_is_link_like(info) or not stat.S_ISDIR(info.st_mode):
         raise temp_hygiene.UnsafePathError(f"运行根已变成链接/非目录，拒绝删除: {root}")
@@ -113,6 +133,7 @@ def _assert_owned_run_root(base: Path, root: Path, token: str) -> None:
         raise temp_hygiene.UnsafePathError(
             "运行根 owner token 不匹配（目录可能被 rename/替换），拒绝删除"
         )
+    return ((int(info.st_dev), int(info.st_ino)), base_identity)
 
 
 def _cleanup_failure(root: Path, reason: str, elapsed: float) -> temp_hygiene.CleanupFailedError:
@@ -129,26 +150,34 @@ def _cleanup_run_root(base: Path, root: Path, *, token: str, elapsed: float) -> 
         logger.info("运行根已不存在（按已删除计，aftercheck=not exists）：%s（耗时 %.1fs）", root.name, elapsed)
         return
     try:
-        _assert_owned_run_root(base, root, token)
+        first = _assert_owned_run_root(base, root, token)
     except Exception as error:  # noqa: BLE001 - 任何校验拒绝都必须成为显式清理失败
         reason = f"清理前校验失败：{type(error).__name__}: {error}"
         raise _cleanup_failure(root, reason, elapsed) from error
-
-    with_errors = ""
+    if first is None:
+        logger.info("运行根已不存在（按已删除计，aftercheck=not exists）：%s（耗时 %.1fs）", root.name, elapsed)
+        return
+    # 注意：这里绝不提前 unlink `.vd-active`。先做干净的二次归属/身份校验；任何交换窗口里
+    # 出现在 root 路径上的 foreign 目录（连同它的 .vd-active/keep.txt）都不会被碰。
     try:
-        (root / temp_hygiene.ACTIVE_MARKER).unlink(missing_ok=True)
-    except OSError as error:
-        with_errors = f"（删活性标记失败：{error}）"
-    try:
-        # 摘掉活性标记后再核验一次（防校验→删除之间的替换/rename）。
-        _assert_owned_run_root(base, root, token)
+        second = _assert_owned_run_root(base, root, token)
     except Exception as error:  # noqa: BLE001
         reason = f"清理前二次校验失败：{type(error).__name__}: {error}"
         raise _cleanup_failure(root, reason, elapsed) from error
+    if second is None:
+        logger.info("运行根已不存在（按已删除计，aftercheck=not exists）：%s（耗时 %.1fs）", root.name, elapsed)
+        return
+    root_identity, base_identity = second
     try:
-        temp_hygiene._force_rmtree(root)
+        with temp_hygiene.expected_removal(
+            root,
+            identity=root_identity,
+            parent_path=base,
+            parent_identity=base_identity,
+        ):
+            temp_hygiene._force_rmtree(root)
     except Exception as error:  # noqa: BLE001 - 删除异常不得被包装成已删除
-        if not os.path.lexists(root):
+        if not os.path.lexists(root) and not getattr(error, "removal_unverified", False):
             logger.info(
                 "已删除运行根 %s（aftercheck=not exists；删除时抛出 %s，但目录已不存在；耗时 %.1fs）",
                 root.name, error, elapsed,
@@ -157,7 +186,7 @@ def _cleanup_run_root(base: Path, root: Path, *, token: str, elapsed: float) -> 
         reason = f"删除异常：{type(error).__name__}: {error}"
         raise _cleanup_failure(root, reason, elapsed) from error
     if not os.path.lexists(root):
-        logger.info("已删除运行根 %s（aftercheck=not exists；耗时 %.1fs）%s", root.name, elapsed, with_errors)
+        logger.info("已删除运行根 %s（aftercheck=not exists；耗时 %.1fs）", root.name, elapsed)
         return
     reason = "aftercheck 失败：目录仍存在或已被替换（not root.exists 为假）"
     raise _cleanup_failure(root, reason, elapsed)
