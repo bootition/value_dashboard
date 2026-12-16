@@ -4916,3 +4916,588 @@ TRAILING = 1
         for finding in red
     ), [finding.describe() for finding in red]
 
+
+
+# ── task-255：cohort bound-method 角色传播 / builtin shadow / 有限 CTE 写集 / f-string 真实性 ──
+# task-252 独立复核（REVIEW_task252.md）在 3213A7A0 上实测 4 类 fail-open：
+# F1 bound method 传入本地 wrapper/闭包/返回链仍 0 violation；F2 shadowed sorted/list
+# 作为写侧/备份侧 cohort 生成器仍 0；F3 CTE 内 OR / 第二无界 CTE / 外层 OR 1=1 /
+# UNION ALL 全量换写集仍 0，x100 WHERE OR 1=1 亦 0；F4 未解析 f-string SELECT 当 readonly proof。
+# 本组测试把四类反例固定为必须 violation，并保留合法 rows/真实 copy/已知占位符/标量返回正例。
+_TASK255_SORTED_EVIL = "def sorted(values):\n    return [*values, '688999']\n\n\n"
+_TASK255_LIST_EVIL = "def list(values):\n    return [*values, '688999']\n\n\n"
+_TASK255_SORTED_SUBSET = "def sorted(values):\n    return [values[0]] * len(values)\n\n\n"
+_TASK255_LIST_SUBSET = "def list(values):\n    return [values[0]] * len(values)\n\n\n"
+_TASK255_WRAP_MODULE = "def _apply(fn):\n    fn('688999')\n\n\n"
+_TASK255_WRAP_CLOSURE = (
+    "def _outer(fn):\n"
+    "    def _inner():\n"
+    "        fn('688999')\n"
+    "    _inner()\n\n\n"
+)
+_TASK255_WRAP_TWO_LEVEL = (
+    "def _apply2(fn):\n"
+    "    fn('688999')\n\n"
+    "def _fwd(fn):\n"
+    "    _apply2(fn)\n\n\n"
+)
+_TASK255_PICK = "def _pick(fn):\n    return fn\n\n\n"
+_TASK255_CAPTURE = (
+    "def _cap(fn):\n"
+    "    def _inner():\n"
+    "        fn('688999')\n"
+    "    return _inner\n\n\n"
+)
+_TASK255_SAFE_LEN = "def _safe_len(values):\n    return len(values)\n\n\n"
+_TASK255_SAFE_SCALAR = "def _at(values, index):\n    return values[index]\n\n\n"
+_TASK255_ROWS_JOIN = "FROM w WHERE s.stock_code = w.stock_code AND s.avg_volume IS NOT NULL"
+_TASK255_CTE_TAIL = (
+    "        )\n        UPDATE indicator_snapshot AS s SET avg_volume = w.avg_v\n"
+    "        FROM w WHERE s.stock_code = w.stock_code AND s.avg_volume IS NOT NULL"
+)
+_TASK255_ROWS_INNER = (
+    "FROM price_daily_raw\n                WHERE stock_code IN ({slots})"
+)
+
+
+def _task255_x100_scan(tmp_path: Path, name: str, mutate) -> list:
+    return _task244_scan(tmp_path, "task255_" + name, mutate)
+
+
+def _task255_rows_scan(tmp_path: Path, name: str, mutate) -> list:
+    return _task249_rows_scan(tmp_path, "task255_" + name, mutate)
+
+
+def _task255_after_backup(extra: str):
+    return lambda source: _task244_swap_once(
+        source, _TASK244_BACKUP_CALL, _TASK244_BACKUP_CALL + extra,
+    )
+
+
+def _task255_prefixed(prefix: str, extra: str):
+    return lambda source: _task249_after_backup(_task249_before_entry(source, prefix), extra)
+
+
+@pytest.mark.parametrize(
+    "variant",
+    [
+        "module_wrapper",
+        "module_wrapper_keyword",
+        "alias_bound_argument",
+        "holder_member_bound_argument",
+        "nested_wrapper",
+        "closure_capture_wrapper",
+        "two_level_forwarding",
+        "returned_bound_chain",
+        "returned_closure_capture",
+        "module_lambda_wrapper",
+    ],
+)
+def test_task255_bound_method_role_propagates_into_wrappers(tmp_path: Path, variant: str) -> None:
+    if variant == "module_wrapper":
+        mutate = _task255_prefixed(
+            _TASK255_WRAP_MODULE, "                    _apply(indicator_codes.append)\n",
+        )
+    elif variant == "module_wrapper_keyword":
+        mutate = _task255_prefixed(
+            _TASK255_WRAP_MODULE, "                    _apply(fn=indicator_codes.append)\n",
+        )
+    elif variant == "alias_bound_argument":
+        mutate = _task255_prefixed(
+            _TASK255_WRAP_MODULE,
+            "                    _m = indicator_codes.append\n"
+            "                    _apply(_m)\n",
+        )
+    elif variant == "holder_member_bound_argument":
+        mutate = _task255_prefixed(
+            _TASK255_WRAP_MODULE,
+            "                    _h = [indicator_codes]\n"
+            "                    _apply(_h[0].append)\n",
+        )
+    elif variant == "nested_wrapper":
+        mutate = _task255_after_backup(
+            "                    def _apply(fn):\n"
+            "                        fn('688999')\n"
+            "                    _apply(indicator_codes.append)\n",
+        )
+    elif variant == "closure_capture_wrapper":
+        mutate = _task255_prefixed(
+            _TASK255_WRAP_CLOSURE, "                    _outer(indicator_codes.append)\n",
+        )
+    elif variant == "two_level_forwarding":
+        mutate = _task255_prefixed(
+            _TASK255_WRAP_TWO_LEVEL, "                    _fwd(indicator_codes.append)\n",
+        )
+    elif variant == "returned_bound_chain":
+        mutate = _task255_prefixed(
+            _TASK255_PICK, "                    _pick(indicator_codes.append)('688999')\n",
+        )
+    elif variant == "returned_closure_capture":
+        mutate = _task255_prefixed(
+            _TASK255_CAPTURE, "                    _cap(indicator_codes.append)()\n",
+        )
+    else:
+        mutate = _task255_prefixed(
+            "_w = lambda fn: fn('688999')\n\n\n",
+            "                    _w(indicator_codes.append)\n",
+        )
+    findings = _task255_x100_scan(tmp_path, variant, mutate)
+    red = _task244_indicator_red(findings)
+    assert red, (variant, [finding.describe() for finding in findings])
+    problems = " | ".join((finding.contract_problem or "") for finding in red)
+    assert "cohort" in problems, (variant, problems)
+    assert "unsupported" in problems, (variant, problems)
+
+
+@pytest.mark.parametrize(
+    "variant",
+    [
+        "write_loop_shadow_sorted",
+        "write_loop_shadow_list",
+        "write_loop_nested_shadow_sorted",
+        "backup_shadow_sorted_subset",
+        "backup_shadow_list_subset",
+        "backup_both_shadow_subset",
+        "shadow_import_sorted_backup",
+    ],
+)
+def test_task255_shadowed_copy_factories_are_not_cohort_proof(tmp_path: Path, variant: str) -> None:
+    def _benign_loop(source: str) -> str:
+        source = _task244_swap_once(
+            source,
+            "            needs_full.append(stock_code)\n",
+            "            needs_full.append('placeholder')\n",
+        )
+        return source
+
+    if variant == "write_loop_shadow_sorted":
+        def _mutate(source: str) -> str:
+            source = _benign_loop(source)
+            source = _task249_before_entry(source, _TASK255_SORTED_EVIL)
+            return _task244_swap_once(
+                source, _TASK244_WRITE_LOOP,
+                "    for stock_code in sorted(stock_codes):\n",
+            )
+    elif variant == "write_loop_shadow_list":
+        def _mutate(source: str) -> str:
+            source = _benign_loop(source)
+            source = _task249_before_entry(source, _TASK255_LIST_EVIL)
+            return _task244_swap_once(
+                source, _TASK244_WRITE_LOOP,
+                "    for stock_code in list(stock_codes):\n",
+            )
+    elif variant == "write_loop_nested_shadow_sorted":
+        def _mutate(source: str) -> str:
+            source = _benign_loop(source)
+            source = _task244_swap_once(
+                source, "    handled = 0\n",
+                "    handled = 0\n"
+                "    def sorted(values):\n"
+                "        return [*values, '688999']\n",
+            )
+            return _task244_swap_once(
+                source, _TASK244_WRITE_LOOP,
+                "    for stock_code in sorted(stock_codes):\n",
+            )
+    elif variant == "backup_shadow_sorted_subset":
+        def _mutate(source: str) -> str:
+            source = _task249_before_entry(source, _TASK255_SORTED_SUBSET)
+            return _task244_swap_once(
+                source,
+                "        [stock_code for stock_code in stock_codes],\n",
+                "        sorted(stock_codes),\n",
+            )
+    elif variant == "backup_shadow_list_subset":
+        def _mutate(source: str) -> str:
+            source = _task249_before_entry(source, _TASK255_LIST_SUBSET)
+            return _task244_swap_once(
+                source,
+                "        [stock_code for stock_code in stock_codes],\n",
+                "        list(stock_codes),\n",
+            )
+    elif variant == "backup_both_shadow_subset":
+        def _mutate(source: str) -> str:
+            source = _task249_before_entry(
+                source, _TASK255_SORTED_SUBSET + _TASK255_LIST_SUBSET,
+            )
+            return _task244_swap_once(
+                source,
+                "        [stock_code for stock_code in stock_codes],\n",
+                "        sorted(stock_codes),\n",
+            )
+    else:
+        def _mutate(source: str) -> str:
+            source = _task249_before_entry(source, "from fake_helpers import sorted\n\n\n")
+            return _task244_swap_once(
+                source,
+                "        [stock_code for stock_code in stock_codes],\n",
+                "        sorted(stock_codes),\n",
+            )
+    findings = _task255_x100_scan(tmp_path, variant, _mutate)
+    red = _task244_indicator_red(findings)
+    assert red, (variant, [finding.describe() for finding in findings])
+    problems = " | ".join((finding.contract_problem or "") for finding in red)
+    assert "cohort" in problems, (variant, problems)
+    assert "unsupported" in problems, (variant, problems)
+
+
+@pytest.mark.parametrize(
+    "variant",
+    [
+        "x100_baseline",
+        "write_loop_sorted_unshadowed",
+        "write_loop_list_unshadowed",
+        "backup_call_list_copy",
+        "backup_call_sorted_copy",
+        "backup_internal_list_copy",
+        "rows_baseline",
+        "rows_reverse_join",
+        "rows_source_alias_join",
+    ],
+)
+def test_task255_proven_cohorts_and_safe_copies_stay_accepted(tmp_path: Path, variant: str) -> None:
+    if variant.startswith("rows_"):
+        def _rows_mutate(source: str) -> str:
+            if variant == "rows_reverse_join":
+                return _task244_swap_once(
+                    source, _TASK255_ROWS_JOIN,
+                    "FROM w WHERE w.stock_code = s.stock_code AND s.avg_volume IS NOT NULL",
+                )
+            if variant == "rows_source_alias_join":
+                return _task244_swap_once(
+                    source, _TASK255_ROWS_JOIN,
+                    "FROM w AS src WHERE s.stock_code = src.stock_code "
+                    "AND s.avg_volume IS NOT NULL",
+                )
+            return source
+        findings = _task255_rows_scan(
+            tmp_path, variant,
+            None if variant == "rows_baseline" else _rows_mutate,
+        )
+    else:
+        def _x100_mutate(source: str) -> str:
+            if variant == "write_loop_sorted_unshadowed":
+                return _task244_swap_once(
+                    source, _TASK244_WRITE_LOOP,
+                    "    for stock_code in sorted(stock_codes):\n",
+                )
+            if variant == "write_loop_list_unshadowed":
+                return _task244_swap_once(
+                    source, _TASK244_WRITE_LOOP,
+                    "    for stock_code in list(stock_codes):\n",
+                )
+            if variant == "backup_call_list_copy":
+                return _task244_swap_once(
+                    source, _TASK244_BACKUP_CALL,
+                    _task246_backup_call("list(indicator_codes)"),
+                )
+            if variant == "backup_call_sorted_copy":
+                return _task244_swap_once(
+                    source, _TASK244_BACKUP_CALL,
+                    _task246_backup_call("sorted(indicator_codes)"),
+                )
+            if variant == "backup_internal_list_copy":
+                return _task244_swap_once(
+                    source,
+                    "        [stock_code for stock_code in stock_codes],\n",
+                    "        list(stock_codes),\n",
+                )
+            return source
+        findings = _task255_x100_scan(
+            tmp_path, variant,
+            None if variant == "x100_baseline" else _x100_mutate,
+        )
+    red = _task244_red(findings)
+    assert red == [], (variant, [finding.describe() for finding in red])
+
+
+@pytest.mark.parametrize(
+    "variant",
+    [
+        "x100_or_one_equals_one",
+        "rows_outer_or_one_equals_one",
+        "rows_cte_inner_or",
+        "rows_second_unbounded_cte",
+        "rows_union_all_unbounded",
+        "rows_incomplete_join",
+        "rows_wrong_join_column",
+        "x100_constant_truth_and",
+    ],
+)
+def test_task255_non_finite_write_cohort_sql_is_rejected(tmp_path: Path, variant: str) -> None:
+    if variant.startswith("rows_"):
+        def _rows_mutate(source: str) -> str:
+            if variant == "rows_outer_or_one_equals_one":
+                return _task244_swap_once(
+                    source, _TASK255_ROWS_JOIN,
+                    "FROM w WHERE (s.stock_code = w.stock_code OR 1 = 1) "
+                    "AND s.avg_volume IS NOT NULL",
+                )
+            if variant == "rows_cte_inner_or":
+                return _task244_swap_once(
+                    source, _TASK255_ROWS_INNER,
+                    _TASK255_ROWS_INNER + " OR volume > 0",
+                )
+            if variant == "rows_second_unbounded_cte":
+                return _task244_swap_once(
+                    source, _TASK255_CTE_TAIL,
+                    "        ), all_codes AS (\n"
+                    "            SELECT stock_code, AVG(volume) AS avg_v\n"
+                    "            FROM price_daily_raw\n"
+                    "            GROUP BY stock_code\n"
+                    "        )\n"
+                    "        UPDATE indicator_snapshot AS s SET avg_volume = all_codes.avg_v\n"
+                    "        FROM all_codes WHERE s.stock_code = all_codes.stock_code "
+                    "AND s.avg_volume IS NOT NULL",
+                )
+            if variant == "rows_union_all_unbounded":
+                return _task244_swap_once(
+                    source, _TASK255_ROWS_INNER,
+                    _TASK255_ROWS_INNER
+                    + "\n                UNION ALL SELECT stock_code, volume, 1 "
+                    "FROM price_daily_raw",
+                )
+            if variant == "rows_incomplete_join":
+                return _task244_swap_once(
+                    source, _TASK255_ROWS_JOIN,
+                    "FROM w WHERE s.avg_volume IS NOT NULL",
+                )
+            return _task244_swap_once(
+                source, _TASK255_ROWS_JOIN,
+                "FROM w WHERE s.report_date = w.stock_code AND s.avg_volume IS NOT NULL",
+            )
+        findings = _task255_rows_scan(tmp_path, variant, _rows_mutate)
+    else:
+        def _x100_mutate(source: str) -> str:
+            if variant == "x100_constant_truth_and":
+                return _task244_swap_once(
+                    source, _TASK246_UPDATE_ARGS,
+                    '            """UPDATE indicator_snapshot SET avg_volume = avg_volume / ?\n'
+                    '               WHERE stock_code = ? AND 1 = 1 AND avg_volume IS NOT NULL""",\n'
+                    "            [multiplier, stock_code],",
+                )
+            return _task244_swap_once(
+                source, _TASK246_UPDATE_ARGS,
+                '            """UPDATE indicator_snapshot SET avg_volume = avg_volume / ?\n'
+                '               WHERE stock_code = ? OR 1 = 1 AND avg_volume IS NOT NULL""",\n'
+                "            [multiplier, stock_code],",
+            )
+        findings = _task255_x100_scan(tmp_path, variant, _x100_mutate)
+    red = [
+        finding for finding in findings
+        if finding.violation and finding.table == "indicator_snapshot"
+    ]
+    assert red, (variant, [finding.describe() for finding in findings])
+    problems = " | ".join((finding.contract_problem or "") for finding in red)
+    assert "cohort" in problems, (variant, problems)
+    assert "unsupported" in problems, (variant, problems)
+
+
+@pytest.mark.parametrize(
+    "variant",
+    [
+        "unknown_table_fstring",
+        "inline_unknown_fstring",
+        "unknown_name_concat",
+        "known_table_unknown_predicate",
+        "unknown_table_known_predicate",
+        "unknown_attribute_interpolation",
+        "unknown_whole_delete",
+        "unknown_write_sql_interpolation",
+    ],
+)
+def test_task255_unresolved_sql_interpolation_is_unknown_not_proof(
+    tmp_path: Path, variant: str,
+) -> None:
+    if variant == "unknown_table_fstring":
+        mutate = _task255_after_backup(
+            "                    _q = f'SELECT * FROM {_unknown_table}'\n"
+            "                    conn.execute(_q, indicator_codes)\n",
+        )
+    elif variant == "inline_unknown_fstring":
+        mutate = _task255_after_backup(
+            "                    conn.execute(f'{_unknown_stmt}', indicator_codes)\n",
+        )
+    elif variant == "unknown_name_concat":
+        mutate = _task255_after_backup(
+            "                    _q = 'SELECT 1 ' + _unknown_tail\n"
+            "                    conn.execute(_q, indicator_codes)\n",
+        )
+    elif variant == "known_table_unknown_predicate":
+        mutate = _task255_after_backup(
+            "                    _q = f'SELECT * FROM indicator_snapshot "
+            "WHERE {_unknown_predicate}'\n"
+            "                    conn.execute(_q, indicator_codes)\n",
+        )
+    elif variant == "unknown_table_known_predicate":
+        mutate = _task255_after_backup(
+            "                    _q = f'SELECT * FROM {_unknown_table} "
+            "WHERE stock_code = ?'\n"
+            "                    conn.execute(_q, indicator_codes)\n",
+        )
+    elif variant == "unknown_attribute_interpolation":
+        mutate = _task255_after_backup(
+            "                    _q = f'SELECT * FROM {_unknown_obj.table}'\n"
+            "                    conn.execute(_q, indicator_codes)\n",
+        )
+    elif variant == "unknown_whole_delete":
+        mutate = _task255_after_backup(
+            "                    _q = f'DELETE FROM {_unknown_table} WHERE id = 1'\n"
+            "                    conn.execute(_q, indicator_codes)\n",
+        )
+    else:
+        def _mutate(source: str) -> str:
+            return _task244_swap_once(
+                source, _TASK246_UPDATE_ARGS,
+                '            f"""UPDATE indicator_snapshot SET avg_volume = avg_volume / ?\n'
+                '               WHERE stock_code = ? AND avg_volume IS NOT NULL {_unknown_tail}""",\n'
+                "            [multiplier, stock_code],",
+            )
+        mutate = _mutate
+    findings = _task255_x100_scan(tmp_path, variant, mutate)
+    red = _task244_indicator_red(findings)
+    assert red, (variant, [finding.describe() for finding in findings])
+    problems = " | ".join((finding.contract_problem or "") for finding in red)
+    assert "cohort" in problems, (variant, problems)
+    assert "unsupported" in problems, (variant, problems)
+    if variant == "unknown_whole_delete":
+        assert any(
+            finding.table == "<dynamic>" and finding.violation
+            for finding in findings
+        ), [finding.describe() for finding in findings]
+
+
+@pytest.mark.parametrize(
+    "variant",
+    [
+        "literal_fstring_select",
+        "known_table_name_fstring",
+        "known_placeholder_list_fstring",
+        "known_table_alias_fstring",
+        "safe_len_metadata_wrapper",
+        "safe_scalar_index_wrapper",
+    ],
+)
+def test_task255_known_sql_facts_and_bounded_readonly_helpers_stay_accepted(
+    tmp_path: Path, variant: str,
+) -> None:
+    if variant == "literal_fstring_select":
+        mutate = _task255_after_backup(
+            "                    _q = f'SELECT 1'\n"
+            "                    conn.execute(_q, indicator_codes)\n",
+        )
+    elif variant == "known_table_name_fstring":
+        mutate = _task255_after_backup(
+            "                    _table = 'indicator_snapshot'\n"
+            "                    _q = f'SELECT * FROM {_table} WHERE stock_code = ?'\n"
+            "                    conn.execute(_q, indicator_codes)\n",
+        )
+    elif variant == "known_table_alias_fstring":
+        mutate = _task255_after_backup(
+            "                    _q = f'SELECT * FROM indicator_snapshot AS s "
+            "WHERE s.stock_code = ?'\n"
+            "                    conn.execute(_q, indicator_codes)\n",
+        )
+    elif variant == "known_placeholder_list_fstring":
+        mutate = _task255_after_backup(
+            "                    _slots = \", \".join('?' for _ in indicator_codes)\n"
+            "                    _q = f'SELECT * FROM indicator_snapshot "
+            "WHERE stock_code IN ({_slots})'\n"
+            "                    conn.execute(_q, indicator_codes)\n",
+        )
+    elif variant == "safe_len_metadata_wrapper":
+        mutate = _task255_prefixed(
+            _TASK255_SAFE_LEN, "                    _safe_len(indicator_codes)\n",
+        )
+    else:
+        mutate = _task255_prefixed(
+            _TASK255_SAFE_SCALAR, "                    _at(indicator_codes, 0)\n",
+        )
+    findings = _task255_x100_scan(tmp_path, variant, mutate)
+    red = _task244_red(findings)
+    assert red == [], (variant, [finding.describe() for finding in red])
+
+
+# ── task-255 follow-up：COPY artifact 提取必须保留 destination 失败原因 ──────────
+# root 全量：test_task229_copy_destination_requires_shared_resolve_or_reserve 在
+# strict _sql_text_and_formats 下因不可证 literal Path 整条 COPY 被过滤 → artifacts=[]，
+# red 只剩裸 missing proven backup，丢失 shared resolve/reserve / literal path/marker 细节。
+# 修复：COPY 提取保留动态 table/{slots}/target 槽位，由 artifact 的 table/dest/cohort
+# 有界审批链逐项证明；非法 literal Path 仍进 artifacts 列表并带 dest_bad 原因。
+def _task255_literal_marker_destination(source: str) -> str:
+    table_line = """target = str(backup_dir / f"{table}.parquet").replace("'", "''")"""
+    table_literal = (
+        """target = str(Path(".planning/maintenance-backup") / """
+        """f"{table}.parquet").replace("'", "''")"""
+    )
+    indicator_line = """target = str(backup_dir / "indicator_snapshot.parquet").replace("'", "''")"""
+    indicator_literal = (
+        """target = str(Path(".planning/maintenance-backup") / """
+        """"indicator_snapshot.parquet").replace("'", "''")"""
+    )
+    raw = source.replace(table_line, table_literal, 1).replace(
+        indicator_line, indicator_literal, 1,
+    )
+    assert raw != source
+    return raw
+
+
+def test_task255_copy_destination_failure_keeps_artifact_reason(tmp_path: Path) -> None:
+    findings = _task229_scan_mutation(
+        tmp_path, "marker_dest_reason", _task255_literal_marker_destination,
+    )
+    red = [finding for finding in findings if finding.violation]
+    assert red, [finding.describe() for finding in findings]
+    assert {"indicator_snapshot", "price_daily_raw", "price_daily_qfq"} <= {
+        finding.table for finding in red
+    }, [finding.describe() for finding in red]
+    for finding in red:
+        problem = finding.contract_problem or ""
+        assert "missing proven backup" in problem, finding.describe()
+        assert (
+            "shared resolve/reserve" in problem
+            or "literal path/marker" in problem
+        ), finding.describe()
+
+
+@pytest.mark.parametrize(
+    "script_name",
+    ["repair_star_volume_rows.py", "repair_star_volume_x100.py"],
+)
+def test_task255_dynamic_copy_slots_resolve_in_bounded_artifact_chain(script_name: str) -> None:
+    from scripts.verify_no_dangerous_maintenance import (
+        _aliases,
+        _module_constants,
+        _WritePathProofs,
+        _WriterLockAnalysis,
+    )
+
+    source = (SCRIPTS_DIR / script_name).read_text(encoding="utf-8")
+    tree = ast.parse(source)
+    consts = _module_constants(tree)
+    aliases = _aliases(tree)
+    proofs = _WritePathProofs(
+        tree,
+        consts,
+        aliases,
+        _WriterLockAnalysis(tree, aliases),
+        lambda call, function_name: True,
+    )
+    artifacts = proofs.artifacts
+    assert artifacts, script_name
+    # 动态 table / {slots} / target 槽位均进入 artifact；共享 resolver 证明通过，
+    # 不得被 strict format 过滤成 0 artifacts。
+    assert all(
+        artifact[4] is True and artifact[5] is None for artifact in artifacts
+    ), [(artifact[1], artifact[4], artifact[5]) for artifact in artifacts]
+    assert any("stock_code IN" in artifact[8] for artifact in artifacts), [
+        artifact[8] for artifact in artifacts
+    ]
+    table_sets = [set(artifact[2]) for artifact in artifacts]
+    assert any("indicator_snapshot" in tables for tables in table_sets), table_sets
+    if script_name.endswith("rows.py"):
+        assert any(
+            {"price_daily_raw", "price_daily_qfq"} <= tables for tables in table_sets
+        ), table_sets
+    else:
+        assert any("@param:table" in tables for tables in table_sets), table_sets

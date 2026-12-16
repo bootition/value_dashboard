@@ -555,6 +555,567 @@ def _sqlite_attach_sql(value: str) -> bool:
     )
 
 
+_COHORT_SQL_KEY_COLUMNS = frozenset({"stock_code", "code", "symbol"})
+_COHORT_SQL_CLAUSE_END = frozenset({"where", "group", "order", "limit", "having"})
+_COHORT_SQL_FROM_END = frozenset({"where", "group", "order", "limit", "having"})
+
+
+def _cohort_sql_tokens(sql: str) -> list[_SqlToken] | None:
+    """Tokenize write SQL with bounded `?` / `{N}` placeholder slots.
+
+    Strings/comments are stripped by the shared SQL lexer; placeholder count must
+    match the runtime payload convention used by _payload_param_exprs.
+    """
+    raw = _sqlite_tokens(sql)
+    tokens: list[_SqlToken] = []
+    index = 0
+    while index < len(raw):
+        token = raw[index]
+        if token.kind == "symbol" and token.value == "{":
+            if (
+                index + 2 < len(raw)
+                and raw[index + 1].kind == "word"
+                and raw[index + 1].value.isdigit()
+                and raw[index + 2].kind == "symbol"
+                and raw[index + 2].value == "}"
+            ):
+                tokens.append(_SqlToken("placeholder", "{" + raw[index + 1].value + "}"))
+                index += 3
+                continue
+            return None
+        if token.kind == "symbol" and token.value in {"?", "}"}:
+            if token.value == "}":
+                return None
+            tokens.append(_SqlToken("placeholder", "?"))
+            index += 1
+            continue
+        tokens.append(token)
+        index += 1
+    expected = len(re.findall(r"\?|\{\d+\}", sql))
+    if sum(1 for token in tokens if token.kind == "placeholder") != expected:
+        return None
+    return tokens
+
+
+def _cohort_sql_paren_end(tokens: list[_SqlToken], start: int) -> int | None:
+    if start >= len(tokens) or tokens[start].value != "(":
+        return None
+    depth = 0
+    for index in range(start, len(tokens)):
+        value = tokens[index].value
+        if value == "(":
+            depth += 1
+        elif value == ")":
+            depth -= 1
+            if depth == 0:
+                return index + 1
+    return None
+
+
+def _cohort_sql_strip_parens(tokens: list[_SqlToken]) -> list[_SqlToken]:
+    while len(tokens) >= 2 and tokens[0].value == "(":
+        end = _cohort_sql_paren_end(tokens, 0)
+        if end != len(tokens):
+            break
+        tokens = tokens[1:-1]
+    return tokens
+
+
+def _cohort_sql_not_misuse(tokens: list[_SqlToken]) -> bool:
+    """Only ``IS NOT NULL`` may contain NOT; inverted predicates fail closed."""
+    for index, token in enumerate(tokens):
+        if token.kind != "word" or token.value != "not":
+            continue
+        previous = tokens[index - 1].value if index > 0 else ""
+        following = tokens[index + 1].value if index + 1 < len(tokens) else ""
+        if previous == "is" and following == "null":
+            continue
+        return True
+    return False
+
+
+def _cohort_sql_split_and(tokens: list[_SqlToken]) -> list[list[_SqlToken]] | None:
+    """Top-level AND conjuncts; any OR (at any depth) returns None."""
+    conjuncts: list[list[_SqlToken]] = []
+    current: list[_SqlToken] = []
+    depth = 0
+    for token in tokens:
+        value = token.value
+        if value == "(":
+            depth += 1
+        elif value == ")":
+            depth -= 1
+            if depth < 0:
+                return None
+        if depth == 0 and token.kind == "word" and value == "or":
+            return None
+        if depth == 0 and token.kind == "word" and value == "and":
+            conjuncts.append(current)
+            current = []
+            continue
+        current.append(token)
+    if current:
+        conjuncts.append(current)
+    if any(not item for item in conjuncts):
+        return None
+    return conjuncts
+
+
+def _cohort_sql_constant_truth(conjunct: list[_SqlToken]) -> bool:
+    tokens = _cohort_sql_strip_parens(conjunct)
+    if not tokens:
+        return True
+    if any(token.kind == "word" and token.value == "true" for token in tokens):
+        return True
+    identifiers = [
+        token for token in tokens
+        if token.kind in {"word", "name"}
+        and token.value not in {"true", "false", "null"}
+        and not token.value.isdigit()
+    ]
+    return not identifiers
+
+
+def _cohort_sql_key(
+    tokens: list[_SqlToken], start: int, aliases: set[str],
+) -> tuple[str | None, int]:
+    if start >= len(tokens) or tokens[start].kind not in {"word", "name"}:
+        return None, start
+    if (
+        start + 2 < len(tokens)
+        and tokens[start + 1].value == "."
+        and tokens[start + 2].kind in {"word", "name"}
+    ):
+        if tokens[start].value not in aliases:
+            return None, start
+        return tokens[start + 2].value, start + 3
+    return tokens[start].value, start + 1
+
+
+def _cohort_sql_finite_indices(
+    conjuncts: list[list[_SqlToken]], placeholder_ord: dict[int, int],
+    aliases: set[str],
+) -> set[int] | None:
+    selected: set[int] = set()
+    for conjunct in conjuncts:
+        tokens = _cohort_sql_strip_parens(conjunct)
+        if not tokens:
+            continue
+        if (
+            tokens[0].kind == "placeholder"
+            and len(tokens) >= 3
+            and tokens[1].value == "="
+        ):
+            key_col, after = _cohort_sql_key(tokens, 2, aliases)
+            if key_col is not None and after == len(tokens):
+                ordinal = placeholder_ord.get(id(tokens[0]))
+                if ordinal is None:
+                    return None
+                selected.add(ordinal)
+            continue
+        key_col, after = _cohort_sql_key(tokens, 0, aliases)
+        if key_col is None or key_col not in _COHORT_SQL_KEY_COLUMNS:
+            continue
+        if after < len(tokens) and tokens[after].value == "=":
+            rhs = _cohort_sql_strip_parens(tokens[after + 1:])
+            if len(rhs) == 1 and rhs[0].kind == "placeholder":
+                ordinal = placeholder_ord.get(id(rhs[0]))
+                if ordinal is None:
+                    return None
+                selected.add(ordinal)
+            continue
+        if after + 1 < len(tokens) and tokens[after].value == "in" and tokens[after + 1].value == "(":
+            end = _cohort_sql_paren_end(tokens, after + 1)
+            if end != len(tokens):
+                continue
+            inner = tokens[after + 2:end - 1]
+            if not inner:
+                continue
+            expect_placeholder = True
+            valid = True
+            for item in inner:
+                if expect_placeholder:
+                    if item.kind != "placeholder":
+                        valid = False
+                        break
+                    ordinal = placeholder_ord.get(id(item))
+                    if ordinal is None:
+                        return None
+                    selected.add(ordinal)
+                elif item.value != ",":
+                    valid = False
+                    break
+                expect_placeholder = not expect_placeholder
+            if not valid or expect_placeholder:
+                continue
+    return selected or None
+
+
+def _cohort_sql_projection_stock_code(
+    select_tokens: list[_SqlToken], source_alias: str | None,
+    source_table: str | None, source_is_subquery: bool,
+) -> bool:
+    items: list[list[_SqlToken]] = [[]]
+    depth = 0
+    for token in select_tokens:
+        if token.value == "(":
+            depth += 1
+        elif token.value == ")":
+            depth -= 1
+        if depth == 0 and token.value == ",":
+            items.append([])
+        else:
+            items[-1].append(token)
+    for item in items:
+        item = _cohort_sql_strip_parens(item)
+        if not item:
+            continue
+        if (
+            len(item) >= 2
+            and item[-2].kind == "word"
+            and item[-2].value == "as"
+            and item[-1].kind in {"word", "name"}
+            and item[-1].value == "stock_code"
+        ):
+            item = item[:-2]
+        if (
+            len(item) == 1
+            and item[0].kind in {"word", "name"}
+            and item[0].value == "stock_code"
+            and not source_is_subquery
+        ):
+            return True
+        if (
+            len(item) == 3
+            and item[0].kind in {"word", "name"}
+            and item[1].value == "."
+            and item[2].kind in {"word", "name"}
+            and item[2].value == "stock_code"
+        ):
+            if source_alias is not None and item[0].value == source_alias:
+                return True
+            if source_alias is None and not source_is_subquery and item[0].value == source_table:
+                return True
+    return False
+
+
+def _cohort_sql_select_finite(
+    tokens: list[_SqlToken], placeholder_ord: dict[int, int],
+    cte_names: set[str], depth: int = 0,
+) -> tuple[str | None, set[int] | None]:
+    """Bounded SELECT proof: single FROM source + top-level AND-only finite predicate."""
+    if depth > 4 or not tokens:
+        return "unsupported: CTE SELECT depth exceeded or empty", None
+    if tokens[0].kind != "word" or tokens[0].value != "select":
+        return "unsupported: CTE body is not a bounded SELECT", None
+    if _cohort_sql_not_misuse(tokens):
+        return "unsupported: CTE body uses a non-null NOT predicate", None
+    for forbidden in ("or", "union", "intersect", "except", "join", "recursive"):
+        if any(token.kind == "word" and token.value == forbidden for token in tokens):
+            return f"unsupported: CTE body contains {forbidden.upper()}", None
+    depth_now = 0
+    from_index: int | None = None
+    for index, token in enumerate(tokens):
+        if token.value == "(":
+            depth_now += 1
+        elif token.value == ")":
+            depth_now -= 1
+        elif depth_now == 0 and token.kind == "word" and token.value == "from":
+            from_index = index
+            break
+    if from_index is None:
+        return "unsupported: CTE body has no FROM source", None
+    select_start = 2 if len(tokens) > 1 and tokens[1].value == "distinct" else 1
+    select_tokens = tokens[select_start:from_index]
+    cursor = from_index + 1
+    if cursor >= len(tokens):
+        return "unsupported: CTE body FROM is empty", None
+    source_is_subquery = tokens[cursor].value == "("
+    source_table: str | None = None
+    sub_tokens: list[_SqlToken] = []
+    if source_is_subquery:
+        end = _cohort_sql_paren_end(tokens, cursor)
+        if end is None:
+            return "unsupported: unbounded CTE subquery parentheses", None
+        sub_tokens = tokens[cursor + 1:end - 1]
+        cursor = end
+    else:
+        if tokens[cursor].kind not in {"word", "name"}:
+            return "unsupported: CTE FROM source is not an identifier", None
+        source_table = tokens[cursor].value
+        cursor += 1
+        if cursor + 1 < len(tokens) and tokens[cursor].value == "." and tokens[cursor + 1].kind in {"word", "name"}:
+            source_table = tokens[cursor + 1].value
+            cursor += 2
+    source_alias: str | None = None
+    if cursor < len(tokens) and tokens[cursor].value == "as":
+        cursor += 1
+        if cursor >= len(tokens) or tokens[cursor].kind not in {"word", "name"}:
+            return "unsupported: CTE FROM alias missing", None
+        source_alias = tokens[cursor].value
+        cursor += 1
+    elif (
+        cursor < len(tokens)
+        and tokens[cursor].kind in {"word", "name"}
+        and tokens[cursor].value not in _COHORT_SQL_FROM_END
+    ):
+        source_alias = tokens[cursor].value
+        cursor += 1
+    if cursor < len(tokens) and tokens[cursor].value not in _COHORT_SQL_FROM_END:
+        return "unsupported: CTE FROM joins/multiple sources are not proven", None
+    if source_is_subquery and source_alias is None:
+        return "unsupported: CTE subquery source has no alias to bind projection", None
+    if not source_is_subquery and source_table in cte_names:
+        return "unsupported: nested CTE-to-CTE source is not proven", None
+    where_index: int | None = None
+    scan_depth = 0
+    for index in range(cursor, len(tokens)):
+        token = tokens[index]
+        if token.value == "(":
+            scan_depth += 1
+        elif token.value == ")":
+            scan_depth -= 1
+        elif scan_depth == 0 and token.kind == "word" and token.value == "where":
+            if where_index is not None:
+                return "unsupported: CTE body has multiple top-level WHERE clauses", None
+            where_index = index
+    finite: set[int] | None = None
+    if where_index is not None:
+        where_end = len(tokens)
+        scan_depth = 0
+        for index in range(where_index + 1, len(tokens)):
+            token = tokens[index]
+            if token.value == "(":
+                scan_depth += 1
+            elif token.value == ")":
+                scan_depth -= 1
+            elif scan_depth == 0 and token.kind == "word" and token.value in {"group", "order", "limit", "having"}:
+                where_end = index
+                break
+        conjuncts = _cohort_sql_split_and(tokens[where_index + 1:where_end])
+        if conjuncts is None:
+            return "unsupported: CTE WHERE is not top-level AND-only", None
+        if any(_cohort_sql_constant_truth(item) for item in conjuncts):
+            return "unsupported: CTE WHERE contains a constant-truth predicate", None
+        aliases = {source_alias} if source_alias else set()
+        finite = _cohort_sql_finite_indices(conjuncts, placeholder_ord, aliases)
+    if not _cohort_sql_projection_stock_code(select_tokens, source_alias, source_table, source_is_subquery):
+        return "unsupported: CTE projection does not expose source stock_code", None
+    sub_finite: set[int] | None = None
+    if source_is_subquery:
+        problem, sub_finite = _cohort_sql_select_finite(sub_tokens, placeholder_ord, cte_names, depth + 1)
+        if problem is not None:
+            return problem, None
+    selected = set(finite or set()) | set(sub_finite or set())
+    if not selected:
+        return "unsupported: CTE source has no finite stock_code parameter predicate", None
+    return None, selected
+
+
+def _cohort_sql_update_header(
+    tokens: list[_SqlToken],
+) -> tuple[str | None, str | None, int]:
+    """Parse ``UPDATE [target] [AS alias] SET``; return (table, alias, set_index)."""
+    if len(tokens) < 4 or tokens[0].kind != "word" or tokens[0].value != "update":
+        return None, None, 0
+    cursor = 1
+    if tokens[cursor].kind not in {"word", "name"}:
+        return None, None, 0
+    table = tokens[cursor].value
+    cursor += 1
+    if cursor < len(tokens) and tokens[cursor].value == "or":
+        return None, None, 0
+    alias = table
+    if cursor < len(tokens) and tokens[cursor].value == "as":
+        cursor += 1
+        if cursor >= len(tokens) or tokens[cursor].kind not in {"word", "name"}:
+            return None, None, 0
+        alias = tokens[cursor].value
+        cursor += 1
+    elif (
+        cursor < len(tokens)
+        and tokens[cursor].kind in {"word", "name"}
+        and tokens[cursor].value != "set"
+    ):
+        alias = tokens[cursor].value
+        cursor += 1
+    if cursor >= len(tokens) or tokens[cursor].kind != "word" or tokens[cursor].value != "set":
+        return None, None, 0
+    return table, alias, cursor + 1
+
+
+def _bounded_cohort_write_sql(sql: str) -> tuple[str | None, set[int] | None, bool]:
+    """Prove a write SQL touches only a finite stock_code parameter cohort.
+
+    Returns (problem, selected_parameter_indices, is_cte). CTE updates are only
+    accepted for the real ``indicator_snapshot`` target with one exact CTE source,
+    a top-level AND join on target.source ``stock_code``, and the finite predicate
+    inside that same CTE source projection. Everything else is unsupported.
+    """
+    tokens = _cohort_sql_tokens(sql)
+    if not tokens:
+        return "unsupported: write SQL is not a bounded tokenizable statement", None, False
+    if any(token.value == ";" for token in tokens):
+        return "unsupported: write SQL has multiple statements", None, False
+    if _cohort_sql_not_misuse(tokens):
+        return "unsupported: write SQL uses a non-null NOT predicate", None, False
+    for forbidden in ("or", "union", "intersect", "except", "join", "recursive"):
+        if any(token.kind == "word" and token.value == forbidden for token in tokens):
+            return f"unsupported: write SQL contains {forbidden.upper()}", None, False
+    placeholder_ord = {
+        id(token): index
+        for index, token in enumerate(item for item in tokens if item.kind == "placeholder")
+    }
+    if tokens[0].kind != "word" or tokens[0].value not in {"with", "update"}:
+        return "unsupported: write SQL is not an UPDATE statement", None, False
+    is_cte = tokens[0].value == "with"
+    if is_cte:
+        if len(tokens) < 2 or tokens[1].kind not in {"word", "name"}:
+            return "unsupported: WITH statement has no CTE name", None, True
+        cursor = 1
+        ctes: dict[str, list[_SqlToken]] = {}
+        while True:
+            if cursor >= len(tokens) or tokens[cursor].kind not in {"word", "name"}:
+                return "unsupported: malformed CTE definition", None, True
+            name = tokens[cursor].value
+            cursor += 1
+            if cursor < len(tokens) and tokens[cursor].value == "(":
+                end = _cohort_sql_paren_end(tokens, cursor)
+                if end is None:
+                    return "unsupported: malformed CTE column list", None, True
+                cursor = end
+            if cursor >= len(tokens) or tokens[cursor].kind != "word" or tokens[cursor].value != "as":
+                return "unsupported: CTE definition lacks AS", None, True
+            cursor += 1
+            if cursor >= len(tokens) or tokens[cursor].value != "(":
+                return "unsupported: CTE definition lacks bounded body", None, True
+            end = _cohort_sql_paren_end(tokens, cursor)
+            if end is None or end - cursor <= 2:
+                return "unsupported: CTE definition body is empty/unbalanced", None, True
+            if name in ctes:
+                return "unsupported: duplicate CTE name", None, True
+            ctes[name] = tokens[cursor + 1:end - 1]
+            cursor = end
+            if cursor < len(tokens) and tokens[cursor].value == ",":
+                cursor += 1
+                if len(ctes) >= 16:
+                    return "unsupported: too many CTEs", None, True
+                continue
+            break
+        main = tokens[cursor:]
+        if not main or main[0].kind != "word" or main[0].value != "update":
+            return "unsupported: WITH statement has no bounded UPDATE tail", None, True
+    else:
+        ctes = {}
+        main = tokens
+    table, target_alias, set_start = _cohort_sql_update_header(main)
+    if table is None or target_alias is None:
+        return "unsupported: write SQL UPDATE header is not bounded", None, is_cte
+    if table != "indicator_snapshot":
+        return f"unsupported: cohort write target {table} is not indicator_snapshot", None, is_cte
+    if not is_cte:
+        if any(token.kind == "word" and token.value == "from" for token in main):
+            return "unsupported: non-CTE UPDATE with FROM/JOIN is not a finite cohort", None, False
+        where_index: int | None = None
+        scan_depth = 0
+        for index in range(set_start, len(main)):
+            token = main[index]
+            if token.value == "(":
+                scan_depth += 1
+            elif token.value == ")":
+                scan_depth -= 1
+            elif scan_depth == 0 and token.kind == "word" and token.value == "where":
+                if where_index is not None:
+                    return "unsupported: UPDATE has multiple top-level WHERE clauses", None, False
+                where_index = index
+        if where_index is None:
+            return "unsupported: UPDATE has no stock_code WHERE predicate", None, False
+        conjuncts = _cohort_sql_split_and(main[where_index + 1:])
+        if conjuncts is None:
+            return "unsupported: UPDATE WHERE is not top-level AND-only", None, False
+        if any(_cohort_sql_constant_truth(item) for item in conjuncts):
+            return "unsupported: UPDATE WHERE contains a constant-truth predicate", None, False
+        selected = _cohort_sql_finite_indices(
+            conjuncts, placeholder_ord, {target_alias, table},
+        )
+        if not selected:
+            return "unsupported: UPDATE has no finite stock_code parameter predicate", None, False
+        return None, selected, False
+    # CTE UPDATE: exactly one FROM source, which must be one of the CTEs.
+    from_indices: list[int] = []
+    scan_depth = 0
+    for index in range(set_start, len(main)):
+        token = main[index]
+        if token.value == "(":
+            scan_depth += 1
+        elif token.value == ")":
+            scan_depth -= 1
+        elif scan_depth == 0 and token.kind == "word" and token.value == "from":
+            from_indices.append(index)
+    if len(from_indices) != 1:
+        return "unsupported: CTE UPDATE needs exactly one top-level FROM source", None, True
+    from_index = from_indices[0]
+    source_cursor = from_index + 1
+    if source_cursor >= len(main) or main[source_cursor].kind not in {"word", "name"}:
+        return "unsupported: CTE UPDATE FROM source is not an identifier", None, True
+    source_name = main[source_cursor].value
+    source_cursor += 1
+    source_alias = source_name
+    if source_cursor < len(main) and main[source_cursor].value == "as":
+        source_cursor += 1
+        if source_cursor >= len(main) or main[source_cursor].kind not in {"word", "name"}:
+            return "unsupported: CTE UPDATE source alias missing", None, True
+        source_alias = main[source_cursor].value
+        source_cursor += 1
+    elif (
+        source_cursor < len(main)
+        and main[source_cursor].kind in {"word", "name"}
+        and main[source_cursor].value != "where"
+    ):
+        source_alias = main[source_cursor].value
+        source_cursor += 1
+    if source_cursor >= len(main) or main[source_cursor].value != "where":
+        return "unsupported: CTE UPDATE outer WHERE is missing or joined to multiple sources", None, True
+    if source_name not in ctes:
+        return "unsupported: CTE UPDATE source is not a defined CTE projection", None, True
+    where_tokens = main[source_cursor + 1:]
+    if any(token.kind == "word" and token.value == "where" for token in where_tokens):
+        return "unsupported: CTE UPDATE has nested/extra outer WHERE", None, True
+    outer_conjuncts = _cohort_sql_split_and(where_tokens)
+    if outer_conjuncts is None:
+        return "unsupported: CTE UPDATE outer WHERE is not top-level AND-only", None, True
+    if any(_cohort_sql_constant_truth(item) for item in outer_conjuncts):
+        return "unsupported: CTE UPDATE outer WHERE contains a constant-truth predicate", None, True
+    def _is_join_conjunct(conjunct: list[_SqlToken]) -> bool:
+        items = _cohort_sql_strip_parens(conjunct)
+        if len(items) != 7 or items[1].value != "." or items[3].value != "=" or items[5].value != ".":
+            return False
+        if items[2].value != "stock_code" or items[6].value != "stock_code":
+            return False
+        pair = (items[0].value, items[4].value)
+        return pair in {
+            (target_alias, source_alias),
+            (source_alias, target_alias),
+        }
+    if not any(_is_join_conjunct(item) for item in outer_conjuncts):
+        return (
+            f"unsupported: CTE UPDATE outer join does not tie {target_alias}.stock_code "
+            f"to {source_alias}.stock_code (incomplete join / different cohort)"
+        ), None, True
+    problem, cte_indices = _cohort_sql_select_finite(
+        ctes[source_name], placeholder_ord, set(ctes), 0,
+    )
+    if problem is not None:
+        return f"unsupported: CTE source {source_name} is not finite: {problem}", None, True
+    outer_indices = _cohort_sql_finite_indices(
+        outer_conjuncts, placeholder_ord, {target_alias, table, source_alias},
+    )
+    selected = set(cte_indices or set()) | set(outer_indices or set())
+    if not selected:
+        return "unsupported: CTE UPDATE has no finite stock_code parameter predicate", None, True
+    return None, selected, True
+
+
 def _static_string_skeleton(node: ast.expr) -> str | None:
     """Literal parts of a string expression; unknown inserts become '?'."""
     if isinstance(node, ast.Constant) and isinstance(node.value, str):
@@ -6619,8 +7180,20 @@ class _WritePathProofs:
     # -- public entry ------------------------------------------------------ #
     # -- custom backup artifacts (COPY parquet snapshots) ------------------ #
     def _sql_text_and_formats(
-        self, expr: ast.expr | None, scope: str, depth: int = 0,
+        self, expr: ast.expr | None, scope: str, depth: int = 0, *,
+        strict_formats: bool = True,
     ) -> tuple[str, list[ast.expr]] | None:
+        """Resolve an SQL provider expression to literal text + verified format slots.
+
+        strict_formats=True (write cohorts / readonly payload proof): every
+        FormattedValue must be a fully resolved literal/constant, a known
+        placeholder-list factory (comma-join of '?'), a proven table identifier,
+        or a shared-resolver-proven destination. Unknown Python names/attributes/
+        f-strings return None (Unknown is never a SQL fact).
+        strict_formats=False keeps the bounded COPY-artifact table/destination
+        scan for legacy f-strings whose values are proved later by the artifact
+        table/destination proof itself.
+        """
         if expr is None or depth > 6:
             return None
         if isinstance(expr, ast.Constant) and isinstance(expr.value, str):
@@ -6632,14 +7205,36 @@ class _WritePathProofs:
                 if isinstance(value, ast.Constant) and isinstance(value.value, str):
                     parts.append(value.value)
                 elif isinstance(value, ast.FormattedValue):
+                    resolved = self._sql_text_and_formats(
+                        value.value, scope, depth + 1, strict_formats=strict_formats,
+                    )
+                    if resolved is not None and not resolved[1]:
+                        # 完全已解析的常量 SQL 片段（如 guard/column 常量）直接内联。
+                        parts.append(resolved[0])
+                        continue
+                    verified = self._known_placeholder_expr(value.value, scope)
+                    if not verified and strict_formats:
+                        verified = bool(
+                            self._resolve_table_expr(value.value, scope, scope)
+                        ) or bool(
+                            self._destination_facts(
+                                value.value, scope, self._shared_resolver_names(),
+                            )[0]
+                        )
+                    if strict_formats and not verified:
+                        return None
                     parts.append("{" + str(len(formats)) + "}")
                     formats.append(value.value)
                 else:
                     return None
             return "".join(parts), formats
         if isinstance(expr, ast.BinOp) and isinstance(expr.op, ast.Add):
-            left = self._sql_text_and_formats(expr.left, scope, depth + 1)
-            right = self._sql_text_and_formats(expr.right, scope, depth + 1)
+            left = self._sql_text_and_formats(
+                expr.left, scope, depth + 1, strict_formats=strict_formats,
+            )
+            right = self._sql_text_and_formats(
+                expr.right, scope, depth + 1, strict_formats=strict_formats,
+            )
             if left is not None and right is not None:
                 return left[0] + right[0], [*left[1], *right[1]]
             return None
@@ -6648,12 +7243,68 @@ class _WritePathProofs:
                 assignments = self.local_assigns.get(candidate_scope, {}).get(expr.id)
                 if assignments:
                     if len(assignments) == 1:
-                        return self._sql_text_and_formats(assignments[0], candidate_scope, depth + 1)
+                        return self._sql_text_and_formats(
+                            assignments[0], candidate_scope, depth + 1,
+                            strict_formats=strict_formats,
+                        )
                     return None
             constant = self.consts.get(expr.id)
             if isinstance(constant, str):
                 return constant, []
         return None
+
+    def _known_placeholder_expr(self, expr: ast.expr, scope: str, depth: int = 0) -> bool:
+        """Known runtime '?' placeholder-list factory (comma-join of '?' per code)."""
+        if depth > 3 or not isinstance(expr, ast.Name):
+            return False
+        for candidate_scope in (scope, "<module>"):
+            assignments = self.local_assigns.get(candidate_scope, {}).get(expr.id)
+            if not assignments:
+                continue
+            # 同一名字可被多个分支分别赋成同形 placeholder-list（rows 的 raw/qfq
+            # 循环与 indicator 备份各自生成 slots）；要求每个赋值都是已证工厂。
+            return all(
+                self._is_placeholder_join(value, candidate_scope, depth + 1)
+                for value in assignments
+            )
+        return False
+
+    def _is_placeholder_join(self, expr: ast.expr, scope: str, depth: int = 0) -> bool:
+        if depth > 3:
+            return False
+        if isinstance(expr, ast.Name):
+            return self._known_placeholder_expr(expr, scope, depth + 1)
+        if not isinstance(expr, ast.Call):
+            return False
+        func = expr.func
+        if not (
+            isinstance(func, ast.Attribute)
+            and func.attr == "join"
+            and isinstance(func.value, ast.Constant)
+            and isinstance(func.value.value, str)
+            and "," in func.value.value
+        ):
+            return False
+        if len(expr.args) != 1 or expr.keywords:
+            return False
+        argument = expr.args[0]
+        if isinstance(argument, (ast.GeneratorExp, ast.ListComp, ast.SetComp)):
+            return (
+                isinstance(argument.elt, ast.Constant)
+                and argument.elt.value == "?"
+            )
+        if isinstance(argument, (ast.List, ast.Tuple)):
+            return bool(argument.elts) and all(
+                isinstance(item, ast.Constant) and item.value == "?" for item in argument.elts
+            )
+        if isinstance(argument, ast.BinOp) and isinstance(argument.op, ast.Mult):
+            return (
+                isinstance(argument.left, ast.List)
+                and len(argument.left.elts) == 1
+                and isinstance(argument.left.elts[0], ast.Constant)
+                and argument.left.elts[0].value == "?"
+            )
+        return False
 
     def _path_strings(self, expr: ast.expr | None, scope: str, depth: int = 0) -> list[str]:
         if expr is None or depth > 16:
@@ -6738,7 +7389,11 @@ class _WritePathProofs:
                 return {item for item in constant if isinstance(item, str)}
         return set()
 
-    def _resolve_table_expr(self, expr: ast.expr, scope: str, function_name: str) -> set[str]:
+    def _resolve_table_expr(
+        self, expr: ast.expr, scope: str, function_name: str, depth: int = 0,
+    ) -> set[str]:
+        if depth > 6:
+            return set()
         if isinstance(expr, ast.Constant) and isinstance(expr.value, str):
             return {expr.value}
         if isinstance(expr, ast.Name):
@@ -6777,7 +7432,7 @@ class _WritePathProofs:
                 for caller, _site, bound in self.call_sites.get(function_name, []):
                     present, argument = bound.get(expr.id, (False, None))
                     if present and argument is not None:
-                        tables |= self._resolve_table_expr(argument, caller, caller)
+                        tables |= self._resolve_table_expr(argument, caller, caller, depth + 1)
                 return tables
         return set()
 
@@ -6976,7 +7631,14 @@ class _WritePathProofs:
             )
             if sql_expr is None:
                 continue
-            resolved = self._sql_text_and_formats(sql_expr, scope)
+            # COPY artifact extraction must keep dynamic table/{slots}/target
+            # format slots so the bounded artifact proof can accept a shared
+            # resolver or report the concrete destination/table rejection reason
+            # (a bad literal Path must not silently collapse to zero artifacts).
+            # SQL write/readonly facts elsewhere remain strict.
+            resolved = self._sql_text_and_formats(
+                sql_expr, scope, strict_formats=False,
+            )
             if resolved is None:
                 continue
             text, formats = resolved
@@ -6989,7 +7651,9 @@ class _WritePathProofs:
             source_part = match.group(1).strip()
             expanded = source_part
             for index, formatted in enumerate(formats):
-                expanded_text = self._sql_text_and_formats(formatted, scope)
+                expanded_text = self._sql_text_and_formats(
+                    formatted, scope, strict_formats=False,
+                )
                 if expanded_text is not None:
                     expanded = expanded.replace("{" + str(index) + "}", expanded_text[0])
             expanded = expanded.replace("{", " ").replace("}", " ")
@@ -7591,7 +8255,12 @@ class _WritePathProofs:
                 return True
             return "bound" in kinds
         if isinstance(func, ast.Name):
-            return func.id in model.bound
+            # 参数已按实参角色（exact/container/bound）绑定；被调用即可能带走原
+            # cohort 能力（bound method 调用、包装对象 __call__ 或调用别名）。
+            return bool(self._expr_kind(func, model, scope))
+        if isinstance(func, (ast.Subscript, ast.Call)):
+            # 下标取出的成员或链式返回的绑定方法再调用：结果角色非空即 fail closed。
+            return bool(self._expr_kind(func, model, scope))
         return False
 
     def _sql_sink_payload_readonly(
@@ -7614,16 +8283,22 @@ class _WritePathProofs:
         for index, argument in enumerate(node.args):
             if index == 0:
                 sql_expr = argument
-            else:
+            elif index == 1:
                 payload.append(argument)
+            else:
+                # execute(sql, params) 只证明第二个位置参数是绑定容器；更多位置
+                # 实参（可能是 receiver/方法重载）不可证明只读。
+                return False
         for keyword in node.keywords:
             if keyword.arg in _SQL_ARGUMENT_KEYWORDS:
+                if sql_expr is not None:
+                    return False
                 sql_expr = keyword.value
             elif keyword.arg in {"parameters", "params", "args"}:
                 payload.append(keyword.value)
             else:
                 return False
-        if sql_expr is None or not payload:
+        if sql_expr is None or len(payload) != 1:
             return False
         if self._sql_text_and_formats(sql_expr, scope) is None:
             return False
@@ -7706,6 +8381,7 @@ class _WritePathProofs:
                 return False
             if self._param_may_mutate(
                 target_scope, ordered[position].arg, depth + 1, target, model,
+                self._expr_kind(argument, model, scope),
             ):
                 return False
         for keyword in node.keywords:
@@ -7715,6 +8391,7 @@ class _WritePathProofs:
                 return False
             if self._passes_alias(keyword.value, model, scope) and self._param_may_mutate(
                 target_scope, keyword.arg, depth + 1, target, model,
+                self._expr_kind(keyword.value, model, scope),
             ):
                 return False
         return True
@@ -7723,6 +8400,7 @@ class _WritePathProofs:
         self, scope: str, pname: str, depth: int,
         function_node: ast.FunctionDef | ast.AsyncFunctionDef | None = None,
         caller_model: _CohortAliasModel | None = None,
+        argument_kinds: set[str] | None = None,
     ) -> bool:
         """被调函数体内是否可能改写该形参指向的集合对象（无法证明即 True）。"""
         if depth > 4:
@@ -7735,8 +8413,38 @@ class _WritePathProofs:
             scope, pname, nodes=nodes,
             extra_roots=set(caller_model.names) if caller_model is not None else None,
         )
+        # 把调用点实际实参角色绑到形参名：bound method 参数被调用/转发/返回时
+        # 必须按原 cohort 能力处理，不能只看函数体内是否出现 model.bound 名字。
+        if argument_kinds:
+            if "bound" in argument_kinds:
+                model.add_bound(pname)
+            if "exact" in argument_kinds:
+                model.add_exact(pname)
+            if "container" in argument_kinds:
+                model.add_container(pname)
+        # 闭合引用：嵌套 def/lambda 捕获形参或别名名字时，无论是否立即调用都按
+        # capability 逃逸处理（避免"无病 body 的闭包"绕过）。
+        for nested in nodes:
+            if not isinstance(nested, (ast.FunctionDef, ast.AsyncFunctionDef, ast.Lambda)):
+                continue
+            if nested is function:
+                continue
+            captured = {
+                item.id for item in ast.walk(nested)
+                if isinstance(item, ast.Name) and item.id in model.names
+            }
+            if captured:
+                return True
         for node in nodes:
             if self._declared_names(node) & model.names:
+                return True
+            # 返回别名/容器/绑定方法（或返回捕获别名的闭包）都会让调用方在
+            # 函数体外继续持有原 cohort 能力；标量元素/真 copy 返回值不算。
+            if (
+                isinstance(node, ast.Return)
+                and node.value is not None
+                and self._expr_kind(node.value, model, scope)
+            ):
                 return True
             if isinstance(node, ast.AugAssign) and self._target_binds(node.target, model.names):
                 return True
@@ -7756,6 +8464,7 @@ class _WritePathProofs:
                             isinstance(target, ast.Attribute)
                             and isinstance(target.value, ast.Name)
                             and target.value.id == "self"
+                            and scope.startswith("<class:")
                         ):
                             continue
                         return True
@@ -8045,49 +8754,6 @@ class _WritePathProofs:
             return False, f"receiver call {ast.unparse(expr)} is not a proven connection: {detail}"
         return False, f"receiver {ast.unparse(expr)} is not a proven validated store/connection"
 
-    def _cohort_aligned(
-        self, call: ast.Call, function_name: str,
-        artifact_call: ast.Call, artifact_scope: str,
-    ) -> tuple[bool, str]:
-        write_sources = self._write_cohort_sources(call, function_name)
-        if not write_sources:
-            return False, (
-                "write cohort is not provable from real call-site arguments "
-                "(unsupported: fail closed; SQL stock_code/IN predicate or CTE join "
-                "cohort is unproven)"
-            )
-        artifact_sources = self._copy_cohort_sources(artifact_call, artifact_scope)
-        if not artifact_sources:
-            return False, (
-                "backup cohort is not provable from real call-site arguments (fail closed)"
-            )
-        # all-pair：写入侧**每一个**来源都必须由一个备份实参承担；任一来源缺备份
-        # （例如 IN (?, ?) 的第二个 cohort）即拒绝，不能靠任一交集放行。
-        for write_scope, write_site, write_arg in write_sources:
-            write_text = ast.unparse(write_arg)
-            covered = False
-            for art_scope, art_site, art_arg in artifact_sources:
-                if art_scope != write_scope or ast.unparse(art_arg) != write_text:
-                    continue
-                art_line = art_site.lineno if art_site is not None else artifact_call.lineno
-                write_line = write_site.lineno if write_site is not None else call.lineno
-                if art_line >= write_line:
-                    continue
-                if isinstance(write_arg, ast.Name) and self._cohort_rebound(
-                    write_scope, write_arg.id, art_line,
-                ):
-                    continue
-                covered = True
-                break
-            if not covered:
-                return False, (
-                    "write cohort source "
-                    f"{write_text!r} in {write_scope} is not carried by any proven backup "
-                    "cohort (all-pair: subset / alias mutation / unproven extra source "
-                    "is unsupported)"
-                )
-        return True, ""
-
     @staticmethod
     def _cohort_argument_ok(expr: ast.expr) -> bool:
         """caller 侧实参只接受整体集合名字或有界字面量（拒绝切片/调用/三元）。"""
@@ -8115,8 +8781,30 @@ class _WritePathProofs:
                 resolved: list[tuple[str, ast.Call | None, ast.expr]] = []
                 for caller, site, bound in sites:
                     present, argument = bound.get(expr.id, (False, None))
-                    if not present or argument is None or not self._cohort_argument_ok(argument):
+                    if not present or argument is None:
                         return None
+                    if not self._cohort_argument_ok(argument):
+                        # 调用点直接传未遮蔽的 list()/tuple()/sorted() 真 copy：
+                        # 归一化到其源表达式再比对；shadow 或未知动态工厂一律拒绝。
+                        if not (
+                            isinstance(argument, ast.Call)
+                            and isinstance(argument.func, ast.Name)
+                            and argument.func.id in {"list", "tuple", "sorted"}
+                            and len(argument.args) == 1
+                            and not argument.keywords
+                            and self._shadowed_builtin_kind(argument.func.id, caller)[0] is None
+                        ):
+                            return None
+                        deeper = self._cohort_sources(argument, caller, depth + 1)
+                        if deeper is None:
+                            return None
+                        # 保持调用点行号：copy 参数在 helper 调用点求值，不能用
+                        # helper 定义处（artifact_call）的行号误判备份后重绑定。
+                        resolved.extend(
+                            (source_scope, site if source_site is None else source_site, source_arg)
+                            for source_scope, source_site, source_arg in deeper
+                        )
+                        continue
                     caller_function = self.functions.get(caller)
                     if (
                         isinstance(argument, ast.Name)
@@ -8163,6 +8851,10 @@ class _WritePathProofs:
                 and len(expr.args) == 1
                 and not expr.keywords
             ):
+                # 内建 copy 工厂必须未被 module/local def/import/assign/param 遮蔽；
+                # shadowed sorted/list 可返回子集/扩集，绝不回退到其源实参。
+                if self._shadowed_builtin_kind(expr.func.id, scope)[0] is not None:
+                    return None
                 return self._cohort_sources(expr.args[0], scope, depth + 1)
             return None
         if isinstance(expr, (ast.List, ast.Tuple)) and self._cohort_argument_ok(expr):
@@ -8200,130 +8892,42 @@ class _WritePathProofs:
     def _cohort_sql_parameter_indices(
         self, call: ast.Call, function_name: str, param_count: int,
     ) -> set[int] | None:
-        """按 SQL predicate 的 stock_code/code 槽位选出真正的 cohort 参数位置。
+        """按 bounded UPDATE/CTE 语句证明选出真正受有限 stock_code 谓词约束的参数位。
 
-        例：UPDATE ... SET avg_volume = avg_volume / ? WHERE stock_code IN (?, ?)
-        的 [multiplier, stock_code, extra] 只选位置 1、2；SET 里的标量 factor
-        即使同名循环变量也不会被误当 cohort 来源。SQL 无 stock_code 谓词或
-        位置越界时返回 None（调用方走保守 fallback）。
+        OR/UNION/JOIN/常量真值/非有限 CTE/投影或 join key 不匹配一律返回 None
+        （调用方按 unsupported fail closed）；SET 标量位与其它占位符不计入 cohort。
         """
         sql = self._write_sql_text(call, function_name)
         if not sql:
             return None
-        where_match = re.search(r"\bWHERE\b", sql, re.I)
-        if where_match is None:
+        problem, selected, _is_cte = _bounded_cohort_write_sql(sql)
+        if problem is not None or not selected:
             return None
-        # 占位符既可能是字面 "?"，也可能是 f-string 的 "{0}" 格式槽位
-        # （rows 脚本的 stock_code IN ({slots}) 即读作 stock_code IN ({0})）。
-        q_positions = [
-            match.start() for match in re.finditer(r"\?|\{\d+\}", sql)
-        ]
-        if not q_positions:
+        if any(index >= param_count for index in selected):
             return None
-        predicate: set[int] = set()
-        tail = sql[where_match.end():]
-        tail_offset = where_match.end()
-        pattern = re.compile(
-            r"(?i)(?:\b[A-Za-z_]\w*\.)?\b(stock_code|code|symbol)\b\s*(=|IN)\s*"
-        )
-        for match in pattern.finditer(tail):
-            start = tail_offset + match.end()
-            if match.group(2).upper() == "IN":
-                rest = sql[start:]
-                paren = re.match(r"\s*\(", rest)
-                if paren is None:
-                    continue
-                index = start + paren.end()
-                depth = 1
-                while index < len(sql) and depth > 0:
-                    char = sql[index]
-                    if char == "(":
-                        depth += 1
-                    elif char == ")":
-                        depth -= 1
-                    elif char == "?" and index in q_positions:
-                        predicate.add(q_positions.index(index))
-                    elif char == "{":
-                        fmt = re.match(r"\{\d+\}", sql[index:])
-                        if fmt is not None:
-                            if index in q_positions:
-                                predicate.add(q_positions.index(index))
-                            index += fmt.end() - 1
-                    index += 1
-            else:
-                rest = sql[start:]
-                placeholder = re.match(r"\s*(?:\?|\{\d+\})", rest)
-                if placeholder is not None:
-                    token = placeholder.group(0).strip()
-                    position = start + placeholder.group(0).rfind(token)
-                    if position in q_positions:
-                        predicate.add(q_positions.index(position))
-        if not predicate:
-            return None
-        if any(index >= param_count for index in predicate):
-            return None
-        return predicate
+        return selected
 
     def _cte_update_problem(self, sql: str) -> str | None:
-        """WITH/CTE + UPDATE ... FROM 必须用 stock_code join 绑定目标与来源 cohort。
+        """Bounded WITH/CTE + UPDATE ... FROM cohort proof.
 
         真实 rows 形状：
           WITH w AS (... FROM price_daily_raw WHERE stock_code IN ({0})
                      ... GROUP BY p.stock_code)
           UPDATE indicator_snapshot AS s SET avg_volume = w.avg_v
           FROM w WHERE s.stock_code = w.stock_code AND s.avg_volume IS NOT NULL
-        读取侧（raw/qfq/投影列）与 UPDATE 目标必须落在同一 stock_code cohort，
-        且外层 join 显式按 stock_code 绑定；缺 join / join 到其他列 / 不同 cohort
-        一律 unsupported，绝不靠无条件 fallback 把全部实参当 cohort。
+        只接受：真实 indicator_snapshot 目标、唯一 FROM 且恰好使用某个已定义 CTE、
+        该 CTE 投影含 stock_code 且其查询链存在顶层 AND 的有限参数谓词、外层 WHERE
+        为顶层 AND 且含目标/来源 stock_code 等价 join。OR/UNION/JOIN/多来源/常量
+        真值/重复 CTE/缺失投影一律 unsupported，绝不靠字符串存在性放行。
         """
-        if not re.search(r"\bWITH\b", sql, re.I):
+        if not sql:
             return None
-        keyword = r"(?!(?:WHERE|JOIN|ON|SET|GROUP|ORDER|LIMIT|AND|OR|HAVING|UNION)\b)"
-        update = re.search(
-            r"\bUPDATE\s+([A-Za-z_]\w*)(?:\s+(?:AS\s+)?"
-            + keyword
-            + r"([A-Za-z_]\w*))?\s+SET\b",
-            sql, re.I,
-        )
-        if update is None:
-            return "unsupported: WITH/CTE write SQL has no resolvable UPDATE target"
-        target_table = update.group(1)
-        target_alias = update.group(2) or target_table
-        tail = sql[update.start():]
-        source_match = re.search(
-            r"\bFROM\s+([A-Za-z_]\w*)(?:\s+(?:AS\s+)?"
-            + keyword
-            + r"([A-Za-z_]\w*))?",
-            tail, re.I,
-        )
-        if source_match is None:
-            return (
-                "unsupported: WITH/CTE UPDATE has no outer FROM source to bind "
-                "the stock_code cohort"
-            )
-        source_name = source_match.group(1)
-        source_alias = source_match.group(2) or source_name
-        where = re.search(r"\bWHERE\b(.*)$", tail, re.I | re.S)
-        if where is None:
-            return "unsupported: WITH/CTE UPDATE has no outer WHERE stock_code join"
-        where_text = where.group(1)
-        for left in {target_alias, target_table}:
-            for right in {source_alias, source_name}:
-                forward = (
-                    rf"(?i)\b{re.escape(left)}\.stock_code\b\s*=\s*"
-                    rf"\b{re.escape(right)}\.stock_code\b"
-                )
-                backward = (
-                    rf"(?i)\b{re.escape(right)}\.stock_code\b\s*=\s*"
-                    rf"\b{re.escape(left)}\.stock_code\b"
-                )
-                if re.search(forward, where_text) or re.search(backward, where_text):
-                    return None
-        return (
-            f"unsupported: WITH/CTE UPDATE outer join does not tie "
-            f"{target_alias}.stock_code to {source_alias}.stock_code "
-            "(incomplete join / different cohort)"
-        )
+        problem, _selected, is_cte = _bounded_cohort_write_sql(sql)
+        if is_cte:
+            return problem
+        if problem is not None and re.search(r"\bWITH\b", sql, re.I):
+            return problem
+        return None
 
     def _write_cohort_sources(
         self, call: ast.Call, function_name: str,
@@ -8419,7 +9023,9 @@ class _WritePathProofs:
         artifact_sources = self._copy_cohort_sources(artifact_call, artifact_scope)
         if not artifact_sources:
             return False, (
-                "backup cohort is not provable from real call-site arguments (fail closed)"
+                "backup cohort is not provable from real call-site arguments "
+                "(unsupported: fail closed; shadowed/dynamic copy factory or unknown "
+                "backup argument is not a cohort proof)"
             )
         # all-pair：写入侧**每一个**来源都必须由一个备份实参承担；任一来源缺备份
         # （例如 IN (?, ?) 的第二个 cohort）即拒绝，不能靠任一交集放行。
@@ -8496,6 +9102,16 @@ class _WritePathProofs:
             # (same bounded predicate/cohort) or an explicit derived-recompute
             # proof; raw/qfq backups never stand in for it.
             if table not in tables and not symbolic_match:
+                continue
+            if table == "indicator_snapshot" and not write_sql:
+                # F4：写侧 SQL 未解析（未知插值/未知整句）时，indicator 备份无法
+                # 证明与写 cohort 同界；未知 SQL 不是 backup/cohort proof。
+                details.append(
+                    f"unsupported: indicator_snapshot write SQL at line {call.lineno} is "
+                    "not a proven literal/verified-format statement (unresolved "
+                    "interpolation or unknown SQL cannot be covered by a bounded "
+                    "backup artifact; write cohort is unproven)"
+                )
                 continue
             artifact_line = artifact_call.lineno
             if empty_snapshot:
