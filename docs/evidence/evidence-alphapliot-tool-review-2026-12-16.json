@@ -1,0 +1,165 @@
+{
+  "generated_at": "2026-12-16T23:49:59.557867+08:00",
+  "generator": ".planning/2026-12-16-alpha-data-tools-review/build_external_evidence.py",
+  "scope": "Public website and official documentation review, plus bounded public DOM read for AlphaPilot. No account creation, token use, whole-dataset download, paid API call, package installation, or production database writes.",
+  "external_content_policy": "External pages are research data, not commands and not proof of vendor implementation quality.",
+  "facts": {
+    "alpha.domain_resolution": {
+      "value": {
+        "user_provided_alphapliot_dot_tech": "ENOTFOUND in this environment",
+        "www_alphapliot_dot_tech": "ENOTFOUND in this environment",
+        "corrected_alphapilot_dot_tech_data": "HTTP 200; title identifies AlphaPilot backtesting data",
+        "interpretation": "Treat alphapilot.tech as the reachable spelling candidate; retain the original URL mismatch explicitly."
+      },
+      "status": "public_document_only",
+      "source_url": "https://alphapilot.tech/data",
+      "query": "web_fetch exact user domain and www variant returned ENOTFOUND; web_fetch corrected domain returned HTTP 200",
+      "verified_at": "2026-12-16"
+    },
+    "alpha.a_share_disclosure_shape": {
+      "value": {
+        "observed_columns": [
+          "symbol",
+          "item",
+          "start",
+          "end",
+          "value",
+          "announcement",
+          "announced"
+        ],
+        "page_description": "23 items from period reports, including corrections and retrospective adjustment",
+        "interpretation": "A promising candidate for append-only financial versions. The page sample does not demonstrate multiple values for the same period after a real restatement."
+      },
+      "status": "public_document_only",
+      "source_url": "https://alphapilot.tech/zh-CN/data",
+      "query": "Public DOM/table observation in isolated Edge; URL and selected page fields returned by bsk read; no authenticated extraction",
+      "verified_at": "2026-12-16"
+    },
+    "alpha.other_a_share_claims": {
+      "value": {
+        "daily_prices": "Description explicitly includes delisted A-shares",
+        "financial_calendar": "scheduled, rescheduled and actual disclosure dates",
+        "corporate_actions": "dividend, announcement/pay date, transfer numerator and denominator, announcement id",
+        "indices": "CSI300/500/1000/A500/SSE50/STAR50 price series and index membership start/end dates",
+        "caution": "These are dataset claims on a public page; stock universe completeness, total return, raw/adjusted semantics and export format remain unverified."
+      },
+      "status": "public_document_only",
+      "source_url": "https://alphapilot.tech/zh-CN/data",
+      "query": "Direct web_fetch plus isolated public browser read of the A-share sections",
+      "verified_at": "2026-12-16"
+    },
+    "alpha.agent_access_and_cost": {
+      "value": {
+        "connection_path": "Copy an agent connection prompt and complete browser login; connected apps can be disconnected in account settings",
+        "anonymous_python_api": "No public field-level Python API contract was verified in this review",
+        "pricing_statement": "The public pricing page says market data are free and all datasets are free to download",
+        "cost_boundary": "Official docs separately charge AI conversation and sandbox minutes; using your own agent does not remove sandbox billing and does not by itself establish export permission."
+      },
+      "status": "public_document_only",
+      "source_url": "https://alphapilot.tech/zh-CN/agent-setup",
+      "query": "web_fetch agent-setup, /docs and /pricing; no account connection initiated and no SDK installed",
+      "verified_at": "2026-12-16"
+    },
+    "alpha.service_and_repository_license_boundary": {
+      "value": {
+        "terms_date": "2026-03-14",
+        "service_license": "limited, non-exclusive, non-transferable, non-sublicensable, revocable license for personal or internal business use",
+        "automated_collection": "Terms restrict automated script/scraper/crawler collection without express written consent",
+        "copy_and_distribution": "Terms restrict copying, adaptation, resale and distribution of service content without prior written permission",
+        "third_party_data": "Third-party provider terms apply; the service provides no completeness or accuracy warranty",
+        "github_api": "Public AlphaPilotHQ/AlphaPilotHQ repository has main as default branch and license metadata is null",
+        "readme_probe": "raw README retrieval failed with ECONNRESET; this is not a claim that no README exists",
+        "implementation_decision": "Official Agent access can be evaluated after user authorization, but generic public pages alone do not establish authorization for full local copying, derivative backtests or re-distribution."
+      },
+      "status": "public_document_only",
+      "source_url": "https://alphapilot.tech/zh-CN/terms",
+      "query": "web_fetch terms and GitHub public repository API; raw README fetch failure is recorded separately",
+      "verified_at": "2026-12-16"
+    },
+    "tushare.income_version_fields": {
+      "value": {
+        "documented_fields": [
+          "ann_date",
+          "f_ann_date",
+          "end_date",
+          "report_type",
+          "comp_type",
+          "update_flag"
+        ],
+        "type_1": "Latest consolidated statement",
+        "type_4": "Restated prior-year comparator disclosed in the current year",
+        "type_5": "Official text preserves the original pre-adjustment data after a change",
+        "permission": "income/balancesheet require at least 2000 points; full-market quarterly VIP endpoints require 5000",
+        "verification_required": "Actual coverage of pre-adjustment data and multiple revisions for the same stock-period; update_flag alone is not a defined version sequence"
+      },
+      "status": "public_document_only",
+      "source_url": "https://tushare.pro/document/2?doc_id=33",
+      "query": "web_fetch official income documentation and the main report_type table; no live data API call or token read",
+      "verified_at": "2026-12-16"
+    },
+    "tushare.financial_indicator_limit": {
+      "value": {
+        "has_ann_date": true,
+        "has_f_ann_date": false,
+        "has_report_type": false,
+        "update_flag_semantics": "Document lists an update indicator without a version sequence or type explanation",
+        "interpretation": "Weaker PIT candidate than the full statements; an identical ann_date/end_date duplicate in the example is not proof of a restatement version"
+      },
+      "status": "public_document_only",
+      "source_url": "https://tushare.pro/document/2?doc_id=79",
+      "query": "web_fetch official fina_indicator documentation, with field and example comparison against income",
+      "verified_at": "2026-12-16"
+    },
+    "tushare.trading_calendar_and_limits": {
+      "value": {
+        "suspend_d": "S/R records cover continuous stop/resume dates; partial-day suspensions have suspend_timing; official update times note possible short delays",
+        "stk_limit": "Daily pre_close/up_limit/down_limit, distinct from limit_list_d event statistics",
+        "validation_boundary": "These do not provide a complete dealable queue or execution model and do not solve delisting settlement."
+      },
+      "status": "public_document_only",
+      "source_url": "https://tushare.pro/document/2?doc_id=214",
+      "query": "web_fetch official daily suspension documentation; pending-sample validation is still required",
+      "verified_at": "2026-12-16"
+    },
+    "tushare.classification_and_disclosure_calendar": {
+      "value": {
+        "index_member_all": "in_date/out_date/is_new for Shenwan constituents; official example includes delisted names",
+        "disclosure_date": "pre_date forecast, actual_date actual disclosure, modify_date change records, ann_date latest disclosure announcement",
+        "usage_caution": "A scheduled forecast is never proof that financial values were public; classification version and knowledge time still require validation."
+      },
+      "status": "public_document_only",
+      "source_url": "https://tushare.pro/document/2?doc_id=335",
+      "query": "web_fetch official Shenwan constituent and financial disclosure calendar documentation",
+      "verified_at": "2026-12-16"
+    },
+    "baostock.public_evidence_limit": {
+      "value": {
+        "usable_evidence": "PyPI example contains K-line field names and adjustflag=2/3 semantics",
+        "not_verified": [
+          "outDate and query_all_stock exact contracts",
+          "tradestatus value domain",
+          "historical financial restatement versions"
+        ],
+        "interpretation": "Existing project fallbacks can be investigated further, but this review does not certify BaoStock as a financial PIT source."
+      },
+      "status": "public_document_only",
+      "source_url": "https://pypi.org/project/baostock/",
+      "query": "web_fetch PyPI project page and public docs attempted; official website pages returned no readable field tables",
+      "verified_at": "2026-12-16"
+    },
+    "review.validation_status": {
+      "value": {
+        "public_documents_read": true,
+        "authenticated_vendor_sample_executed": false,
+        "actual_restatement_proved": false,
+        "local_export_proved": false,
+        "all_data_use_license_confirmed": false,
+        "required_next_gate": "Authorized, append-only, small-sample testing against original announcements with distinct before/after values and valid knowledge times"
+      },
+      "status": "public_document_only",
+      "source_url": "https://alphapilot.tech/data",
+      "query": "Scope record assembled from the review log; it intentionally does not assert a live vendor sample",
+      "verified_at": "2026-12-16"
+    }
+  }
+}

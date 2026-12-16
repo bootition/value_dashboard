@@ -24,6 +24,7 @@ last-reviewed: 2026-12-16
 
 | 层面 | 状态 | 依据 |
 |---|---|---|
+| AlphaPilot 与外部工具调查（2026-12-16） | 🧪 **高价值候选、尚未完成接入验收**：用户原链接 `alphapliot.tech` DNS失败，纠正后的 `alphapilot.tech/data` 可访问。其公开页面提供含退市股的A股行情、逐披露财务值+公告ID/日期、财报日历、分红送转与指数成分等候选字段，与当前缺口高度相关；但其官方Agent需登录，且条款限制未经许可的复制/自动化采集，本轮未获授权实际导出、未证明真实多次更正或完整许可。Tushare `income/balancesheet.report_type=5` 明示保留调整前原数据，是更强的财务版本候选；仍需正规权限后通过真实前值→后值验证。结论：**列为授权小样本试样**，不改变 NOT BACKTEST READY，不能用平台/回测框架代替数据合同 | `reports/212` 附录§11–16（2026-12-16）；`docs/evidence/evidence-alphapliot-tool-review-2026-12-16.json` |
 | Gemini 行业量化与回测数据地基（2026-12-16） | ⛔ **NOT BACKTEST READY**：已有公告日期、`report_metadata` 更正标记、`industry_history`、原始 OHLC 和行业/筛选原料，但三张财务主表仍只存每股票/期一份当前值，所谓 `as-reported` 接口实际标 `latest_restated`；本地 CSMAR 原始利润表也没有可恢复的重复披露版本。真实库复核还发现非上市证券普遍缺行情、最近三表期公告日期全缺、股票/指数裸代码身份混淆及 qfq 负价。**先补 append-only 版本仓 + PIT 查询、历史证券全集/状态、total-return 与基准，再做行业面板和 A/B 回测**；不改变现有 `latest_restated` 研究链可用性 | `reports/211`、`reports/212`（均为2026-12-16）；`docs/evidence/evidence-backtest-data-readiness-2026-12-16.json`；`docs/evidence/evidence-csmar-version-source-2026-12-16.json`；`docs/evidence/evidence-archive-recovery-recheck-2026-12-16.json` |
 | 分红融资比复合指标 | ✅ `dividend_financing_ratio` v2 已发布（百分数口径，含回购注销）；中文名“分红融资比”；Schema v15、buyback_events 回购域、快照字段、DSL/筛选/详情/前端已接入；定向 S1 32 passed、Ruff、前端门禁全绿 | `reports/83`（2026-08-26）；数据前置见 `reports/82` |
 | 国债基准与历史统计 | ✅ 需求与可行性门禁通过：财政部曲线独立域、默认10年期、TTM股息率利差、统计型筛选；不做逐券债券投资、提示或结论 | `reports/68`（2026-08-10） |
