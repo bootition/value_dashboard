@@ -3663,6 +3663,128 @@ def _copy_env(env: _CapabilityEnv) -> _CapabilityEnv:
     )
 
 
+_SQL_CAPABILITY_STATEMENT_RE = re.compile(
+    r"\b(?:SELECT\s|INSERT\s+INTO\s|UPDATE\s+[A-Za-z_\"`\[]|DELETE\s+FROM\s"
+    r"|WITH\s+[A-Za-z_]\w*\s+AS\s|CREATE\s+(?:TABLE|VIEW|INDEX|OR\s+REPLACE)\s"
+    r"|DROP\s+(?:TABLE|VIEW|INDEX)\s|ALTER\s+TABLE\s|TRUNCATE\s+TABLE\s"
+    r"|ON\s+CONFLICT\s|GROUP\s+BY\s|ORDER\s+BY\s|UNION\s+(?:ALL\s+)?SELECT\s)",
+    re.IGNORECASE,
+)
+_SQL_CAPABILITY_FRAGMENT_RE = re.compile(
+    r"(?:\bIN\s*\(|\bIS\s+NOT\s+NULL\b|\bIS\s+NULL\b|\bGROUP\s+BY\b"
+    r"|\bORDER\s+BY\b|\bON\s+CONFLICT\b)"
+)
+
+
+def _top_level_function_defs(
+    tree: ast.Module,
+) -> dict[str, list[ast.FunctionDef | ast.AsyncFunctionDef]]:
+    """All module-level function definitions, grouped by name."""
+    defs: dict[str, list[ast.FunctionDef | ast.AsyncFunctionDef]] = {}
+    for node in tree.body:
+        if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef)):
+            defs.setdefault(node.name, []).append(node)
+    return defs
+
+
+def _sql_capability_text(text: str) -> bool:
+    """True for text shaped like a SQL statement or narrowing fragment."""
+    return bool(
+        _SQL_CAPABILITY_STATEMENT_RE.search(text)
+        or _SQL_CAPABILITY_FRAGMENT_RE.search(text)
+    )
+
+
+def _module_sql_constant_names(tree: ast.Module) -> set[str]:
+    """Module assignments whose literal text is SQL-shaped."""
+    names: set[str] = set()
+    for node in tree.body:
+        targets: list[str] = []
+        value: ast.expr | None = None
+        if isinstance(node, ast.Assign):
+            targets = [
+                target.id for target in node.targets if isinstance(target, ast.Name)
+            ]
+            value = node.value
+        elif isinstance(node, ast.AnnAssign):
+            if isinstance(node.target, ast.Name) and node.value is not None:
+                targets = [node.target.id]
+                value = node.value
+        if not targets or value is None:
+            continue
+        if any(
+            _sql_capability_text(sub.value)
+            for sub in ast.walk(value)
+            if isinstance(sub, ast.Constant) and isinstance(sub.value, str)
+        ):
+            names.update(targets)
+    return names
+
+
+def _function_sql_capable(
+    function: ast.FunctionDef | ast.AsyncFunctionDef,
+    module_sql_names: set[str],
+) -> bool:
+    docstring = None
+    if (
+        function.body
+        and isinstance(function.body[0], ast.Expr)
+        and isinstance(function.body[0].value, ast.Constant)
+        and isinstance(function.body[0].value.value, str)
+    ):
+        docstring = function.body[0].value
+    for node in ast.walk(function):
+        if (
+            isinstance(node, ast.Constant)
+            and isinstance(node.value, str)
+            and node is not docstring
+            and _sql_capability_text(node.value)
+        ):
+            return True
+        if isinstance(node, ast.Name) and node.id in module_sql_names:
+            return True
+    return False
+
+
+def _tree_capability_functions(
+    tree: ast.Module,
+    top_functions: dict[str, list[ast.FunctionDef | ast.AsyncFunctionDef]],
+) -> frozenset[str]:
+    """Top-level functions that statically emit SQL or return another one.
+
+    Rebinding protection covers every top-level function (the module prototype).
+    Treating a function as a capability *value* is reserved for SQL-bearing
+    builders and thin wrappers around them, so ordinary metadata helpers do not
+    become capability carriers merely because they live at module level.
+    """
+    module_sql_names = _module_sql_constant_names(tree)
+    sensitive = {
+        name
+        for name, definitions in top_functions.items()
+        if any(_function_sql_capable(fn, module_sql_names) for fn in definitions)
+    }
+    changed = True
+    while changed:
+        changed = False
+        for name, definitions in top_functions.items():
+            if name in sensitive:
+                continue
+            for function in definitions:
+                if any(
+                    isinstance(node, ast.Return)
+                    and node.value is not None
+                    and any(
+                        isinstance(sub, ast.Name) and sub.id in sensitive
+                        for sub in ast.walk(node.value)
+                    )
+                    for node in ast.walk(function)
+                ):
+                    sensitive.add(name)
+                    changed = True
+                    break
+    return frozenset(sensitive)
+
+
 class _CapabilityScanner:
     """Fail-closed bounded capability tracking for literal proofs.
 
@@ -3676,6 +3798,11 @@ class _CapabilityScanner:
         self, tree: ast.Module, critical_functions: set[str] | frozenset[str],
     ) -> None:
         self.tree = tree
+        self.top_functions = _top_level_function_defs(tree)
+        self.protected_functions = frozenset(self.top_functions)
+        self.capability_functions = _tree_capability_functions(
+            tree, self.top_functions,
+        )
         self.critical = set(critical_functions) | set(_CRITICAL_BOOTSTRAP_NAMES)
         self.parents: dict[int, ast.AST] = {}
         for parent in ast.walk(tree):
@@ -4202,6 +4329,12 @@ class _CapabilityScanner:
             for alias in node.names:
                 root = alias.name.split(".")[0]
                 local = alias.asname or root
+                if local in self.protected_functions:
+                    self._violation(
+                        node, 0,
+                        f"protected/capability name {local!r} is rebound by import "
+                        "binding; the proof requires one canonical binding",
+                    )
                 env.modules[local] = root
                 env.bindings.pop(local, None)
                 env.accessors.pop(local, None)
@@ -4227,6 +4360,12 @@ class _CapabilityScanner:
                 self._star_import_violation(node)
                 continue
             local = alias.asname or alias.name
+            if local in self.protected_functions:
+                self._violation(
+                    node, 0,
+                    f"protected/capability name {local!r} is rebound by import "
+                    "binding; the proof requires one canonical binding",
+                )
             env.bindings[local] = f"{root}.{alias.name}"
             env.modules.pop(local, None)
             env.accessors.pop(local, None)
@@ -4345,7 +4484,7 @@ class _CapabilityScanner:
                 return "path", "Path"
             if name in env.shadowed:
                 return "shadowed_builtin", name
-            if name in self.critical:
+            if name in self.critical or name in self.capability_functions:
                 return "guard", name
             if name == "type":
                 return "type", "type"
@@ -4418,7 +4557,7 @@ class _CapabilityScanner:
                 return "reflection name '__builtins__'", None
             if name in env.shadowed:
                 return f"{_CAPABILITY_SHADOW_TAINT_PREFIX} {name!r}", None
-            if name in self.critical:
+            if name in self.critical or name in self.capability_functions:
                 return f"guard/protected name {name!r}", None
             if name == "Path":
                 return "module path constructor 'Path'", None
@@ -4493,6 +4632,10 @@ class _CapabilityScanner:
                 if taint is not None:
                     self._violation(default, 0, f"lambda default binds {taint}")
             body_taint, accessor = self._taint(expr.body, local)
+            if body_taint is None:
+                wrapper = self._capability_call_name(expr.body)
+                if wrapper is not None:
+                    body_taint = f"guard/protected lambda wrapper around {wrapper!r}"
             return body_taint, accessor
         if isinstance(expr, (ast.List, ast.Tuple, ast.Set)):
             for item in expr.elts:
@@ -4710,6 +4853,20 @@ class _CapabilityScanner:
         for keyword in call.keywords:
             taints.append(self._taint(keyword.value, env)[0])
         return taints
+
+    def _capability_call_name(self, expr: ast.expr) -> str | None:
+        """Name of a capability/builder function called inside a wrapper body."""
+        for node in ast.walk(expr):
+            if (
+                isinstance(node, ast.Call)
+                and isinstance(node.func, ast.Name)
+                and (
+                    node.func.id in self.critical
+                    or node.func.id in self.capability_functions
+                )
+            ):
+                return node.func.id
+        return None
 
     def _eval_call(self, call: ast.Call, env: _CapabilityEnv) -> tuple[str | None, tuple | None]:
         kind, name = self._resolve_call(call.func, env)
@@ -5124,7 +5281,11 @@ class _CapabilityScanner:
     ) -> None:
         if isinstance(target, ast.Name):
             name = target.id
-            if name in self.critical or name in _CAPABILITY_CRITICAL_NAMES:
+            if (
+                name in self.critical
+                or name in _CAPABILITY_CRITICAL_NAMES
+                or name in self.protected_functions
+            ):
                 self._violation(
                     node, 0,
                     f"protected/capability name {name!r} is rebound; the proof "
@@ -5390,6 +5551,22 @@ class _CapabilityScanner:
                 function, 0,
                 f"inline class defines capability/descriptor dunder {function.name!r}",
             )
+        if function.name in self.protected_functions:
+            top_defs = self.top_functions.get(function.name, [])
+            if function in top_defs:
+                if len(top_defs) > 1:
+                    self._violation(
+                        function, 0,
+                        f"protected/capability function name {function.name!r} is "
+                        f"defined {len(top_defs)} times; the module prototype is "
+                        "ambiguous",
+                    )
+            elif top_defs and not in_class:
+                self._violation(
+                    function, 0,
+                    f"protected/capability function name {function.name!r} is "
+                    "redefined inside a nested scope",
+                )
         for decorator in function.decorator_list:
             taint, _ = self._taint(decorator, env)
             if taint is not None and not _is_unresolved_taint(taint):

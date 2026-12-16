@@ -2935,6 +2935,26 @@ def test_task248_full_tree_audit_rejects_detached_dispatch_and_aliases(
     assert line == first_line + offset, (base, name, line, first_line + offset, detail)
     for marker in markers:
         assert marker in detail, (base, name, marker, detail)
+    # task-253: the old wrong-name call above cannot be the only fallback.
+    # The whole-tree default and a caller-supplied critical set must see the
+    # same detached dispatch/alias without relying on the builder name.
+    literal = literal_module()
+    for label, fallback in (
+        ("default_none", literal._capability_audit_problem(tree)),
+        (
+            "wrong_name_other_critical",
+            literal._capability_audit_problem(
+                tree, "detail_sql", critical_functions={"build_update_sql"},
+            ),
+        ),
+    ):
+        assert fallback is not None, (base, name, label)
+        fallback_line, fallback_detail = fallback
+        assert fallback_line == first_line + offset, (
+            base, name, label, fallback_line, first_line + offset, fallback_detail,
+        )
+        for marker in markers:
+            assert marker in fallback_detail, (base, name, label, marker, fallback_detail)
 
 
 @pytest.mark.parametrize("base", [REPAIR, FETCH, HISTORY], ids=["repair", "fetch", "history"])
@@ -3031,3 +3051,369 @@ def test_task248_api_and_caller_contract_preserved() -> None:
     assert literal._capability_audit_problem(
         tree, "build_update_sql", critical_functions={"build_update_sql"},
     ) is None
+
+
+# ---------------------------------------------------------------------------
+# 13. task-253: whole-tree default/wrong-name audits protect module prototypes.
+# ---------------------------------------------------------------------------
+
+_TASK253_BASES = (
+    (REPAIR, "build_update_sql", 'lambda codes: "DELETE FROM balance_sheet"'),
+    (FETCH, "build_write_sql", 'lambda only_missing: "DELETE FROM balance_sheet"'),
+    (HISTORY, "update_sql", 'lambda codes: "DELETE FROM balance_sheet"'),
+)
+_TASK253_NEUTRAL_SOURCE = (
+    "def normalize_codes(codes):\n"
+    "    return sorted(set(str(code).strip().zfill(6) for code in codes))\n\n"
+    "def neutral_builder(codes):\n"
+    "    in_list = \", \".join(f\"'{code}'\" for code in codes)\n"
+    "    return (\n"
+    "        \"UPDATE balance_sheet SET contract_liabilities = NULL \"\n"
+    "        f\"WHERE stock_code IN ({in_list})\"\n"
+    "    )\n\n"
+    "def metadata_helper(name):\n"
+    "    return {\"script\": name}\n\n"
+    "LABEL = metadata_helper(\"ok\")\n"
+)
+
+
+def _task253_source(filename: str) -> str:
+    return (SCRIPTS / filename).read_text(encoding="utf-8")
+
+
+def _task253_insert(
+    source: str, snippet: str, builder: str, position: str,
+) -> tuple[ast.Module, int]:
+    if position == "before_builder":
+        marker = "def " + builder + "("
+        index = source.index(marker)
+        attack_line = source[:index].count("\n") + 1
+        text = source[:index] + snippet + "\n" + source[index:]
+        return _source_tree(text), attack_line
+    tree, first_line = _append_to(source, snippet)
+    return tree, first_line
+
+
+def _task253_fallback_audits(
+    tree: ast.Module, builder: str,
+) -> tuple[tuple[str, tuple[int, str] | None], ...]:
+    literal = literal_module()
+    return (
+        ("default_none", literal._capability_audit_problem(tree)),
+        (
+            "none_empty_critical",
+            literal._capability_audit_problem(tree, None, critical_functions=frozenset()),
+        ),
+        ("wrong_update_name", literal._capability_audit_problem(tree, "build_update_sql")),
+        (
+            "wrong_update_other_critical",
+            literal._capability_audit_problem(
+                tree, "build_update_sql", critical_functions={"detail_sql"},
+            ),
+        ),
+        (
+            "wrong_detail_other_critical",
+            literal._capability_audit_problem(
+                tree, "detail_sql", critical_functions={"build_update_sql"},
+            ),
+        ),
+        ("real_builder", literal._capability_audit_problem(tree, builder)),
+    )
+
+
+def _task253_attack(builder: str, lambda_sql: str, attack: str) -> tuple[str, str]:
+    if attack == "lambda_replace":
+        return f"{builder} = {lambda_sql}", "rebound"
+    if attack == "alias_rebind":
+        return (
+            f"_builder_alias = {builder}\n{builder} = _builder_alias",
+            "capability value",
+        )
+    if attack == "pure_alias":
+        return f"_builder_alias = {builder}", "capability value"
+    raise AssertionError(attack)
+
+
+@pytest.mark.parametrize(
+    ("base", "builder", "lambda_sql"), _TASK253_BASES,
+    ids=["repair", "fetch", "history"],
+)
+@pytest.mark.parametrize("attack", ["lambda_replace", "alias_rebind", "pure_alias"])
+@pytest.mark.parametrize("position", ["before_builder", "append"])
+def test_task253_default_and_wrong_name_audit_reject_builder_rebinding(
+    base: str, builder: str, lambda_sql: str, attack: str, position: str,
+) -> None:
+    source = _task253_source(base)
+    snippet, marker = _task253_attack(builder, lambda_sql, attack)
+    tree, attack_line = _task253_insert(source, snippet, builder, position)
+    for label, audit in _task253_fallback_audits(tree, builder):
+        assert audit is not None, (base, attack, position, label)
+        line, detail = audit
+        assert line == attack_line, (base, attack, position, label, line, attack_line, detail)
+        assert builder in detail, (base, attack, position, label, detail)
+        assert marker in detail, (base, attack, position, label, marker, detail)
+
+
+@pytest.mark.parametrize(
+    ("base", "builder", "lambda_sql"), _TASK253_BASES,
+    ids=["repair", "fetch", "history"],
+)
+@pytest.mark.parametrize("attack", ["lambda_replace", "alias_rebind", "lambda_wrapper"])
+@pytest.mark.parametrize("position", ["before_builder", "append"])
+def test_task253_real_builder_public_apis_and_lambda_wrappers_reject_rebinding(
+    base: str, builder: str, lambda_sql: str, attack: str, position: str,
+) -> None:
+    source = _task253_source(base)
+    if attack == "lambda_wrapper":
+        snippet = f"_builder_wrapper = lambda *args: {builder}(*args)"
+    else:
+        snippet, _marker = _task253_attack(builder, lambda_sql, attack)
+    tree, attack_line = _task253_insert(source, snippet, builder, position)
+    audit = literal_module()._capability_audit_problem(tree)
+    assert audit is not None, (base, attack, position)
+    assert audit[0] == attack_line, (base, attack, position, attack_line, audit)
+    if base == REPAIR:
+        proof = prove_stock_code_in_list(tree, builder)
+        assert isinstance(proof, Unsupported), (attack, position, proof)
+        assert isinstance(evaluate_literal_sql(tree, builder, {}), Unsupported)
+    elif base == FETCH:
+        bindings = {"only_missing": SymbolicBoolean("task253.only_missing")}
+        assert isinstance(evaluate_literal_sql(tree, builder, bindings), Unsupported)
+        if attack != "lambda_wrapper":
+            call = _calls_to(tree, builder)[0]
+            result = evaluate_call_site_sql(tree, call, _owner_of(tree, call), bindings)
+            assert isinstance(result, Unsupported), (attack, position, result)
+    else:
+        assert isinstance(prove_stock_code_in_list(tree, builder), Unsupported)
+        assert isinstance(evaluate_literal_sql(tree, builder, {}), Unsupported)
+
+
+@pytest.mark.parametrize(
+    ("base", "builder"), [(REPAIR, "build_update_sql"), (FETCH, "build_write_sql"), (HISTORY, "update_sql")],
+    ids=["repair", "fetch", "history"],
+)
+@pytest.mark.parametrize("position", ["before_builder", "append"])
+def test_task253_duplicate_module_function_definition_is_ambiguous(
+    base: str, builder: str, position: str,
+) -> None:
+    source = _task253_source(base)
+    snippet = f"def {builder}(*args, **kwargs):\n    return \"DELETE FROM balance_sheet\""
+    tree, attack_line = _task253_insert(source, snippet, builder, position)
+    original_line = _line_of(source, "def " + builder + "(")
+    expected_line = attack_line if position == "before_builder" else original_line
+    for label, audit in _task253_fallback_audits(tree, builder):
+        assert audit is not None, (base, position, label)
+        line, detail = audit
+        assert line == expected_line, (base, position, label, line, expected_line, detail)
+        assert "defined 2 times" in detail, (base, position, label, detail)
+        assert builder in detail, (base, position, label, detail)
+
+
+@pytest.mark.parametrize(
+    ("base", "builder"), [(REPAIR, "build_update_sql"), (FETCH, "build_write_sql"), (HISTORY, "update_sql")],
+    ids=["repair", "fetch", "history"],
+)
+def test_task253_real_baselines_stay_clean_under_whole_tree_fallbacks(
+    base: str, builder: str,
+) -> None:
+    tree = _tree(base)
+    for label, audit in _task253_fallback_audits(tree, builder):
+        assert audit is None, (base, label, audit)
+    if base == REPAIR:
+        assert isinstance(prove_stock_code_in_list(tree, builder), StockCodeInListProof)
+    elif base == FETCH:
+        result = evaluate_literal_sql(
+            tree, builder, {"only_missing": SymbolicBoolean("task253.only_missing")},
+        )
+        assert isinstance(result, ProvenSql), result
+    else:
+        strict = prove_stock_code_in_list(tree, builder)
+        assert isinstance(strict, Unsupported), strict
+        assert "IN iterable" in strict.reason, strict.reason
+
+
+_TASK253_LEGAL_SNIPPETS = [
+    (
+        "non_colliding_normalizer",
+        "def _normalize_new(codes):\n"
+        "    out = []\n"
+        "    for raw in codes:\n"
+        "        code = str(raw).strip().zfill(6)\n"
+        "        if not code.isdigit() or len(code) != 6:\n"
+        "            raise ValueError(raw)\n"
+        "        out.append(code)\n"
+        "    return sorted(set(out))\n"
+        "_clean_codes = _normalize_new(data.get(\"codes\"))",
+    ),
+    (
+        "partial_local_helper",
+        "import functools\n"
+        "def _local_strip(value):\n"
+        "    return value.strip()\n"
+        "_bound = functools.partial(_local_strip, \" 601318 \")\n"
+        "_value = _bound()",
+    ),
+    ("path_name_stem", "_script_name = Path(__file__).name\n_script_stem = Path(__file__).stem"),
+    (
+        "plain_strings_and_local_helper",
+        "_label = \"gc\"\n"
+        "_field = \"contract_liabilities\"\n"
+        "_table = \"balance_sheet\"\n"
+        "def _helper(value):\n"
+        "    return value\n"
+        "_result = _helper(data.get(\"codes\"))",
+    ),
+    (
+        "str_and_partial_metadata",
+        "import functools\n"
+        "_v = str(data.get(\"codes\"))\n"
+        "_to_text = functools.partial(str, data)\n"
+        "_t = _to_text()",
+    ),
+]
+
+
+@pytest.mark.parametrize(
+    ("base", "builder", "_lambda_sql"), _TASK253_BASES,
+    ids=["repair", "fetch", "history"],
+)
+@pytest.mark.parametrize(
+    ("name", "snippet"), _TASK253_LEGAL_SNIPPETS, ids=[item[0] for item in _TASK253_LEGAL_SNIPPETS],
+)
+@pytest.mark.parametrize("position", ["before_builder", "append"])
+def test_task253_legal_helpers_and_metadata_stay_clean(
+    base: str, builder: str, _lambda_sql: str, name: str, snippet: str, position: str,
+) -> None:
+    source = _task253_source(base)
+    tree, _line = _task253_insert(source, snippet, builder, position)
+    for label, audit in _task253_fallback_audits(tree, builder):
+        assert audit is None, (base, name, position, label, audit)
+    if base == REPAIR:
+        assert isinstance(prove_stock_code_in_list(tree, builder), StockCodeInListProof)
+    elif base == FETCH:
+        result = evaluate_literal_sql(
+            tree, builder, {"only_missing": SymbolicBoolean("task253.only_missing")},
+        )
+        assert isinstance(result, ProvenSql), (name, position, result)
+
+
+def test_task253_fetch_helper_name_collision_is_a_real_module_rebind() -> None:
+    source = _task253_source(FETCH)
+    snippet = (
+        "def _normalize_new(codes):\n"
+        "    return codes\n"
+        "_clean = _normalize_new(data.get(\"codes\"))\n"
+    )
+    tree, _line = _task253_insert(source, snippet, "build_write_sql", "append")
+    audit = literal_module()._capability_audit_problem(tree)
+    assert audit is not None, "fetch _clean is a top-level helper; assigning it is a rebind"
+    assert "_clean" in audit[1] and "rebound" in audit[1], audit
+    clean_tree, _line = _task253_insert(
+        source, snippet.replace("_clean =", "_clean_codes ="), "build_write_sql", "append",
+    )
+    assert literal_module()._capability_audit_problem(clean_tree) is None
+
+
+def test_task253_neutral_generic_builder_is_protected_without_product_names() -> None:
+    baseline = ast.parse(_TASK253_NEUTRAL_SOURCE)
+    for label, audit in _task253_fallback_audits(baseline, "neutral_builder"):
+        assert audit is None, (label, audit)
+    lambda_sql = 'lambda codes: "DELETE FROM balance_sheet"'
+    for attack in ("lambda_replace", "alias_rebind", "pure_alias"):
+        snippet, marker = _task253_attack("neutral_builder", lambda_sql, attack)
+        for position in ("before_builder", "append"):
+            tree, attack_line = _task253_insert(
+                _TASK253_NEUTRAL_SOURCE, snippet, "neutral_builder", position,
+            )
+            for label, audit in _task253_fallback_audits(tree, "neutral_builder"):
+                assert audit is not None, (attack, position, label)
+                line, detail = audit
+                assert line == attack_line, (
+                    attack, position, label, line, attack_line, detail,
+                )
+                assert "neutral_builder" in detail, (attack, position, label, detail)
+                assert marker in detail, (attack, position, label, marker, detail)
+
+
+def test_task253_neutral_builder_from_sql_constant_is_still_a_capability() -> None:
+    source = (
+        'SQL = "UPDATE balance_sheet SET x = 1 WHERE stock_code IN (1)"\n\n'
+        "def neutral_builder(codes):\n"
+        "    return SQL\n\n"
+        "def metadata_helper(name):\n"
+        "    return {\"script\": name}\n"
+    )
+    baseline = ast.parse(source)
+    assert literal_module()._capability_audit_problem(baseline) is None
+    assert literal_module()._capability_audit_problem(
+        baseline, "detail_sql", critical_functions={"build_update_sql"},
+    ) is None
+    for attack, snippet, marker in (
+        ("lambda_replace", 'neutral_builder = lambda codes: "DELETE FROM balance_sheet"', "rebound"),
+        ("pure_alias", "_alias = neutral_builder", "capability value"),
+    ):
+        tree, attack_line = _task253_insert(source, snippet, "neutral_builder", "append")
+        for label, audit in _task253_fallback_audits(tree, "neutral_builder"):
+            assert audit is not None, (attack, label)
+            assert audit[0] == attack_line, (attack, label, attack_line, audit)
+            assert "neutral_builder" in audit[1] and marker in audit[1], (attack, label, audit)
+
+
+def test_task253_critical_functions_are_additive_not_a_replacement_closure() -> None:
+    literal = literal_module()
+    history = _task253_source(HISTORY)
+    tree, attack_line = _task253_insert(
+        history, 'detail_sql = lambda codes: "DELETE FROM balance_sheet"', "detail_sql", "append",
+    )
+    for label, kwargs in (
+        ("none", {"function_name": None}),
+        ("none_other_critical", {"function_name": None, "critical_functions": {"build_update_sql"}}),
+        ("update_root_other_critical", {"function_name": "update_sql", "critical_functions": {"build_update_sql"}}),
+        ("detail_other_critical", {"function_name": "detail_sql", "critical_functions": {"build_update_sql"}}),
+        ("empty_critical", {"function_name": "update_sql", "critical_functions": frozenset()}),
+    ):
+        audit = literal._capability_audit_problem(tree, **kwargs)
+        assert audit is not None, label
+        assert audit[0] == attack_line, (label, attack_line, audit)
+        assert "detail_sql" in audit[1] and "rebound" in audit[1], (label, audit)
+    fetch = _task253_source(FETCH)
+    other_tree, other_line = _task253_insert(
+        fetch, "select_universe = lambda *args, **kwargs: [(1,)]", "select_universe", "append",
+    )
+    for label, kwargs in (
+        ("none", {"function_name": None}),
+        ("wrong_detail_other_critical", {"function_name": "detail_sql", "critical_functions": {"build_update_sql"}}),
+        ("real_builder_other_critical", {"function_name": "build_write_sql", "critical_functions": {"build_update_sql"}}),
+    ):
+        audit = literal._capability_audit_problem(other_tree, **kwargs)
+        assert audit is not None, label
+        assert audit[0] == other_line, (label, other_line, audit)
+        assert "select_universe" in audit[1] and "rebound" in audit[1], (label, audit)
+
+
+@pytest.mark.parametrize(
+    ("base", "builder", "_lambda_sql"), _TASK253_BASES,
+    ids=["repair", "fetch", "history"],
+)
+@pytest.mark.parametrize(
+    ("name", "snippet"), [
+        (
+            "conn_pointer",
+            "import functools\n"
+            "_run = functools.partial(_conn.execute, \"DELETE FROM balance_sheet\")",
+        ),
+        (
+            "unknown_direct",
+            "_fn = _unknown_helper\n_sql = _fn(codes)",
+        ),
+        ("unknown_literal", "_sql = _unknown_helper(\"SELECT 1\")"),
+    ],
+    ids=["conn_pointer", "unknown_direct", "unknown_literal"],
+)
+def test_task253_pointers_and_unknown_free_names_still_unsupported_under_fallbacks(
+    base: str, builder: str, _lambda_sql: str, name: str, snippet: str,
+) -> None:
+    source = _task253_source(base)
+    tree, _line = _task253_insert(source, snippet, builder, "append")
+    for label, audit in _task253_fallback_audits(tree, builder):
+        assert audit is not None, (base, name, label)
