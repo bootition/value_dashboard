@@ -962,3 +962,13 @@ supersedes: null
 | D-IDENTITY-01 | **裸 `stock_code` 不能标识全部金融资产。** raw 价格中的 000001/000905 最新行与当前股票匹配，不能用行数证明上证/中证指数可用。扩展指数/ETF/港股前采用永久 `instrument_id + instrument_type + exchange`；`reports/209` §11.1 的按裸代码推断基准存在属于范围性更正 | `docs/evidence/evidence-backtest-data-readiness-2026-12-16.json#universe.index_stock_code_identity`；`reports/211` §8 |
 | D-RETURN-01 | **qfq 表不得用于真实下单和 raw-price 市值事实。** 真实库仍有负 qfq 价格；收益从 raw OHLC + 公司行动 + 退市结算构造，滑点/涨跌停/停牌另行建模，不能因为没有独立 hfq 因子列就用负价表顶替 | `docs/evidence/evidence-backtest-data-readiness-2026-12-16.json#price_daily_qfq.quality`；`reports/211` §2.3 |
 | D-INDUSTRY-01 | **行业表是历史原料，不是已完成的动态 PIT 分类。** CSMAR 的 `effective_date` 是报告期，CSRC 口径已停止更新；筛选排名仍使用当前 `stock_meta.csrc_l1/l2`。新版须分离业务生效期、报告观察期与市场可知期，先裁决 2023 后分类体系再接历史行业回测 | `industry_history.py:15-24,236-247`；`engine.py:1295-1328,1361-1370`；`reports/211` §2.4 |
+
+## 64. 2026-12-16 第二轮深挖：原始恢复、字段版本、行业与收益（`reports/212`）
+
+| # | 硬约束/事实 | 依据 |
+|---|---|---|
+| D-ARCHIVE-01 | **主库空 payload 不等于外置原文不存在；hash可重放不等于PIT已证明。** 三表各有一批外部 Parquet 原始字节哈希一致，但每表仍有大量未覆盖hash。恢复检查按source+data_type分批，payload SHA256在库内算，不把BLOB物化进Python。fetch_time只代表系统抓取，决不可当公开时间 | `docs/evidence/evidence-archive-recovery-recheck-2026-12-16.json`；`reports/212` §2–3 |
+| D-WRITING-01 | **财务版本捕获必须含稀疏字段更新与显式置空。** Sina TEMP TABLE合并和监管补采直接UPDATE都真实存在，近期raw_data又可能只是规范化键值。新增版本不能只钩通用upsert或只存整行终值，要存patch、投影、标准化/清洗原因，且覆盖现金流补充域与补采字段 | `update.py:3471-3559`；`supplement.py:2567-2611`；`evidence-backtest-payload-contract-2026-12-16.json`；`reports/212` §3 |
+| D-INDUSTRY-02 | **CSMAR 协会行业分类 Indcd1 不得继续忽略，但也不能直接改名续接证监会。** 原始文件2023后可由Indcd1延伸，且重叠期存在新旧代码多映射；导入须带taxonomy/version、原码原名和映射证据。CNINFO目前一股一条记录，不能当成多版本变更日历 | `FI_T1[DES][dta].txt:5-9`；`docs/evidence/evidence-industry-taxonomy-2026-12-16.json`、`evidence-csrc-date-observations-2026-12-16.json` |
+| D-ACTION-01 | **总回报不能只读dividends。** 该表rights_issue全空，xdxr却有非零配股比例/配股价；现金单位又有每股与每十股匹配，送转大多数对账但并非全闭合。回测事件须存source_unit/raw/normalized与来源、日期、事件状态，不得全列盲乘一个固定系数 | `docs/evidence/evidence-corporate-action-readiness-2026-12-16.json`；`reports/212` §7 |
+| D-RATE-01 | **AA曲线是平均市值法到期收益率，不是指数点位，也不是企业真实借款成本。** 可作行业/组合债务成本代理候选；须source+curve_name+期限白名单，披露3–5年指数与国债期限近似及缺期状态。曲线日期真实名为curve_date。beta短历史或其他利率别名仍不足构造完整逐企业历史WACC | `scripts/fetch_credit_spread_aa.py:1-20,45-85`；`docs/evidence/evidence-wacc-rate-candidates-2026-12-16.json`；`reports/212` §6 |

@@ -1,0 +1,34 @@
+{
+  "generated_at": "2026-12-16T23:13:08.667579+08:00",
+  "generator": ".planning/2026-12-16-backtest-deep-dive/probe_csrc_observations.py",
+  "scope": "Read-only aggregate and bounded samples for CNINFO industry observations; no database writes.",
+  "facts": {
+    "cninfo.observation_counts_by_stock": {
+      "value": {
+        "observations": 1,
+        "stocks": 5437,
+        "with_multiple_dates": 0,
+        "with_multiple_industries": 0
+      },
+      "unit": "aggregate_rows",
+      "query": "WITH per_stock AS ( SELECT stock_code, COUNT(*) AS observations, COUNT(DISTINCT effective_date) AS dates, COUNT(DISTINCT level2) AS industries FROM industry_history WHERE source = 'csrc_cninfo' GROUP BY stock_code ) SELECT observations, COUNT(*) AS stocks, COUNT(*) FILTER (WHERE dates > 1) AS with_multiple_dates, COUNT(*) FILTER (WHERE industries > 1) AS with_multiple_industries FROM per_stock GROUP BY observations ORDER BY observations LIMIT 10",
+      "verified_at": "2026-12-16"
+    },
+    "cninfo.multi_date_samples": {
+      "value": [],
+      "unit": "bounded_samples",
+      "query": "WITH candidates AS ( SELECT stock_code FROM industry_history WHERE source = 'csrc_cninfo' GROUP BY stock_code HAVING COUNT(DISTINCT effective_date) > 1 ORDER BY stock_code LIMIT 3 ) SELECT h.stock_code, m.name, h.effective_date, h.level1, h.level2, h.source, h.fetched_at FROM industry_history h JOIN candidates c USING (stock_code) LEFT JOIN stock_meta m USING (stock_code) ORDER BY h.stock_code, h.effective_date LIMIT 15",
+      "verified_at": "2026-12-16"
+    },
+    "cninfo.vs_csmar_overlap": {
+      "value": {
+        "cninfo_only_stock_count": 5437,
+        "csmar_overlap_stock_count": 5125,
+        "cninfo_without_csmar": 312
+      },
+      "unit": "aggregate_rows",
+      "query": "SELECT COUNT(DISTINCT c.stock_code) AS cninfo_only_stock_count, COUNT(DISTINCT h.stock_code) AS csmar_overlap_stock_count, COUNT(DISTINCT c.stock_code) FILTER (WHERE h.stock_code IS NULL) AS cninfo_without_csmar FROM (SELECT DISTINCT stock_code FROM industry_history WHERE source = 'csrc_cninfo') c LEFT JOIN (SELECT DISTINCT stock_code FROM industry_history WHERE source = 'csmar_indcd') h USING (stock_code)",
+      "verified_at": "2026-12-16"
+    }
+  }
+}

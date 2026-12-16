@@ -1,0 +1,51 @@
+{
+  "generated_at": "2026-12-16T23:24:05.196764+08:00",
+  "generator": ".planning/2026-12-16-backtest-deep-dive/verify_archive_field_versions.py",
+  "scope": "Current source_audit_all joined to fetch_batch and hash-filtered external raw metadata; same-field same-period different-value state search with NULL sentinel. Does not include all older external source_audit_archive details; no claim of original disclosure.",
+  "facts": {
+    "archive_fields.changed_and_archived_states": {
+      "value": [
+        {
+          "data_type": "balance_sheet",
+          "observation_keys": 369168,
+          "all_observed_changed_keys": 0,
+          "archived_changed_keys": 0,
+          "fully_archived_multi_response_keys": 21379,
+          "min_report_date": "2026-03-31",
+          "max_report_date": "2026-06-30"
+        },
+        {
+          "data_type": "cash_flow",
+          "observation_keys": 169187,
+          "all_observed_changed_keys": 0,
+          "archived_changed_keys": 0,
+          "fully_archived_multi_response_keys": 5363,
+          "min_report_date": "2026-03-31",
+          "max_report_date": "2026-06-30"
+        },
+        {
+          "data_type": "income_statement",
+          "observation_keys": 282214,
+          "all_observed_changed_keys": 0,
+          "archived_changed_keys": 0,
+          "fully_archived_multi_response_keys": 10728,
+          "min_report_date": "2026-03-31",
+          "max_report_date": "2026-06-30"
+        }
+      ],
+      "unit": "aggregates_by_statement",
+      "query": "WITH cold_hash AS ( SELECT raw_response_hash FROM read_parquet('D:/vd-cold-archive/partitioned/raw_response_archive_history/year=2026/*.parquet',hive_partitioning=false) ), obs0 AS ( SELECT a.stock_code,a.field_name,a.report_date,a.source,a.value,a.fetch_time, b.data_type,b.raw_response_hash AS response_hash, (c.raw_response_hash IS NOT NULL) AS archived FROM source_audit_all a JOIN fetch_batch b ON a.fetch_batch_id=b.batch_id AND a.raw_response_hash=b.raw_response_hash AND a.source=b.source LEFT JOIN cold_hash c ON b.raw_response_hash=c.raw_response_hash WHERE b.data_type IN ('income_statement','balance_sheet','cash_flow') ), obs AS ( SELECT stock_code,data_type,field_name,report_date,source, COUNT(DISTINCT response_hash) AS response_versions, COUNT(DISTINCT response_hash) FILTER (WHERE archived) AS archived_versions, COUNT(DISTINCT COALESCE(CAST(value AS VARCHAR),'<NULL>')) AS value_states, COUNT(DISTINCT COALESCE(CAST(value AS VARCHAR),'<NULL>')) FILTER (WHERE archived) AS archived_value_states, MIN(fetch_time) AS first_fetch_time,MAX(fetch_time) AS last_fetch_time FROM obs0 GROUP BY stock_code,data_type,field_name,report_date,source ) SELECT data_type,COUNT(*) AS observation_keys, COUNT(*) FILTER (WHERE response_versions>1 AND value_states>1) AS all_observed_changed_keys, COUNT(*) FILTER (WHERE archived_versions>1 AND archived_value_states>1) AS archived_changed_keys, COUNT(*) FILTER (WHERE response_versions>1 AND archived_versions=response_versions) AS fully_archived_multi_response_keys, MIN(report_date) FILTER (WHERE archived_versions>1) AS min_report_date, MAX(report_date) FILTER (WHERE archived_versions>1) AS max_report_date FROM obs GROUP BY data_type ORDER BY data_type",
+      "verified_at": "2026-12-16"
+    },
+    "archive_fields.synthetic_negative_control": {
+      "value": {
+        "states": 2,
+        "archived_states": 2,
+        "observations": 2
+      },
+      "unit": "synthetic_test_not_security",
+      "query": "WITH control AS ( SELECT 'balance_sheet' AS data_type, 'synthetic-not-a-security' AS stock_code, 'synthetic_field' AS field_name, DATE '2024-12-31' AS report_date, 'synthetic_source' AS source, 'old-value' AS value_state, 1 AS archived UNION ALL SELECT 'balance_sheet','synthetic-not-a-security','synthetic_field',DATE '2024-12-31', 'synthetic_source','new-value',1 ) SELECT COUNT(DISTINCT COALESCE(value_state,'<NULL>')) AS states, COUNT(DISTINCT COALESCE(value_state,'<NULL>')) FILTER(WHERE archived=1) AS archived_states, SUM(archived) AS observations FROM control",
+      "verified_at": "2026-12-16"
+    }
+  }
+}

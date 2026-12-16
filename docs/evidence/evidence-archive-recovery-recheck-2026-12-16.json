@@ -1,0 +1,64 @@
+{
+  "generated_at": "2026-12-16T23:21:22.453704+08:00",
+  "generator": ".planning/2026-12-16-backtest-deep-dive/verify_archive_recovery.py",
+  "scope": "Read-only hash-filtered payload verification for three statement types, main vs external archive; no BLOB is returned and no database changes are made.",
+  "parameters": {
+    "duckdb_memory_limit": "3GB",
+    "threads": 2,
+    "preserve_insertion_order": false
+  },
+  "facts": {
+    "archive_recovery.income_statement": {
+      "value": {
+        "data_type": "income_statement",
+        "expected_hashes": 21979,
+        "main_valid": 0,
+        "external_valid": 15177,
+        "mismatches": 0,
+        "unverified_hashes": 6802
+      },
+      "unit": "distinct_response_hashes",
+      "query": "WITH expected AS ( SELECT DISTINCT raw_response_hash FROM fetch_batch WHERE data_type='income_statement' ), main_stats AS ( SELECT COUNT(DISTINCT raw_response_hash) FILTER ( WHERE payload IS NOT NULL AND octet_length(payload)>0 AND sha256(payload)=raw_response_hash) AS valid_hashes, COUNT(DISTINCT raw_response_hash) FILTER ( WHERE payload IS NOT NULL AND octet_length(payload)>0 AND sha256(payload)<>raw_response_hash) AS mismatches FROM raw_response_archive_all WHERE raw_response_hash IN (SELECT raw_response_hash FROM expected) ), external_stats AS ( SELECT COUNT(DISTINCT raw_response_hash) FILTER ( WHERE payload IS NOT NULL AND octet_length(payload)>0 AND sha256(payload)=raw_response_hash) AS valid_hashes, COUNT(DISTINCT raw_response_hash) FILTER ( WHERE payload IS NOT NULL AND octet_length(payload)>0 AND sha256(payload)<>raw_response_hash) AS mismatches FROM read_parquet('D:/vd-cold-archive/partitioned/raw_response_archive_history/year=2026/*.parquet',hive_partitioning=false) WHERE raw_response_hash IN (SELECT raw_response_hash FROM expected) ) SELECT 'income_statement' AS data_type, (SELECT COUNT(*) FROM expected) AS expected_hashes, main_stats.valid_hashes AS main_valid, external_stats.valid_hashes AS external_valid, main_stats.mismatches + external_stats.mismatches AS mismatches, (SELECT COUNT(*) FROM expected) - main_stats.valid_hashes - external_stats.valid_hashes AS unverified_hashes FROM main_stats,external_stats",
+      "verified_at": "2026-12-16"
+    },
+    "archive_recovery.balance_sheet": {
+      "value": {
+        "data_type": "balance_sheet",
+        "expected_hashes": 21977,
+        "main_valid": 0,
+        "external_valid": 15177,
+        "mismatches": 0,
+        "unverified_hashes": 6800
+      },
+      "unit": "distinct_response_hashes",
+      "query": "WITH expected AS ( SELECT DISTINCT raw_response_hash FROM fetch_batch WHERE data_type='balance_sheet' ), main_stats AS ( SELECT COUNT(DISTINCT raw_response_hash) FILTER ( WHERE payload IS NOT NULL AND octet_length(payload)>0 AND sha256(payload)=raw_response_hash) AS valid_hashes, COUNT(DISTINCT raw_response_hash) FILTER ( WHERE payload IS NOT NULL AND octet_length(payload)>0 AND sha256(payload)<>raw_response_hash) AS mismatches FROM raw_response_archive_all WHERE raw_response_hash IN (SELECT raw_response_hash FROM expected) ), external_stats AS ( SELECT COUNT(DISTINCT raw_response_hash) FILTER ( WHERE payload IS NOT NULL AND octet_length(payload)>0 AND sha256(payload)=raw_response_hash) AS valid_hashes, COUNT(DISTINCT raw_response_hash) FILTER ( WHERE payload IS NOT NULL AND octet_length(payload)>0 AND sha256(payload)<>raw_response_hash) AS mismatches FROM read_parquet('D:/vd-cold-archive/partitioned/raw_response_archive_history/year=2026/*.parquet',hive_partitioning=false) WHERE raw_response_hash IN (SELECT raw_response_hash FROM expected) ) SELECT 'balance_sheet' AS data_type, (SELECT COUNT(*) FROM expected) AS expected_hashes, main_stats.valid_hashes AS main_valid, external_stats.valid_hashes AS external_valid, main_stats.mismatches + external_stats.mismatches AS mismatches, (SELECT COUNT(*) FROM expected) - main_stats.valid_hashes - external_stats.valid_hashes AS unverified_hashes FROM main_stats,external_stats",
+      "verified_at": "2026-12-16"
+    },
+    "archive_recovery.cash_flow": {
+      "value": {
+        "data_type": "cash_flow",
+        "expected_hashes": 21975,
+        "main_valid": 0,
+        "external_valid": 15176,
+        "mismatches": 0,
+        "unverified_hashes": 6799
+      },
+      "unit": "distinct_response_hashes",
+      "query": "WITH expected AS ( SELECT DISTINCT raw_response_hash FROM fetch_batch WHERE data_type='cash_flow' ), main_stats AS ( SELECT COUNT(DISTINCT raw_response_hash) FILTER ( WHERE payload IS NOT NULL AND octet_length(payload)>0 AND sha256(payload)=raw_response_hash) AS valid_hashes, COUNT(DISTINCT raw_response_hash) FILTER ( WHERE payload IS NOT NULL AND octet_length(payload)>0 AND sha256(payload)<>raw_response_hash) AS mismatches FROM raw_response_archive_all WHERE raw_response_hash IN (SELECT raw_response_hash FROM expected) ), external_stats AS ( SELECT COUNT(DISTINCT raw_response_hash) FILTER ( WHERE payload IS NOT NULL AND octet_length(payload)>0 AND sha256(payload)=raw_response_hash) AS valid_hashes, COUNT(DISTINCT raw_response_hash) FILTER ( WHERE payload IS NOT NULL AND octet_length(payload)>0 AND sha256(payload)<>raw_response_hash) AS mismatches FROM read_parquet('D:/vd-cold-archive/partitioned/raw_response_archive_history/year=2026/*.parquet',hive_partitioning=false) WHERE raw_response_hash IN (SELECT raw_response_hash FROM expected) ) SELECT 'cash_flow' AS data_type, (SELECT COUNT(*) FROM expected) AS expected_hashes, main_stats.valid_hashes AS main_valid, external_stats.valid_hashes AS external_valid, main_stats.mismatches + external_stats.mismatches AS mismatches, (SELECT COUNT(*) FROM expected) - main_stats.valid_hashes - external_stats.valid_hashes AS unverified_hashes FROM main_stats,external_stats",
+      "verified_at": "2026-12-16"
+    },
+    "archive_recovery.single_response_proof": {
+      "value": {
+        "raw_response_hash": "8fe09612d60165944b625f1811c8ca0783491570cc2604557806f1a8e0299e10",
+        "source": "sina",
+        "fetch_time": "2026-08-31 14:52:08.003276",
+        "payload_bytes": 1903965,
+        "hash_matches": true,
+        "payload_prefix": "{\\x22result\\x22:{\\x22status\\x22:{\\x22code\\x22:0},\\x22data\\x22:{\\x22report_count\\x22:\\x2256\\x22,\\x22report_date\\x22:[{\\x2"
+      },
+      "unit": "one_bounded_response",
+      "query": "SELECT raw_response_hash,source,fetch_time, octet_length(payload) AS payload_bytes, sha256(payload)=raw_response_hash AS hash_matches, substr(CAST(payload AS VARCHAR),1,120) AS payload_prefix FROM read_parquet('D:/vd-cold-archive/partitioned/raw_response_archive_history/year=2026/*.parquet',hive_partitioning=false) WHERE raw_response_hash='8fe09612d60165944b625f1811c8ca0783491570cc2604557806f1a8e0299e10' LIMIT 1",
+      "verified_at": "2026-12-16"
+    }
+  }
+}

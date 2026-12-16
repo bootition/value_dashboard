@@ -1,0 +1,140 @@
+{
+  "generated_at": "2026-12-16T23:11:27.331788+08:00",
+  "generator": ".planning/2026-12-16-backtest-deep-dive/probe_payload_contract.py",
+  "scope": "Read-only JSON field projection and grouped payload coverage for financial statement inputs; no writes.",
+  "facts": {
+    "income.payload_dates_sample": {
+      "value": [
+        {
+          "stock_code": "600519",
+          "report_date": "2026-09-30",
+          "notice_date": null,
+          "source_report_date": null,
+          "update_date": null,
+          "currency": null,
+          "payload_keys": [
+            "stock_code",
+            "report_date",
+            "total_operating_revenue",
+            "revenue",
+            "interest_income",
+            "total_operating_cost",
+            "cost_of_revenue",
+            "taxes_and_surcharges",
+            "rd_expenses",
+            "selling_expenses",
+            "administrative_expenses",
+            "financial_expenses",
+            "interest_expense",
+            "investment_income",
+            "credit_impairment_loss",
+            "operating_profit",
+            "non_operating_income",
+            "non_operating_expenses",
+            "total_profit",
+            "income_tax",
+            "net_profit",
+            "parent_net_profit",
+            "minority_shareholder_profit",
+            "basic_eps",
+            "diluted_eps"
+          ]
+        },
+        {
+          "stock_code": "600519",
+          "report_date": "2026-06-30",
+          "notice_date": null,
+          "source_report_date": null,
+          "update_date": null,
+          "currency": null,
+          "payload_keys": [
+            "stock_code",
+            "report_date",
+            "total_operating_revenue",
+            "revenue",
+            "interest_income",
+            "total_operating_cost",
+            "cost_of_revenue",
+            "taxes_and_surcharges",
+            "rd_expenses",
+            "selling_expenses",
+            "administrative_expenses",
+            "financial_expenses",
+            "interest_expense",
+            "investment_income",
+            "credit_impairment_loss",
+            "operating_profit",
+            "non_operating_income",
+            "non_operating_expenses",
+            "total_profit",
+            "income_tax",
+            "net_profit",
+            "parent_net_profit",
+            "minority_shareholder_profit",
+            "basic_eps",
+            "diluted_eps"
+          ]
+        }
+      ],
+      "unit": "bounded_sample",
+      "query": "SELECT stock_code, report_date, raw_data->>'NOTICE_DATE' AS notice_date, raw_data->>'REPORT_DATE' AS source_report_date, raw_data->>'UPDATE_DATE' AS update_date, raw_data->>'CURRENCY' AS currency, json_keys(raw_data) AS payload_keys FROM income_statement WHERE stock_code = '600519' ORDER BY report_date DESC LIMIT 2",
+      "verified_at": "2026-12-16"
+    },
+    "balance.payload_dates_sample": {
+      "value": [
+        {
+          "stock_code": "600519",
+          "report_date": "2026-09-30",
+          "notice_date": null,
+          "source_report_date": null,
+          "update_date": null
+        },
+        {
+          "stock_code": "600519",
+          "report_date": "2026-06-30",
+          "notice_date": null,
+          "source_report_date": null,
+          "update_date": null
+        }
+      ],
+      "unit": "bounded_sample",
+      "query": "SELECT stock_code, report_date, raw_data->>'NOTICE_DATE' AS notice_date, raw_data->>'REPORT_DATE' AS source_report_date, raw_data->>'UPDATE_DATE' AS update_date FROM balance_sheet WHERE stock_code = '600519' ORDER BY report_date DESC LIMIT 2",
+      "verified_at": "2026-12-16"
+    },
+    "income.payload_notice_coverage": {
+      "value": [
+        {
+          "report_date": "2025-12-31",
+          "rows": 5669,
+          "rows_with_payload": 5414,
+          "rows_with_notice": 5,
+          "rows_with_source_period": 5
+        },
+        {
+          "report_date": "2026-03-31",
+          "rows": 5665,
+          "rows_with_payload": 5562,
+          "rows_with_notice": 0,
+          "rows_with_source_period": 0
+        },
+        {
+          "report_date": "2026-06-30",
+          "rows": 5588,
+          "rows_with_payload": 5587,
+          "rows_with_notice": 0,
+          "rows_with_source_period": 0
+        },
+        {
+          "report_date": "2026-09-30",
+          "rows": 5580,
+          "rows_with_payload": 5580,
+          "rows_with_notice": 0,
+          "rows_with_source_period": 0
+        }
+      ],
+      "unit": "aggregate_rows",
+      "query": "SELECT report_date, COUNT(*) AS rows, COUNT(*) FILTER (WHERE raw_data IS NOT NULL AND raw_data <> '{}') AS rows_with_payload, COUNT(*) FILTER (WHERE NULLIF(raw_data->>'NOTICE_DATE', '') IS NOT NULL) AS rows_with_notice, COUNT(*) FILTER (WHERE NULLIF(raw_data->>'REPORT_DATE', '') IS NOT NULL) AS rows_with_source_period FROM income_statement WHERE report_date >= DATE '2025-12-31' GROUP BY report_date ORDER BY report_date LIMIT 10",
+      "verified_at": "2026-12-16"
+    }
+  }
+}

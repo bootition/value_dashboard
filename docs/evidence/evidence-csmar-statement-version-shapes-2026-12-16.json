@@ -1,0 +1,177 @@
+{
+  "generated_at": "2026-12-16T23:23:01.839234+08:00",
+  "generator": ".planning/2026-12-16-backtest-deep-dive/probe_csmar_statement_shapes.py",
+  "scope": "Full CSMAR balance and direct cash-flow metadata group checks; bounded samples only, no database access or writes. It tests duplicates/multi-declaration metadata, not completeness of older values.",
+  "facts": {
+    "csmar.balance_sheet.version_shape": {
+      "value": {
+        "source_rows": 356728,
+        "consolidated_rows": 356728,
+        "stock_periods": 356728,
+        "duplicate_stock_periods": 0,
+        "stock_periods_with_multiple_values": 0,
+        "corrected_rows": 36202,
+        "rows_with_multiple_declarations": 2189,
+        "multi_declaration_stock_periods": 2189,
+        "first_period": "1990-12-31",
+        "last_period": "2025-03-31",
+        "value_column": "A001000000"
+      },
+      "unit": "source_aggregate",
+      "query": "pandas.read_stata(资产负债表\\FS_Combas.dta, columns=[Stkcd,Accper,Typrep,IfCorrect,DeclareDate,A001000000]); filter Typrep=A; group by Stkcd,Accper; count source rows and numeric states; parse_declare_dates for multi-declaration dates",
+      "verified_at": "2026-12-16"
+    },
+    "csmar.balance_sheet.multi_declaration_sample": {
+      "value": [
+        {
+          "Stkcd": "000429",
+          "Accper": "2024-12-31",
+          "Typrep": "A",
+          "IfCorrect": 1.0,
+          "DeclareDate": "2025-03-04,2024-10-25",
+          "A001000000": 22441664114.93,
+          "declaration_dates": [
+            "2024-10-25",
+            "2025-03-04"
+          ]
+        },
+        {
+          "Stkcd": "600211",
+          "Accper": "2024-12-31",
+          "Typrep": "A",
+          "IfCorrect": 1.0,
+          "DeclareDate": "2025-03-15,2024-03-27",
+          "A001000000": 4747338341.13,
+          "declaration_dates": [
+            "2024-03-27",
+            "2025-03-15"
+          ]
+        },
+        {
+          "Stkcd": "603398",
+          "Accper": "2024-09-30",
+          "Typrep": "A",
+          "IfCorrect": 1.0,
+          "DeclareDate": "2025-04-30,2025-03-01",
+          "A001000000": 4837811287.01,
+          "declaration_dates": [
+            "2025-03-01",
+            "2025-04-30"
+          ]
+        },
+        {
+          "Stkcd": "603398",
+          "Accper": "2024-06-30",
+          "Typrep": "A",
+          "IfCorrect": 1.0,
+          "DeclareDate": "2025-04-30,2025-03-01",
+          "A001000000": 5082644011.67,
+          "declaration_dates": [
+            "2025-03-01",
+            "2025-04-30"
+          ]
+        },
+        {
+          "Stkcd": "300437",
+          "Accper": "2024-03-31",
+          "Typrep": "A",
+          "IfCorrect": 1.0,
+          "DeclareDate": "2025-02-28,2024-08-28",
+          "A001000000": 2710043990.04,
+          "declaration_dates": [
+            "2024-08-28",
+            "2025-02-28"
+          ]
+        }
+      ],
+      "unit": "up_to_5_samples",
+      "query": "Rows with two or more parsed DeclareDate values, ordered by Accper desc, Stkcd; LIMIT five.",
+      "verified_at": "2026-12-16"
+    },
+    "csmar.cash_flow.version_shape": {
+      "value": {
+        "source_rows": 339165,
+        "consolidated_rows": 339165,
+        "stock_periods": 339165,
+        "duplicate_stock_periods": 0,
+        "stock_periods_with_multiple_values": 0,
+        "corrected_rows": 3228,
+        "rows_with_multiple_declarations": 135,
+        "multi_declaration_stock_periods": 135,
+        "first_period": "1997-06-30",
+        "last_period": "2025-03-31",
+        "value_column": "C001000000"
+      },
+      "unit": "source_aggregate",
+      "query": "pandas.read_stata(现金流量表(直接法)\\FS_Comscfd.dta, columns=[Stkcd,Accper,Typrep,IfCorrect,DeclareDate,C001000000]); filter Typrep=A; group by Stkcd,Accper; count source rows and numeric states; parse_declare_dates for multi-declaration dates",
+      "verified_at": "2026-12-16"
+    },
+    "csmar.cash_flow.multi_declaration_sample": {
+      "value": [
+        {
+          "Stkcd": "300730",
+          "Accper": "2023-06-30",
+          "Typrep": "A",
+          "IfCorrect": 1.0,
+          "DeclareDate": "2025-04-25,2024-04-27",
+          "C001000000": -191659604.16,
+          "declaration_dates": [
+            "2024-04-27",
+            "2025-04-25"
+          ]
+        },
+        {
+          "Stkcd": "002528",
+          "Accper": "2023-01-01",
+          "Typrep": "A",
+          "IfCorrect": 1.0,
+          "DeclareDate": "2024-12-31,2024-04-30",
+          "C001000000": -84973972.82,
+          "declaration_dates": [
+            "2024-04-30",
+            "2024-12-31"
+          ]
+        },
+        {
+          "Stkcd": "002528",
+          "Accper": "2022-12-31",
+          "Typrep": "A",
+          "IfCorrect": 1.0,
+          "DeclareDate": "2024-12-31,2024-04-30",
+          "C001000000": -84973972.82,
+          "declaration_dates": [
+            "2024-04-30",
+            "2024-12-31"
+          ]
+        },
+        {
+          "Stkcd": "002808",
+          "Accper": "2022-12-31",
+          "Typrep": "A",
+          "IfCorrect": 1.0,
+          "DeclareDate": "2024-09-03,2024-04-27",
+          "C001000000": -34566434.16,
+          "declaration_dates": [
+            "2024-04-27",
+            "2024-09-03"
+          ]
+        },
+        {
+          "Stkcd": "301216",
+          "Accper": "2022-12-31",
+          "Typrep": "A",
+          "IfCorrect": 1.0,
+          "DeclareDate": "2023-09-15,2023-04-22",
+          "C001000000": 846911264.29,
+          "declaration_dates": [
+            "2023-04-22",
+            "2023-09-15"
+          ]
+        }
+      ],
+      "unit": "up_to_5_samples",
+      "query": "Rows with two or more parsed DeclareDate values, ordered by Accper desc, Stkcd; LIMIT five.",
+      "verified_at": "2026-12-16"
+    }
+  }
+}

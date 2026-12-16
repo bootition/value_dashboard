@@ -1,0 +1,667 @@
+{
+  "generated_at": "2026-12-16T23:11:31.598900+08:00",
+  "generator": ".planning/2026-12-16-backtest-deep-dive/probe_industry_taxonomy.py",
+  "scope": "Read-only aggregation of CSMAR FI_T1 industry fields; yearly group counts, code mapping cardinalities, at most ten mismatched pairs and ten latest association samples.",
+  "source_file": "D:\\Mr.Q\\掌控经济\\value-dashboard\\额外资料\\C17 a股上市公司财务数据合集（90-25年）\\原始数据（dta格式）\\偿债能力\\FI_T1.dta",
+  "facts": {
+    "industry_taxonomy.year_coverage": {
+      "value": [
+        {
+          "year": "1990",
+          "source_rows": 11,
+          "distinct_stocks": 11,
+          "with_csrc": 11,
+          "with_association": 11,
+          "with_both_codes": 11,
+          "same_code": 9,
+          "different_code": 2
+        },
+        {
+          "year": "1991",
+          "source_rows": 17,
+          "distinct_stocks": 17,
+          "with_csrc": 17,
+          "with_association": 17,
+          "with_both_codes": 17,
+          "same_code": 12,
+          "different_code": 5
+        },
+        {
+          "year": "1992",
+          "source_rows": 78,
+          "distinct_stocks": 78,
+          "with_csrc": 78,
+          "with_association": 78,
+          "with_both_codes": 78,
+          "same_code": 63,
+          "different_code": 15
+        },
+        {
+          "year": "1993",
+          "source_rows": 232,
+          "distinct_stocks": 230,
+          "with_csrc": 232,
+          "with_association": 232,
+          "with_both_codes": 232,
+          "same_code": 203,
+          "different_code": 29
+        },
+        {
+          "year": "1994",
+          "source_rows": 365,
+          "distinct_stocks": 361,
+          "with_csrc": 365,
+          "with_association": 365,
+          "with_both_codes": 365,
+          "same_code": 322,
+          "different_code": 43
+        },
+        {
+          "year": "1995",
+          "source_rows": 755,
+          "distinct_stocks": 389,
+          "with_csrc": 755,
+          "with_association": 755,
+          "with_both_codes": 755,
+          "same_code": 664,
+          "different_code": 91
+        },
+        {
+          "year": "1996",
+          "source_rows": 1120,
+          "distinct_stocks": 608,
+          "with_csrc": 1120,
+          "with_association": 1120,
+          "with_both_codes": 1120,
+          "same_code": 997,
+          "different_code": 123
+        },
+        {
+          "year": "1997",
+          "source_rows": 1594,
+          "distinct_stocks": 828,
+          "with_csrc": 1594,
+          "with_association": 1594,
+          "with_both_codes": 1594,
+          "same_code": 1450,
+          "different_code": 144
+        },
+        {
+          "year": "1998",
+          "source_rows": 1803,
+          "distinct_stocks": 943,
+          "with_csrc": 1803,
+          "with_association": 1803,
+          "with_both_codes": 1803,
+          "same_code": 1648,
+          "different_code": 155
+        },
+        {
+          "year": "1999",
+          "source_rows": 2105,
+          "distinct_stocks": 1113,
+          "with_csrc": 2105,
+          "with_association": 2105,
+          "with_both_codes": 2105,
+          "same_code": 1939,
+          "different_code": 166
+        },
+        {
+          "year": "2000",
+          "source_rows": 2455,
+          "distinct_stocks": 1332,
+          "with_csrc": 2455,
+          "with_association": 2455,
+          "with_both_codes": 2455,
+          "same_code": 2282,
+          "different_code": 173
+        },
+        {
+          "year": "2001",
+          "source_rows": 2726,
+          "distinct_stocks": 1492,
+          "with_csrc": 2726,
+          "with_association": 2726,
+          "with_both_codes": 2726,
+          "same_code": 2553,
+          "different_code": 173
+        },
+        {
+          "year": "2002",
+          "source_rows": 5363,
+          "distinct_stocks": 1505,
+          "with_csrc": 5363,
+          "with_association": 5363,
+          "with_both_codes": 5363,
+          "same_code": 5027,
+          "different_code": 336
+        },
+        {
+          "year": "2003",
+          "source_rows": 5626,
+          "distinct_stocks": 1584,
+          "with_csrc": 5626,
+          "with_association": 5626,
+          "with_both_codes": 5626,
+          "same_code": 5294,
+          "different_code": 332
+        },
+        {
+          "year": "2004",
+          "source_rows": 5975,
+          "distinct_stocks": 1701,
+          "with_csrc": 5975,
+          "with_association": 5975,
+          "with_both_codes": 5975,
+          "same_code": 5649,
+          "different_code": 326
+        },
+        {
+          "year": "2005",
+          "source_rows": 6087,
+          "distinct_stocks": 1743,
+          "with_csrc": 6087,
+          "with_association": 6087,
+          "with_both_codes": 6087,
+          "same_code": 5772,
+          "different_code": 315
+        },
+        {
+          "year": "2006",
+          "source_rows": 6362,
+          "distinct_stocks": 1881,
+          "with_csrc": 6362,
+          "with_association": 6362,
+          "with_both_codes": 6362,
+          "same_code": 6046,
+          "different_code": 316
+        },
+        {
+          "year": "2007",
+          "source_rows": 7102,
+          "distinct_stocks": 2239,
+          "with_csrc": 7102,
+          "with_association": 7102,
+          "with_both_codes": 7102,
+          "same_code": 6763,
+          "different_code": 339
+        },
+        {
+          "year": "2008",
+          "source_rows": 7602,
+          "distinct_stocks": 2474,
+          "with_csrc": 7602,
+          "with_association": 7602,
+          "with_both_codes": 7602,
+          "same_code": 7256,
+          "different_code": 346
+        },
+        {
+          "year": "2009",
+          "source_rows": 8024,
+          "distinct_stocks": 2601,
+          "with_csrc": 8024,
+          "with_association": 8024,
+          "with_both_codes": 8024,
+          "same_code": 7669,
+          "different_code": 355
+        },
+        {
+          "year": "2010",
+          "source_rows": 9037,
+          "distinct_stocks": 2640,
+          "with_csrc": 9037,
+          "with_association": 9037,
+          "with_both_codes": 9037,
+          "same_code": 8690,
+          "different_code": 347
+        },
+        {
+          "year": "2011",
+          "source_rows": 9987,
+          "distinct_stocks": 2769,
+          "with_csrc": 9987,
+          "with_association": 9987,
+          "with_both_codes": 9987,
+          "same_code": 9650,
+          "different_code": 337
+        },
+        {
+          "year": "2012",
+          "source_rows": 10652,
+          "distinct_stocks": 2952,
+          "with_csrc": 10652,
+          "with_association": 10652,
+          "with_both_codes": 10652,
+          "same_code": 10322,
+          "different_code": 330
+        },
+        {
+          "year": "2013",
+          "source_rows": 11056,
+          "distinct_stocks": 3264,
+          "with_csrc": 11056,
+          "with_association": 11056,
+          "with_both_codes": 11056,
+          "same_code": 10842,
+          "different_code": 214
+        },
+        {
+          "year": "2014",
+          "source_rows": 11802,
+          "distinct_stocks": 3679,
+          "with_csrc": 11802,
+          "with_association": 11802,
+          "with_both_codes": 11802,
+          "same_code": 11568,
+          "different_code": 234
+        },
+        {
+          "year": "2015",
+          "source_rows": 12660,
+          "distinct_stocks": 3884,
+          "with_csrc": 12660,
+          "with_association": 12660,
+          "with_both_codes": 12660,
+          "same_code": 12381,
+          "different_code": 279
+        },
+        {
+          "year": "2016",
+          "source_rows": 13729,
+          "distinct_stocks": 4144,
+          "with_csrc": 13729,
+          "with_association": 13729,
+          "with_both_codes": 13729,
+          "same_code": 13408,
+          "different_code": 321
+        },
+        {
+          "year": "2017",
+          "source_rows": 15444,
+          "distinct_stocks": 4646,
+          "with_csrc": 15444,
+          "with_association": 15444,
+          "with_both_codes": 15444,
+          "same_code": 15070,
+          "different_code": 374
+        },
+        {
+          "year": "2018",
+          "source_rows": 16453,
+          "distinct_stocks": 5097,
+          "with_csrc": 16453,
+          "with_association": 16453,
+          "with_both_codes": 16453,
+          "same_code": 16060,
+          "different_code": 393
+        },
+        {
+          "year": "2019",
+          "source_rows": 17308,
+          "distinct_stocks": 5397,
+          "with_csrc": 17308,
+          "with_association": 17308,
+          "with_both_codes": 17308,
+          "same_code": 16888,
+          "different_code": 420
+        },
+        {
+          "year": "2020",
+          "source_rows": 18634,
+          "distinct_stocks": 5593,
+          "with_csrc": 18633,
+          "with_association": 18633,
+          "with_both_codes": 18633,
+          "same_code": 18217,
+          "different_code": 416
+        },
+        {
+          "year": "2021",
+          "source_rows": 20211,
+          "distinct_stocks": 5665,
+          "with_csrc": 20209,
+          "with_association": 20209,
+          "with_both_codes": 20209,
+          "same_code": 19785,
+          "different_code": 424
+        },
+        {
+          "year": "2022",
+          "source_rows": 21260,
+          "distinct_stocks": 5663,
+          "with_csrc": 21254,
+          "with_association": 21254,
+          "with_both_codes": 21254,
+          "same_code": 20826,
+          "different_code": 428
+        },
+        {
+          "year": "2023",
+          "source_rows": 21876,
+          "distinct_stocks": 5611,
+          "with_csrc": 5409,
+          "with_association": 21870,
+          "with_both_codes": 5409,
+          "same_code": 5301,
+          "different_code": 108
+        },
+        {
+          "year": "2024",
+          "source_rows": 21949,
+          "distinct_stocks": 5560,
+          "with_csrc": 0,
+          "with_association": 21944,
+          "with_both_codes": 0,
+          "same_code": 0,
+          "different_code": 0
+        },
+        {
+          "year": "2025",
+          "source_rows": 5499,
+          "distinct_stocks": 5499,
+          "with_csrc": 0,
+          "with_association": 5496,
+          "with_both_codes": 0,
+          "same_code": 0,
+          "different_code": 0
+        }
+      ],
+      "unit": "yearly_aggregates",
+      "query": "pandas.read_stata(FI_T1.dta, columns=[Stkcd,Accper,Typrep,Source,Indcd,Indnme,Indcd1,Indnme1]); filter Typrep=A; group by year; count rows/stocks/with Indcd/with Indcd1/both/equal/different",
+      "verified_at": "2026-12-16"
+    },
+    "industry_taxonomy.mapping_cardinality": {
+      "value": {
+        "consolidated_source_rows": 302959,
+        "overlap_rows": 259035,
+        "equal_code_rows": 250626,
+        "different_code_rows": 8409,
+        "association_rows": 302936,
+        "association_old_code_families": 85,
+        "association_new_code_families": 85,
+        "new_codes_mapping_to_multiple_old_codes": 3,
+        "old_codes_mapping_to_multiple_new_codes": 3,
+        "mismatched_pair_groups": 13
+      },
+      "unit": "aggregate_counts",
+      "query": "Within nonempty Indcd/Indcd1 observations, group by both codes; count exact matches, mismatches, and mappings with cardinality greater than one in either direction.",
+      "verified_at": "2026-12-16"
+    },
+    "industry_taxonomy.mismatch_pairs_sample": {
+      "value": [
+        {
+          "Indcd": "S90",
+          "Indcd1": "S91",
+          "rows": 4792,
+          "stocks": 120,
+          "first_period": "1990-12-31",
+          "last_period": "2023-03-31",
+          "old_names": [
+            "综合"
+          ],
+          "new_names": [
+            "综合"
+          ]
+        },
+        {
+          "Indcd": "R85",
+          "Indcd1": "R86",
+          "rows": 1126,
+          "stocks": 33,
+          "first_period": "1992-12-31",
+          "last_period": "2023-03-31",
+          "old_names": [
+            "新闻和出版业"
+          ],
+          "new_names": [
+            "新闻和出版业"
+          ]
+        },
+        {
+          "Indcd": "R86",
+          "Indcd1": "R87",
+          "rows": 1077,
+          "stocks": 31,
+          "first_period": "1994-12-31",
+          "last_period": "2023-03-31",
+          "old_names": [
+            "广播、电视、电影和影视录音制作业"
+          ],
+          "new_names": [
+            "广播、电视、电影和录音制作业"
+          ]
+        },
+        {
+          "Indcd": "Q83",
+          "Indcd1": "Q84",
+          "rows": 430,
+          "stocks": 19,
+          "first_period": "2006-12-31",
+          "last_period": "2023-03-31",
+          "old_names": [
+            "卫生"
+          ],
+          "new_names": [
+            "卫生"
+          ]
+        },
+        {
+          "Indcd": "R87",
+          "Indcd1": "R88",
+          "rows": 273,
+          "stocks": 10,
+          "first_period": "2012-12-31",
+          "last_period": "2023-03-31",
+          "old_names": [
+            "文化艺术业"
+          ],
+          "new_names": [
+            "文化艺术业"
+          ]
+        },
+        {
+          "Indcd": "O81",
+          "Indcd1": "O82",
+          "rows": 225,
+          "stocks": 13,
+          "first_period": "1998-06-30",
+          "last_period": "2012-09-30",
+          "old_names": [
+            "其他服务业"
+          ],
+          "new_names": [
+            "其他服务业"
+          ]
+        },
+        {
+          "Indcd": "P82",
+          "Indcd1": "P83",
+          "rows": 217,
+          "stocks": 12,
+          "first_period": "2012-12-31",
+          "last_period": "2023-03-31",
+          "old_names": [
+            "教育"
+          ],
+          "new_names": [
+            "教育"
+          ]
+        },
+        {
+          "Indcd": "O79",
+          "Indcd1": "O80",
+          "rows": 157,
+          "stocks": 3,
+          "first_period": "1993-12-31",
+          "last_period": "2012-09-30",
+          "old_names": [
+            "居民服务业"
+          ],
+          "new_names": [
+            "居民服务业"
+          ]
+        },
+        {
+          "Indcd": "R88",
+          "Indcd1": "R89",
+          "rows": 35,
+          "stocks": 2,
+          "first_period": "2014-12-31",
+          "last_period": "2023-03-31",
+          "old_names": [
+            "体育"
+          ],
+          "new_names": [
+            "体育"
+          ]
+        },
+        {
+          "Indcd": "C37",
+          "Indcd1": "H61",
+          "rows": 32,
+          "stocks": 1,
+          "first_period": "2015-06-30",
+          "last_period": "2023-03-31",
+          "old_names": [
+            "铁路、船舶、航空航天和其它运输设备制造业"
+          ],
+          "new_names": [
+            "住宿业"
+          ]
+        }
+      ],
+      "unit": "up_to_10_pairs",
+      "query": "For differing Indcd/Indcd1 observations, group code pairs with stock count, period range and distinct names; sort by rows desc; LIMIT 10.",
+      "verified_at": "2026-12-16"
+    },
+    "industry_taxonomy.association_sample": {
+      "value": [
+        {
+          "Stkcd": "000001",
+          "Accper": "2025-03-31",
+          "Typrep": "A",
+          "Source": "0.0",
+          "Indcd": "None",
+          "Indnme": "None",
+          "Indcd1": "J66",
+          "Indnme1": "货币金融服务"
+        },
+        {
+          "Stkcd": "000002",
+          "Accper": "2025-03-31",
+          "Typrep": "A",
+          "Source": "0.0",
+          "Indcd": "None",
+          "Indnme": "None",
+          "Indcd1": "K70",
+          "Indnme1": "房地产业"
+        },
+        {
+          "Stkcd": "000004",
+          "Accper": "2025-03-31",
+          "Typrep": "A",
+          "Source": "0.0",
+          "Indcd": "None",
+          "Indnme": "None",
+          "Indcd1": "I65",
+          "Indnme1": "软件和信息技术服务业"
+        },
+        {
+          "Stkcd": "000006",
+          "Accper": "2025-03-31",
+          "Typrep": "A",
+          "Source": "0.0",
+          "Indcd": "None",
+          "Indnme": "None",
+          "Indcd1": "K70",
+          "Indnme1": "房地产业"
+        },
+        {
+          "Stkcd": "000007",
+          "Accper": "2025-03-31",
+          "Typrep": "A",
+          "Source": "0.0",
+          "Indcd": "None",
+          "Indnme": "None",
+          "Indcd1": "K70",
+          "Indnme1": "房地产业"
+        },
+        {
+          "Stkcd": "000008",
+          "Accper": "2025-03-31",
+          "Typrep": "A",
+          "Source": "0.0",
+          "Indcd": "None",
+          "Indnme": "None",
+          "Indcd1": "C37",
+          "Indnme1": "铁路、船舶、航空航天和其他运输设备制造业"
+        },
+        {
+          "Stkcd": "000009",
+          "Accper": "2025-03-31",
+          "Typrep": "A",
+          "Source": "0.0",
+          "Indcd": "None",
+          "Indnme": "None",
+          "Indcd1": "J69",
+          "Indnme1": "其他金融业"
+        },
+        {
+          "Stkcd": "000010",
+          "Accper": "2025-03-31",
+          "Typrep": "A",
+          "Source": "0.0",
+          "Indcd": "None",
+          "Indnme": "None",
+          "Indcd1": "E48",
+          "Indnme1": "土木工程建筑业"
+        },
+        {
+          "Stkcd": "000011",
+          "Accper": "2025-03-31",
+          "Typrep": "A",
+          "Source": "0.0",
+          "Indcd": "None",
+          "Indnme": "None",
+          "Indcd1": "K70",
+          "Indnme1": "房地产业"
+        },
+        {
+          "Stkcd": "000012",
+          "Accper": "2025-03-31",
+          "Typrep": "A",
+          "Source": "0.0",
+          "Indcd": "None",
+          "Indnme": "None",
+          "Indcd1": "C30",
+          "Indnme1": "非金属矿物制品业"
+        }
+      ],
+      "unit": "up_to_10_rows",
+      "query": "Association-coded source observations ordered by Accper desc, stock code; LIMIT 10.",
+      "verified_at": "2026-12-16"
+    },
+    "industry_taxonomy.disclosure_source_counts": {
+      "value": [
+        {
+          "Source": "0.0",
+          "rows": 284898,
+          "stocks": 5827,
+          "first_period": "1990-12-31",
+          "last_period": "2025-03-31"
+        },
+        {
+          "Source": "1.0",
+          "rows": 18061,
+          "stocks": 4330,
+          "first_period": "1997-12-31",
+          "last_period": "2025-03-31"
+        }
+      ],
+      "unit": "source_aggregates",
+      "query": "Group FI_T1 by textual Source (document mapping: 0 periodic filing / 1 IPO filing); count rows, stocks, first/last Accper.",
+      "verified_at": "2026-12-16"
+    }
+  }
+}

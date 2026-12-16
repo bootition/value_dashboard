@@ -1,0 +1,131 @@
+{
+  "generated_at": "2026-12-16T23:19:15.574274+08:00",
+  "generator": ".planning/2026-12-16-backtest-deep-dive/verify_indicator_agent.py",
+  "scope": "Independent read-only query recheck of bounded facts cited in indicator-inventory.md; no SQL from the agent's unexecuted indicator skeleton is executed.",
+  "facts": {
+    "indicator_ext.coverage": {
+      "value": {
+        "rows": 361895,
+        "first_period": "1989-12-31",
+        "last_period": "2026-09-30",
+        "capex_rows": 312258,
+        "ocf_rows": 350322,
+        "fcf_rows": 312249
+      },
+      "unit": "aggregate_rows",
+      "query": "SELECT COUNT(*) AS rows, MIN(report_date) AS first_period, MAX(report_date) AS last_period, COUNT(capex) AS capex_rows, COUNT(operating_cash_flow) AS ocf_rows, COUNT(free_cash_flow) AS fcf_rows FROM indicator_ext",
+      "verified_at": "2026-12-16"
+    },
+    "roce_history.coverage": {
+      "value": {
+        "rows": 105168,
+        "roce_rows": 97650,
+        "first_period": "1989-12-31",
+        "last_period": "2025-12-31"
+      },
+      "unit": "aggregate_rows",
+      "query": "SELECT COUNT(*) AS rows, COUNT(roce) AS roce_rows, MIN(report_date) AS first_period, MAX(report_date) AS last_period FROM roce_history",
+      "verified_at": "2026-12-16"
+    },
+    "sws_valuation.coverage": {
+      "value": [
+        {
+          "source": "csindex",
+          "pe_metric": "ttm",
+          "rows": 623,
+          "indices": 9,
+          "pe_rows": 623,
+          "pb_rows": 0,
+          "first_date": "2026-08-10",
+          "last_date": "2026-12-10"
+        },
+        {
+          "source": "csindex",
+          "pe_metric": null,
+          "rows": 8,
+          "indices": 1,
+          "pe_rows": 8,
+          "pb_rows": 0,
+          "first_date": "2026-07-29",
+          "last_date": "2026-08-07"
+        },
+        {
+          "source": "legulegu",
+          "pe_metric": "ttm",
+          "rows": 2901,
+          "indices": 12,
+          "pe_rows": 2901,
+          "pb_rows": 2889,
+          "first_date": "2005-01-31",
+          "last_date": "2026-12-11"
+        },
+        {
+          "source": "legulegu",
+          "pe_metric": null,
+          "rows": 4946,
+          "indices": 1,
+          "pe_rows": 4946,
+          "pb_rows": 0,
+          "first_date": "2005-04-08",
+          "last_date": "2026-09-03"
+        },
+        {
+          "source": "sws",
+          "pe_metric": "sws_daily",
+          "rows": 120389,
+          "indices": 31,
+          "pe_rows": 120335,
+          "pb_rows": 120389,
+          "first_date": "2006-01-04",
+          "last_date": "2026-12-10"
+        }
+      ],
+      "unit": "aggregate_rows",
+      "query": "SELECT source, pe_metric, COUNT(*) AS rows, COUNT(DISTINCT index_code) AS indices, COUNT(pe_ttm) AS pe_rows, COUNT(pb) AS pb_rows, MIN(trade_date) AS first_date, MAX(trade_date) AS last_date FROM index_valuation GROUP BY source, pe_metric ORDER BY source, pe_metric LIMIT 10",
+      "verified_at": "2026-12-16"
+    },
+    "stock_beta.temporal_coverage": {
+      "value": {
+        "rows": 10799,
+        "stocks": 5447,
+        "benchmarks": 1,
+        "first_period": "2026-06-30",
+        "last_period": "2026-09-30"
+      },
+      "unit": "aggregate_rows",
+      "query": "SELECT COUNT(*) AS rows, COUNT(DISTINCT stock_code) AS stocks, COUNT(DISTINCT benchmark) AS benchmarks, MIN(report_date) AS first_period, MAX(report_date) AS last_period FROM stock_beta",
+      "verified_at": "2026-12-16"
+    },
+    "business_breakdown.coverage": {
+      "value": [
+        {
+          "type": 1,
+          "rows": 192985,
+          "stocks": 5226,
+          "periods": 96,
+          "first_period": "2004-12-31",
+          "last_period": "2026-09-30"
+        },
+        {
+          "type": 2,
+          "rows": 485512,
+          "stocks": 5575,
+          "periods": 127,
+          "first_period": "2003-12-31",
+          "last_period": "2026-09-30"
+        },
+        {
+          "type": 3,
+          "rows": 334959,
+          "stocks": 5547,
+          "periods": 117,
+          "first_period": "2003-06-30",
+          "last_period": "2026-09-30"
+        }
+      ],
+      "unit": "aggregate_rows",
+      "query": "SELECT type, COUNT(*) AS rows, COUNT(DISTINCT stock_code) AS stocks, COUNT(DISTINCT report_date) AS periods, MIN(report_date) AS first_period, MAX(report_date) AS last_period FROM business_breakdown GROUP BY type ORDER BY type LIMIT 10",
+      "verified_at": "2026-12-16"
+    }
+  }
+}

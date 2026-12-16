@@ -1,0 +1,157 @@
+{
+  "generated_at": "2026-12-16T23:15:52.077116+08:00",
+  "generator": ".planning/2026-12-16-backtest-deep-dive/probe_wacc_inputs.py",
+  "scope": "Read-only source name aggregates and ten latest curve observations; no database changes.",
+  "facts": {
+    "bond_curve.source_and_names": {
+      "value": [
+        {
+          "source": "akshare:bond_china_yield",
+          "curve_name": "中短票AAA",
+          "rows": 32627,
+          "first_date": "2007-01-04",
+          "last_date": "2026-11-18",
+          "yield_rows": 32627,
+          "min_yield_pct": 1.2768,
+          "max_yield_pct": 6.4825,
+          "median_yield_pct": 3.62
+        },
+        {
+          "source": "akshare:bond_china_yield",
+          "curve_name": "商金债AAA",
+          "rows": 33784,
+          "first_date": "2009-12-24",
+          "last_date": "2026-11-18",
+          "yield_rows": 33784,
+          "min_yield_pct": 1.2795,
+          "max_yield_pct": 6.6777,
+          "median_yield_pct": 3.64025
+        },
+        {
+          "source": "akshare:bond_china_yield",
+          "curve_name": "国债",
+          "rows": 39736,
+          "first_date": "2007-01-04",
+          "last_date": "2026-11-18",
+          "yield_rows": 39736,
+          "min_yield_pct": 0.7819,
+          "max_yield_pct": 5.1988,
+          "median_yield_pct": 2.8667
+        },
+        {
+          "source": "akshare:bond_index_general_cbond",
+          "curve_name": "AA+信用债指数_3-5Y",
+          "rows": 3468,
+          "first_date": "2013-01-04",
+          "last_date": "2026-11-18",
+          "yield_rows": 3468,
+          "min_yield_pct": 1.6885,
+          "max_yield_pct": 7.0053,
+          "median_yield_pct": 3.96685
+        },
+        {
+          "source": "akshare:bond_index_general_cbond",
+          "curve_name": "AA信用债指数_1-3Y",
+          "rows": 3468,
+          "first_date": "2013-01-04",
+          "last_date": "2026-11-18",
+          "yield_rows": 3468,
+          "min_yield_pct": 1.6906,
+          "max_yield_pct": 7.4168,
+          "median_yield_pct": 4.42895
+        },
+        {
+          "source": "akshare:bond_index_general_cbond",
+          "curve_name": "AA信用债指数_3-5Y",
+          "rows": 3468,
+          "first_date": "2013-01-04",
+          "last_date": "2026-11-18",
+          "yield_rows": 3468,
+          "min_yield_pct": 1.7956,
+          "max_yield_pct": 7.6618,
+          "median_yield_pct": 4.64235
+        }
+      ],
+      "unit": "aggregate_or_bounded_samples",
+      "query": "SELECT source, curve_name, COUNT(*) AS rows, MIN(curve_date) AS first_date, MAX(curve_date) AS last_date, COUNT(yield_pct) AS yield_rows, MIN(yield_pct) AS min_yield_pct, MAX(yield_pct) AS max_yield_pct, MEDIAN(yield_pct) AS median_yield_pct FROM bond_yield_curve GROUP BY source, curve_name ORDER BY source, curve_name LIMIT 20",
+      "verified_at": "2026-12-16"
+    },
+    "bond_curve.index_backed_samples": {
+      "value": [
+        {
+          "source": "akshare:bond_index_general_cbond",
+          "curve_name": "AA+信用债指数_3-5Y",
+          "curve_date": "2026-11-18",
+          "tenor": "3-5年",
+          "yield_pct": 1.8898
+        },
+        {
+          "source": "akshare:bond_index_general_cbond",
+          "curve_name": "AA+信用债指数_3-5Y",
+          "curve_date": "2026-11-17",
+          "tenor": "3-5年",
+          "yield_pct": 1.8928
+        },
+        {
+          "source": "akshare:bond_index_general_cbond",
+          "curve_name": "AA+信用债指数_3-5Y",
+          "curve_date": "2026-11-16",
+          "tenor": "3-5年",
+          "yield_pct": 1.8945
+        },
+        {
+          "source": "akshare:bond_index_general_cbond",
+          "curve_name": "AA+信用债指数_3-5Y",
+          "curve_date": "2026-11-13",
+          "tenor": "3-5年",
+          "yield_pct": 1.8319
+        },
+        {
+          "source": "akshare:bond_index_general_cbond",
+          "curve_name": "AA+信用债指数_3-5Y",
+          "curve_date": "2026-11-12",
+          "tenor": "3-5年",
+          "yield_pct": 1.7851
+        },
+        {
+          "source": "akshare:bond_index_general_cbond",
+          "curve_name": "AA+信用债指数_3-5Y",
+          "curve_date": "2026-11-11",
+          "tenor": "3-5年",
+          "yield_pct": 1.759
+        },
+        {
+          "source": "akshare:bond_index_general_cbond",
+          "curve_name": "AA+信用债指数_3-5Y",
+          "curve_date": "2026-11-10",
+          "tenor": "3-5年",
+          "yield_pct": 1.7477
+        },
+        {
+          "source": "akshare:bond_index_general_cbond",
+          "curve_name": "AA+信用债指数_3-5Y",
+          "curve_date": "2026-11-09",
+          "tenor": "3-5年",
+          "yield_pct": 1.7397
+        },
+        {
+          "source": "akshare:bond_index_general_cbond",
+          "curve_name": "AA+信用债指数_3-5Y",
+          "curve_date": "2026-11-06",
+          "tenor": "3-5年",
+          "yield_pct": 1.7397
+        },
+        {
+          "source": "akshare:bond_index_general_cbond",
+          "curve_name": "AA+信用债指数_3-5Y",
+          "curve_date": "2026-11-05",
+          "tenor": "3-5年",
+          "yield_pct": 1.742
+        }
+      ],
+      "unit": "aggregate_or_bounded_samples",
+      "query": "SELECT source, curve_name, curve_date, tenor, yield_pct FROM bond_yield_curve WHERE source = 'akshare:bond_index_general_cbond' ORDER BY curve_name, curve_date DESC LIMIT 10",
+      "verified_at": "2026-12-16"
+    }
+  }
+}
