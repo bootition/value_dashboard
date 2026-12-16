@@ -703,6 +703,40 @@ def _none_rejecting_functions(tree: ast.Module) -> frozenset[str]:
     return frozenset(result)
 
 
+def _imported_guard_functions_ex(tree: ast.Module) -> tuple[frozenset[str], str]:
+    """task-246：声明了 canonical guard helper 却证明不了其契约时，给出显式 Unsupported。
+
+    部署 / 复制后的 scanner 旁边没有 canonical ``_maintenance_safety.py`` 时，
+    旧行为静默返回空集，于是脚本里 ``args.yes`` 这类字面 token 会顶替被声明的
+    helper 语义（少一个 guard 事实却仍然放行）。这里把它变成显式契约缺口：
+    只认 scanner 所在目录的 canonical 接口路径，不去别处假装找到同一实现。
+    """
+    declared = any(
+        isinstance(node, ast.ImportFrom)
+        and node.module in {"_maintenance_safety", "scripts._maintenance_safety"}
+        and any(item.name == "confirm_destructive" for item in node.names)
+        for node in ast.walk(tree)
+    )
+    names = _imported_guard_functions(tree)
+    if not declared or names:
+        return names, ""
+    helper_path = Path(__file__).resolve().parent / "_maintenance_safety.py"
+    if not helper_path.is_file():
+        return names, (
+            "unsupported: canonical guard helper _maintenance_safety.py is not "
+            "resolvable next to the scanner; the declared confirm_destructive "
+            "contract is unproven and the literal args.yes token does not substitute "
+            "for it (dependency hint: ship scripts/_maintenance_safety.py alongside "
+            "the scanner)"
+        )
+    return names, (
+        "unsupported: the canonical confirm_destructive body next to the scanner is "
+        "not the proven contract shape; the declared guard is unproven and the "
+        "literal args.yes token does not substitute for it (dependency hint: restore "
+        "the canonical scripts/_maintenance_safety.py)"
+    )
+
+
 def _imported_guard_functions(tree: ast.Module) -> frozenset[str]:
     """Prove the real ``_maintenance_safety.confirm_destructive`` contract.
 
@@ -7002,50 +7036,568 @@ class _WritePathProofs:
             ))
         return artifacts
 
-    def _write_cohort_names(self, call: ast.Call, function_name: str) -> set[str]:
+
+    # -- task-244: call-site cohort proof ---------------------------------- #
+    # 名字相交（helper 内部 `stock_code` 命中）不再算同一 cohort：必须把
+    # 写入侧循环 source 与备份侧 COPY 参数各自经参数绑定落到**同一个 caller 的
+    # 同一个实参表达式**，且该名字在备份之后没有被重绑定/改写。切片、别名、
+    # 动态选择一律不证明（fail closed）。
+    def _scope_nodes(self, scope: str) -> list[ast.AST]:
+        function = self.functions.get(scope)
+        body = self.tree.body if function is None else function.body
+        nodes: list[ast.AST] = []
+        stack = list(body)
+        while stack:
+            node = stack.pop(0)
+            nodes.append(node)
+            if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef, ast.Lambda)):
+                continue
+            stack.extend(ast.iter_child_nodes(node))
+        return nodes
+
+    # -- task-246：cohort 完整性（别名变异 / 嵌套作用域 / 多来源写入） -------- #
+    # 判据：写入侧**每一个** cohort 来源都必须由某个备份实参承担；任一来源缺
+    # 备份、或备份之后该集合对象可能被改写/重绑/交给未知可调用对象，一律
+    # fail closed。不建模「安全 API 全集」，只证明只读。
+    _COHORT_READONLY_CALLS = frozenset({
+        "len", "bool", "any", "all", "min", "max", "sum", "sorted", "list",
+        "tuple", "set", "frozenset", "dict", "str", "repr", "print", "isinstance",
+        "enumerate", "zip", "reversed", "abs", "round", "iter", "next", "hash", "id",
+    })
+
+    def _deep_nodes(self, scope: str) -> list[ast.AST]:
+        """整个 scope 的全部节点，**包含**嵌套 def / class / lambda 内部。"""
+        function = self.functions.get(scope)
+        body = self.tree.body if function is None else function.body
+        nodes: list[ast.AST] = []
+        stack = list(body)
+        while stack:
+            node = stack.pop(0)
+            nodes.append(node)
+            stack.extend(ast.iter_child_nodes(node))
+        return nodes
+
+    @staticmethod
+    def _target_binds(target: ast.AST, names: set[str]) -> bool:
+        return any(
+            isinstance(node, ast.Name) and node.id in names for node in ast.walk(target)
+        )
+
+    @staticmethod
+    def _bound_names(node: ast.AST) -> set[str]:
+        """该语句绑定的名字（含 import / def / class / match / except / with-as）。"""
         names: set[str] = set()
-        argument = call.args[1] if len(call.args) > 1 else None
-        candidates: list[ast.AST] = []
-        if argument is not None:
-            candidates.append(argument)
-            if (
-                isinstance(argument, ast.Call) and isinstance(argument.func, ast.Name)
-                and argument.args
-            ):
-                candidates.append(argument.args[0])
-        for candidate in candidates:
-            for node in ast.walk(candidate):
-                if isinstance(node, ast.Name):
-                    names.add(node.id)
-        function = self.functions.get(function_name)
-        if function is not None:
-            params = _parameter_names(function)
-            mapped: set[str] = set()
-            for name in names:
-                if name in params:
-                    for _caller, _site, bound in self.call_sites.get(function_name, []):
-                        present, actual = bound.get(name, (False, None))
-                        if present and actual is not None:
-                            for node in ast.walk(actual):
-                                if isinstance(node, ast.Name):
-                                    mapped.add(node.id)
-                else:
-                    mapped.add(name)
-            names = mapped
+        if isinstance(node, ast.Assign):
+            targets: list[ast.AST] = list(node.targets)
+        elif isinstance(
+            node, (ast.AnnAssign, ast.AugAssign, ast.NamedExpr, ast.For, ast.AsyncFor)
+        ):
+            targets = [node.target]
+        elif isinstance(node, (ast.With, ast.AsyncWith)):
+            targets = [
+                item.optional_vars for item in node.items
+                if item.optional_vars is not None
+            ]
+        elif isinstance(node, ast.Delete):
+            targets = list(node.targets)
+        elif isinstance(node, (ast.Import, ast.ImportFrom)):
+            for item in node.names:
+                names.add(item.asname or item.name.split(".")[0])
+            return names
+        elif isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef)):
+            names.add(node.name)
+            return names
+        elif isinstance(node, ast.ExceptHandler):
+            if node.name:
+                names.add(node.name)
+            return names
+        elif isinstance(node, ast.MatchAs):
+            if node.name:
+                names.add(node.name)
+            return names
+        elif isinstance(node, ast.MatchStar):
+            if node.name:
+                names.add(node.name)
+            return names
+        elif isinstance(node, ast.MatchMapping):
+            if node.rest:
+                names.add(node.rest)
+            return names
+        else:
+            return names
+        for target in targets:
+            for item in ast.walk(target):
+                if isinstance(item, ast.Name):
+                    names.add(item.id)
         return names
 
-    def _copy_cohort_names(self, artifact_call: ast.Call, artifact_scope: str) -> set[str]:
-        names: set[str] = set()
-        for argument in artifact_call.args[1:]:
-            for node in ast.walk(argument):
-                if isinstance(node, ast.Name):
-                    names.add(node.id)
-        for keyword in artifact_call.keywords:
-            if keyword.arg in {"parameters", "params", "args"}:
-                for node in ast.walk(keyword.value):
-                    if isinstance(node, ast.Name):
-                        names.add(node.id)
-        return names
+    @staticmethod
+    def _declared_names(node: ast.AST) -> set[str]:
+        if isinstance(node, (ast.Global, ast.Nonlocal)):
+            return set(node.names)
+        return set()
+
+    def _cohort_aliases(self, scope: str, name: str) -> set[str]:
+        """可能与 name 指向同一个可变集合对象的名字（含传递别名、嵌套作用域）。"""
+        aliases = {name}
+        nodes = self._deep_nodes(scope)
+        changed = True
+        while changed:
+            changed = False
+            for node in nodes:
+                if not isinstance(node, ast.Assign) or len(node.targets) != 1:
+                    continue
+                value = node.value
+                target = node.targets[0]
+                if not isinstance(value, ast.Name) or value.id not in aliases:
+                    continue
+                if isinstance(target, ast.Name) and target.id not in aliases:
+                    aliases.add(target.id)
+                    changed = True
+        return aliases
+
+    @staticmethod
+    def _passes_alias(expr: ast.AST, aliases: set[str]) -> bool:
+        """该实参是否把**集合对象本身**交出去（名字 / 解包 / 容器字面量内含）。"""
+        if isinstance(expr, ast.Name):
+            return expr.id in aliases
+        if isinstance(expr, ast.Starred):
+            return _WritePathProofs._passes_alias(expr.value, aliases)
+        if isinstance(expr, (ast.List, ast.Tuple, ast.Set)):
+            return any(
+                _WritePathProofs._passes_alias(item, aliases) for item in expr.elts
+            )
+        if isinstance(expr, ast.Dict):
+            return any(
+                _WritePathProofs._passes_alias(item, aliases)
+                for item in expr.values if item is not None
+            )
+        return False
+
+    @staticmethod
+    def _call_passes_alias(node: ast.Call, aliases: set[str]) -> bool:
+        """该调用的实参里是否把集合对象本身交了出去。"""
+        return any(
+            _WritePathProofs._passes_alias(argument, aliases) for argument in node.args
+        ) or any(
+            _WritePathProofs._passes_alias(keyword.value, aliases)
+            for keyword in node.keywords
+        )
+
+    @staticmethod
+    def _object_mutated(node: ast.AST, aliases: set[str]) -> bool:
+        """receiver.method(...) 形态的原地改写（append/extend/pop/sort/clear/…）。"""
+        if not isinstance(node, ast.Call) or not isinstance(node.func, ast.Attribute):
+            return False
+        receiver = node.func.value
+        if isinstance(receiver, ast.Name) and receiver.id in aliases:
+            return True
+        if isinstance(receiver, ast.Subscript):
+            return _WritePathProofs._target_binds(receiver, aliases)
+        return False
+
+    def _sql_sink_payload_readonly(
+        self, node: ast.Call, aliases: set[str], scope: str,
+    ) -> bool:
+        """SQL sink 的绑定参数只有在三条同时证出时才算只读，否则 Unsupported。
+
+        1. SQL 实参是可解析的字面 SQL（const / f-string / 单次赋值的名字）；
+        2. receiver 是已验证的连接 / 存储路径（``_store_status``）；
+        3. 集合只出现在**参数容器**位置（第二个位置实参或 parameters/params/args），
+           既不在 SQL 实参里也不在 receiver 里。
+        只看 ``func.attr in _SQL_SINK_METHODS`` 会让自定义 ``.execute`` 把任意
+        可变别名 coerce 成只读，所以这里保留 literal_sql 与真实连接路径的保护。
+        """
+        func = node.func
+        if not isinstance(func, ast.Attribute) or func.attr not in _SQL_SINK_METHODS:
+            return False
+        sql_expr: ast.expr | None = None
+        payload: list[ast.expr] = []
+        for index, argument in enumerate(node.args):
+            if index == 0:
+                sql_expr = argument
+            else:
+                payload.append(argument)
+        for keyword in node.keywords:
+            if keyword.arg in _SQL_ARGUMENT_KEYWORDS:
+                sql_expr = keyword.value
+            elif keyword.arg in {"parameters", "params", "args"}:
+                payload.append(keyword.value)
+            else:
+                return False
+        if sql_expr is None or not payload:
+            return False
+        if self._sql_text_and_formats(sql_expr, scope) is None:
+            return False
+        if self._passes_alias(sql_expr, aliases) or self._passes_alias(func.value, aliases):
+            return False
+        if not self._store_status(func.value, scope)[0]:
+            return False
+        return any(self._passes_alias(item, aliases) for item in payload)
+
+    def _callee_readonly(self, node: ast.Call, aliases: set[str], depth: int, scope: str) -> bool:
+        """把集合交给该调用是否可证明只读；未知一律 False（fail closed）。"""
+        func = node.func
+        if isinstance(func, ast.Attribute) and func.attr in _SQL_SINK_METHODS:
+            return self._sql_sink_payload_readonly(node, aliases, scope)
+        if not isinstance(func, ast.Name):
+            return False
+        name = func.id
+        if name in self._COHORT_READONLY_CALLS:
+            return True
+        target = self.functions.get(name)
+        if target is None:
+            return False
+        parameters = _parameter_names(target)
+        ordered = [*target.args.posonlyargs, *target.args.args]
+        for index, argument in enumerate(node.args):
+            if not self._passes_alias(argument, aliases):
+                continue
+            if index >= len(ordered):
+                return False
+            if self._param_may_mutate(name, ordered[index].arg, depth + 1):
+                return False
+        for keyword in node.keywords:
+            if keyword.arg is None or keyword.arg not in parameters:
+                return False
+            if self._passes_alias(keyword.value, aliases) and self._param_may_mutate(
+                name, keyword.arg, depth + 1,
+            ):
+                return False
+        return True
+
+    def _param_may_mutate(self, scope: str, pname: str, depth: int) -> bool:
+        """被调函数体内是否可能改写该形参指向的集合对象（无法证明即 True）。"""
+        if depth > 4:
+            return True
+        function = self.functions.get(scope)
+        if function is None:
+            return True
+        aliases = self._cohort_aliases(scope, pname)
+        for node in self._deep_nodes(scope):
+            if self._declared_names(node) & aliases:
+                return True
+            if isinstance(node, ast.AugAssign) and self._target_binds(node.target, aliases):
+                return True
+            if isinstance(node, ast.Delete) and any(
+                self._target_binds(item, aliases) for item in node.targets
+            ):
+                return True
+            if isinstance(node, ast.Assign):
+                for target in node.targets:
+                    if isinstance(target, (ast.Subscript, ast.Attribute)) and self._target_binds(
+                        target, aliases,
+                    ):
+                        return True
+            if isinstance(node, ast.Call):
+                if self._object_mutated(node, aliases):
+                    return True
+                if self._call_passes_alias(node, aliases) and not self._callee_readonly(
+                    node, aliases, depth, scope,
+                ):
+                    return True
+        return False
+
+    def _nested_callables(self, scope: str) -> dict[str, ast.AST]:
+        nested: dict[str, ast.AST] = {}
+        for node in self._deep_nodes(scope):
+            if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef)):
+                nested.setdefault(node.name, node)
+        return nested
+
+    def _loop_bindings(self, scope: str) -> dict[str, list[ast.expr]]:
+        """scope 内（含嵌套）所有 for / 推导式目标名 → 对应可迭代对象表达式。"""
+        bindings: dict[str, list[ast.expr]] = {}
+        for node in self._deep_nodes(scope):
+            if isinstance(node, (ast.For, ast.AsyncFor)):
+                iterable: ast.expr = node.iter
+                target = node.target
+            elif isinstance(node, ast.comprehension):
+                iterable = node.iter
+                target = node.target
+            else:
+                continue
+            for item in ast.walk(target):
+                if isinstance(item, ast.Name):
+                    bindings.setdefault(item.id, []).append(iterable)
+        return bindings
+
+    def _cohort_rebound(self, scope: str, name: str, after_line: int) -> bool:
+        """after_line 之后该集合是否可能被重绑、改写或交给不可证明只读的可调用对象。
+
+        覆盖：别名链变异、index/subscript 赋值、item 删除、AugAssign、
+        import/def/class/match/except/with-as 重绑、global/nonlocal 声明（含嵌套
+        def/class/lambda 内部）、以及捕获该集合的嵌套函数被调用。
+        """
+        aliases = self._cohort_aliases(scope, name)
+        nested = self._nested_callables(scope)
+        for node in self._deep_nodes(scope):
+            if getattr(node, "lineno", 0) <= after_line:
+                continue
+            if self._declared_names(node) & aliases:
+                return True
+            if self._bound_names(node) & aliases:
+                # `alias = name` 只是同一对象的新名字，不改写集合本身；
+                # 真正的风险由别名之后的变异 / 交给未知可调用对象来捕获。
+                if not (
+                    isinstance(node, ast.Assign)
+                    and len(node.targets) == 1
+                    and isinstance(node.targets[0], ast.Name)
+                    and node.targets[0].id != name
+                    and isinstance(node.value, ast.Name)
+                    and node.value.id in aliases
+                ):
+                    return True
+            if isinstance(node, ast.Call):
+                if self._object_mutated(node, aliases):
+                    return True
+                if self._call_passes_alias(node, aliases) and not self._callee_readonly(
+                    node, aliases, 0, scope,
+                ):
+                    return True
+                if isinstance(node.func, ast.Name) and node.func.id in nested:
+                    captured = nested[node.func.id]
+                    if any(
+                        isinstance(item, ast.Name) and item.id in aliases
+                        for item in ast.walk(captured)
+                    ):
+                        return True
+        return False
+
+    def _cohort_aligned(
+        self, call: ast.Call, function_name: str,
+        artifact_call: ast.Call, artifact_scope: str,
+    ) -> tuple[bool, str]:
+        write_sources = self._write_cohort_sources(call, function_name)
+        if not write_sources:
+            return False, (
+                "write cohort is not provable from real call-site arguments (fail closed)"
+            )
+        artifact_sources = self._copy_cohort_sources(artifact_call, artifact_scope)
+        if not artifact_sources:
+            return False, (
+                "backup cohort is not provable from real call-site arguments (fail closed)"
+            )
+        # all-pair：写入侧**每一个**来源都必须由一个备份实参承担；任一来源缺备份
+        # （例如 IN (?, ?) 的第二个 cohort）即拒绝，不能靠任一交集放行。
+        for write_scope, write_site, write_arg in write_sources:
+            write_text = ast.unparse(write_arg)
+            covered = False
+            for art_scope, art_site, art_arg in artifact_sources:
+                if art_scope != write_scope or ast.unparse(art_arg) != write_text:
+                    continue
+                art_line = art_site.lineno if art_site is not None else artifact_call.lineno
+                write_line = write_site.lineno if write_site is not None else call.lineno
+                if art_line >= write_line:
+                    continue
+                if isinstance(write_arg, ast.Name) and self._cohort_rebound(
+                    write_scope, write_arg.id, art_line,
+                ):
+                    continue
+                covered = True
+                break
+            if not covered:
+                return False, (
+                    "write cohort source "
+                    f"{write_text!r} in {write_scope} is not carried by any proven backup "
+                    "cohort (all-pair: subset / alias mutation / unproven extra source "
+                    "is unsupported)"
+                )
+        return True, ""
+
+    @staticmethod
+    def _cohort_argument_ok(expr: ast.expr) -> bool:
+        """caller 侧实参只接受整体集合名字或有界字面量（拒绝切片/调用/三元）。"""
+        if isinstance(expr, ast.Name):
+            return True
+        if isinstance(expr, (ast.List, ast.Tuple)):
+            return (
+                all(isinstance(item, ast.Constant) for item in expr.elts)
+                and len(expr.elts) <= 4096
+            )
+        return False
+
+    def _cohort_sources(
+        self, expr: ast.expr | None, scope: str, depth: int = 0,
+    ) -> list[tuple[str, ast.Call | None, ast.expr]] | None:
+        """把 helper 侧 cohort 表达式解析到 caller 侧实参；无法证明返回 None。"""
+        if expr is None or depth > 6:
+            return None
+        if isinstance(expr, ast.Name):
+            function = self.functions.get(scope)
+            if function is not None and expr.id in _parameter_names(function):
+                sites = self.call_sites.get(scope, [])
+                if not sites:
+                    return None
+                resolved: list[tuple[str, ast.Call | None, ast.expr]] = []
+                for caller, site, bound in sites:
+                    present, argument = bound.get(expr.id, (False, None))
+                    if not present or argument is None or not self._cohort_argument_ok(argument):
+                        return None
+                    caller_function = self.functions.get(caller)
+                    if (
+                        isinstance(argument, ast.Name)
+                        and caller_function is not None
+                        and argument.id in _parameter_names(caller_function)
+                    ):
+                        deeper = self._cohort_sources(argument, caller, depth + 1)
+                        if deeper is None:
+                            return None
+                        resolved.extend(deeper)
+                        continue
+                    resolved.append((caller, site, argument))
+                return resolved or None
+            assignments = self.local_assigns.get(scope, {}).get(expr.id, [])
+            if (
+                len(assignments) == 1
+                and isinstance(assignments[0], ast.Name)
+                and not self._cohort_rebound(scope, expr.id, getattr(assignments[0], "lineno", 0))
+            ):
+                deeper = self._cohort_sources(assignments[0], scope, depth + 1)
+                if deeper is not None:
+                    return deeper
+            # 同作用域本地名本身就是可比对的实参表达式（稳定性由 _cohort_aligned
+            # 的重绑定检查负责）；未绑定/未知全局名不证明。
+            bound_names = set(self.local_assigns.get(scope, {})) | set(
+                self.local_assigns.get("<module>", {})
+            )
+            if expr.id in bound_names:
+                return [(scope, None, expr)]
+            return None
+        if isinstance(expr, (ast.ListComp, ast.GeneratorExp)):
+            if len(expr.generators) != 1:
+                return None
+            generator = expr.generators[0]
+            if generator.ifs or not isinstance(generator.target, ast.Name):
+                return None
+            if not (isinstance(expr.elt, ast.Name) and expr.elt.id == generator.target.id):
+                return None
+            return self._cohort_sources(generator.iter, scope, depth + 1)
+        if isinstance(expr, ast.Call):
+            if (
+                isinstance(expr.func, ast.Name)
+                and expr.func.id in {"list", "tuple", "sorted"}
+                and len(expr.args) == 1
+                and not expr.keywords
+            ):
+                return self._cohort_sources(expr.args[0], scope, depth + 1)
+            return None
+        if isinstance(expr, (ast.List, ast.Tuple)) and self._cohort_argument_ok(expr):
+            return [(scope, None, expr)]
+        return None
+
+    def _payload_arguments(self, call: ast.Call) -> list[ast.expr]:
+        return [*call.args[1:], *[
+            keyword.value for keyword in call.keywords
+            if keyword.arg in {"parameters", "params", "args"}
+        ]]
+
+    def _write_cohort_sources(
+        self, call: ast.Call, function_name: str,
+    ) -> list[tuple[str, ast.Call | None, ast.expr]] | None:
+        params = self._payload_arguments(call)
+        if not params:
+            return None
+        loop_sources: list[ast.expr] = []
+        covered_targets: set[str] = set()
+        node: ast.AST | None = call
+        while node is not None:
+            parent = self.parents.get(id(node))
+            if parent is None:
+                break
+            if isinstance(parent, (ast.For, ast.AsyncFor)):
+                target_names = {
+                    item.id for item in ast.walk(parent.target) if isinstance(item, ast.Name)
+                }
+                if any(
+                    isinstance(inner, ast.Name) and inner.id in target_names
+                    for argument in params for inner in ast.walk(argument)
+                ):
+                    loop_sources.append(parent.iter)
+                    covered_targets |= target_names
+            if isinstance(parent, (ast.FunctionDef, ast.AsyncFunctionDef)):
+                break
+            node = parent
+        # 写入实参里若出现「函数内某个循环的迭代变量」，那个可迭代对象同样是
+        # cohort 来源（IN (?, ?) 的第二个集合），必须同样由备份承担；否则
+        # any-pair 会让只覆盖一个集合的备份蒙混过关。
+        bindings = self._loop_bindings(function_name)
+        for argument in params:
+            for inner in ast.walk(argument):
+                if not isinstance(inner, ast.Name) or inner.id in covered_targets:
+                    continue
+                for iterable in bindings.get(inner.id, []):
+                    loop_sources.append(iterable)
+        if loop_sources:
+            resolved: list[tuple[str, ast.Call | None, ast.expr]] = []
+            for expr in loop_sources:
+                sources = self._cohort_sources(expr, function_name)
+                if sources is None:
+                    return None
+                resolved.extend(sources)
+            return resolved or None
+        resolved = []
+        for argument in params:
+            sources = self._cohort_sources(argument, function_name)
+            if sources is None:
+                return None
+            resolved.extend(sources)
+        return resolved or None
+
+    def _copy_cohort_sources(
+        self, artifact_call: ast.Call, artifact_scope: str,
+    ) -> list[tuple[str, ast.Call | None, ast.expr]] | None:
+        params = self._payload_arguments(artifact_call)
+        if not params:
+            return None
+        resolved: list[tuple[str, ast.Call | None, ast.expr]] = []
+        for argument in params:
+            sources = self._cohort_sources(argument, artifact_scope)
+            if sources is None:
+                return None
+            resolved.extend(sources)
+        return resolved or None
+
+    def _cohort_aligned(
+        self, call: ast.Call, function_name: str,
+        artifact_call: ast.Call, artifact_scope: str,
+    ) -> tuple[bool, str]:
+        write_sources = self._write_cohort_sources(call, function_name)
+        if not write_sources:
+            return False, (
+                "write cohort is not provable from real call-site arguments (fail closed)"
+            )
+        artifact_sources = self._copy_cohort_sources(artifact_call, artifact_scope)
+        if not artifact_sources:
+            return False, (
+                "backup cohort is not provable from real call-site arguments (fail closed)"
+            )
+        # all-pair：写入侧**每一个**来源都必须由一个备份实参承担；任一来源缺备份
+        # （例如 IN (?, ?) 的第二个 cohort）即拒绝，不能靠任一交集放行。
+        for write_scope, write_site, write_arg in write_sources:
+            write_text = ast.unparse(write_arg)
+            covered = False
+            for art_scope, art_site, art_arg in artifact_sources:
+                if art_scope != write_scope or ast.unparse(art_arg) != write_text:
+                    continue
+                art_line = art_site.lineno if art_site is not None else artifact_call.lineno
+                write_line = write_site.lineno if write_site is not None else call.lineno
+                if art_line >= write_line:
+                    continue
+                if isinstance(write_arg, ast.Name) and self._cohort_rebound(
+                    write_scope, write_arg.id, art_line,
+                ):
+                    continue
+                covered = True
+                break
+            if not covered:
+                return False, (
+                    "write cohort source "
+                    f"{write_text!r} in {write_scope} is not carried by any proven backup "
+                    "cohort (all-pair: subset / alias mutation / unproven extra source "
+                    "is unsupported)"
+                )
+        return True, ""
 
     def _write_sql_text(self, call: ast.Call, function_name: str) -> str:
         sql_expr = call.args[0] if call.args else next(
@@ -7064,7 +7616,6 @@ class _WritePathProofs:
         details: list[str] = []
         write_sql = self._write_sql_text(call, function_name)
         write_has_avg_not_null = bool(re.search(r"\bavg_volume\s+IS\s+NOT\s+NULL\b", write_sql, re.I))
-        write_cohorts = self._write_cohort_names(call, function_name)
         for artifact in self.artifacts:
             (artifact_call, artifact_scope, tables, _note, dest_shared, dest_bad,
              bounded_rows, empty_snapshot, artifact_sql) = artifact
@@ -7124,11 +7675,13 @@ class _WritePathProofs:
                         "write predicate avg_volume IS NOT NULL"
                     )
                     continue
-                artifact_cohorts = self._copy_cohort_names(artifact_call, artifact_scope)
-                if write_cohorts and not (artifact_cohorts & write_cohorts):
+                cohort_ok, cohort_reason = self._cohort_aligned(
+                    call, function_name, artifact_call, artifact_scope,
+                )
+                if not cohort_ok:
                     details.append(
                         f"artifact COPY@{artifact_line} in {artifact_scope} cohort "
-                        f"{sorted(artifact_cohorts)} does not match write cohort {sorted(write_cohorts)}"
+                        f"is not proven identical to the write cohort: {cohort_reason}"
                     )
                     continue
             order_ok = False
@@ -7641,7 +8194,7 @@ def scan_script(path: Path, *, root: Path) -> list[DeleteFinding]:
     consts = _module_constants(tree)
     guard_helpers = _guard_helper_functions(tree, consts)
     none_rejecting = _none_rejecting_functions(tree)
-    imported_guards = _imported_guard_functions(tree)
+    imported_guards, guard_dependency_problem = _imported_guard_functions_ex(tree)
     quoted_helpers = _quoted_identifier_helpers(tree)
     dispatch_targets = _dispatch_targets(tree)
     connectors = _connector_summaries(tree, aliases)
@@ -7789,6 +8342,7 @@ def scan_script(path: Path, *, root: Path) -> list[DeleteFinding]:
 
     write_proofs = _WritePathProofs(tree, consts, aliases, lock_analysis, _dominated)
     confirm_used = bool(imported_guards)
+    confirm_used = bool(imported_guards) or bool(guard_dependency_problem)
 
     def _contains_yes_negation(node: ast.AST) -> bool:
         if isinstance(node, ast.UnaryOp) and isinstance(node.op, ast.Not):
@@ -7842,6 +8396,8 @@ def scan_script(path: Path, *, root: Path) -> list[DeleteFinding]:
         *, allowlisted: bool = False, extra_problems: list[str] | None = None,
     ) -> str:
         problems: list[str] = []
+        if guard_dependency_problem:
+            problems.append(guard_dependency_problem)
         if allowlisted:
             if "backup" not in protected_labels:
                 problems.append("allowlisted full-table reload requires a real backup_tables call")

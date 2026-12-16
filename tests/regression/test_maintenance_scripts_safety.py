@@ -3553,3 +3553,488 @@ if __name__ == "__main__":
         finding.table == "balance_sheet" and "missing proven backup" in (finding.contract_problem or "")
         for finding in red
     ), [finding.describe() for finding in red]
+
+
+# ── task-244：备份与写入 cohort 必须由调用点真实实参证明 ──────────────────────
+# 旧实现把 helper 内部的 `stock_code` 名字命中当成 "同一 cohort"：备份收到
+# `backup_only_codes`（V4）或 `indicator_codes[:1]`（V8）时仍然 0 violation。
+# 现在的判据是：写入侧循环 source 与备份侧 COPY 参数都必须经参数绑定落到
+# **同一个 caller 的同一个实参表达式**，且该名字在备份之后没有被重绑定/改写。
+_TASK244_SCRIPT = "repair_star_volume_x100.py"
+_TASK244_BACKUP_CALL = (
+    "                    indicator_rows = _backup_indicator_snapshot(\n"
+    "                        conn, indicator_codes, directory / _INDICATOR_ARTIFACT\n"
+    "                    )\n"
+)
+_TASK244_COHORT_INIT = "                indicator_codes = _indicator_cohort_codes(raw_plan)\n"
+_TASK244_WRITE_CALL = (
+    "                handled, needs_full = _recompute_avg_volume(\n"
+    "                    conn,\n"
+    "                    indicator_codes,\n"
+    "                    options.baseline_window,\n"
+    "                    options.clean_baseline_turnover,\n"
+    "                )\n"
+)
+_TASK244_WRITE_LOOP = "    for stock_code in stock_codes:\n"
+_TASK244_COPY_PREDICATE = (
+    "                WHERE stock_code IN ({slots}) AND avg_volume IS NOT NULL\n"
+)
+_TASK244_COPY_TABLE = "                SELECT * FROM indicator_snapshot\n"
+
+
+def _task244_scan(tmp_path: Path, name: str, mutate=None) -> list:
+    source = (SCRIPTS_DIR / _TASK244_SCRIPT).read_text(encoding="utf-8")
+    mutated = source if mutate is None else mutate(source)
+    if mutate is not None:
+        assert mutated != source, name
+    case = tmp_path / name
+    case.mkdir()
+    target = case / _TASK244_SCRIPT
+    target.write_text(mutated, encoding="utf-8")
+    return scan_script(target, root=case)
+
+
+def _task244_swap_once(source: str, old: str, new: str) -> str:
+    assert source.count(old) == 1, (source.count(old), old[:80])
+    return source.replace(old, new, 1)
+
+
+def _task244_red(findings) -> list:
+    return [finding for finding in findings if finding.violation]
+
+
+def _task244_indicator_red(findings) -> list:
+    return [
+        finding for finding in _task244_red(findings)
+        if finding.table == "indicator_snapshot"
+    ]
+
+
+def test_task244_real_product_backup_and_write_share_one_proven_cohort(tmp_path: Path) -> None:
+    findings = _task244_scan(tmp_path, "baseline")
+    assert findings, "real product script must still be scanned"
+    assert _task244_red(findings) == [], [f.describe() for f in _task244_red(findings)]
+    indicator = [f for f in findings if f.table == "indicator_snapshot"]
+    assert indicator, [f.describe() for f in findings]
+    for finding in indicator:
+        assert "cohort" not in (finding.contract_problem or ""), finding.describe()
+
+
+@pytest.mark.parametrize("variant", ["backup_keyword_arg", "helper_internal_alias"])
+def test_task244_legitimate_renames_stay_proven(tmp_path: Path, variant: str) -> None:
+    def _mutate(source: str) -> str:
+        if variant == "backup_keyword_arg":
+            return _task244_swap_once(
+                source,
+                _TASK244_BACKUP_CALL,
+                "                    indicator_rows = _backup_indicator_snapshot(\n"
+                "                        conn,\n"
+                "                        stock_codes=indicator_codes,\n"
+                "                        target=directory / _INDICATOR_ARTIFACT,\n"
+                "                    )\n",
+            )
+        return _task244_swap_once(
+            source,
+            _TASK244_WRITE_LOOP,
+            "    cohort_codes = stock_codes\n    for stock_code in cohort_codes:\n",
+        )
+
+    findings = _task244_scan(tmp_path, variant, _mutate)
+    assert _task244_red(findings) == [], [
+        f.describe() for f in _task244_red(findings)
+    ]
+
+
+@pytest.mark.parametrize(
+    "variant",
+    [
+        "v4_backup_other_local",
+        "v8_backup_subset_slice",
+        "backup_full_slice_not_proven",
+        "write_loop_subset_slice",
+        "backup_keyword_wrong_name",
+        "backup_dynamic_selection",
+    ],
+)
+def test_task244_cohort_mismatch_is_rejected(tmp_path: Path, variant: str) -> None:
+    def _mutate(source: str) -> str:
+        if variant == "v4_backup_other_local":
+            source = _task244_swap_once(
+                source,
+                _TASK244_COHORT_INIT,
+                _TASK244_COHORT_INIT
+                + "                backup_only_codes = list(indicator_codes)\n",
+            )
+            return _task244_swap_once(
+                source,
+                _TASK244_BACKUP_CALL,
+                "                    indicator_rows = _backup_indicator_snapshot(\n"
+                "                        conn, backup_only_codes, directory / _INDICATOR_ARTIFACT\n"
+                "                    )\n",
+            )
+        if variant == "v8_backup_subset_slice":
+            return _task244_swap_once(
+                source,
+                _TASK244_BACKUP_CALL,
+                "                    indicator_rows = _backup_indicator_snapshot(\n"
+                "                        conn, indicator_codes[:1], directory / _INDICATOR_ARTIFACT\n"
+                "                    )\n",
+            )
+        if variant == "backup_full_slice_not_proven":
+            return _task244_swap_once(
+                source,
+                _TASK244_BACKUP_CALL,
+                "                    indicator_rows = _backup_indicator_snapshot(\n"
+                "                        conn, indicator_codes[:], directory / _INDICATOR_ARTIFACT\n"
+                "                    )\n",
+            )
+        if variant == "write_loop_subset_slice":
+            return _task244_swap_once(
+                source, _TASK244_WRITE_LOOP, "    for stock_code in stock_codes[:1]:\n",
+            )
+        if variant == "backup_keyword_wrong_name":
+            source = _task244_swap_once(
+                source,
+                _TASK244_COHORT_INIT,
+                _TASK244_COHORT_INIT
+                + "                backup_only_codes = list(indicator_codes)\n",
+            )
+            return _task244_swap_once(
+                source,
+                _TASK244_BACKUP_CALL,
+                "                    indicator_rows = _backup_indicator_snapshot(\n"
+                "                        conn,\n"
+                "                        stock_codes=backup_only_codes,\n"
+                "                        target=directory / _INDICATOR_ARTIFACT,\n"
+                "                    )\n",
+            )
+        return _task244_swap_once(
+            source,
+            _TASK244_BACKUP_CALL,
+            "                    indicator_rows = _backup_indicator_snapshot(\n"
+            "                        conn,\n"
+            "                        indicator_codes if indicator_codes else indicator_codes,\n"
+            "                        directory / _INDICATOR_ARTIFACT,\n"
+            "                    )\n",
+        )
+
+    findings = _task244_scan(tmp_path, variant, _mutate)
+    red = _task244_indicator_red(findings)
+    assert red, (variant, [f.describe() for f in findings])
+    assert any("cohort" in (f.contract_problem or "") for f in red), (
+        variant, [f.describe() for f in red],
+    )
+
+
+@pytest.mark.parametrize(
+    "variant",
+    [
+        "backup_removed",
+        "wrong_table",
+        "missing_avg_predicate",
+        "empty_where_false",
+        "write_before_backup",
+    ],
+)
+def test_task244_other_backup_duties_keep_rejecting(tmp_path: Path, variant: str) -> None:
+    def _mutate(source: str) -> str:
+        if variant == "backup_removed":
+            return _task244_swap_once(
+                source, _TASK244_BACKUP_CALL, "                    indicator_rows = 0\n",
+            )
+        if variant == "wrong_table":
+            return _task244_swap_once(
+                source,
+                _TASK244_COPY_TABLE,
+                "                SELECT * FROM price_daily_raw\n",
+            )
+        if variant == "missing_avg_predicate":
+            return _task244_swap_once(
+                source,
+                _TASK244_COPY_PREDICATE,
+                "                WHERE stock_code IN ({slots})\n",
+            )
+        if variant == "empty_where_false":
+            return _task244_swap_once(
+                source,
+                _TASK244_COPY_PREDICATE,
+                "                WHERE FALSE AND avg_volume IS NOT NULL\n",
+            )
+        source = _task244_swap_once(source, _TASK244_BACKUP_CALL, "")
+        return _task244_swap_once(
+            source,
+            _TASK244_WRITE_CALL,
+            _TASK244_WRITE_CALL
+            + "                indicator_rows = _backup_indicator_snapshot(\n"
+            + "                    conn, indicator_codes, directory / _INDICATOR_ARTIFACT\n"
+            + "                )\n",
+        )
+
+    findings = _task244_scan(tmp_path, variant, _mutate)
+    red = _task244_indicator_red(findings)
+    assert red, (variant, [f.describe() for f in findings])
+    assert any("missing proven backup" in (f.contract_problem or "") for f in red), (
+        variant, [f.describe() for f in red],
+    )
+
+# ── task-246：cohort 完整性（别名变异 / 嵌套作用域 / 多来源写入）──────────────
+# task-245 独立复核确认 V4/V8 已修复，但 E12（备份后经别名 append）、E13（写侧
+# 两个 cohort、备份只覆盖一个）、E14（嵌套函数 nonlocal 重绑）仍是 0 violation。
+# 现在判据是 all-pair：写入侧**每一个** cohort 来源都必须由某个备份实参承担；
+# 备份之后该集合对象可能被改写 / 重绑 / 交给不可证明只读的可调用对象一律拒绝。
+_TASK246_UPDATE_ARGS = (
+    '            """UPDATE indicator_snapshot SET avg_volume = avg_volume / ?\n'
+    '               WHERE stock_code = ? AND avg_volume IS NOT NULL""",\n'
+    "            [multiplier, stock_code],"
+)
+_TASK246_TWO_COHORT_ARGS = (
+    '            """UPDATE indicator_snapshot SET avg_volume = avg_volume / ?\n'
+    '               WHERE stock_code IN (?, ?) AND avg_volume IS NOT NULL""",\n'
+    "            [multiplier, stock_code, extra],"
+)
+
+
+def _task246_backup_call(arg: str) -> str:
+    return (
+        "                    indicator_rows = _backup_indicator_snapshot(\n"
+        "                        conn, " + arg + ", directory / _INDICATOR_ARTIFACT\n"
+        "                    )\n"
+    )
+
+
+def _task246_two_cohort_source(source: str, *, backup_arg: str = "indicator_codes") -> str:
+    """写侧两个 cohort（stock_codes + extra_codes），备份只覆盖其中之一。"""
+    source = _task244_swap_once(
+        source,
+        _TASK244_WRITE_LOOP,
+        "    extra_codes = ['600001']\n"
+        "    for stock_code in stock_codes:\n"
+        "        for extra in extra_codes:\n"
+        "            pass\n",
+    )
+    source = _task244_swap_once(source, _TASK246_UPDATE_ARGS, _TASK246_TWO_COHORT_ARGS)
+    return _task244_swap_once(source, _TASK244_BACKUP_CALL, _task246_backup_call(backup_arg))
+
+
+@pytest.mark.parametrize(
+    "variant",
+    [
+        "e12_alias_append_after_backup",
+        "e13_two_write_cohorts_one_backup",
+        "e14_nested_nonlocal_rebind",
+        "e16_alias_mutation_before_backup",
+        "e17_import_rebind",
+        "e18_def_rebind",
+        "e19_match_capture",
+        "e20_unknown_callable",
+        "e21_alias_unknown_callable",
+        "e22_nested_reader_invoked",
+        "e23_item_delete",
+        "e24_alias_extend",
+    ],
+)
+def test_task246_cohort_mutation_and_multi_source_are_rejected(tmp_path: Path, variant: str) -> None:
+    def _mutate(source: str) -> str:
+        if variant == "e12_alias_append_after_backup":
+            return _task244_swap_once(
+                source,
+                _TASK244_BACKUP_CALL,
+                _task246_backup_call("indicator_codes")
+                + "\n                    alias_codes = indicator_codes\n"
+                + "                    alias_codes.append('688999')\n",
+            )
+        if variant == "e13_two_write_cohorts_one_backup":
+            return _task246_two_cohort_source(source)
+        if variant == "e14_nested_nonlocal_rebind":
+            return _task244_swap_once(
+                source,
+                _TASK244_BACKUP_CALL,
+                _task246_backup_call("indicator_codes")
+                + "\n                    def _widen():\n"
+                + "                        nonlocal indicator_codes\n"
+                + "                        indicator_codes = indicator_codes + ['688999']\n"
+                + "                    _widen()\n",
+            )
+        if variant == "e16_alias_mutation_before_backup":
+            source = _task244_swap_once(
+                source,
+                _TASK244_COHORT_INIT,
+                _TASK244_COHORT_INIT + "                alias_codes = indicator_codes\n",
+            )
+            return _task244_swap_once(
+                source,
+                _TASK244_BACKUP_CALL,
+                _task246_backup_call("indicator_codes")
+                + "\n                    alias_codes.append('688999')\n",
+            )
+        if variant == "e17_import_rebind":
+            return _task244_swap_once(
+                source,
+                _TASK244_BACKUP_CALL,
+                _task246_backup_call("indicator_codes")
+                + "\n                    import indicator_codes\n",
+            )
+        if variant == "e18_def_rebind":
+            return _task244_swap_once(
+                source,
+                _TASK244_BACKUP_CALL,
+                _task246_backup_call("indicator_codes")
+                + "\n                    def indicator_codes():\n                        return None\n",
+            )
+        if variant == "e19_match_capture":
+            return _task244_swap_once(
+                source,
+                _TASK244_BACKUP_CALL,
+                _task246_backup_call("indicator_codes")
+                + "\n                    match 1:\n"
+                + "                        case indicator_codes:\n"
+                + "                            pass\n",
+            )
+        if variant == "e20_unknown_callable":
+            return _task244_swap_once(
+                source,
+                _TASK244_BACKUP_CALL,
+                _task246_backup_call("indicator_codes")
+                + "\n                    _mutate_cohort(indicator_codes)\n",
+            )
+        if variant == "e21_alias_unknown_callable":
+            return _task244_swap_once(
+                source,
+                _TASK244_BACKUP_CALL,
+                _task246_backup_call("indicator_codes")
+                + "\n                    alias_codes = indicator_codes\n"
+                + "                    _mutate_cohort(alias_codes)\n",
+            )
+        if variant == "e22_nested_reader_invoked":
+            return _task244_swap_once(
+                source,
+                _TASK244_BACKUP_CALL,
+                _task246_backup_call("indicator_codes")
+                + "\n                    def _peek():\n                        return indicator_codes[0]\n"
+                + "                    _peek()\n",
+            )
+        if variant == "e23_item_delete":
+            return _task244_swap_once(
+                source,
+                _TASK244_BACKUP_CALL,
+                _task246_backup_call("indicator_codes") + "\n                    del indicator_codes[0]\n",
+            )
+        return _task244_swap_once(
+            source,
+            _TASK244_BACKUP_CALL,
+            _task246_backup_call("indicator_codes")
+            + "\n                    alias_codes = indicator_codes\n"
+            + "                    alias_codes.extend(['688999'])\n",
+        )
+
+    findings = _task244_scan(tmp_path, variant, _mutate)
+    red = _task244_indicator_red(findings)
+    assert red, (variant, [f.describe() for f in findings])
+    assert any("cohort" in (f.contract_problem or "") for f in red), (
+        variant, [f.describe() for f in red],
+    )
+
+
+@pytest.mark.parametrize(
+    "variant",
+    [
+        "alias_without_mutation",
+        "two_write_cohorts_one_backup_argument",
+        "helper_internal_alias",
+        "backup_keyword_arg",
+        "literal_tuple_both_sides",
+    ],
+)
+def test_task246_proven_cohorts_stay_accepted(tmp_path: Path, variant: str) -> None:
+    def _mutate(source: str) -> str:
+        if variant == "alias_without_mutation":
+            return _task244_swap_once(
+                source,
+                _TASK244_BACKUP_CALL,
+                _task246_backup_call("indicator_codes")
+                + "\n                    alias_codes = indicator_codes\n",
+            )
+        if variant == "two_write_cohorts_one_backup_argument":
+            source = _task244_swap_once(
+                source,
+                "    clean_turnover: float,\n) -> tuple[int, list[str]]:",
+                "    clean_turnover: float,\n    extra_codes: Sequence[str],\n) -> tuple[int, list[str]]:",
+            )
+            source = _task244_swap_once(
+                source,
+                _TASK244_WRITE_LOOP,
+                "    for stock_code in stock_codes:\n        for extra in extra_codes:\n            pass\n",
+            )
+            source = _task244_swap_once(source, _TASK246_UPDATE_ARGS, _TASK246_TWO_COHORT_ARGS)
+            return _task244_swap_once(
+                source,
+                "                    options.clean_baseline_turnover,\n                )",
+                "                    options.clean_baseline_turnover,\n                    indicator_codes,\n                )",
+            )
+        if variant == "helper_internal_alias":
+            return _task244_swap_once(
+                source,
+                _TASK244_WRITE_LOOP,
+                "    cohort_codes = stock_codes\n    for stock_code in cohort_codes:\n",
+            )
+        if variant == "backup_keyword_arg":
+            return _task244_swap_once(
+                source,
+                _TASK244_BACKUP_CALL,
+                "                    indicator_rows = _backup_indicator_snapshot(\n"
+                "                        conn,\n"
+                "                        stock_codes=indicator_codes,\n"
+                "                        target=directory / _INDICATOR_ARTIFACT,\n"
+                "                    )\n",
+            )
+        source = _task244_swap_once(
+            source,
+            _TASK244_BACKUP_CALL,
+            _task246_backup_call("('688901', '688902')"),
+        )
+        return _task244_swap_once(
+            source,
+            "                    indicator_codes,\n                    options.baseline_window,",
+            "                    ('688901', '688902'),\n                    options.baseline_window,",
+        )
+
+    findings = _task244_scan(tmp_path, variant, _mutate)
+    assert _task244_red(findings) == [], (
+        variant, [f.describe() for f in _task244_red(findings)],
+    )
+
+
+def test_task246_real_product_still_shares_one_proven_cohort(tmp_path: Path) -> None:
+    findings = _task244_scan(tmp_path, "task246_baseline")
+    assert _task244_red(findings) == [], [f.describe() for f in _task244_red(findings)]
+    indicator = [f for f in findings if f.table == "indicator_snapshot"]
+    assert indicator, [f.describe() for f in findings]
+    for finding in indicator:
+        assert "cohort" not in (finding.contract_problem or ""), finding.describe()
+
+
+def test_task246_missing_canonical_guard_helper_is_explicitly_unsupported(tmp_path: Path) -> None:
+    """复制后的 scanner 旁边没有 canonical helper 时不得静默用 args.yes 顶替。"""
+    import importlib.util
+
+    copied_dir = tmp_path / "copied_scanner"
+    copied_dir.mkdir()
+    scanner = copied_dir / "verify_no_dangerous_maintenance.py"
+    scanner.write_text(
+        (SCRIPTS_DIR / "verify_no_dangerous_maintenance.py").read_text(encoding="utf-8"),
+        encoding="utf-8",
+    )
+    assert not (copied_dir / "_maintenance_safety.py").exists()
+    spec = importlib.util.spec_from_file_location("verify_246_copy", scanner)
+    module = importlib.util.module_from_spec(spec)
+    assert spec.loader is not None
+    sys.modules["verify_246_copy"] = module
+    spec.loader.exec_module(module)
+    names, problem = module._imported_guard_functions_ex(
+        __import__("ast").parse(
+            "from _maintenance_safety import confirm_destructive\n",
+        )
+    )
+    assert names == frozenset()
+    assert "unsupported" in problem and "dependency hint" in problem, problem
+    assert "args.yes" in problem, problem
