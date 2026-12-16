@@ -3793,6 +3793,37 @@ _TASK246_TWO_COHORT_ARGS = (
     '               WHERE stock_code IN (?, ?) AND avg_volume IS NOT NULL""",\n'
     "            [multiplier, stock_code, extra],"
 )
+# task-260: the runtime primary-key coverage guard must name the same query and
+# cohort as the write.  Fixtures that change the write SQL/params must keep the
+# guard in sync, otherwise the guard is a stale report rather than coverage.
+_TASK260_INDICATOR_GUARD_OLD = (
+    "                update_sql=(\n"
+    '                    "UPDATE indicator_snapshot SET avg_volume = avg_volume / ? "\n'
+    '                    "WHERE stock_code = ? AND avg_volume IS NOT NULL"\n'
+    "                ),\n"
+    "                params=[multiplier, stock_code],\n"
+)
+_TASK260_INDICATOR_GUARD_TWO_COHORT = (
+    "                update_sql=(\n"
+    '                    "UPDATE indicator_snapshot SET avg_volume = avg_volume / ? "\n'
+    '                    "WHERE stock_code IN (?, ?) AND avg_volume IS NOT NULL"\n'
+    "                ),\n"
+    "                params=[multiplier, stock_code, extra],\n"
+)
+_TASK260_INDICATOR_GUARD_NO_AVG = (
+    "                update_sql=(\n"
+    '                    "UPDATE indicator_snapshot SET avg_volume = 42 "\n'
+    '                    "WHERE stock_code = ?"\n'
+    "                ),\n"
+    "                params=[stock_code],\n"
+)
+_TASK260_INDICATOR_GUARD_EXTRA_FILTER = (
+    "                update_sql=(\n"
+    '                    "UPDATE indicator_snapshot SET avg_volume = 42 "\n'
+    '                    "WHERE stock_code = ? AND avg_volume > 0"\n'
+    "                ),\n"
+    "                params=[stock_code],\n"
+)
 
 
 def _task246_backup_call(arg: str) -> str:
@@ -3967,6 +3998,9 @@ def test_task246_proven_cohorts_stay_accepted(tmp_path: Path, variant: str) -> N
                 "    for stock_code in stock_codes:\n        for extra in extra_codes:\n            pass\n",
             )
             source = _task244_swap_once(source, _TASK246_UPDATE_ARGS, _TASK246_TWO_COHORT_ARGS)
+            source = _task244_swap_once(
+                source, _TASK260_INDICATOR_GUARD_OLD, _TASK260_INDICATOR_GUARD_TWO_COHORT,
+            )
             return _task244_swap_once(
                 source,
                 "                    options.clean_baseline_turnover,\n                )",
@@ -4327,10 +4361,15 @@ def _task249_variant(source: str, variant: str) -> str:
             "    for factor in [1.0, 100.0]:\n"
             "        pass\n",
         )
-        return _task244_swap_once(
+        source = _task244_swap_once(
             source,
             "            [multiplier, stock_code],",
             "            [factor, stock_code],",
+        )
+        return _task244_swap_once(
+            source,
+            "                params=[multiplier, stock_code],",
+            "                params=[factor, stock_code],",
         )
     if variant == "e13c_two_in_code_both_backed_scalar_rename":
         source = _task244_swap_once(
@@ -4357,6 +4396,14 @@ def _task249_variant(source: str, variant: str) -> str:
             + "            [factor, stock_code, extra],"
         )
         source = _task244_swap_once(source, _TASK246_UPDATE_ARGS, update)
+        source = _task244_swap_once(
+            source, _TASK260_INDICATOR_GUARD_OLD, _TASK260_INDICATOR_GUARD_TWO_COHORT,
+        )
+        source = _task244_swap_once(
+            source,
+            "                params=[multiplier, stock_code, extra],",
+            "                params=[factor, stock_code, extra],",
+        )
         source = _task244_swap_once(
             source,
             "                    options.clean_baseline_turnover,\n                )",
@@ -5604,7 +5651,18 @@ def test_task257_reversed_equality_only_accepts_identity_columns(
     tmp_path: Path, name: str, old: str, new: str, expect_red: bool,
 ) -> None:
     def _mutate(source: str) -> str:
-        return _task244_swap_once(source, old, new)
+        # task-260: keep the coverage guard on the same query as the write; a
+        # stale guard is not coverage even when the write itself stays bounded.
+        source = _task244_swap_once(
+            source,
+            "                    \"WHERE stock_code = ? AND avg_volume IS NOT NULL\"\n",
+            f"                    \"{new}\"\n",
+        )
+        return _task244_swap_once(
+            source,
+            '               WHERE stock_code = ? AND avg_volume IS NOT NULL"""',
+            '               ' + new + '"""',
+        )
     findings = _task244_scan(tmp_path, "task257_" + name, _mutate)
     red = _task244_indicator_red(findings)
     if expect_red:
@@ -5635,20 +5693,29 @@ def test_task257_indicator_write_always_requires_actual_row_coverage(
                 '            """UPDATE indicator_snapshot SET avg_volume = avg_volume / ?\n               WHERE stock_code = ? AND avg_volume IS NOT NULL""",',
                 '            """UPDATE indicator_snapshot SET avg_volume = 42\n               WHERE stock_code = ?""",',
             )
-            return _task244_swap_once(source, old_args, "            [stock_code],\n")
+            source = _task244_swap_once(source, old_args, "            [stock_code],\n")
+            return _task244_swap_once(
+                source, _TASK260_INDICATOR_GUARD_OLD, _TASK260_INDICATOR_GUARD_NO_AVG,
+            )
         if variant == "removed_avg_extra_filter":
             source = _task244_swap_once(
                 source,
                 '            """UPDATE indicator_snapshot SET avg_volume = avg_volume / ?\n               WHERE stock_code = ? AND avg_volume IS NOT NULL""",',
                 '            """UPDATE indicator_snapshot SET avg_volume = 42\n               WHERE stock_code = ? AND avg_volume > 0""",',
             )
-            return _task244_swap_once(source, old_args, "            [stock_code],\n")
+            source = _task244_swap_once(source, old_args, "            [stock_code],\n")
+            return _task244_swap_once(
+                source, _TASK260_INDICATOR_GUARD_OLD, _TASK260_INDICATOR_GUARD_EXTRA_FILTER,
+            )
         source = _task244_swap_once(
             source,
             '            """UPDATE indicator_snapshot SET avg_volume = avg_volume / ?\n               WHERE stock_code = ? AND avg_volume IS NOT NULL""",',
             '            """UPDATE indicator_snapshot SET avg_volume = 42\n               WHERE stock_code = ?""",',
         )
         source = _task244_swap_once(source, old_args, "            [stock_code],\n")
+        source = _task244_swap_once(
+            source, _TASK260_INDICATOR_GUARD_OLD, _TASK260_INDICATOR_GUARD_NO_AVG,
+        )
         return _task244_swap_once(
             source,
             "                WHERE stock_code IN ({slots}) AND avg_volume IS NOT NULL\n",
@@ -5770,3 +5837,461 @@ def test_task257_native_readonly_cohort_methods_stay_clean(tmp_path: Path) -> No
         )
     findings = _task244_scan(tmp_path, "task257_native_readonly", _mutate)
     assert _task244_red(findings) == [], [f.describe() for f in findings]
+
+
+# --------------------------------------------------------------------------- #
+# task-260: runtime primary-key backup coverage in the main verifier
+# --------------------------------------------------------------------------- #
+_TASK260_ROWS = "repair_star_volume_rows.py"
+_TASK260_X100 = "repair_star_volume_x100.py"
+_TASK260_HISTORY = "repair_insurance_contract_liabilities_history.py"
+
+_TASK260_ROWS_RAW_GUARD = (
+    '            raw_coverage = require_update_backup_coverage(\n'
+    '                conn,\n'
+    '                table="price_daily_raw",\n'
+    '                update_sql=f"UPDATE price_daily_raw SET volume = volume / 100.0 WHERE {raw_where}",\n'
+    '                params=list(VWAP_POLLUTED),\n'
+    '                primary_key=("stock_code", "trade_date"),\n'
+    '                backup_path=backup_dir / "price_daily_raw.parquet",\n'
+    '                backup_dir=backup_dir,\n'
+    '                paths=paths,\n'
+    '            )\n'
+)
+_TASK260_ROWS_IND_GUARD = (
+    '    coverage = require_update_backup_coverage(\n'
+    '        conn,\n'
+    '        table="indicator_snapshot",\n'
+    '        update_sql=update_sql,\n'
+    '        params=list(codes),\n'
+    '        primary_key=("stock_code", "report_date"),\n'
+    '        backup_path=coverage_args[1],\n'
+    '        backup_dir=coverage_args[0],\n'
+    '        paths=coverage_args[2],\n'
+    '    )\n'
+)
+_TASK260_ROWS_SCOPE = (
+    '                with _recompute_coverage_scope(\n'
+    '                    conn,\n'
+    '                    backup_dir=backup_dir,\n'
+    '                    backup_path=backup_dir / "indicator_snapshot.parquet",\n'
+    '                    paths=paths,\n'
+    '                ):\n'
+    '                    stats["avg_volume_rows"] = recompute_avg_volume(conn, target_codes)\n'
+)
+_TASK260_X100_APPLY_GUARD = (
+    '        coverage = require_update_backup_coverage(\n'
+    '            conn,\n'
+    '            table=name,\n'
+    '            update_sql=sql,\n'
+    '            params=params,\n'
+    '            primary_key=("stock_code", "trade_date"),\n'
+    '            backup_path=backup_dir / f"{name}.parquet",\n'
+    '            backup_dir=backup_dir,\n'
+    '            paths=paths,\n'
+    '        )\n'
+)
+_TASK260_X100_IND_GUARD = (
+    '            coverage = require_update_backup_coverage(\n'
+    '                conn,\n'
+    '                table="indicator_snapshot",\n'
+    '                update_sql=(\n'
+    '                    "UPDATE indicator_snapshot SET avg_volume = avg_volume / ? "\n'
+    '                    "WHERE stock_code = ? AND avg_volume IS NOT NULL"\n'
+    '                ),\n'
+    '                params=[multiplier, stock_code],\n'
+    '                primary_key=("stock_code", "report_date"),\n'
+    '                backup_path=coverage_args[1],\n'
+    '                backup_dir=coverage_args[0],\n'
+    '                paths=coverage_args[2],\n'
+    '            )\n'
+)
+_TASK260_X100_BIND = (
+    '                _indicator_token = _bind_indicator_coverage(\n'
+    '                    conn,\n'
+    '                    backup_dir=directory,\n'
+    '                    backup_path=directory / _INDICATOR_ARTIFACT,\n'
+    '                    paths=paths,\n'
+    '                )\n'
+)
+
+
+def _task260_scan(tmp_path: Path, name: str, script: str, mutate=None) -> list:
+    source = (SCRIPTS_DIR / script).read_text(encoding="utf-8")
+    mutated = source if mutate is None else mutate(source)
+    if mutate is not None:
+        assert mutated != source, f"{script}:{name} mutation did not change source"
+    case = tmp_path / name
+    case.mkdir()
+    target = case / script
+    target.write_text(mutated, encoding="utf-8")
+    return scan_script(target, root=case)
+
+
+def _task260_red(findings) -> list:
+    return [finding for finding in findings if finding.violation]
+
+
+def _task260_rows_copy(source: str, variant: str) -> str:
+    old = '            f"COPY (SELECT * FROM {table} WHERE stock_code IN ({slots}) "'
+    if variant == "narrow":
+        return _task244_swap_once(
+            source, old, '            f"COPY (SELECT * FROM {table} WHERE stock_code = \'688001\' "',
+        )
+    if variant == "where_zero":
+        return _task244_swap_once(source, old, '            f"COPY (SELECT * FROM {table} WHERE 0 "')
+    if variant == "where_true":
+        return _task244_swap_once(source, old, '            f"COPY (SELECT * FROM {table} WHERE 1 = 1 "')
+    if variant == "short_slots":
+        return _task244_swap_once(
+            source,
+            '                    slots = ", ".join("?" for _ in target_codes)\n'
+            '                    copied = conn.execute(\n'
+            '                        f"COPY (SELECT * FROM {table} ',
+            '                    slots = ", ".join("?" for _ in ["688001"])\n'
+            '                    copied = conn.execute(\n'
+            '                        f"COPY (SELECT * FROM {table} ',
+        )
+    if variant == "short_payload":
+        return _task244_swap_once(
+            source,
+            "            target_codes = sorted(affected | raw_target_codes | qfq_target_codes)",
+            "            target_codes = sorted(affected | raw_target_codes | qfq_target_codes)[:1]",
+        )
+    if variant == "dynamic_pred":
+        source = _task244_swap_once(source, old, '            f"COPY (SELECT * FROM {table} WHERE {_pred} "')
+        source = _task244_swap_once(
+            source, "    try:\n        # 外层单写者锁",
+            "    _pred = _pick_pred_260(\"stock_code = '688001'\")\n    try:\n        # 外层单写者锁",
+        )
+        return _task244_swap_once(
+            source, 'if __name__ == "__main__":',
+            'def _pick_pred_260(_x):\n    return _x\n\n\nif __name__ == "__main__":',
+        )
+    raise AssertionError(variant)
+
+
+@pytest.mark.parametrize(
+    "variant", ["narrow", "where_zero", "where_true", "short_slots", "short_payload", "dynamic_pred"],
+)
+def test_task260_rows_copy_alone_is_not_runtime_key_coverage(tmp_path: Path, variant: str) -> None:
+    covered = _task260_scan(
+        tmp_path, "rows_covered_" + variant, _TASK260_ROWS,
+        lambda source: _task260_rows_copy(source, variant),
+    )
+    assert _task260_red(covered) == [], [f.describe() for f in covered]
+
+    def _drop_guard(source: str) -> str:
+        return _task244_swap_once(
+            _task260_rows_copy(source, variant), _TASK260_ROWS_RAW_GUARD, "",
+        )
+
+    findings = _task260_scan(tmp_path, "rows_unguarded_" + variant, _TASK260_ROWS, _drop_guard)
+    red = _task260_red(findings)
+    assert red, [f.describe() for f in findings]
+    text = " | ".join(f.contract_problem or "" for f in red)
+    assert "coverage guard" in text or "backup" in text, text
+    assert any(finding.table == "price_daily_raw" for finding in red)
+
+
+def test_task260_history_canonical_missing_table_survives_alternate_copy(tmp_path: Path) -> None:
+    baseline = _task260_scan(tmp_path, "hist_baseline", _TASK260_HISTORY)
+    assert _task260_red(baseline) == [], [f.describe() for f in baseline]
+
+    def _narrow_copy(source: str) -> str:
+        source = _task244_swap_once(
+            source,
+            "from scripts._maintenance_safety import backup_tables  # noqa: E402",
+            "from scripts._maintenance_safety import backup_tables  # noqa: E402\n"
+            "from scripts._maintenance_safety import resolve_backup_destination  # noqa: E402",
+        )
+        return _task244_swap_once(
+            source,
+            "        with duck.transaction() as connection:\n"
+            "            updated = connection.execute(update_sql(wanted)).fetchone()[0]\n",
+            "        _bk260 = resolve_backup_destination(\"task260\", env=\"prod\", run_root=None, project_root=None, components=(\"task260\",))\n"
+            "        with duck.transaction() as connection:\n"
+            "            copy_target260 = str(_bk260 / \"bs.parquet\").replace(\"'\", \"''\")\n"
+            "            connection.execute(f\"COPY (SELECT * FROM balance_sheet WHERE stock_code = '688001') TO '{copy_target260}' (FORMAT PARQUET)\")\n"
+            "            updated = connection.execute(update_sql(wanted)).fetchone()[0]\n",
+        )
+
+    def _miss_balance_sheet(source: str) -> str:
+        return _task244_swap_once(
+            source,
+            'backup_tables(duck, ["balance_sheet", "indicator_null_reason"], BACKUP_TAG)',
+            'backup_tables(duck, ["indicator_null_reason"], BACKUP_TAG)',
+        )
+
+    missing = _task260_scan(tmp_path, "hist_missing", _TASK260_HISTORY, _miss_balance_sheet)
+    missing_red = _task260_red(missing)
+    assert missing_red, [f.describe() for f in missing]
+    assert any(
+        "canonical backup_tables" in (finding.contract_problem or "")
+        and "balance_sheet" in (finding.contract_problem or "")
+        for finding in missing_red
+    ), [f.describe() for f in missing_red]
+
+    both = _task260_scan(
+        tmp_path, "hist_missing_plus_copy", _TASK260_HISTORY,
+        lambda source: _narrow_copy(_miss_balance_sheet(source)),
+    )
+    both_red = _task260_red(both)
+    assert both_red, [f.describe() for f in both]
+    assert any(
+        "canonical backup_tables" in (finding.contract_problem or "")
+        and "balance_sheet" in (finding.contract_problem or "")
+        for finding in both_red
+    ), [f.describe() for f in both_red]
+    assert not [
+        finding for finding in both
+        if not finding.violation and "validated_literal_update" in (finding.proof or "")
+    ]
+
+    kept = _task260_scan(tmp_path, "hist_baseline_plus_copy", _TASK260_HISTORY, _narrow_copy)
+    assert _task260_red(kept) == [], [f.describe() for f in kept]
+
+
+def test_task260_dead_canonical_backup_is_not_accepted(tmp_path: Path) -> None:
+    old = (
+        "    if backup:\n"
+        "        report[\"backup_dir\"] = str(\n"
+        "            backup_tables(duck, [\"balance_sheet\", \"indicator_null_reason\"], BACKUP_TAG)\n"
+        "        )\n"
+    )
+    new = (
+        "    if backup:\n"
+        "        if False:\n"
+        "            report[\"backup_dir\"] = str(\n"
+        "                backup_tables(duck, [\"balance_sheet\", \"indicator_null_reason\"], BACKUP_TAG)\n"
+        "            )\n"
+    )
+    findings = _task260_scan(
+        tmp_path, "hist_dead_backup", _TASK260_HISTORY,
+        lambda source: _task244_swap_once(source, old, new),
+    )
+    red = _task260_red(findings)
+    assert red, [f.describe() for f in findings]
+    text = " | ".join(f.contract_problem or "" for f in red)
+    assert "statically dead" in text or "canonical backup_tables" in text, text
+
+
+@pytest.mark.parametrize(
+    ("name", "old", "new"),
+    [
+        ("sql", '                update_sql=f"UPDATE price_daily_raw SET volume = volume / 100.0 WHERE {raw_where}",',
+         '                update_sql="UPDATE price_daily_raw SET volume = volume / 2.0 WHERE stock_code = \'688001\'",'),
+        ("params", '                params=list(VWAP_POLLUTED),\n                primary_key=("stock_code", "trade_date"),\n                backup_path=backup_dir / "price_daily_raw.parquet",',
+         '                params=list(VWAP_CLEAN),\n                primary_key=("stock_code", "trade_date"),\n                backup_path=backup_dir / "price_daily_raw.parquet",'),
+        ("table", '                table="price_daily_raw",\n                update_sql=f"UPDATE price_daily_raw SET volume = volume / 100.0 WHERE {raw_where}",',
+         '                table="price_daily_qfq",\n                update_sql=f"UPDATE price_daily_raw SET volume = volume / 100.0 WHERE {raw_where}",'),
+        ("conn", '            raw_coverage = require_update_backup_coverage(\n                conn,',
+         '            raw_coverage = require_update_backup_coverage(\n                duck,'),
+        ("backup_path", '                backup_path=backup_dir / "price_daily_raw.parquet",\n                backup_dir=backup_dir,\n                paths=paths,\n            )\n            logger.info(\n                "[COVERAGE] price_daily_raw',
+         '                backup_path=backup_dir / "price_daily_qfq.parquet",\n                backup_dir=backup_dir,\n                paths=paths,\n            )\n            logger.info(\n                "[COVERAGE] price_daily_raw'),
+        ("paths", '                backup_path=backup_dir / "price_daily_raw.parquet",\n                backup_dir=backup_dir,\n                paths=paths,',
+         '                backup_path=backup_dir / "price_daily_raw.parquet",\n                backup_dir=backup_dir,\n                paths=None,'),
+        ("primary_key", '                primary_key=("stock_code", "trade_date"),\n                backup_path=backup_dir / "price_daily_raw.parquet",',
+         '                primary_key=("stock_code", "report_date"),\n                backup_path=backup_dir / "price_daily_raw.parquet",'),
+    ],
+)
+def test_task260_guard_must_match_write_facts(tmp_path: Path, name: str, old: str, new: str) -> None:
+    findings = _task260_scan(
+        tmp_path, "rows_guard_" + name, _TASK260_ROWS,
+        lambda source: _task244_swap_once(source, old, new),
+    )
+    red = _task260_red(findings)
+    assert red, [f.describe() for f in findings]
+    text = " | ".join(f.contract_problem or "" for f in red)
+    assert "coverage guard" in text or "backup" in text, text
+
+
+@pytest.mark.parametrize(
+    ("name", "old", "new"),
+    [
+        ("guard_sql", '            update_sql=sql,\n            params=params,',
+         '            update_sql=_APPLY_SQL_RAW,\n            params=params,'),
+        ("guard_table", '            table=name,\n            update_sql=sql,',
+         '            table="price_daily_qfq",\n            update_sql=sql,'),
+        ("guard_conn", '        coverage = require_update_backup_coverage(\n            conn,',
+         '        coverage = require_update_backup_coverage(\n            duck,'),
+        ("guard_path", '            backup_path=backup_dir / f"{name}.parquet",',
+         '            backup_path=backup_dir / "price_daily_qfq.parquet",'),
+        ("guard_paths", '            backup_dir=backup_dir,\n            paths=paths,\n        )\n        logger.info(',
+         '            backup_dir=backup_dir,\n            paths=None,\n        )\n        logger.info('),
+        ("primary_key", '            primary_key=("stock_code", "trade_date"),\n            backup_path=backup_dir / f"{name}.parquet",',
+         '            primary_key=("stock_code", "report_date"),\n            backup_path=backup_dir / f"{name}.parquet",'),
+        ("append_params", '        guarded.append((sql, params))\n',
+         '        guarded.append((sql, [multiplier, "688001", item.boundary, VWAP_LOW, VWAP_HIGH]))\n'),
+        ("slice_loop", '    for item in plan.items:\n        params = [multiplier,',
+         '    for item in plan.items[:1]:\n        params = [multiplier,'),
+        ("write_direct", '    for sql, params in guarded:\n        changed = conn.execute(sql, params).fetchall()',
+         '    for sql, params in guarded:\n        changed = conn.execute(sql, [multiplier, "688001", "2026-07-31", VWAP_LOW, VWAP_HIGH]).fetchall()'),
+        ("write_rebind", '    for sql, params in guarded:\n        changed = conn.execute(sql, params).fetchall()',
+         '    for sql, params in guarded:\n        params = [multiplier, "688001", "2026-07-31", VWAP_LOW, VWAP_HIGH]\n        changed = conn.execute(sql, params).fetchall()'),
+    ],
+)
+def test_task260_x100_guard_and_pair_coverage(tmp_path: Path, name: str, old: str, new: str) -> None:
+    findings = _task260_scan(
+        tmp_path, "x100_" + name, _TASK260_X100,
+        lambda source: _task244_swap_once(source, old, new),
+    )
+    red = _task260_red(findings)
+    assert red, (name, [f.describe() for f in findings])
+
+
+def test_task260_x100_copy_guard_and_restore_paths(tmp_path: Path) -> None:
+    baseline = _task260_scan(tmp_path, "x100_baseline", _TASK260_X100)
+    assert _task260_red(baseline) == [], [f.describe() for f in baseline]
+    restore = [finding for finding in baseline if finding.line > 1400]
+    assert restore and all(not finding.violation for finding in restore)
+
+    def _narrow(source: str) -> str:
+        return _task244_swap_once(
+            source,
+            '                WHERE t.volume IS NOT NULL AND {_VWAP_GUARD_SQL}\n',
+            '                WHERE t.stock_code = \'688001\' AND t.volume IS NOT NULL AND {_VWAP_GUARD_SQL}\n',
+        )
+
+    with_guard = _task260_scan(tmp_path, "x100_narrow_guard", _TASK260_X100, _narrow)
+    assert _task260_red(with_guard) == [], [f.describe() for f in with_guard]
+    without_guard = _task260_scan(
+        tmp_path, "x100_narrow_no_guard", _TASK260_X100,
+        lambda source: _task244_swap_once(_narrow(source), _TASK260_X100_APPLY_GUARD, ""),
+    )
+    assert _task260_red(without_guard), [f.describe() for f in without_guard]
+
+
+def test_task260_x100_scalar_alias_and_plan_table_guard_stay_proven(tmp_path: Path) -> None:
+    x100_base = (SCRIPTS_DIR / _TASK260_X100).read_text(encoding="utf-8")
+    scalar = _task244_swap_once(
+        _task244_swap_once(
+            _task244_swap_once(
+                x100_base, "    handled = 0\n",
+                "    handled = 0\n    for factor in [1.0, 100.0]:\n        pass\n",
+            ),
+            "            [multiplier, stock_code],", "            [factor, stock_code],",
+        ),
+        "                params=[multiplier, stock_code],",
+        "                params=[factor, stock_code],",
+    )
+    findings = _task260_scan(tmp_path, "x100_scalar_alias", _TASK260_X100, lambda _s: scalar)
+    assert _task260_red(findings) == [], [f.describe() for f in findings]
+
+    plan_table = _task244_swap_once(
+        x100_base, '            table=name,\n            update_sql=sql,',
+        '            table=plan.table,\n            update_sql=sql,',
+    )
+    findings = _task260_scan(tmp_path, "x100_plan_table", _TASK260_X100, lambda _s: plan_table)
+    assert _task260_red(findings) == [], [f.describe() for f in findings]
+
+
+def test_task260_guard_aliases_are_canonical_only(tmp_path: Path) -> None:
+    rows_base = (SCRIPTS_DIR / _TASK260_ROWS).read_text(encoding="utf-8")
+    imp = "    require_update_backup_coverage,\n"
+    direct = _task244_swap_once(
+        rows_base, imp, "    require_update_backup_coverage as _cover,\n",
+    ).replace("require_update_backup_coverage(", "_cover(")
+    module_import = _task244_swap_once(
+        _task244_swap_once(rows_base, imp, ""),
+        "from app.core.storage.duckdb_store import DuckDBStore  # noqa: E402\n",
+        "import scripts._maintenance_safety as _ms  # noqa: E402\n"
+        "from app.core.storage.duckdb_store import DuckDBStore  # noqa: E402\n",
+    ).replace("require_update_backup_coverage(", "_ms.require_update_backup_coverage(")
+    from_scripts = _task244_swap_once(
+        _task244_swap_once(rows_base, imp, ""),
+        "from app.core.storage.duckdb_store import DuckDBStore  # noqa: E402\n",
+        "from scripts import _maintenance_safety as _ms  # noqa: E402\n"
+        "from app.core.storage.duckdb_store import DuckDBStore  # noqa: E402\n",
+    ).replace("require_update_backup_coverage(", "_ms.require_update_backup_coverage(")
+    assigned = _task244_swap_once(
+        rows_base, "logging.basicConfig(",
+        "_cover = require_update_backup_coverage\n\nlogging.basicConfig(",
+    ).replace("require_update_backup_coverage(", "_cover(")
+    for name, source in (("direct", direct), ("module", module_import),
+                         ("from_scripts", from_scripts), ("assigned", assigned)):
+        findings = _task260_scan(tmp_path, "alias_" + name, _TASK260_ROWS, lambda _s, text=source: text)
+        assert _task260_red(findings) == [], (name, [f.describe() for f in findings])
+
+    def _fake_local(source: str) -> str:
+        fake = "def require_update_backup_coverage(*args, **kwargs):\n    return None\n\n\n"
+        source = _task244_swap_once(source, imp, "")
+        return _task244_swap_once(
+            source, "def _star_where(alias: str) -> str:", fake + "def _star_where(alias: str) -> str:",
+        )
+
+    def _fake_import(source: str) -> str:
+        source = _task244_swap_once(source, imp, "")
+        return _task244_swap_once(
+            source,
+            "from app.core.storage.duckdb_store import DuckDBStore  # noqa: E402\n",
+            "from scripts.fake_module import require_update_backup_coverage  # noqa: E402\n"
+            "from app.core.storage.duckdb_store import DuckDBStore  # noqa: E402\n",
+        )
+
+    for name, mutate in (("fake_local", _fake_local), ("fake_import", _fake_import)):
+        findings = _task260_scan(tmp_path, "alias_" + name, _TASK260_ROWS, mutate)
+        assert _task260_red(findings), (name, [f.describe() for f in findings])
+
+
+def test_task260_indicator_binding_and_token_scope_are_required(tmp_path: Path) -> None:
+    rows_base = (SCRIPTS_DIR / _TASK260_ROWS).read_text(encoding="utf-8")
+    x100_base = (SCRIPTS_DIR / _TASK260_X100).read_text(encoding="utf-8")
+    cases = [
+        ("rows_no_guard", _TASK260_ROWS, rows_base,
+         lambda source: _task244_swap_once(source, _TASK260_ROWS_IND_GUARD, "")),
+        ("rows_no_scope", _TASK260_ROWS, rows_base,
+         lambda source: _task244_swap_once(
+             source, _TASK260_ROWS_SCOPE,
+             "                stats[\"avg_volume_rows\"] = recompute_avg_volume(conn, target_codes)\n",
+         )),
+        ("rows_wrong_path", _TASK260_ROWS, rows_base,
+         lambda source: _task244_swap_once(
+             source, '                    backup_path=backup_dir / "indicator_snapshot.parquet",',
+             '                    backup_path=backup_dir / "bogus.parquet",',
+         )),
+        ("rows_wrong_conn", _TASK260_ROWS, rows_base,
+         lambda source: _task244_swap_once(
+             source, "                with _recompute_coverage_scope(\n                    conn,",
+             "                with _recompute_coverage_scope(\n                    duck,",
+         )),
+        ("rows_break_reset", _TASK260_ROWS, rows_base,
+         lambda source: _task244_swap_once(
+             source, "    finally:\n        _reset_recompute_coverage(token)",
+             "    finally:\n        pass",
+         )),
+        ("x100_no_ind_guard", _TASK260_X100, x100_base,
+         lambda source: _task244_swap_once(source, _TASK260_X100_IND_GUARD, "")),
+        ("x100_no_bind", _TASK260_X100, x100_base,
+         lambda source: _task244_swap_once(source, _TASK260_X100_BIND, "")),
+        ("x100_bind_wrong_path", _TASK260_X100, x100_base,
+         lambda source: _task244_swap_once(
+             source, "                    backup_path=directory / _INDICATOR_ARTIFACT,",
+             "                    backup_path=directory / \"bogus.parquet\",",
+         )),
+        ("x100_bind_wrong_conn", _TASK260_X100, x100_base,
+         lambda source: _task244_swap_once(
+             source, "                _indicator_token = _bind_indicator_coverage(\n                    conn,",
+             "                _indicator_token = _bind_indicator_coverage(\n                    duck,",
+         )),
+        ("x100_extra_bind", _TASK260_X100, x100_base,
+         lambda source: _task244_swap_once(
+             source,
+             "                _indicator_token = _bind_indicator_coverage(\n",
+             "                _indicator_coverage_binding.set((duck, directory, directory / \"bogus.parquet\", paths))\n"
+             "                _indicator_token = _bind_indicator_coverage(\n",
+         )),
+        ("x100_break_finally", _TASK260_X100, x100_base,
+         lambda source: _task244_swap_once(
+             source,
+             "        if _indicator_token is not None:\n            _reset_indicator_coverage(_indicator_token)",
+             "        if _indicator_token is not None:\n            pass",
+         )),
+    ]
+    for name, script, base, mutate in cases:
+        findings = _task260_scan(tmp_path, name, script, lambda _s, base=base, mutate=mutate: mutate(base))
+        assert _task260_red(findings), (name, [f.describe() for f in findings])
+
+    for name, script in (("rows", _TASK260_ROWS), ("x100", _TASK260_X100)):
+        findings = _task260_scan(tmp_path, "baseline_" + name, script)
+        assert _task260_red(findings) == [], (name, [f.describe() for f in findings])

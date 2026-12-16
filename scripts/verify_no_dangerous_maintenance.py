@@ -136,8 +136,12 @@ _CONTEXT_MODULES = {
         "require_formal_maintenance_paths", "resolve_and_validate_paths", "DatabasePathSet",
     },
     "app.core.storage.schema": {"init_duckdb_schema"},
-    "scripts._maintenance_safety": {"backup_tables", "confirm_destructive"},
-    "_maintenance_safety": {"backup_tables", "confirm_destructive"},
+    "scripts._maintenance_safety": {
+        "backup_tables", "confirm_destructive", "require_update_backup_coverage",
+    },
+    "_maintenance_safety": {
+        "backup_tables", "confirm_destructive", "require_update_backup_coverage",
+    },
     **_STORE_MODULES,
 }
 _PROTECTED_DB_METHODS = frozenset({"transaction", "write_connection"})
@@ -1902,6 +1906,268 @@ def _readonly_sql_parameters(tree: ast.Module) -> dict[int, set[str]]:
     return result
 
 
+def _coverage_assignments(function: ast.FunctionDef | ast.AsyncFunctionDef) -> dict[str, list[ast.expr]]:
+    """Local assignments (including tuple-unpack) for the coverage-query proof."""
+    result: dict[str, list[ast.expr]] = {}
+
+    def record(target: ast.expr, value: ast.expr) -> None:
+        if isinstance(target, ast.Name):
+            result.setdefault(target.id, []).append(value)
+        elif isinstance(target, (ast.Tuple, ast.List)):
+            if isinstance(value, (ast.Tuple, ast.List)) and len(target.elts) == len(value.elts):
+                for item, expression in zip(target.elts, value.elts, strict=True):
+                    record(item, expression)
+            else:
+                # Tuple-unpacked call result (e.g. target_select, params = parse(...)).
+                for item in target.elts:
+                    record(item, value)
+
+    for node in ast.walk(function):
+        if isinstance(node, ast.Assign):
+            for target in node.targets:
+                record(target, node.value)
+        elif isinstance(node, ast.AnnAssign) and node.value is not None:
+            record(node.target, node.value)
+    return result
+
+
+def _fragment_text_safe(value: str) -> bool:
+    tokens = _sqlite_tokens(value)
+    if any(token.kind == "symbol" and token.value == ";" for token in tokens):
+        return False
+    words = {token.value for token in tokens if token.kind == "word"}
+    return not (words & _READONLY_BANNED_WORDS)
+
+
+def _coverage_parse_select_only(functions, cache, name: str, depth: int = 0) -> bool:
+    """The helper's UPDATE->SELECT derivation rejects DML, ';' and extra clauses."""
+    if name in cache:
+        return cache[name]
+    if depth > 2:
+        return False
+    function = functions.get(name)
+    if function is None:
+        cache[name] = False
+        return False
+    source = ast.unparse(function)
+    assignments = _coverage_assignments(function)
+    target_select = assignments.get("target_select", [])
+    if not target_select:
+        cache[name] = False
+        return False
+    if not any("SELECT DISTINCT" in ast.unparse(value) for value in target_select):
+        cache[name] = False
+        return False
+    required = (
+        "_COVERAGE_FORBIDDEN_KEYWORDS",
+        "_COVERAGE_WHERE_FORBIDDEN",
+        "target_token.text.lower() != table",
+        "where_index is None",
+        "';'",
+    )
+    ok = all(marker in source for marker in required)
+    returns = [node for node in ast.walk(function) if isinstance(node, ast.Return) and node.value is not None]
+    if not returns:
+        cache[name] = False
+        return False
+    tuple_returns = [
+        node.value for node in returns
+        if isinstance(node.value, ast.Tuple) and node.value.elts
+        and isinstance(node.value.elts[0], ast.Name)
+        and node.value.elts[0].id == "target_select"
+    ]
+    if not tuple_returns:
+        cache[name] = False
+        return False
+    cache[name] = ok
+    return ok
+
+
+def _coverage_sql_arg_proof(
+    expr: ast.expr, function, assignments, parse_ok, *, fragment: bool = False, depth: int = 0,
+) -> bool:
+    """Prove a coverage-helper SQL argument is a read-only count/keys/anti-join query."""
+    if expr is None or depth > 8:
+        return False
+    if isinstance(expr, ast.Constant) and isinstance(expr.value, str):
+        if fragment:
+            return _fragment_text_safe(expr.value)
+        return _readonly_query_sql(expr.value) and _fragment_text_safe(expr.value)
+    if isinstance(expr, ast.Name):
+        if expr.id in {"column", "alias", "table", "key_tuple", "primary_key"}:
+            return fragment
+        values = assignments.get(expr.id)
+        if not values:
+            return False
+        return all(
+            _coverage_sql_arg_proof(
+                value, function, assignments, parse_ok, fragment=fragment, depth=depth + 1,
+            )
+            for value in values
+        )
+    if isinstance(expr, (ast.JoinedStr, ast.BinOp)):
+        if isinstance(expr, ast.JoinedStr):
+            pieces = []
+            formatted = []
+            for part in expr.values:
+                if isinstance(part, ast.Constant) and isinstance(part.value, str):
+                    pieces.append(part.value)
+                elif isinstance(part, ast.FormattedValue):
+                    pieces.append("x")
+                    formatted.append(part.value)
+                else:
+                    return False
+            skeleton = "".join(pieces)
+            if not all(
+                _coverage_sql_arg_proof(
+                    value, function, assignments, parse_ok, fragment=True, depth=depth + 1,
+                )
+                for value in formatted
+            ):
+                return False
+        else:
+            if not (isinstance(expr.op, ast.Add) and isinstance(expr.left, ast.Constant) and isinstance(expr.left.value, str)):
+                return False
+            left = _coverage_sql_arg_proof(expr.left, function, assignments, parse_ok, fragment=fragment, depth=depth + 1)
+            right_skeleton = ast.unparse(expr.right)
+            right = _coverage_sql_arg_proof(expr.right, function, assignments, parse_ok, fragment=fragment, depth=depth + 1)
+            if not (left and right):
+                return False
+            skeleton = expr.left.value + right_skeleton
+        if fragment:
+            return _fragment_text_safe(skeleton)
+        return _readonly_query_sql(skeleton) and _fragment_text_safe(skeleton)
+    if isinstance(expr, ast.Call):
+        # Coverage parser output: tuple-unpack source or direct call.
+        name = expr.func.id if isinstance(expr.func, ast.Name) else None
+        if name is not None and parse_ok(name):
+            return fragment
+        if isinstance(expr.func, ast.Attribute) and expr.func.attr == "join":
+            if len(expr.args) != 1:
+                return False
+            argument = expr.args[0]
+            if isinstance(argument, ast.GeneratorExp):
+                if len(argument.generators) != 1:
+                    return False
+                generator = argument.generators[0]
+                safe_targets = {
+                    item.id for item in ast.walk(generator.target) if isinstance(item, ast.Name)
+                }
+                iter_ok = _coverage_sql_arg_proof(
+                    generator.iter, function, assignments, parse_ok, fragment=True, depth=depth + 1,
+                )
+                if not (iter_ok and safe_targets <= {"column"}):
+                    return False
+                return _coverage_sql_arg_proof(
+                    argument.elt, function, assignments, parse_ok, fragment=True, depth=depth + 1,
+                )
+            return _coverage_sql_arg_proof(
+                argument, function, assignments, parse_ok, fragment=True, depth=depth + 1,
+            )
+        if isinstance(expr.func, ast.Attribute) and expr.func.attr in {"strip", "lstrip", "rstrip"}:
+            return _coverage_sql_arg_proof(
+                expr.func.value, function, assignments, parse_ok, fragment=fragment, depth=depth + 1,
+            )
+        if isinstance(expr.func, ast.Name) and expr.func.id == "str" and len(expr.args) == 1:
+            return _coverage_sql_arg_proof(
+                expr.args[0], function, assignments, parse_ok, fragment=True, depth=depth + 1,
+            )
+        return False
+    if isinstance(expr, ast.Subscript):
+        # key/column lookups inside safe fragments are only allowed in fragment mode.
+        return fragment and isinstance(expr.value, ast.Name)
+    return False
+
+
+
+def _coverage_helper_readonly_parameters(tree: ast.Module, consts: dict[str, object]) -> dict[int, set[str]]:
+    """Prove the canonical coverage helper's own SQL sink only runs count/keys/anti-join SELECTs."""
+    functions = {
+        node.name: node for node in tree.body
+        if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef))
+    }
+    forbidden = consts.get("_COVERAGE_FORBIDDEN_KEYWORDS")
+    where_forbidden = consts.get("_COVERAGE_WHERE_FORBIDDEN")
+    if not isinstance(forbidden, (set, frozenset, tuple, list)):
+        return {}
+    if not isinstance(where_forbidden, (set, frozenset, tuple, list)):
+        return {}
+    forbidden_words = {str(item).lower() for item in forbidden}
+    where_words = {str(item).lower() for item in where_forbidden}
+    if not {"delete", "insert", "update", "drop", "alter", "create", "copy", "attach", "execute", "pragma"} <= forbidden_words:
+        return {}
+    if not {"select", "with", "from", "join", "union", "except", "intersect", "returning", "values", "set", "where", "into"} <= where_words:
+        return {}
+    parents = _parents(tree)
+    result: dict[int, set[str]] = {}
+    parse_cache: dict[str, bool] = {}
+    for function in functions.values():
+        parameters = [argument.arg for argument in function.args.args]
+        sinks = []
+        for node in ast.walk(function):
+            if not (
+                isinstance(node, ast.Call)
+                and isinstance(node.func, ast.Attribute)
+                and node.func.attr in _SQL_SINK_METHODS
+                and isinstance(node.func.value, ast.Name)
+                and node.func.value.id in parameters
+            ):
+                continue
+            sink_sql = node.args[0] if node.args else next(
+                (keyword.value for keyword in node.keywords if keyword.arg in _SQL_ARGUMENT_KEYWORDS),
+                None,
+            )
+            if isinstance(sink_sql, ast.Name) and sink_sql.id in parameters:
+                sinks.append((node, sink_sql.id))
+        if len(sinks) != 1:
+            continue
+        sink, sql_param = sinks[0]
+        sql_index = parameters.index(sql_param)
+        call_sites = []
+        for node in ast.walk(tree):
+            if not (isinstance(node, ast.Call) and isinstance(node.func, ast.Name) and node.func.id == function.name):
+                continue
+            if node.args:
+                if len(node.args) <= sql_index:
+                    call_sites = []
+                    break
+                sql_argument = node.args[sql_index]
+            else:
+                keyword_match = next((kw.value for kw in node.keywords if kw.arg == sql_param), None)
+                if keyword_match is None:
+                    call_sites = []
+                    break
+                sql_argument = keyword_match
+            caller = _enclosing_function(parents, node)
+            call_sites.append((caller, sql_argument))
+        if not call_sites or any(caller is None for caller, _arg in call_sites):
+            continue
+        def parse_ok(name: str, cache=parse_cache) -> bool:
+            return _coverage_parse_select_only(functions, cache, name)
+        proven = True
+        for caller, sql_argument in call_sites:
+            assignments = _coverage_assignments(caller)
+            # tuple-unpacked target_select carries the parser call; resolve it to the parser proof.
+            assignments = {
+                key: [value for value in values] for key, values in assignments.items()
+            }
+            for key, values in list(assignments.items()):
+                assignments[key] = [
+                    value for value in values
+                    if not (
+                        isinstance(value, ast.Call)
+                        and isinstance(value.func, ast.Name)
+                        and value.func.id not in functions
+                    )
+                ] or values
+            if not _coverage_sql_arg_proof(sql_argument, caller, assignments, parse_ok):
+                proven = False
+                break
+        if proven:
+            result.setdefault(id(function), set()).add(sql_param)
+    return result
+
+
 @dataclass(frozen=True)
 class _CliAudit:
     """Structural facts for an argparse-based CLI write command.
@@ -2552,6 +2818,10 @@ class _CanonicalBindings:
                     if module in module_symbols and item.name in module_symbols[module]:
                         if local not in tainted:
                             local_to_symbol[local] = item.name
+                    elif module == "scripts" and item.name == "_maintenance_safety":
+                        # ``from scripts import _maintenance_safety [as alias]``
+                        # is a canonical module alias (task-260).
+                        self.module_aliases[local] = "scripts._maintenance_safety"
                     elif item.name == "*":
                         for symbol in module_symbols.get(module, set()):
                             tainted.add(symbol)
@@ -2579,6 +2849,11 @@ class _CanonicalBindings:
                 else:
                     continue
                 for target in targets:
+                    if isinstance(target, ast.Name) and target.id in self.module_aliases:
+                        if target.id not in tainted_modules:
+                            tainted_modules.add(target.id)
+                            changed = True
+                        continue
                     if (
                         isinstance(target, ast.Attribute) and isinstance(target.value, ast.Name)
                         and target.value.id in self.module_aliases
@@ -6938,6 +7213,7 @@ class _WritePathProofs:
             for node in ast.walk(tree)
         )
         self.artifacts = self._copy_artifacts()
+        self.guards = self._pk_guard_calls()
 
     # -- scope inventory --------------------------------------------------- #
     def _scope_statements(self, scope: str):
@@ -7361,6 +7637,11 @@ class _WritePathProofs:
             if backup_function == function_name:
                 if call_node.lineno >= call.lineno:
                     continue
+                if self._pk_node_dead(call_node):
+                    rejected.append(
+                        f"backup_tables@{call_node.lineno}: backup call is in a statically dead branch"
+                    )
+                    continue
                 ok, detail = self._backup_covers(backup, table, call)
                 if ok:
                     covering.append((backup, "same-function"))
@@ -7377,6 +7658,11 @@ class _WritePathProofs:
                     for backup in self.backups:
                         call_node, backup_function, _store_expr, _tables_expr = backup
                         if backup_function != caller or call_node.lineno >= site_call.lineno:
+                            continue
+                        if self._pk_node_dead(call_node):
+                            rejected.append(
+                                f"backup_tables@{call_node.lineno} in {caller}: backup call is in a statically dead branch"
+                            )
                             continue
                         ok, detail = self._backup_covers(backup, table, site_call)
                         if ok:
@@ -7971,6 +8257,8 @@ class _WritePathProofs:
                     "unresolved": unresolved_source_formats,
                     "placeholder_indices": placeholder_format_indices,
                     "formats": formats,
+                    "dest_expr": dest_expr,
+                    "dest_scope": scope,
                 },
             ))
         return artifacts
@@ -9732,6 +10020,1605 @@ class _WritePathProofs:
             return resolved[0]
         return ""
 
+
+    # -- task-260: runtime primary-key backup coverage guards -------------- #
+    #: Tables whose UPDATE is proven by the canonical runtime guard
+    #: _maintenance_safety.require_update_backup_coverage.  Key tuples are the
+    #: literal facts of _UPDATE_BACKUP_TABLES; any mismatch fails closed.
+    _PK_TABLES: dict[str, tuple[str, ...]] = {
+        "price_daily_raw": ("stock_code", "trade_date"),
+        "price_daily_qfq": ("stock_code", "trade_date"),
+        "indicator_snapshot": ("stock_code", "report_date"),
+    }
+    _PK_GUARD_ARGS: tuple[str, ...] = (
+        "conn", "table", "update_sql", "params", "primary_key",
+        "backup_path", "backup_dir", "paths",
+    )
+
+    def _pk_guard_calls(self):
+        guards = []
+        for node in ast.walk(self.tree):
+            if not isinstance(node, ast.Call):
+                continue
+            if self.context_bindings.call_target(node.func) != (
+                "require_update_backup_coverage", "",
+            ):
+                continue
+            scope = self._enclosing_scope(node)
+            if scope not in self.functions:
+                continue
+            bound = _bind_call_args(node, list(self._PK_GUARD_ARGS), {})
+            args: dict[str, ast.expr] = {}
+            for name in self._PK_GUARD_ARGS:
+                present, value = bound.get(name, (False, None))
+                if not present or value is None:
+                    break
+                args[name] = value
+            else:
+                guards.append({"call": node, "scope": scope, "args": args})
+        return guards
+
+    def _pk_return_statements(self, function):
+        returns = []
+        stack = list(function.body)
+        while stack:
+            node = stack.pop(0)
+            if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef, ast.Lambda)):
+                continue
+            if isinstance(node, ast.Return):
+                returns.append(node)
+            for child in ast.iter_child_nodes(node):
+                if isinstance(child, ast.stmt):
+                    stack.append(child)
+        return returns
+
+    def _pk_table_values(self, expr, scope, depth=0, seen=frozenset()):
+        if expr is None or depth > 6:
+            return set()
+        if isinstance(expr, ast.Constant) and isinstance(expr.value, str):
+            return {expr.value}
+        if (
+            isinstance(expr, (ast.Tuple, ast.List))
+            and expr.elts
+            and all(isinstance(item, ast.Constant) and isinstance(item.value, str) for item in expr.elts)
+        ):
+            return {item.value for item in expr.elts}
+        if isinstance(expr, ast.Attribute) and expr.attr == "table":
+            # x100 plan.table / TablePlan(table=...): resolve the literal table
+            # universe constructed in this module (build_plan -> build_table_plan).
+            result = set()
+            for node in ast.walk(self.tree):
+                if (
+                    isinstance(node, ast.Call)
+                    and isinstance(node.func, ast.Name)
+                    and node.func.id == "TablePlan"
+                ):
+                    owner = self._enclosing_scope(node)
+                    for keyword in node.keywords:
+                        if keyword.arg == "table":
+                            result |= self._pk_table_values(keyword.value, owner, depth + 1, seen)
+                    if node.args:
+                        result |= self._pk_table_values(node.args[0], owner, depth + 1, seen)
+            return result
+        if isinstance(expr, ast.IfExp):
+            return (
+                self._pk_table_values(expr.body, scope, depth + 1, seen)
+                | self._pk_table_values(expr.orelse, scope, depth + 1, seen)
+            )
+        if isinstance(expr, ast.Name):
+            current = expr
+            while True:
+                parent = self.parents.get(id(current))
+                if parent is None or isinstance(parent, (ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef)):
+                    break
+                if isinstance(parent, (ast.For, ast.AsyncFor)) and any(
+                    isinstance(item, ast.Name) and item.id == expr.id
+                    for item in ast.walk(parent.target)
+                ):
+                    return self._pk_table_values(parent.iter, scope, depth + 1, seen | {expr.id})
+                if isinstance(parent, (ast.ListComp, ast.SetComp, ast.GeneratorExp, ast.DictComp)):
+                    for generator in parent.generators:
+                        if any(
+                            isinstance(item, ast.Name) and item.id == expr.id
+                            for item in ast.walk(generator.target)
+                        ):
+                            return self._pk_table_values(
+                                generator.iter, scope, depth + 1, seen | {expr.id},
+                            )
+                current = parent
+            if expr.id in seen:
+                return set()
+            assignments = self.local_assigns.get(scope, {}).get(expr.id, [])
+            if assignments:
+                result = set()
+                for value in assignments:
+                    result |= self._pk_table_values(value, scope, depth + 1, seen | {expr.id})
+                return result
+            constant = self.consts.get(expr.id)
+            if isinstance(constant, str):
+                return {constant}
+            if isinstance(constant, (list, tuple, set, frozenset)):
+                values = {item for item in constant if isinstance(item, str)}
+                if values and len(values) == len(constant):
+                    return values
+            if self._is_parameter(expr.id, scope):
+                sites = self.call_sites.get(scope, [])
+                if not sites:
+                    return set()
+                result = set()
+                for caller, _site, bound in sites:
+                    present, argument = bound.get(expr.id, (False, None))
+                    if not present or argument is None:
+                        return set()
+                    result |= self._pk_table_values(argument, caller, depth + 1, seen | {expr.id})
+                return result
+            return set()
+        if isinstance(expr, ast.Call) and isinstance(expr.func, ast.Name):
+            function = self.functions.get(expr.func.id)
+            if function is not None:
+                returns = self._pk_return_statements(function)
+                if returns and all(
+                    isinstance(item.value, ast.Constant) and isinstance(item.value.value, str)
+                    for item in returns
+                ):
+                    return {item.value.value for item in returns}
+            return set()
+        return set()
+
+    def _pk_leaf_values(self, expr, scope, depth=0, seen=frozenset()):
+        if expr is None or depth > 6:
+            return set()
+        if isinstance(expr, ast.Constant) and isinstance(expr.value, str):
+            return {expr.value}
+        if isinstance(expr, ast.Name):
+            if expr.id in seen:
+                return set()
+            constant = self.consts.get(expr.id)
+            if isinstance(constant, str):
+                return {constant}
+            assignments = self.local_assigns.get(scope, {}).get(expr.id, [])
+            if assignments:
+                result = set()
+                for value in assignments:
+                    result |= self._pk_leaf_values(value, scope, depth + 1, seen | {expr.id})
+                return result
+            return self._pk_table_values(expr, scope, depth + 1, seen)
+        if isinstance(expr, ast.JoinedStr):
+            parts: list[set[str]] = []
+            for value in expr.values:
+                if isinstance(value, ast.Constant) and isinstance(value.value, str):
+                    parts.append({value.value})
+                    continue
+                if isinstance(value, ast.FormattedValue):
+                    values = (
+                        self._pk_leaf_values(value.value, scope, depth + 1, seen)
+                        | self._pk_table_values(value.value, scope, depth + 1, seen)
+                    )
+                    if not values:
+                        return set()
+                    parts.append(values)
+                    continue
+                return set()
+            result = {""}
+            for part in parts:
+                result = {prefix + item for prefix in result for item in part}
+            return result
+        if isinstance(expr, ast.BinOp) and isinstance(expr.op, ast.Add):
+            left = self._pk_leaf_values(expr.left, scope, depth + 1, seen)
+            right = self._pk_leaf_values(expr.right, scope, depth + 1, seen)
+            return {a + b for a in left for b in right}
+        if isinstance(expr, ast.Call) and isinstance(expr.func, ast.Name):
+            function = self.functions.get(expr.func.id)
+            if function is not None:
+                results: set[str] = set()
+                for item in self._pk_return_statements(function):
+                    if item.value is not None:
+                        results |= self._pk_leaf_values(item.value, function.name, depth + 1, seen)
+                if results:
+                    return results
+            return self._pk_table_values(expr, scope, depth + 1, seen)
+        return set()
+
+    def _pk_is_local_dir_factory(self, call, depth=0):
+        if depth > 2 or not (isinstance(call, ast.Call) and isinstance(call.func, ast.Name)):
+            return False
+        function = self.functions.get(call.func.id)
+        if function is None:
+            return False
+        shared = self._shared_resolver_names()
+        for item in self._pk_return_statements(function):
+            if item.value is None:
+                continue
+            if isinstance(item.value, ast.Call):
+                if self._is_shared_resolver_call(item.value, shared):
+                    return True
+                if self._pk_is_local_dir_factory(item.value, depth + 1):
+                    return True
+        return False
+
+    def _pk_dest_dir_token(self, expr, scope, depth=0):
+        if expr is None or depth > 10:
+            return set()
+        if isinstance(expr, ast.Name):
+            assignments = self.local_assigns.get(scope, {}).get(expr.id, [])
+            if assignments:
+                result = set()
+                for value in assignments:
+                    if isinstance(value, ast.Call) and (
+                        self._is_shared_resolver_call(value, self._shared_resolver_names())
+                        or self._pk_is_local_dir_factory(value)
+                    ):
+                        result.add(expr.id)
+                    else:
+                        result |= self._pk_dest_dir_token(value, scope, depth + 1)
+                return result
+            if self._is_parameter(expr.id, scope):
+                result = set()
+                for caller, _site, bound in self.call_sites.get(scope, []):
+                    present, argument = bound.get(expr.id, (False, None))
+                    if not present or argument is None:
+                        return set()
+                    result |= self._pk_dest_dir_token(argument, caller, depth + 1)
+                return result
+            return set()
+        if isinstance(expr, ast.Call):
+            callee = _call_name(expr.func, self.aliases).split(".")[-1]
+            if callee in {"str", "Path", "_sql_literal", "_quote", "_path_literal", "quote", "fspath"}:
+                result = set()
+                for argument in [*expr.args, *(keyword.value for keyword in expr.keywords)]:
+                    result |= self._pk_dest_dir_token(argument, scope, depth + 1)
+                return result
+            if isinstance(expr.func, ast.Attribute) and expr.func.attr in {"replace", "resolve", "as_posix", "absolute"}:
+                return self._pk_dest_dir_token(expr.func.value, scope, depth + 1)
+            if isinstance(expr.func, ast.Name) and expr.func.id in self.functions:
+                function = self.functions[expr.func.id]
+                names, defaults = _signature(function)
+                bound = _bind_call_args(expr, names, defaults)
+                result = set()
+                for _param, (present, argument) in bound.items():
+                    if present and argument is not None:
+                        result |= self._pk_dest_dir_token(argument, scope, depth + 1)
+                return result
+            return set()
+        if isinstance(expr, ast.BinOp):
+            return self._pk_dest_dir_token(expr.left, scope, depth + 1)
+        if isinstance(expr, ast.Attribute):
+            return self._pk_dest_dir_token(expr.value, scope, depth + 1)
+        if isinstance(expr, ast.IfExp):
+            return (
+                self._pk_dest_dir_token(expr.body, scope, depth + 1)
+                | self._pk_dest_dir_token(expr.orelse, scope, depth + 1)
+            )
+        return set()
+
+    def _pk_shared_dir(self, expr, scope):
+        ok, bad = self._destination_facts(expr, scope, self._shared_resolver_names())
+        return ok and bad is None
+
+    def _pk_paths_proven(self, expr, scope, depth=0):
+        if expr is None or depth > 6:
+            return False
+        if self._paths_expr_proven(expr, scope):
+            return True
+        if isinstance(expr, ast.Name):
+            assignments = self.local_assigns.get(scope, {}).get(expr.id, [])
+            if assignments:
+                return all(
+                    self._pk_paths_proven(value, scope, depth + 1)
+                    for value in assignments
+                )
+            if self._is_parameter(expr.id, scope):
+                sites = self.call_sites.get(scope, [])
+                if not sites:
+                    return False
+                for caller, _site, bound in sites:
+                    present, argument = bound.get(expr.id, (False, None))
+                    if not present or argument is None:
+                        return False
+                    if not self._pk_paths_proven(argument, caller, depth + 1):
+                        return False
+                return True
+        return False
+
+    def _pk_assigned_names_between(self, scope, start_line, end_line, names):
+        function = self.functions.get(scope)
+        if function is None or not names:
+            return set()
+        changed: set[str] = set()
+        stack = list(function.body)
+        while stack:
+            node = stack.pop()
+            lineno = getattr(node, "lineno", 0)
+            if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef)):
+                if node.name in names:
+                    changed.add(node.name)
+                continue
+            if start_line < lineno <= end_line:
+                targets: list[ast.expr] = []
+                if isinstance(node, ast.Assign):
+                    targets = list(node.targets)
+                elif isinstance(node, (ast.AnnAssign, ast.AugAssign, ast.NamedExpr, ast.For)):
+                    targets = [node.target]
+                elif isinstance(node, ast.With):
+                    targets = [
+                        item.optional_vars for item in node.items
+                        if item.optional_vars is not None
+                    ]
+                elif isinstance(node, (ast.Import, ast.ImportFrom)):
+                    targets = [
+                        ast.Name(id=item.asname or item.name.split(".")[0])
+                        for item in node.names
+                    ]
+                for target in targets:
+                    for child in ast.walk(target):
+                        if isinstance(child, ast.Name) and child.id in names:
+                            changed.add(child.id)
+            stack.extend(ast.iter_child_nodes(node))
+        return changed
+
+    @staticmethod
+    def _pk_expr_names(expr):
+        if expr is None:
+            return set()
+        return {
+            node.id for node in ast.walk(expr)
+            if isinstance(node, ast.Name) and isinstance(node.ctx, ast.Load)
+        }
+
+    def _pk_write_sql_expr(self, call):
+        if call.args:
+            return call.args[0]
+        return next(
+            (keyword.value for keyword in call.keywords if keyword.arg in _SQL_ARGUMENT_KEYWORDS),
+            None,
+        )
+
+    def _pk_write_params_expr(self, call):
+        payload = self._payload_arguments(call)
+        if len(payload) != 1:
+            return None
+        return payload[0]
+
+    def _pk_sql_texts(self, expr, scope, depth=0):
+        resolved = self._sql_text_and_formats(expr, scope)
+        if resolved is not None:
+            return {resolved[0]}
+        if isinstance(expr, ast.Name):
+            assignments = self.local_assigns.get(scope, {}).get(expr.id, [])
+            if assignments:
+                result: set[str] = set()
+                for value in assignments:
+                    texts = self._pk_sql_texts(value, scope, depth + 1)
+                    if not texts:
+                        return set()
+                    result |= texts
+                return result
+            constant = self.consts.get(expr.id)
+            if isinstance(constant, str):
+                return {constant}
+        return set()
+
+    def _pk_normalize_param_expr(self, expr, scope, depth=0):
+        if depth > 4:
+            return expr
+        if (
+            isinstance(expr, ast.Call) and isinstance(expr.func, ast.Name)
+            and expr.func.id in {"list", "tuple", "sorted"}
+            and len(expr.args) == 1 and not expr.keywords
+            and self._shadowed_builtin_kind(expr.func.id, scope)[0] is None
+        ):
+            return self._pk_normalize_param_expr(expr.args[0], scope, depth + 1)
+        return expr
+
+    def _pk_enclosing_loops(self, node, name):
+        loops = set()
+        current = node
+        while True:
+            parent = self.parents.get(id(current))
+            if parent is None or isinstance(parent, (ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef)):
+                break
+            if isinstance(parent, (ast.For, ast.AsyncFor)) and any(
+                isinstance(item, ast.Name) and item.id == name
+                for item in ast.walk(parent.target)
+            ):
+                loops.add(id(parent))
+            current = parent
+        return loops
+
+    def _pk_sql_matches(self, guard, call, function_name, *, check_stability=True):
+        guard_expr = guard["args"]["update_sql"]
+        write_expr = self._pk_write_sql_expr(call)
+        if write_expr is None:
+            return False, "write call has no SQL argument"
+        g_texts = {" ".join(item.split()) for item in self._pk_sql_texts(guard_expr, guard["scope"])}
+        w_texts = {" ".join(item.split()) for item in self._pk_sql_texts(write_expr, function_name)}
+        if g_texts and w_texts:
+            if g_texts != w_texts:
+                return False, (
+                    "guard update_sql text differs from the actual write SQL "
+                    f"({ast.unparse(guard_expr)[:80]})"
+                )
+        elif ast.unparse(guard_expr) != ast.unparse(write_expr):
+            return False, (
+                f"guard update_sql {ast.unparse(guard_expr)[:80]} is not the write SQL "
+                f"{ast.unparse(write_expr)[:80]}"
+            )
+        if check_stability:
+            names = self._pk_expr_names(guard_expr) | self._pk_expr_names(write_expr)
+            changed = self._pk_assigned_names_between(
+                function_name, guard["call"].lineno, call.lineno, names,
+            )
+            if changed:
+                return False, f"SQL binding changed between guard and write: {sorted(changed)}"
+        return True, ""
+
+    def _pk_guard_params_match(self, guard, call, function_name, table):
+        write_expr = self._pk_write_params_expr(call)
+        if write_expr is None:
+            return False, "write call does not carry exactly one bound parameter expression"
+        guard_expr = guard["args"]["params"]
+        g_norm = self._pk_normalize_param_expr(guard_expr, guard["scope"])
+        w_norm = self._pk_normalize_param_expr(write_expr, function_name)
+        if ast.unparse(g_norm) != ast.unparse(w_norm):
+            return False, (
+                f"guard params {ast.unparse(guard_expr)} do not match write params "
+                f"{ast.unparse(write_expr)}"
+            )
+        names = self._pk_expr_names(guard_expr) | self._pk_expr_names(write_expr)
+        changed = self._pk_assigned_names_between(
+            function_name, guard["call"].lineno, call.lineno, names,
+        )
+        if changed:
+            return False, f"write params binding changed between guard and write: {sorted(changed)}"
+        for name in names:
+            guard_loops = self._pk_enclosing_loops(guard["call"], name)
+            write_loops = self._pk_enclosing_loops(call, name)
+            if guard_loops and not guard_loops <= write_loops:
+                return False, f"guard uses loop-bound {name} outside the write's loop"
+        return True, ""
+
+    def _pk_pairing_shape(self, call, function_name):
+        if not (isinstance(call.func, ast.Attribute) and call.func.attr in _SQL_SINK_METHODS):
+            return None
+        if len(call.args) != 2 or call.keywords:
+            return None
+        target_a, target_b = call.args
+        if not (isinstance(target_a, ast.Name) and isinstance(target_b, ast.Name)):
+            return None
+        current: ast.AST = call
+        write_for = None
+        while True:
+            parent = self.parents.get(id(current))
+            if parent is None or isinstance(parent, (ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef)):
+                break
+            if isinstance(parent, ast.For):
+                write_for = parent
+                break
+            current = parent
+        if write_for is None:
+            return None
+        if not isinstance(write_for.target, (ast.Tuple, ast.List)) or len(write_for.target.elts) != 2:
+            return None
+        names = write_for.target.elts
+        if not all(isinstance(item, ast.Name) for item in names):
+            return None
+        if not (names[0].id == target_a.id and names[1].id == target_b.id):
+            return None
+        if not isinstance(write_for.iter, ast.Name):
+            return None
+        list_name = write_for.iter.id
+        assignments = self.local_assigns.get(function_name, {}).get(list_name, [])
+        if len(assignments) != 1 or not isinstance(assignments[0], ast.List) or assignments[0].elts:
+            return None
+        appends = []
+        other_uses = []
+        for node in self._pk_function_nodes(function_name):
+            if isinstance(node, ast.Call) and isinstance(node.func, ast.Attribute) and isinstance(node.func.value, ast.Name) and node.func.value.id == list_name:
+                if node.func.attr == "append":
+                    appends.append(node)
+                else:
+                    other_uses.append(node)
+            elif isinstance(node, ast.Name) and node.id == list_name and isinstance(node.ctx, ast.Load):
+                # allowed only as append receiver or write_for.iter
+                pass
+        if not appends:
+            return None
+        # every Name use of list_name must be initial store, an append receiver, or write_for.iter
+        for node in self._pk_function_nodes(function_name):
+            if isinstance(node, ast.Name) and node.id == list_name and isinstance(node.ctx, ast.Load):
+                if isinstance(self.parents.get(id(node)), ast.Attribute) and self.parents[id(node)].attr == "append":
+                    continue
+                if self.parents.get(id(node)) is write_for and write_for.iter is node:
+                    continue
+                other_uses.append(node)
+        return {
+            "write_for": write_for, "write_targets": (target_a.id, target_b.id),
+            "list_name": list_name, "assignments": assignments,
+            "appends": appends, "other_uses": other_uses,
+        }
+
+    def _pk_function_nodes(self, scope):
+        function = self.functions.get(scope)
+        if function is None:
+            return []
+        nodes = []
+        stack = list(function.body)
+        while stack:
+            node = stack.pop(0)
+            nodes.append(node)
+            if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef, ast.Lambda)):
+                continue
+            stack.extend(ast.iter_child_nodes(node))
+        return nodes
+
+    def _pk_enclosing_for(self, node):
+        current = node
+        while True:
+            parent = self.parents.get(id(current))
+            if parent is None or isinstance(parent, (ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef)):
+                return None
+            if isinstance(parent, ast.For):
+                return parent
+            current = parent
+
+    def _pk_pairing_problem(self, guard, call, function_name, table, shape):
+        list_name = shape["list_name"]
+        if shape["other_uses"]:
+            return False, (
+                f"guarded list {list_name!r} has untrusted mutation/alias use "
+                f"({len(shape['other_uses'])} sites); pair coverage is ambiguous"
+            )
+        write_for = shape["write_for"]
+        guard_for = self._pk_enclosing_for(guard["call"])
+        if guard_for is None:
+            return False, (
+                "coverage guard must run for every loop plan item before the write loop"
+            )
+        if not (
+            isinstance(guard_for.iter, ast.Attribute) and guard_for.iter.attr == "items"
+        ):
+            return False, (
+                "coverage guard loop must iterate plan.items (not a slice/filtered subset)"
+            )
+        if guard_for is write_for or guard_for.lineno >= write_for.lineno:
+            return False, "coverage guards must run before the write loop"
+        if self.parents.get(id(guard_for)) is not self.parents.get(id(write_for)):
+            return False, (
+                "coverage guard loop and write loop are not in the same transaction block"
+            )
+        guard_line = guard["call"].lineno
+        append_ok = False
+        for append in shape["appends"]:
+            append_for = self._pk_enclosing_for(append)
+            if append_for is not guard_for:
+                return False, (
+                    "guarded pair is appended outside the guard loop (unguarded write item)"
+                )
+            if append.lineno <= guard_line:
+                return False, "guarded pair is appended before its coverage guard"
+            if len(append.args) != 1 or append.keywords:
+                return False, "guarded append must carry exactly one (sql, params) pair"
+            pair = append.args[0]
+            if not (isinstance(pair, (ast.Tuple, ast.List)) and len(pair.elts) == 2):
+                return False, "guarded append must pair (sql, params)"
+            if ast.unparse(pair.elts[0]) != ast.unparse(guard["args"]["update_sql"]):
+                return False, "guarded list sql differs from the guarded update_sql"
+            if ast.unparse(pair.elts[1]) != ast.unparse(guard["args"]["params"]):
+                return False, "guarded list params differ from the guard params cohort"
+            changed = self._pk_assigned_names_between(
+                function_name, guard_line, append.lineno,
+                self._pk_expr_names(guard["args"]["params"]),
+            )
+            if changed:
+                return False, (
+                    f"guard params rebound before guarded append: {sorted(changed)}"
+                )
+            append_ok = True
+        if not append_ok:
+            return False, "guard loop never appends its (sql, params) pair to the write list"
+        for target_name in shape["write_targets"]:
+            changed = self._pk_assigned_names_between(
+                function_name, write_for.lineno, call.lineno, {target_name},
+            )
+            if changed:
+                return False, (
+                    f"write loop rebinds guarded pair {sorted(changed)} after the guard"
+                )
+        return True, ""
+
+    def _pk_owner_and_child(self, node):
+        current = node
+        while True:
+            parent = self.parents.get(id(current))
+            if parent is None:
+                return None, None
+            if isinstance(parent, (ast.FunctionDef, ast.AsyncFunctionDef)):
+                return parent, current
+            if isinstance(parent, ast.If) and (
+                any(current is child for child in parent.body)
+                or any(current is child for child in parent.orelse)
+            ):
+                return parent, current
+            if isinstance(parent, (ast.For, ast.AsyncFor)) and (
+                any(current is child for child in parent.body)
+                or any(current is child for child in parent.orelse)
+            ):
+                return parent, current
+            if isinstance(parent, (ast.With, ast.AsyncWith)) and any(
+                current is child for child in parent.body
+            ):
+                return parent, current
+            if isinstance(parent, ast.Try):
+                for child_list in (parent.body, parent.orelse, parent.finalbody):
+                    if any(current is child for child in child_list):
+                        return parent, current
+                if any(current is child for handler in parent.handlers for child in handler.body):
+                    return parent, current
+            if isinstance(parent, ast.ExceptHandler) and any(
+                current is child for child in parent.body
+            ):
+                return parent, current
+            current = parent
+
+    def _pk_guard_dominates(self, guard, call, function_name):
+        if guard["scope"] != function_name:
+            return False, (
+                f"coverage guard in {guard['scope']} does not dominate write in {function_name}"
+            )
+        if guard["call"].lineno >= call.lineno:
+            return False, "coverage guard is not before the write"
+        if self._pk_node_dead(guard["call"]):
+            return False, "coverage guard is in a statically dead branch"
+        write_owner, write_child = self._pk_owner_and_child(call)
+        guard_owner, guard_child = self._pk_owner_and_child(guard["call"])
+        while True:
+            if guard_owner is write_owner:
+                if guard_child.lineno >= write_child.lineno:
+                    return False, "coverage guard does not precede the write in its block"
+                if self._pk_terminating_between(
+                    guard_owner, guard_child.lineno, write_child.lineno,
+                ):
+                    return False, "control flow leaves the block between guard and write"
+                return True, ""
+            if isinstance(guard_owner, ast.If):
+                in_body = any(guard_child is child for child in guard_owner.body)
+                in_else = any(guard_child is child for child in guard_owner.orelse)
+                if in_body or in_else:
+                    other = guard_owner.orelse if in_body else guard_owner.body
+                    test = _const_value(guard_owner.test, self.consts)
+                    if test is not _UNKNOWN:
+                        truthy = bool(test)
+                        if (in_body and not truthy) or (in_else and truthy):
+                            return False, "coverage guard is in a dead branch"
+                    if other and not self._pk_block_terminates(other):
+                        return False, (
+                            "coverage guard is conditional and the other branch can reach the write"
+                        )
+                    guard_owner, guard_child = self._pk_owner_and_child(guard_owner)
+                    continue
+            return False, (
+                f"coverage guard is not in the write's dominating block "
+                f"({type(guard_owner).__name__})"
+            )
+
+    def _pk_terminating_between(self, owner, start_line, end_line):
+        if isinstance(owner, (ast.FunctionDef, ast.AsyncFunctionDef)):
+            body = owner.body
+        elif isinstance(owner, (ast.If, ast.For)):
+            body = [*owner.body, *owner.orelse]
+        elif isinstance(owner, ast.With):
+            body = owner.body
+        elif isinstance(owner, ast.Try):
+            body = [
+                *owner.body, *owner.orelse, *owner.finalbody,
+                *(child for handler in owner.handlers for child in handler.body),
+            ]
+        else:
+            body = []
+        return any(
+            start_line < getattr(statement, "lineno", 0) <= end_line
+            and isinstance(statement, (ast.Raise, ast.Return, ast.Continue, ast.Break))
+            for statement in body
+        )
+
+    def _pk_block_terminates(self, statements):
+        for statement in statements:
+            if isinstance(statement, (ast.Raise, ast.Return, ast.Continue, ast.Break)):
+                return True
+            if (
+                isinstance(statement, ast.If)
+                and statement.orelse
+                and self._pk_block_terminates(statement.body)
+                and self._pk_block_terminates(statement.orelse)
+            ):
+                return True
+            if (
+                isinstance(statement, ast.Try)
+                and statement.finalbody
+                and self._pk_block_terminates(statement.finalbody)
+            ):
+                return True
+        return False
+
+    def _pk_node_dead(self, node):
+        current = node
+        while True:
+            parent = self.parents.get(id(current))
+            if parent is None or isinstance(parent, (ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef)):
+                return False
+            if isinstance(parent, ast.If):
+                test = _const_value(parent.test, self.consts)
+                if test is not _UNKNOWN:
+                    truthy = bool(test)
+                    if any(current is child for child in parent.body) and not truthy:
+                        return True
+                    if any(current is child for child in parent.orelse) and truthy:
+                        return True
+            if isinstance(parent, ast.While):
+                test = _const_value(parent.test, self.consts)
+                if test is not _UNKNOWN and not bool(test) and any(current is child for child in parent.body):
+                    return True
+            current = parent
+
+    def _pk_artifact_dir_tokens(self, artifact):
+        copy_meta = artifact[9]
+        dest_expr = copy_meta.get("dest_expr")
+        if dest_expr is None:
+            return set()
+        return self._pk_dest_dir_token(dest_expr, copy_meta.get("dest_scope") or artifact[1])
+
+    def _pk_dir_tokens_match(self, dir_expr, dir_scope, artifact, table):
+        guard_tokens = self._pk_dest_dir_token(dir_expr, dir_scope)
+        artifact_tokens = self._pk_artifact_dir_tokens(artifact)
+        if not guard_tokens or not artifact_tokens:
+            return False, (
+                f"guard backup_dir {ast.unparse(dir_expr)} or COPY destination cannot be "
+                "traced to the shared backup cohort directory"
+            )
+        if not (guard_tokens & artifact_tokens):
+            return False, (
+                f"guard backup_dir {ast.unparse(dir_expr)} ({sorted(guard_tokens)}) is not "
+                f"the COPY destination directory ({sorted(artifact_tokens)})"
+            )
+        return True, ""
+
+    def _pk_paths_ok(
+        self, dir_expr, dir_scope, path_expr, path_scope, paths_expr, paths_scope, table,
+    ):
+        if not self._pk_shared_dir(dir_expr, dir_scope):
+            return False, (
+                f"backup_dir {ast.unparse(dir_expr)} is not a shared backup/reserve destination"
+            )
+        if not self._pk_paths_proven(paths_expr, paths_scope):
+            return False, (
+                f"paths argument {ast.unparse(paths_expr)} is not a proven validated DatabasePathSet"
+            )
+        if not (isinstance(path_expr, ast.BinOp) and isinstance(path_expr.op, ast.Div)):
+            return False, (
+                f"backup_path {ast.unparse(path_expr)} is not backup_dir / '{table}.parquet'"
+            )
+        left = path_expr.left
+        if ast.unparse(left) != ast.unparse(dir_expr):
+            return False, (
+                f"backup_path base {ast.unparse(left)} does not match backup_dir "
+                f"{ast.unparse(dir_expr)}"
+            )
+        leaf = self._pk_leaf_values(path_expr.right, path_scope)
+        expected = f"{table}.parquet"
+        if expected not in leaf:
+            return False, (
+                f"backup_path leaf is not the canonical '{expected}' (got {sorted(leaf)!r})"
+            )
+        return True, ""
+
+    def _pk_restore_pair(self, artifact, call, function_name, table):
+        artifact_call, artifact_scope, _tables, _note, _ds, _db, _bounded, _empty, artifact_sql, _meta = artifact
+        write_expr = self._pk_write_sql_expr(call)
+        if write_expr is None:
+            return False
+        texts = self._pk_sql_texts(write_expr, function_name)
+        if not texts:
+            return False
+        normalized = [" ".join(text.lower().split()) for text in texts]
+        if not all("from read_parquet" in text for text in normalized):
+            return False
+        return "join read_parquet" in " ".join(artifact_sql.lower().split())
+
+    def _pk_guard_matches_write(self, guard, call, function_name, table):
+        tables = self._pk_table_values(guard["args"]["table"], guard["scope"])
+        if not tables:
+            return False, (
+                f"guard table {ast.unparse(guard['args']['table'])} is not a bounded literal table"
+            )
+        if table not in tables:
+            return False, (
+                f"guard table set {sorted(tables)} does not cover write table {table!r}"
+            )
+        if any(item not in self._PK_TABLES for item in tables):
+            return False, f"guard table set {sorted(tables)} is not covered by the coverage helper"
+        expected_pk = self._PK_TABLES[table]
+        pk_expr = guard["args"]["primary_key"]
+        if not (
+            isinstance(pk_expr, (ast.Tuple, ast.List))
+            and all(isinstance(item, ast.Constant) and isinstance(item.value, str) for item in pk_expr.elts)
+        ):
+            return False, f"guard primary_key {ast.unparse(pk_expr)} is not a literal column tuple"
+        actual_pk = tuple(item.value for item in pk_expr.elts)
+        if actual_pk != expected_pk:
+            return False, (
+                f"guard primary_key {actual_pk} does not match {table} key {expected_pk}"
+            )
+        for other in tables:
+            if other != table and self._PK_TABLES[other] != actual_pk:
+                return False, (
+                    f"guard table set {sorted(tables)} mixes tables with different primary keys"
+                )
+        if guard["scope"] != function_name:
+            return False, (
+                f"guard in {guard['scope']} does not cover write in {function_name}"
+            )
+        conn_expr = guard["args"]["conn"]
+        receiver = call.func.value if isinstance(call.func, ast.Attribute) else None
+        if receiver is None or ast.unparse(conn_expr) != ast.unparse(receiver):
+            return False, (
+                f"guard conn {ast.unparse(conn_expr)} is not the write receiver "
+                f"{ast.unparse(receiver) if receiver is not None else '<missing>'}"
+            )
+        conn_names = self._pk_expr_names(conn_expr)
+        changed = self._pk_assigned_names_between(
+            function_name, guard["call"].lineno, call.lineno, conn_names,
+        )
+        if changed:
+            return False, f"write connection binding changed between guard and write: {sorted(changed)}"
+        pairing = self._pk_pairing_shape(call, function_name)
+        ok, reason = self._pk_sql_matches(
+            guard, call, function_name, check_stability=pairing is None,
+        )
+        if not ok:
+            return False, reason
+        if pairing is not None:
+            return self._pk_pairing_problem(guard, call, function_name, table, pairing)
+        ok, reason = self._pk_guard_params_match(guard, call, function_name, table)
+        if not ok:
+            return False, reason
+        return self._pk_guard_dominates(guard, call, function_name)
+
+    def _pk_module_assignments(self, name):
+        values = []
+        for statement in self.tree.body:
+            if isinstance(statement, ast.Assign):
+                if any(isinstance(t, ast.Name) and t.id == name for t in statement.targets):
+                    values.append(statement.value)
+            elif (
+                isinstance(statement, ast.AnnAssign)
+                and isinstance(statement.target, ast.Name)
+                and statement.target.id == name
+                and statement.value is not None
+            ):
+                values.append(statement.value)
+        return values
+
+    def _pk_contextvar_evidence(self, cv_name):
+        assignments = self._pk_module_assignments(cv_name)
+        if len(assignments) != 1:
+            return None
+        definition = assignments[0]
+        if not (isinstance(definition, ast.Call) and isinstance(definition.func, ast.Name) and definition.func.id == "ContextVar"):
+            return None
+        default_ok = any(
+            keyword.arg == "default"
+            and isinstance(keyword.value, ast.Constant)
+            and keyword.value.value is None
+            for keyword in definition.keywords
+        )
+        if not default_ok and len(definition.args) > 1:
+            default_ok = isinstance(definition.args[1], ast.Constant) and definition.args[1].value is None
+        if not default_ok:
+            return None
+        imported = any(
+            isinstance(node, ast.ImportFrom)
+            and node.module == "contextvars"
+            and any(item.name == "ContextVar" for item in node.names)
+            for node in ast.walk(self.tree)
+        )
+        if not imported:
+            return None
+        set_sites = []
+        reset_sites = []
+        for node in ast.walk(self.tree):
+            if (
+                isinstance(node, ast.Call)
+                and isinstance(node.func, ast.Attribute)
+                and isinstance(node.func.value, ast.Name)
+                and node.func.value.id == cv_name
+            ):
+                if node.func.attr == "set":
+                    set_sites.append(node)
+                elif node.func.attr == "reset":
+                    reset_sites.append(node)
+        if len(set_sites) != 1 or len(reset_sites) != 1:
+            return None
+        set_call = set_sites[0]
+        reset_call = reset_sites[0]
+        bind_fn = self._enclosing_scope(set_call)
+        reset_fn = self._enclosing_scope(reset_call)
+        if bind_fn not in self.functions or reset_fn not in self.functions:
+            return None
+        if len(set_call.args) != 1 or set_call.keywords:
+            return None
+        payload = set_call.args[0]
+        if not (isinstance(payload, (ast.Tuple, ast.List)) and len(payload.elts) == 4):
+            return None
+        if [item.id for item in payload.elts if isinstance(item, ast.Name)] != [
+            "conn", "backup_dir", "backup_path", "paths",
+        ]:
+            return None
+        bind_params = _parameter_names(self.functions[bind_fn])
+        if not {"conn", "backup_dir", "backup_path", "paths"} <= set(bind_params):
+            return None
+        returns = self._pk_return_statements(self.functions[bind_fn])
+        if len(returns) != 1 or returns[0].value is not set_call:
+            return None
+        reset_params = list(_parameter_names(self.functions[reset_fn]))
+        if len(reset_call.args) != 1 or reset_call.keywords:
+            return None
+        token_arg = reset_call.args[0]
+        if not (
+            isinstance(token_arg, ast.Name)
+            and reset_params
+            and token_arg.id == reset_params[0]
+        ):
+            return None
+        return {
+            "cv": cv_name,
+            "bind_fn": bind_fn,
+            "reset_fn": reset_fn,
+            "reset_params": reset_params,
+        }
+
+    def _pk_cv_get_var(self, scope, name):
+        assignments = self.local_assigns.get(scope, {}).get(name, [])
+        if len(assignments) != 1:
+            return None
+        value = assignments[0]
+        if (
+            isinstance(value, ast.Call)
+            and isinstance(value.func, ast.Attribute)
+            and value.func.attr == "get"
+            and isinstance(value.func.value, ast.Name)
+            and not value.args
+            and not value.keywords
+        ):
+            return value.func.value.id
+        return None
+
+    def _pk_helper_coverage_args(self, guard, helper_fn):
+        args = guard["args"]
+        path_expr = args["backup_path"]
+        if not (
+            isinstance(path_expr, ast.Subscript)
+            and isinstance(path_expr.value, ast.Name)
+        ):
+            return {"mode": "direct"}
+        base = path_expr.value.id
+        index_names = {
+            "backup_dir": 0, "backup_path": 1, "paths": 2,
+        }
+        for key, expected_index in index_names.items():
+            expr = args[key]
+            if not (
+                isinstance(expr, ast.Subscript)
+                and isinstance(expr.value, ast.Name)
+                and expr.value.id == base
+                and isinstance(expr.slice, ast.Constant)
+                and expr.slice.value == expected_index
+            ):
+                return None
+        assignments = self.local_assigns.get(helper_fn, {}).get(base, [])
+        if not assignments:
+            return None
+        tuples = []
+        for value in assignments:
+            candidate = value
+            if (
+                isinstance(value, ast.IfExp)
+                and isinstance(value.orelse, ast.Constant)
+                and value.orelse.value is None
+            ):
+                candidate = value.body
+            if not (isinstance(candidate, (ast.Tuple, ast.List)) and len(candidate.elts) == 3):
+                continue
+            tuples.append(candidate)
+        if not tuples:
+            return None
+        has_binding = False
+        has_explicit = False
+        cv_name = None
+        helper_params = _parameter_names(self.functions[helper_fn])
+        for item in tuples:
+            elements = item.elts
+            if all(
+                isinstance(element, ast.Subscript)
+                and isinstance(element.value, ast.Name)
+                and isinstance(element.slice, ast.Constant)
+                and isinstance(element.slice.value, int)
+                for element in elements
+            ):
+                bases = {element.value.id for element in elements}
+                indices = tuple(element.slice.value for element in elements)
+                if len(bases) != 1 or indices != (1, 2, 3):
+                    return None
+                binding_var = next(iter(bases))
+                observed_cv = self._pk_cv_get_var(helper_fn, binding_var)
+                if observed_cv is None:
+                    return None
+                if cv_name is not None and cv_name != observed_cv:
+                    return None
+                cv_name = observed_cv
+                has_binding = True
+                continue
+            # explicit branch: (resolved_dir, Path(backup_indicator_path), paths)
+            if not (
+                isinstance(elements[2], ast.Name)
+                and elements[2].id == "paths"
+                and "paths" in helper_params
+            ):
+                return None
+            explicit_names = {
+                node.id
+                for node in [*ast.walk(elements[0]), *ast.walk(elements[1])]
+                if isinstance(node, ast.Name)
+            }
+            if "backup_indicator_path" not in explicit_names:
+                return None
+            if not (explicit_names & {"backup_dir", "resolved_dir", "backup_indicator_path"}):
+                return None
+            has_explicit = True
+        if not has_binding and not has_explicit:
+            return None
+        if has_binding and cv_name is None:
+            return None
+        return {
+            "mode": "binding" if has_binding else "explicit",
+            "has_binding": has_binding,
+            "has_explicit": has_explicit,
+            "cv": cv_name,
+        }
+
+    def _pk_scope_helper_ok(self, scope_fn, cv_info):
+        function = self.functions.get(scope_fn)
+        if function is None:
+            return False, f"scope helper {scope_fn} is not a top-level function"
+        decorators = [ast.unparse(item) for item in function.decorator_list]
+        if not any(item.endswith("contextmanager") for item in decorators):
+            return False, f"scope helper {scope_fn} is not a contextmanager"
+        bind_calls = [
+            node for node in ast.walk(function)
+            if isinstance(node, ast.Call)
+            and isinstance(node.func, ast.Name)
+            and node.func.id == cv_info["bind_fn"]
+        ]
+        if len(bind_calls) != 1:
+            return False, f"scope helper {scope_fn} must bind token exactly once"
+        bind_call = bind_calls[0]
+        parent = self.parents.get(id(bind_call))
+        if not (isinstance(parent, ast.Assign) and len(parent.targets) == 1 and isinstance(parent.targets[0], ast.Name)):
+            return False, f"scope helper {scope_fn} token binding is not a direct assignment"
+        token_name = parent.targets[0].id
+        if not any(parent in [statement] for statement in function.body):
+            return False, f"scope helper {scope_fn} token assignment is not top-level"
+        reset_calls = [
+            node for node in ast.walk(function)
+            if isinstance(node, ast.Call)
+            and isinstance(node.func, ast.Name)
+            and node.func.id == cv_info["reset_fn"]
+        ]
+        if len(reset_calls) != 1:
+            return False, f"scope helper {scope_fn} must reset its token exactly once"
+        reset_call = reset_calls[0]
+        if not (
+            len(reset_call.args) == 1
+            and isinstance(reset_call.args[0], ast.Name)
+            and reset_call.args[0].id == token_name
+        ):
+            return False, f"scope helper {scope_fn} resets a different token"
+        for statement in function.body:
+            if isinstance(statement, ast.Try):
+                has_yield = any(isinstance(node, ast.Yield) for node in ast.walk(statement))
+                in_finally = any(reset_call is node for node in ast.walk(statement))
+                if has_yield and in_finally and any(
+                    isinstance(node, ast.Call)
+                    and isinstance(node.func, ast.Name)
+                    and node.func.id == cv_info["reset_fn"]
+                    for final_statement in statement.finalbody
+                    for node in ast.walk(final_statement)
+                ):
+                    return True, ""
+        return False, f"scope helper {scope_fn} does not reset token in finally around yield"
+
+    def _pk_with_ancestors(self, node):
+        result = set()
+        current = node
+        while True:
+            parent = self.parents.get(id(current))
+            if parent is None or isinstance(parent, (ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef)):
+                return result
+            if isinstance(parent, (ast.With, ast.AsyncWith)):
+                result.add(id(parent))
+            current = parent
+
+    def _pk_bind_values(self, caller, conn_expr, dir_expr, path_expr, paths_expr, artifact, table):
+        if dir_expr is None or path_expr is None or paths_expr is None:
+            return False, "binding omits backup_dir/backup_path/paths"
+        ok, reason = self._pk_paths_ok(
+            dir_expr, caller, path_expr, caller, paths_expr, caller, table,
+        )
+        if not ok:
+            return False, reason
+        ok, reason = self._pk_dir_tokens_match(dir_expr, caller, artifact, table)
+        if not ok:
+            return False, reason
+        return True, ""
+
+    def _pk_explicit_candidate(self, caller, bound, artifact, table):
+        bip_present, bip_expr = bound.get("backup_indicator_path", (False, None))
+        if not bip_present or bip_expr is None or (
+            isinstance(bip_expr, ast.Constant) and bip_expr.value is None
+        ):
+            return None
+        paths_present, paths_expr = bound.get("paths", (False, None))
+        if not paths_present or paths_expr is None:
+            return False, "explicit backup_indicator_path requires validated paths"
+        dir_present, dir_expr = bound.get("backup_dir", (False, None))
+        if not dir_present or dir_expr is None or (
+            isinstance(dir_expr, ast.Constant) and dir_expr.value is None
+        ):
+            dir_expr = None
+        # Resolve canonical path expression (allow a local alias).
+        path_expr = bip_expr
+        seen = set()
+        while isinstance(path_expr, ast.Name) and path_expr.id not in seen:
+            seen.add(path_expr.id)
+            assignments = self.local_assigns.get(caller, {}).get(path_expr.id, [])
+            if len(assignments) != 1:
+                break
+            path_expr = assignments[0]
+        if not (isinstance(path_expr, ast.BinOp) and isinstance(path_expr.op, ast.Div)):
+            return False, "explicit backup_indicator_path is not a canonical backup_dir / table.parquet"
+        if dir_expr is None:
+            dir_expr = path_expr.left
+        ok, reason = self._pk_bind_values(
+            caller, None, dir_expr, path_expr, paths_expr, artifact, table,
+        )
+        if not ok:
+            return False, f"explicit backup path: {reason}"
+        return True, ""
+
+    def _pk_direct_bind_candidates(self, caller, site_call, cv_info, artifact, table):
+        bind_fn = cv_info["bind_fn"]
+        reset_fn = cv_info["reset_fn"]
+        function = self.functions.get(caller)
+        if function is None:
+            return [], "caller is not a local function"
+        bind_calls = []
+        stack = list(function.body)
+        while stack:
+            node = stack.pop(0)
+            if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef, ast.Lambda)):
+                continue
+            if (
+                isinstance(node, ast.Assign)
+                and len(node.targets) == 1
+                and isinstance(node.targets[0], ast.Name)
+                and isinstance(node.value, ast.Call)
+                and isinstance(node.value.func, ast.Name)
+                and node.value.func.id == bind_fn
+                and node.lineno < site_call.lineno
+            ):
+                bind_calls.append((node.targets[0].id, node.value, node))
+            stack.extend(ast.iter_child_nodes(node))
+        if not bind_calls:
+            return [], "no direct ContextVar token binding before the helper call"
+        results = []
+        reasons = []
+        for token_name, bind_call, _assign_node in bind_calls:
+            # token must be reset in a finally around the helper call, using this token.
+            reset_ok = False
+            current: ast.AST = site_call
+            while True:
+                parent = self.parents.get(id(current))
+                if parent is None or isinstance(parent, (ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef)):
+                    break
+                if isinstance(parent, ast.Try) and any(
+                    bind_call is node for statement in parent.body for node in ast.walk(statement)
+                ):
+                    if any(
+                        isinstance(node, ast.Call)
+                        and isinstance(node.func, ast.Name)
+                        and node.func.id == reset_fn
+                        and len(node.args) == 1
+                        and isinstance(node.args[0], ast.Name)
+                        and node.args[0].id == token_name
+                        for statement in parent.finalbody
+                        for node in ast.walk(statement)
+                    ):
+                        other_resets = [
+                            node for statement in parent.finalbody for node in ast.walk(statement)
+                            if isinstance(node, ast.Call)
+                            and isinstance(node.func, ast.Name)
+                            and node.func.id == reset_fn
+                            and not (
+                                len(node.args) == 1
+                                and isinstance(node.args[0], ast.Name)
+                                and node.args[0].id == token_name
+                            )
+                        ]
+                        if not other_resets:
+                            reset_ok = True
+                    break
+                current = parent
+            if not reset_ok:
+                reasons.append(f"token {token_name} is not reset in finally around the helper call")
+                continue
+            withs = self._pk_with_ancestors(site_call) & self._pk_with_ancestors(bind_call)
+            if not withs:
+                reasons.append("token bind and helper call are not in the same transaction scope")
+                continue
+            names, defaults = _signature(self.functions[bind_fn])
+            bound = _bind_call_args(bind_call, names, defaults)
+            if not all(
+                bound.get(key, (False, None))[0] and bound[key][1] is not None
+                for key in ("conn", "backup_dir", "backup_path", "paths")
+            ):
+                reasons.append("bind call omits conn/backup_dir/backup_path/paths")
+                continue
+            ok, reason = self._pk_bind_values(
+                caller, bound["conn"][1], bound["backup_dir"][1],
+                bound["backup_path"][1], bound["paths"][1], artifact, table,
+            )
+            if not ok:
+                reasons.append(reason)
+                continue
+            results.append({
+                "dir_expr": bound["backup_dir"][1],
+                "path_expr": bound["backup_path"][1],
+                "paths_expr": bound["paths"][1],
+                "conn_expr": bound["conn"][1],
+                "scope": caller,
+                "source": "token",
+            })
+        return results, "; ".join(reasons)
+
+    def _pk_scope_candidates(self, caller, site_call, cv_info, artifact, table):
+        results = []
+        reasons = []
+        current: ast.AST = site_call
+        with_nodes = []
+        while True:
+            parent = self.parents.get(id(current))
+            if parent is None or isinstance(parent, (ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef)):
+                break
+            if isinstance(parent, (ast.With, ast.AsyncWith)):
+                with_nodes.append(parent)
+            current = parent
+        for with_node in with_nodes:
+            in_body = any(
+                site_call is node for statement in with_node.body for node in ast.walk(statement)
+            )
+            if not in_body:
+                continue
+            for item in with_node.items:
+                context = item.context_expr
+                if not (
+                    isinstance(context, ast.Call)
+                    and isinstance(context.func, ast.Name)
+                    and context.func.id in self.functions
+                ):
+                    continue
+                scope_fn = context.func.id
+                ok, reason = self._pk_scope_helper_ok(scope_fn, cv_info)
+                if not ok:
+                    if any(
+                        isinstance(node, ast.Call)
+                        and isinstance(node.func, ast.Name)
+                        and node.func.id == cv_info["bind_fn"]
+                        for node in ast.walk(self.functions[scope_fn])
+                    ):
+                        reasons.append(reason)
+                    continue
+                names, defaults = _signature(self.functions[scope_fn])
+                bound = _bind_call_args(context, names, defaults)
+                if not all(
+                    bound.get(key, (False, None))[0] and bound[key][1] is not None
+                    for key in ("conn", "backup_dir", "backup_path", "paths")
+                ):
+                    reasons.append(f"{scope_fn} call omits conn/backup_dir/backup_path/paths")
+                    continue
+                ok, reason = self._pk_bind_values(
+                    caller, bound["conn"][1], bound["backup_dir"][1],
+                    bound["backup_path"][1], bound["paths"][1], artifact, table,
+                )
+                if not ok:
+                    reasons.append(reason)
+                    continue
+                results.append({
+                    "dir_expr": bound["backup_dir"][1],
+                    "path_expr": bound["backup_path"][1],
+                    "paths_expr": bound["paths"][1],
+                    "conn_expr": bound["conn"][1],
+                    "scope": caller,
+                    "source": "scope",
+                })
+        return results, "; ".join(reasons)
+
+    def _pk_indicator_binding_problem(self, guard, call, function_name, table, artifact):
+        helper_fn = function_name
+        shape = self._pk_helper_coverage_args(guard, helper_fn)
+        if shape is None:
+            return False, "coverage guard backup_dir/backup_path/paths do not resolve through coverage_args"
+        if shape.get("mode") == "direct":
+            return False, "unexpected direct mode"
+        cv_info = None
+        if shape.get("has_binding"):
+            cv_info = self._pk_contextvar_evidence(shape["cv"])
+            if cv_info is None:
+                return False, (
+                    f"guard binding ContextVar {shape['cv']} is not a structurally valid "
+                    "bind/reset token flow"
+                )
+        calls = self.call_sites.get(helper_fn, [])
+        if not calls:
+            return False, f"helper {helper_fn} has no in-file caller proving its backup context"
+        reasons = []
+        active = []
+        for caller, site_call, bound in calls:
+            present, bip_expr = bound.get("backup_indicator_path", (False, None))
+            explicit = (
+                present and bip_expr is not None
+                and not (isinstance(bip_expr, ast.Constant) and bip_expr.value is None)
+            )
+            if explicit:
+                if not shape.get("has_explicit"):
+                    reasons.append(
+                        f"caller line {site_call.lineno} provides explicit path but the helper "
+                        "guard does not consume it"
+                    )
+                    continue
+                ok, reason = self._pk_explicit_candidate(caller, bound, artifact, table)
+                if ok is None:
+                    reasons.append(
+                        f"caller line {site_call.lineno} provides no explicit backup path"
+                    )
+                elif not ok:
+                    reasons.append(reason)
+                else:
+                    paths_expr = bound.get("paths", (False, None))[1]
+                    ok, reason = self._pk_paths_identity_ok(
+                        paths_expr, caller, call, function_name,
+                    )
+                    if not ok:
+                        reasons.append(reason)
+                        continue
+                    active.append("explicit")
+                continue
+            if not shape.get("has_binding") or cv_info is None:
+                reasons.append(
+                    f"caller line {site_call.lineno} has no explicit backup path and the helper "
+                    "guard has no ContextVar binding branch"
+                )
+                continue
+            site_bound = bound.get("conn", (False, None))
+            if not (site_bound[0] and site_bound[1] is not None):
+                reasons.append(f"caller line {site_call.lineno} omits the helper conn")
+                continue
+            candidates, reason = self._pk_scope_candidates(
+                caller, site_call, cv_info, artifact, table,
+            )
+            token_candidates, token_reason = self._pk_direct_bind_candidates(
+                caller, site_call, cv_info, artifact, table,
+            )
+            candidates.extend(token_candidates)
+            if not candidates:
+                reasons.append(
+                    reason or token_reason or "no active ContextVar binding for this call"
+                )
+                continue
+            for candidate in candidates:
+                if ast.unparse(candidate["conn_expr"]) != ast.unparse(site_bound[1]):
+                    reasons.append(
+                        "binding conn differs from the helper call conn (different connection)"
+                    )
+                    continue
+                conn_ok, conn_reason = self._pk_conn_has_transaction(caller, site_call, bound)
+                if not conn_ok:
+                    reasons.append(conn_reason)
+                    continue
+                tok_ok, tok_reason = self._pk_paths_identity_ok(
+                    candidate["paths_expr"], candidate["scope"], call, function_name,
+                )
+                if not tok_ok:
+                    reasons.append(tok_reason)
+                    continue
+                active.append(candidate["source"])
+        if reasons:
+            return False, "; ".join(dict.fromkeys(reasons))
+        if not active:
+            return False, "no proven ContextVar or explicit backup binding reaches the write"
+        return True, ""
+
+    def _pk_conn_has_transaction(self, caller, site_call, bound):
+        conn_present, conn_expr = bound.get("conn", (False, None))
+        if not conn_present or not isinstance(conn_expr, ast.Name):
+            return False, "helper call conn is not a named transaction connection"
+        ok, detail = self._strict_tx_binding_at(site_call, conn_expr.id, caller, 0)
+        if ok:
+            return True, ""
+        return False, f"helper call conn is not a real transaction(): {detail}"
+
+
+    def _pk_path_token(self, expr, scope, depth=0):
+        if expr is None or depth > 8:
+            return set()
+        if isinstance(expr, ast.Name):
+            if self._is_parameter(expr.id, scope):
+                result = set()
+                for caller, _site, bound in self.call_sites.get(scope, []):
+                    present, argument = bound.get(expr.id, (False, None))
+                    if not present or argument is None:
+                        return set()
+                    result |= self._pk_path_token(argument, caller, depth + 1)
+                return result
+            assignments = self.local_assigns.get(scope, {}).get(expr.id, [])
+            if self._paths_expr_proven(expr, scope):
+                return {expr.id}
+            if len(assignments) == 1 and isinstance(assignments[0], ast.Name):
+                return self._pk_path_token(assignments[0], scope, depth + 1)
+            return set()
+        if isinstance(expr, ast.Call):
+            if self.lock._is_path_source_call(expr):
+                return {ast.unparse(expr)}
+            if isinstance(expr.func, ast.Name) and expr.func.id in self.functions:
+                return set()
+            for argument in [*expr.args, *(keyword.value for keyword in expr.keywords)]:
+                tokens = self._pk_path_token(argument, scope, depth + 1)
+                if tokens:
+                    return tokens
+            return set()
+        if isinstance(expr, ast.Attribute) and expr.attr in {"resolve", "absolute", "as_posix"}:
+            return self._pk_path_token(expr.value, scope, depth + 1)
+        return set()
+
+    def _pk_conn_paths_tokens(self, conn_expr, scope, node, depth=0):
+        if conn_expr is None or depth > 8:
+            return set()
+        if isinstance(conn_expr, ast.Name):
+            if self._is_parameter(conn_expr.id, scope):
+                result = set()
+                for caller, site_call, bound in self.call_sites.get(scope, []):
+                    present, argument = bound.get(conn_expr.id, (False, None))
+                    if not present or argument is None:
+                        return set()
+                    result |= self._pk_conn_paths_tokens(argument, caller, site_call, depth + 1)
+                return result
+            current = node
+            while current is not None:
+                parent = self.parents.get(id(current))
+                if parent is None or isinstance(parent, (ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef)):
+                    break
+                if isinstance(parent, (ast.With, ast.AsyncWith)):
+                    for item in parent.items:
+                        optional = item.optional_vars
+                        if isinstance(optional, ast.Name) and optional.id == conn_expr.id:
+                            context = item.context_expr
+                            if (
+                                isinstance(context, ast.Call)
+                                and isinstance(context.func, ast.Attribute)
+                                and context.func.attr in _PROTECTED_DB_METHODS
+                            ):
+                                return self._pk_store_paths_tokens(
+                                    context.func.value, scope, depth + 1,
+                                )
+                current = parent
+            return set()
+        if isinstance(conn_expr, ast.Call):
+            return self._pk_store_paths_tokens(conn_expr, scope, depth + 1)
+        return set()
+
+    def _pk_store_paths_tokens(self, store_expr, scope, depth=0):
+        if store_expr is None or depth > 8:
+            return set()
+        if isinstance(store_expr, ast.Name):
+            if self._is_parameter(store_expr.id, scope):
+                result = set()
+                for caller, _site, bound in self.call_sites.get(scope, []):
+                    present, argument = bound.get(store_expr.id, (False, None))
+                    if not present or argument is None:
+                        return set()
+                    result |= self._pk_store_paths_tokens(argument, caller, depth + 1)
+                return result
+            assignments = self.local_assigns.get(scope, {}).get(store_expr.id, [])
+            result = set()
+            for value in assignments:
+                result |= self._pk_store_paths_tokens(value, scope, depth + 1)
+            return result
+        if isinstance(store_expr, ast.Call):
+            is_store, paths_expr = self._store_constructor_paths(store_expr)
+            if is_store and paths_expr is not None:
+                return self._pk_path_token(paths_expr, scope, depth + 1)
+        return set()
+
+    def _pk_write_paths_tokens(self, call, function_name):
+        receiver = call.func.value if isinstance(call.func, ast.Attribute) else None
+        if receiver is None:
+            return set()
+        return self._pk_conn_paths_tokens(receiver, function_name, call, 0)
+
+    def _pk_paths_identity_ok(self, paths_expr, paths_scope, call, function_name):
+        guard_tokens = self._pk_path_token(paths_expr, paths_scope)
+        write_tokens = self._pk_write_paths_tokens(call, function_name)
+        if not guard_tokens or not write_tokens:
+            return False, (
+                f"guard paths {ast.unparse(paths_expr)} or write store paths cannot be "
+                "traced to the same validated database path root"
+            )
+        if not (guard_tokens & write_tokens):
+            return False, (
+                f"guard paths {ast.unparse(paths_expr)} ({sorted(guard_tokens)}) is not the "
+                f"write store's validated paths ({sorted(write_tokens)})"
+            )
+        return True, ""
+    def _pk_guard_paths_problem(self, guard, call, function_name, table, artifact):
+        shape = self._pk_helper_coverage_args(guard, function_name)
+        if shape is None:
+            return False, "coverage guard path arguments are ambiguous"
+        if shape.get("mode") == "direct":
+            dir_expr = guard["args"]["backup_dir"]
+            path_expr = guard["args"]["backup_path"]
+            paths_expr = guard["args"]["paths"]
+            scope = guard["scope"]
+            ok, reason = self._pk_paths_ok(
+                dir_expr, scope, path_expr, scope, paths_expr, scope, table,
+            )
+            if not ok:
+                return False, reason
+            ok, reason = self._pk_dir_tokens_match(dir_expr, scope, artifact, table)
+            if not ok:
+                return False, reason
+            ok, reason = self._pk_paths_identity_ok(paths_expr, scope, call, function_name)
+            if not ok:
+                return False, reason
+            return True, ""
+        return self._pk_indicator_binding_problem(guard, call, function_name, table, artifact)
+
+    def _pk_artifact_guard_problem(self, call, function_name, table, artifact):
+        if table not in self._PK_TABLES:
+            return None
+        if self._pk_restore_pair(artifact, call, function_name, table):
+            return None
+        candidates = [guard for guard in self.guards if guard["scope"] == function_name]
+        reasons = []
+        for guard in candidates:
+            ok, reason = self._pk_guard_matches_write(guard, call, function_name, table)
+            if not ok:
+                reasons.append(f"guard@{guard['call'].lineno}: {reason}")
+                continue
+            ok, reason = self._pk_guard_paths_problem(guard, call, function_name, table, artifact)
+            if not ok:
+                reasons.append(f"guard@{guard['call'].lineno}: {reason}")
+                continue
+            return None
+        if not candidates:
+            return (
+                f"unsupported: {table} write at line {call.lineno} has a COPY artifact but "
+                "no canonical require_update_backup_coverage guard in the writer scope "
+                "(COPY alone is not runtime primary-key coverage)"
+            )
+        detail = "; ".join(dict.fromkeys(reasons)) or "no structured guard matches this write"
+        return (
+            f"unsupported: {table} write at line {call.lineno} is not covered by a proven "
+            f"coverage guard: {detail}"
+        )
+
     def _artifact_problems(
         self, call: ast.Call, function_name: str, table: str,
     ) -> tuple[bool, list[str]]:
@@ -9893,6 +11780,13 @@ class _WritePathProofs:
                     f"artifact COPY@{artifact_call.lineno} in {artifact_scope} is not dominated by the writer lock"
                 )
                 continue
+            if table in self._PK_TABLES:
+                guard_problem = self._pk_artifact_guard_problem(
+                    call, function_name, table, artifact,
+                )
+                if guard_problem:
+                    details.append(guard_problem)
+                    continue
             return True, []
         if not details:
             details.append(
@@ -9948,11 +11842,19 @@ class _WritePathProofs:
         if proof not in _SINGLE_STATEMENT_PROOFS:
             problems.extend(self._transaction_problems(call, function_name))
         if self._backup_required(table, proof, cli_has, allowlisted):
-            backup_issues = self._backup_problems(call, function_name, table, require_lock=cli_has)
+            canonical_issues = self._backup_problems(
+                call, function_name, table, require_lock=cli_has,
+            )
             artifact_ok, artifact_details = self._artifact_problems(call, function_name, table)
-            if artifact_ok:
+            if self.backup_imported:
+                # Canonical backup_tables is the declared backup duty.  Its missing-table,
+                # wrong-store, lock or path errors must never be erased by an alternate
+                # COPY artifact or coverage guard: the canonical snapshot contract still
+                # failed.  A clean canonical backup keeps the baseline proof unchanged.
+                backup_issues = canonical_issues
+            elif artifact_ok:
                 backup_issues = []
-            elif not (allowlisted or self.backup_imported):
+            else:
                 detail = "; ".join(artifact_details)
                 backup_issues = [
                     f"missing proven backup (canonical backup_tables or bounded COPY artifact) "
@@ -10388,6 +12290,8 @@ def scan_script(path: Path, *, root: Path) -> list[DeleteFinding]:
     provenance = _LiteralSqlProvenance(tree, consts, aliases)
     visitor.literal_provenance = provenance
     visitor.readonly_sql_parameters = provenance.readonly_parameters()
+    for function_id, parameters in _coverage_helper_readonly_parameters(tree, consts).items():
+        visitor.readonly_sql_parameters.setdefault(function_id, set()).update(parameters)
     visitor.readonly_connections = _ReadOnlyConnections(tree, aliases)
     visitor.tree = tree
     visitor.visit(tree)
