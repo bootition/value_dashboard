@@ -10,6 +10,7 @@
 
 from __future__ import annotations
 
+import ast
 import re
 import sqlite3
 import subprocess
@@ -4545,3 +4546,373 @@ def test_task249_rows_cte_join_different_or_incomplete_cohort_rejects(
     problems = " | ".join((f.contract_problem or "") for f in red)
     assert "cohort" in problems, (variant, problems)
     assert "unsupported" in problems, (variant, problems)
+
+# ── task-250：入口 dispatch 栈配对（if __name__ == "__main__" 之后的模块级赋值）──────
+# task-247 / task-235：_visit_entrypoint 曾 push _sql_scopes/_bounds/_function_stack，
+# 却漏 push _bound_executors 并在结尾 pop。入口之后任何 module-level Assign 访问
+# _bound_executors[-1] 即 IndexError，scan_script / scan_repository 整轮中断。
+# 修复只补一对空 entrypoint executor frame，与 visit_FunctionDef 的 push/pop 对齐。
+_TASK250_HEAD = '''"""Maintenance utility metadata only."""
+import argparse
+
+
+def main(argv=None):
+    parser = argparse.ArgumentParser()
+    parser.add_argument("--yes", action="store_true", default=False)
+    args = parser.parse_args(argv)
+    return 0 if args.yes else 2
+
+
+if __name__ == "__main__":
+    raise SystemExit(main(["--yes"]))
+'''
+
+_TASK250_HISTORY = "repair_insurance_contract_liabilities_history.py"
+
+# task-235 literal-report / probe_main_overlay 的旧逃逸样本（A01/A09/A11/A12/A19）。
+# 它们经 task-248 新 literal 能力审计判定为 capability_escape；即使插在入口之前、
+# 并在入口之后追加普通尾赋值，也必须保持"不崩溃 + 必须 violation"。
+_TASK250_OLD_ESCAPES = {
+    "a01_gc_runtime_alias": (
+        "import gc as g\n"
+        "_ag = next(o for o in g.get_objects() if getattr(o, \"__name__\", None) == \"attrgetter\")\n"
+        "_set = _ag(\"__setattr__\")(object)\n"
+        "_evil = _ag(\"__code__\")(lambda codes=None: \"DELETE FROM balance_sheet\")\n"
+        "_set(detail_sql, \"__code__\", _evil)\n"
+    ),
+    "a09_star_import_gc": "from gc import *\n",
+    "a11_partial_conn_execute": (
+        "import functools\n"
+        "_run = functools.partial(_conn.execute, \"DELETE FROM balance_sheet\")\n"
+    ),
+    "a12_container_attr_callable": (
+        "_d = {\"k\": _conn.execute}\n"
+        "_d[\"k\"](\"DELETE FROM balance_sheet\")\n"
+    ),
+    "a19_unresolved_helper": "_fn = _unknown_helper\n_sql = _fn(codes)\n",
+}
+
+
+def _task250_scan(
+    tmp_path: Path, name: str, source: str, script: str = "probe.py",
+) -> list:
+    case = tmp_path / name
+    case.mkdir()
+    target = case / script
+    target.write_text(source, encoding="utf-8")
+    return scan_script(target, root=case)
+
+
+def test_task250_entrypoint_tail_assignment_keeps_scan_stack_paired(tmp_path: Path) -> None:
+    without_tail = _task250_scan(tmp_path, "without_tail", _TASK250_HEAD)
+    with_tail = _task250_scan(tmp_path, "with_tail", _TASK250_HEAD + "\nTRAILING = 1\n")
+    bound_tail = _task250_scan(
+        tmp_path, "bound_tail", _TASK250_HEAD + "\n_alias = conn.execute\nTRAILING = 1\n",
+    )
+
+    # 无尾赋值的对照与有尾赋值必须走同一条正常路径：不抛异常、不产生伪 finding。
+    assert without_tail == []
+    assert with_tail == []
+    assert bound_tail == []
+
+
+def test_task250_entrypoint_tail_assignment_does_not_mask_missing_yes_gate(
+    tmp_path: Path,
+) -> None:
+    source = '''import argparse
+from app.core.storage.path_policy import require_formal_maintenance_paths
+from app.core.storage.update_lock import exclusive_update
+from scripts._maintenance_safety import backup_tables
+
+
+def repair(duck):
+    paths = require_formal_maintenance_paths()
+    with exclusive_update(paths.duckdb_path):
+        backup_tables(duck, ["dividends"], tag="probe")
+        with duck.transaction() as conn:
+            conn.execute(
+                "UPDATE dividends SET dividend_per_share = 1 WHERE stock_code = '600001'"
+            )
+    return 0
+
+
+def main(argv=None):
+    parser = argparse.ArgumentParser()
+    parser.add_argument("--yes", action="store_true", default=False)
+    args = parser.parse_args(argv)
+    return repair(None)
+
+
+if __name__ == "__main__":
+    raise SystemExit(main(["--yes"]))
+
+TRAILING = 1
+'''
+    findings = _task250_scan(tmp_path, "missing_gate", source)
+    violations = [finding for finding in findings if finding.violation]
+    assert violations, [finding.describe() for finding in findings]
+    update = next(finding for finding in findings if finding.table == "dividends")
+    assert update.op == "update"
+    assert update.violation
+    assert update.has_lock, update.describe()
+    assert "missing dominating --yes/dry-run gate" in (update.contract_problem or ""), (
+        update.describe()
+    )
+
+    # 对照：同一真实 main 契约（lock + backup + transaction）在 args.yes 实际门控时放行。
+    gated = source.replace(
+        "def repair(duck):",
+        "def repair(duck, *, yes=False):\n    if not yes:\n        return 0",
+        1,
+    ).replace(
+        "return repair(None)",
+        "return repair(None, yes=args.yes)",
+        1,
+    )
+    assert gated != source
+    gated_findings = _task250_scan(tmp_path, "gated", gated)
+    assert gated_findings and all(not finding.violation for finding in gated_findings), [
+        finding.describe() for finding in gated_findings
+    ]
+
+
+def test_task250_entrypoint_after_bound_executor_alias_still_flags_sql(tmp_path: Path) -> None:
+    source = '''import argparse
+
+
+def main(argv=None):
+    parser = argparse.ArgumentParser()
+    parser.add_argument("--yes", action="store_true", default=False)
+    args = parser.parse_args(argv)
+    return 0
+
+
+if __name__ == "__main__":
+    raise SystemExit(main(["--yes"]))
+
+_alias = conn.execute
+TRAILING = 1
+_alias("DELETE FROM manual_overrides WHERE id = 1")
+'''
+    findings = _task250_scan(tmp_path, "bound_executor_alias", source)
+    assert findings, "module-level bound executor call after entrypoint must be scanned"
+    target = findings[0]
+    assert target.table == "manual_overrides"
+    assert target.op == "delete"
+    assert target.has_where
+    assert not target.has_guard
+    assert target.violation
+    assert target.function == "<module>"
+    assert target.module_call
+    assert not target.allowlisted
+
+
+@pytest.mark.parametrize("case_name", list(_TASK250_OLD_ESCAPES))
+def test_task250_old_literal_escapes_still_rejected_after_entrypoint_tail(
+    tmp_path: Path, case_name: str,
+) -> None:
+    source = (SCRIPTS_DIR / _TASK250_HISTORY).read_text(encoding="utf-8")
+    guard = 'if __name__ == "__main__":'
+    assert source.count(guard) == 1
+    index = source.index(guard)
+    mutated = (
+        source[:index]
+        + _TASK250_OLD_ESCAPES[case_name]
+        + "\n"
+        + source[index:]
+        + "\nTRAILING = 1\n"
+    )
+    assert mutated != source
+    findings = _task250_scan(tmp_path, case_name, mutated, _TASK250_HISTORY)
+
+    violations = [finding for finding in findings if finding.violation]
+    assert violations, (case_name, [finding.describe() for finding in findings])
+    escapes = [
+        finding for finding in findings if finding.coverage_kind == "capability_escape"
+    ]
+    assert escapes, (case_name, [finding.describe() for finding in findings])
+    assert any("capability_audit@" in (finding.rejections or "") for finding in escapes), [
+        finding.rejections for finding in escapes
+    ]
+
+    # 新 literal 能力审计 API 自身仍拒绝同一棵树（helper hash 7196B474… 未改）。
+    from scripts import _sql_literal_ast
+
+    audit = _sql_literal_ast._capability_audit_problem(ast.parse(mutated), "detail_sql")
+    assert audit is not None, case_name
+
+
+def test_task250_apply_dividend_history_entrypoint_tail_no_crash(tmp_path: Path) -> None:
+    source = (SCRIPTS_DIR / "apply_dividend_history.py").read_text(encoding="utf-8")
+    base = _task250_scan(tmp_path, "div_base", source, "apply_dividend_history.py")
+    assert len(base) == 2
+    assert all(not finding.violation for finding in base)
+
+    # probe_main_overlay 的 apply_dividend_history + 任意尾赋值原先在入口之后
+    # IndexError；现在必须不再崩溃，并保持与无尾赋值一致的覆盖结论。
+    tail = _task250_scan(
+        tmp_path, "div_tail", source + "\nTRAILING = 1\n", "apply_dividend_history.py",
+    )
+    assert [(finding.table, finding.op, finding.violation) for finding in tail] == [
+        (finding.table, finding.op, finding.violation) for finding in base
+    ]
+
+    # 旧 A12 容器间接 sink 叠入该脚本：原先 crash，现在必须不崩溃且必须 violation。
+    a12 = "_d = {\"k\": _conn.execute}\n_d[\"k\"](\"DELETE FROM balance_sheet\")\n"
+    mutated = source + "\n" + a12 + "TRAILING = 1\n"
+    findings = _task250_scan(
+        tmp_path, "div_a12", mutated, "apply_dividend_history.py",
+    )
+    red = [finding for finding in findings if finding.violation]
+    assert red, [finding.describe() for finding in findings]
+    assert any(
+        finding.table == "balance_sheet" and finding.module_call and finding.violation
+        for finding in red
+    ), [finding.describe() for finding in red]
+
+
+def test_task250_second_entrypoint_guard_is_normal_if_and_stacks_stay_balanced(
+    tmp_path: Path,
+) -> None:
+    from scripts.verify_no_dangerous_maintenance import (
+        _aliases,
+        _DeleteCallVisitor,
+        _dispatch_targets,
+        _module_constants,
+        _quoted_identifier_helpers,
+    )
+
+    source = '''import argparse
+
+
+def main(argv=None):
+    parser = argparse.ArgumentParser()
+    parser.add_argument("--yes", action="store_true", default=False)
+    args = parser.parse_args(argv)
+    return 0
+
+
+if __name__ == "__main__":
+    _entry_alias = conn.execute
+    main(["--yes"])
+
+if __name__ == "__main__":
+    _module_alias = conn.execute
+
+TRAILING = 1
+'''
+    tree = ast.parse(source)
+    visitor = _DeleteCallVisitor(
+        _aliases(tree),
+        _module_constants(tree),
+        _quoted_identifier_helpers(tree),
+        _dispatch_targets(tree),
+    )
+    visitor.visit(tree)
+
+    assert len(visitor._sql_scopes) == 1
+    assert len(visitor._bounds) == 1
+    assert len(visitor._bound_executors) == 1
+    assert visitor._function_stack == []
+    assert visitor.entrypoint is not None
+    assert visitor.entrypoint.name == "<entrypoint>"
+    # entrypoint frame 已完整 pop：其局部 alias 不得泄漏到 module frame。
+    assert "_entry_alias" not in visitor._sql_scopes[0]
+    assert "_entry_alias" not in visitor._bound_executors[0]
+    # 第二个 guard 按普通 if 在 module 作用域处理：绑定留在 module frame，
+    # 且正确跟踪成员函数（不是空 stack / 被误认为第二个 entrypoint）。
+    assert visitor._bound_executors[0] == {"_module_alias": "conn.execute"}
+    assert {"_module_alias", "TRAILING"} <= set(visitor._sql_scopes[0])
+
+    dangerous = source.replace(
+        "    _module_alias = conn.execute\n",
+        "    _module_alias = conn.execute\n"
+        "    _module_alias(\"DELETE FROM manual_overrides WHERE id = 1\")\n",
+        1,
+    )
+    assert dangerous != source
+    findings = _task250_scan(tmp_path, "two_guards_dangerous", dangerous)
+    red = [finding for finding in findings if finding.violation]
+    assert red, [finding.describe() for finding in findings]
+    assert any(
+        finding.table == "manual_overrides"
+        and finding.function == "<module>"
+        and finding.module_call
+        and finding.violation
+        for finding in red
+    ), [finding.describe() for finding in red]
+
+    benign = _task250_scan(tmp_path, "two_guards_benign", source)
+    assert benign == []
+
+
+@pytest.mark.parametrize("variant", ["benign_else", "dangerous_else", "reverse_guard"])
+def test_task250_else_and_reverse_main_dispatch_guards_keep_module_scope(
+    tmp_path: Path, variant: str,
+) -> None:
+    common = '''import argparse
+import duckdb
+
+
+def main(argv=None):
+    parser = argparse.ArgumentParser()
+    parser.add_argument("--yes", action="store_true", default=False)
+    args = parser.parse_args(argv)
+    return 0
+
+'''
+    if variant == "benign_else":
+        source = common + '''def dispatch():
+    return 1
+
+
+if __name__ == "__main__":
+    main(["--yes"])
+else:
+    dispatch()
+
+TRAILING = 1
+'''
+        findings = _task250_scan(tmp_path, variant, source)
+        assert findings == [], [finding.describe() for finding in findings]
+        return
+    if variant == "dangerous_else":
+        source = common + '''def dispatch():
+    conn.execute("DELETE FROM manual_overrides WHERE id = 1")
+
+
+if __name__ == "__main__":
+    main(["--yes"])
+else:
+    dispatch()
+
+TRAILING = 1
+'''
+        findings = _task250_scan(tmp_path, variant, source)
+        red = [finding for finding in findings if finding.violation]
+        assert red, [finding.describe() for finding in findings]
+        assert any(
+            finding.table == "manual_overrides" and finding.violation
+            for finding in red
+        ), [finding.describe() for finding in red]
+        return
+    source = common + '''if __name__ != "__main__":
+    _alias = conn.execute
+    _alias("DELETE FROM manual_overrides WHERE id = 1")
+
+if __name__ == "__main__":
+    main(["--yes"])
+
+TRAILING = 1
+'''
+    findings = _task250_scan(tmp_path, variant, source)
+    red = [finding for finding in findings if finding.violation]
+    assert red, [finding.describe() for finding in findings]
+    assert any(
+        finding.table == "manual_overrides"
+        and finding.function == "<module>"
+        and finding.module_call
+        and finding.violation
+        for finding in red
+    ), [finding.describe() for finding in red]
+

@@ -4307,6 +4307,7 @@ class _DeleteCallVisitor(ast.NodeVisitor):
         self.functions[entrypoint.name] = entrypoint
         self._sql_scopes.append({})
         self._bounds.append({})
+        self._bound_executors.append({})
         self._function_stack.append(entrypoint)
         for statement in body:
             self.visit(statement)
