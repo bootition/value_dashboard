@@ -140,12 +140,15 @@ def run_scoped(
 
 def main(argv: list[str] | None = None) -> int:
     logging.basicConfig(level=logging.INFO, format="%(message)s")
+    for stream in (sys.stdout, sys.stderr):
+        if hasattr(stream, "reconfigure"):
+            stream.reconfigure(encoding="utf-8", errors="backslashreplace")
     parser = argparse.ArgumentParser(
         description="跑靶向测试并保证删除临时根（唯一推荐入口）",
         add_help=True,
     )
     parser.add_argument("--temp-report", action="store_true",
-                        help="只报告 %TEMP% 与 scratch 占用，不跑测试")
+                        help="只报告 %%TEMP%% 与 scratch 占用，不跑测试")
     parser.add_argument("--prune-older-than-minutes", type=float, default=120.0,
                         help="开跑前回收空闲超过 N 分钟的旧 scratch 根（默认 120）")
     parser.add_argument("--include-legacy", action="store_true",

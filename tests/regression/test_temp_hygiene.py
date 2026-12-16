@@ -21,6 +21,8 @@
 from __future__ import annotations
 
 import importlib.util
+import os
+import subprocess
 import sys
 import time
 from pathlib import Path
@@ -118,6 +120,28 @@ def test_scoped_pytest_reclaims_stale_roots_before_running(tmp_path: Path) -> No
 
 
 # ─── 2/3. 清扫只认有主的、活着的 ────────────────────────────────────────────
+
+# ─── helper CLI：百分号和非ASCII帮助文本在默认stdio下也不应崩 ──────────────
+
+
+def test_scoped_help_handles_percent_and_unicode_with_compat_stdio() -> None:
+    env = dict(os.environ)
+    env["PYTHONIOENCODING"] = "cp936"
+    env.pop("PYTHONUTF8", None)
+    result = subprocess.run(
+        [sys.executable, str(SCRIPTS_DIR / "scoped_pytest.py"), "--help"],
+        cwd=PROJECT_ROOT,
+        env=env,
+        capture_output=True,
+        text=True,
+        encoding="utf-8",
+        errors="strict",
+        check=False,
+        timeout=20,
+    )
+    assert result.returncode == 0, result.stderr
+    assert "%TEMP%" in result.stdout
+    assert "⚠" in result.stdout
 
 
 def test_prune_only_touches_owned_scratch_dirs(tmp_path: Path) -> None:
