@@ -193,10 +193,8 @@ class DeleteFinding:
         if self.op in {"insert", "replace"}:
             # INSERT/REPLACE has no WHERE by nature.  Module-level import-time
             # writes are rejected above via module_call; a function-scoped write
-            # must be guarded/proven.  A dynamic target is rejected unless that
-            # guard/proof exists (task-32 C7).
-            if self.table == "<dynamic>":
-                return not (self.allowlisted or self.proof or self.has_guard)
+            # (static OR dynamic target) must satisfy the same guard/proof,
+            # transaction/lock and backup contract (task-270 C7).
             if not (self.allowlisted or self.proof or self.has_guard):
                 return True
             if self.contract_problem:
@@ -484,6 +482,110 @@ def _sql_table(tokens: list[_SqlToken], index: int) -> tuple[str, str, int]:
     return "", first, index
 
 
+def _partial_dynamic_statement(tokens: list[_SqlToken]) -> bool:
+    """task-270 C7: partially dynamic DML aimed at a covered table fails closed."""
+    if not tokens or not any(token.kind == "symbol" and token.value == "?" for token in tokens):
+        return False
+
+    def covered_target(index: int) -> bool:
+        if index >= len(tokens):
+            return False
+        if tokens[index].kind == "symbol" and tokens[index].value == "?":
+            return True
+        _schema, table, _next = _sql_table(tokens, index)
+        return (
+            table in COVERED_TABLES
+            or table == "<dynamic>"
+            or table.startswith(_DERIVED_PREFIX)
+        )
+
+    def has_placeholder(start: int, end: int) -> bool:
+        return any(
+            token.kind == "symbol" and token.value == "?"
+            for token in tokens[start:end]
+        )
+
+    def insert_header_dynamic(op_index: int, prefix_start: int) -> bool:
+        segment_end = op_index + 1
+        while segment_end < len(tokens):
+            token = tokens[segment_end]
+            if token.kind == "symbol" and token.value == "(":
+                break
+            if token.kind == "word" and token.value in {"values", "select", "returning"}:
+                break
+            segment_end += 1
+        start = op_index + 1
+        for index in range(start, segment_end):
+            token = tokens[index]
+            if token.kind == "word" and token.value == "into":
+                target = index + 1
+                if covered_target(target) and has_placeholder(prefix_start, target):
+                    return True
+                break
+        else:
+            for index in range(start, segment_end):
+                token = tokens[index]
+                if token.kind == "symbol" and token.value == "?":
+                    continue
+                if covered_target(index):
+                    return has_placeholder(prefix_start, index)
+        return False
+
+    first = tokens[0]
+    if first.kind == "symbol" and first.value == "?":
+        if len(tokens) < 2:
+            return False
+        second = tokens[1]
+        if second.kind == "word":
+            if second.value in {"into", "from"}:
+                return covered_target(2)
+            if second.value in {"insert", "replace"}:
+                return insert_header_dynamic(1, 0)
+            if second.value in {"update", "table"}:
+                return covered_target(2)
+            if second.value in {"delete", "drop", "truncate"}:
+                for index in range(2, min(len(tokens), 10)):
+                    token = tokens[index]
+                    if token.kind == "word" and token.value in {"where", "values", "set", "select"}:
+                        break
+                    if token.kind == "symbol" and token.value == "?":
+                        continue
+                    if token.kind == "word" and token.value in {"from", "table"}:
+                        if covered_target(index + 1) and has_placeholder(0, index + 1):
+                            return True
+                        break
+                    if covered_target(index) and has_placeholder(0, index):
+                        return True
+                return False
+            return False
+        return covered_target(1)
+
+    for index, token in enumerate(tokens):
+        if (
+            token.kind == "word"
+            and token.value in {"insert", "replace"}
+            and insert_header_dynamic(index, index + 1)
+        ):
+            return True
+
+    for index, token in enumerate(tokens):
+        if token.kind != "word" or token.value not in {"delete", "drop", "truncate"}:
+            continue
+        for cursor in range(index + 1, min(len(tokens), index + 10)):
+            item = tokens[cursor]
+            if item.kind == "word" and item.value in {"where", "values", "set", "select"}:
+                break
+            if item.kind == "symbol" and item.value == "?":
+                continue
+            if item.kind == "word" and item.value in {"from", "table"}:
+                if covered_target(cursor + 1) and has_placeholder(0, cursor + 1):
+                    return True
+                break
+            if covered_target(cursor) and has_placeholder(0, cursor):
+                return True
+    return False
+
+
 def _dangerous_operations(sql: str) -> list[_DangerousOp]:
     statements: list[list[_SqlToken]] = [[]]
     for token in _sqlite_tokens(sql):
@@ -553,6 +655,10 @@ def _dangerous_operations(sql: str) -> list[_DangerousOp]:
                 continue
             has_where = any(item.kind == "word" and item.value == "where" for item in statement[remainder:])
             result.append((table, schema, has_where, operation))
+    if not result:
+        for statement in statements:
+            if _partial_dynamic_statement(statement):
+                return [("<dynamic>", "", False, "execute")]
     return result
 
 
@@ -2068,7 +2174,9 @@ def _coverage_safe_fragment_names(function: ast.FunctionDef | ast.AsyncFunctionD
     if (
         ("key_tuple" in parameters and "key_tuple" not in by_name)
         or (
-            key_events
+            "primary_key" in parameters
+            and "primary_key" not in by_name
+            and key_events
             and all(
                 kind == "assign"
                 and isinstance(target, ast.Name)
@@ -2348,6 +2456,156 @@ def _coverage_cte_prefix_ok(expr: ast.expr | None) -> bool:
     )
 
 
+def _coverage_tokens_binding_ok(assignments, events) -> bool:
+    values = assignments.get("tokens", [])
+    token_events = [event for event in events if "tokens" in _coverage_target_names(event[2])]
+    if len(values) != 1 or len(token_events) != 1:
+        return False
+    value = values[0]
+    return bool(
+        token_events[0][0] == "assign"
+        and isinstance(token_events[0][2], ast.Name)
+        and token_events[0][2].id == "tokens"
+        and token_events[0][1] is value
+        and isinstance(value, ast.Call)
+        and isinstance(value.func, ast.Name)
+        and value.func.id == "_coverage_sql_tokens"
+        and len(value.args) == 1
+        and not value.keywords
+        and isinstance(value.args[0], ast.Name)
+        and value.args[0].id == "update_sql"
+    )
+
+
+def _coverage_token_index_bindings_ok(events, name: str) -> bool:
+    name_events = [event for event in events if name in _coverage_target_names(event[2])]
+    if not name_events:
+        return False
+    saw_index = False
+    for kind, value, target in name_events:
+        if kind != "assign" or not isinstance(target, ast.Name) or target.id != name:
+            return False
+        if isinstance(value, ast.Constant) and value.value is None:
+            continue
+        if isinstance(value, ast.Name) and value.id == "index":
+            saw_index = True
+            continue
+        return False
+    return saw_index
+
+
+def _coverage_single_assignment_ok(events, assignments, name: str) -> bool:
+    values = assignments.get(name, [])
+    name_events = [event for event in events if name in _coverage_target_names(event[2])]
+    return bool(
+        len(values) == 1
+        and len(name_events) == 1
+        and name_events[0][0] == "assign"
+        and isinstance(name_events[0][2], ast.Name)
+        and name_events[0][2].id == name
+        and name_events[0][1] is values[0]
+    )
+
+
+def _coverage_token_offset_ok(expr, index_name: str, attr: str) -> bool:
+    return bool(
+        isinstance(expr, ast.Attribute)
+        and expr.attr == attr
+        and isinstance(expr.value, ast.Subscript)
+        and isinstance(expr.value.value, ast.Name)
+        and expr.value.value.id == "tokens"
+        and isinstance(expr.value.slice, ast.Name)
+        and expr.value.slice.id == index_name
+    )
+
+
+def _coverage_from_end_index_ok(expr) -> bool:
+    return bool(
+        isinstance(expr, ast.IfExp)
+        and isinstance(expr.test, ast.Compare)
+        and isinstance(expr.test.left, ast.Name)
+        and expr.test.left.id == "where_index"
+        and len(expr.test.ops) == 1
+        and isinstance(expr.test.ops[0], ast.IsNot)
+        and len(expr.test.comparators) == 1
+        and isinstance(expr.test.comparators[0], ast.Constant)
+        and expr.test.comparators[0].value is None
+        and isinstance(expr.body, ast.Name)
+        and expr.body.id == "where_index"
+        and isinstance(expr.orelse, ast.Call)
+        and isinstance(expr.orelse.func, ast.Name)
+        and expr.orelse.func.id == "len"
+        and len(expr.orelse.args) == 1
+        and isinstance(expr.orelse.args[0], ast.Name)
+        and expr.orelse.args[0].id == "tokens"
+    )
+
+
+def _coverage_from_end_offset_ok(expr) -> bool:
+    if not (
+        isinstance(expr, ast.IfExp)
+        and isinstance(expr.test, ast.Compare)
+        and isinstance(expr.test.left, ast.Name)
+        and expr.test.left.id == "from_end_index"
+        and len(expr.test.ops) == 1
+        and isinstance(expr.test.ops[0], ast.Lt)
+        and len(expr.test.comparators) == 1
+        and isinstance(expr.test.comparators[0], ast.Call)
+        and isinstance(expr.test.comparators[0].func, ast.Name)
+        and expr.test.comparators[0].func.id == "len"
+        and len(expr.test.comparators[0].args) == 1
+        and isinstance(expr.test.comparators[0].args[0], ast.Name)
+        and expr.test.comparators[0].args[0].id == "tokens"
+    ):
+        return False
+    if not _coverage_token_offset_ok(expr.body, "from_end_index", "start"):
+        return False
+    return bool(
+        isinstance(expr.orelse, ast.Call)
+        and isinstance(expr.orelse.func, ast.Name)
+        and expr.orelse.func.id == "len"
+        and len(expr.orelse.args) == 1
+        and isinstance(expr.orelse.args[0], ast.Name)
+        and expr.orelse.args[0].id == "update_sql"
+    )
+
+
+def _coverage_parser_offsets_ok(events, assignments) -> bool:
+    """task-270 C3: slice offsets must be token-derived and single-assigned."""
+    if not _coverage_tokens_binding_ok(assignments, events):
+        return False
+    for index_name in ("where_index", "from_index", "main_update"):
+        if not _coverage_token_index_bindings_ok(events, index_name):
+            return False
+    where_offsets = assignments.get("where_start_offset", [])
+    if len(where_offsets) != 1 or not _coverage_single_assignment_ok(
+        events, assignments, "where_start_offset",
+    ):
+        return False
+    if not _coverage_token_offset_ok(where_offsets[0], "where_index", "end"):
+        return False
+    from_offsets = assignments.get("from_start_offset", [])
+    if len(from_offsets) != 1 or not _coverage_single_assignment_ok(
+        events, assignments, "from_start_offset",
+    ):
+        return False
+    if not _coverage_token_offset_ok(from_offsets[0], "from_index", "end"):
+        return False
+    from_end_values = assignments.get("from_end_offset", [])
+    if len(from_end_values) != 1 or not _coverage_single_assignment_ok(
+        events, assignments, "from_end_offset",
+    ):
+        return False
+    if not _coverage_from_end_offset_ok(from_end_values[0]):
+        return False
+    from_end_index_values = assignments.get("from_end_index", [])
+    if len(from_end_index_values) != 1 or not _coverage_single_assignment_ok(
+        events, assignments, "from_end_index",
+    ):
+        return False
+    return _coverage_from_end_index_ok(from_end_index_values[0])
+
+
 def _coverage_parse_select_only(functions, cache, name: str, depth: int = 0) -> bool:
     """The helper's UPDATE->SELECT derivation is single-assignment SELECT DISTINCT only."""
     if name in cache:
@@ -2382,6 +2640,9 @@ def _coverage_parse_select_only(functions, cache, name: str, depth: int = 0) -> 
         if any(protected in _coverage_target_names(target) for _k, _v, target in events):
             cache[name] = False
             return False
+    if not _coverage_parser_offsets_ok(events, assignments):
+        cache[name] = False
+        return False
     # Exactly one target_select assignment: f"{prefix}SELECT DISTINCT {key_select} {from_sql} WHERE {where_text}\n"
     target_select_values = assignments.get("target_select", [])
     if len(target_select_values) != 1:
@@ -2679,28 +2940,34 @@ def _coverage_cross_file_findings(tree: ast.Module, path: Path, root: Path) -> l
             and expr.value.id in bare_script_modules
         )
 
-    for _ in range(4):
+    for _ in range(10):
         changed = False
         for node in ast.walk(tree):
             if not (
                 isinstance(node, ast.Assign)
                 and len(node.targets) == 1
                 and isinstance(node.targets[0], ast.Name)
-                and node.targets[0].id not in imported_functions
             ):
                 continue
+            target_name = node.targets[0].id
             value = node.value
-            target = None
+            resolved_function = None
             if isinstance(value, ast.Name) and value.id in imported_functions:
-                target = imported_functions[value.id]
+                resolved_function = imported_functions[value.id]
             elif (
                 isinstance(value, ast.Attribute)
                 and _is_helper_module(value.value)
                 and value.attr in executors
             ):
-                target = value.attr
-            if target is not None:
-                imported_functions[node.targets[0].id] = target
+                resolved_function = value.attr
+            if resolved_function is not None:
+                if imported_functions.get(target_name) != resolved_function:
+                    imported_functions[target_name] = resolved_function
+                    changed = True
+                continue
+            # task-270 C5: module object aliases (q = m; m = helper module / bare attr).
+            if _is_helper_module(value) and target_name not in module_aliases:
+                module_aliases.add(target_name)
                 changed = True
         if not changed:
             break
@@ -11018,12 +11285,114 @@ class _WritePathProofs:
                 break
         return aliases, bound_mutators
 
+    def _pk_nested_mutator_names(self, scope, aliases, names):
+        """Nested local defs that can mutate the guarded cohort (task-270 C4)."""
+        function = self.functions.get(scope)
+        if function is None:
+            return set()
+        watched = set(aliases) | set(names)
+        nested = [
+            (node.name, node) for node in ast.walk(function)
+            if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef)) and node is not function
+        ]
+        lambdas = [
+            (assignment.targets[0].id, assignment.value)
+            for assignment in ast.walk(function)
+            if isinstance(assignment, ast.Assign)
+            and len(assignment.targets) == 1
+            and isinstance(assignment.targets[0], ast.Name)
+            and isinstance(assignment.value, ast.Lambda)
+        ]
+        nested_items = nested + lambdas
+        nested_names = {name for name, _node in nested_items}
+        mutating: set[str] = set()
+
+        def body_mutates(node):
+            params = {
+                argument.arg for argument in [
+                    *node.args.posonlyargs, *node.args.args, *node.args.kwonlyargs,
+                ]
+            }
+            local = set(watched) | params
+            for _ in range(4):
+                changed = False
+                for item in ast.walk(node):
+                    if isinstance(item, ast.Assign):
+                        targets = list(item.targets)
+                        value = item.value
+                    elif isinstance(item, (ast.AnnAssign, ast.NamedExpr)):
+                        targets = [item.target]
+                        value = item.value
+                    else:
+                        continue
+                    if value is None:
+                        continue
+                    if any(
+                        isinstance(name, ast.Name) and name.id in local
+                        for name in ast.walk(value)
+                    ):
+                        for target in targets:
+                            for name in ast.walk(target):
+                                if isinstance(name, ast.Name) and name.id not in local:
+                                    local.add(name.id)
+                                    changed = True
+                if not changed:
+                    break
+            for item in ast.walk(node):
+                if isinstance(item, ast.Call):
+                    func = item.func
+                    if isinstance(func, ast.Attribute) and func.attr in self._COHORT_MUTATING_METHODS:
+                        receiver = {
+                            name.id for name in ast.walk(func.value)
+                            if isinstance(name, ast.Name)
+                        }
+                        if receiver & local:
+                            return True
+                    elif isinstance(func, ast.Name) and func.id in mutating:
+                        return True
+                    elif isinstance(func, ast.Name) and func.id in nested_names:
+                        continue
+                if isinstance(item, ast.AugAssign) and {
+                    name.id for name in ast.walk(item.target)
+                    if isinstance(name, ast.Name)
+                } & local:
+                    return True
+                if isinstance(item, (ast.Assign, ast.AnnAssign, ast.NamedExpr)):
+                    targets = list(item.targets) if isinstance(item, ast.Assign) else [item.target]
+                    for target in targets:
+                        if isinstance(target, ast.Name):
+                            if target.id in params or target.id in watched:
+                                return True
+                        elif {
+                            name.id for name in ast.walk(target)
+                            if isinstance(name, ast.Name)
+                        } & local:
+                            return True
+                if isinstance(item, ast.Delete) and {
+                    name.id for name in ast.walk(item)
+                    if isinstance(name, ast.Name)
+                } & local:
+                    return True
+            return False
+
+        changed = True
+        while changed:
+            changed = False
+            for name, node in nested_items:
+                if name in mutating:
+                    continue
+                if body_mutates(node):
+                    mutating.add(name)
+                    changed = True
+        return mutating
+
     def _pk_names_mutated_between(self, scope, start_line, end_line, names, *, exclude=()):
         """Detect rebinding and in-place mutation (pop/insert/clear/extend/subscript/alias)."""
         function = self.functions.get(scope)
         if function is None or not names:
             return set()
         aliases, bound_mutators = self._pk_mutable_aliases(scope, names)
+        nested_mutators = self._pk_nested_mutator_names(scope, aliases, names)
         mutating = self._COHORT_MUTATING_METHODS
         excluded_ids: set[int] = set()
         for root in exclude:
@@ -11036,9 +11405,12 @@ class _WritePathProofs:
             lineno = getattr(node, "lineno", 0)
             if not (start_line < lineno <= end_line):
                 continue
+            if isinstance(node, ast.Name) and node.id in nested_mutators:
+                changed |= aliases & names or {node.id}
+                continue
             if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef)):
-                if node.name in aliases:
-                    changed.add(node.name)
+                if node.name in aliases or node.name in nested_mutators:
+                    changed |= aliases & names or {node.name}
                 continue
             targets: list[ast.expr] = []
             if isinstance(node, ast.Assign):
@@ -13402,20 +13774,26 @@ def scan_script(path: Path, *, root: Path) -> list[DeleteFinding]:
         )
         if scope_note:
             evidence_parts.append(scope_note)
-        if (
-            operation in {"insert", "replace"}
-            and table == "<dynamic>"
-            and function is not None
-            and (proof or has_guard or allowlisted)
-        ):
-            # A guarded/proven function-scoped INSERT/REPLACE into a computed table
-            # is a controlled write (e.g. fresh-destination rebuild or restore);
-            # unguarded dynamic writes and module-level import-time writes stay red.
-            continue
         contract = _contract_problem(
             proof, kinds, has_lock, requires_lock, allowlisted=allowlisted,
             extra_problems=extra_problems,
         )
+        if (
+            operation in {"insert", "replace"}
+            and table == "<dynamic>"
+            and function is not None
+            and has_guard
+            and write_proofs.backup_imported
+        ):
+            # Dynamic restore target set (tables from backup plan): canonical
+            # backup_tables cannot enumerate it statically; guard + caller lock /
+            # backup duty remain the boundary.  Ordinary dynamic inserts follow the
+            # full static INSERT contract and stay red when lock/tx is missing.
+            contract = ""
+            requires_lock = False
+            evidence_parts.append(
+                "restore_boundary: dynamic table set from backup plan; canonical backup/lock duty at caller"
+            )
         findings.append(DeleteFinding(
             path=path, line=call.lineno, table=table, function=function_name,
             sql=sql.strip(), has_where=has_where, has_guard=has_guard,

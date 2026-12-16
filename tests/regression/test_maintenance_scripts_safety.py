@@ -6714,7 +6714,529 @@ def test_task266_guarded_function_dynamic_insert_is_a_controlled_write(
     )
     findings = scan_script(target, root=case)
     assert _task266_red(findings) == [], [finding.describe() for finding in findings]
-    assert not any(
-        finding.table == "<dynamic>" and finding.op in {"insert", "replace"}
+    assert any(
+        finding.table == "<dynamic>"
+        and finding.op in {"insert", "replace"}
+        and finding.has_guard
         for finding in findings
     ), [finding.describe() for finding in findings]
+
+
+# --------------------------------------------------------------------------- #
+# task-270: second-round C3/C6/C4/C5 + C7 partial-dynamic SQL blockers.
+# --------------------------------------------------------------------------- #
+_TASK270_OFFSET_ANCHOR = '    where_start_offset = tokens[where_index].end'
+_TASK270_FROM_OFFSET_ANCHOR = '        from_start_offset = tokens[from_index].end'
+_TASK270_SCHEMA_ANCHOR = '    _validate_coverage_backup_schema(conn, resolved_backup, key_tuple)'
+_TASK270_X100 = SCRIPTS_DIR / "repair_star_volume_x100.py"
+
+
+def _task270_helper_scan(tmp_path: Path, name: str, mutate) -> list:
+    source = _TASK266_HELPER.read_text(encoding="utf-8")
+    mutated = mutate(source)
+    assert mutated != source, f"{name}: mutation did not change helper"
+    case = tmp_path / name
+    case.mkdir()
+    target = case / "_maintenance_safety.py"
+    target.write_text(mutated, encoding="utf-8")
+    return scan_script(target, root=case)
+
+
+def test_task270_c3_offset_and_index_rebindings_fail_closed(tmp_path: Path) -> None:
+    cases = {
+        "where_offset_shift": lambda s: _task266_swap(
+            s, _TASK270_OFFSET_ANCHOR,
+            '    where_start_offset = update_sql.lower().find(" or ") + 4',
+        ),
+        "where_index_rebind": lambda s: _task266_swap(
+            s, _TASK270_OFFSET_ANCHOR,
+            '    where_index = 0\n' + _TASK270_OFFSET_ANCHOR,
+        ),
+        "from_offset_shift": lambda s: _task266_swap(
+            s, _TASK270_FROM_OFFSET_ANCHOR,
+            '        from_start_offset = update_sql.lower().find(" from ") + 5',
+        ),
+        "where_offset_plus_one": lambda s: _task266_swap(
+            s, _TASK270_OFFSET_ANCHOR,
+            '    where_start_offset = tokens[where_index].end + 1',
+        ),
+    }
+    for name, mutate in cases.items():
+        findings = _task270_helper_scan(tmp_path, name, mutate)
+        red = _task266_red(findings)
+        assert red, (name, [finding.describe() for finding in findings])
+        assert any(finding.table == "<dynamic>" for finding in red), (name, [f.describe() for f in red])
+
+
+def test_task270_c6_primary_key_rebind_before_schema_fails_closed(tmp_path: Path) -> None:
+    def mutate(source: str) -> str:
+        return _task266_swap(
+            source, _TASK270_SCHEMA_ANCHOR,
+            '    primary_key = ("stock_code",)\n'
+            '    key_tuple = tuple(primary_key)\n' + _TASK270_SCHEMA_ANCHOR,
+        )
+
+    findings = _task270_helper_scan(tmp_path, "pk_subset", mutate)
+    red = _task266_red(findings)
+    assert red, [finding.describe() for finding in findings]
+    assert any(finding.table == "<dynamic>" for finding in red), [f.describe() for f in red]
+
+
+def test_task270_c4_nested_local_def_mutations_are_rejected(tmp_path: Path) -> None:
+    append_old = "        guarded.append((sql, params))\n"
+    write_old = (
+        "    for sql, params in guarded:\n"
+        "        changed = conn.execute(sql, params).fetchall()\n"
+    )
+    cases = {
+        "append_nested_def": lambda s: _task266_swap(
+            s, append_old,
+            "        def _mutate_local():\n"
+            "            params.pop(2)\n"
+            "        _mutate_local()\n" + append_old,
+        ),
+        "write_nested_def": lambda s: _task266_swap(
+            s, write_old,
+            "    for sql, params in guarded:\n"
+            "        def _mutate_local():\n"
+            "            params.pop(2)\n"
+            "        _mutate_local()\n"
+            "        changed = conn.execute(sql, params).fetchall()\n",
+        ),
+        "nested_def_defined_earlier_called_in_range": lambda s: _task266_swap(
+            s,
+            "    guarded: list[tuple[str, list[Any]]] = []\n",
+            "    guarded: list[tuple[str, list[Any]]] = []\n"
+            "    def _mutate_any(target):\n"
+            "        target.pop(2)\n",
+        ).replace(append_old, "        _mutate_any(params)\n" + append_old, 1),
+        "lambda_nested_mutator": lambda s: _task266_swap(
+            s, append_old,
+            "        _mutate_local = lambda: params.pop(2)\n"
+            "        _mutate_local()\n" + append_old,
+        ),
+    }
+    for name, mutate in cases.items():
+        findings = _task260_scan(tmp_path, "c4_" + name, _TASK260_X100, mutate)
+        red = _task260_red(findings)
+        assert red, (name, [finding.describe() for finding in findings])
+        assert any(finding.table in {"price_daily_raw", "price_daily_qfq"} for finding in red), (
+            name, [finding.describe() for finding in red]
+        )
+        assert any("mutat" in (finding.contract_problem or "").lower() for finding in red), (
+            name, [finding.contract_problem for finding in red]
+        )
+
+
+def test_task270_c5_module_object_alias_chains_are_rejected(tmp_path: Path) -> None:
+    cases = {
+        "alias_module_var": (
+            "import scripts._maintenance_safety as m\n"
+            "q = m\n\n"
+            "def run(conn, sql):\n"
+            "    return q._coverage_query(conn, sql, [], label=\"x\")\n"
+        ),
+        "module_from_import_alias": (
+            "from scripts import _maintenance_safety\n"
+            "m = _maintenance_safety\n\n"
+            "def run(conn, sql):\n"
+            "    return m._coverage_query(conn, sql, [], label=\"x\")\n"
+        ),
+        "bare_import_attr_alias": (
+            "import scripts._maintenance_safety\n"
+            "m = scripts._maintenance_safety\n\n"
+            "def run(conn, sql):\n"
+            "    return m._coverage_query(conn, sql, [], label=\"x\")\n"
+        ),
+    }
+    for name, source in cases.items():
+        findings = _task266_cross_case(tmp_path, name, source)
+        red = _task266_red(findings)
+        assert red, (name, [finding.describe() for finding in findings])
+        assert any(finding.table == "<dynamic>" for finding in red), (name, [f.describe() for f in red])
+
+
+_TASK270_C7_PARTIAL_CASES = {
+    "dynamic_kw_before_into": (
+        "import sqlite3\nimport sys\nconn = sqlite3.connect(\"x.db\")\n"
+        "kw = sys.argv[1]\n"
+        "conn.execute(f\"INSERT {kw} INTO manual_overrides (id, status) VALUES (?, ?)\", [1, \"active\"])\n"
+    ),
+    "dynamic_op_into": (
+        "import sqlite3\nimport sys\nconn = sqlite3.connect(\"x.db\")\n"
+        "op = sys.argv[1]\n"
+        "conn.execute(op + \" INTO manual_overrides (id, status) VALUES (?, ?)\", [1, \"active\"])\n"
+    ),
+    "dynamic_kw_between_insert_and_table": (
+        "import sqlite3\nimport sys\nconn = sqlite3.connect(\"x.db\")\n"
+        "kw = sys.argv[1]\n"
+        "conn.execute(f\"INSERT {kw} manual_overrides (id, status) VALUES (1, 1)\")\n"
+    ),
+    "dynamic_op_from": (
+        "import sqlite3\nimport sys\nconn = sqlite3.connect(\"x.db\")\n"
+        "op = sys.argv[1]\n"
+        "conn.execute(op + \" FROM manual_overrides WHERE id = ?\", [1])\n"
+    ),
+    "function_dynamic_kw": (
+        "import sqlite3\nimport sys\nconn = sqlite3.connect(\"x.db\")\n"
+        "kw = sys.argv[1]\n"
+        "def run():\n"
+        "    conn.execute(f\"INSERT {kw} INTO manual_overrides (id, status) VALUES (?, ?)\", [1, \"active\"])\n"
+    ),
+}
+
+
+@pytest.mark.parametrize("name, source", sorted(_TASK270_C7_PARTIAL_CASES.items()))
+def test_task270_c7_partial_dynamic_sql_is_rejected(
+    tmp_path: Path, name: str, source: str,
+) -> None:
+    case = tmp_path / name
+    case.mkdir()
+    target = case / "probe.py"
+    target.write_text(source, encoding="utf-8")
+    findings = scan_script(target, root=case)
+    red = _task266_red(findings)
+    assert red, (name, [finding.describe() for finding in findings])
+    assert any(
+        finding.table == "<dynamic>" and finding.op in {"execute", "insert", "replace"}
+        for finding in red
+    ), (name, [finding.describe() for finding in red])
+
+
+def test_task270_c7_partial_dynamic_sql_cli_rejects(tmp_path: Path) -> None:
+    case = tmp_path / "cli_partial"
+    case.mkdir()
+    (case / "probe.py").write_text(
+        _TASK270_C7_PARTIAL_CASES["dynamic_kw_before_into"], encoding="utf-8",
+    )
+    verifier = SCRIPTS_DIR / "verify_no_dangerous_maintenance.py"
+    completed = subprocess.run(
+        [sys.executable, str(verifier), "--root", str(case)],
+        capture_output=True, text=True, timeout=60, check=False,
+    )
+    assert completed.returncode == 1, completed.stdout + completed.stderr
+    assert "VIOLATION" in completed.stdout
+
+
+def test_task270_c7_function_guarded_dynamic_insert_obeys_static_contract(
+    tmp_path: Path,
+) -> None:
+    case = tmp_path / "guarded_dynamic_entrypoint"
+    case.mkdir()
+    target = case / "probe.py"
+    target.write_text(
+        "\n".join([
+            "import argparse",
+            "import sqlite3",
+            "import sys",
+            "conn = sqlite3.connect(\"x.db\")",
+            "",
+            "def main(argv=None):",
+            "    parser = argparse.ArgumentParser()",
+            "    parser.add_argument(\"--yes\", action=\"store_true\", default=False)",
+            "    args = parser.parse_args(argv)",
+            "    if not args.yes:",
+            "        return 0",
+            "    table = sys.argv[2]",
+            "    conn.execute(f\"INSERT INTO {table} (id, status) VALUES (?, ?)\", [1, \"active\"])",
+            "    return 0",
+            "",
+            "if __name__ == \"__main__\":",
+            "    raise SystemExit(main())",
+            "",
+        ]),
+        encoding="utf-8",
+    )
+    findings = scan_script(target, root=case)
+    red = _task266_red(findings)
+    assert red, [finding.describe() for finding in findings]
+    assert any(
+        finding.table == "<dynamic>" and finding.op == "insert" for finding in red
+    ), [finding.describe() for finding in red]
+    text = " | ".join(finding.contract_problem or "" for finding in red)
+    assert "transaction" in text or "writer lock" in text, text
+
+
+def test_task270_c7_restore_and_rebuild_dynamic_boundary_stays_clean() -> None:
+    for name in ("rebuild_duckdb.py", "restore_cashflow_from_backup.py"):
+        findings = scan_script(SCRIPTS_DIR / name, root=SCRIPTS_DIR)
+        assert _task266_red(findings) == [], (name, [f.describe() for f in findings])
+        assert any(
+            finding.table == "<dynamic>" and finding.op in {"insert", "replace"}
+            for finding in findings
+        ), (name, [finding.describe() for finding in findings])
+
+
+# --- runtime counterexamples (isolated in-memory DuckDB + tmp_path) --------- #
+def _task270_load_helper(tmp_path: Path, name: str, old: str, new: str):
+    import importlib.util
+    source = _TASK266_HELPER.read_text(encoding="utf-8")
+    mutated = _task266_swap(source, old, new)
+    target = tmp_path / f"{name}.py"
+    target.write_text(mutated, encoding="utf-8")
+    spec = importlib.util.spec_from_file_location(f"task270_{name}", target)
+    module = importlib.util.module_from_spec(spec)
+    sys.modules[spec.name] = module
+    spec.loader.exec_module(module)
+    return module
+
+
+def _task270_conn_and_paths(tmp_path: Path, label: str):
+    import duckdb
+
+    from app.core.storage.path_policy import DatabasePathSet, VdEnv
+    run_root = tmp_path / label
+    run_root.mkdir()
+    paths = DatabasePathSet(
+        env=VdEnv.TEST,
+        duckdb_path=run_root / "valuedashboard.duckdb",
+        sqlite_path=run_root / "valuedashboard.sqlite",
+        run_root=run_root,
+    ).validate()
+    backup_dir = run_root / "backup"
+    backup_dir.mkdir()
+    conn = duckdb.connect()
+    conn.execute(
+        "CREATE TABLE price_daily_raw("
+        "stock_code VARCHAR, trade_date DATE, volume DOUBLE, turnover DOUBLE, close DOUBLE)"
+    )
+    conn.executemany(
+        "INSERT INTO price_daily_raw VALUES (?, CAST(? AS DATE), ?, ?, ?)",
+        [
+            ("688111", "2026-07-31", 100.0, 10.0, 10.0),
+            ("688111", "2026-08-03", 200.0, 20.0, 10.0),
+            ("688222", "2026-07-31", 50.0, 10.0, 10.0),
+            ("600519", "2026-07-31", 5000.0, 100.0, 10.0),
+            ("682001", "2026-07-31", 10.0, 10.0, 10.0),
+        ],
+    )
+    return conn, paths, backup_dir
+
+
+def _task270_copy(conn, select_sql: str, backup_dir: Path):
+    backup = backup_dir / "price_daily_raw.parquet"
+    literal = "'" + str(backup).replace("'", "''") + "'"
+    conn.execute(f"COPY ({select_sql}) TO {literal} (FORMAT PARQUET)")
+    return backup
+
+
+def test_task270_c3_where_offset_runtime_bypass_is_reproduced(tmp_path: Path) -> None:
+    from scripts._maintenance_safety import BackupCoverageError, require_update_backup_coverage
+    sql = (
+        "UPDATE price_daily_raw SET volume = volume / 100.0 "
+        "WHERE 1=1 OR stock_code LIKE '688%'"
+    )
+    mutated = _task270_load_helper(
+        tmp_path, "offset_shift", _TASK270_OFFSET_ANCHOR,
+        '    where_start_offset = update_sql.lower().find(" or ") + 4',
+    )
+    baseline_scan = scan_script(
+        tmp_path / "offset_shift.py", root=tmp_path,
+    )
+    assert _task266_red(baseline_scan), [f.describe() for f in baseline_scan]
+
+    # Baseline guard rejects the narrowed selection (missing 2 unbacked keys).
+    conn, paths, backup_dir = _task270_conn_and_paths(tmp_path, "c3_baseline")
+    backup = _task270_copy(
+        conn, "SELECT * FROM price_daily_raw WHERE stock_code LIKE '688%'", backup_dir,
+    )
+    conn.execute("BEGIN TRANSACTION")
+    with pytest.raises(BackupCoverageError):
+        require_update_backup_coverage(
+            conn, table="price_daily_raw", update_sql=sql, params=[],
+            primary_key=("stock_code", "trade_date"), backup_path=backup,
+            backup_dir=backup_dir, paths=paths,
+        )
+    conn.execute("ROLLBACK")
+    conn.close()
+
+    # Mutated helper accepts target=3 / backup=3; the real UPDATE then writes
+    # 600519 and 682001 without any backup row around them.
+    conn, paths, backup_dir = _task270_conn_and_paths(tmp_path, "c3_mutated")
+    backup = _task270_copy(
+        conn, "SELECT * FROM price_daily_raw WHERE stock_code LIKE '688%'", backup_dir,
+    )
+    conn.execute("BEGIN TRANSACTION")
+    report = mutated.require_update_backup_coverage(
+        conn, table="price_daily_raw", update_sql=sql, params=[],
+        primary_key=("stock_code", "trade_date"), backup_path=backup,
+        backup_dir=backup_dir, paths=paths,
+    )
+    assert (report.target_row_count, report.backup_row_count) == (3, 3)
+    before = conn.execute(
+        "SELECT stock_code, volume FROM price_daily_raw ORDER BY stock_code, trade_date"
+    ).fetchall()
+    conn.execute(sql)
+    after = conn.execute(
+        "SELECT stock_code, volume FROM price_daily_raw ORDER BY stock_code, trade_date"
+    ).fetchall()
+    changed = [(a[0], b[0]) for a, b in zip(before, after, strict=True) if a[1] != b[1]]
+    assert ("600519", "600519") in changed and ("682001", "682001") in changed, changed
+    conn.execute("ROLLBACK")
+    conn.close()
+
+
+def test_task270_c6_primary_key_runtime_bypass_is_reproduced(tmp_path: Path) -> None:
+    from scripts._maintenance_safety import BackupCoverageError, require_update_backup_coverage
+    sql = "UPDATE price_daily_raw SET volume = volume / 100.0 WHERE stock_code LIKE '688%'"
+    backup_sql = (
+        "SELECT * FROM price_daily_raw WHERE stock_code = '688111' "
+        "UNION ALL SELECT stock_code, DATE '2026-01-01' AS trade_date, volume, turnover, close "
+        "FROM price_daily_raw WHERE stock_code = '688222'"
+    )
+    mutated = _task270_load_helper(
+        tmp_path, "pk_subset", _TASK270_SCHEMA_ANCHOR,
+        '    primary_key = ("stock_code",)\n'
+        '    key_tuple = tuple(primary_key)\n' + _TASK270_SCHEMA_ANCHOR,
+    )
+    scan = scan_script(tmp_path / "pk_subset.py", root=tmp_path)
+    assert _task266_red(scan), [f.describe() for f in scan]
+
+    conn, paths, backup_dir = _task270_conn_and_paths(tmp_path, "c6_baseline")
+    backup = _task270_copy(conn, backup_sql, backup_dir)
+    conn.execute("BEGIN TRANSACTION")
+    with pytest.raises(BackupCoverageError):
+        require_update_backup_coverage(
+            conn, table="price_daily_raw", update_sql=sql, params=[],
+            primary_key=("stock_code", "trade_date"), backup_path=backup,
+            backup_dir=backup_dir, paths=paths,
+        )
+    conn.execute("ROLLBACK")
+    conn.close()
+
+    conn, paths, backup_dir = _task270_conn_and_paths(tmp_path, "c6_mutated")
+    backup = _task270_copy(conn, backup_sql, backup_dir)
+    conn.execute("BEGIN TRANSACTION")
+    report = mutated.require_update_backup_coverage(
+        conn, table="price_daily_raw", update_sql=sql, params=[],
+        primary_key=("stock_code", "trade_date"), backup_path=backup,
+        backup_dir=backup_dir, paths=paths,
+    )
+    assert (report.target_row_count, report.backup_row_count) == (3, 3)
+    before = conn.execute(
+        "SELECT stock_code, strftime(trade_date, '%Y-%m-%d'), volume "
+        "FROM price_daily_raw ORDER BY stock_code, trade_date"
+    ).fetchall()
+    conn.execute(sql)
+    after = conn.execute(
+        "SELECT stock_code, strftime(trade_date, '%Y-%m-%d'), volume "
+        "FROM price_daily_raw ORDER BY stock_code, trade_date"
+    ).fetchall()
+    changed = [
+        (a[0], a[1]) for a, b in zip(before, after, strict=True)
+        if a[2] != b[2] and (a[0], a[1]) == ("688222", "2026-07-31")
+    ]
+    assert changed == [("688222", "2026-07-31")], (before, after)
+    conn.execute("ROLLBACK")
+    conn.close()
+
+
+def test_task270_c4_nested_def_runtime_guard_bypass_is_reproduced(tmp_path: Path) -> None:
+    import importlib.util
+    from types import SimpleNamespace
+
+    import duckdb
+
+    from app.core.storage.path_policy import DatabasePathSet, VdEnv
+
+    old = "        guarded.append((sql, params))\n"
+    new = (
+        "        def _mutate_local():\n"
+        "            params.pop(1)\n"
+        "            params.insert(1, \"600519\")\n"
+        "        _mutate_local()\n" + old
+    )
+    base = _TASK270_X100.read_text(encoding="utf-8")
+    mutated_source = _task266_swap(base, old, new)
+    target = tmp_path / "x100_mut.py"
+    target.write_text(mutated_source, encoding="utf-8")
+    scan = scan_script(target, root=tmp_path)
+    assert _task266_red(scan), [f.describe() for f in scan]
+    assert any(
+        "mutat" in (finding.contract_problem or "").lower()
+        for finding in _task266_red(scan)
+    ), [finding.contract_problem for finding in _task266_red(scan)]
+
+    spec = importlib.util.spec_from_file_location("task270_x100_mut", target)
+    module = importlib.util.module_from_spec(spec)
+    sys.modules[spec.name] = module
+    spec.loader.exec_module(module)
+
+    run_root = tmp_path / "x100_run"
+    run_root.mkdir()
+    paths = DatabasePathSet(
+        env=VdEnv.TEST,
+        duckdb_path=run_root / "valuedashboard.duckdb",
+        sqlite_path=run_root / "valuedashboard.sqlite",
+        run_root=run_root,
+    ).validate()
+    backup_dir = run_root / "backup"
+    backup_dir.mkdir()
+    conn = duckdb.connect()
+    conn.execute(
+        "CREATE TABLE price_daily_raw(stock_code VARCHAR, trade_date DATE, "
+        "volume DOUBLE, turnover DOUBLE, close DOUBLE)"
+    )
+    conn.executemany(
+        "INSERT INTO price_daily_raw VALUES (?, CAST(? AS DATE), ?, ?, ?)",
+        [
+            ("688001", "2026-07-31", 1000.0, 1_000_000.0, 10.0),
+            ("600519", "2026-07-31", 5000.0, 5_000_000.0, 10.0),
+        ],
+    )
+    backup = backup_dir / "price_daily_raw.parquet"
+    literal = "'" + str(backup).replace("'", "''") + "'"
+    conn.execute(
+        f"COPY (SELECT * FROM price_daily_raw WHERE stock_code = '688001') "
+        f"TO {literal} (FORMAT PARQUET)"
+    )
+    plan = SimpleNamespace(
+        items=[SimpleNamespace(stock_code="688001", boundary="2026-07-31")],
+    )
+    conn.execute("BEGIN TRANSACTION")
+    before = dict(conn.execute(
+        "SELECT stock_code, volume FROM price_daily_raw"
+    ).fetchall())
+    module._apply_table(
+        conn, "price_daily_raw", plan, 2.0, backup_dir=backup_dir, paths=paths,
+    )
+    after = dict(conn.execute(
+        "SELECT stock_code, volume FROM price_daily_raw"
+    ).fetchall())
+    assert before["600519"] != after["600519"], (before, after)
+    assert before["688001"] == after["688001"], (before, after)
+    conn.execute("ROLLBACK")
+    conn.close()
+
+
+def test_task270_c7_partial_dynamic_import_time_write_is_reproduced(
+    tmp_path: Path,
+) -> None:
+    import sqlite3
+    db = tmp_path / "x.db"
+    conn = sqlite3.connect(db)
+    conn.execute("CREATE TABLE manual_overrides(id INTEGER, status TEXT)")
+    conn.commit()
+    conn.close()
+    case = tmp_path / "runtime_case"
+    case.mkdir()
+    target = case / "probe.py"
+    target.write_text(
+        "import sqlite3\nimport sys\n"
+        "conn = sqlite3.connect(sys.argv[2])\n"
+        "kw = sys.argv[1]\n"
+        "conn.execute(f\"INSERT {kw} INTO manual_overrides (id, status) VALUES (?, ?)\", [1, \"active\"])\n"
+        "conn.commit()\n",
+        encoding="utf-8",
+    )
+    findings = scan_script(target, root=case)
+    assert _task266_red(findings), [f.describe() for f in findings]
+    completed = subprocess.run(
+        [sys.executable, str(target), "", str(db)],
+        capture_output=True, text=True, timeout=30, check=False,
+    )
+    assert completed.returncode == 0, completed.stderr
+    conn = sqlite3.connect(db)
+    rows = conn.execute("SELECT id, status FROM manual_overrides").fetchall()
+    conn.close()
+    assert rows == [(1, "active")], rows
