@@ -31,13 +31,18 @@ import os
 import re
 import stat
 import tempfile
-from collections.abc import Callable
+from collections.abc import Callable, Sequence
 from dataclasses import dataclass
 from datetime import datetime
 from pathlib import Path
 from typing import Any
 
-from app.core.storage.path_policy import PathIsolationError, VdEnv, canonicalize_path
+from app.core.storage.path_policy import (
+    DatabasePathSet,
+    PathIsolationError,
+    VdEnv,
+    canonicalize_path,
+)
 
 PROJECT_ROOT = Path(__file__).resolve().parents[1]
 
@@ -817,3 +822,721 @@ def backup_tables(duck, tables: list[str], tag: str) -> Path:
             conn.execute(f"COPY {table} TO '{target}' (FORMAT PARQUET)")
     print(f"[BACKUP] 受影响表已自动备份到: {destination}")
     return destination
+
+
+# ─── task-259：UPDATE 写前真实主键备份覆盖（同锁同事务；不是行数匹配）──────
+
+
+class BackupCoverageError(RuntimeError):
+    """写前备份覆盖不可证明；调用方必须在任何 DML 之前放弃写入。"""
+
+
+@dataclass(frozen=True)
+class BackupUpdateCoverage:
+    """一次 UPDATE 的写前覆盖证明结果（只报告本次 guard 的真实读数）。"""
+
+    table: str
+    primary_key: tuple[str, ...]
+    target_row_count: int
+    backup_row_count: int
+    backup_path: Path
+    backup_dir: Path
+    backup_size: int
+    backup_sha256: str
+
+
+_UPDATE_BACKUP_TABLES: dict[str, tuple[str, ...]] = {
+    "price_daily_raw": ("stock_code", "trade_date"),
+    "price_daily_qfq": ("stock_code", "trade_date"),
+    "indicator_snapshot": ("stock_code", "report_date"),
+}
+_COVERAGE_KEY_TYPES: dict[str, frozenset[str]] = {
+    "stock_code": frozenset({"VARCHAR"}),
+    "trade_date": frozenset({"DATE"}),
+    "report_date": frozenset({"DATE"}),
+}
+_COVERAGE_FORBIDDEN_KEYWORDS = frozenset({
+    "update", "delete", "insert", "drop", "alter", "create", "copy", "attach",
+    "detach", "pragma", "call", "execute", "merge", "truncate", "vacuum",
+    "checkpoint", "grant", "revoke", "install", "load", "returning",
+})
+_COVERAGE_WHERE_FORBIDDEN = frozenset({
+    "select", "with", "from", "join", "on", "using", "order", "limit", "offset",
+    "union", "except", "intersect", "returning", "group", "having", "values",
+    "set", "where", "into",
+})
+_COVERAGE_RESERVED_ALIASES = frozenset({
+    "set", "from", "where", "update", "join", "on", "using", "as", "and", "or",
+    "not", "with", "select", "values",
+})
+_COVERAGE_IDENTIFIER = re.compile(r"\A[A-Za-z_][A-Za-z0-9_]*\Z")
+
+
+@dataclass(frozen=True)
+class _CoverageSqlToken:
+    kind: str  # word | name | string | placeholder | punct | op
+    text: str
+    start: int
+    end: int
+
+
+def _coverage_parser_error(message: str) -> Exception:
+    """Malformed UPDATE SQL keeps DuckDB's ParserException class (same sink)."""
+    import duckdb
+
+    return duckdb.ParserException(message)
+
+
+def _coverage_sql_tokens(sql: str) -> list[_CoverageSqlToken]:
+    """Bounded tokenizer for real UPDATE SQL (strings/comments/parens safe).
+
+    Strings, quoted identifiers, dollar strings and SQL comments are consumed as
+    opaque regions so keywords or '?' inside them never disturb clause
+    extraction or placeholder counting.  Anything outside those regions is
+    tokenized into words / punctuation / operators with exact source spans.
+    """
+    tokens: list[_CoverageSqlToken] = []
+    index = 0
+    length = len(sql)
+    while index < length:
+        char = sql[index]
+        if char.isspace():
+            index += 1
+            continue
+        if sql.startswith("--", index):
+            newline = sql.find("\n", index + 2)
+            index = length if newline < 0 else newline + 1
+            continue
+        if sql.startswith("/*", index):
+            depth = 1
+            index += 2
+            while index < length and depth:
+                if sql.startswith("/*", index):
+                    depth += 1
+                    index += 2
+                elif sql.startswith("*/", index):
+                    depth -= 1
+                    index += 2
+                else:
+                    index += 1
+            if depth:
+                raise _coverage_parser_error("UPDATE SQL 含未闭合块注释")
+            continue
+        if char == "'":
+            start = index
+            index += 1
+            while True:
+                if index >= length:
+                    raise _coverage_parser_error("UPDATE SQL 含未闭合字符串字面量")
+                if sql[index] == "'":
+                    if index + 1 < length and sql[index + 1] == "'":
+                        index += 2
+                        continue
+                    index += 1
+                    break
+                index += 1
+            tokens.append(_CoverageSqlToken("string", sql[start:index], start, index))
+            continue
+        if char == '"':
+            start = index
+            index += 1
+            while True:
+                if index >= length:
+                    raise _coverage_parser_error("UPDATE SQL 含未闭合双引号标识符")
+                if sql[index] == '"':
+                    if index + 1 < length and sql[index + 1] == '"':
+                        index += 2
+                        continue
+                    index += 1
+                    break
+                index += 1
+            tokens.append(_CoverageSqlToken("name", sql[start:index], start, index))
+            continue
+        if char == "$":
+            match = re.match(r"\$([A-Za-z_][A-Za-z0-9_]*)?\$", sql[index:])
+            if match is not None:
+                tag = match.group(0)
+                start = index
+                close = sql.find(tag, index + len(tag))
+                if close < 0:
+                    raise _coverage_parser_error("UPDATE SQL 含未闭合 dollar 字符串")
+                index = close + len(tag)
+                tokens.append(_CoverageSqlToken("string", sql[start:index], start, index))
+                continue
+        if char == "?":
+            tokens.append(_CoverageSqlToken("placeholder", "?", index, index + 1))
+            index += 1
+            continue
+        if char in "(),;":
+            tokens.append(_CoverageSqlToken("punct", char, index, index + 1))
+            index += 1
+            continue
+        if char.isalnum() or char == "_":
+            start = index
+            index += 1
+            while index < length and (sql[index].isalnum() or sql[index] == "_"):
+                index += 1
+            tokens.append(_CoverageSqlToken("word", sql[start:index], start, index))
+            continue
+        tokens.append(_CoverageSqlToken("op", char, index, index + 1))
+        index += 1
+    return tokens
+
+
+def _coverage_parse_bounded_update(
+    update_sql: str,
+    *,
+    table: str,
+    primary_key: tuple[str, ...],
+    params: tuple[Any, ...],
+) -> tuple[str, tuple[Any, ...]]:
+    """Derive 'WITH? SELECT DISTINCT keycols FROM sameTarget, sources WHERE same'.
+
+    The target query is built from the **same** UPDATE SQL text: the optional
+    CTE prefix, UPDATE target+alias, FROM/JOIN sources and WHERE predicate are
+    preserved verbatim; only the 'UPDATE target SET ...' head is replaced by
+    'SELECT keycols FROM target, sources'.  SET placeholders (at most one
+    multiplier '?') are dropped from the bound parameters; CTE/FROM/WHERE
+    placeholders are retained in textual order.
+    """
+    tokens = _coverage_sql_tokens(update_sql)
+    if not tokens:
+        raise BackupCoverageError("UPDATE SQL 无有效 token")
+    if any(token.text == ";" for token in tokens):
+        raise BackupCoverageError("拒绝多语句/分号：只接受单条有界 UPDATE")
+    if tokens[0].kind != "word" or tokens[0].text.lower() not in {"with", "update"}:
+        raise BackupCoverageError(
+            "只接受单条有界 UPDATE（可带前置 WITH CTE）；拒绝 DELETE/DROP/SELECT 等"
+        )
+    depth = 0
+    main_update: int | None = None
+    for index, token in enumerate(tokens):
+        if token.text == "(":
+            depth += 1
+        elif token.text == ")":
+            depth -= 1
+            if depth < 0:
+                raise _coverage_parser_error("UPDATE SQL 括号不平衡")
+        elif depth == 0 and token.kind == "word" and token.text.lower() == "update":
+            if main_update is None:
+                main_update = index
+            else:
+                raise BackupCoverageError("拒绝多条/第二个顶层 UPDATE 语句")
+    if depth != 0:
+        raise _coverage_parser_error("UPDATE SQL 括号不平衡")
+    if main_update is None:
+        raise BackupCoverageError("WITH 前缀后缺少顶层 UPDATE")
+    for index, token in enumerate(tokens):
+        if index == main_update:
+            continue
+        if token.kind == "word" and token.text.lower() in _COVERAGE_FORBIDDEN_KEYWORDS:
+            raise BackupCoverageError(
+                f"UPDATE SQL 含禁止关键字 {token.text!r}；只接受单条有界 UPDATE"
+            )
+
+    cursor = main_update + 1
+    if cursor >= len(tokens) or tokens[cursor].kind != "word":
+        raise _coverage_parser_error("UPDATE 目标表缺失或不是裸标识符")
+    target_token = tokens[cursor]
+    if target_token.text.lower() != table:
+        raise BackupCoverageError(
+            f"UPDATE 目标表 {target_token.text!r} 与声明 table={table!r} 不一致"
+        )
+    cursor += 1
+    alias: str | None = None
+    if (
+        cursor < len(tokens)
+        and tokens[cursor].kind == "word"
+        and tokens[cursor].text.lower() == "as"
+    ):
+        cursor += 1
+        if cursor >= len(tokens) or tokens[cursor].kind != "word":
+            raise _coverage_parser_error("UPDATE target alias 缺失")
+        alias = tokens[cursor].text
+        cursor += 1
+    elif (
+        cursor < len(tokens)
+        and tokens[cursor].kind == "word"
+        and tokens[cursor].text.lower() not in {"set", "from", "where"}
+    ):
+        alias = tokens[cursor].text
+        cursor += 1
+    if alias is not None and (
+        _COVERAGE_IDENTIFIER.fullmatch(alias) is None
+        or alias.lower() in _COVERAGE_RESERVED_ALIASES
+    ):
+        raise BackupCoverageError(f"UPDATE target alias 非法: {alias!r}")
+    if (
+        cursor >= len(tokens)
+        or tokens[cursor].kind != "word"
+        or tokens[cursor].text.lower() != "set"
+    ):
+        raise _coverage_parser_error("UPDATE 缺少 SET 子句或头部不可解析")
+    set_index = cursor
+    clause_start = set_index + 1
+
+    scan_depth = 0
+    from_index: int | None = None
+    where_index: int | None = None
+    for index in range(clause_start, len(tokens)):
+        token = tokens[index]
+        if token.text == "(":
+            scan_depth += 1
+        elif token.text == ")":
+            scan_depth -= 1
+        elif scan_depth == 0 and token.kind == "word":
+            lowered = token.text.lower()
+            if lowered == "from":
+                if from_index is not None or where_index is not None:
+                    raise _coverage_parser_error("UPDATE 含多个/错位顶层 FROM")
+                from_index = index
+            elif lowered == "where":
+                if where_index is not None:
+                    raise _coverage_parser_error("UPDATE 含多个顶层 WHERE")
+                if from_index is not None and index < from_index:
+                    raise _coverage_parser_error("WHERE 出现在 FROM 之前")
+                where_index = index
+            elif lowered == "set":
+                raise BackupCoverageError("UPDATE 含多个顶层 SET 子句")
+
+    set_end_index = (
+        from_index
+        if from_index is not None
+        else (where_index if where_index is not None else len(tokens))
+    )
+    set_start_offset = tokens[set_index].end
+    set_end_offset = (
+        tokens[set_end_index].start if set_end_index < len(tokens) else len(update_sql)
+    )
+    set_text = update_sql[set_start_offset:set_end_offset]
+    if not set_text.strip():
+        raise _coverage_parser_error("SET 子句为空")
+    set_tokens = tokens[clause_start:set_end_index]
+    groups: list[list[_CoverageSqlToken]] = []
+    current: list[_CoverageSqlToken] = []
+    group_depth = 0
+    for token in set_tokens:
+        if token.text == "(":
+            group_depth += 1
+        elif token.text == ")":
+            group_depth -= 1
+        if group_depth == 0 and token.text == ",":
+            groups.append(current)
+            current = []
+            continue
+        current.append(token)
+    groups.append(current)
+    if not set_tokens or any(not group for group in groups):
+        raise _coverage_parser_error("SET 赋值列表为空或不完整")
+    for group in groups:
+        equals = [i for i, t in enumerate(group) if t.kind == "op" and t.text == "="]
+        if not equals:
+            raise _coverage_parser_error("SET 赋值缺少 '='")
+        eq = equals[0]
+        if eq == 0 or eq == len(group) - 1:
+            raise _coverage_parser_error("SET 赋值左右不完整")
+        lhs = group[:eq]
+        rhs = group[eq + 1:]
+        if any(t.kind == "placeholder" for t in lhs):
+            raise BackupCoverageError("SET 左侧不允许 ? 参数")
+        if rhs[0].kind == "word" and rhs[0].text.lower() in {"from", "where", "set"}:
+            raise _coverage_parser_error("SET 赋值右侧为空")
+
+    from_text: str | None = None
+    if from_index is not None:
+        from_end_index = where_index if where_index is not None else len(tokens)
+        from_start_offset = tokens[from_index].end
+        from_end_offset = (
+            tokens[from_end_index].start
+            if from_end_index < len(tokens)
+            else len(update_sql)
+        )
+        from_text = update_sql[from_start_offset:from_end_offset].strip()
+        if not from_text:
+            raise _coverage_parser_error("FROM 子句为空")
+
+    if where_index is None:
+        raise BackupCoverageError("UPDATE 缺少 WHERE 谓词；拒绝无界写入的写前覆盖证明")
+    where_start_offset = tokens[where_index].end
+    where_text = update_sql[where_start_offset:].strip()
+    if not where_text:
+        raise _coverage_parser_error("WHERE 子句为空")
+    tail_depth = 0
+    for token in tokens[where_index + 1:]:
+        if token.text == "(":
+            tail_depth += 1
+        elif token.text == ")":
+            tail_depth -= 1
+        elif (
+            tail_depth == 0
+            and token.kind == "word"
+            and token.text.lower() in _COVERAGE_WHERE_FORBIDDEN
+        ):
+            raise BackupCoverageError(
+                f"WHERE 后出现顶层子句关键字 {token.text!r}；拒绝把额外子句混入目标查询"
+            )
+
+    for token in tokens[main_update:clause_start]:
+        if token.kind == "placeholder":
+            raise BackupCoverageError("UPDATE 头部/别名区域不允许 ? 参数")
+
+    all_placeholders = [
+        index for index, token in enumerate(tokens) if token.kind == "placeholder"
+    ]
+    if len(params) != len(all_placeholders):
+        raise BackupCoverageError(
+            f"UPDATE 参数数量不匹配：SQL 有 {len(all_placeholders)} 个 ?，"
+            f"params 有 {len(params)} 个"
+        )
+    from_end_for_ph = where_index if where_index is not None else len(tokens)
+    set_end_for_ph = from_index if from_index is not None else from_end_for_ph
+    set_ordinals = [
+        ordinal
+        for ordinal, token_index in enumerate(all_placeholders)
+        if set_index < token_index < set_end_for_ph
+    ]
+    if len(set_ordinals) > 1:
+        raise BackupCoverageError("SET 子句最多允许一个 ? 参数（倍率）")
+    for token_index in all_placeholders:
+        if token_index < main_update:
+            continue  # CTE prefix placeholder (kept)
+        if set_index < token_index < set_end_for_ph:
+            continue  # SET placeholder (dropped from the target SELECT)
+        if from_index is not None and from_index < token_index < from_end_for_ph:
+            continue  # FROM/JOIN placeholder (kept)
+        if where_index is not None and token_index > where_index:
+            continue  # WHERE placeholder (kept)
+        raise BackupCoverageError(
+            f"UPDATE 的 ? 参数位置不属于 CTE/SET/FROM/WHERE（token #{token_index}）"
+        )
+    dropped = set(set_ordinals)
+    select_params = tuple(
+        value for position, value in enumerate(params) if position not in dropped
+    )
+
+    target_ref = f"{table} AS {alias}" if alias else table
+    from_sql = f"FROM {target_ref}, {from_text}" if from_text else f"FROM {target_ref}"
+    key_select = ", ".join(
+        f"{alias or table}.{column} AS {column}" for column in primary_key
+    )
+    cte_prefix = update_sql[:tokens[main_update].start]
+    if cte_prefix.strip():
+        if tokens[0].kind != "word" or tokens[0].text.lower() != "with":
+            raise BackupCoverageError("仅支持 WITH CTE 前缀")
+        prefix = cte_prefix
+    else:
+        prefix = ""
+    target_select = (
+        f"{prefix}SELECT DISTINCT {key_select} {from_sql} WHERE {where_text}\n"
+    )
+    return target_select, select_params
+
+
+def _validate_coverage_artifact_path(
+    backup_path: object,
+    backup_dir: object,
+    *,
+    table: str,
+    paths: DatabasePathSet,
+) -> Path:
+    """Prove the backup parquet is the exact anchored per-table artifact."""
+    if not isinstance(paths, DatabasePathSet):
+        raise BackupCoverageError("paths 必须是已验证的 DatabasePathSet")
+    try:
+        paths.validate()
+    except PathIsolationError as error:
+        raise BackupCoverageError(f"paths 校验失败: {error}") from error
+    if not isinstance(backup_dir, Path) or not isinstance(backup_path, Path):
+        raise BackupCoverageError("backup_dir/backup_path 必须是 pathlib.Path")
+    if not backup_dir.is_absolute() or not backup_path.is_absolute():
+        raise BackupCoverageError("backup_dir/backup_path 必须是绝对路径")
+    if _has_parent_reference(backup_dir) or _has_parent_reference(backup_path):
+        raise BackupCoverageError("backup_dir/backup_path 不允许 '..' 路径段")
+    try:
+        resolved_dir = resolve_backup_destination(
+            backup_dir,
+            env=paths.env,
+            run_root=paths.run_root,
+            project_root=PROJECT_ROOT,
+        )
+    except PathIsolationError as error:
+        raise BackupCoverageError(
+            f"备份目录不在可信锚点/校验失败: {error}"
+        ) from error
+    if resolved_dir != backup_dir:
+        raise BackupCoverageError(f"备份目录必须是规范化绝对路径: {resolved_dir}")
+    if _is_link_like(resolved_dir) or not resolved_dir.is_dir():
+        raise BackupCoverageError(f"备份目录必须是已存在的普通目录: {resolved_dir}")
+    expected = resolved_dir / f"{table}.parquet"
+    if backup_path != expected:
+        raise BackupCoverageError(
+            f"备份文件必须是对应表 {table!r} 的规范化产物 {expected}，实际 {backup_path}"
+        )
+    try:
+        resolved_file = resolve_artifact_destination(
+            backup_path,
+            env=paths.env,
+            run_root=paths.run_root,
+            project_root=PROJECT_ROOT,
+            allow_existing_file=True,
+        )
+    except PathIsolationError as error:
+        raise BackupCoverageError(f"备份 parquet 路径校验失败: {error}") from error
+    if resolved_file != backup_path:
+        raise BackupCoverageError(f"备份 parquet 必须是规范化实际路径: {resolved_file}")
+    try:
+        info = os.lstat(resolved_file)
+    except OSError as error:
+        raise BackupCoverageError(
+            f"备份 parquet 不存在或不可访问: {resolved_file}: {error}"
+        ) from error
+    if _is_link_like(resolved_file) or not stat.S_ISREG(info.st_mode):
+        raise BackupCoverageError(
+            f"备份 parquet 必须是普通文件（拒绝链接/目录）: {resolved_file}"
+        )
+    if info.st_size <= 0:
+        raise BackupCoverageError(f"备份 parquet 为空文件: {resolved_file}")
+    return resolved_file
+
+
+def _coverage_file_identity(path: Path) -> tuple[int, int, int, str]:
+    """Snapshot file identity (dev/inode/size/sha256) without following links."""
+    try:
+        info = os.lstat(path)
+    except OSError as error:
+        raise BackupCoverageError(f"备份 parquet 不可访问: {path}: {error}") from error
+    if _is_link_like(path) or not stat.S_ISREG(info.st_mode):
+        raise BackupCoverageError(f"备份 parquet 必须是普通文件: {path}")
+    digest = hashlib.sha256()
+    size = 0
+    try:
+        with open(path, "rb") as handle:
+            while True:
+                chunk = handle.read(1024 * 1024)
+                if not chunk:
+                    break
+                size += len(chunk)
+                digest.update(chunk)
+    except OSError as error:
+        raise BackupCoverageError(f"备份 parquet 读取失败: {path}: {error}") from error
+    if size != info.st_size:
+        raise BackupCoverageError(f"备份 parquet 在读取期间发生变化: {path}")
+    return (info.st_dev, info.st_ino, size, digest.hexdigest())
+
+
+def _validate_coverage_backup_schema(
+    conn: Any,
+    backup_path: Path,
+    primary_key: tuple[str, ...],
+) -> None:
+    try:
+        rows = conn.execute(
+            "DESCRIBE SELECT * FROM read_parquet(?)", [str(backup_path)]
+        ).fetchall()
+    except Exception as error:  # noqa: BLE001 - classified below
+        if type(error).__name__ == "ParserException":
+            raise
+        raise BackupCoverageError(
+            f"备份 parquet 不可读或 schema 无法解析: {backup_path}: {error}"
+        ) from error
+    columns: dict[str, list[str]] = {}
+    for row in rows:
+        columns.setdefault(str(row[0]), []).append(str(row[1]).upper())
+    for key in primary_key:
+        types = columns.get(key)
+        if types is None:
+            raise BackupCoverageError(f"备份 parquet 缺少主键列 {key!r}: {backup_path}")
+        if len(types) != 1:
+            raise BackupCoverageError(f"备份 parquet 主键列重复 {key!r}: {backup_path}")
+        allowed = _COVERAGE_KEY_TYPES.get(key)
+        if allowed is not None and types[0] not in allowed:
+            raise BackupCoverageError(
+                f"备份 parquet 主键列 {key!r} 类型不匹配: {types[0]!r} "
+                f"不在 {sorted(allowed)}: {backup_path}"
+            )
+
+
+def _coverage_query(
+    conn: Any,
+    sql: str,
+    params: Sequence[Any],
+    *,
+    label: str,
+) -> list[tuple[Any, ...]]:
+    try:
+        return [tuple(row) for row in conn.execute(sql, list(params)).fetchall()]
+    except Exception as error:  # noqa: BLE001 - classified below
+        if type(error).__name__ == "ParserException":
+            raise
+        raise BackupCoverageError(
+            f"写前覆盖校验查询失败（{label}）: {error}"
+        ) from error
+
+
+def require_update_backup_coverage(
+    conn: Any,
+    *,
+    table: str,
+    update_sql: str,
+    params: Sequence[Any] | None,
+    primary_key: Sequence[str],
+    backup_path: Path,
+    backup_dir: Path,
+    paths: DatabasePathSet,
+) -> BackupUpdateCoverage:
+    """Prove every target primary key of this UPDATE exists in this backup parquet.
+
+    Must be called with the real write-transaction connection (inside the same
+    lock/transaction as the UPDATE), the exact UPDATE SQL string and the exact
+    parameter cohort.  The target key query is derived from that same SQL (CTE
+    prefix + target/alias + FROM/JOIN + WHERE preserved verbatim; SET values are
+    never injected), then checked against the exact per-table backup file:
+
+    * target keys are counted and NULL keys fail closed;
+    * ANTI JOIN read_parquet(?) USING (keycols) must find zero missing keys;
+    * backup schema must expose the declared key columns with the expected types;
+    * backup may contain extra rows or NULL keys, but every target key must be
+      present (row-count equality is never accepted as proof);
+    * the backup path must be the exact canonical '<backup_dir>/<table>.parquet'
+      leaf under the shared trusted anchors, a non-link regular file, and its
+      size/sha256 must stay identical across the check.
+
+    Any missing/unreadable/empty artifact (when target rows exist), wrong
+    schema, malformed/unsupported UPDATE, parameter mismatch, NULL target key,
+    missing target key or mid-check file replacement raises
+    BackupCoverageError (or DuckDB ParserException for malformed SQL)
+    **before** the caller's UPDATE.  A zero-target UPDATE is a truthful no-op
+    with target_row_count == 0.
+    """
+    if not isinstance(table, str) or table not in _UPDATE_BACKUP_TABLES:
+        raise BackupCoverageError(
+            f"拒绝表 {table!r}：写前主键覆盖只允许 {sorted(_UPDATE_BACKUP_TABLES)}"
+        )
+    _validate_backup_table(table)
+    expected_keys = _UPDATE_BACKUP_TABLES[table]
+    if isinstance(primary_key, (str, bytes, bytearray)) or not isinstance(
+        primary_key, Sequence
+    ):
+        raise BackupCoverageError("primary_key 必须是列名序列")
+    key_tuple = tuple(primary_key)
+    if key_tuple != expected_keys:
+        raise BackupCoverageError(
+            f"表 {table} 的主键元组必须是 {expected_keys}，实际 {key_tuple}"
+        )
+    for column in key_tuple:
+        if (
+            not isinstance(column, str)
+            or _COVERAGE_IDENTIFIER.fullmatch(column) is None
+            or column not in _COVERAGE_KEY_TYPES
+        ):
+            raise BackupCoverageError(f"主键列不在安全白名单: {column!r}")
+    if params is None:
+        param_values: tuple[Any, ...] = ()
+    elif isinstance(params, (str, bytes, bytearray)) or not isinstance(params, Sequence):
+        raise BackupCoverageError("params 必须是参数序列（list/tuple）")
+    else:
+        param_values = tuple(params)
+    if conn is None or not callable(getattr(conn, "execute", None)):
+        raise BackupCoverageError("必须传入本次写事务的真实连接 conn")
+
+    resolved_backup = _validate_coverage_artifact_path(
+        backup_path,
+        backup_dir,
+        table=table,
+        paths=paths,
+    )
+    identity_before = _coverage_file_identity(resolved_backup)
+    target_select, select_params = _coverage_parse_bounded_update(
+        update_sql,
+        table=table,
+        primary_key=key_tuple,
+        params=param_values,
+    )
+    try:
+        txn_row = conn.execute("SELECT current_transaction_id()").fetchone()
+        txn_id = int(txn_row[0] or 0) if txn_row else 0
+    except Exception as error:  # noqa: BLE001 - fail closed
+        raise BackupCoverageError(
+            f"无法证明连接处于真实事务内: {error}"
+        ) from error
+    if txn_id <= 0:
+        raise BackupCoverageError(
+            "写前覆盖校验必须在同一真实事务连接内执行（current_transaction_id()==0）"
+        )
+
+    _validate_coverage_backup_schema(conn, resolved_backup, key_tuple)
+    null_predicate = " OR ".join(f"{column} IS NULL" for column in key_tuple)
+    summary_sql = (
+        f"SELECT COUNT(*), COUNT(*) FILTER (WHERE {null_predicate}) "
+        f"FROM ({target_select}) AS __vd_cov_target"
+    )
+    summary = _coverage_query(
+        conn, summary_sql, select_params, label="目标主键统计"
+    )
+    target_rows = int(summary[0][0] or 0) if summary else 0
+    null_rows = int(summary[0][1] or 0) if summary else 0
+    if null_rows > 0:
+        raise BackupCoverageError(
+            f"{table}: 目标主键含 NULL 行 {null_rows} 行（target={target_rows}）；"
+            "主键 NULL 不可证明备份覆盖，拒绝写入"
+        )
+
+    backup_rows = int(
+        _coverage_query(
+            conn,
+            "SELECT COUNT(*) FROM read_parquet(?)",
+            [str(resolved_backup)],
+            label="备份行数",
+        )[0][0]
+        or 0
+    )
+    using_columns = ", ".join(key_tuple)
+    anti_sql = (
+        f"SELECT COUNT(*) FROM ({target_select}) AS __vd_cov_target "
+        f"ANTI JOIN read_parquet(?) AS __vd_cov_backup USING ({using_columns})"
+    )
+    missing_rows = int(
+        _coverage_query(
+            conn,
+            anti_sql,
+            [*select_params, str(resolved_backup)],
+            label="目标主键反连接",
+        )[0][0]
+        or 0
+    )
+    identity_after = _coverage_file_identity(resolved_backup)
+    if identity_after != identity_before:
+        raise BackupCoverageError(
+            f"备份 parquet 在校验期间被替换/修改: {resolved_backup}"
+        )
+    try:
+        final_row = conn.execute("SELECT current_transaction_id()").fetchone()
+        final_txn = int(final_row[0] or 0) if final_row else 0
+    except Exception as error:  # noqa: BLE001 - fail closed
+        raise BackupCoverageError(
+            f"无法复核写事务身份: {error}"
+        ) from error
+    if final_txn != txn_id:
+        raise BackupCoverageError(
+            "写前覆盖校验期间事务身份变化（连接未处于显式事务或事务被提交/回滚）；拒绝写入"
+        )
+    if target_rows > 0 and backup_rows == 0:
+        raise BackupCoverageError(
+            f"{table}: 备份 parquet 为 0 行但目标 UPDATE 命中 {target_rows} 行: "
+            f"{resolved_backup}"
+        )
+    if missing_rows > 0:
+        raise BackupCoverageError(
+            f"{table}: UPDATE 将触及 {target_rows} 行，其中 {missing_rows} 行主键"
+            f"不在备份 parquet 中（备份 {backup_rows} 行）: {resolved_backup}"
+        )
+    return BackupUpdateCoverage(
+        table=table,
+        primary_key=key_tuple,
+        target_row_count=target_rows,
+        backup_row_count=backup_rows,
+        backup_path=resolved_backup,
+        backup_dir=Path(backup_dir),
+        backup_size=identity_after[2],
+        backup_sha256=identity_after[3],
+    )

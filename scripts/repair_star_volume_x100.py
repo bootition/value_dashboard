@@ -118,6 +118,7 @@ canonicalize 成 ``YYYY-MM-DD`` 再参与边界比较/写进 plan.json，日期�
 from __future__ import annotations
 
 import argparse
+import contextlib
 import json
 import logging
 import math
@@ -126,6 +127,7 @@ import statistics
 import sys
 import uuid
 from collections.abc import Sequence
+from contextvars import ContextVar, Token
 from dataclasses import dataclass, field
 from datetime import date, datetime, timedelta
 from pathlib import Path
@@ -149,6 +151,8 @@ from app.core.storage.update_lock import (  # noqa: E402
     exclusive_update,
 )
 from scripts._maintenance_safety import (  # noqa: E402
+    BackupCoverageError,
+    require_update_backup_coverage,
     reserve_backup_attempt,
     resolve_backup_root,
 )
@@ -694,8 +698,74 @@ def _assert_backup_matches_plan(conn: Any, table: str, plan: TablePlan, target: 
         )
 
 
-def _apply_table(conn: Any, table: str, plan: TablePlan, multiplier: float) -> int:
-    """把受影响行的 volume 除以倍率（同一事务内，逐股一次）。返回实际更新行数。"""
+_indicator_coverage_binding: ContextVar[
+    tuple[object, Path, Path, DatabasePathSet] | None
+] = ContextVar("vd_x100_indicator_coverage_binding", default=None)
+
+
+def _bind_indicator_coverage(
+    conn: Any,
+    *,
+    backup_dir: Path,
+    backup_path: Path,
+    paths: DatabasePathSet,
+) -> Token:
+    """锁内把本次 apply_plan 真实创建的 indicator artifact 绑定给 helper。
+
+    返回 ContextVar Token；调用方必须在 finally 中
+    _reset_indicator_coverage(token)，不能跨 invocation 覆盖或泄漏。绑定值
+    含本次真实 conn、真实 backup_dir、exact Parquet 路径与已验证 paths。
+    """
+    return _indicator_coverage_binding.set(
+        (conn, backup_dir, backup_path, paths)
+    )
+
+
+def _reset_indicator_coverage(token: Token) -> None:
+    """按 Token 复位 ContextVar（必须在设置它的同一上下文/调用方 finally）。"""
+    _indicator_coverage_binding.reset(token)
+
+
+@contextlib.contextmanager
+def _indicator_coverage_scope(
+    conn: Any,
+    *,
+    backup_dir: Path,
+    backup_path: Path,
+    paths: DatabasePathSet,
+):
+    """调用方 with-binding：同一 conn + 真实 backup_dir + exact Parquet 路径
+
+    作用于原 _recompute_avg_volume；成功/异常/连续调用退出时按 Token 恢复绑定
+    前的 ContextVar 值，不跨 invocation 泄漏。
+    """
+    token = _bind_indicator_coverage(
+        conn,
+        backup_dir=backup_dir,
+        backup_path=backup_path,
+        paths=paths,
+    )
+    try:
+        yield
+    finally:
+        _reset_indicator_coverage(token)
+
+
+def _apply_table(
+    conn: Any,
+    table: str,
+    plan: TablePlan,
+    multiplier: float,
+    *,
+    backup_dir: Path | None = None,
+    paths: DatabasePathSet | None = None,
+) -> int:
+    """把受影响行的 volume 除以倍率（同一事务内，逐股一次）。返回实际更新行数。
+
+    task-259：每组 (table, plan.item) 的真实 UPDATE SQL + 同参数 cohort 在执行
+    前都必须证明其将触及的旧主键全部存在于本次 backup_dir 中对应表的 parquet；
+    先对所有 item 完成覆盖证明，再执行任何 UPDATE（失败时不发生 DML）。
+    """
     name = _dml_table(table)
     if name == "price_daily_raw":
         sql = _APPLY_SQL_RAW
@@ -703,12 +773,34 @@ def _apply_table(conn: Any, table: str, plan: TablePlan, multiplier: float) -> i
         sql = _APPLY_SQL_QFQ
     else:  # pragma: no cover - _dml_table 已经拒绝其它表名
         raise ValueError(f"拒绝动态表名 {name!r}")
-    total = 0
+    if backup_dir is None or paths is None:
+        raise BackupCoverageError(
+            "_apply_table 必须提供已验证的 backup_dir/paths 才能执行写前主键覆盖校验"
+        )
+    guarded: list[tuple[str, list[Any]]] = []
     for item in plan.items:
-        changed = conn.execute(
-            sql,
-            [multiplier, item.stock_code, item.boundary, VWAP_LOW, VWAP_HIGH],
-        ).fetchall()
+        params = [multiplier, item.stock_code, item.boundary, VWAP_LOW, VWAP_HIGH]
+        coverage = require_update_backup_coverage(
+            conn,
+            table=name,
+            update_sql=sql,
+            params=params,
+            primary_key=("stock_code", "trade_date"),
+            backup_path=backup_dir / f"{name}.parquet",
+            backup_dir=backup_dir,
+            paths=paths,
+        )
+        logger.info(
+            "[COVERAGE] %s stock_code=%s：写前目标 %d 行全部命中备份 %s",
+            name,
+            item.stock_code,
+            coverage.target_row_count,
+            coverage.backup_path.name,
+        )
+        guarded.append((sql, params))
+    total = 0
+    for sql, params in guarded:
+        changed = conn.execute(sql, params).fetchall()
         total += int(changed[0][0]) if changed else 0
     return total
 
@@ -727,10 +819,26 @@ def _recompute_avg_volume(
     否则不猜数，交给 ``vd data compute_indicators`` 完整重算。
 
     返回 (已处理股票数, 需要完整重算的股票列表)。
+
+    task-259：每次 avg_volume UPDATE 前都必须证明其将触及的旧 (stock_code,
+    report_date) 主键全部存在于本次 indicator_snapshot.parquet；artifact 来自
+    apply_plan 锁内 ContextVar 绑定（真实 directory/_INDICATOR_ARTIFACT）或
+    调用方以 _indicator_coverage_scope/_bind_indicator_coverage 的 Token 绑定。
+    未绑定时绝不 warning 后裸写：先按原 UPDATE 谓词 count 证明确实没有目标行
+    才安全跳过；只要会写任何行，就在 UPDATE 前抛 BackupCoverageError。
+    绑定 conn 与本次调用 conn 不一致时显式拒绝（不静默忽略或改用他人 artifact）。
     """
+    binding = _indicator_coverage_binding.get()
+    if binding is not None and binding[0] is not conn:
+        raise BackupCoverageError(
+            "ContextVar 绑定的事务 conn 与本次调用 conn 不一致；拒绝使用其他调用的备份 artifact"
+        )
     handled = 0
     needs_full: list[str] = []
     multiplier = _require_positive_finite("INFLATION", INFLATION)
+    coverage_args: tuple[Path, Path, DatabasePathSet] | None = (
+        (binding[1], binding[2], binding[3]) if binding is not None else None
+    )
     for stock_code in stock_codes:
         row = conn.execute(
             """SELECT COUNT(*), COUNT(*) FILTER (WHERE turn > ?)
@@ -748,6 +856,47 @@ def _recompute_avg_volume(
         if total == 0 or abnormal > 0:
             needs_full.append(stock_code)
             continue
+        if coverage_args is not None:
+            coverage = require_update_backup_coverage(
+                conn,
+                table="indicator_snapshot",
+                update_sql=(
+                    "UPDATE indicator_snapshot SET avg_volume = avg_volume / ? "
+                    "WHERE stock_code = ? AND avg_volume IS NOT NULL"
+                ),
+                params=[multiplier, stock_code],
+                primary_key=("stock_code", "report_date"),
+                backup_path=coverage_args[1],
+                backup_dir=coverage_args[0],
+                paths=coverage_args[2],
+            )
+            logger.info(
+                "[COVERAGE] indicator_snapshot stock_code=%s：写前目标 %d 行全部命中备份 %s",
+                stock_code,
+                coverage.target_row_count,
+                coverage.backup_path.name,
+            )
+        else:
+            target_count = int(
+                conn.execute(
+                    "SELECT COUNT(*) FROM indicator_snapshot "
+                    "WHERE stock_code = ? AND avg_volume IS NOT NULL",
+                    [stock_code],
+                ).fetchone()[0]
+                or 0
+            )
+            if target_count == 0:
+                logger.info(
+                    "[COVERAGE] indicator_snapshot stock_code=%s：未提供备份 artifact "
+                    "binding；原 count=0，安全 noop",
+                    stock_code,
+                )
+                handled += 1
+                continue
+            raise BackupCoverageError(
+                "indicator_snapshot: 未提供写前备份 artifact binding，但 "
+                f"stock_code={stock_code} 的 avg_volume UPDATE 将写 {target_count} 行；拒绝写入"
+            )
         # 表名是字面量 indicator_snapshot（非动态标识符），不需要经过 _dml_table；
         # 倍率与 stock_code 全部参数绑定。
         conn.execute(
@@ -886,6 +1035,7 @@ def apply_plan(
     backup_root: Path,
     recompute_avg_volume: bool,
 ) -> Path:
+    _indicator_token: Token | None = None
     guard_root = resolve_backup_root(
         backup_root,
         env=paths.env,
@@ -935,7 +1085,14 @@ def apply_plan(
                         "跳过 COPY（不造 0 行假文件）"
                     )
             for plan in plans:
-                written = _apply_table(conn, plan.table, plan, multiplier)
+                written = _apply_table(
+                    conn,
+                    plan.table,
+                    plan,
+                    multiplier,
+                    backup_dir=directory,
+                    paths=paths,
+                )
                 if written != backed_up[plan.table]:
                     raise StalePlanError(
                         f"{_dml_table(plan.table)}: 更新 {written} 行，"
@@ -946,6 +1103,12 @@ def apply_plan(
                     plan.table, written, INFLATION, backed_up[plan.table], plan.table,
                 )
             if recompute_avg_volume:
+                _indicator_token = _bind_indicator_coverage(
+                    conn,
+                    backup_dir=directory,
+                    backup_path=directory / _INDICATOR_ARTIFACT,
+                    paths=paths,
+                )
                 handled, needs_full = _recompute_avg_volume(
                     conn,
                     indicator_codes,
@@ -961,6 +1124,9 @@ def apply_plan(
                     logger.info("    需完整重算的股票：%s", ", ".join(needs_full[:20]))
     except (UpdateLockError, DuckDBWriteLockError) as error:
         _raise_write_lock_exit(error)
+    finally:
+        if _indicator_token is not None:
+            _reset_indicator_coverage(_indicator_token)
     return directory
 
 

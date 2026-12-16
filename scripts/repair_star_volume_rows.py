@@ -56,8 +56,10 @@ no-op，跳过 indicator COPY 并如实报 0 行；备份日志同时记录 targ
 from __future__ import annotations
 
 import argparse
+import contextlib
 import logging
 import sys
+from contextvars import ContextVar, Token
 from datetime import datetime
 from pathlib import Path
 
@@ -67,6 +69,7 @@ if str(PROJECT_ROOT) not in sys.path:
 
 from app.core.storage.duckdb_store import DuckDBStore  # noqa: E402
 from app.core.storage.path_policy import (  # noqa: E402
+    DatabasePathSet,
     PathIsolationError,
     require_formal_maintenance_paths,
 )
@@ -75,6 +78,8 @@ from app.core.storage.update_lock import (  # noqa: E402
     exclusive_update,
 )
 from scripts._maintenance_safety import (  # noqa: E402
+    BackupCoverageError,
+    require_update_backup_coverage,
     reserve_backup_cohort,
     resolve_backup_root,
 )
@@ -233,8 +238,82 @@ def terminal_check(duck: DuckDBStore, conn=None) -> dict:
     return {"raw_vwap_outliers": int(raw_bad), "cross_unit_outliers": int(cross_bad)}
 
 
-def recompute_avg_volume(conn, codes: list[str]) -> int:
-    """受影响股票的 20 日均量重算（更换量纲后必须同步，否则快照仍带旧量纲）。"""
+_recompute_coverage_binding: ContextVar[
+    tuple[object, Path, Path, DatabasePathSet] | None
+] = ContextVar("vd_rows_recompute_coverage_binding", default=None)
+
+
+def _bind_recompute_coverage(
+    conn,
+    *,
+    backup_dir: Path,
+    backup_path: Path,
+    paths: DatabasePathSet,
+) -> Token:
+    """锁内把本次 main 真实创建的 indicator artifact 绑定给 recompute helper。
+
+    返回 ContextVar Token；调用方必须在 finally 中
+    _reset_recompute_coverage(token)，不能跨 invocation 覆盖或泄漏
+    （连续调用/失败路径都复位到绑定前的值）。绑定值包含本次真实 conn、
+    真实 backup_dir、exact Parquet 路径与已验证 paths。
+    """
+    return _recompute_coverage_binding.set(
+        (conn, backup_dir, backup_path, paths)
+    )
+
+
+def _reset_recompute_coverage(token: Token) -> None:
+    """按 Token 复位 ContextVar（必须在设置它的同一上下文/调用方 finally）。"""
+    _recompute_coverage_binding.reset(token)
+
+
+@contextlib.contextmanager
+def _recompute_coverage_scope(
+    conn,
+    *,
+    backup_dir: Path,
+    backup_path: Path,
+    paths: DatabasePathSet,
+):
+    """调用方 with-binding：把同一 conn + 真实 backup_dir + exact Parquet 路径
+
+    作用于原 recompute_avg_volume；无论成功、异常还是连续调用，退出时按
+    Token 恢复绑定前的 ContextVar 值。
+    """
+    token = _bind_recompute_coverage(
+        conn,
+        backup_dir=backup_dir,
+        backup_path=backup_path,
+        paths=paths,
+    )
+    try:
+        yield
+    finally:
+        _reset_recompute_coverage(token)
+
+
+def recompute_avg_volume(
+    conn,
+    codes: list[str],
+    *,
+    backup_indicator_path: Path | None = None,
+    backup_dir: Path | None = None,
+    paths: DatabasePathSet | None = None,
+) -> int:
+    """受影响股票的 20 日均量重算（更换量纲后必须同步，否则快照仍带旧量纲）。
+
+    task-259：写前主键覆盖证明来自显式 backup_indicator_path（必须同时给
+    paths）或调用方以 ContextVar Token/with-scope 绑定的真实 artifact
+    （同一 conn + 真实 backup_dir + exact Parquet 路径）。两者都没有时：
+    先按原 count 证明确实没有目标行才安全返回 0；只要原 count > 0、会写
+    任何行，就在 UPDATE 前抛 BackupCoverageError，绝不 warning 后裸写。
+    绝不从 PROJECT_ROOT/.planning 自授权任何路径。
+    """
+    binding = _recompute_coverage_binding.get()
+    if binding is not None and binding[0] is not conn:
+        raise BackupCoverageError(
+            "ContextVar 绑定的事务 conn 与本次调用 conn 不一致；拒绝使用其他调用的备份 artifact"
+        )
     if not codes:
         return 0
     slots = ", ".join("?" for _ in codes)
@@ -247,8 +326,7 @@ def recompute_avg_volume(conn, codes: list[str]) -> int:
         ).fetchone()[0]
         or 0
     )
-    conn.execute(
-        f"""
+    update_sql = f"""
         WITH w AS (
             SELECT p.stock_code, AVG(p.volume) AS avg_v
             FROM (
@@ -262,9 +340,48 @@ def recompute_avg_volume(conn, codes: list[str]) -> int:
         )
         UPDATE indicator_snapshot AS s SET avg_volume = w.avg_v
         FROM w WHERE s.stock_code = w.stock_code AND s.avg_volume IS NOT NULL
-        """,
-        codes,
+        """
+    coverage_args: tuple[Path, Path, DatabasePathSet] | None = None
+    if backup_indicator_path is not None:
+        if paths is None:
+            raise BackupCoverageError(
+                "提供 backup_indicator_path 时必须同时提供已验证的 paths"
+            )
+        resolved_dir = (
+            Path(backup_dir)
+            if backup_dir is not None
+            else Path(backup_indicator_path).parent
+        )
+        coverage_args = (resolved_dir, Path(backup_indicator_path), paths)
+    elif binding is not None:
+        coverage_args = (binding[1], binding[2], binding[3])
+    if coverage_args is None:
+        if updated == 0:
+            logger.info(
+                "[COVERAGE] indicator_snapshot：未提供写前备份 artifact 路径/binding；"
+                "原 count=0，安全 noop"
+            )
+            return 0
+        raise BackupCoverageError(
+            "indicator_snapshot: 未提供写前备份 artifact 路径/binding，但原 count="
+            f"{updated} 行将被 UPDATE；拒绝写入"
+        )
+    coverage = require_update_backup_coverage(
+        conn,
+        table="indicator_snapshot",
+        update_sql=update_sql,
+        params=list(codes),
+        primary_key=("stock_code", "report_date"),
+        backup_path=coverage_args[1],
+        backup_dir=coverage_args[0],
+        paths=coverage_args[2],
     )
+    logger.info(
+        "[COVERAGE] indicator_snapshot：写前目标 %d 行全部命中备份 %s",
+        coverage.target_row_count,
+        coverage.backup_path.name,
+    )
+    conn.execute(update_sql, codes)
     return updated
 
 
@@ -444,6 +561,21 @@ def main() -> None:
                 f"SELECT COUNT(*) FROM price_daily_raw WHERE {raw_where}",
                 list(VWAP_POLLUTED),
             )
+            raw_coverage = require_update_backup_coverage(
+                conn,
+                table="price_daily_raw",
+                update_sql=f"UPDATE price_daily_raw SET volume = volume / 100.0 WHERE {raw_where}",
+                params=list(VWAP_POLLUTED),
+                primary_key=("stock_code", "trade_date"),
+                backup_path=backup_dir / "price_daily_raw.parquet",
+                backup_dir=backup_dir,
+                paths=paths,
+            )
+            logger.info(
+                "[COVERAGE] price_daily_raw：写前目标 %d 行全部命中备份 %s",
+                raw_coverage.target_row_count,
+                raw_coverage.backup_path.name,
+            )
             conn.execute(
                 f"UPDATE price_daily_raw SET volume = volume / 100.0 WHERE {raw_where}",
                 list(VWAP_POLLUTED),
@@ -451,13 +583,49 @@ def main() -> None:
 
             # —— 第二遍：判据 B 修 qfq（此时 raw 已正确，比值才有意义）——
             stats["qfq_rows_div100"] = _count("SELECT COUNT(*) " + qfq_join, list(CROSS_X100))
+            qfq_div100_coverage = require_update_backup_coverage(
+                conn,
+                table="price_daily_qfq",
+                update_sql=_QFQ_DIV100_UPDATE_SQL,
+                params=list(CROSS_X100),
+                primary_key=("stock_code", "trade_date"),
+                backup_path=backup_dir / "price_daily_qfq.parquet",
+                backup_dir=backup_dir,
+                paths=paths,
+            )
+            logger.info(
+                "[COVERAGE] price_daily_qfq(div100)：写前目标 %d 行全部命中备份 %s",
+                qfq_div100_coverage.target_row_count,
+                qfq_div100_coverage.backup_path.name,
+            )
             conn.execute(_QFQ_DIV100_UPDATE_SQL, list(CROSS_X100))
             stats["qfq_rows_x100"] = _count("SELECT COUNT(*) " + qfq_join, list(CROSS_DIV100))
+            qfq_x100_coverage = require_update_backup_coverage(
+                conn,
+                table="price_daily_qfq",
+                update_sql=_QFQ_X100_UPDATE_SQL,
+                params=list(CROSS_DIV100),
+                primary_key=("stock_code", "trade_date"),
+                backup_path=backup_dir / "price_daily_qfq.parquet",
+                backup_dir=backup_dir,
+                paths=paths,
+            )
+            logger.info(
+                "[COVERAGE] price_daily_qfq(x100)：写前目标 %d 行全部命中备份 %s",
+                qfq_x100_coverage.target_row_count,
+                qfq_x100_coverage.backup_path.name,
+            )
             conn.execute(_QFQ_X100_UPDATE_SQL, list(CROSS_DIV100))
 
             if args.recompute_avg_volume:
                 stats["avg_volume_targets"] = len(target_codes)
-                stats["avg_volume_rows"] = recompute_avg_volume(conn, target_codes)
+                with _recompute_coverage_scope(
+                    conn,
+                    backup_dir=backup_dir,
+                    backup_path=backup_dir / "indicator_snapshot.parquet",
+                    paths=paths,
+                ):
+                    stats["avg_volume_rows"] = recompute_avg_volume(conn, target_codes)
 
             # —— 终检：必须在同一写事务连接上、COMMIT 之前执行（raw/qfq 与可选
             # avg_volume 都已写入）；任一离群 → 抛异常让 duck.transaction() 整体回滚。
