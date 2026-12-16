@@ -759,6 +759,70 @@ def _recompute_avg_volume(
     return handled, needs_full
 
 
+#: 第三个备份产物：``_recompute_avg_volume`` 唯一会写的表（raw/qfq 的 parquet
+#: 覆盖不到它，旧实现只备份两张价格表，avg_volume 的写前旧值没有任何文件桥）。
+_INDICATOR_ARTIFACT = "indicator_snapshot.parquet"
+
+#: 进入 indicator 备份的 code 必须是 6 位数字（科创板 688/689 只是其中的子集），
+#: 且 cohort 大小有界：绝不因为计划外数据把 COPY 的范围放大。
+_STOCK_CODE = re.compile(r"\A\d{6}\Z")
+_MAX_INDICATOR_COHORT = 4096
+
+
+def _indicator_cohort_codes(raw_plan: TablePlan) -> list[str]:
+    """将**全部**传给 ``_recompute_avg_volume`` 的 code（去重、保序、有界）。
+
+    含``需要完整重算``与 ``rows == 0`` 的股票：helper 是否真的 UPDATE 取决于
+    锁内实查的最近窗口，锁外无法判定，所以备份必须覆盖整个 cohort，而不是只
+    覆盖"看起来会被处理"的那部分。
+    """
+    codes = list(dict.fromkeys(item.stock_code for item in raw_plan.items))
+    for code in codes:
+        if not isinstance(code, str) or _STOCK_CODE.fullmatch(code) is None:
+            raise ValueError(f"拒绝把非法 stock_code 纳入 indicator 备份 cohort：{code!r}")
+    if len(codes) > _MAX_INDICATOR_COHORT:
+        raise ValueError(
+            f"indicator 备份 cohort 过大（{len(codes)} > {_MAX_INDICATOR_COHORT}），"
+            "拒绝无界占位符"
+        )
+    return codes
+
+
+def _backup_indicator_snapshot(conn: Any, stock_codes: Sequence[str], target: Path) -> int:
+    """同一把锁 + 同一事务内，把将被 avg_volume UPDATE 覆盖的行 COPY 到 parquet。
+
+    谓词与写入同界：同一 code cohort + ``avg_volume IS NOT NULL``，占位符按 code
+    有界生成。目标存在但 avg 全 NULL 时仍生成**真实的 0 行** parquet（0 行 ≠ 有
+    值），并用同一谓词在库内与 ``read_parquet`` 两侧各数一遍；不一致即整体放弃。
+    """
+    copy_target = _sql_literal(str(target))
+    slots = ", ".join("?" for _ in stock_codes)
+    conn.execute(
+        f"""COPY (
+                SELECT * FROM indicator_snapshot
+                WHERE stock_code IN ({slots}) AND avg_volume IS NOT NULL
+                ORDER BY stock_code, report_date
+            ) TO {copy_target} (FORMAT PARQUET, COMPRESSION ZSTD)""",
+        # 逐股展开的有界参数：与 helper 里逐股 UPDATE 的 stock_code 是同一个 cohort
+        # 名字，静态证明（写侧 cohort ↔ 备份 cohort）才对得上。
+        [stock_code for stock_code in stock_codes],
+    )
+    expected = int(
+        conn.execute(
+            f"""SELECT COUNT(*) FROM indicator_snapshot
+                WHERE stock_code IN ({slots}) AND avg_volume IS NOT NULL""",
+            list(stock_codes),
+        ).fetchone()[0]
+    )
+    copied = _parquet_row_count(conn, target)
+    if copied != expected:
+        raise StalePlanError(
+            f"indicator_snapshot: 备份 {copied} 行与同谓词库内 {expected} 行不一致"
+            " —— 本次未写入任何行"
+        )
+    return copied
+
+
 def _write_plan_file(directory: Path, plans: Sequence[TablePlan], options: Options, env: str) -> Path:
     payload = {
         "generated_at": datetime.now().isoformat(timespec="seconds"),
@@ -848,6 +912,28 @@ def apply_plan(
                     )
                 _assert_backup_matches_plan(conn, plan.table, plan, target)
             _write_plan_file(directory, plans, options, paths.env.value)
+            # 第三份备份：indicator_snapshot 的写前值。必须在**任何** UPDATE
+            # （raw / qfq / avg_volume）之前、在同一把锁 + 同一事务连接上 COPY，
+            # 且覆盖将传给 _recompute_avg_volume 的全部 code（含 needs_full 与
+            # rows == 0 的股票）；备份与写入共用同一个 cohort 列表。
+            indicator_codes: list[str] = []
+            if recompute_avg_volume:
+                raw_plan = next(plan for plan in plans if plan.table == "price_daily_raw")
+                indicator_codes = _indicator_cohort_codes(raw_plan)
+                if indicator_codes:
+                    indicator_rows = _backup_indicator_snapshot(
+                        conn, indicator_codes, directory / _INDICATOR_ARTIFACT
+                    )
+                    logger.info(
+                        "[BACKUP] indicator_snapshot：%d 行 avg_volume 写前值 → %s"
+                        "（cohort %d 只，与 raw 计划同界）",
+                        indicator_rows, _INDICATOR_ARTIFACT, len(indicator_codes),
+                    )
+                else:
+                    logger.info(
+                        "[BACKUP] indicator_snapshot：raw 计划为空，helper 为 no-op，"
+                        "跳过 COPY（不造 0 行假文件）"
+                    )
             for plan in plans:
                 written = _apply_table(conn, plan.table, plan, multiplier)
                 if written != backed_up[plan.table]:
@@ -860,10 +946,9 @@ def apply_plan(
                     plan.table, written, INFLATION, backed_up[plan.table], plan.table,
                 )
             if recompute_avg_volume:
-                raw_plan = next(plan for plan in plans if plan.table == "price_daily_raw")
                 handled, needs_full = _recompute_avg_volume(
                     conn,
-                    [item.stock_code for item in raw_plan.items],
+                    indicator_codes,
                     options.baseline_window,
                     options.clean_baseline_turnover,
                 )

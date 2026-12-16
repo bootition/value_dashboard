@@ -67,6 +67,7 @@ from app.core.storage.path_policy import (
 )
 from app.core.storage.update_lock import UpdateLockError
 from scripts.repair_star_volume_x100 import (
+    _INDICATOR_ARTIFACT,
     DEFAULT_SINCE,
     TABLES,
     Bar,
@@ -75,10 +76,12 @@ from scripts.repair_star_volume_x100 import (
     RestoreItem,
     RestoreTablePlan,
     StalePlanError,
+    TablePlan,
     _assert_backup_matches_restore_plan,
     _backup_code_stats,
     _backup_dir,
     _dml_table,
+    _indicator_cohort_codes,
     _non_finite_volume_count,
     _require_positive_finite,
     _restore_date,
@@ -1308,3 +1311,316 @@ def test_parameters_must_be_finite_and_positive() -> None:
     ):
         with pytest.raises(ValueError):
             Options(**kwargs)
+
+
+# ─── task-240：indicator_snapshot.avg_volume 的同事务同 cohort 事前备份 ──────
+
+_AVG_ARTIFACT = _INDICATOR_ARTIFACT
+
+#: 写前 avg_volume 旧值（cohort 内 688111 的两期；修复后必须被 /100）。
+_AVG_BEFORE: dict[tuple[str, str], float] = {
+    ("688111", "2026-06-30"): 2_873_692_500.0,
+    ("688111", "2026-09-30"): 2_801_234_500.0,
+}
+
+
+def _seed_avg_context(duck: DuckDBStore) -> None:
+    """给 688111 补流通股本 + indicator_snapshot 写前值（含 NULL 行与 cohort 外股票）。"""
+    with duck.write_connection() as conn:
+        conn.execute(
+            """INSERT INTO stock_meta (stock_code, name, exchange, circ_shares)
+               VALUES ('688111', '金山办公', 'SSE', 10000000000.0)"""
+        )
+        conn.executemany(
+            """INSERT INTO indicator_snapshot (stock_code, report_date, avg_volume)
+               VALUES (?, CAST(? AS DATE), ?)""",
+            [
+                ("688111", "2026-06-30", 2_873_692_500.0),
+                ("688111", "2026-09-30", 2_801_234_500.0),
+                ("688111", "2026-12-31", None),
+                ("600519", "2026-09-30", 1_234_500.0),
+            ],
+        )
+
+
+def _avg_rows(duck: DuckDBStore) -> dict[tuple[str, str], float | None]:
+    rows = duck.read_query(
+        """SELECT stock_code, CAST(report_date AS VARCHAR) AS d, avg_volume
+           FROM indicator_snapshot ORDER BY stock_code, d"""
+    )
+    return {
+        (str(row["stock_code"]), str(row["d"])): (
+            None if row["avg_volume"] is None else float(row["avg_volume"])
+        )
+        for row in rows
+    }
+
+
+def _artifact_rows(path: Path) -> list[tuple[str, str, float]]:
+    conn = duckdb.connect()
+    try:
+        return [
+            (str(row[0]), str(row[1]), float(row[2]))
+            for row in conn.execute(
+                """SELECT stock_code, CAST(report_date AS VARCHAR), avg_volume
+                   FROM read_parquet(?) ORDER BY stock_code, report_date""",
+                [str(path)],
+            ).fetchall()
+        ]
+    finally:
+        conn.close()
+
+
+def _artifact_columns(path: Path) -> list[str]:
+    conn = duckdb.connect()
+    try:
+        return [
+            str(row[0])
+            for row in conn.execute("DESCRIBE SELECT * FROM read_parquet(?)", [str(path)]).fetchall()
+        ]
+    finally:
+        conn.close()
+
+
+def _apply_with_avg(
+    duck: DuckDBStore, repair_env: Path, *, recompute: bool = True
+) -> tuple[Path, list[TablePlan]]:
+    paths = resolve_and_validate_paths()
+    store = DuckDBStore(paths=paths)
+    options = Options(since=DEFAULT_SINCE)
+    plans = build_plan(store, options)
+    assert [plan.row_count for plan in plans] == [2, 2]
+    directory = apply_plan(
+        store,
+        paths,
+        plans,
+        options=options,
+        backup_root=repair_env,
+        recompute_avg_volume=recompute,
+    )
+    return directory, list(plans)
+
+
+def test_apply_backs_up_indicator_avg_volume_before_any_dml(
+    duckdb_store, repair_env: Path
+) -> None:
+    """第三份 artifact：写前 avg_volume 真实值、cohort 同界、且先于所有 UPDATE。"""
+    _seed_star_rows(duckdb_store)
+    _seed_avg_context(duckdb_store)
+    before = _avg_rows(duckdb_store)
+    directory, _plans = _apply_with_avg(duckdb_store, repair_env)
+
+    artifact = directory / _AVG_ARTIFACT
+    assert artifact.is_file()
+    # 真实内容（不只是 schema）：cohort 内的两期写前值逐值可读，且带 report_date 等列
+    columns = _artifact_columns(artifact)
+    for column in ("stock_code", "report_date", "avg_volume"):
+        assert column in columns, columns
+    assert len(columns) > 3, "备份必须是整行快照，而不是只挑三列"
+    assert _artifact_rows(artifact) == [
+        ("688111", "2026-06-30", 2_873_692_500.0),
+        ("688111", "2026-09-30", 2_801_234_500.0),
+    ]
+
+    # 写后：cohort 内非空行按原 100 因子改；NULL 行与 cohort 外股票一行不动
+    after = _avg_rows(duckdb_store)
+    for key, value in _AVG_BEFORE.items():
+        assert after[key] == pytest.approx(value / 100.0), key
+    assert after[("688111", "2026-12-31")] is None
+    assert after[("600519", "2026-09-30")] == pytest.approx(
+        before[("600519", "2026-09-30")]
+    )
+
+
+def test_indicator_backup_is_taken_inside_the_lock_not_from_plan_time(
+    duckdb_store, repair_env: Path
+) -> None:
+    """plan→lock 窗口里新插入的 indicator 行必须进备份（锁内现读，不是锁外旧值）。"""
+    _seed_star_rows(duckdb_store)
+    _seed_avg_context(duckdb_store)
+    paths = resolve_and_validate_paths()
+    store = DuckDBStore(paths=paths)
+    options = Options(since=DEFAULT_SINCE)
+    plans = build_plan(store, options)
+    # 计划已生成、尚未取锁：真实写连接插入同一 cohort 的新报告期
+    with duckdb_store.write_connection() as conn:
+        conn.execute(
+            """INSERT INTO indicator_snapshot (stock_code, report_date, avg_volume)
+               VALUES ('688111', CAST('2026-03-31' AS DATE), 2_900_000_000.0)"""
+        )
+    directory = apply_plan(
+        store,
+        paths,
+        plans,
+        options=options,
+        backup_root=repair_env,
+        recompute_avg_volume=True,
+    )
+    rows = _artifact_rows(directory / _AVG_ARTIFACT)
+    assert ("688111", "2026-03-31", 2_900_000_000.0) in rows
+    assert len(rows) == 3
+    after = _avg_rows(duckdb_store)
+    assert after[("688111", "2026-03-31")] == pytest.approx(29_000_000.0)
+
+
+def test_avg_update_failure_rolls_back_every_table_and_keeps_artifact(
+    duckdb_store,
+    repair_env: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    """avg UPDATE 已执行后抛异常：raw/qfq 与 indicator 全部回滚，锁/租约释放，旧值仍在文件里。"""
+    from app.core.storage.update_lock import exclusive_update
+
+    _seed_star_rows(duckdb_store)
+    _seed_avg_context(duckdb_store)
+    before_avg = _avg_rows(duckdb_store)
+    before_price = {table: _volumes(duckdb_store, table) for table in TABLES}
+
+    real = repair_module._recompute_avg_volume
+
+    def _boom(*args: object, **kwargs: object):
+        real(*args, **kwargs)
+        raise RuntimeError("模拟 avg_volume UPDATE 之后的异常")
+
+    monkeypatch.setattr(repair_module, "_recompute_avg_volume", _boom)
+    caplog.set_level(logging.INFO, logger="repair_star_volume_x100")
+    paths = resolve_and_validate_paths()
+    store = DuckDBStore(paths=paths)
+    options = Options(since=DEFAULT_SINCE)
+    plans = build_plan(store, options)
+    with pytest.raises(RuntimeError, match="模拟 avg_volume"):
+        apply_plan(
+            store,
+            paths,
+            plans,
+            options=options,
+            backup_root=repair_env,
+            recompute_avg_volume=True,
+        )
+
+    # fresh reader：三张表全部回到写前值
+    fresh = DuckDBStore(paths=paths)
+    assert {table: _volumes(fresh, table) for table in TABLES} == before_price
+    assert _avg_rows(fresh) == before_avg
+    # 锁/租约已释放：可以立刻再拿一次单写者锁
+    with exclusive_update(paths.duckdb_path):
+        pass
+    # artifact 仍保留写前旧值（文件桥没有被回滚掉）
+    artifacts = sorted(repair_env.rglob(_AVG_ARTIFACT))
+    assert len(artifacts) == 1
+    assert _artifact_rows(artifacts[0]) == [
+        ("688111", "2026-06-30", 2_873_692_500.0),
+        ("688111", "2026-09-30", 2_801_234_500.0),
+    ]
+    messages = [record.getMessage() for record in caplog.records]
+    assert not any("完成" in message for message in messages), messages
+
+
+def test_legacy_backup_dir_has_no_file_bridge_for_avg_volume(
+    duckdb_store, repair_env: Path, tmp_path: Path
+) -> None:
+    """旧版反例：只有 plan.json + 两张价格表 parquet 时，avg 写前旧值没有任何文件桥。"""
+    _seed_star_rows(duckdb_store)
+    _seed_avg_context(duckdb_store)
+    directory, _plans = _apply_with_avg(duckdb_store, repair_env)
+
+    legacy = tmp_path / "legacy-backup"
+    legacy.mkdir()
+    for name in ("plan.json", f"{_RAW}.parquet", f"{_QFQ}.parquet"):
+        shutil.copy2(directory / name, legacy / name)
+    assert not (legacy / _AVG_ARTIFACT).exists()
+    # 旧目录里没有任何文件含 avg_volume 列，也没有任何文件含写前旧值字节
+    for path in sorted(legacy.rglob("*")):
+        if path.is_file():
+            assert b"2873692500" not in path.read_bytes(), path
+            if path.suffix == ".parquet":
+                assert "avg_volume" not in _artifact_columns(path), path
+
+    # 真实回滚旧目录：raw/qfq 能复原，indicator 仍是 /100 后的值 —— 旧值无处可取
+    assert _restore(legacy) == 0
+    after = _avg_rows(duckdb_store)
+    for key, value in _AVG_BEFORE.items():
+        assert after[key] == pytest.approx(value / 100.0), key
+    # 而新目录的第三份 artifact 仍然拿着写前旧值
+    assert _artifact_rows(directory / _AVG_ARTIFACT) == [
+        ("688111", "2026-06-30", 2_873_692_500.0),
+        ("688111", "2026-09-30", 2_801_234_500.0),
+    ]
+
+
+def test_apply_without_recompute_writes_no_indicator_artifact(
+    duckdb_store, repair_env: Path
+) -> None:
+    """默认 no-recompute 是真实契约：helper 不跑 → 不生成第三份 artifact，指标一行不动。"""
+    _seed_star_rows(duckdb_store)
+    _seed_avg_context(duckdb_store)
+    before = _avg_rows(duckdb_store)
+    directory, _plans = _apply_with_avg(duckdb_store, repair_env, recompute=False)
+    assert not (directory / _AVG_ARTIFACT).exists()
+    assert _avg_rows(duckdb_store) == before
+
+
+def test_empty_raw_plan_skips_indicator_copy(duckdb_store, repair_env: Path) -> None:
+    """cohort 为空时 helper 是 no-op：明示跳过，不造 0 行假文件。"""
+    _seed_avg_context(duckdb_store)
+    before = _avg_rows(duckdb_store)
+    paths = resolve_and_validate_paths()
+    store = DuckDBStore(paths=paths)
+    options = Options(since=DEFAULT_SINCE)
+    plans = [TablePlan(table=table) for table in TABLES]
+    assert _indicator_cohort_codes(plans[0]) == []
+    directory = apply_plan(
+        store,
+        paths,
+        plans,
+        options=options,
+        backup_root=repair_env,
+        recompute_avg_volume=True,
+    )
+    assert not (directory / _AVG_ARTIFACT).exists()
+    assert _avg_rows(duckdb_store) == before
+
+
+def test_all_null_avg_writes_real_zero_row_artifact(
+    duckdb_store, repair_env: Path
+) -> None:
+    """cohort 有 code 但 avg 全 NULL：真实的 0 行 parquet（0 行 ≠ 有值）。"""
+    _seed_star_rows(duckdb_store)
+    with duckdb_store.write_connection() as conn:
+        conn.execute(
+            """INSERT INTO stock_meta (stock_code, name, exchange, circ_shares)
+               VALUES ('688111', '金山办公', 'SSE', 10000000000.0)"""
+        )
+        conn.executemany(
+            """INSERT INTO indicator_snapshot (stock_code, report_date, avg_volume)
+               VALUES (?, CAST(? AS DATE), ?)""",
+            [("688111", "2026-06-30", None), ("688111", "2026-09-30", None)],
+        )
+    directory, _plans = _apply_with_avg(duckdb_store, repair_env)
+    artifact = directory / _AVG_ARTIFACT
+    assert artifact.is_file()
+    assert _artifact_rows(artifact) == []
+    assert _avg_rows(duckdb_store) == {
+        ("688111", "2026-06-30"): None,
+        ("688111", "2026-09-30"): None,
+    }
+
+
+def test_indicator_cohort_codes_rejects_non_six_digit_codes() -> None:
+    plan = TablePlan(table=_RAW)
+    plan.items.append(
+        repair_module.FixItem(
+            stock_code="688111' OR '1'='1",
+            boundary=DEFAULT_SINCE,
+            rows=0,
+            reason="ratio",
+            ratio=None,
+            pre_median=None,
+            post_median=1.0,
+            pre_turnover=None,
+            post_turnover=None,
+        )
+    )
+    with pytest.raises(ValueError, match="非法 stock_code"):
+        _indicator_cohort_codes(plan)
