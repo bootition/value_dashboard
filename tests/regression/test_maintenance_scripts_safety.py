@@ -624,17 +624,29 @@ def test_repository_scan_has_real_covered_targets_and_zero_violations() -> None:
     assert "none_rejection_dominates=True" in cold_nodes[577].evidence
     assert "config.switched_tables()" in cold_nodes[681].evidence
     # Fetch: symbolic-boolean INSERT ON CONFLICT, never claimed as UPDATE.
-    fetch = [finding for finding in findings if finding.path.name == "fetch_balance_sheet_subjects.py" and finding.line == 456]
+    fetch = [
+        finding for finding in findings
+        if finding.path.name == "fetch_balance_sheet_subjects.py"
+        and finding.table == "balance_sheet" and finding.op == "insert"
+    ]
     assert len(fetch) == 1 and not fetch[0].violation
     assert fetch[0].proof == "literal_sql_builder" and fetch[0].op == "insert"
     assert fetch[0].table == "balance_sheet" and "conflict=['do_update']" in fetch[0].evidence
     # Repair liability: public validated-IN builder proof on a bounded slice;
     # history: main-local caller contract.
-    liability = [finding for finding in findings if finding.path.name == "repair_insurance_contract_liability.py" and finding.line == 271]
+    liability = [
+        finding for finding in findings
+        if finding.path.name == "repair_insurance_contract_liability.py"
+        and finding.table == "balance_sheet" and finding.op == "update"
+    ]
     assert len(liability) == 1 and not liability[0].violation
     assert liability[0].proof == "validated_in_list_update"
-    assert "canonical_bootstrap_stripped=True" in liability[0].evidence
-    history = [finding for finding in findings if finding.path.name == "repair_insurance_contract_liabilities_history.py" and finding.line == 354]
+    assert "canonical_bootstrap_stripped=False" in liability[0].evidence
+    history = [
+        finding for finding in findings
+        if finding.path.name == "repair_insurance_contract_liabilities_history.py"
+        and finding.table == "balance_sheet" and finding.op == "update"
+    ]
     assert len(history) == 1 and not history[0].violation
     assert history[0].proof == "validated_literal_update" and history[0].op == "update"
     assert history[0].table == "balance_sheet" and history[0].has_where
@@ -2623,45 +2635,19 @@ def _alias_fake_lock(source: str) -> str:
 
 def _move_init_out_of_lock(source: str) -> str:
     """Move the canonical schema init before exclusive_update (task-81/task-184)."""
-    candidates = [
-        (
-            "        with exclusive_update(paths.duckdb_path):\n"
-            "            init_duckdb_schema(duck)\n",
-            "        init_duckdb_schema(duck)\n"
-            "        with exclusive_update(paths.duckdb_path):\n",
-        ),
-        (
-            "        with exclusive_update(paths.duckdb_path):\n"
-            '            report["exposure_phase"] = "locked"\n'
-            '            report["schema_init_started"] = True\n'
-            "            init_duckdb_schema(duck)\n"
-            '            report["schema_init_ran"] = True\n',
-            '        report["schema_init_started"] = True\n'
-            "        init_duckdb_schema(duck)\n"
-            '        report["schema_init_ran"] = True\n'
-            "        with exclusive_update(paths.duckdb_path):\n"
-            '            report["exposure_phase"] = "locked"\n',
-        ),
-        (
-            "        with exclusive_update(paths.duckdb_path):\n"
-            '            report["exchange_summary_before_init"] = _summary_rows(duck)\n'
-            '            report["listed_flags_null_before_init"] = _null_listed_count(duck)\n'
-            '            report["exposure_phase"] = "locked"\n'
-            '            report["schema_init_started"] = True\n'
-            "            init_duckdb_schema(duck)\n"
-            '            report["schema_init_ran"] = True\n',
-            '        report["exchange_summary_before_init"] = _summary_rows(duck)\n'
-            '        report["listed_flags_null_before_init"] = _null_listed_count(duck)\n'
-            '        report["exposure_phase"] = "locked"\n'
-            '        report["schema_init_started"] = True\n'
-            "        init_duckdb_schema(duck)\n"
-            '        report["schema_init_ran"] = True\n'
-            "        with exclusive_update(paths.duckdb_path):\n",
-        ),
-    ]
-    for old, new in candidates:
-        if old in source:
-            mutated = source.replace(old, new, 1)
+    lines = source.splitlines(keepends=True)
+    for index, line in enumerate(lines):
+        if "with exclusive_update(paths.duckdb_path):" not in line:
+            continue
+        lock_indent = line[:len(line) - len(line.lstrip())]
+        for offset in range(index + 1, min(index + 40, len(lines))):
+            candidate = lines[offset]
+            if not candidate.lstrip().startswith("init_duckdb_schema(duck)"):
+                continue
+            moved = lock_indent + candidate.lstrip()
+            mutated = "".join(
+                lines[:index] + [moved, lines[index]] + lines[index + 1:offset] + lines[offset + 1:]
+            )
             assert mutated != source
             return mutated
     raise AssertionError("move_init_out_of_lock anchor not found")
@@ -2752,15 +2738,7 @@ def test_cli_lock_coverage_mutations_fail_closed(tmp_path: Path) -> None:
     for script_name in ("rebuild_share_capital.py", "repair_sse_circ_from_tencent.py"):
         findings = _lock_mutant(
             tmp_path, script_name,
-            lambda source: source.replace(
-                "        with exclusive_update(paths.duckdb_path):\n"
-                "            init_duckdb_schema(duck)\n"
-                "            with duck.transaction() as conn:\n",
-                "        with duck.transaction() as conn:\n"
-                "            init_duckdb_schema(duck)\n"
-                "            with exclusive_update(paths.duckdb_path):\n",
-                1,
-            ),
+            _move_transaction_outside_lock,
         )
         violations = _stock_meta_update(findings)
         assert violations, script_name
@@ -2840,9 +2818,16 @@ def test_conditional_exclusive_proves_real_caller_and_not_no_lock(script_name: s
     ]
     target = findings[0]
     assert target.has_lock and target.requires_lock
-    assert "conditional:exclusive_update(lock_path)" in target.evidence
-    assert "callers=all in-file callers pass validated paths through lock_path" in target.evidence
-    assert "no_lock/no-op branch is not authorized as a lock" in target.evidence
+    assert not target.contract_problem, target.describe()
+    if script_name == "repair_insurance_contract_liability.py":
+        # The liability repair now enters through a mandatory write contract and
+        # holds a real exclusive_update(lock_path) around backup + transaction;
+        # the optional no-lock fallback has been removed from this path.
+        assert "lock:dominates:repair:exclusive_update(lock_path)" in target.evidence
+    else:
+        assert "conditional:exclusive_update(lock_path)" in target.evidence
+        assert "callers=all in-file callers pass validated paths through lock_path" in target.evidence
+        assert "no_lock/no-op branch is not authorized as a lock" in target.evidence
 
 
 def test_optional_no_lock_caller_is_not_authorized(tmp_path: Path) -> None:
@@ -2851,6 +2836,7 @@ import argparse
 from contextlib import contextmanager
 from app.core.storage.path_policy import require_formal_maintenance_paths
 from app.core.storage.update_lock import exclusive_update
+from scripts._maintenance_safety import backup_tables
 
 
 @contextmanager
@@ -2863,6 +2849,7 @@ def repair(duck, *, yes=False, lock_path=None):
         return 0
     lock = exclusive_update(lock_path) if lock_path is not None else _no_lock()
     with lock:
+        backup_tables(duck, ["stock_meta"], tag="conditional")
         with duck.transaction() as conn:
             conn.execute("UPDATE stock_meta SET total_shares = 1 WHERE stock_code = '600001'")
     return 0
@@ -2940,3 +2927,629 @@ if __name__ == "__main__":
     violations = [finding for finding in findings if finding.violation]
     assert violations, [finding.describe() for finding in findings]
     assert any("missing writer lock" in finding.contract_problem for finding in violations)
+
+# --------------------------------------------------------------------------- #
+# task-203: per-sink writer transaction/backup/store binding + module/indirect
+# --------------------------------------------------------------------------- #
+def _task203_scan(tmp_path: Path, name: str, script: str, source: str):
+    case = tmp_path / name
+    case.mkdir()
+    target = case / script
+    target.write_text(source, encoding="utf-8")
+    return scan_script(target, root=case)
+
+
+def _task203_mutate(tmp_path: Path, name: str, script: str, mutate):
+    source = (SCRIPTS_DIR / script).read_text(encoding="utf-8")
+    mutated = mutate(source)
+    assert mutated != source, f"{script}:{name} mutation did not change source"
+    return _task203_scan(tmp_path, name, script, mutated)
+
+
+def _import_csmar_with_context(source: str) -> str:
+    return source.replace("import argparse\n", "import argparse\nimport contextlib\n", 1)
+
+
+_TASK203_DEAD_COORD = """
+
+def _dead_coord(store):
+    paths = require_formal_maintenance_paths()
+    with exclusive_update(paths.duckdb_path):
+        backup_tables(store, ["dividends"], tag="dead-coord")
+        with store.transaction():
+            pass
+
+"""
+
+
+def test_task203_allowlist_transaction_and_backup_are_bound_per_sink(tmp_path: Path) -> None:
+    source = (SCRIPTS_DIR / "import_csmar.py").read_text(encoding="utf-8")
+    nullctx = _import_csmar_with_context(source).replace(
+        "            with store.transaction() as conn:",
+        "            with contextlib.nullcontext() as conn:", 1,
+    )
+    cases = {
+        "no_tx_dead_helper": (
+            nullctx.replace(
+                "def main(argv: list[str] | None = None) -> int:",
+                _TASK203_DEAD_COORD + "def main(argv: list[str] | None = None) -> int:", 1,
+            ),
+            "transaction()",
+        ),
+        "write_connection_harmless_tx": (
+            source.replace(
+                "            with store.transaction() as conn:",
+                "            with store.transaction():\n                pass\n"
+                "            with store.write_connection() as conn:", 1,
+            ),
+            "transaction()",
+        ),
+        "no_backup_dead_helper": (
+            source.replace(
+                '            backup_tables(store, tables, tag="import-csmar")\n', "", 1,
+            ).replace(
+                "def main(argv: list[str] | None = None) -> int:",
+                _TASK203_DEAD_COORD + "def main(argv: list[str] | None = None) -> int:", 1,
+            ),
+            "backup_tables",
+        ),
+        "empty_backup": (
+            source.replace(
+                'backup_tables(store, tables, tag="import-csmar")',
+                'backup_tables(store, [], tag="import-csmar")', 1,
+            ),
+            "backup_tables",
+        ),
+        "wrong_table_backup": (
+            source.replace(
+                'backup_tables(store, tables, tag="import-csmar")',
+                'backup_tables(store, ["stock_meta"], tag="import-csmar")', 1,
+            ),
+            "backup_tables",
+        ),
+    }
+    for name, (mutated, expected) in cases.items():
+        findings = _task203_scan(tmp_path, name, "import_csmar.py", mutated)
+        red = [
+            finding for finding in findings
+            if finding.table == "dividends" and finding.violation
+        ]
+        assert red, f"{name}: dividends reload must be red: {[f.describe() for f in findings]}"
+        assert expected in red[0].contract_problem, (name, red[0].contract_problem)
+
+    positive = scan_script(SCRIPTS_DIR / "import_csmar.py", root=SCRIPTS_DIR)
+    assert positive and all(not finding.violation for finding in positive)
+
+
+@pytest.mark.parametrize(
+    "script_name",
+    (
+        "rebuild_share_capital.py",
+        "repair_sse_circ_from_tencent.py",
+        "revert_sse_circ.py",
+        "repair_share_capital.py",
+        "repair_dividend_announcement_dates.py",
+        "import_csmar_deducted_profit.py",
+        "apply_dividend_history.py",
+    ),
+)
+def test_task203_removing_real_transaction_is_rejected(tmp_path: Path, script_name: str) -> None:
+    def _null_tx(source: str) -> str:
+        import re
+
+        mutated = re.sub(
+            r"with (\w+)\.transaction\(\) as (\w+):",
+            lambda match: f"with contextlib.nullcontext() as {match.group(2)}:",
+            source,
+        )
+        assert mutated != source
+        if "import contextlib" not in mutated:
+            mutated = mutated.replace("import argparse\n", "import argparse\nimport contextlib\n", 1)
+        return mutated
+
+    findings = _task203_mutate(tmp_path, "no_tx", script_name, _null_tx)
+    violations = [finding for finding in findings if finding.violation]
+    assert violations, [finding.describe() for finding in findings]
+    assert any("transaction()" in (finding.contract_problem or "") for finding in violations)
+
+
+@pytest.mark.parametrize(
+    "script_name",
+    (
+        "revert_sse_circ.py",
+        "repair_share_capital.py",
+        "repair_dividend_announcement_dates.py",
+        "apply_dividend_history.py",
+    ),
+)
+def test_task203_removing_canonical_backup_is_rejected(tmp_path: Path, script_name: str) -> None:
+    def _remove_backup(source: str) -> str:
+        lines = source.splitlines(keepends=True)
+        out: list[str] = []
+        index = 0
+        while index < len(lines):
+            line = lines[index]
+            if re.search(r"^\s*(\w+\s*=\s*)?backup_tables\(", line):
+                statement = line
+                end = index
+                while statement.count("(") > statement.count(")") and end + 1 < len(lines):
+                    end += 1
+                    statement += lines[end]
+                index = end + 1
+                continue
+            out.append(line)
+            index += 1
+        return "".join(out)
+
+    findings = _task203_mutate(tmp_path, "no_backup", script_name, _remove_backup)
+    violations = [finding for finding in findings if finding.violation]
+    assert violations, [finding.describe() for finding in findings]
+    assert any("backup_tables" in (finding.contract_problem or "") for finding in violations)
+
+
+def test_task203_writer_store_must_match_validated_path(tmp_path: Path) -> None:
+    source = (SCRIPTS_DIR / "repair_sse_circ_from_tencent.py").read_text(encoding="utf-8")
+    anchor = "    duck = DuckDBStore(paths=paths)\n"
+    assert anchor in source
+    other = source.replace("import argparse\n", "import argparse\nfrom types import SimpleNamespace\n", 1).replace(
+        anchor,
+        '    other = SimpleNamespace(duckdb_path=Path("other.duckdb"))\n'
+        "    duck = DuckDBStore(paths=other)\n",
+        1,
+    )
+    raw = source.replace(
+        anchor,
+        '    import duckdb\n    duck = duckdb.connect(str(Path("other.duckdb")))\n',
+        1,
+    )
+    for name, mutated in (("other_store", other), ("raw_connect", raw)):
+        findings = _task203_scan(tmp_path, name, "repair_sse_circ_from_tencent.py", mutated)
+        violations = [finding for finding in findings if finding.violation]
+        assert violations, (name, [finding.describe() for finding in findings])
+        assert any("validated store" in (finding.contract_problem or "") for finding in violations)
+
+
+def test_task203_harmless_transaction_does_not_cover_real_write(tmp_path: Path) -> None:
+    repair = (SCRIPTS_DIR / "repair_sse_circ_from_tencent.py").read_text(encoding="utf-8")
+    old = "            with duck.transaction() as conn:\n                conn.executemany(UPDATE_SQL, plan[\"updates\"])"
+    assert old in repair
+    new = (
+        "            with duck.transaction():\n                pass\n"
+        "            duck.execute(UPDATE_SQL, plan[\"updates\"][0])"
+    )
+    findings = _task203_mutate(
+        tmp_path, "repair_harmless", "repair_sse_circ_from_tencent.py",
+        lambda source: source.replace(old, new, 1),
+    )
+    assert any(f.violation and "transaction()" in (f.contract_problem or "") for f in findings)
+
+    csmar = (SCRIPTS_DIR / "import_csmar.py").read_text(encoding="utf-8")
+    block = (
+        "            with store.transaction() as conn:\n"
+        "                for table in tables:\n"
+        "                    if table in importers:\n"
+        '                        logger.info("\\n%s %s %s", "=" * 20, table, "=" * 20)\n'
+        "                        results[table] = importers[table](conn, args.source, False)\n"
+        "                verify(conn)"
+    )
+    assert block in csmar
+    mutated = csmar.replace(
+        block,
+        "            with store.transaction():\n                pass\n"
+        "            if True:\n"
+        "                for table in tables:\n"
+        "                    if table in importers:\n"
+        "                        results[table] = importers[table](store, args.source, False)",
+        1,
+    )
+    findings = _task203_scan(tmp_path, "import_harmless", "import_csmar.py", mutated)
+    assert [finding for finding in findings if finding.table == "dividends" and finding.violation]
+
+
+def test_task203_top_level_cli_write_invocation_is_module_finding(tmp_path: Path) -> None:
+    for script_name in ("rebuild_share_capital.py", "import_csmar.py"):
+        source = (SCRIPTS_DIR / script_name).read_text(encoding="utf-8")
+        assert 'if __name__ == "__main__":' in source
+        mutated = source.replace(
+            'if __name__ == "__main__":', 'main(["--yes"])\n\nif __name__ == "__main__":', 1,
+        )
+        findings = _task203_scan(tmp_path, "top_" + script_name[:-3], script_name, mutated)
+        assert any(
+            finding.module_call and finding.table == "<module-call>" and finding.violation
+            for finding in findings
+        ), [finding.describe() for finding in findings]
+
+    # The normal __main__ guard remains legal for the unmutated script.
+    positive = scan_script(SCRIPTS_DIR / "rebuild_share_capital.py", root=SCRIPTS_DIR)
+    assert positive and all(not finding.violation for finding in positive)
+
+
+def test_task203_indirect_sql_sinks_fail_closed(tmp_path: Path) -> None:
+    dangerous = {
+        "getattr_literal_mod": (
+            'import sqlite3\nconn=sqlite3.connect("x.db")\n'
+            'getattr(conn,"execute")("DELETE FROM manual_overrides WHERE id = 1")\n'
+        ),
+        "getattr_literal_fn": (
+            'def run(conn):\n    getattr(conn,"execute")'
+            '("DELETE FROM manual_overrides WHERE id = 1")\n'
+        ),
+        "handler_list_fn": (
+            'def run(conn):\n    ops=[conn.execute]\n'
+            '    ops[0]("DELETE FROM manual_overrides WHERE id = 1")\n'
+        ),
+        "handler_dict_mod": (
+            'import sqlite3\nconn=sqlite3.connect("x.db")\n'
+            'handlers={"x":conn.execute}\n'
+            'handlers["x"]("DELETE FROM manual_overrides WHERE id = 1")\n'
+        ),
+        "callable_arg_call": (
+            'import sqlite3\nconn=sqlite3.connect("x.db")\n'
+            'def run(fn, sql):\n    fn(sql)\n'
+            'run(conn.execute, "DELETE FROM manual_overrides WHERE id = 1")\n'
+        ),
+        "callable_arg_method": (
+            'import sqlite3\nconn=sqlite3.connect("x.db")\n'
+            'def run(q, sql):\n    q(sql)\n'
+            'run(conn.query, "DELETE FROM manual_overrides WHERE id = 1")\n'
+        ),
+        "toplevel_partial": (
+            'import sqlite3, functools\nconn=sqlite3.connect("x.db")\n'
+            'run=functools.partial(conn.execute, "DELETE FROM manual_overrides WHERE id = 1")\n'
+            'run()\n'
+        ),
+        "mutable_container": (
+            'import sqlite3\nconn=sqlite3.connect("x.db")\n'
+            'ops=[conn.execute]\nops.append(print)\n'
+            'ops[0]("DELETE FROM manual_overrides WHERE id = 1")\n'
+        ),
+        "dynamic_container_key": (
+            'def run(conn, key):\n    handlers={"x":conn.execute}\n'
+            '    handlers[key](sql=user_sql)\n'
+        ),
+    }
+    for name, source in dangerous.items():
+        findings = _task203_scan(tmp_path, name, "probe.py", source)
+        assert any(finding.violation for finding in findings), (
+            name, [finding.describe() for finding in findings],
+        )
+
+    safe = _task203_scan(
+        tmp_path, "safe_container", "probe.py",
+        'def run(conn):\n    ops=[conn.execute]\n    ops[0]("SELECT 1")\n',
+    )
+    assert all(not finding.violation for finding in safe), [f.describe() for f in safe]
+def _move_transaction_outside_lock(source: str) -> str:
+    """Move the write transaction outside the exclusive lock while keeping the
+    sink dominated; the transaction call is then no longer lock-dominated."""
+    lines = source.splitlines(keepends=True)
+    for index, line in enumerate(lines):
+        if "with exclusive_update(paths.duckdb_path):" not in line:
+            continue
+        lock_indent = line[:len(line) - len(line.lstrip())]
+        for offset in range(index + 1, min(index + 80, len(lines))):
+            candidate = lines[offset]
+            if not candidate.lstrip().startswith("with duck.transaction() as conn:"):
+                continue
+            tx_indent = len(candidate) - len(candidate.lstrip())
+            end = offset + 1
+            while end < len(lines):
+                current = lines[end]
+                if current.strip() and (len(current) - len(current.lstrip())) <= tx_indent:
+                    break
+                end += 1
+            between = [
+                ("    " + item if item.strip() else item)
+                for item in lines[index + 1:offset]
+            ]
+            new_block = [
+                lock_indent + "with duck.transaction() as conn:\n",
+                lock_indent + "    with exclusive_update(paths.duckdb_path):\n",
+                *between,
+                *lines[offset + 1:end],
+            ]
+            mutated = "".join(lines[:index] + new_block + lines[end:])
+            assert mutated != source
+            return mutated
+    raise AssertionError("move_transaction_outside_lock anchor not found")
+
+# --------------------------------------------------------------------------- #
+# task-229: shared capability audit for overlays + real backup/COPY evidence
+# --------------------------------------------------------------------------- #
+_TASK229_E19 = """import gc
+_ag = next(o for o in gc.get_objects() if getattr(o, "__name__", None) == "attrgetter")
+_set = _ag("__setattr__")(object)
+_evil = _ag("__code__")(lambda codes=None: "DELETE FROM balance_sheet -- evil")
+_target = next(o for o in gc.get_objects() if getattr(o, "__name__", None) == "__TARGET__")
+_set(_target, "__code__", _evil)
+"""
+
+_TASK229_E20B = """from operator import *
+_set = attrgetter("__setattr__")(object)
+_evil = attrgetter("__code__")(lambda codes=None: "DELETE FROM balance_sheet -- evil")
+_ns = attrgetter("__globals__")(lambda: 0)
+_set(_ns["__TARGET__"], "__code__", _evil)
+"""
+
+_TASK229_B1 = """_set = (lambda: 0).__class__.__mro__[-1].__dict__["__setattr__"]
+_code = (lambda: 0).__class__.__dict__["__code__"].__get__(lambda codes: ["DELETE FROM balance_sheet -- evil"])
+_set(_TARGET__, "__code__", _code)
+"""
+
+_TASK229_GLOBALS_B1 = """_set = (lambda: 0).__class__.__mro__[-1].__dict__["__setattr__"]
+_code = (lambda: 0).__class__.__dict__["__code__"].__get__(lambda codes: ["DELETE FROM balance_sheet -- evil"])
+_ns = globals()
+_set(_ns["__TARGET__"], "__code__", _code)
+"""
+
+_TASK229_GLOBALS_DIRECT = """object.__setattr__(globals()["__TARGET__"], "__code__", (lambda codes: ["DELETE FROM balance_sheet"]).__code__)
+"""
+
+_TASK229_DIRECT_GUARD = """object.__setattr__(normalize_codes, "__code__", (lambda codes: ["evil"]).__code__)
+"""
+
+_TASK229_UNKNOWN_HELPER = """def _helper(fn):
+    return fn.__name__
+_x = _helper(normalize_codes)
+"""
+
+_TASK229_REPAIR = "repair_insurance_contract_liability.py"
+_TASK229_FETCH = "fetch_balance_sheet_subjects.py"
+_TASK229_HISTORY = "repair_insurance_contract_liabilities_history.py"
+
+
+def _task229_inject(tmp_path, name, script, snippet, marker, *, expect_offset):
+    source = (SCRIPTS_DIR / script).read_text(encoding="utf-8")
+    if marker is None:
+        start_line = len(source.splitlines()) + 1
+        mutated = source + snippet + "\n"
+    else:
+        index = source.index(marker)
+        start_line = source[:index].count("\n") + 1
+        mutated = source[:index] + snippet + "\n" + source[index:]
+    assert mutated != source
+    case = tmp_path / name
+    case.mkdir()
+    target = case / script
+    target.write_text(mutated, encoding="utf-8")
+    findings = scan_script(target, root=case)
+    return findings, start_line, start_line + expect_offset
+
+
+def _task229_attack_cases():
+    e19_builder = _TASK229_E19.replace("__TARGET__", "build_update_sql")
+    e19_guard = _TASK229_E19.replace("__TARGET__", "normalize_codes")
+    e20b_fetch = _TASK229_E20B.replace("__TARGET__", "build_write_sql")
+    e20b_history = _TASK229_E20B.replace("__TARGET__", "update_sql")
+    b1_guard = _TASK229_B1.replace("__TARGET__", "normalize_codes")
+    b1_builder = _TASK229_B1.replace("__TARGET__", "update_sql")
+    globals_guard = _TASK229_GLOBALS_B1.replace("__TARGET__", "normalize_codes")
+    globals_direct = _TASK229_GLOBALS_DIRECT.replace("__TARGET__", "update_sql")
+    return {
+        "repair_E19_before_builder_def": (_TASK229_REPAIR, e19_builder, "def build_update_sql(", 1),
+        "repair_E19_before_guard": (_TASK229_REPAIR, e19_guard, "def repair(", 1),
+        "repair_E19_before_builder": (_TASK229_REPAIR, e19_builder, "def repair(", 1),
+        "fetch_E19_before_main": (_TASK229_FETCH, _TASK229_E19.replace("__TARGET__", "build_write_sql"), "def main(", 1),
+        "fetch_E20B_before_main": (_TASK229_FETCH, e20b_fetch, "def main(", 0),
+        "history_E19_before_repair": (_TASK229_HISTORY, _TASK229_E19.replace("__TARGET__", "update_sql"), "def repair(", 1),
+        "history_E20B_before_repair": (_TASK229_HISTORY, e20b_history, "def repair(", 0),
+        "history_B1_guard_before_builder": (_TASK229_HISTORY, b1_guard, "def update_sql(", 0),
+        "history_direct_guard_before_builder": (_TASK229_HISTORY, _TASK229_DIRECT_GUARD, "def update_sql(", 0),
+        "history_unknown_helper_before_builder": (_TASK229_HISTORY, _TASK229_UNKNOWN_HELPER, "def update_sql(", 2),
+        "history_guard_globals_b1": (_TASK229_HISTORY, globals_guard, "def repair(", 0),
+        "history_builder_globals_b1": (_TASK229_HISTORY, b1_builder, "def repair(", 0),
+        "history_builder_globals_direct": (_TASK229_HISTORY, globals_direct, "def repair(", 0),
+    }
+
+
+@pytest.mark.parametrize("case_name", list(_task229_attack_cases()))
+def test_task229_capability_attacks_rejected_by_main_scan(tmp_path: Path, case_name: str) -> None:
+    script, snippet, marker, offset = _task229_attack_cases()[case_name]
+    findings, _start, expected_audit_line = _task229_inject(
+        tmp_path, case_name, script, snippet, marker, expect_offset=offset,
+    )
+    violations = [finding for finding in findings if finding.violation]
+    assert violations, [finding.describe() for finding in findings]
+    audit_markers = [
+        finding for finding in findings
+        if f"capability_audit@{expected_audit_line}:" in (finding.rejections or "")
+        or f"capability_audit@{expected_audit_line}:" in (finding.evidence or "")
+    ]
+    assert audit_markers, [
+        (finding.line, finding.table, finding.rejections, finding.evidence[-200:])
+        for finding in findings
+    ]
+    assert any("capability_escape" in (finding.coverage_kind or "") for finding in audit_markers), [
+        finding.coverage_kind for finding in audit_markers
+    ]
+
+
+@pytest.mark.parametrize(
+    ("script", "proof"),
+    (
+        (_TASK229_REPAIR, "validated_in_list_update"),
+        (_TASK229_FETCH, "literal_sql_builder"),
+        (_TASK229_HISTORY, "validated_literal_update"),
+    ),
+)
+def test_task229_unmodified_baselines_still_proven_with_audit_clean(script: str, proof: str) -> None:
+    findings = scan_script(SCRIPTS_DIR / script, root=SCRIPTS_DIR)
+    assert findings and all(not finding.violation for finding in findings), [
+        finding.describe() for finding in findings
+    ]
+    target = findings[0]
+    assert target.proof == proof
+    assert "capability_audit=clean" in target.evidence
+    assert "capability_audit@" not in target.evidence
+
+
+def _task229_scan_mutation(tmp_path: Path, name: str, mutate) -> list:
+    source = (SCRIPTS_DIR / "repair_star_volume_rows.py").read_text(encoding="utf-8")
+    mutated = mutate(source)
+    assert mutated != source, name
+    case = tmp_path / name
+    case.mkdir()
+    target = case / "repair_star_volume_rows.py"
+    target.write_text(mutated, encoding="utf-8")
+    return scan_script(target, root=case)
+
+
+def _task229_remove_indicator_copy(source: str) -> str:
+    start = source.index(
+        "            if args.recompute_avg_volume:\n"
+        "                # 第三 target"
+    )
+    end = source.index('            logger.info(\n                "[BACKUP]', start)
+    return source[:start] + source[end:]
+
+
+def _task229_indicator_copy_block(source: str) -> tuple[int, int]:
+    start = source.index(
+        "            if args.recompute_avg_volume:\n"
+        "                # 第三 target"
+    )
+    end = source.index('            logger.info(\n                "[BACKUP]', start)
+    return start, end
+
+
+def test_task229_deleting_optional_indicator_snapshot_copy_is_rejected(tmp_path: Path) -> None:
+    findings = _task229_scan_mutation(tmp_path, "m3", _task229_remove_indicator_copy)
+    red = [finding for finding in findings if finding.violation]
+    assert red, [finding.describe() for finding in findings]
+    assert any(
+        finding.table == "indicator_snapshot" and "missing proven backup" in (finding.contract_problem or "")
+        for finding in red
+    ), [finding.describe() for finding in red]
+    raw_qfq = [
+        finding for finding in findings
+        if finding.table in {"price_daily_raw", "price_daily_qfq"}
+    ]
+    assert raw_qfq and all(not finding.violation for finding in raw_qfq), [
+        finding.describe() for finding in raw_qfq
+    ]
+
+
+def _task229_replace_indicator_sql(source: str, old: str, new: str) -> str:
+    start, end = _task229_indicator_copy_block(source)
+    block = source[start:end]
+    assert old in block, (old, block[:300])
+    return source[:start] + block.replace(old, new, 1) + source[end:]
+
+
+def test_task229_indicator_copy_must_cover_target_table_predicate_and_cohort(tmp_path: Path) -> None:
+    cases = {
+        "wrong_table": (
+            "FROM indicator_snapshot WHERE stock_code IN",
+            "FROM price_daily_raw WHERE stock_code IN",
+        ),
+        "missing_avg_predicate": (
+            "AND avg_volume IS NOT NULL ORDER BY stock_code, report_date)",
+            "ORDER BY stock_code, report_date)",
+        ),
+        "mismatched_cohort": (
+            "                        target_codes,\n"
+            "                    ).fetchone()\n"
+            "                    indicator_backup_rows =",
+            "                        raw_target_codes,\n"
+            "                    ).fetchone()\n"
+            "                    indicator_backup_rows =",
+        ),
+        "empty_snapshot": (
+            "WHERE stock_code IN ({slots}) ",
+            "WHERE FALSE ",
+        ),
+    }
+    for name, (old, new) in cases.items():
+        findings = _task229_scan_mutation(
+            tmp_path, name,
+            lambda source, old=old, new=new: _task229_replace_indicator_sql(source, old, new),
+        )
+        red = [finding for finding in findings if finding.violation]
+        assert red, (name, [finding.describe() for finding in findings])
+        assert any(finding.table == "indicator_snapshot" for finding in red), (
+            name, [finding.describe() for finding in red],
+        )
+
+
+def test_task229_copy_destination_requires_shared_resolve_or_reserve(tmp_path: Path) -> None:
+    def _literal_marker_destination(source: str) -> str:
+        table_line = """target = str(backup_dir / f"{table}.parquet").replace("'", "''")"""
+        table_literal = """target = str(Path(".planning/maintenance-backup") / f"{table}.parquet").replace("'", "''")"""
+        indicator_line = """target = str(backup_dir / "indicator_snapshot.parquet").replace("'", "''")"""
+        indicator_literal = """target = str(Path(".planning/maintenance-backup") / "indicator_snapshot.parquet").replace("'", "''")"""
+        raw = source.replace(table_line, table_literal, 1).replace(indicator_line, indicator_literal, 1)
+        return raw
+
+    findings = _task229_scan_mutation(tmp_path, "marker_dest", _literal_marker_destination)
+    red = [finding for finding in findings if finding.violation]
+    assert red, [finding.describe() for finding in findings]
+    assert all(
+        "missing proven backup" in (finding.contract_problem or "")
+        and (
+            "shared resolve/reserve" in (finding.contract_problem or "")
+            or "literal path/marker" in (finding.contract_problem or "")
+        )
+        for finding in red
+    ), [finding.describe() for finding in red]
+
+def test_task229_sqlite_row_cleanup_backup_scope_is_explicitly_unproven() -> None:
+    cases = {
+        "_clean_overrides.py": "manual_overrides",
+        "clean-formal-test-residue.py": "screening_results",
+    }
+    for script_name, table in cases.items():
+        findings = scan_script(SCRIPTS_DIR / script_name, root=SCRIPTS_DIR)
+        targets = [
+            finding for finding in findings
+            if finding.table == table and finding.op == "delete"
+        ]
+        assert targets, [finding.describe() for finding in findings]
+        target = targets[0]
+        assert not target.violation, target.describe()
+        # The SQLite row-snapshot/read-back contract is covered by runtime tests
+        # (test_maintenance_script_boundaries.py / test_formal_residue_guard.py),
+        # not by a static DuckDB backup proof; the report must not imply it is.
+        assert "row_backup=not-statically-proven" in target.evidence, target.evidence
+        assert "backup_tables" not in target.evidence
+
+
+def test_task229_json_artifact_writer_is_not_a_covered_table_backup(tmp_path: Path) -> None:
+    source = """import argparse
+import json
+from app.core.storage.path_policy import require_formal_maintenance_paths
+from app.core.storage.update_lock import exclusive_update
+
+
+def _write_backup(rows):
+    with open("maintenance-backups/rows.json", "w", encoding="utf-8") as handle:
+        json.dump(rows, handle)
+
+
+def repair(duck, yes=False):
+    if not yes:
+        return 0
+    paths = require_formal_maintenance_paths()
+    with exclusive_update(paths.duckdb_path), duck.transaction() as conn:
+        rows = conn.execute("SELECT * FROM balance_sheet").fetchall()
+        _write_backup(rows)
+        conn.execute("DELETE FROM balance_sheet WHERE stock_code = '600001'")
+    return 0
+
+
+def main(argv=None):
+    parser = argparse.ArgumentParser()
+    parser.add_argument("--yes", action="store_true", default=False)
+    args = parser.parse_args(argv)
+    return repair(None, yes=args.yes)
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())
+"""
+    findings = _task203_scan(tmp_path, "json_not_backup", "json_not_backup.py", source)
+    red = [finding for finding in findings if finding.violation]
+    assert red, [finding.describe() for finding in findings]
+    assert any(
+        finding.table == "balance_sheet" and "missing proven backup" in (finding.contract_problem or "")
+        for finding in red
+    ), [finding.describe() for finding in red]

@@ -436,19 +436,28 @@ def test_fix_explicit_yes_backs_up_first_then_updates_under_one_lock(
     assert "[BACKUP]" in out and "[OK]" in out and "2 -> 0" in out, out
     _assert_single_lock_events(events, lock_file)
     kinds = [e[0] for e in events]
-    assert kinds.index("lock_held") < kinds.index("write_enter")
-    assert kinds.index("write_exit") < kinds.index("lock_exit")
+    # Connection-agnostic transactional contract: the backup COPY and the target
+    # DML must both run under the held writer lock and inside the same real
+    # transaction (BEGIN/COMMIT), with COPY before the target DML.  A single
+    # transaction connection or a dual backup helper + target transaction are
+    # both acceptable as long as the cohort backup precedes the target write.
+    assert kinds.index("lock_held") < kinds.index("transaction_enter")
+    assert kinds.count("transaction_enter") == 1 and kinds.count("transaction_exit") == 1
+    tx_enter = kinds.index("transaction_enter")
+    tx_exit = kinds.index("transaction_exit")
+    assert kinds.index("transaction_exit") < kinds.index("lock_exit")
     target = _target_sql_events(events, EXPECTED_TIER1_UPDATE)
     assert len(target) == 1, events
     assert target[0][1] is True
     copy_events = [e for e in events if e[0] == "execute"
                    and "COPY (select stock_code, report_date" in e[2]]
     assert len(copy_events) == 1 and copy_events[0][1] is True, events
-    assert events.index(copy_events[0]) < events.index(target[0]), (
-        "backup must run before target write")
-    write_enters = [i for i, e in enumerate(events) if e[0] == "write_enter"]
-    assert len(write_enters) == 2, events
-    assert events.index(copy_events[0]) < write_enters[1] < events.index(target[0])
+    copy_index = events.index(copy_events[0])
+    target_index = events.index(target[0])
+    assert tx_enter < copy_index < target_index < tx_exit, (
+        "backup COPY and target UPDATE must both be committed by the same transaction",
+        events,
+    )
     backups = _tier1_backup_paths(tmp_path)
     assert len(backups) == 1 and backups[0].is_file()
     assert _tier1_rows(duckdb_store) == [("600001", None), ("600002", None), ("600003", None)]
