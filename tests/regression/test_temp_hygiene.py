@@ -1624,6 +1624,133 @@ def test_scoped_child_swap_between_validations_preserves_foreign_bytes(
     assert "cleanup_failed" in str(excinfo.value)
 
 
+# ─── 8. 2026-12-16 task-268：scan 清单不可得必须 fail-closed（不得以 revalidation 清单为基线）──
+
+
+@pytest.mark.parametrize("mode", ["scandir_perm", "lstat_enoent"])
+def test_prune_scan_manifest_failure_with_revalidation_swap_fails_closed(
+    tmp_path: Path, monkeypatch, mode: str,
+) -> None:
+    """F1a fail-open 反例：扫描清单失败 + revalidation 窗口换入 victim → 拒绝删除、字节保留。"""
+    victim = tmp_path / "victim"
+    victim.mkdir()
+    (victim / "keep.txt").write_bytes(b"victim-keep-bytes")
+    candidate = tmp_path / "vd-scoped-failopen"
+    candidate.mkdir()
+    (candidate / hygiene.OWNER_MARKER).write_text("owner=test\n", encoding="utf-8")
+    (candidate / "sub").mkdir()
+    (candidate / "sub" / "inner.txt").write_bytes(b"inner-bytes")
+    (candidate / "payload.bin").write_bytes(b"p" * 64)
+    (candidate / "transient.bin").write_bytes(b"transient")
+    _age_tree(candidate)
+    moved = tmp_path / "moved-original-sub"
+    real_scandir, real_lstat, real_replace = os.scandir, os.lstat, os.replace
+    state = {"perm": False, "transient": False, "scandir_cand": 0, "swapped": False}
+
+    def swap_now() -> None:
+        state["swapped"] = True
+        real_replace(candidate / "sub", moved)
+        real_replace(victim, candidate / "sub")
+
+    def scandir_hook(path="."):  # noqa: ANN001, ANN202
+        target = Path(os.fspath(path))
+        if target == candidate / "sub" and mode == "scandir_perm" and not state["perm"]:
+            state["perm"] = True
+            raise PermissionError("injected transient unreadable subdir during scan")
+        if target == candidate:
+            state["scandir_cand"] += 1
+            if state["scandir_cand"] == 3 and not state["swapped"]:
+                swap_now()
+        return real_scandir(path)
+
+    def lstat_hook(path, *args, **kwargs):  # noqa: ANN001, ANN002, ANN003, ANN202
+        target = Path(os.fspath(path))
+        if (
+            target == candidate / "transient.bin"
+            and mode == "lstat_enoent"
+            and not state["transient"]
+        ):
+            state["transient"] = True
+            os.unlink(target)
+            raise FileNotFoundError(2, "injected vanished child during scan", str(target))
+        return real_lstat(path, *args, **kwargs)
+
+    monkeypatch.setattr(os, "scandir", scandir_hook)
+    monkeypatch.setattr(os, "lstat", lstat_hook)
+    with pytest.raises(hygiene.CleanupFailedError) as excinfo:
+        hygiene.prune(tmp_path, older_than_minutes=60, dry_run=False, active_grace_seconds=0.0)
+    assert state["swapped"], "revalidation 窗口交换未触发：测试前提不成立"
+    assert excinfo.value.removed == [], "扫描清单不可得时绝不能报告已删除"
+    assert candidate.exists(), "失败后候选必须保留"
+    assert (candidate / "sub" / "keep.txt").read_bytes() == b"victim-keep-bytes", (
+        "victim 字节必须保留在回滚/候选位置"
+    )
+    assert (moved / "inner.txt").read_bytes() == b"inner-bytes"
+    assert "manifest_unavailable" in excinfo.value.failures[0].reason
+
+
+def test_prune_manual_candidate_without_manifest_only_allowed_in_dry_run(
+    tmp_path: Path, monkeypatch,
+) -> None:
+    """手册 Candidate(manifest=None)：dry-run 只读盘点可保留；--execute 必须拒绝且不删。"""
+    candidate = _make_owned_dir(tmp_path, "vd-scoped-manual-none")
+    payload_bytes = (candidate / "payload.bin").read_bytes()
+    crafted = hygiene.Candidate(
+        path=candidate, size_bytes=1, age_seconds=10**6, reason="owned"
+    )
+    assert crafted.manifest is None
+    monkeypatch.setattr(hygiene, "scan", lambda *args, **kwargs: [crafted])
+
+    dry = hygiene.prune(
+        tmp_path, older_than_minutes=0.0, dry_run=True, active_grace_seconds=0.0
+    )
+    assert [c.path.name for c in dry] == ["vd-scoped-manual-none"]
+    assert candidate.exists(), "dry-run 只报不删"
+
+    with pytest.raises(hygiene.CleanupFailedError) as excinfo:
+        hygiene.prune(tmp_path, older_than_minutes=0.0, dry_run=False, active_grace_seconds=0.0)
+    assert excinfo.value.removed == []
+    assert candidate.exists(), "手工 Candidate(manifest=None) 不得在 execute 路径被删除"
+    assert (candidate / "payload.bin").read_bytes() == payload_bytes
+    assert "manifest_unavailable" in excinfo.value.failures[0].reason
+
+
+def test_scan_manifest_failure_keeps_dry_run_inventory_but_execute_refuses(
+    tmp_path: Path, monkeypatch,
+) -> None:
+    """扫描清单持续不可得：scan/dry-run 仍可只读盘点；execute 必须 fail-closed 且不删。"""
+    candidate = _make_owned_dir(tmp_path, "vd-scoped-scan-fail")
+    (candidate / "sub").mkdir()
+    (candidate / "sub" / "inner.txt").write_bytes(b"inner-bytes")
+    _age_tree(candidate)
+    payload_bytes = (candidate / "payload.bin").read_bytes()
+    real_scandir = os.scandir
+
+    def scandir_hook(path="."):  # noqa: ANN001, ANN202
+        target = Path(os.fspath(path))
+        if target == candidate / "sub":
+            raise PermissionError("persistent unreadable subdir")
+        return real_scandir(path)
+
+    monkeypatch.setattr(os, "scandir", scandir_hook)
+    scanned = hygiene.scan(tmp_path)
+    assert [c.path.name for c in scanned] == ["vd-scoped-scan-fail"]
+    assert scanned[0].manifest is None, "清单捕获失败必须显式体现为 manifest=None"
+    assert scanned[0].size_bytes >= 0
+
+    dry = hygiene.prune(
+        tmp_path, older_than_minutes=60, dry_run=True, active_grace_seconds=0.0
+    )
+    assert [c.path.name for c in dry] == ["vd-scoped-scan-fail"], "dry-run 只读盘点可保留"
+    assert candidate.exists() and (candidate / "payload.bin").read_bytes() == payload_bytes
+
+    with pytest.raises(hygiene.CleanupFailedError) as excinfo:
+        hygiene.prune(tmp_path, older_than_minutes=60, dry_run=False, active_grace_seconds=0.0)
+    assert excinfo.value.removed == []
+    assert candidate.exists() and (candidate / "payload.bin").read_bytes() == payload_bytes
+    assert "清单" in excinfo.value.failures[0].reason
+
+
 def test_scoped_swap_after_validation_preserves_foreign_active_and_keep(
     tmp_path: Path, monkeypatch,
 ) -> None:

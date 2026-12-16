@@ -159,7 +159,9 @@ class Candidate:
     dev: int | None = None
     ino: int | None = None
     #: 扫描时捕获的整棵子树身份清单（相对路径/类型/device/inode）。
-    #: 删除前必须与预隔离清单一致；手工构造的 Candidate 可为 None（由 revalidation 捕获）。
+    #: 删除前必须与预隔离清单一致。None 表示扫描清单不可得（或手工构造）：只可用于
+    #: dry-run/只读盘点；prune(dry_run=False)/_assert_deletable_candidate 会 fail-closed
+    #: 拒绝执行删除，绝不接受 revalidation 清单作基线。
     manifest: tuple[_ManifestEntry, ...] | None = None
 
     @property
@@ -595,7 +597,10 @@ def scan(
                 entry, expected_identity=_stat_identity(info)
             )
         except OSError:
-            size_bytes = _tree_size(entry)  # 清单不可得时仍可只读盘点；删除会 fail-closed
+            # 扫描清单不可得：保留候选仅供 dry-run/只读盘点；manifest=None 会令
+            # prune(dry_run=False)/_assert_deletable_candidate 拒绝删除（fail-closed），
+            # 绝不以 revalidation 清单作删除基线。
+            size_bytes = _tree_size(entry)
         found.append(
             Candidate(
                 path=entry,
@@ -678,6 +683,8 @@ def expected_removal(
     `prune`/`scoped_pytest` 在最后一次归属/形状校验与 `_force_rmtree(path)` 之间仍存在
     调用间隙；把已验证的身份放进 ContextVar，`_force_rmtree` 入口和隔离重命名前都
     必须复核 device/inode 与父目录身份，防止间隙里被换成 junction/foreign 目录。
+    `manifest` 必须是调用方预隔离基线（scan/两次校验捕获）；传 None 会被 `_force_rmtree`
+    拒绝（不允许用入口/revalidation 清单替代调用方基线）。
     """
     token = _DELETION_EXPECTATION.set(
         _DeletionExpectation(
@@ -966,13 +973,16 @@ def _windows_delete_verified_file(
 ) -> None:
     """Delete ONE verified regular file through its handle (no path re-open for chmod/unlink).
 
-    只在首次 `os.unlink` 失败（典型：0444 只读文件）后使用。先以
+    `_unlink_file` 在 Windows 对 quarantine 常规文件**始终**走本函数（不再先按路径
+    `os.unlink`/`os.chmod`）。先以
     `FILE_FLAG_OPEN_REPARSE_POINT | FILE_FLAG_BACKUP_SEMANTICS` 打开并把
     `GetFileInformationByHandle` 的 (volume serial, file index) 与预期身份比对；不匹配
-    立即关闭、绝不 chmod/删除。匹配时才用 `SetFileInformationByHandle` 清只读位
-    （`FileBasicInfo`）并标记删除（`FileDispositionInfo`）。句柄引用的是打开时的 inode，
-    路径被换到 victim/hardlink/junction 时无法把 chmod 或删除重定向到别的对象；
-    只读且多硬链接的共享 inode 直接拒绝（避免改到其他链接/victim 的属性）。
+    立即关闭、绝不改属性/删除。匹配后首选 `FileDispositionInfoEx`（class 21，flags
+    `DELETE | IGNORE_READONLY_ATTRIBUTE`）：直接删除句柄指向的 inode，**不改任何属性**
+    （只读文件/只读 hardlink 的共享 inode 属性均保持不变）。仅当系统不支持 EX 时才回退
+    `FileBasicInfo` + `FileDispositionInfo`；该回退中只读多硬链接 fail-closed（避免改共享
+    inode 属性）。句柄引用打开时的 inode，路径被换到 victim/hardlink/junction 时无法把
+    属性修改或删除重定向到别的对象。
     """
     import ctypes
     from ctypes import wintypes
@@ -1315,23 +1325,30 @@ def _force_rmtree(path: Path) -> None:
 
     2026-11-20 实测缺陷：schema 模板是 ``chmod 0444`` 的，``shutil.rmtree`` 直接抛
     ``WinError 5 拒绝访问`` —— 清扫工具于是"看起来跑了、其实一个没删"，
-    而这正是它存在的意义所在（`reports/149`）。所以这里先把只读位改掉再重试。
-    2026-12-16（task-262）：目录不存在按"已删除"返回；路径本身是链接/非目录则拒绝
-    （不跟随到外部目标）；递归中的 junction/symlink 只删链接本身；任何失败都向上抛。
+    而这正是它存在的意义所在（`reports/149`）。Windows 只读文件经句柄级
+    `FileDispositionInfoEx(IGNORE_READONLY_ATTRIBUTE)` 删除，不再按路径 chmod 后重试。
+    2026-12-16（task-262）：路径本身是链接/非目录则拒绝（不跟随到外部目标）；递归中的
+    junction/symlink 只删链接本身；任何失败都向上抛。带 `expected_removal` 绑定时候选
+    在删除前消失会抛 TreeChangedError（不按已删除返回）；无 expectation 的直接调用以
+    入口清单为基线。
     2026-12-16（task-264）：整棵树先做同父隔离（`os.replace` 到同父随机名）并核对
     device/inode/类型；枚举前后复核目录身份，逐项删除前复核身份/类型并拒绝新子项；
     失败时把隔离树回滚回原路径（若仍空缺）并抛出，交换进来的 junction/foreign 目录
     只被移动/回滚，绝不被跟随或删除。
-    2026-12-16（task-267）：新增**预隔离整棵身份清单**（相对路径/类型/device/inode）。
-    prune 在 scan 与 revalidation 各捕获一次并比对；scoped 在两次校验各捕获一次并比对；
-    进入 `_force_rmtree` 先捕获入口清单与调用方清单比对，root 隔离后再捕获整棵清单与
-    预期逐项比对，任何新增/替换（含 foreign 目录/普通文件/hardlink）立即回滚并失败。
-    之后每层目录都按清单子集逐项校验/绑定，而不是“快照时第一次 lstat 到谁就信任谁”。
+    2026-12-16（task-267/268）：预隔离整棵身份清单（相对路径/类型/device/inode）。
+    prune 必须使用 scan 成功的清单作基线：scan 清单不可得（manifest=None）时 prune
+    拒绝执行删除，绝不以 revalidation 清单作基线；revalidation 再捕获一次并与 scan 清单
+    比对；scoped 在两次校验各捕获一次并比对。进入 `_force_rmtree` 先捕获入口清单与调用方
+    清单比对（`expected_removal` 缺清单则拒绝）；root 隔离后再捕获整棵清单与预期逐项
+    比对，任何新增/替换（含 foreign 目录/普通文件/hardlink）立即回滚并失败；之后每层
+    目录都按清单子集逐项校验/绑定，而不是“快照时第一次 lstat 到谁就信任谁”。
     """
     target = Path(path)
     expectation = _DELETION_EXPECTATION.get()
     if expectation is not None and expectation.path != target:
         expectation = None
+    if expectation is not None and expectation.manifest is None:
+        raise TreeChangedError(f"expected_removal 缺少预隔离身份清单，拒绝删除: {target}")
     if not os.path.lexists(target):
         if expectation is not None:
             raise TreeChangedError(f"待删目录在删除前消失/被移走（拒绝按已删除计）: {target}")
@@ -1376,6 +1393,8 @@ def _force_rmtree(path: Path) -> None:
             f"预隔离子项身份清单已变化（校验后被新增/替换），拒绝删除: {target}"
         )
     if expected_manifest is None:
+        # 仅无 expectation 的直接 `_force_rmtree` 调用以入口清单为基线；prune/scoped
+        # 生产路径永远传 scan/校验阶段捕获的清单。
         expected_manifest = entry_manifest
     child_index = _manifest_index(expected_manifest)
     try:
@@ -1427,7 +1446,11 @@ def _assert_deletable_candidate(
     include_tmp: bool,
     root_identity: tuple[int, int] | None = None,
 ) -> tuple[tuple[int, int], tuple[int, int], tuple[_ManifestEntry, ...]]:
-    """删除前重新校验：直系目录/身份/归属/root/整棵子项清单；返回 (身份, root 身份, 清单)。"""
+    """删除前重新校验：直系目录/身份/归属/root/整棵子项清单；返回 (身份, root 身份, scan 清单)。
+
+    `candidate.manifest` 必须非 None（scan 成功捕获的预隔离基线）；缺失时先捕获当前清单
+    以暴露 revalidation 窗口变化，然后 fail-closed 拒绝——绝不把当前清单当基线。
+    """
     path = candidate.path
     if not _is_direct_child(root, path):
         raise UnsafePathError(f"候选路径不是临时根的直接子目录（拒绝逃逸）: {path}")
@@ -1462,11 +1485,16 @@ def _assert_deletable_candidate(
         raise TreeChangedError(
             f"无法捕获预隔离身份清单（子项不可访问/变化），拒绝删除: {path}: {error}"
         ) from error
-    if candidate.manifest is not None and current_manifest != candidate.manifest:
+    if candidate.manifest is None:
+        raise TreeChangedError(
+            f"manifest_unavailable: 缺少 scan 阶段预隔离身份清单（扫描时清单捕获失败或手工"
+            f"构造 Candidate），拒绝执行删除（绝不接受 revalidation 清单作基线）: {path}"
+        )
+    if current_manifest != candidate.manifest:
         raise TreeChangedError(
             f"候选子项身份清单已变化（扫描后新增/替换），拒绝删除: {path}"
         )
-    return identity, root_identity_now, current_manifest
+    return identity, root_identity_now, candidate.manifest
 
 
 def prune(
@@ -1506,6 +1534,19 @@ def prune(
             continue
         path = candidate.path
         if not os.path.lexists(path):
+            if candidate.manifest is None:
+                failures.append(
+                    CleanupFailure(
+                        path,
+                        "manifest_unavailable: 扫描阶段预隔离身份清单不可得（或手工构造 "
+                        "Candidate），拒绝按已删除计",
+                    )
+                )
+                emit(
+                    f"[temp-hygiene] cleanup_failed 拒绝删除 {path.name}: "
+                    "缺少扫描阶段预隔离清单"
+                )
+                continue
             removed.append(candidate)
             emit(f"[temp-hygiene] 候选已不存在，按已删除计：{path.name}")
             continue
