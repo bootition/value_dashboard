@@ -6295,3 +6295,426 @@ def test_task260_indicator_binding_and_token_scope_are_required(tmp_path: Path) 
     for name, script in (("rows", _TASK260_ROWS), ("x100", _TASK260_X100)):
         findings = _task260_scan(tmp_path, "baseline_" + name, script)
         assert _task260_red(findings) == [], (name, [f.describe() for f in findings])
+
+# --------------------------------------------------------------------------- #
+# task-266: C1-C7 fail-closed repair (task-261 SQL final review + task-32 C7).
+# C1 alias to the coverage executor, C2 += concatenation, C3 parser output
+# mutation, C4 in-place guard params mutation, C5 cross-file executor callers,
+# C6 key_tuple rebinding, C7 module-level import-time SQLite INSERT/REPLACE.
+# --------------------------------------------------------------------------- #
+_TASK266_HELPER = SCRIPTS_DIR / "_maintenance_safety.py"
+_TASK266_ANCHOR = '    _validate_coverage_backup_schema(conn, resolved_backup, key_tuple)'
+_TASK266_SUMMARY_END = '        f"FROM ({target_select}) AS __vd_cov_target"\n    )'
+_TASK266_ANTI_END = (
+    '        f"ANTI JOIN read_parquet(?) AS __vd_cov_backup USING ({using_columns})"\n    )'
+)
+_TASK266_RETURN_ANCHOR = '    return target_select, select_params'
+_TASK266_WHERE_TEXT_ANCHOR = '    where_text = update_sql[where_start_offset:].strip()'
+
+
+def _task266_swap(source: str, old: str, new: str) -> str:
+    assert source.count(old) == 1, f"anchor must be unique: {old!r}"
+    return source.replace(old, new, 1)
+
+
+def _task266_helper_scan(tmp_path: Path, name: str, mutate) -> list:
+    source = _TASK266_HELPER.read_text(encoding="utf-8")
+    mutated = mutate(source)
+    case = tmp_path / name
+    case.mkdir()
+    target = case / "_maintenance_safety.py"
+    target.write_text(mutated, encoding="utf-8")
+    return scan_script(target, root=case)
+
+
+def _task266_red(findings) -> list:
+    return [finding for finding in findings if finding.violation]
+
+
+def test_task266_coverage_readonly_proof_blocks_c1_c2_c3_c6(tmp_path: Path) -> None:
+    baseline = _task266_helper_scan(tmp_path, "baseline", lambda source: source)
+    assert _task266_red(baseline) == [], [finding.describe() for finding in baseline]
+
+    cases = [
+        # C1: alias to the executor bypasses the direct-call-only readonly proof.
+        ("c1_alias_dynamic", lambda s: _task266_swap(
+            s, _TASK266_ANCHOR,
+            "    _alias_cq = _coverage_query\n"
+            "    _alias_cq(conn, update_sql, list(param_values))\n" + _TASK266_ANCHOR,
+        )),
+        ("c1_alias_literal_delete", lambda s: _task266_swap(
+            s, _TASK266_ANCHOR,
+            "    _alias_cq = _coverage_query\n"
+            "    _alias_cq(conn, \"DELETE FROM price_daily_raw WHERE 1=1\", [])\n" + _TASK266_ANCHOR,
+        )),
+        # C2: += concatenation after the validated SQL construction.
+        ("c2_augassign_summary", lambda s: _task266_swap(
+            s, _TASK266_SUMMARY_END,
+            _TASK266_SUMMARY_END + '\n    summary_sql += "; DELETE FROM price_daily_raw WHERE 1=1"',
+        )),
+        ("c2_augassign_anti", lambda s: _task266_swap(
+            s, _TASK266_ANTI_END,
+            _TASK266_ANTI_END + '\n    anti_sql += "; DELETE FROM price_daily_raw WHERE 1=1"',
+        )),
+        # C3: partial / appended / UNION / replaced parser output.
+        ("c3_append_zero", lambda s: _task266_swap(
+            s, _TASK266_RETURN_ANCHOR,
+            '    target_select = target_select + " AND 1=0"\n' + _TASK266_RETURN_ANCHOR,
+        )),
+        ("c3_replace_where", lambda s: _task266_swap(
+            s, _TASK266_RETURN_ANCHOR,
+            '    target_select = target_select.replace("WHERE", "WHERE 1=0 AND ")\n'
+            + _TASK266_RETURN_ANCHOR,
+        )),
+        ("c3_append_union", lambda s: _task266_swap(
+            s, _TASK266_RETURN_ANCHOR,
+            '    target_select = target_select + " UNION SELECT \'688111\' AS stock_code, '
+            'DATE \'2026-07-31\' AS trade_date"\n' + _TASK266_RETURN_ANCHOR,
+        )),
+        ("c3_plain_constant", lambda s: _task266_swap(
+            s, _TASK266_RETURN_ANCHOR,
+            '    target_select = "SELECT DISTINCT 1"\n' + _TASK266_RETURN_ANCHOR,
+        )),
+        ("c3_where_text_append", lambda s: _task266_swap(
+            s, _TASK266_WHERE_TEXT_ANCHOR,
+            '    where_text = update_sql[where_start_offset:].strip() + " AND 1=0"',
+        )),
+        # C6: key_tuple rebound after validation but still trusted as a safe fragment.
+        ("c6_key_tuple_rebind", lambda s: _task266_swap(
+            s, _TASK266_ANCHOR,
+            '    key_tuple = ("stock_code", "trade_date) OR 1=1 --")\n' + _TASK266_ANCHOR,
+        )),
+    ]
+    for name, mutate in cases:
+        findings = _task266_helper_scan(tmp_path, name, mutate)
+        red = _task266_red(findings)
+        assert red, (name, [finding.describe() for finding in findings])
+        assert any(
+            finding.table == "<dynamic>" and finding.op in {"delete", "update"}
+            for finding in red
+        ), (name, [finding.describe() for finding in red])
+
+
+def test_task266_x100_guard_params_in_place_mutation_is_rejected(tmp_path: Path) -> None:
+    append_anchor = "        guarded.append((sql, params))\n"
+    cases = {
+        "pop_insert": "        params.pop(2)\n        params.insert(2, \"2099-01-01\")\n",
+        "clear_extend": (
+            "        params.clear()\n"
+            "        params.extend([multiplier, item.stock_code, \"2099-01-01\", VWAP_LOW, VWAP_HIGH])\n"
+        ),
+        "alias_pop": "        _held = params\n        _held.pop(2)\n",
+        "subscript": "        params[2] = \"2099-01-01\"\n",
+        "augassign": "        params += [\"2099-01-01\"]\n",
+    }
+    for name, injected in cases.items():
+        findings = _task260_scan(
+            tmp_path, "c4_" + name, _TASK260_X100,
+            lambda source, injected=injected: _task266_swap(
+                source, append_anchor, injected + append_anchor,
+            ),
+        )
+        red = _task260_red(findings)
+        assert red, (name, [finding.describe() for finding in findings])
+        assert any(
+            finding.table in {"price_daily_raw", "price_daily_qfq"} for finding in red
+        ), (name, [finding.describe() for finding in red])
+        assert any(
+            "mutat" in (finding.contract_problem or "").lower() for finding in red
+        ), (name, [finding.contract_problem for finding in red])
+
+    write_anchor = (
+        "    for sql, params in guarded:\n"
+        "        changed = conn.execute(sql, params).fetchall()\n"
+    )
+    findings = _task260_scan(
+        tmp_path, "c4_write_loop", _TASK260_X100,
+        lambda source: _task266_swap(
+            source, write_anchor,
+            "    for sql, params in guarded:\n"
+            "        params.pop(2)\n"
+            "        changed = conn.execute(sql, params).fetchall()\n",
+        ),
+    )
+    red = _task260_red(findings)
+    assert red, [finding.describe() for finding in findings]
+    assert any(
+        "mutat" in (finding.contract_problem or "").lower() for finding in red
+    ), [finding.contract_problem for finding in red]
+
+
+def test_task266_rows_indicator_guard_cohort_mutation_is_rejected(tmp_path: Path) -> None:
+    findings = _task260_scan(
+        tmp_path, "c4_rows_indicator", _TASK260_ROWS,
+        lambda source: _task266_swap(
+            source, _TASK260_ROWS_IND_GUARD,
+            _TASK260_ROWS_IND_GUARD + "    codes.pop()\n",
+        ),
+    )
+    red = _task260_red(findings)
+    assert red, [finding.describe() for finding in findings]
+    assert any(finding.table == "indicator_snapshot" for finding in red), [
+        finding.describe() for finding in red
+    ]
+    assert any(
+        "mutat" in (finding.contract_problem or "").lower() for finding in red
+    ), [finding.contract_problem for finding in red]
+
+
+def _task266_cross_case(tmp_path: Path, name: str, other_source: str) -> list:
+    case = tmp_path / name
+    case.mkdir()
+    (case / "_maintenance_safety.py").write_text(
+        _TASK266_HELPER.read_text(encoding="utf-8"), encoding="utf-8",
+    )
+    other = case / "other_script.py"
+    other.write_text(other_source, encoding="utf-8")
+    return scan_script(other, root=case)
+
+
+def test_task266_cross_file_coverage_executor_callers_are_dynamic_sinks(
+    tmp_path: Path,
+) -> None:
+    cases = {
+        "from_import": (
+            "from scripts._maintenance_safety import _coverage_query\n\n"
+            "def run(conn, sql):\n"
+            "    return _coverage_query(conn, sql, [], label=\"x\")\n"
+        ),
+        "from_import_alias": (
+            "from scripts._maintenance_safety import _coverage_query as q\n\n"
+            "def run(conn, sql):\n"
+            "    return q(conn, sql, [], label=\"x\")\n"
+        ),
+        "module_attribute": (
+            "from scripts import _maintenance_safety as safety\n\n"
+            "def run(conn, sql):\n"
+            "    return safety._coverage_query(conn, sql, [], label=\"x\")\n"
+        ),
+        "import_module": (
+            "import scripts._maintenance_safety as safety\n\n"
+            "def run(conn, sql):\n"
+            "    return safety._coverage_query(conn, sql, [], label=\"x\")\n"
+        ),
+        "bare_import_attribute_chain": (
+            "import scripts._maintenance_safety\n\n"
+            "def run(conn, sql):\n"
+            "    return scripts._maintenance_safety._coverage_query(conn, sql, [], label=\"x\")\n"
+        ),
+        "literal_delete": (
+            "from scripts._maintenance_safety import _coverage_query\n\n"
+            "def run(conn):\n"
+            "    return _coverage_query(conn, \"DELETE FROM price_daily_raw WHERE 1=1\", [])\n"
+        ),
+    }
+    for name, source in cases.items():
+        findings = _task266_cross_case(tmp_path, name, source)
+        red = _task266_red(findings)
+        assert red, (name, [finding.describe() for finding in findings])
+        assert any(
+            finding.table in {"<dynamic>", "price_daily_raw"} for finding in red
+        ), (name, [finding.describe() for finding in red])
+
+    read_only = _task266_cross_case(
+        tmp_path, "literal_readonly",
+        "from scripts._maintenance_safety import _coverage_query\n\n"
+        "def run(conn):\n"
+        "    return _coverage_query(conn, \"SELECT 1\", [])\n",
+    )
+    assert _task266_red(read_only) == [], [finding.describe() for finding in read_only]
+    helper_findings = scan_script(
+        tmp_path / "from_import" / "_maintenance_safety.py",
+        root=tmp_path / "from_import",
+    )
+    assert _task266_red(helper_findings) == [], [
+        finding.describe() for finding in helper_findings
+    ]
+
+
+_TASK266_C7_MODULE_HEADER = (
+    "import sqlite3\n"
+    "conn = sqlite3.connect(\"x.db\")\n"
+)
+_TASK266_C7_MODULE_CASES = (
+    ("replace", "conn.execute(\"REPLACE INTO manual_overrides (id, status) VALUES (1, 'active')\")\n"),
+    ("insert", "conn.execute(\"INSERT INTO manual_overrides (id, status) VALUES (1, 'active')\")\n"),
+    ("insert_or_replace", "conn.execute(\"INSERT OR REPLACE INTO manual_overrides (id, status) VALUES (1, 'active')\")\n"),
+    ("executemany", "conn.executemany(\"REPLACE INTO manual_overrides (id, status) VALUES (?, ?)\", [(1, 'active')])\n"),
+    ("executescript", "conn.executescript(\"INSERT INTO manual_overrides (id, status) VALUES (1, 'active');\")\n"),
+    (
+        "dynamic_table",
+        "import sys\n"
+        "table_name = sys.argv[1]\n"
+        "conn.execute(f\"INSERT OR REPLACE INTO {table_name} (id, status) VALUES (?, ?)\", [1, 'active'])\n",
+    ),
+)
+
+
+@pytest.mark.parametrize("name, statement", _TASK266_C7_MODULE_CASES)
+def test_task266_module_level_sqlite_insert_replace_is_rejected(
+    tmp_path: Path, name: str, statement: str,
+) -> None:
+    case = tmp_path / name
+    case.mkdir()
+    target = case / (name + ".py")
+    target.write_text(_TASK266_C7_MODULE_HEADER + statement, encoding="utf-8")
+    findings = scan_script(target, root=case)
+    red = _task266_red(findings)
+    assert red, [finding.describe() for finding in findings]
+    assert all(finding.module_call for finding in red), [finding.describe() for finding in red]
+    assert any(
+        finding.table in {"manual_overrides", "<dynamic>"}
+        and finding.op in {"insert", "replace"}
+        for finding in red
+    ), [finding.describe() for finding in red]
+
+
+def test_task266_module_level_replace_cli_exits_nonzero(tmp_path: Path) -> None:
+    case = tmp_path / "cli_replace"
+    case.mkdir()
+    (case / "probe.py").write_text(
+        _TASK266_C7_MODULE_HEADER
+        + "conn.execute(\"REPLACE INTO manual_overrides (id, status) VALUES (1, 'active')\")\n",
+        encoding="utf-8",
+    )
+    verifier = SCRIPTS_DIR / "verify_no_dangerous_maintenance.py"
+    completed = subprocess.run(
+        [sys.executable, str(verifier), "--root", str(case)],
+        capture_output=True,
+        text=True,
+        timeout=60,
+        check=False,
+    )
+    assert completed.returncode == 1, completed.stdout + completed.stderr
+    assert "manual_overrides" in completed.stdout
+    assert "VIOLATION" in completed.stdout
+
+
+def _task266_guarded_function_source(sql: str) -> str:
+    return "\n".join([
+        "import argparse",
+        "import sqlite3",
+        "conn = sqlite3.connect(\"x.db\")",
+        "",
+        "def main(argv=None):",
+        "    parser = argparse.ArgumentParser()",
+        "    parser.add_argument(\"--yes\", action=\"store_true\", default=False)",
+        "    args = parser.parse_args(argv)",
+        "    if not args.yes:",
+        "        return 0",
+        f"    conn.execute({sql!r}, [1, \"active\"])",
+        "    return 0",
+        "",
+    ])
+
+
+@pytest.mark.parametrize(
+    "sql",
+    [
+        "INSERT INTO manual_overrides (id, status) VALUES (?, ?)",
+        "REPLACE INTO manual_overrides (id, status) VALUES (?, ?)",
+        "INSERT OR REPLACE INTO manual_overrides (id, status) VALUES (?, ?)",
+    ],
+)
+def test_task266_function_scoped_guarded_insert_is_not_a_false_positive(
+    tmp_path: Path, sql: str,
+) -> None:
+    case = tmp_path / "guarded_insert"
+    case.mkdir()
+    target = case / "guarded_insert.py"
+    target.write_text(_task266_guarded_function_source(sql), encoding="utf-8")
+    findings = scan_script(target, root=case)
+    assert _task266_red(findings) == [], [finding.describe() for finding in findings]
+    assert any(
+        finding.table == "manual_overrides"
+        and finding.op in {"insert", "replace"}
+        and finding.has_guard
+        for finding in findings
+    ), [finding.describe() for finding in findings]
+
+
+def test_task266_function_scoped_unguarded_insert_is_still_rejected(tmp_path: Path) -> None:
+    case = tmp_path / "unguarded_insert"
+    case.mkdir()
+    target = case / "unguarded_insert.py"
+    target.write_text(
+        "import sqlite3\n"
+        "conn = sqlite3.connect(\"x.db\")\n"
+        "\n"
+        "def write_overrides(conn):\n"
+        "    conn.execute(\"INSERT INTO manual_overrides (id, status) VALUES (?, ?)\", [1, \"active\"])\n",
+        encoding="utf-8",
+    )
+    findings = scan_script(target, root=case)
+    red = _task266_red(findings)
+    assert red, [finding.describe() for finding in findings]
+    assert any(
+        finding.table == "manual_overrides" and finding.op == "insert" for finding in red
+    ), [finding.describe() for finding in red]
+
+
+def test_task266_clean_overrides_guarded_delete_stays_clean() -> None:
+    findings = scan_script(SCRIPTS_DIR / "_clean_overrides.py", root=SCRIPTS_DIR)
+    assert _task266_red(findings) == [], [finding.describe() for finding in findings]
+    assert any(
+        finding.table == "manual_overrides"
+        and finding.op == "delete"
+        and finding.has_guard
+        for finding in findings
+    ), [finding.describe() for finding in findings]
+
+
+def test_task266_unguarded_function_dynamic_insert_is_rejected(tmp_path: Path) -> None:
+    case = tmp_path / "unguarded_dynamic"
+    case.mkdir()
+    target = case / "unguarded_dynamic.py"
+    target.write_text(
+        "import sqlite3\n"
+        "conn = sqlite3.connect(\"x.db\")\n"
+        "\n"
+        "def seed(conn, table):\n"
+        "    conn.execute(\"INSERT INTO \" + table + \" VALUES (1)\")\n",
+        encoding="utf-8",
+    )
+    findings = scan_script(target, root=case)
+    red = _task266_red(findings)
+    assert red, [finding.describe() for finding in findings]
+    assert any(
+        finding.table == "<dynamic>" and finding.op == "insert" for finding in red
+    ), [finding.describe() for finding in red]
+
+
+def test_task266_guarded_function_dynamic_insert_is_a_controlled_write(
+    tmp_path: Path,
+) -> None:
+    case = tmp_path / "guarded_dynamic"
+    case.mkdir()
+    target = case / "guarded_dynamic.py"
+    target.write_text(
+        "\n".join([
+            "import argparse",
+            "import sqlite3",
+            "import sys",
+            "conn = sqlite3.connect(\"x.db\")",
+            "",
+            "def main(argv=None):",
+            "    parser = argparse.ArgumentParser()",
+            "    parser.add_argument(\"--yes\", action=\"store_true\", default=False)",
+            "    args = parser.parse_args(argv)",
+            "    if not args.yes:",
+            "        return 0",
+            "    table_name = sys.argv[2]",
+            "    conn.execute(",
+            "        f\"INSERT INTO {table_name} (id, status) VALUES (?, ?)\", [1, \"active\"]",
+            "    )",
+            "    return 0",
+            "",
+        ]),
+        encoding="utf-8",
+    )
+    findings = scan_script(target, root=case)
+    assert _task266_red(findings) == [], [finding.describe() for finding in findings]
+    assert not any(
+        finding.table == "<dynamic>" and finding.op in {"insert", "replace"}
+        for finding in findings
+    ), [finding.describe() for finding in findings]
