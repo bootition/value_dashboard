@@ -1,0 +1,2088 @@
+{
+  "generated_at": "2026-12-16T22:39:19.722361+08:00",
+  "generator": ".planning/2026-12-16-backtest-data-audit/audit_db.py",
+  "scope": "Aggregate and LIMIT 10 read-only queries against the production DuckDB and SQLite state; no writes.",
+  "database": "D:\\Mr.Q\\掌控经济\\value-dashboard\\data\\valuedashboard.duckdb",
+  "facts": {
+    "stock_meta.coverage": {
+      "value": {
+        "rows": 6289,
+        "listed": 5583,
+        "not_listed": 706,
+        "listed_unknown": 0,
+        "with_listing_date": 5590,
+        "first_listing_date": "1990-12-19",
+        "last_listing_date": "2026-12-08"
+      },
+      "unit": "aggregate_rows",
+      "query": "SELECT COUNT(*) AS rows, COUNT(*) FILTER (WHERE is_listed) AS listed, COUNT(*) FILTER (WHERE NOT is_listed) AS not_listed, COUNT(*) FILTER (WHERE is_listed IS NULL) AS listed_unknown, COUNT(*) FILTER (WHERE listing_date IS NOT NULL) AS with_listing_date, MIN(listing_date) AS first_listing_date, MAX(listing_date) AS last_listing_date FROM stock_meta",
+      "verified_at": "2026-12-16"
+    },
+    "stock_meta.not_listed_sample": {
+      "value": [
+        {
+          "stock_code": "000003",
+          "name": "PT 金田A",
+          "exchange": "SZSE",
+          "listing_date": null,
+          "is_listed": false,
+          "updated_at": "2026-07-25 14:19:23.107821"
+        },
+        {
+          "stock_code": "000004",
+          "name": "国华网安",
+          "exchange": "SZSE",
+          "listing_date": null,
+          "is_listed": false,
+          "updated_at": "2026-07-25 14:19:23.107821"
+        },
+        {
+          "stock_code": "000005",
+          "name": "ST 星源",
+          "exchange": "SZSE",
+          "listing_date": null,
+          "is_listed": false,
+          "updated_at": "2026-07-25 14:19:23.107821"
+        },
+        {
+          "stock_code": "000013",
+          "name": "*ST 石化A",
+          "exchange": "SZSE",
+          "listing_date": null,
+          "is_listed": false,
+          "updated_at": "2026-07-25 14:19:23.107821"
+        },
+        {
+          "stock_code": "000015",
+          "name": "PT 中浩A",
+          "exchange": "SZSE",
+          "listing_date": null,
+          "is_listed": false,
+          "updated_at": "2026-07-25 14:19:23.107821"
+        },
+        {
+          "stock_code": "000016",
+          "name": "*ST康佳A",
+          "exchange": "SZSE",
+          "listing_date": "1992-03-27",
+          "is_listed": false,
+          "updated_at": "2026-10-20 15:24:30.068817"
+        },
+        {
+          "stock_code": "000018",
+          "name": "*ST 神城",
+          "exchange": "SZSE",
+          "listing_date": null,
+          "is_listed": false,
+          "updated_at": "2026-07-25 14:19:23.107821"
+        },
+        {
+          "stock_code": "000022",
+          "name": "深赤湾A",
+          "exchange": "SZSE",
+          "listing_date": null,
+          "is_listed": false,
+          "updated_at": "2026-07-25 14:19:23.107821"
+        },
+        {
+          "stock_code": "000023",
+          "name": "*ST 深天",
+          "exchange": "SZSE",
+          "listing_date": null,
+          "is_listed": false,
+          "updated_at": "2026-07-25 14:19:23.107821"
+        },
+        {
+          "stock_code": "000024",
+          "name": "招商地产",
+          "exchange": "SZSE",
+          "listing_date": null,
+          "is_listed": false,
+          "updated_at": "2026-07-25 14:19:23.107821"
+        }
+      ],
+      "unit": "aggregate_rows",
+      "query": "SELECT stock_code, name, exchange, listing_date, is_listed, updated_at FROM stock_meta WHERE NOT is_listed ORDER BY stock_code LIMIT 10",
+      "verified_at": "2026-12-16"
+    },
+    "price_daily_raw.coverage": {
+      "value": {
+        "rows": 17673182,
+        "stocks": 5590,
+        "first_date": "1990-12-19",
+        "last_date": "2026-12-11",
+        "null_open": 0,
+        "null_high": 0,
+        "null_low": 0,
+        "null_close": 0,
+        "null_volume": 8547,
+        "null_turnover": 954198,
+        "nonpositive_ohlc": 0
+      },
+      "unit": "aggregate_rows",
+      "query": "SELECT COUNT(*) AS rows, COUNT(DISTINCT stock_code) AS stocks, MIN(trade_date) AS first_date, MAX(trade_date) AS last_date, COUNT(*) FILTER (WHERE open IS NULL) AS null_open, COUNT(*) FILTER (WHERE high IS NULL) AS null_high, COUNT(*) FILTER (WHERE low IS NULL) AS null_low, COUNT(*) FILTER (WHERE close IS NULL) AS null_close, COUNT(*) FILTER (WHERE volume IS NULL) AS null_volume, COUNT(*) FILTER (WHERE turnover IS NULL) AS null_turnover, COUNT(*) FILTER (WHERE open <= 0 OR high <= 0 OR low <= 0 OR close <= 0) AS nonpositive_ohlc FROM price_daily_raw",
+      "verified_at": "2026-12-16"
+    },
+    "price_daily_raw.unmatched_security_codes": {
+      "value": {
+        "raw_stocks": 5590,
+        "missing_from_stock_meta": 0
+      },
+      "unit": "aggregate_rows",
+      "query": "SELECT COUNT(*) AS raw_stocks, COUNT(*) FILTER (WHERE m.stock_code IS NULL) AS missing_from_stock_meta FROM (SELECT DISTINCT stock_code FROM price_daily_raw) AS p LEFT JOIN stock_meta AS m USING (stock_code)",
+      "verified_at": "2026-12-16"
+    },
+    "price_daily_raw.inactive_bounds_sample": {
+      "value": [
+        {
+          "stock_code": "920305",
+          "name": "云创退",
+          "is_listed": false,
+          "first_date": "2021-08-26",
+          "last_date": "2026-07-29",
+          "rows": 1134
+        },
+        {
+          "stock_code": "000016",
+          "name": "*ST康佳A",
+          "is_listed": false,
+          "first_date": "1992-03-27",
+          "last_date": "2026-08-31",
+          "rows": 8389
+        },
+        {
+          "stock_code": "601198",
+          "name": "东兴证券",
+          "is_listed": false,
+          "first_date": "2015-02-26",
+          "last_date": "2026-09-07",
+          "rows": 2806
+        },
+        {
+          "stock_code": "601059",
+          "name": "信达证券",
+          "is_listed": false,
+          "first_date": "2023-02-01",
+          "last_date": "2026-09-07",
+          "rows": 876
+        },
+        {
+          "stock_code": "688496",
+          "name": "*ST清越",
+          "is_listed": true,
+          "first_date": "2022-12-28",
+          "last_date": "2026-09-10",
+          "rows": 898
+        },
+        {
+          "stock_code": "002717",
+          "name": "*ST岭南",
+          "is_listed": true,
+          "first_date": "2014-02-19",
+          "last_date": "2026-10-12",
+          "rows": 3074
+        },
+        {
+          "stock_code": "301139",
+          "name": "元道退",
+          "is_listed": false,
+          "first_date": "2022-07-08",
+          "last_date": "2026-10-27",
+          "rows": 1021
+        },
+        {
+          "stock_code": "688121",
+          "name": "*ST卓然",
+          "is_listed": false,
+          "first_date": "2021-09-06",
+          "last_date": "2026-10-28",
+          "rows": 1243
+        },
+        {
+          "stock_code": "002731",
+          "name": "萃华退",
+          "is_listed": false,
+          "first_date": "2014-11-04",
+          "last_date": "2026-11-12",
+          "rows": 2891
+        },
+        {
+          "stock_code": "603213",
+          "name": "镇洋发展",
+          "is_listed": true,
+          "first_date": "2021-11-11",
+          "last_date": "2026-11-27",
+          "rows": 1224
+        }
+      ],
+      "unit": "aggregate_rows",
+      "query": "WITH bounds AS ( SELECT stock_code, MIN(trade_date) AS first_date, MAX(trade_date) AS last_date, COUNT(*) AS rows FROM price_daily_raw GROUP BY stock_code ) SELECT b.stock_code, m.name, m.is_listed, b.first_date, b.last_date, b.rows FROM bounds b LEFT JOIN stock_meta m USING (stock_code) ORDER BY b.last_date ASC LIMIT 10",
+      "verified_at": "2026-12-16"
+    },
+    "price_daily_qfq.quality": {
+      "value": {
+        "rows": 17648801,
+        "negative_ohlc": 246592,
+        "nonpositive_close": 242301
+      },
+      "unit": "aggregate_rows",
+      "query": "SELECT COUNT(*) AS rows, COUNT(*) FILTER (WHERE open < 0 OR high < 0 OR low < 0 OR close < 0) AS negative_ohlc, COUNT(*) FILTER (WHERE close <= 0) AS nonpositive_close FROM price_daily_qfq",
+      "verified_at": "2026-12-16"
+    },
+    "price_daily_raw.benchmark_presence": {
+      "value": [
+        {
+          "stock_code": "000001",
+          "rows": 8711,
+          "first_date": "1991-04-03",
+          "last_date": "2026-12-11"
+        },
+        {
+          "stock_code": "000905",
+          "rows": 6698,
+          "first_date": "1999-04-29",
+          "last_date": "2026-12-11"
+        }
+      ],
+      "unit": "aggregate_rows",
+      "query": "SELECT stock_code, COUNT(*) AS rows, MIN(trade_date) AS first_date, MAX(trade_date) AS last_date FROM price_daily_raw WHERE stock_code IN ('000300', '399300', '510300', '510500', '000905', '000001') GROUP BY stock_code ORDER BY stock_code",
+      "verified_at": "2026-12-16"
+    },
+    "universe.index_stock_code_identity": {
+      "value": [
+        {
+          "stock_code": "000001",
+          "name": "平安银行",
+          "exchange": "SZSE",
+          "trade_date": "2026-12-11",
+          "open": 12.1,
+          "high": 12.13,
+          "low": 12.0,
+          "close": 12.1,
+          "volume": 175003900.0,
+          "turnover": null
+        },
+        {
+          "stock_code": "000905",
+          "name": "厦门港务",
+          "exchange": "SZSE",
+          "trade_date": "2026-12-11",
+          "open": 8.82,
+          "high": 9.29,
+          "low": 8.69,
+          "close": 9.27,
+          "volume": 48077100.0,
+          "turnover": null
+        }
+      ],
+      "unit": "aggregate_rows",
+      "query": "SELECT r.stock_code, m.name, m.exchange, r.trade_date, r.open, r.high, r.low, r.close, r.volume, r.turnover FROM price_daily_raw r LEFT JOIN stock_meta m USING (stock_code) WHERE r.stock_code IN ('000001', '000905') AND r.trade_date = ( SELECT MAX(p.trade_date) FROM price_daily_raw p WHERE p.stock_code = r.stock_code ) ORDER BY r.stock_code LIMIT 10",
+      "verified_at": "2026-12-16"
+    },
+    "universe.nonlisted_history_overlap": {
+      "value": {
+        "nonlisted_stocks": 706,
+        "with_price": 7,
+        "with_income": 706,
+        "with_both": 7
+      },
+      "unit": "aggregate_rows",
+      "query": "WITH nonlisted AS (SELECT stock_code FROM stock_meta WHERE NOT is_listed), prices AS (SELECT DISTINCT stock_code FROM price_daily_raw), statements AS (SELECT DISTINCT stock_code FROM income_statement) SELECT COUNT(*) AS nonlisted_stocks, COUNT(*) FILTER (WHERE p.stock_code IS NOT NULL) AS with_price, COUNT(*) FILTER (WHERE i.stock_code IS NOT NULL) AS with_income, COUNT(*) FILTER (WHERE p.stock_code IS NOT NULL AND i.stock_code IS NOT NULL) AS with_both FROM nonlisted n LEFT JOIN prices p USING (stock_code) LEFT JOIN statements i USING (stock_code)",
+      "verified_at": "2026-12-16"
+    },
+    "financial_report_dates.by_source": {
+      "value": [
+        {
+          "source": "csmar",
+          "rows": 74509,
+          "stocks": 5820,
+          "first_period": "1990-12-31",
+          "last_period": "2024-12-31",
+          "first_announce": "1990-12-31",
+          "last_announce": "2025-04-30"
+        },
+        {
+          "source": "eastmoney_f10",
+          "rows": 295139,
+          "stocks": 6022,
+          "first_period": "1988-12-31",
+          "last_period": "2026-06-30",
+          "first_announce": "1990-03-21",
+          "last_announce": "2026-09-01"
+        }
+      ],
+      "unit": "aggregate_rows",
+      "query": "SELECT source, COUNT(*) AS rows, COUNT(DISTINCT stock_code) AS stocks, MIN(report_date) AS first_period, MAX(report_date) AS last_period, MIN(announce_date) AS first_announce, MAX(announce_date) AS last_announce FROM financial_report_dates GROUP BY source ORDER BY source",
+      "verified_at": "2026-12-16"
+    },
+    "financial_report_dates.version_shape": {
+      "value": {
+        "rows": 369648,
+        "stock_periods": 369648,
+        "announce_dates": 7165,
+        "announce_before_period": 0
+      },
+      "unit": "aggregate_rows",
+      "query": "SELECT COUNT(*) AS rows, COUNT(DISTINCT (stock_code, report_date)) AS stock_periods, COUNT(DISTINCT announce_date) AS announce_dates, COUNT(*) FILTER (WHERE announce_date < report_date) AS announce_before_period FROM financial_report_dates",
+      "verified_at": "2026-12-16"
+    },
+    "financial_report_dates.ambiguous_dates": {
+      "value": {
+        "stock_periods_with_multiple_dates": 0,
+        "source_rows_in_those_periods": null
+      },
+      "unit": "aggregate_rows",
+      "query": "SELECT COUNT(*) AS stock_periods_with_multiple_dates, SUM(source_rows) AS source_rows_in_those_periods FROM ( SELECT stock_code, report_date, COUNT(*) AS source_rows FROM financial_report_dates GROUP BY stock_code, report_date HAVING COUNT(DISTINCT announce_date) > 1 )",
+      "verified_at": "2026-12-16"
+    },
+    "financial_report_dates.statement_join": {
+      "value": {
+        "dated_periods": 369648,
+        "with_income": 359514,
+        "with_balance": 349827,
+        "with_cash_flow": 347433
+      },
+      "unit": "aggregate_rows",
+      "query": "SELECT COUNT(*) AS dated_periods, COUNT(*) FILTER (WHERE i.stock_code IS NOT NULL) AS with_income, COUNT(*) FILTER (WHERE b.stock_code IS NOT NULL) AS with_balance, COUNT(*) FILTER (WHERE c.stock_code IS NOT NULL) AS with_cash_flow FROM (SELECT DISTINCT stock_code, report_date FROM financial_report_dates) d LEFT JOIN income_statement i USING (stock_code, report_date) LEFT JOIN balance_sheet b USING (stock_code, report_date) LEFT JOIN cash_flow c USING (stock_code, report_date)",
+      "verified_at": "2026-12-16"
+    },
+    "financial_report_dates.complete_statement_coverage": {
+      "value": {
+        "dated_periods": 369648,
+        "with_all_three": 338489,
+        "with_none": 10101
+      },
+      "unit": "aggregate_rows",
+      "query": "SELECT COUNT(*) AS dated_periods, COUNT(*) FILTER (WHERE i.stock_code IS NOT NULL AND b.stock_code IS NOT NULL AND c.stock_code IS NOT NULL) AS with_all_three, COUNT(*) FILTER (WHERE i.stock_code IS NULL AND b.stock_code IS NULL AND c.stock_code IS NULL) AS with_none FROM (SELECT DISTINCT stock_code, report_date FROM financial_report_dates) d LEFT JOIN income_statement i USING (stock_code, report_date) LEFT JOIN balance_sheet b USING (stock_code, report_date) LEFT JOIN cash_flow c USING (stock_code, report_date)",
+      "verified_at": "2026-12-16"
+    },
+    "financial_report_dates.latest_period_presence": {
+      "value": [
+        {
+          "report_date": "2024-12-31",
+          "statement_stocks": 5948,
+          "dated_stocks": 6096
+        },
+        {
+          "report_date": "2025-03-31",
+          "statement_stocks": 5931,
+          "dated_stocks": 5718
+        },
+        {
+          "report_date": "2025-06-30",
+          "statement_stocks": 5671,
+          "dated_stocks": 5850
+        },
+        {
+          "report_date": "2025-09-30",
+          "statement_stocks": 5653,
+          "dated_stocks": 5676
+        },
+        {
+          "report_date": "2025-12-31",
+          "statement_stocks": 5669,
+          "dated_stocks": 5831
+        },
+        {
+          "report_date": "2026-03-31",
+          "statement_stocks": 5665,
+          "dated_stocks": 5685
+        },
+        {
+          "report_date": "2026-06-30",
+          "statement_stocks": 5588,
+          "dated_stocks": 5820
+        },
+        {
+          "report_date": "2026-09-30",
+          "statement_stocks": 5580,
+          "dated_stocks": null
+        }
+      ],
+      "unit": "aggregate_rows",
+      "query": "WITH statements AS ( SELECT stock_code, report_date FROM income_statement UNION ALL SELECT stock_code, report_date FROM balance_sheet UNION ALL SELECT stock_code, report_date FROM cash_flow ), periods AS ( SELECT report_date, COUNT(DISTINCT stock_code) AS statement_stocks FROM statements WHERE report_date >= DATE '2024-12-31' GROUP BY report_date ), dates AS ( SELECT report_date, COUNT(DISTINCT stock_code) AS dated_stocks FROM financial_report_dates WHERE report_date >= DATE '2024-12-31' GROUP BY report_date ) SELECT p.report_date, p.statement_stocks, d.dated_stocks FROM periods p LEFT JOIN dates d USING (report_date) ORDER BY p.report_date LIMIT 10",
+      "verified_at": "2026-12-16"
+    },
+    "report_metadata.coverage": {
+      "value": {
+        "rows": 289678,
+        "stocks": 5828,
+        "corrected": 13853,
+        "not_corrected": 275825,
+        "correction_unknown": 0,
+        "with_declare_date": 280801,
+        "corrected_without_date": 0,
+        "date_but_not_corrected": 266948,
+        "first_period": "1990-12-31",
+        "last_period": "2025-03-31",
+        "first_declare": "1990-12-31",
+        "last_declare": "2025-05-21"
+      },
+      "unit": "aggregate_rows",
+      "query": "SELECT COUNT(*) AS rows, COUNT(DISTINCT stock_code) AS stocks, COUNT(*) FILTER (WHERE is_corrected) AS corrected, COUNT(*) FILTER (WHERE NOT is_corrected) AS not_corrected, COUNT(*) FILTER (WHERE is_corrected IS NULL) AS correction_unknown, COUNT(*) FILTER (WHERE declare_date IS NOT NULL) AS with_declare_date, COUNT(*) FILTER (WHERE is_corrected AND declare_date IS NULL) AS corrected_without_date, COUNT(*) FILTER (WHERE declare_date IS NOT NULL AND NOT is_corrected) AS date_but_not_corrected, MIN(report_date) AS first_period, MAX(report_date) AS last_period, MIN(declare_date) AS first_declare, MAX(declare_date) AS last_declare FROM report_metadata",
+      "verified_at": "2026-12-16"
+    },
+    "report_metadata.corrected_sample": {
+      "value": [
+        {
+          "stock_code": "002538",
+          "report_date": "2021-12-31",
+          "report_type": "consolidated",
+          "is_corrected": true,
+          "declare_date": "2025-05-21",
+          "sole_current_net_profit": 382104965.31,
+          "sole_current_total_assets": 7352277897.76
+        },
+        {
+          "stock_code": "002538",
+          "report_date": "2022-12-31",
+          "report_type": "consolidated",
+          "is_corrected": true,
+          "declare_date": "2025-05-21",
+          "sole_current_net_profit": 534821212.96,
+          "sole_current_total_assets": 6829366152.22
+        },
+        {
+          "stock_code": "002538",
+          "report_date": "2023-12-31",
+          "report_type": "consolidated",
+          "is_corrected": true,
+          "declare_date": "2025-05-21",
+          "sole_current_net_profit": 131154593.91,
+          "sole_current_total_assets": 6247921068.93
+        },
+        {
+          "stock_code": "603041",
+          "report_date": "2024-12-31",
+          "report_type": "consolidated",
+          "is_corrected": true,
+          "declare_date": "2025-05-17",
+          "sole_current_net_profit": 64142274.78,
+          "sole_current_total_assets": 1802495762.25
+        },
+        {
+          "stock_code": "603041",
+          "report_date": "2025-03-31",
+          "report_type": "consolidated",
+          "is_corrected": true,
+          "declare_date": "2025-05-17",
+          "sole_current_net_profit": 12102063.12,
+          "sole_current_total_assets": 1763818772.55
+        },
+        {
+          "stock_code": "300022",
+          "report_date": "2025-03-31",
+          "report_type": "consolidated",
+          "is_corrected": true,
+          "declare_date": "2025-05-16",
+          "sole_current_net_profit": 4359256.68,
+          "sole_current_total_assets": 2216018551.63
+        },
+        {
+          "stock_code": "603130",
+          "report_date": "2024-12-31",
+          "report_type": "consolidated",
+          "is_corrected": true,
+          "declare_date": "2025-05-01",
+          "sole_current_net_profit": 100357189.23,
+          "sole_current_total_assets": 3034229355.93
+        },
+        {
+          "stock_code": "603959",
+          "report_date": "2022-09-30",
+          "report_type": "consolidated",
+          "is_corrected": true,
+          "declare_date": "2025-05-01",
+          "sole_current_net_profit": 104589574.66,
+          "sole_current_total_assets": 4060269905.07
+        },
+        {
+          "stock_code": "603959",
+          "report_date": "2023-03-31",
+          "report_type": "consolidated",
+          "is_corrected": true,
+          "declare_date": "2025-05-01",
+          "sole_current_net_profit": 69627914.18,
+          "sole_current_total_assets": 4145327065.99
+        },
+        {
+          "stock_code": "603959",
+          "report_date": "2023-06-30",
+          "report_type": "consolidated",
+          "is_corrected": true,
+          "declare_date": "2025-05-01",
+          "sole_current_net_profit": 66776469.39,
+          "sole_current_total_assets": 4390301154.55
+        }
+      ],
+      "unit": "aggregate_rows",
+      "query": "SELECT m.stock_code, m.report_date, m.report_type, m.is_corrected, m.declare_date, i.parent_net_profit AS sole_current_net_profit, b.total_assets AS sole_current_total_assets FROM report_metadata m LEFT JOIN income_statement i USING (stock_code, report_date) LEFT JOIN balance_sheet b USING (stock_code, report_date) WHERE m.is_corrected ORDER BY m.declare_date DESC NULLS LAST, m.stock_code, m.report_date LIMIT 10",
+      "verified_at": "2026-12-16"
+    },
+    "industry_history.by_source": {
+      "value": [
+        {
+          "source": "csmar_indcd",
+          "rows": 259035,
+          "stocks": 5834,
+          "effective_dates": 109,
+          "with_level2": 259035,
+          "first_date": "1990-12-31",
+          "last_date": "2023-03-31"
+        },
+        {
+          "source": "csrc_cninfo",
+          "rows": 5437,
+          "stocks": 5437,
+          "effective_dates": 2461,
+          "with_level2": 5437,
+          "first_date": "1990-12-19",
+          "last_date": "2024-02-05"
+        }
+      ],
+      "unit": "aggregate_rows",
+      "query": "SELECT source, COUNT(*) AS rows, COUNT(DISTINCT stock_code) AS stocks, COUNT(DISTINCT effective_date) AS effective_dates, COUNT(*) FILTER (WHERE level2 IS NOT NULL) AS with_level2, MIN(effective_date) AS first_date, MAX(effective_date) AS last_date FROM industry_history GROUP BY source ORDER BY source",
+      "verified_at": "2026-12-16"
+    },
+    "industry_history.period_count": {
+      "value": {
+        "min_periods_per_stock": 1,
+        "median_periods_per_stock": 32.0,
+        "max_periods_per_stock": 106
+      },
+      "unit": "aggregate_rows",
+      "query": "SELECT MIN(periods) AS min_periods_per_stock, MEDIAN(periods) AS median_periods_per_stock, MAX(periods) AS max_periods_per_stock FROM (SELECT stock_code, COUNT(*) AS periods FROM industry_history GROUP BY stock_code)",
+      "verified_at": "2026-12-16"
+    },
+    "industry_history.observed_classification_changes": {
+      "value": {
+        "source": "csmar_indcd",
+        "stocks_with_multiple_level2": 1206
+      },
+      "unit": "aggregate_rows",
+      "query": "SELECT source, COUNT(*) AS stocks_with_multiple_level2 FROM ( SELECT stock_code, source FROM industry_history GROUP BY stock_code, source HAVING COUNT(DISTINCT level2) > 1 ) GROUP BY source ORDER BY source",
+      "verified_at": "2026-12-16"
+    },
+    "cash_flow_activity.coverage": {
+      "value": {
+        "rows": 314561,
+        "stocks": 6284,
+        "with_capex": 312784,
+        "first_period": "1997-06-30",
+        "last_period": "2026-09-30"
+      },
+      "unit": "aggregate_rows",
+      "query": "SELECT COUNT(*) AS rows, COUNT(DISTINCT stock_code) AS stocks, COUNT(*) FILTER (WHERE capex IS NOT NULL) AS with_capex, MIN(report_date) AS first_period, MAX(report_date) AS last_period FROM cash_flow_activity",
+      "verified_at": "2026-12-16"
+    },
+    "sqlite.trading_dates": {
+      "value": [
+        {
+          "rows": 8797,
+          "first_date": "1990-12-19",
+          "last_date": "2026-12-31"
+        }
+      ],
+      "unit": "aggregate_rows",
+      "query": "SELECT COUNT(*) AS rows, MIN(trade_date) AS first_date, MAX(trade_date) AS last_date FROM trading_dates",
+      "verified_at": "2026-12-16"
+    },
+    "sqlite.announcement_time_precision": {
+      "value": [
+        {
+          "text_length": 0,
+          "rows": 537,
+          "stocks": 251
+        },
+        {
+          "text_length": 25,
+          "rows": 24429,
+          "stocks": 5616
+        }
+      ],
+      "unit": "aggregate_rows",
+      "query": "SELECT LENGTH(announcement_time) AS text_length, COUNT(*) AS rows, COUNT(DISTINCT stock_code) AS stocks FROM announcement_registry GROUP BY LENGTH(announcement_time) ORDER BY text_length",
+      "verified_at": "2026-12-16"
+    },
+    "sqlite.correction_announcements": {
+      "value": [
+        {
+          "rows": 109,
+          "stocks": 65,
+          "first_time": "2026-07-16 16:00:00+00:00",
+          "last_time": "2026-12-03 16:00:00+00:00"
+        }
+      ],
+      "unit": "aggregate_rows",
+      "query": "SELECT COUNT(*) AS rows, COUNT(DISTINCT stock_code) AS stocks, MIN(announcement_time) AS first_time, MAX(announcement_time) AS last_time FROM announcement_registry WHERE title LIKE '%更正%' OR title LIKE '%差错%'",
+      "verified_at": "2026-12-16"
+    }
+  },
+  "errors": [],
+  "schema": {
+    "balance_sheet": [
+      {
+        "name": "stock_code",
+        "type": "VARCHAR"
+      },
+      {
+        "name": "report_date",
+        "type": "DATE"
+      },
+      {
+        "name": "report_type",
+        "type": "VARCHAR"
+      },
+      {
+        "name": "monetary_funds",
+        "type": "DOUBLE"
+      },
+      {
+        "name": "trading_financial_assets",
+        "type": "DOUBLE"
+      },
+      {
+        "name": "notes_receivable",
+        "type": "DOUBLE"
+      },
+      {
+        "name": "accounts_receivable",
+        "type": "DOUBLE"
+      },
+      {
+        "name": "prepayments",
+        "type": "DOUBLE"
+      },
+      {
+        "name": "other_receivables",
+        "type": "DOUBLE"
+      },
+      {
+        "name": "inventory",
+        "type": "DOUBLE"
+      },
+      {
+        "name": "contract_assets",
+        "type": "DOUBLE"
+      },
+      {
+        "name": "total_current_assets",
+        "type": "DOUBLE"
+      },
+      {
+        "name": "long_term_equity_investment",
+        "type": "DOUBLE"
+      },
+      {
+        "name": "fixed_assets",
+        "type": "DOUBLE"
+      },
+      {
+        "name": "construction_in_progress",
+        "type": "DOUBLE"
+      },
+      {
+        "name": "right_of_use_assets",
+        "type": "DOUBLE"
+      },
+      {
+        "name": "intangible_assets",
+        "type": "DOUBLE"
+      },
+      {
+        "name": "goodwill",
+        "type": "DOUBLE"
+      },
+      {
+        "name": "deferred_tax_assets",
+        "type": "DOUBLE"
+      },
+      {
+        "name": "total_non_current_assets",
+        "type": "DOUBLE"
+      },
+      {
+        "name": "total_assets",
+        "type": "DOUBLE"
+      },
+      {
+        "name": "short_term_loans",
+        "type": "DOUBLE"
+      },
+      {
+        "name": "notes_payable",
+        "type": "DOUBLE"
+      },
+      {
+        "name": "accounts_payable",
+        "type": "DOUBLE"
+      },
+      {
+        "name": "prepayments_received",
+        "type": "DOUBLE"
+      },
+      {
+        "name": "contract_liabilities",
+        "type": "DOUBLE"
+      },
+      {
+        "name": "employee_benefits_payable",
+        "type": "DOUBLE"
+      },
+      {
+        "name": "taxes_payable",
+        "type": "DOUBLE"
+      },
+      {
+        "name": "total_current_liabilities",
+        "type": "DOUBLE"
+      },
+      {
+        "name": "long_term_loans",
+        "type": "DOUBLE"
+      },
+      {
+        "name": "bonds_payable",
+        "type": "DOUBLE"
+      },
+      {
+        "name": "lease_liabilities",
+        "type": "DOUBLE"
+      },
+      {
+        "name": "total_non_current_liabilities",
+        "type": "DOUBLE"
+      },
+      {
+        "name": "total_liabilities",
+        "type": "DOUBLE"
+      },
+      {
+        "name": "paid_in_capital",
+        "type": "DOUBLE"
+      },
+      {
+        "name": "capital_reserve",
+        "type": "DOUBLE"
+      },
+      {
+        "name": "surplus_reserve",
+        "type": "DOUBLE"
+      },
+      {
+        "name": "undistributed_profit",
+        "type": "DOUBLE"
+      },
+      {
+        "name": "minority_interest",
+        "type": "DOUBLE"
+      },
+      {
+        "name": "total_equity",
+        "type": "DOUBLE"
+      },
+      {
+        "name": "total_equity_parent",
+        "type": "DOUBLE"
+      },
+      {
+        "name": "core_tier1_capital_adequacy_ratio",
+        "type": "DOUBLE"
+      },
+      {
+        "name": "tier1_capital_adequacy_ratio",
+        "type": "DOUBLE"
+      },
+      {
+        "name": "capital_adequacy_ratio",
+        "type": "DOUBLE"
+      },
+      {
+        "name": "non_performing_loan_ratio",
+        "type": "DOUBLE"
+      },
+      {
+        "name": "provision_coverage_ratio",
+        "type": "DOUBLE"
+      },
+      {
+        "name": "risk_coverage_ratio",
+        "type": "DOUBLE"
+      },
+      {
+        "name": "raw_data",
+        "type": "JSON"
+      },
+      {
+        "name": "fixed_assets_gross",
+        "type": "DOUBLE"
+      },
+      {
+        "name": "accumulated_depreciation",
+        "type": "DOUBLE"
+      },
+      {
+        "name": "other_current_assets",
+        "type": "DOUBLE"
+      },
+      {
+        "name": "receivables_financing",
+        "type": "DOUBLE"
+      },
+      {
+        "name": "long_term_payables",
+        "type": "DOUBLE"
+      },
+      {
+        "name": "investment_property",
+        "type": "DOUBLE"
+      },
+      {
+        "name": "development_expenditure",
+        "type": "DOUBLE"
+      }
+    ],
+    "cash_flow": [
+      {
+        "name": "stock_code",
+        "type": "VARCHAR"
+      },
+      {
+        "name": "report_date",
+        "type": "DATE"
+      },
+      {
+        "name": "report_type",
+        "type": "VARCHAR"
+      },
+      {
+        "name": "cash_received_sales",
+        "type": "DOUBLE"
+      },
+      {
+        "name": "taxes_refunded",
+        "type": "DOUBLE"
+      },
+      {
+        "name": "other_operating_cf_in",
+        "type": "DOUBLE"
+      },
+      {
+        "name": "total_operating_cf_in",
+        "type": "DOUBLE"
+      },
+      {
+        "name": "cash_paid_goods",
+        "type": "DOUBLE"
+      },
+      {
+        "name": "cash_paid_employees",
+        "type": "DOUBLE"
+      },
+      {
+        "name": "cash_paid_taxes",
+        "type": "DOUBLE"
+      },
+      {
+        "name": "other_operating_cf_out",
+        "type": "DOUBLE"
+      },
+      {
+        "name": "total_operating_cf_out",
+        "type": "DOUBLE"
+      },
+      {
+        "name": "cf_from_operating",
+        "type": "DOUBLE"
+      },
+      {
+        "name": "cf_from_investing",
+        "type": "DOUBLE"
+      },
+      {
+        "name": "cf_from_financing",
+        "type": "DOUBLE"
+      },
+      {
+        "name": "exchange_rate_effect",
+        "type": "DOUBLE"
+      },
+      {
+        "name": "cf_net",
+        "type": "DOUBLE"
+      },
+      {
+        "name": "cash_beginning",
+        "type": "DOUBLE"
+      },
+      {
+        "name": "cash_ending",
+        "type": "DOUBLE"
+      },
+      {
+        "name": "raw_data",
+        "type": "JSON"
+      }
+    ],
+    "cash_flow_activity": [
+      {
+        "name": "stock_code",
+        "type": "VARCHAR"
+      },
+      {
+        "name": "report_date",
+        "type": "DATE"
+      },
+      {
+        "name": "report_type",
+        "type": "VARCHAR"
+      },
+      {
+        "name": "capex",
+        "type": "DOUBLE"
+      },
+      {
+        "name": "investment_recovered",
+        "type": "DOUBLE"
+      },
+      {
+        "name": "investment_income_cash",
+        "type": "DOUBLE"
+      },
+      {
+        "name": "disposal_long_asset_cash",
+        "type": "DOUBLE"
+      },
+      {
+        "name": "disposal_subsidiary_cash",
+        "type": "DOUBLE"
+      },
+      {
+        "name": "other_investing_inflow",
+        "type": "DOUBLE"
+      },
+      {
+        "name": "investing_inflow_total",
+        "type": "DOUBLE"
+      },
+      {
+        "name": "investment_paid",
+        "type": "DOUBLE"
+      },
+      {
+        "name": "acquire_subsidiary_cash",
+        "type": "DOUBLE"
+      },
+      {
+        "name": "other_investing_outflow",
+        "type": "DOUBLE"
+      },
+      {
+        "name": "investing_outflow_total",
+        "type": "DOUBLE"
+      },
+      {
+        "name": "equity_investment_received",
+        "type": "DOUBLE"
+      },
+      {
+        "name": "borrow_received",
+        "type": "DOUBLE"
+      },
+      {
+        "name": "bond_issued",
+        "type": "DOUBLE"
+      },
+      {
+        "name": "other_financing_inflow",
+        "type": "DOUBLE"
+      },
+      {
+        "name": "financing_inflow_total",
+        "type": "DOUBLE"
+      },
+      {
+        "name": "debt_repaid",
+        "type": "DOUBLE"
+      },
+      {
+        "name": "dividend_interest_paid",
+        "type": "DOUBLE"
+      },
+      {
+        "name": "other_financing_outflow",
+        "type": "DOUBLE"
+      },
+      {
+        "name": "financing_outflow_total",
+        "type": "DOUBLE"
+      },
+      {
+        "name": "other_cash_effect",
+        "type": "DOUBLE"
+      },
+      {
+        "name": "source",
+        "type": "VARCHAR"
+      },
+      {
+        "name": "fetch_time",
+        "type": "TIMESTAMP"
+      },
+      {
+        "name": "raw_response_hash",
+        "type": "VARCHAR"
+      },
+      {
+        "name": "confidence",
+        "type": "VARCHAR"
+      },
+      {
+        "name": "batch_id",
+        "type": "VARCHAR"
+      }
+    ],
+    "dividends": [
+      {
+        "name": "stock_code",
+        "type": "VARCHAR"
+      },
+      {
+        "name": "ex_date",
+        "type": "DATE"
+      },
+      {
+        "name": "announcement_date",
+        "type": "DATE"
+      },
+      {
+        "name": "dividend_per_share",
+        "type": "DOUBLE"
+      },
+      {
+        "name": "stock_dividend",
+        "type": "DOUBLE"
+      },
+      {
+        "name": "transfer_share",
+        "type": "DOUBLE"
+      },
+      {
+        "name": "rights_issue",
+        "type": "DOUBLE"
+      },
+      {
+        "name": "rights_issue_price",
+        "type": "DOUBLE"
+      }
+    ],
+    "financial_report_dates": [
+      {
+        "name": "stock_code",
+        "type": "VARCHAR"
+      },
+      {
+        "name": "report_date",
+        "type": "DATE"
+      },
+      {
+        "name": "announce_date",
+        "type": "DATE"
+      },
+      {
+        "name": "source",
+        "type": "VARCHAR"
+      },
+      {
+        "name": "fetch_time",
+        "type": "TIMESTAMP"
+      },
+      {
+        "name": "batch_id",
+        "type": "VARCHAR"
+      }
+    ],
+    "income_statement": [
+      {
+        "name": "stock_code",
+        "type": "VARCHAR"
+      },
+      {
+        "name": "report_date",
+        "type": "DATE"
+      },
+      {
+        "name": "report_type",
+        "type": "VARCHAR"
+      },
+      {
+        "name": "total_operating_revenue",
+        "type": "DOUBLE"
+      },
+      {
+        "name": "revenue",
+        "type": "DOUBLE"
+      },
+      {
+        "name": "total_operating_cost",
+        "type": "DOUBLE"
+      },
+      {
+        "name": "cost_of_revenue",
+        "type": "DOUBLE"
+      },
+      {
+        "name": "taxes_and_surcharges",
+        "type": "DOUBLE"
+      },
+      {
+        "name": "selling_expenses",
+        "type": "DOUBLE"
+      },
+      {
+        "name": "administrative_expenses",
+        "type": "DOUBLE"
+      },
+      {
+        "name": "rd_expenses",
+        "type": "DOUBLE"
+      },
+      {
+        "name": "financial_expenses",
+        "type": "DOUBLE"
+      },
+      {
+        "name": "interest_expense",
+        "type": "DOUBLE"
+      },
+      {
+        "name": "interest_income",
+        "type": "DOUBLE"
+      },
+      {
+        "name": "asset_impairment_loss",
+        "type": "DOUBLE"
+      },
+      {
+        "name": "credit_impairment_loss",
+        "type": "DOUBLE"
+      },
+      {
+        "name": "exchange_gain",
+        "type": "DOUBLE"
+      },
+      {
+        "name": "investment_income",
+        "type": "DOUBLE"
+      },
+      {
+        "name": "operating_profit",
+        "type": "DOUBLE"
+      },
+      {
+        "name": "non_operating_income",
+        "type": "DOUBLE"
+      },
+      {
+        "name": "non_operating_expenses",
+        "type": "DOUBLE"
+      },
+      {
+        "name": "total_profit",
+        "type": "DOUBLE"
+      },
+      {
+        "name": "income_tax",
+        "type": "DOUBLE"
+      },
+      {
+        "name": "net_profit",
+        "type": "DOUBLE"
+      },
+      {
+        "name": "parent_net_profit",
+        "type": "DOUBLE"
+      },
+      {
+        "name": "minority_shareholder_profit",
+        "type": "DOUBLE"
+      },
+      {
+        "name": "deducted_net_profit",
+        "type": "DOUBLE"
+      },
+      {
+        "name": "basic_eps",
+        "type": "DOUBLE"
+      },
+      {
+        "name": "diluted_eps",
+        "type": "DOUBLE"
+      },
+      {
+        "name": "raw_data",
+        "type": "JSON"
+      }
+    ],
+    "index_valuation": [
+      {
+        "name": "index_code",
+        "type": "VARCHAR"
+      },
+      {
+        "name": "trade_date",
+        "type": "DATE"
+      },
+      {
+        "name": "pe_ttm",
+        "type": "DOUBLE"
+      },
+      {
+        "name": "pb",
+        "type": "DOUBLE"
+      },
+      {
+        "name": "div_yield",
+        "type": "DOUBLE"
+      },
+      {
+        "name": "source",
+        "type": "VARCHAR"
+      },
+      {
+        "name": "fetch_time",
+        "type": "TIMESTAMP"
+      },
+      {
+        "name": "raw_hash",
+        "type": "VARCHAR"
+      },
+      {
+        "name": "confidence",
+        "type": "VARCHAR"
+      },
+      {
+        "name": "batch_id",
+        "type": "VARCHAR"
+      },
+      {
+        "name": "pe_metric",
+        "type": "VARCHAR"
+      },
+      {
+        "name": "extra",
+        "type": "VARCHAR"
+      }
+    ],
+    "indicator_ext": [
+      {
+        "name": "stock_code",
+        "type": "VARCHAR"
+      },
+      {
+        "name": "report_date",
+        "type": "DATE"
+      },
+      {
+        "name": "receivables_turnover",
+        "type": "DOUBLE"
+      },
+      {
+        "name": "inventory_turnover",
+        "type": "DOUBLE"
+      },
+      {
+        "name": "accounts_payable_turnover",
+        "type": "DOUBLE"
+      },
+      {
+        "name": "current_asset_turnover",
+        "type": "DOUBLE"
+      },
+      {
+        "name": "fixed_asset_turnover",
+        "type": "DOUBLE"
+      },
+      {
+        "name": "total_asset_turnover",
+        "type": "DOUBLE"
+      },
+      {
+        "name": "equity_turnover",
+        "type": "DOUBLE"
+      },
+      {
+        "name": "operating_cycle_days",
+        "type": "DOUBLE"
+      },
+      {
+        "name": "depreciation_amortization",
+        "type": "DOUBLE"
+      },
+      {
+        "name": "capex",
+        "type": "DOUBLE"
+      },
+      {
+        "name": "operating_cash_flow",
+        "type": "DOUBLE"
+      },
+      {
+        "name": "free_cash_flow",
+        "type": "DOUBLE"
+      },
+      {
+        "name": "fcf_margin",
+        "type": "DOUBLE"
+      },
+      {
+        "name": "ebit",
+        "type": "DOUBLE"
+      },
+      {
+        "name": "ebitda",
+        "type": "DOUBLE"
+      },
+      {
+        "name": "leverage_financial",
+        "type": "DOUBLE"
+      },
+      {
+        "name": "leverage_operating",
+        "type": "DOUBLE"
+      },
+      {
+        "name": "leverage_total",
+        "type": "DOUBLE"
+      },
+      {
+        "name": "calculated_at",
+        "type": "TIMESTAMP"
+      },
+      {
+        "name": "source",
+        "type": "VARCHAR"
+      },
+      {
+        "name": "data_version",
+        "type": "INTEGER"
+      },
+      {
+        "name": "bps",
+        "type": "DOUBLE"
+      },
+      {
+        "name": "revenue_per_share",
+        "type": "DOUBLE"
+      },
+      {
+        "name": "ocf_per_share",
+        "type": "DOUBLE"
+      },
+      {
+        "name": "retained_earnings_per_share",
+        "type": "DOUBLE"
+      },
+      {
+        "name": "selling_expense_ratio",
+        "type": "DOUBLE"
+      },
+      {
+        "name": "admin_expense_ratio",
+        "type": "DOUBLE"
+      },
+      {
+        "name": "rd_expense_ratio",
+        "type": "DOUBLE"
+      },
+      {
+        "name": "finance_expense_ratio",
+        "type": "DOUBLE"
+      },
+      {
+        "name": "current_asset_ratio",
+        "type": "DOUBLE"
+      },
+      {
+        "name": "fixed_asset_ratio",
+        "type": "DOUBLE"
+      },
+      {
+        "name": "equity_multiplier",
+        "type": "DOUBLE"
+      },
+      {
+        "name": "shareholder_occupation",
+        "type": "DOUBLE"
+      },
+      {
+        "name": "employee_count",
+        "type": "DOUBLE"
+      },
+      {
+        "name": "revenue_per_employee",
+        "type": "DOUBLE"
+      },
+      {
+        "name": "profit_per_employee",
+        "type": "DOUBLE"
+      },
+      {
+        "name": "report_date_close",
+        "type": "DOUBLE"
+      },
+      {
+        "name": "market_cap_at_report",
+        "type": "DOUBLE"
+      },
+      {
+        "name": "tobin_q",
+        "type": "DOUBLE"
+      },
+      {
+        "name": "book_to_market",
+        "type": "DOUBLE"
+      },
+      {
+        "name": "ev_ebitda",
+        "type": "DOUBLE"
+      },
+      {
+        "name": "bps_parent",
+        "type": "DOUBLE"
+      },
+      {
+        "name": "cash_ratio",
+        "type": "DOUBLE"
+      },
+      {
+        "name": "conservative_quick_ratio",
+        "type": "DOUBLE"
+      },
+      {
+        "name": "debt_to_equity",
+        "type": "DOUBLE"
+      },
+      {
+        "name": "tangible_net_debt_ratio",
+        "type": "DOUBLE"
+      },
+      {
+        "name": "ocf_to_liabilities",
+        "type": "DOUBLE"
+      },
+      {
+        "name": "ebitda_to_liabilities",
+        "type": "DOUBLE"
+      },
+      {
+        "name": "cash_content_of_revenue",
+        "type": "DOUBLE"
+      },
+      {
+        "name": "ocf_to_operating_profit",
+        "type": "DOUBLE"
+      },
+      {
+        "name": "accruals",
+        "type": "DOUBLE"
+      },
+      {
+        "name": "tangible_asset_per_share",
+        "type": "DOUBLE"
+      },
+      {
+        "name": "liability_per_share",
+        "type": "DOUBLE"
+      },
+      {
+        "name": "capital_reserve_per_share",
+        "type": "DOUBLE"
+      },
+      {
+        "name": "dilution_3y",
+        "type": "DOUBLE"
+      },
+      {
+        "name": "buyback_ratio_3y",
+        "type": "DOUBLE"
+      },
+      {
+        "name": "bonus_share_ratio_3y",
+        "type": "DOUBLE"
+      },
+      {
+        "name": "top_segment_share",
+        "type": "DOUBLE"
+      }
+    ],
+    "indicator_snapshot": [
+      {
+        "name": "stock_code",
+        "type": "VARCHAR"
+      },
+      {
+        "name": "report_date",
+        "type": "DATE"
+      },
+      {
+        "name": "pe_ttm",
+        "type": "DOUBLE"
+      },
+      {
+        "name": "pb_mrq",
+        "type": "DOUBLE"
+      },
+      {
+        "name": "ps_ttm",
+        "type": "DOUBLE"
+      },
+      {
+        "name": "pcf_ttm",
+        "type": "DOUBLE"
+      },
+      {
+        "name": "dividend_yield",
+        "type": "DOUBLE"
+      },
+      {
+        "name": "total_market_cap",
+        "type": "DOUBLE"
+      },
+      {
+        "name": "circ_market_cap",
+        "type": "DOUBLE"
+      },
+      {
+        "name": "roe",
+        "type": "DOUBLE"
+      },
+      {
+        "name": "roa",
+        "type": "DOUBLE"
+      },
+      {
+        "name": "gross_margin",
+        "type": "DOUBLE"
+      },
+      {
+        "name": "net_margin",
+        "type": "DOUBLE"
+      },
+      {
+        "name": "roic",
+        "type": "DOUBLE"
+      },
+      {
+        "name": "cf_to_net_profit",
+        "type": "DOUBLE"
+      },
+      {
+        "name": "revenue_yoy",
+        "type": "DOUBLE"
+      },
+      {
+        "name": "net_profit_yoy",
+        "type": "DOUBLE"
+      },
+      {
+        "name": "deducted_profit_yoy",
+        "type": "DOUBLE"
+      },
+      {
+        "name": "revenue_cagr3",
+        "type": "DOUBLE"
+      },
+      {
+        "name": "revenue_cagr5",
+        "type": "DOUBLE"
+      },
+      {
+        "name": "net_profit_cagr3",
+        "type": "DOUBLE"
+      },
+      {
+        "name": "net_profit_cagr5",
+        "type": "DOUBLE"
+      },
+      {
+        "name": "deducted_profit_cagr3",
+        "type": "DOUBLE"
+      },
+      {
+        "name": "deducted_profit_cagr5",
+        "type": "DOUBLE"
+      },
+      {
+        "name": "debt_ratio",
+        "type": "DOUBLE"
+      },
+      {
+        "name": "current_ratio",
+        "type": "DOUBLE"
+      },
+      {
+        "name": "quick_ratio",
+        "type": "DOUBLE"
+      },
+      {
+        "name": "interest_bearing_debt",
+        "type": "DOUBLE"
+      },
+      {
+        "name": "interest_coverage",
+        "type": "DOUBLE"
+      },
+      {
+        "name": "goodwill_ratio",
+        "type": "DOUBLE"
+      },
+      {
+        "name": "payout_ratio",
+        "type": "DOUBLE"
+      },
+      {
+        "name": "dps",
+        "type": "DOUBLE"
+      },
+      {
+        "name": "consecutive_div_years",
+        "type": "INTEGER"
+      },
+      {
+        "name": "cumulative_dividend_amount",
+        "type": "DOUBLE"
+      },
+      {
+        "name": "cumulative_financing_amount",
+        "type": "DOUBLE"
+      },
+      {
+        "name": "dividend_financing_ratio_pct",
+        "type": "DOUBLE"
+      },
+      {
+        "name": "ma5",
+        "type": "DOUBLE"
+      },
+      {
+        "name": "ma10",
+        "type": "DOUBLE"
+      },
+      {
+        "name": "ma20",
+        "type": "DOUBLE"
+      },
+      {
+        "name": "ma60",
+        "type": "DOUBLE"
+      },
+      {
+        "name": "ma120",
+        "type": "DOUBLE"
+      },
+      {
+        "name": "ma250",
+        "type": "DOUBLE"
+      },
+      {
+        "name": "latest_close",
+        "type": "DOUBLE"
+      },
+      {
+        "name": "latest_price_date",
+        "type": "DATE"
+      },
+      {
+        "name": "turnover_rate",
+        "type": "DOUBLE"
+      },
+      {
+        "name": "avg_volume",
+        "type": "DOUBLE"
+      },
+      {
+        "name": "period_return",
+        "type": "DOUBLE"
+      },
+      {
+        "name": "annualized_volatility",
+        "type": "DOUBLE"
+      },
+      {
+        "name": "max_drawdown",
+        "type": "DOUBLE"
+      },
+      {
+        "name": "ttm_dividend_yield",
+        "type": "DOUBLE"
+      },
+      {
+        "name": "div_yield_spread_0p25y",
+        "type": "DOUBLE"
+      },
+      {
+        "name": "div_yield_spread_0p5y",
+        "type": "DOUBLE"
+      },
+      {
+        "name": "div_yield_spread_1y",
+        "type": "DOUBLE"
+      },
+      {
+        "name": "div_yield_spread_2y",
+        "type": "DOUBLE"
+      },
+      {
+        "name": "div_yield_spread_3y",
+        "type": "DOUBLE"
+      },
+      {
+        "name": "div_yield_spread_5y",
+        "type": "DOUBLE"
+      },
+      {
+        "name": "div_yield_spread_7y",
+        "type": "DOUBLE"
+      },
+      {
+        "name": "div_yield_spread_10y",
+        "type": "DOUBLE"
+      },
+      {
+        "name": "div_yield_spread_30y",
+        "type": "DOUBLE"
+      },
+      {
+        "name": "calculated_at",
+        "type": "TIMESTAMP"
+      },
+      {
+        "name": "data_version",
+        "type": "VARCHAR"
+      },
+      {
+        "name": "roce_latest",
+        "type": "DOUBLE"
+      },
+      {
+        "name": "roce_5y_median",
+        "type": "DOUBLE"
+      },
+      {
+        "name": "roce_5y_years",
+        "type": "INTEGER"
+      },
+      {
+        "name": "roce_10y_median",
+        "type": "DOUBLE"
+      },
+      {
+        "name": "roce_10y_years",
+        "type": "INTEGER"
+      },
+      {
+        "name": "revenue_yoy_fy",
+        "type": "DOUBLE"
+      },
+      {
+        "name": "net_profit_yoy_fy",
+        "type": "DOUBLE"
+      },
+      {
+        "name": "deducted_profit_yoy_fy",
+        "type": "DOUBLE"
+      },
+      {
+        "name": "roce_eligible",
+        "type": "BOOLEAN"
+      },
+      {
+        "name": "roce_20y_median",
+        "type": "DOUBLE"
+      },
+      {
+        "name": "roce_20y_years",
+        "type": "INTEGER"
+      },
+      {
+        "name": "roce_10y_min",
+        "type": "DOUBLE"
+      },
+      {
+        "name": "roce_10y_cv",
+        "type": "DOUBLE"
+      }
+    ],
+    "industry_history": [
+      {
+        "name": "stock_code",
+        "type": "VARCHAR"
+      },
+      {
+        "name": "effective_date",
+        "type": "DATE"
+      },
+      {
+        "name": "level1",
+        "type": "VARCHAR"
+      },
+      {
+        "name": "level2",
+        "type": "VARCHAR"
+      },
+      {
+        "name": "source",
+        "type": "VARCHAR"
+      },
+      {
+        "name": "fetched_at",
+        "type": "TIMESTAMP"
+      }
+    ],
+    "price_daily_qfq": [
+      {
+        "name": "stock_code",
+        "type": "VARCHAR"
+      },
+      {
+        "name": "trade_date",
+        "type": "DATE"
+      },
+      {
+        "name": "open",
+        "type": "DOUBLE"
+      },
+      {
+        "name": "high",
+        "type": "DOUBLE"
+      },
+      {
+        "name": "low",
+        "type": "DOUBLE"
+      },
+      {
+        "name": "close",
+        "type": "DOUBLE"
+      },
+      {
+        "name": "volume",
+        "type": "DOUBLE"
+      },
+      {
+        "name": "turnover",
+        "type": "DOUBLE"
+      },
+      {
+        "name": "turnover_rate",
+        "type": "DOUBLE"
+      }
+    ],
+    "price_daily_raw": [
+      {
+        "name": "stock_code",
+        "type": "VARCHAR"
+      },
+      {
+        "name": "trade_date",
+        "type": "DATE"
+      },
+      {
+        "name": "open",
+        "type": "DOUBLE"
+      },
+      {
+        "name": "high",
+        "type": "DOUBLE"
+      },
+      {
+        "name": "low",
+        "type": "DOUBLE"
+      },
+      {
+        "name": "close",
+        "type": "DOUBLE"
+      },
+      {
+        "name": "volume",
+        "type": "DOUBLE"
+      },
+      {
+        "name": "turnover",
+        "type": "DOUBLE"
+      },
+      {
+        "name": "turnover_rate",
+        "type": "DOUBLE"
+      }
+    ],
+    "report_metadata": [
+      {
+        "name": "stock_code",
+        "type": "VARCHAR"
+      },
+      {
+        "name": "report_date",
+        "type": "DATE"
+      },
+      {
+        "name": "report_type",
+        "type": "VARCHAR"
+      },
+      {
+        "name": "is_corrected",
+        "type": "BOOLEAN"
+      },
+      {
+        "name": "declare_date",
+        "type": "DATE"
+      },
+      {
+        "name": "source",
+        "type": "VARCHAR"
+      },
+      {
+        "name": "fetched_at",
+        "type": "TIMESTAMP"
+      }
+    ],
+    "share_capital_history": [
+      {
+        "name": "stock_code",
+        "type": "VARCHAR"
+      },
+      {
+        "name": "effective_date",
+        "type": "DATE"
+      },
+      {
+        "name": "total_shares",
+        "type": "DOUBLE"
+      },
+      {
+        "name": "change_reason",
+        "type": "VARCHAR"
+      },
+      {
+        "name": "is_anchor",
+        "type": "BOOLEAN"
+      },
+      {
+        "name": "verified",
+        "type": "BOOLEAN"
+      },
+      {
+        "name": "source",
+        "type": "VARCHAR"
+      },
+      {
+        "name": "raw_hash",
+        "type": "VARCHAR"
+      },
+      {
+        "name": "batch_id",
+        "type": "VARCHAR"
+      }
+    ],
+    "stock_meta": [
+      {
+        "name": "stock_code",
+        "type": "VARCHAR"
+      },
+      {
+        "name": "name",
+        "type": "VARCHAR"
+      },
+      {
+        "name": "pinyin",
+        "type": "VARCHAR"
+      },
+      {
+        "name": "exchange",
+        "type": "VARCHAR"
+      },
+      {
+        "name": "listing_date",
+        "type": "DATE"
+      },
+      {
+        "name": "is_listed",
+        "type": "BOOLEAN"
+      },
+      {
+        "name": "is_st",
+        "type": "BOOLEAN"
+      },
+      {
+        "name": "is_suspended",
+        "type": "BOOLEAN"
+      },
+      {
+        "name": "sw_level1",
+        "type": "VARCHAR"
+      },
+      {
+        "name": "sw_level2",
+        "type": "VARCHAR"
+      },
+      {
+        "name": "sw_level1_code",
+        "type": "VARCHAR"
+      },
+      {
+        "name": "sw_level2_code",
+        "type": "VARCHAR"
+      },
+      {
+        "name": "csrc_l1",
+        "type": "VARCHAR"
+      },
+      {
+        "name": "csrc_l2",
+        "type": "VARCHAR"
+      },
+      {
+        "name": "total_shares",
+        "type": "BIGINT"
+      },
+      {
+        "name": "circ_shares",
+        "type": "BIGINT"
+      },
+      {
+        "name": "updated_at",
+        "type": "TIMESTAMP"
+      }
+    ],
+    "xdxr": [
+      {
+        "name": "stock_code",
+        "type": "VARCHAR"
+      },
+      {
+        "name": "event_date",
+        "type": "DATE"
+      },
+      {
+        "name": "category",
+        "type": "INTEGER"
+      },
+      {
+        "name": "fenhong",
+        "type": "DOUBLE"
+      },
+      {
+        "name": "songzhuangu",
+        "type": "DOUBLE"
+      },
+      {
+        "name": "peigu",
+        "type": "DOUBLE"
+      },
+      {
+        "name": "peigujia",
+        "type": "DOUBLE"
+      }
+    ]
+  }
+}

@@ -3,7 +3,7 @@ title: 运行期硬约束知识库（Ops Knowledge Base）
 status: approved
 category: runbooks
 created: 2026-09-01
-last-reviewed: 2026-12-02
+last-reviewed: 2026-12-16
 supersedes: null
 ---
 
@@ -192,7 +192,7 @@ supersedes: null
 | D30 | **技术三指标依赖 qfq 尾部连续**：`period_return`/`annualized_volatility`/`max_drawdown` 用 `_trailing_contiguous_closes(qfq_close)`，收盘后 qfq 未跟上即整列 NULL，且**补齐后不会自动重算**。2026-11-14 实测覆盖率 17.8%（数据侧 5,578/5,585 只 qfq 完整）。修法：qfq 补成功后标记该股技术输入指纹失效 → 下一轮重算 | reports/119；`app/core/indicators/calculator.py` |
 | D31 | **有息负债的"三项全非空"口径是缺陷**：`_calc_interest_bearing_debt` 要求 `short_term_loans`/`long_term_loans`/`bonds_payable` 全非空，而 `bonds_payable` 全市场仅 815 只非空（多数公司本就没有应付债券）→ `interest_bearing_debt` 与 `roic` 覆盖率 11.8%。正确口径：缺 `bonds_payable` 视为 0，只要短期/长期借款至少一项非空即可计算 | reports/119；`app/core/indicators/calculator.py::_calc_interest_bearing_debt` |
 | D32 | ~~数据包文档硬编码~~ **已于 2026-11-14 修复（不再成立）**：`scripts/export_data_package.py` 的 README/SOURCES/KNOWN_ISSUES 改为**从本次导出实测结果渲染**（每表行数/列数/最新日期/覆盖率、滞后按交易日历换算、归档段越界自动报），`KNOWN_ISSUES` 常量已删除并有测试断言其不存在；新增 `--verify --pkg` 对账模式（文件完整性 + 逐表行数漂移 + as_of 分域漂移，退出码 0/2/1）。**当前规则：包内每个数字必须来自实测，不许手写常量；每次重导出后跑一次 `--verify` 必须返回 0** | reports/119/120；`scripts/export_data_package.py`；`tests/regression/test_data_package_export.py` |
-| D33 | **CSMAR 原始 `.dta` 的元数据列没有导入**：`Indcd/Indnme`（按报告期的行业分类）、`IfCorrect`/`DeclareDate`（更正标记/更正披露日）、`Typrep`（合并/母公司报表类型）都只在原始文件里。这就是 STATUS 里"无行业变更历史"和"`as_reported` 未上线"两个缺口的原料——**不需要再抓数，重跑导入即可**；`Indcd1`（上市公司协会口径）与 S8「只取证监会口径」冲突，用前必须裁决 | reports/119；`.planning/2026-09-17-datapackage-research/csmar_schema.json` |
+| D33 | **旧缺口已变化（2026-12-16复核）**：早期原始 `.dta` 元数据未导入，但当前 `industry_history` 已收 `Indcd/Indnme`、`report_metadata` 已收 `Typrep/IfCorrect/DeclareDate`。这仍不等于完整 PIT：三表数值只有每股票/期一份，CSMAR C17 也只有单期单行的最终快照。`Indcd1` 属另一分类体系，不得与已停止更新的证监会口径直接续接；当前门禁和新事实见 §63 D-PIT-02 / D-INDUSTRY-01 | reports/119（早期发现）；reports/122、reports/211（当前复核）；`app/core/industry_history.py` |
 
 | D34 | **人工审查结论必须固化成可复跑的 asset health 规则**：`app/core/quality/asset_health.py` 12 条规则（`EXT_PERIOD_MISMATCH`/`FIELD_COVERAGE_LOW`/`FIELD_COVERAGE_DROP`/`MANUAL_CHAIN_STALE`/`SNAPSHOT_PERIOD_GAP`/`STATIC_TABLE_STALE`/`PACKAGE_STALE`/`NULL_REASON_MISSING`/`CROSSCHECK_BELOW_THRESHOLD`/`SCHEMA_DDL_DRIFT`/`ZERO_REFERENCE_ASSET`/`DEDUCTED_PROFIT_GAP`），`vd data doctor` 一条命令跑完（`--fast` 3.5s / 全量 39s，其中跨域一致率核验占 35s）。**新 code 一律先做"披露型"警告，不得直接进 `_SNAPSHOT_BLOCKING_WARNINGS`**（否则一上线就全站遮蔽/筛选 409）；`min_domain_rows=100` 防止小库假 P1 | reports/120 |
 | D35 | **筛选指标按"当前报告期实测覆盖率"动态放行**：`EXTENDED_SCREENING_READY` 是静态集合，挡不住数据腐化（2026-11 的 P0 就是 ext 冻结一个月后 55 项全空）。`GET /api/screening/indicators` 现按 `indicator_ext` 最新期覆盖率过滤（阈值 `_EXTENDED_MIN_COVERAGE_PCT=50`），未达标进 `unavailable` 并在前端不展示。**新增任何上界面字段都必须走这条动态门**，静态白名单只作为"候选集" | reports/120；`app/web/api/screening.py` |
@@ -950,3 +950,15 @@ supersedes: null
 | I-AHCOST | **港股通往返成本比 A 股贵 0.20–0.40pp**（印花税 0.10% 双边 vs 0.05% 单边、交易征费 0.0027%、交易费 0.00565%、结算费 0.002%、汇兑 0.05–0.10%/次）。**以税后优势 3%（福耀那一档）计，需 1.5–6.4 年回本。持有期短于一年的，换 H 基本无意义。** 另有未量化的**汇率风险**：HKD 挂钩 USD，持 H = 承担人民币兑美元波动；人民币升值 5% 足以吃掉福耀 3.2% 与东鹏 9.6% 的税后优势 | `reports/207` §2.3、§5 |
 | I-DPS12M | ⚠️ **股息率必须用「近 12 个月所有派息求和」，不能取最后一笔。** 神华 2026 有 0.98 中期 + 1.03 末期，只取最后一笔会把股息率算成 **1.97%**，实际 **4.05%——低估 51%**。这是 `indicator_snapshot.dps` 的已知缺陷（只捕获最后一次分红事件）。**2026-12-04 复审补充两条**：① `hk_dividends` 会漏掉只在 A 股除息的派息（福耀 2026-09-24 派 1.00 港表就没有），**必须与 A 股 `dividends` 表勾稽取并集**（福耀真值 2.20，不是 1.20）；② **送转必须复权**（东鹏 2026-05-05 是「10 转 3 + 派 2.50」，正确 TTM DPS = 2.50/1.3 + 3.00 = **4.923**，不是 5.50） | `reports/207` §2.1 |
 | I-COVIDBASE | ⚠️ **2020 年不可作 CAGR 基年。** 2020 有疫情免收通行费/停产，基数被人为压低，会造出假增长：**宁沪若用 2020 作基年得出 20.36%/年，而 2024→2025 实际是 232.0 → 202.9 = −12.5%**。规则：**CAGR 基年用 2021 起，且必须同时给「最新一年同比」**——只看多年 CAGR 会漏掉最近的反转 | `reports/207` §3.1、§6 |
+
+## 63. 2026-12-16 回测数据地基：PIT / 财务回修 / 历史证券（`reports/211`）
+
+| # | 硬约束/事实 | 依据 |
+|---|---|---|
+| D-PIT-01 | **回测必须区分「当时可见哪一期」与「当时看见的数值」。** 当前 `point_in_time.py` 与 research `as-reported` 只做前者，三表仍是一期一行、数值恒 `latest_restated`。不可宣称已经持有首次披露版本；回测必须走单独的、经过 `pit_certified` 认证的版本查询 | `point_in_time.py:34-36,163-168`；`research.py:83-88`；`reports/211` §2.1 |
+| D-PIT-02 | **CSMAR 原始 DTA 的元数据已经导入，但数值版本仍然不完整。** `industry_history` / `report_metadata` 已存在；对本地 `FS_Comins.dta` 全量读取版本相关列，没有发现同股票同报告期重复行，因此它不能独力恢复历史首次值。禁止把当前行反向伪造成 Original，或用今天 IfCorrect 反删过去样本 | `docs/evidence/evidence-csmar-version-source-2026-12-16.json#csmar_income.version_shape`；`reports/211` §2.1 |
+| D-PIT-03 | **旧快照入库时间不是公开时间；原公告日与更正披露日不能同列混用。** `declare_date` 曾被普通年报公告日回填，解析多次更正时又只保留最早日。新增版本须分别存 source `available_at`、系统 `ingested_at`、原公告/更正事件和 `previous_version_id`；无法证明公开时间的旧数标 `legacy_unknown_vintage` | `repair_data_defects.py:153-172`；`industry_history.py:303-394`；`reports/211` §3.2 |
+| D-UNIVERSE-01 | **只做当前股票列表的历史回测会产生幸存者偏差。** 当前非上市证券普遍有财务、没有 raw 行情；ST/停牌又只是当前字段。回测前必须有全历史证券、上市/退市日期、历史状态与退市结算，并实际验收“当时入选后来退市”的组合 | `docs/evidence/evidence-backtest-data-readiness-2026-12-16.json#universe.nonlisted_history_overlap`；`reports/211` §2.3 |
+| D-IDENTITY-01 | **裸 `stock_code` 不能标识全部金融资产。** raw 价格中的 000001/000905 最新行与当前股票匹配，不能用行数证明上证/中证指数可用。扩展指数/ETF/港股前采用永久 `instrument_id + instrument_type + exchange`；`reports/209` §11.1 的按裸代码推断基准存在属于范围性更正 | `docs/evidence/evidence-backtest-data-readiness-2026-12-16.json#universe.index_stock_code_identity`；`reports/211` §8 |
+| D-RETURN-01 | **qfq 表不得用于真实下单和 raw-price 市值事实。** 真实库仍有负 qfq 价格；收益从 raw OHLC + 公司行动 + 退市结算构造，滑点/涨跌停/停牌另行建模，不能因为没有独立 hfq 因子列就用负价表顶替 | `docs/evidence/evidence-backtest-data-readiness-2026-12-16.json#price_daily_qfq.quality`；`reports/211` §2.3 |
+| D-INDUSTRY-01 | **行业表是历史原料，不是已完成的动态 PIT 分类。** CSMAR 的 `effective_date` 是报告期，CSRC 口径已停止更新；筛选排名仍使用当前 `stock_meta.csrc_l1/l2`。新版须分离业务生效期、报告观察期与市场可知期，先裁决 2023 后分类体系再接历史行业回测 | `industry_history.py:15-24,236-247`；`engine.py:1295-1328,1361-1370`；`reports/211` §2.4 |

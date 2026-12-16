@@ -1,0 +1,40 @@
+{
+  "generated_at": "2026-12-16T22:44:08.766422+08:00",
+  "generator": ".planning/2026-12-16-backtest-data-audit/audit_csmar_versions.py",
+  "scope": "Full metadata aggregation of the local CSMAR FS_Comins.dta; only five duplicate-key samples materialized; no database access or writes.",
+  "source_file": "D:\\Mr.Q\\掌控经济\\value-dashboard\\额外资料\\C17 a股上市公司财务数据合集（90-25年）\\原始数据（dta格式）\\利润表\\FS_Comins.dta",
+  "source_size_bytes": 250958021,
+  "facts": {
+    "csmar_income.version_shape": {
+      "value": {
+        "source_rows": 356907,
+        "available_columns": [
+          "Stkcd",
+          "Accper",
+          "Typrep",
+          "IfCorrect",
+          "DeclareDate",
+          "B002000101",
+          "B001101000"
+        ],
+        "keep_last_discards_source_rows": false,
+        "consolidated_rows": 356907,
+        "stock_periods": 356907,
+        "duplicate_stock_periods": 0,
+        "stock_periods_with_multiple_IfCorrect": 0,
+        "stock_periods_with_multiple_DeclareDate": 0,
+        "stock_periods_with_multiple_B002000101": 0,
+        "stock_periods_with_multiple_B001101000": 0
+      },
+      "unit": "source_aggregate",
+      "query": "pandas.read_stata(FS_Comins.dta, columns=[Stkcd,Accper,Typrep,IfCorrect,DeclareDate,B002000101,B001101000]); filter Typrep=A; group by Stkcd,Accper; count rows and nunique per version metadata/numeric field",
+      "verified_at": "2026-12-16"
+    },
+    "csmar_income.duplicate_samples": {
+      "value": [],
+      "unit": "up_to_5_duplicate_group_rows",
+      "query": "Within repeated (Stkcd,Accper) source groups, sort by source_rows and distinct parent_net_profit descending; LIMIT five groups; preserve raw row order.",
+      "verified_at": "2026-12-16"
+    }
+  }
+}
