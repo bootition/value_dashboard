@@ -708,7 +708,18 @@ def test_csmar_deducted_profit_same_clock_backups_are_unique_and_keep_old(
     caplog.set_level("INFO", logger=deducted.__name__)
 
     _mock_csmar_source(monkeypatch, ("600001",))
-    assert deducted.main(["--source", str(tmp_path), "--yes"]) == 0
+    first_record = len(caplog.records)
+    assert deducted.main(["--source", str(tmp_path), "--yes"]) == 1
+    evidence_dir = planning / deducted.EVIDENCE_RELATIVE_DIR.relative_to(".planning")
+    first_report_path = evidence_dir / f"{deducted.EVIDENCE_FILENAME_PREFIX}20261216_010203.json"
+    first_report = json.loads(first_report_path.read_text(encoding="utf-8"))
+    assert first_report["status"] == "partial_publication"
+    assert first_report["rows_written"] == first_report["candidate_rows"] == 1
+    assert first_report["unmatched_target_rows"] == 1
+    assert first_report["data_committed"] is True
+    assert first_report["evidence_written"] is True
+    first_report_bytes = first_report_path.read_bytes()
+    assert not any("下一步" in record.getMessage() for record in caplog.records[first_record:])
     stem = "maintenance-backup-csmar-deducted-profit-20261216_010203"
     first_dir = planning / stem
     first_parquet = first_dir / "income_statement.parquet"
@@ -719,6 +730,11 @@ def test_csmar_deducted_profit_same_clock_backups_are_unique_and_keep_old(
 
     _mock_csmar_source(monkeypatch, ("600002",))
     assert deducted.main(["--source", str(tmp_path), "--yes"]) == 0
+    second_report_path = evidence_dir / f"{deducted.EVIDENCE_FILENAME_PREFIX}20261216_010203-1.json"
+    second_report = json.loads(second_report_path.read_text(encoding="utf-8"))
+    assert second_report["status"] == "completed"
+    assert second_report["unmatched_target_rows"] == 0
+    assert first_report_path.read_bytes() == first_report_bytes, "连续证据也不覆盖旧报告"
     second_dir = planning / (stem + "-1")
     assert sorted(p.name for p in second_dir.iterdir()) == [
         "fetch_batch.parquet", "income_statement.parquet", "source_audit.parquet"]

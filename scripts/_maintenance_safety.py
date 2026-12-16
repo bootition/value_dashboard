@@ -25,13 +25,14 @@
 
 from __future__ import annotations
 
-import contextlib
+import hashlib
 import json
 import os
 import re
 import stat
 import tempfile
 from collections.abc import Callable
+from dataclasses import dataclass
 from datetime import datetime
 from pathlib import Path
 from typing import Any
@@ -260,6 +261,78 @@ class ArtifactOutputError(RuntimeError):
     """
 
 
+@dataclass(frozen=True)
+class StagedArtifact:
+    """Ownership descriptor for one staged artifact sibling (task-242).
+
+    Records the absolute staged path plus the file identity (dev/inode) and
+    the original content bytes (size + sha256) written by
+    ``stage_artifact_json``.  ``publish_staged_artifact`` and
+    ``discard_staged_artifact`` verify path + identity + content before any
+    filesystem change, so another owner's ``*.staged`` file, a final leaf and
+    a racer's file are never published or removed.
+    """
+
+    path: Path
+    dev: int
+    inode: int
+    size: int
+    sha256: str
+
+
+def _staged_lstat(path: Path) -> os.stat_result:
+    info = os.lstat(path)
+    if stat.S_ISLNK(info.st_mode) or _is_link_like(path):
+        raise ArtifactOutputError(f"产物暂存文件是链接/重解析点: {path}")
+    if not stat.S_ISREG(info.st_mode):
+        raise ArtifactOutputError(f"产物暂存文件不是普通文件: {path}")
+    return info
+
+
+def _unlink_own_staged(path: Path, identity: tuple[int, int]) -> None:
+    """Remove a file only while it is still the exact inode we created."""
+    try:
+        if path.suffix != ".staged" or not os.path.lexists(path):
+            return
+        info = os.lstat(path)
+        if stat.S_ISLNK(info.st_mode) or _is_link_like(path):
+            return
+        if not stat.S_ISREG(info.st_mode):
+            return
+        if (info.st_dev, info.st_ino) != identity:
+            return
+        path.unlink(missing_ok=True)
+    except OSError:
+        pass
+
+
+def _verify_staged(staged: object, *, expected_parent: Path | None = None) -> Path:
+    """Prove ``staged`` is still the exact own regular ``.staged`` sibling."""
+    if not isinstance(staged, StagedArtifact):
+        raise ArtifactOutputError(
+            "产物暂存句柄必须是 stage_artifact_json 返回的 StagedArtifact 所有权描述"
+        )
+    path = staged.path
+    if not isinstance(path, Path) or not path.is_absolute():
+        raise ArtifactOutputError(f"产物暂存路径必须是绝对路径: {path}")
+    if path.suffix != ".staged":
+        raise ArtifactOutputError(f"产物暂存文件类型非法: {path}")
+    if expected_parent is not None and path.parent != expected_parent:
+        raise ArtifactOutputError(
+            f"产物暂存文件必须与最终目标同目录: {path} vs {expected_parent}"
+        )
+    try:
+        info = _staged_lstat(path)
+        data = path.read_bytes()
+    except OSError as error:
+        raise ArtifactOutputError(f"产物暂存文件检查失败: {error}") from error
+    if (info.st_dev, info.st_ino) != (staged.dev, staged.inode):
+        raise ArtifactOutputError(f"产物暂存文件身份已变化（inode 不匹配）: {path}")
+    if len(data) != staged.size or hashlib.sha256(data).hexdigest() != staged.sha256:
+        raise ArtifactOutputError(f"产物暂存文件内容已变化（bytes hash 不匹配）: {path}")
+    return path
+
+
 def resolve_artifact_destination(
     raw_path: str | Path,
     *,
@@ -397,15 +470,18 @@ def stage_artifact_json(
     env: VdEnv,
     run_root: Path | None,
     project_root: Path,
-) -> Path:
+) -> StagedArtifact:
     """Serialize JSON and write it to a private staged sibling file.
 
     The destination is validated first (resolver is pure); parent directories
     are created only here and only for a real write.  The staged bytes are
     flushed and fsynced, but the destination is **not** published: the caller
     publishes after its authoritative DB transaction commits (or discards the
-    staged sibling on rollback).  Failures are wrapped as
-    ``ArtifactOutputError`` so transaction/SQL errors stay distinguishable.
+    staged sibling on rollback).  The return value is the ownership
+    descriptor (``StagedArtifact``: absolute path, dev/inode, original bytes
+    size + sha256) that publish/discard must verify before touching the file.
+    Failures are wrapped as ``ArtifactOutputError`` so transaction/SQL errors
+    stay distinguishable.
     """
     try:
         text = json.dumps(payload, ensure_ascii=False, indent=1)
@@ -432,24 +508,41 @@ def stage_artifact_json(
         raise ArtifactOutputError(f"产物 JSON 目标校验/父目录创建失败: {error}") from error
 
     staged: Path | None = None
+    identity: tuple[int, int] | None = None
     try:
         fd, staged_name = tempfile.mkstemp(
             prefix=f".{destination.stem}.", suffix=".staged", dir=str(destination.parent)
         )
         staged = Path(staged_name)
-        with os.fdopen(fd, "w", encoding="utf-8", newline="\n") as handle:
-            handle.write(text)
+        if not staged.is_absolute():
+            raise ArtifactOutputError(f"产物暂存路径必须是绝对路径: {staged}")
+        info = _staged_lstat(staged)
+        identity = (info.st_dev, info.st_ino)
+        data = text.encode("utf-8")
+        with os.fdopen(fd, "wb") as handle:
+            handle.write(data)
             handle.flush()
             os.fsync(handle.fileno())
-        return staged
-    except (OSError, ValueError) as error:
-        if staged is not None:
-            discard_staged_artifact(staged)
+        if staged.read_bytes() != data:
+            raise ArtifactOutputError("产物 JSON 暂存写入后回读不一致")
+        final_info = _staged_lstat(staged)
+        return StagedArtifact(
+            path=staged,
+            dev=final_info.st_dev,
+            inode=final_info.st_ino,
+            size=len(data),
+            sha256=hashlib.sha256(data).hexdigest(),
+        )
+    except (OSError, ValueError, ArtifactOutputError) as error:
+        if staged is not None and identity is not None:
+            _unlink_own_staged(staged, identity)
+        if isinstance(error, ArtifactOutputError):
+            raise
         raise ArtifactOutputError(f"产物 JSON 暂存写入失败: {error}") from error
 
 
 def publish_staged_artifact(
-    staged: str | Path,
+    staged: StagedArtifact,
     raw_path: str | Path,
     *,
     env: VdEnv,
@@ -463,7 +556,11 @@ def publish_staged_artifact(
     state separately whether the DB committed and whether this publish/verify
     succeeded.  Existing final files are refused unless ``overwrite=True``
     (explicit in-place JSON refresh); the default preserves historical
-    evidence.  Parent-chain validation is repeated here.
+    evidence and uses only the truly atomic no-clobber primitive ``os.link``.
+    An existing leaf **or** a filesystem that cannot hard-link fails closed
+    with ``ArtifactOutputError``: there is no check-then-replace fallback, so a
+    racer's file can never be overwritten.  Parent-chain validation and the
+    staged ownership (path/identity/content) are verified here.
     """
     try:
         destination = resolve_artifact_destination(
@@ -476,22 +573,7 @@ def publish_staged_artifact(
     except PathIsolationError as error:
         raise ArtifactOutputError(f"产物 JSON 发布目标校验失败: {error}") from error
 
-    try:
-        staged_path = Path(staged)
-        if not staged_path.is_absolute():
-            raise ArtifactOutputError(f"产物暂存路径必须是绝对路径: {staged_path}")
-        if staged_path.parent != destination.parent:
-            raise ArtifactOutputError(
-                f"产物暂存文件必须与最终目标同目录: {staged_path} vs {destination}"
-            )
-        if staged_path.suffix != ".staged" or _is_link_like(staged_path):
-            raise ArtifactOutputError(f"产物暂存文件类型非法: {staged_path}")
-        info = os.lstat(staged_path)
-        if not stat.S_ISREG(info.st_mode):
-            raise ArtifactOutputError(f"产物暂存文件不是普通文件: {staged_path}")
-    except OSError as error:
-        raise ArtifactOutputError(f"产物暂存文件检查失败: {error}") from error
-
+    staged_path = _verify_staged(staged, expected_parent=destination.parent)
     if overwrite:
         try:
             os.replace(staged_path, destination)
@@ -503,30 +585,35 @@ def publish_staged_artifact(
         os.link(staged_path, destination)
     except FileExistsError as error:
         raise ArtifactOutputError(f"产物目标已存在，拒绝覆盖历史文件: {destination}") from error
-    except OSError:
-        if os.path.lexists(destination):
-            raise ArtifactOutputError(f"产物目标已存在，拒绝覆盖历史文件: {destination}") from None
-        try:
-            os.replace(staged_path, destination)
-        except OSError as error:
-            raise ArtifactOutputError(f"产物 JSON 发布失败: {error}") from error
-        return destination
-    with contextlib.suppress(OSError):
-        os.unlink(staged_path)
+    except OSError as error:
+        raise ArtifactOutputError(
+            "产物 JSON 目标无法以原子不覆盖方式发布（硬链接不可用/失败），"
+            f"拒绝改用覆盖语义: {destination}: {error}",
+        ) from error
+    discard_staged_artifact(staged)
     return destination
 
 
-def discard_staged_artifact(staged: str | Path) -> None:
-    """Best-effort removal of one ``stage_artifact_json`` sibling; never final."""
+def discard_staged_artifact(staged: object) -> None:
+    """Best-effort removal of **this run's own** staged sibling; never final.
+
+    Only a ``StagedArtifact`` descriptor can authorise a delete, and only while
+    the path is still the same absolute regular non-link ``.staged`` sibling
+    with the same dev/inode and the same content bytes.  A missing path (already
+    moved by a legitimate publish) is a no-op; anything replaced, re-linked or
+    owned by someone else is left untouched.
+    """
+    if not isinstance(staged, StagedArtifact):
+        return
     try:
-        path = Path(staged)
-        if path.suffix != ".staged" or _is_link_like(path):
+        path = staged.path
+        if not path.is_absolute() or path.suffix != ".staged":
             return
-        info = os.lstat(path)
-        if not stat.S_ISREG(info.st_mode):
+        if not os.path.lexists(path):
             return
+        _verify_staged(staged)
         path.unlink(missing_ok=True)
-    except OSError:
+    except (OSError, ArtifactOutputError):
         pass
 
 
@@ -537,13 +624,15 @@ def write_artifact_json(
     env: VdEnv,
     run_root: Path | None,
     project_root: Path,
-    overwrite: bool = True,
+    overwrite: bool = False,
 ) -> Path:
-    """Atomically write a JSON artifact leaf (existing JSON may be refreshed).
+    """Stage + publish one JSON artifact leaf; callers must pass ``overwrite``.
 
     Convenience for callers whose whole operation is one filesystem write; it
     is stage + publish, not a claim that the filesystem write is atomic with
-    any database transaction.
+    any database transaction.  The default is no-clobber (fail closed when the
+    leaf exists or the filesystem cannot hard-link); ``overwrite=True`` is the
+    explicit refresh of an existing JSON leaf.
     """
     staged = stage_artifact_json(
         raw_path, payload, env=env, run_root=run_root, project_root=project_root

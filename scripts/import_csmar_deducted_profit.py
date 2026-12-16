@@ -45,11 +45,13 @@ CSMAR 侧可用数据：FI_T2（披露财务指标）F020102「归属于上市�
 from __future__ import annotations
 
 import argparse
+import copy
 import hashlib
 import json
 import logging
 import sys
 import uuid
+from contextvars import ContextVar
 from datetime import UTC, datetime
 from pathlib import Path
 from typing import Any
@@ -74,6 +76,7 @@ from app.core.storage.update_lock import (  # noqa: E402
 )
 from scripts._maintenance_safety import (  # noqa: E402
     ArtifactOutputError,
+    StagedArtifact,
     discard_staged_artifact,
     publish_staged_artifact,
     reserve_backup_cohort,
@@ -105,9 +108,13 @@ EVIDENCE_FILENAME_PREFIX = "b1_deducted_profit_import_"
 EXIT_EVIDENCE_OUTPUT_ERROR = 4
 
 # main() 为一次待执行写库准备证据上下文；_apply() 在同一条真实事务里、
-# COMMIT 之前调用 select/stage（提交前失败会回滚目标行）。用模块级变量是为了
-# 保留既有 `_apply(duck, plan, backup_dir)` 调用契约/静态 mutation 锚点。
-_EVIDENCE_CONTEXT: dict[str, Any] | None = None
+# COMMIT 之前调用 select/stage（提交前失败会回滚目标行）。用 ContextVar 是为了
+# 保留既有 `_apply(duck, plan, backup_dir)` 调用契约/静态 mutation 锚点，同时
+# 让并发/嵌套 invocation 各自持有自己的 source/batch/staged/evidence_path，
+# 互不覆盖（task-242）。进程级单写者锁只保护同一个 DB，不等于全进程 mutex。
+_EVIDENCE_CONTEXT: ContextVar[dict[str, Any] | None] = ContextVar(
+    "csmar_deducted_evidence_context", default=None,
+)
 
 # CSMAR FI_T2 配套字段（本次只回填 F020102 到主链，其余记录到 raw_data 供后续 Phase B 使用）
 COMPANION = {
@@ -212,20 +219,35 @@ def _build_evidence_payload(
     before_nonnull: int,
     after_nonnull: int,
 ) -> dict[str, Any]:
-    if rows_written == planned_rows:
+    target_rows = int(context["target_rows"])
+    gaps: list[str] = []
+    if target_rows != planned_rows:
+        gaps.append(
+            f"missing_source_candidate(target_rows={target_rows}!=candidate_rows={planned_rows})"
+        )
+    if applied_rows != planned_rows:
+        gaps.append(
+            f"unparsable_or_stale_source_value(applied_rows={applied_rows}!=candidate_rows={planned_rows})"
+        )
+    if rows_written != planned_rows:
+        gaps.append(
+            f"write_count_difference(rows_written={rows_written}!=candidate_rows={planned_rows})"
+        )
+    if not gaps:
         status = "completed"
         reason = (
             f"writer committed {rows_written}/{planned_rows} planned candidate rows in one "
             "DuckDB transaction under exclusive_update after the three-table parquet backup; "
+            "every NULL target row had a real source candidate and was actually backfilled; "
             "written = lock-time before/after non-null counts"
         )
     else:
         status = "partial_publication"
         reason = (
             f"writer committed {rows_written}/{planned_rows} planned candidate rows in one "
-            f"DuckDB transaction; applied_rows={applied_rows}; unparsable source values or "
-            "stale target rows left planned rows unwritten — planned/actual separated, not "
-            "reported as full completion"
+            f"DuckDB transaction; applied_rows={applied_rows}; coverage gaps: "
+            + "; ".join(gaps)
+            + " — planned/actual separated, not reported as full completion"
         )
     return {
         "task": "Phase B1 CSMAR FI_T2 → income_statement.deducted_net_profit 回填",
@@ -252,23 +274,85 @@ def _build_evidence_payload(
     }
 
 
-def _publish_evidence(context: dict[str, Any]) -> Path:
+def _expected_published_payload(context: dict[str, Any], duck: DuckDBStore) -> dict[str, Any]:
+    """Rebuild the whole expected evidence dict from committed DB facts.
+
+    Every DB-derived field is re-read from the actual connection after COMMIT
+    (source_audit rows for this fetch_batch_id, fetch_batch stats, current
+    non-null counts and the rows really backfilled from this batch).  Facts that
+    only exist in the run context (planned/target/source counts, executed_at,
+    backup dir, evidence path) are the fallback source.  The caller compares the
+    complete published dict against this dict — keys and values.
+    """
+    batch_id = context["batch_id"]
+    with duck.read_connection() as conn:
+        lineage_rows = conn.execute(
+            """SELECT stock_code, field_name, CAST(report_date AS VARCHAR),
+                      CAST(value AS DOUBLE), source, fetch_batch_id, raw_response_hash,
+                      confidence, api_version, CAST(data_version AS VARCHAR), formula
+                 FROM source_audit WHERE fetch_batch_id = ?
+                 ORDER BY stock_code, report_date""",
+            [batch_id],
+        ).fetchall()
+        batch_rows = conn.execute(
+            "SELECT row_count FROM fetch_batch WHERE batch_id = ?", [batch_id]
+        ).fetchall()
+        after_nonnull = conn.execute(
+            f"SELECT COUNT(deducted_net_profit) FROM income_statement "
+            f"WHERE report_date BETWEEN DATE '{WINDOW_START}' AND DATE '{WINDOW_END}'"
+        ).fetchone()[0]
+        written = conn.execute(
+            f"""SELECT COUNT(*) FROM income_statement AS t
+                  JOIN source_audit AS a
+                    ON a.fetch_batch_id = ? AND a.stock_code = t.stock_code
+                   AND a.report_date = t.report_date AND a.field_name = ?
+                 WHERE t.report_date BETWEEN DATE '{WINDOW_START}' AND DATE '{WINDOW_END}'
+                   AND t.deducted_net_profit = a.value""",
+            [batch_id, FIELD],
+        ).fetchone()[0]
+    if len(batch_rows) != 1:
+        raise ArtifactOutputError(
+            f"fetch_batch 中本批次行数异常（应为 1）: batch_id={batch_id} rows={len(batch_rows)}"
+        )
+    expected_lineage = context.get("expected_lineage")
+    if expected_lineage is not None:
+        actual = sorted(tuple(row) for row in lineage_rows)
+        wanted = sorted(tuple(row) for row in expected_lineage)
+        if actual != wanted:
+            raise ArtifactOutputError(
+                "source_audit 中本批次 lineage 内容与写入前记录不一致"
+            )
+    return _build_evidence_payload(
+        context=context,
+        evidence_path=context["path"],
+        backup_dir=context["backup_dir"],
+        batch_id=batch_id,
+        planned_rows=int(context["planned_rows"]),
+        applied_rows=int(batch_rows[0][0]),
+        rows_written=int(written),
+        lineage_rows=int(len(lineage_rows)),
+        before_nonnull=int(after_nonnull - written),
+        after_nonnull=int(after_nonnull),
+    )
+
+
+def _publish_evidence(context: dict[str, Any], duck: DuckDBStore) -> Path:
     """Publish the pre-commit staged JSON after DB commit, then read it back.
 
     The staged bytes were fsynced before COMMIT.  Publishing is a separate
     filesystem step: if it fails after the DB commit, the caller reports
     ``data_committed=True`` / ``evidence_written=False`` and exits non-zero;
-    it never claims rollback or completion.
+    it never claims rollback or completion.  Readback verifies the published
+    bytes against the ownership descriptor recorded at stage time (never by
+    re-reading a possibly tampered staged payload) and compares the **entire**
+    published dict against the dict rebuilt from committed DB facts.
     """
     staged = context.get("staged")
     evidence_path = context.get("path")
-    payload = context.get("payload")
-    if staged is None or evidence_path is None or payload is None:
+    if staged is None or evidence_path is None:
         raise ArtifactOutputError("没有可发布的证据 JSON 暂存文件")
-    try:
-        expected_bytes = staged.read_bytes()
-    except OSError as error:
-        raise ArtifactOutputError(f"读取证据暂存文件失败: {error}") from error
+    if not isinstance(staged, StagedArtifact):
+        raise ArtifactOutputError("证据暂存句柄不是本次 stage 的所有权描述")
     published = publish_staged_artifact(
         staged,
         evidence_path,
@@ -277,13 +361,17 @@ def _publish_evidence(context: dict[str, Any]) -> Path:
         project_root=context["project_root"],
         overwrite=False,
     )
+    context["staged_owner"] = staged
     context["staged"] = None
     context["published"] = published
     try:
         actual_bytes = published.read_bytes()
     except OSError as error:
         raise ArtifactOutputError(f"读取已发布证据文件失败: {error}") from error
-    if actual_bytes != expected_bytes:
+    if (
+        len(actual_bytes) != staged.size
+        or hashlib.sha256(actual_bytes).hexdigest() != staged.sha256
+    ):
         raise ArtifactOutputError("已发布证据文件字节与提交前暂存内容不一致")
     try:
         parsed = json.loads(actual_bytes.decode("utf-8"))
@@ -291,11 +379,14 @@ def _publish_evidence(context: dict[str, Any]) -> Path:
         raise ArtifactOutputError(f"已发布证据 JSON 不可解析: {error}") from error
     if not isinstance(parsed, dict):
         raise ArtifactOutputError("已发布证据 JSON 顶层不是对象")
-    for key in ("batch_id", "rows_written", "candidate_rows", "backup_dir", "evidence_path", "status"):
-        if parsed.get(key) != payload.get(key):
-            raise ArtifactOutputError(f"已发布证据字段 {key} 与真实结果不一致")
-    if parsed.get("data_committed") is not True or parsed.get("evidence_written") is not True:
-        raise ArtifactOutputError("已发布证据未记录 data_committed/evidence_written 事实")
+    expected = copy.deepcopy(_expected_published_payload(context, duck))
+    if parsed != expected:
+        differing = sorted(
+            key for key in set(parsed) | set(expected) if parsed.get(key) != expected.get(key)
+        )
+        raise ArtifactOutputError(
+            f"已发布证据与提交后真实数据库事实不一致: {differing or '键集合不同'}"
+        )
     context["evidence_written"] = True
     return published
 
@@ -305,10 +396,16 @@ def _cleanup_evidence_output(context: dict[str, Any] | None, *, remove_published
         return
     _discard_context_staged(context)
     published = context.get("published")
-    if remove_published and isinstance(published, Path):
+    owner = context.get("staged_owner")
+    if remove_published and isinstance(published, Path) and isinstance(owner, StagedArtifact):
         try:
             if published.is_file() and not published.is_symlink():
-                published.unlink(missing_ok=True)
+                data = published.read_bytes()
+                if (
+                    len(data) == owner.size
+                    and hashlib.sha256(data).hexdigest() == owner.sha256
+                ):
+                    published.unlink(missing_ok=True)
         except OSError:
             pass
     context["published"] = None
@@ -338,7 +435,7 @@ def _apply(duck: DuckDBStore, plan: pd.DataFrame, backup_dir: Path) -> dict:
     frame["value"] = pd.to_numeric(frame["value"], errors="coerce")
     frame = frame.dropna(subset=["value"])
 
-    context = _EVIDENCE_CONTEXT
+    context = _EVIDENCE_CONTEXT.get()
     evidence_path: Path | None = None
     if context is not None:
         context["batch_id"] = batch_id
@@ -454,6 +551,30 @@ def _apply(duck: DuckDBStore, plan: pd.DataFrame, backup_dir: Path) -> dict:
                 )
                 context["staged"] = staged
                 context["payload"] = payload
+                context["planned_rows"] = int(len(plan))
+                context["backup_dir"] = backup_dir
+                context["expected_lineage"] = [
+                    (
+                        str(code),
+                        FIELD,
+                        report_date.strftime("%Y-%m-%d"),
+                        float(value),
+                        SOURCE_NAME,
+                        batch_id,
+                        raw_hash,
+                        CONFIDENCE,
+                        API_VERSION,
+                        "1",
+                        FORMULA_NOTE,
+                    )
+                    for code, report_date, value, raw_hash in zip(
+                        frame["stock_code"],
+                        frame["report_date"],
+                        frame["value"],
+                        lin["raw_response_hash"],
+                        strict=True,
+                    )
+                ]
                 context["status"] = payload["status"]
                 context["rows_written"] = rows_written
     except BaseException:
@@ -465,7 +586,6 @@ def _apply(duck: DuckDBStore, plan: pd.DataFrame, backup_dir: Path) -> dict:
 
 
 def main(argv: list[str] | None = None) -> int:
-    global _EVIDENCE_CONTEXT
     ap = argparse.ArgumentParser(description="CSMAR FI_T2 → income_statement.deducted_net_profit 回填")
     ap.add_argument("--source", type=Path, default=DEFAULT_SOURCE, help="CSMAR FI_T2.dta 所在目录")
     ap.add_argument("--yes", action="store_true", default=False, help="确认写库（默认 dry-run）")
@@ -530,7 +650,7 @@ def main(argv: list[str] | None = None) -> int:
     guard_writable_or_exit(
         duck, ("income_statement", "source_audit", "fetch_batch"), logger=logger
     )
-    _EVIDENCE_CONTEXT = {
+    context: dict[str, Any] = {
         "evidence_dir": evidence_dir,
         "evidence_stem": evidence_stem,
         "executed_at": datetime.now(UTC).isoformat(),
@@ -541,14 +661,14 @@ def main(argv: list[str] | None = None) -> int:
         "run_root": paths.run_root,
         "project_root": PROJECT_ROOT,
     }
-    context: dict[str, Any] = _EVIDENCE_CONTEXT
+    token = _EVIDENCE_CONTEXT.set(context)
     # Backup and write are one coordinated phase under the single writer lock.
     try:
         with exclusive_update(paths.duckdb_path):
             backup_dir = _backup(duck, "csmar-deducted-profit")
             result = _apply(duck, plan, backup_dir)
             try:
-                evidence_path = _publish_evidence(context)
+                evidence_path = _publish_evidence(context, duck)
             except Exception as error:  # noqa: BLE001 - after COMMIT never report rollback/completed
                 _cleanup_evidence_output(context, remove_published=True)
                 logger.error(
@@ -561,10 +681,10 @@ def main(argv: list[str] | None = None) -> int:
                     error,
                 )
                 return EXIT_EVIDENCE_OUTPUT_ERROR
-        logger.info("写库完成: %s", result)
         logger.info("证据 JSON: %s", evidence_path)
         status = context.get("status", "completed")
         if status == "completed":
+            logger.info("写库完成: %s", result)
             logger.info("下一步: vd data compute_indicators  (重算 indicator_snapshot 的 3 个扣非派生字段)")
             return 0
         logger.error(
@@ -598,7 +718,7 @@ def main(argv: list[str] | None = None) -> int:
         logger.error("检测到其他写者持锁，拒绝并发写入: %s", error)
         raise SystemExit(3) from None
     finally:
-        _EVIDENCE_CONTEXT = None
+        _EVIDENCE_CONTEXT.reset(token)
 
 
 if __name__ == "__main__":

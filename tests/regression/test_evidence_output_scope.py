@@ -20,6 +20,8 @@
 """
 from __future__ import annotations
 
+import contextvars
+import errno
 import json
 import os
 import shutil
@@ -309,7 +311,8 @@ def test_same_second_consecutive_batches_keep_unique_evidence_and_old_bytes(
     _wire_write_cli(monkeypatch, database_paths, project, datetime(2026, 12, 16, 3, 4, 5))
     _mock_source(monkeypatch, [("600001", date(2024, 12, 31), 11.5)])
 
-    assert deducted.main(["--source", str(tmp_path / "src"), "--yes"]) == 0
+    # target_rows=2 but only one source candidate -> partial_publication (rc=1).
+    assert deducted.main(["--source", str(tmp_path / "src"), "--yes"]) == 1
     first_path = project / _EVIDENCE_REL / _EVIDENCE_NAME
     first_bytes = first_path.read_bytes()
     first_payload = json.loads(first_bytes.decode("utf-8"))
@@ -326,6 +329,8 @@ def test_same_second_consecutive_batches_keep_unique_evidence_and_old_bytes(
     second_payload = json.loads(second_path.read_bytes().decode("utf-8"))
     assert first_payload["batch_id"] != second_payload["batch_id"]
     assert first_payload["rows_written"] == 1 and second_payload["rows_written"] == 1
+    assert first_payload["status"] == "partial_publication"
+    assert second_payload["status"] == "completed"
     assert second_payload["evidence_path"] == str(second_path)
     assert first_parquet.read_bytes() == first_parquet_bytes
     assert str(first_backup) != second_payload["backup_dir"]
@@ -514,6 +519,10 @@ def test_artifact_leaf_allows_existing_json_update_while_backup_leaf_stays_immut
     # Existing regular JSON is a legitimate in-place refresh only when requested.
     with pytest.raises(PathIsolationError):
         safety.resolve_artifact_destination(json_path, allow_existing_file=False, **kwargs)
+    # Default is no-clobber: an existing JSON leaf is refused unless overwrite=True.
+    with pytest.raises(safety.ArtifactOutputError):
+        safety.write_artifact_json(json_path, {"round": 2}, **kwargs)
+    assert json.loads(json_path.read_bytes().decode("utf-8")) == {"round": 1}
     updated = safety.write_artifact_json(json_path, {"round": 2}, overwrite=True, **kwargs)
     assert canonicalize_path(updated) == canonicalize_path(json_path)
     assert json.loads(updated.read_bytes().decode("utf-8")) == {"round": 2}
@@ -530,3 +539,163 @@ def test_artifact_leaf_allows_existing_json_update_while_backup_leaf_stays_immut
     dir_leaf.mkdir()
     with pytest.raises(PathIsolationError):
         safety.resolve_artifact_destination(dir_leaf, **kwargs)
+
+
+def test_default_publish_is_atomic_no_clobber_and_keeps_racer_sentinel(
+    database_paths: DatabasePathSet,
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Unsupported hard link must fail closed; a racer's sentinel is never overwritten."""
+    _assert_isolated(database_paths)
+    project = tmp_path / "project"
+    evidence_dir = project / _EVIDENCE_REL
+    evidence_dir.mkdir(parents=True)
+    kwargs = {"env": VdEnv.TEST, "run_root": database_paths.run_root, "project_root": project}
+    final = evidence_dir / "e.json"
+    staged = safety.stage_artifact_json(final, {"case": "racer"}, **kwargs)
+    assert isinstance(staged, safety.StagedArtifact)
+    real_link = os.link
+    real_lexists = os.path.lexists
+
+    def unsupported_link(src: Any, dst: Any) -> None:
+        raise OSError(errno.EPERM, "simulated hardlink unsupported")
+
+    def racer_lexists(path: Any) -> bool:
+        if Path(path) == final:
+            if not real_lexists(final):
+                final.write_bytes(b"RACER-SENTINEL")
+            return False
+        return real_lexists(path)
+
+    monkeypatch.setattr(os, "link", unsupported_link)
+    monkeypatch.setattr(os.path, "lexists", racer_lexists)
+    with pytest.raises(safety.ArtifactOutputError):
+        safety.publish_staged_artifact(staged, final, overwrite=False, **kwargs)
+    monkeypatch.setattr(os, "link", real_link)
+    monkeypatch.setattr(os.path, "lexists", real_lexists)
+    assert final.read_bytes() == b"RACER-SENTINEL"
+    # The staged sibling is still owned by us and can be discarded safely.
+    safety.discard_staged_artifact(staged)
+    assert not any(path.name.endswith(".staged") for path in evidence_dir.iterdir())
+
+
+def test_discard_only_removes_own_staged_and_keeps_other_and_final_staged(
+    database_paths: DatabasePathSet,
+    tmp_path: Path,
+) -> None:
+    """Only this run's descriptor may authorise a delete (task-242 F2)."""
+    _assert_isolated(database_paths)
+    project = tmp_path / "project"
+    evidence_dir = project / _EVIDENCE_REL
+    evidence_dir.mkdir(parents=True)
+    kwargs = {"env": VdEnv.TEST, "run_root": database_paths.run_root, "project_root": project}
+    own = safety.stage_artifact_json(evidence_dir / "own.json", {"case": "own"}, **kwargs)
+    other = evidence_dir / "other.staged"
+    other.write_bytes(b"OTHER-OWNER-KEEP")
+    final_staged = evidence_dir / "final.staged"
+    final_staged.write_bytes(b"FINAL-SENTINEL-KEEP")
+    safety.discard_staged_artifact(own)
+    assert not own.path.exists()
+    # A plain path or a foreign descriptor is never deleted.
+    safety.discard_staged_artifact(other)
+    safety.discard_staged_artifact(final_staged)
+    assert other.read_bytes() == b"OTHER-OWNER-KEEP"
+    assert final_staged.read_bytes() == b"FINAL-SENTINEL-KEEP"
+    # A replaced staged path (new inode) must not be deleted either.
+    replaced = safety.stage_artifact_json(evidence_dir / "replaced.json", {"case": "replaced"}, **kwargs)
+    replaced.path.unlink()
+    replaced.path.write_bytes(b"RACER-REPLACED")
+    safety.discard_staged_artifact(replaced)
+    assert replaced.path.read_bytes() == b"RACER-REPLACED"
+
+
+def test_tampered_staged_lineage_rows_fails_after_commit_with_independent_facts(
+    monkeypatch: pytest.MonkeyPatch,
+    database_paths: DatabasePathSet,
+    duckdb_store: Any,
+    tmp_path: Path,
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    """A tampered staged field must be rejected after COMMIT (task-242 F3)."""
+    _assert_isolated(database_paths)
+    _seed_targets(duckdb_store)
+    project = tmp_path / "project"
+    project.mkdir()
+    _wire_write_cli(monkeypatch, database_paths, project, datetime(2026, 12, 16, 3, 4, 5))
+    _mock_source(monkeypatch, [
+        ("600001", date(2024, 12, 31), 11.5),
+        ("600002", date(2024, 12, 31), 22.5),
+    ])
+    real_stage = deducted.stage_artifact_json
+
+    def tampering_stage(*args: Any, **kwargs: Any) -> Any:
+        staged = real_stage(*args, **kwargs)
+        payload = json.loads(staged.path.read_bytes().decode("utf-8"))
+        payload["lineage_rows"] = 999
+        staged.path.write_bytes(json.dumps(payload, ensure_ascii=False, indent=1).encode("utf-8"))
+        return staged
+
+    monkeypatch.setattr(deducted, "stage_artifact_json", tampering_stage)
+    caplog.set_level("INFO", logger=deducted.__name__)
+
+    assert deducted.main(["--source", str(tmp_path / "src"), "--yes"]) == 4
+
+    assert _deducted_rows(duckdb_store) == [
+        ("600001", date(2024, 12, 31), 11.5),
+        ("600002", date(2024, 12, 31), 22.5),
+        ("600003", date(2024, 12, 31), 7.0),
+    ]
+    with duckdb_store.read_connection() as conn:
+        assert conn.execute("SELECT COUNT(*) FROM fetch_batch").fetchone()[0] == 1
+        assert conn.execute("SELECT COUNT(*) FROM source_audit").fetchone()[0] == 2
+    assert _evidence_files(project) == []
+    joined = "\n".join(record.getMessage() for record in caplog.records)
+    assert "state=data_committed data_committed=True evidence_written=False rolled_back=False" in joined
+    assert "写库完成" not in joined and "completed" not in joined
+
+
+def test_unmatched_source_candidate_is_partial_publication_rc1(
+    monkeypatch: pytest.MonkeyPatch,
+    database_paths: DatabasePathSet,
+    duckdb_store: Any,
+    tmp_path: Path,
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    """target_rows != candidate_rows must never be reported as completed."""
+    _assert_isolated(database_paths)
+    _seed_targets(duckdb_store)
+    project = tmp_path / "project"
+    project.mkdir()
+    _wire_write_cli(monkeypatch, database_paths, project, datetime(2026, 12, 16, 3, 4, 5))
+    _mock_source(monkeypatch, [("600001", date(2024, 12, 31), 11.5)])
+    caplog.set_level("INFO", logger=deducted.__name__)
+
+    assert deducted.main(["--source", str(tmp_path / "src"), "--yes"]) == 1
+
+    ev_path = project / _EVIDENCE_REL / _EVIDENCE_NAME
+    payload = json.loads(ev_path.read_bytes().decode("utf-8"))
+    assert payload["status"] == "partial_publication"
+    assert payload["target_rows"] == 2 and payload["candidate_rows"] == 1
+    assert payload["unmatched_target_rows"] == 1
+    assert "missing_source_candidate" in payload["reason"]
+    assert payload["data_committed"] is True and payload["evidence_written"] is True
+    joined = "\n".join(record.getMessage() for record in caplog.records)
+    assert "仅部分发布" in joined and "下一步:" not in joined and "写库完成" not in joined
+
+
+def test_evidence_context_is_invocation_local_not_process_global(
+) -> None:
+    """Two invocations must not share one mutable evidence context (task-242)."""
+    assert isinstance(deducted._EVIDENCE_CONTEXT, contextvars.ContextVar)
+    first: dict[str, Any] = {"evidence_stem": "a"}
+    second: dict[str, Any] = {"evidence_stem": "b"}
+    token = deducted._EVIDENCE_CONTEXT.set(first)
+    try:
+        other_context = contextvars.copy_context()
+        assert deducted._EVIDENCE_CONTEXT.get() is first
+        other_context.run(deducted._EVIDENCE_CONTEXT.set, second)
+        assert deducted._EVIDENCE_CONTEXT.get() is first
+    finally:
+        deducted._EVIDENCE_CONTEXT.reset(token)
+    assert deducted._EVIDENCE_CONTEXT.get() is None
