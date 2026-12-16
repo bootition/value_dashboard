@@ -1148,14 +1148,16 @@ def test_prune_leaf_swap_to_junction_at_unlink_preserves_victim(
     tmp_path: Path, monkeypatch,
 ) -> None:
     """F1 叶子替换：待删文件在被 unlink 前换成 junction → 无论是否中止都不得跟随/不删 victim。"""
+    if os.name != "nt":
+        pytest.skip("句柄级删除只在 Windows 分支执行")
     victim = tmp_path / "victim-keep"
     victim.mkdir()
     (victim / "keep.txt").write_bytes(b"victim-keep-bytes")
     candidate = _make_owned_dir(tmp_path, "vd-scoped-leaf-swap")
-    real_unlink = os.unlink
+    real_delete = hygiene._windows_delete_verified_file
     state = {"swapped": False}
 
-    def unlink_hook(path, *args, **kwargs):  # noqa: ANN001, ANN002, ANN003, ANN202
+    def delete_hook(path, **kwargs):  # noqa: ANN001, ANN003, ANN202
         target = Path(os.fspath(path))
         if (
             not state["swapped"]
@@ -1163,12 +1165,12 @@ def test_prune_leaf_swap_to_junction_at_unlink_preserves_victim(
             and target.name.startswith(".vd-quarantine-file-")
         ):
             state["swapped"] = True
-            real_unlink(target)
+            os.unlink(target)
             if not _make_junction(target, victim):
                 raise OSError("无法创建 junction")
-        return real_unlink(path, *args, **kwargs)
+        return real_delete(path, **kwargs)
 
-    monkeypatch.setattr(os, "unlink", unlink_hook)
+    monkeypatch.setattr(hygiene, "_windows_delete_verified_file", delete_hook)
     try:
         removed = hygiene.prune(
             tmp_path, older_than_minutes=60, dry_run=False, active_grace_seconds=0.0
@@ -1265,11 +1267,13 @@ def test_prune_rejects_new_unknown_child_during_delete(
     tmp_path: Path, monkeypatch,
 ) -> None:
     """F1 新/未知子项：删除过程中目录里多出未在快照中的项 → 立即中止并回滚。"""
+    if os.name != "nt":
+        pytest.skip("句柄级删除只在 Windows 分支执行")
     candidate = _make_owned_dir(tmp_path, "vd-scoped-unknown-child")
-    real_unlink = os.unlink
+    real_delete = hygiene._windows_delete_verified_file
     state = {"injected": False}
 
-    def unlink_hook(path, *args, **kwargs):  # noqa: ANN001, ANN002, ANN003, ANN202
+    def delete_hook(path, **kwargs):  # noqa: ANN001, ANN003, ANN202
         target = Path(os.fspath(path))
         if (
             not state["injected"]
@@ -1278,9 +1282,9 @@ def test_prune_rejects_new_unknown_child_during_delete(
         ):
             state["injected"] = True
             (target.parent / "unknown-child.bin").write_bytes(b"unknown-bytes")
-        return real_unlink(path, *args, **kwargs)
+        return real_delete(path, **kwargs)
 
-    monkeypatch.setattr(os, "unlink", unlink_hook)
+    monkeypatch.setattr(hygiene, "_windows_delete_verified_file", delete_hook)
     with pytest.raises(hygiene.CleanupFailedError) as excinfo:
         hygiene.prune(tmp_path, older_than_minutes=60, dry_run=False, active_grace_seconds=0.0)
     assert state["injected"]
@@ -1306,6 +1310,11 @@ def test_prune_failure_restores_original_names_and_leaf_bytes(
         return real_unlink(path, *args, **kwargs)
 
     monkeypatch.setattr(os, "unlink", unlink_trap)
+    if os.name == "nt":
+        def handle_delete_trap(*args, **kwargs):  # noqa: ANN002, ANN003, ANN202
+            raise PermissionError("injected handle delete failure")
+
+        monkeypatch.setattr(hygiene, "_windows_delete_verified_file", handle_delete_trap)
     with pytest.raises(hygiene.CleanupFailedError) as excinfo:
         hygiene.prune(tmp_path, older_than_minutes=60, dry_run=False, active_grace_seconds=0.0)
     assert candidate.exists()
@@ -1347,6 +1356,271 @@ def test_scoped_swap_between_validations_preserves_foreign_active_and_keep(
     assert (root / "keep.txt").read_bytes() == b"foreign-keep-bytes"
     assert (root / hygiene.ACTIVE_MARKER).exists(), "foreign .vd-active 在二次校验前绝不能被 unlink"
     assert moved.exists() and (moved / hygiene.OWNER_MARKER).is_file()
+    assert "cleanup_failed" in str(excinfo.value)
+
+
+# ─── 7. 2026-12-16 task-267：F1a 预隔离身份清单、F1b 句柄级/身份复核删除 ──────────────
+
+
+def test_prune_pre_snapshot_child_foreign_dir_preserves_victim_bytes(
+    tmp_path: Path, monkeypatch,
+) -> None:
+    """F1a：root 隔离前把 candidate/sub 换成 foreign 目录 → 清单不一致，回滚且字节保留。"""
+    victim = tmp_path / "victim"
+    victim.mkdir()
+    (victim / "keep.txt").write_bytes(b"victim-keep-bytes")
+    candidate = _make_owned_dir(tmp_path, "vd-scoped-presnap-dir")
+    (candidate / "sub").mkdir()
+    (candidate / "sub" / "inner.txt").write_bytes(b"inner-bytes")
+    _age_tree(candidate)
+    moved = tmp_path / "moved-original-sub"
+    real_replace = os.replace
+    state = {"swapped": False}
+
+    def replace_hook(src, dst, *args, **kwargs):  # noqa: ANN001, ANN002, ANN003, ANN202
+        if not state["swapped"] and Path(src) == candidate:
+            state["swapped"] = True
+            real_replace(candidate / "sub", moved)
+            real_replace(victim, candidate / "sub")
+        return real_replace(src, dst, *args, **kwargs)
+
+    monkeypatch.setattr(os, "replace", replace_hook)
+    with pytest.raises(hygiene.CleanupFailedError) as excinfo:
+        hygiene.prune(tmp_path, older_than_minutes=60, dry_run=False, active_grace_seconds=0.0)
+    assert state["swapped"]
+    assert excinfo.value.removed == []
+    assert candidate.exists(), "失败后 root 必须回滚"
+    assert (candidate / "sub" / "keep.txt").read_bytes() == b"victim-keep-bytes", (
+        "attacker 把 victim 目录 rename 进候选后，字节必须保留（随回滚位于 candidate/sub）"
+    )
+    assert (moved / "inner.txt").read_bytes() == b"inner-bytes"
+
+
+def test_prune_pre_snapshot_child_foreign_file_preserves_victim_bytes(
+    tmp_path: Path, monkeypatch,
+) -> None:
+    """F1a：root 隔离前把 victim 文件换到 payload.bin → 清单身份不一致，回滚且字节保留。"""
+    victim = tmp_path / "victim"
+    victim.mkdir()
+    (victim / "keep.txt").write_bytes(b"victim-keep-bytes")
+    candidate = _make_owned_dir(tmp_path, "vd-scoped-presnap-file")
+    original_payload = (candidate / "payload.bin").read_bytes()
+    moved = tmp_path / "moved-original-payload"
+    real_replace = os.replace
+    state = {"swapped": False}
+
+    def replace_hook(src, dst, *args, **kwargs):  # noqa: ANN001, ANN002, ANN003, ANN202
+        if not state["swapped"] and Path(src) == candidate:
+            state["swapped"] = True
+            real_replace(candidate / "payload.bin", moved)
+            real_replace(victim / "keep.txt", candidate / "payload.bin")
+        return real_replace(src, dst, *args, **kwargs)
+
+    monkeypatch.setattr(os, "replace", replace_hook)
+    with pytest.raises(hygiene.CleanupFailedError) as excinfo:
+        hygiene.prune(tmp_path, older_than_minutes=60, dry_run=False, active_grace_seconds=0.0)
+    assert state["swapped"]
+    assert excinfo.value.removed == []
+    assert candidate.exists()
+    assert (candidate / "payload.bin").read_bytes() == b"victim-keep-bytes"
+    assert moved.read_bytes() == original_payload
+
+
+def test_prune_snapshot_lstat_child_foreign_dir_preserves_victim_bytes(
+    tmp_path: Path, monkeypatch,
+) -> None:
+    """F1a：隔离后首次清单 lstat 前把 sub 换成 foreign 目录 → 清单不一致，回滚且字节保留。"""
+    victim = tmp_path / "victim"
+    victim.mkdir()
+    (victim / "keep.txt").write_bytes(b"victim-keep-bytes")
+    candidate = _make_owned_dir(tmp_path, "vd-scoped-snaplst-dir")
+    (candidate / "sub").mkdir()
+    (candidate / "sub" / "inner.txt").write_bytes(b"inner-bytes")
+    _age_tree(candidate)
+    moved = tmp_path / "moved-original-sub"
+    real_lstat = os.lstat
+    real_replace = os.replace
+    state = {"swapped": False}
+
+    def lstat_hook(path, *args, **kwargs):  # noqa: ANN001, ANN002, ANN003, ANN202
+        target = Path(os.fspath(path))
+        if (
+            not state["swapped"]
+            and target.name == "sub"
+            and target.parent.name.startswith(".vd-quarantine-dir-")
+        ):
+            state["swapped"] = True
+            real_replace(target, moved)
+            real_replace(victim, target)
+        return real_lstat(path, *args, **kwargs)
+
+    monkeypatch.setattr(os, "lstat", lstat_hook)
+    with pytest.raises(hygiene.CleanupFailedError) as excinfo:
+        hygiene.prune(tmp_path, older_than_minutes=60, dry_run=False, active_grace_seconds=0.0)
+    assert state["swapped"]
+    assert excinfo.value.removed == []
+    assert candidate.exists()
+    assert (candidate / "sub" / "keep.txt").read_bytes() == b"victim-keep-bytes"
+    assert (moved / "inner.txt").read_bytes() == b"inner-bytes"
+
+
+def test_prune_handle_delete_swap_to_victim_file_never_deletes_victim(
+    tmp_path: Path, monkeypatch,
+) -> None:
+    """F1b：删除前把 quarantine 文件换成 victim 文件 → 句柄身份复核拒绝，victim 字节保留。"""
+    if os.name != "nt":
+        pytest.skip("句柄级删除只在 Windows 分支执行")
+    victim = tmp_path / "victim"
+    victim.mkdir()
+    (victim / "keep.txt").write_bytes(b"victim-keep-bytes")
+    candidate = _make_owned_dir(tmp_path, "vd-scoped-handle-victim")
+    (candidate / "payload.bin").write_bytes(b"original-readable-payload")
+    os.chmod(candidate / "payload.bin", stat.S_IREAD)
+    _age_tree(candidate)
+    payload_info = os.lstat(candidate / "payload.bin")
+    payload_identity = (payload_info.st_dev, payload_info.st_ino)
+    moved = tmp_path / "moved-original-payload"
+    real_delete = hygiene._windows_delete_verified_file
+    state = {"swapped": False}
+
+    def delete_hook(path, **kwargs):  # noqa: ANN001, ANN003, ANN202
+        target = Path(os.fspath(path))
+        if not state["swapped"] and kwargs.get("expected_identity") == payload_identity:
+            state["swapped"] = True
+            os.replace(target, moved)
+            os.replace(victim / "keep.txt", target)
+        return real_delete(path, **kwargs)
+
+    monkeypatch.setattr(hygiene, "_windows_delete_verified_file", delete_hook)
+    with pytest.raises(hygiene.CleanupFailedError) as excinfo:
+        hygiene.prune(tmp_path, older_than_minutes=60, dry_run=False, active_grace_seconds=0.0)
+    assert state["swapped"]
+    assert excinfo.value.removed == []
+    assert candidate.exists()
+    assert (candidate / "payload.bin").read_bytes() == b"victim-keep-bytes"
+    assert moved.read_bytes() == b"original-readable-payload"
+
+
+def test_prune_handle_delete_hardlink_swap_preserves_victim_metadata(
+    tmp_path: Path, monkeypatch,
+) -> None:
+    """F1b：quarantine 文件被换成 victim 只读 hardlink → 身份不符，绝不 chmod/改共享 inode 属性。"""
+    if os.name != "nt":
+        pytest.skip("句柄级删除只在 Windows 分支执行")
+    victim = tmp_path / "victim"
+    victim.mkdir()
+    precious = victim / "precious.bin"
+    precious.write_bytes(b"precious-victim-bytes")
+    os.chmod(precious, stat.S_IREAD)
+    before = os.stat(precious)
+    before_fact = (
+        bool(before.st_mode & stat.S_IWRITE),
+        getattr(before, "st_file_attributes", 0),
+    )
+    candidate = _make_owned_dir(tmp_path, "vd-scoped-handle-hardlink")
+    (candidate / "payload.bin").write_bytes(b"original-readable-payload")
+    os.chmod(candidate / "payload.bin", stat.S_IREAD)
+    _age_tree(candidate)
+    payload_info = os.lstat(candidate / "payload.bin")
+    payload_identity = (payload_info.st_dev, payload_info.st_ino)
+    moved = tmp_path / "moved-original-payload"
+    real_delete = hygiene._windows_delete_verified_file
+    state = {"swapped": False}
+
+    def delete_hook(path, **kwargs):  # noqa: ANN001, ANN003, ANN202
+        target = Path(os.fspath(path))
+        if not state["swapped"] and kwargs.get("expected_identity") == payload_identity:
+            state["swapped"] = True
+            os.replace(target, moved)
+            os.link(precious, target)
+        return real_delete(path, **kwargs)
+
+    monkeypatch.setattr(hygiene, "_windows_delete_verified_file", delete_hook)
+    with pytest.raises(hygiene.CleanupFailedError) as excinfo:
+        hygiene.prune(tmp_path, older_than_minutes=60, dry_run=False, active_grace_seconds=0.0)
+    assert state["swapped"]
+    assert excinfo.value.removed == []
+    after = os.stat(precious)
+    assert (bool(after.st_mode & stat.S_IWRITE), getattr(after, "st_file_attributes", 0)) == before_fact
+    assert precious.read_bytes() == b"precious-victim-bytes"
+    assert moved.read_bytes() == b"original-readable-payload"
+
+
+def test_prune_readonly_file_deletes_via_handle_without_path_unlink_or_chmod(
+    tmp_path: Path, monkeypatch,
+) -> None:
+    """F1b：只读文件走句柄级属性清理+删除，不再对 quarantine 路径调用 os.unlink/os.chmod。"""
+    if os.name != "nt":
+        pytest.skip("句柄级删除只在 Windows 分支执行")
+    candidate = _make_owned_dir(tmp_path, "vd-scoped-readonly-handle")
+    os.chmod(candidate / "payload.bin", stat.S_IREAD)
+    _age_tree(candidate)
+    path_calls: list[tuple[str, str]] = []
+    real_unlink = os.unlink
+    real_chmod = os.chmod
+
+    def unlink_trap(path, *args, **kwargs):  # noqa: ANN001, ANN002, ANN003, ANN202
+        target = Path(os.fspath(path))
+        if target.name.startswith(".vd-quarantine-file-"):
+            path_calls.append(("unlink", target.name))
+            raise AssertionError("quarantine 文件不得再走按路径 os.unlink")
+        return real_unlink(path, *args, **kwargs)
+
+    def chmod_trap(path, mode, *args, **kwargs):  # noqa: ANN001, ANN002, ANN003, ANN202
+        target = Path(os.fspath(path))
+        if target.name.startswith(".vd-quarantine-file-"):
+            path_calls.append(("chmod", target.name))
+            raise AssertionError("quarantine 文件不得再走按路径 os.chmod")
+        return real_chmod(path, mode, *args, **kwargs)
+
+    monkeypatch.setattr(os, "unlink", unlink_trap)
+    monkeypatch.setattr(os, "chmod", chmod_trap)
+    removed = hygiene.prune(
+        tmp_path, older_than_minutes=60, dry_run=False, active_grace_seconds=0.0
+    )
+    assert [c.path.name for c in removed] == ["vd-scoped-readonly-handle"]
+    assert not os.path.lexists(candidate)
+    assert path_calls == []
+
+
+def test_scoped_child_swap_between_validations_preserves_foreign_bytes(
+    tmp_path: Path, monkeypatch,
+) -> None:
+    """F1a+F4：两次归属校验间把 root/sub 换成 foreign 目录 → 清单不一致即 cleanup_failed。"""
+    foreign = tmp_path / "foreign-child"
+    foreign.mkdir()
+    (foreign / "keep.txt").write_bytes(b"foreign-child-bytes")
+    (foreign / hygiene.ACTIVE_MARKER).write_text(
+        f"pid={os.getpid()}\nupdated={time.time():.3f}\ntoken=foreign\n", encoding="utf-8"
+    )
+    seen: dict[str, Path] = {}
+    moved = tmp_path / "moved-original-sub"
+    real_assert = scoped._assert_owned_run_root
+    calls = {"count": 0}
+
+    def runner(env, args):  # noqa: ANN001, ANN202
+        root = Path(env["VD_TEST_RUN_ROOT"])
+        seen["root"] = root
+        (root / "sub").mkdir()
+        (root / "sub" / "inner.bin").write_bytes(b"inner-bytes")
+        return 0
+
+    def assert_then_swap(base, root, token):  # noqa: ANN001, ANN202
+        result = real_assert(base, root, token)
+        calls["count"] += 1
+        if calls["count"] == 1:
+            os.replace(root / "sub", moved)
+            os.replace(foreign, root / "sub")
+        return result
+
+    monkeypatch.setattr(scoped, "_assert_owned_run_root", assert_then_swap)
+    with pytest.raises(hygiene.CleanupFailedError) as excinfo:
+        scoped.run_scoped([], runner=runner, temp_dir=tmp_path)
+    root = seen["root"]
+    assert calls["count"] == 2, "第一次校验通过后第二次数值校验应发现清单已变化"
+    assert (root / "sub" / "keep.txt").read_bytes() == b"foreign-child-bytes"
+    assert (root / "sub" / hygiene.ACTIVE_MARKER).exists()
+    assert (moved / "inner.bin").read_bytes() == b"inner-bytes"
     assert "cleanup_failed" in str(excinfo.value)
 
 

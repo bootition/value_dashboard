@@ -158,6 +158,9 @@ class Candidate:
     #: 手工构造的 Candidate 可留空（向后兼容），此时由删除前校验捕获身份。
     dev: int | None = None
     ino: int | None = None
+    #: 扫描时捕获的整棵子树身份清单（相对路径/类型/device/inode）。
+    #: 删除前必须与预隔离清单一致；手工构造的 Candidate 可为 None（由 revalidation 捕获）。
+    manifest: tuple[_ManifestEntry, ...] | None = None
 
     @property
     def age_minutes(self) -> float:
@@ -586,14 +589,22 @@ def scan(
             continue
         if reason is None:
             continue
+        manifest: tuple[_ManifestEntry, ...] | None = None
+        try:
+            manifest, size_bytes = _capture_manifest(
+                entry, expected_identity=_stat_identity(info)
+            )
+        except OSError:
+            size_bytes = _tree_size(entry)  # 清单不可得时仍可只读盘点；删除会 fail-closed
         found.append(
             Candidate(
                 path=entry,
-                size_bytes=_tree_size(entry),
+                size_bytes=size_bytes,
                 age_seconds=max(0.0, now - info.st_mtime),
                 reason=reason,
                 dev=int(info.st_dev),
                 ino=int(info.st_ino),
+                manifest=manifest,
             )
         )
     if _verified_root_identity(root) != root_identity:
@@ -645,6 +656,7 @@ class _DeletionExpectation:
     identity: tuple[int, int]
     parent_path: Path
     parent_identity: tuple[int, int]
+    manifest: tuple[_ManifestEntry, ...] | None = None
 
 
 _DELETION_EXPECTATION: contextvars.ContextVar[_DeletionExpectation | None] = contextvars.ContextVar(
@@ -659,6 +671,7 @@ def expected_removal(
     identity: tuple[int, int],
     parent_path: Path,
     parent_identity: tuple[int, int],
+    manifest: tuple[_ManifestEntry, ...] | None = None,
 ) -> Iterator[None]:
     """Bind the identity a caller just verified so `_force_rmtree` rejects swaps.
 
@@ -667,7 +680,9 @@ def expected_removal(
     必须复核 device/inode 与父目录身份，防止间隙里被换成 junction/foreign 目录。
     """
     token = _DELETION_EXPECTATION.set(
-        _DeletionExpectation(Path(path), identity, Path(parent_path), parent_identity)
+        _DeletionExpectation(
+            Path(path), identity, Path(parent_path), parent_identity, manifest
+        )
     )
     try:
         yield
@@ -732,8 +747,79 @@ class _ExpectedChild:
     ino: int
 
 
-def _snapshot_children(directory: Path, identity: tuple[int, int]) -> list[_ExpectedChild]:
-    """Enumerate a quarantined directory once; verify its identity before AND after."""
+@dataclass(frozen=True)
+class _ManifestEntry:
+    """Pre-isolation identity of one descendant (relative POSIX path, kind, dev, ino)."""
+
+    relpath: str
+    kind: str
+    dev: int
+    ino: int
+
+
+def _capture_manifest(
+    root: Path, *, expected_identity: tuple[int, int] | None = None
+) -> tuple[tuple[_ManifestEntry, ...], int]:
+    """Walk every descendant without following links; return sorted identity manifest + size.
+
+    The root directory identity is verified before AND after the walk, so a root swap cannot
+    produce a manifest for a different tree.  Any inaccessible/unknown entry fails closed
+    (`TreeChangedError`): we never record a manifest we could not fully observe.
+    """
+    if expected_identity is not None:
+        _verify_dir(root, expected_identity)
+    entries: list[_ManifestEntry] = []
+    total = 0
+    stack: list[tuple[Path, str]] = [(root, "")]
+    while stack:
+        current, prefix = stack.pop()
+        try:
+            with os.scandir(current) as iterator:
+                items = list(iterator)
+        except OSError as error:
+            raise TreeChangedError(f"无法枚举目录以建立身份清单: {current}: {error}") from error
+        for entry in items:
+            child = Path(entry.path)
+            relpath = f"{prefix}/{entry.name}" if prefix else entry.name
+            try:
+                info = os.lstat(child)
+            except OSError as error:
+                raise TreeChangedError(f"子项不可访问，无法建立身份清单: {child}: {error}") from error
+            kind = _entry_kind(info)
+            entries.append(
+                _ManifestEntry(relpath, kind, int(info.st_dev), int(info.st_ino))
+            )
+            if kind == "dir":
+                stack.append((child, relpath))
+            elif kind == "file":
+                total += int(info.st_size)
+    if expected_identity is not None:
+        _verify_dir(root, expected_identity)
+    entries.sort(key=lambda entry: entry.relpath)
+    return tuple(entries), total
+
+
+def _manifest_index(
+    manifest: tuple[_ManifestEntry, ...],
+) -> dict[str, list[_ExpectedChild]]:
+    """Group manifest entries by parent relative path ("" = root)."""
+    index: dict[str, list[_ExpectedChild]] = {}
+    for entry in manifest:
+        parent, _sep, name = entry.relpath.rpartition("/")
+        index.setdefault(parent, []).append(
+            _ExpectedChild(name=name, kind=entry.kind, dev=entry.dev, ino=entry.ino)
+        )
+    for children in index.values():
+        children.sort(key=lambda child: child.name)
+    return index
+
+
+def _verify_children_match(
+    directory: Path,
+    identity: tuple[int, int],
+    expected: list[_ExpectedChild],
+) -> None:
+    """Compare current children to the pre-isolation manifest subset; bind each by identity."""
     _verify_dir(directory, identity)
     try:
         with os.scandir(directory) as iterator:
@@ -741,18 +827,35 @@ def _snapshot_children(directory: Path, identity: tuple[int, int]) -> list[_Expe
     except OSError as error:
         raise TreeChangedError(f"无法枚举目录: {directory}: {error}") from error
     _verify_dir(directory, identity)  # catches a swap before/while scandir followed a junction
-    children: list[_ExpectedChild] = []
+    expected_by_name = {child.name: child for child in expected}
+    seen: set[str] = set()
     for entry in entries:
+        expected_child = expected_by_name.get(entry.name)
+        if expected_child is None:
+            raise TreeChangedError(
+                f"发现新的/未知子项（不在预隔离身份清单中），拒绝继续删除: "
+                f"{directory} -> {entry.name}"
+            )
         child = Path(entry.path)
         try:
             info = os.lstat(child)
         except OSError as error:
-            raise TreeChangedError(f"子项在枚举后不可访问/已变化: {child}: {error}") from error
+            raise TreeChangedError(f"子项不可访问/已变化: {child}: {error}") from error
         kind = _entry_kind(info)
-        children.append(
-            _ExpectedChild(name=entry.name, kind=kind, dev=int(info.st_dev), ino=int(info.st_ino))
+        if kind != expected_child.kind or _stat_identity(info) != (
+            expected_child.dev,
+            expected_child.ino,
+        ):
+            raise TreeChangedError(
+                f"子项类型/身份与预隔离清单不一致（期望 {expected_child.kind}，实际 {kind}），"
+                f"拒绝删除: {child}"
+            )
+        seen.add(entry.name)
+    missing = sorted(set(expected_by_name) - seen)
+    if missing:
+        raise TreeChangedError(
+            f"预隔离清单中的子项消失/被替换，拒绝继续删除: {directory} -> {missing[:5]}"
         )
-    return children
 
 
 def _current_child_names(directory: Path, identity: tuple[int, int]) -> list[str]:
@@ -828,27 +931,226 @@ def _quarantine_entry(
     return quarantine
 
 
-def _unlink_file(path: Path) -> None:
+def _verify_regular_expected(
+    path: Path,
+    *,
+    expected_identity: tuple[int, int],
+    parent_path: Path | None,
+    parent_identity: tuple[int, int] | None,
+) -> None:
+    """Fail closed unless `path` is still the expected regular file (device/inode + type)."""
+    if parent_path is not None and parent_identity is not None:
+        _verify_parent(parent_path, parent_identity)
+    try:
+        info = os.lstat(path)
+    except OSError as error:
+        raise TreeChangedError(f"待删文件不可访问/已变化: {path}: {error}") from error
+    kind = _entry_kind(info)
+    if kind != "file":
+        raise TreeChangedError(
+            f"待删文件已变成链接/非普通文件（{kind}），拒绝 chmod/重试: {path}"
+        )
+    if _stat_identity(info) != expected_identity:
+        raise TreeChangedError(
+            f"待删文件 device/inode 已变化（期望 {expected_identity[0]}/{expected_identity[1]}，"
+            f"实际 {info.st_dev}/{info.st_ino}），拒绝 chmod/重试: {path}"
+        )
+
+
+def _windows_delete_verified_file(
+    path: Path,
+    *,
+    expected_identity: tuple[int, int],
+    parent_path: Path | None,
+    parent_identity: tuple[int, int] | None,
+) -> None:
+    """Delete ONE verified regular file through its handle (no path re-open for chmod/unlink).
+
+    只在首次 `os.unlink` 失败（典型：0444 只读文件）后使用。先以
+    `FILE_FLAG_OPEN_REPARSE_POINT | FILE_FLAG_BACKUP_SEMANTICS` 打开并把
+    `GetFileInformationByHandle` 的 (volume serial, file index) 与预期身份比对；不匹配
+    立即关闭、绝不 chmod/删除。匹配时才用 `SetFileInformationByHandle` 清只读位
+    （`FileBasicInfo`）并标记删除（`FileDispositionInfo`）。句柄引用的是打开时的 inode，
+    路径被换到 victim/hardlink/junction 时无法把 chmod 或删除重定向到别的对象；
+    只读且多硬链接的共享 inode 直接拒绝（避免改到其他链接/victim 的属性）。
+    """
+    import ctypes
+    from ctypes import wintypes
+
+    if parent_path is not None and parent_identity is not None:
+        _verify_parent(parent_path, parent_identity)
+
+    class _ByHandleFileInformation(ctypes.Structure):
+        _fields_ = [
+            ("dwFileAttributes", wintypes.DWORD),
+            ("ftCreationTime", wintypes.FILETIME),
+            ("ftLastAccessTime", wintypes.FILETIME),
+            ("ftLastWriteTime", wintypes.FILETIME),
+            ("dwVolumeSerialNumber", wintypes.DWORD),
+            ("nFileSizeHigh", wintypes.DWORD),
+            ("nFileSizeLow", wintypes.DWORD),
+            ("nNumberOfLinks", wintypes.DWORD),
+            ("nFileIndexHigh", wintypes.DWORD),
+            ("nFileIndexLow", wintypes.DWORD),
+        ]
+
+    class _FileBasicInfo(ctypes.Structure):
+        _fields_ = [
+            ("CreationTime", ctypes.c_longlong),
+            ("LastAccessTime", ctypes.c_longlong),
+            ("LastWriteTime", ctypes.c_longlong),
+            ("ChangeTime", ctypes.c_longlong),
+            ("FileAttributes", wintypes.DWORD),
+        ]
+
+    class _FileDispositionInfo(ctypes.Structure):
+        _fields_ = [("DeleteFile", wintypes.BOOLEAN)]
+
+    class _FileDispositionInfoEx(ctypes.Structure):
+        _fields_ = [("Flags", wintypes.DWORD)]
+
+    try:
+        kernel32 = ctypes.WinDLL("kernel32", use_last_error=True)
+    except Exception as error:  # noqa: BLE001
+        raise TreeChangedError(f"无法加载 WinAPI 进行句柄级身份删除: {path}: {error}") from error
+    create_file = kernel32.CreateFileW
+    create_file.argtypes = [
+        wintypes.LPCWSTR, wintypes.DWORD, wintypes.DWORD, ctypes.c_void_p,
+        wintypes.DWORD, wintypes.DWORD, wintypes.HANDLE,
+    ]
+    create_file.restype = wintypes.HANDLE
+    get_info = kernel32.GetFileInformationByHandle
+    get_info.argtypes = [wintypes.HANDLE, ctypes.POINTER(_ByHandleFileInformation)]
+    get_info.restype = wintypes.BOOL
+    set_info = kernel32.SetFileInformationByHandle
+    set_info.argtypes = [wintypes.HANDLE, ctypes.c_int, ctypes.c_void_p, wintypes.DWORD]
+    set_info.restype = wintypes.BOOL
+    close_handle = kernel32.CloseHandle
+    close_handle.argtypes = [wintypes.HANDLE]
+    close_handle.restype = wintypes.BOOL
+    invalid_handle = ctypes.c_void_p(-1).value
+    access = 0x00010000 | 0x00000080 | 0x00000100  # DELETE | READ_ATTRS | WRITE_ATTRS
+    share = 0x00000007  # READ | WRITE | DELETE
+    flags = 0x00200000 | 0x02000000  # OPEN_REPARSE_POINT | BACKUP_SEMANTICS
+    handle = create_file(str(path), access, share, None, 3, flags, None)
+    if handle in (None, 0, invalid_handle):
+        error_code = ctypes.get_last_error()
+        raise TreeChangedError(
+            f"句柄级重试删除无法打开待删文件（err={error_code}），拒绝按路径重试: {path}"
+        )
+    try:
+        file_info = _ByHandleFileInformation()
+        if not get_info(handle, ctypes.byref(file_info)):
+            raise TreeChangedError(
+                f"句柄级身份查询失败（err={ctypes.get_last_error()}），拒绝删除: {path}"
+            )
+        attributes = int(file_info.dwFileAttributes)
+        actual_identity = (
+            int(file_info.dwVolumeSerialNumber),
+            (int(file_info.nFileIndexHigh) << 32) | int(file_info.nFileIndexLow),
+        )
+        expected_windows_identity = (expected_identity[0] & 0xFFFFFFFF, expected_identity[1])
+        reparse_or_dir = attributes & (0x00000400 | 0x00000010)  # REPARSE_POINT | DIRECTORY
+        if reparse_or_dir:
+            raise TreeChangedError(
+                f"句柄级复核发现重解析点/目录（attrs={attributes:#x}），拒绝 chmod/删除: {path}"
+            )
+        if actual_identity != expected_windows_identity:
+            raise TreeChangedError(
+                f"句柄级身份复核不匹配（期望 {expected_windows_identity}，"
+                f"实际 {actual_identity}），拒绝 chmod/删除: {path}"
+            )
+        # 首选 FileDispositionInfoEx(FILE_DISPOSITION_DELETE | IGNORE_READONLY_ATTRIBUTE)：
+        # 直接删句柄指向的 inode，不清任何属性（共享 inode / victim hardlink 的属性也绝不改）。
+        disposition_ex = _FileDispositionInfoEx(0x00000001 | 0x00000010)
+        marked = set_info(
+            handle, 21, ctypes.byref(disposition_ex), ctypes.sizeof(disposition_ex)
+        )
+        if not marked:
+            # 旧系统不支持 EX：只读且多硬链接时拒绝（避免 chmod 改共享 inode 属性）；
+            # 单链接只读文件才用 FileBasicInfo 清只读位后用 FileDispositionInfo。
+            readonly = attributes & 0x00000001
+            if readonly and int(file_info.nNumberOfLinks) > 1:
+                raise TreeChangedError(
+                    f"只读文件有多个硬链接（links={file_info.nNumberOfLinks}），"
+                    f"当前系统不支持 IGNORE_READONLY，拒绝改共享 inode 属性: {path}"
+                )
+            if readonly:
+                basic = _FileBasicInfo(0, 0, 0, 0, attributes & ~0x00000001)
+                if not set_info(handle, 0, ctypes.byref(basic), ctypes.sizeof(basic)):
+                    raise TreeChangedError(
+                        f"句柄级清只读位失败（err={ctypes.get_last_error()}），拒绝删除: {path}"
+                    )
+            disposition = _FileDispositionInfo(1)
+            if not set_info(
+                handle, 4, ctypes.byref(disposition), ctypes.sizeof(disposition)
+            ):
+                raise TreeChangedError(
+                    f"句柄级标记删除失败（err={ctypes.get_last_error()}）: {path}"
+                )
+    finally:
+        close_handle(handle)
+    if os.path.lexists(path):
+        raise TreeChangedError(f"句柄级删除关闭后路径仍存在（拒绝按已删除计）: {path}")
+
+
+def _unlink_file(
+    path: Path,
+    *,
+    expected_identity: tuple[int, int] | None = None,
+    parent_path: Path | None = None,
+    parent_identity: tuple[int, int] | None = None,
+) -> None:
+    """Delete one regular file only after binding to its expected identity/type.
+
+    Windows：始终走句柄级身份复核 + 属性/删除（`_windows_delete_verified_file`）——
+    不再对 quarantine 路径调用按路径的 `os.chmod`/`os.unlink`，所以交换进来的 victim
+    文件/hardlink/junction 无法被 chmod、删除或绕过身份校验。POSIX：每次 unlink 重试前
+    都重新复核 device/inode/type（并在 chmod 前后各复核一次）。任何不符都 `TreeChangedError`。
+    """
+    if expected_identity is None:
+        try:
+            expected_identity = _stat_identity(os.lstat(path))
+        except OSError as error:
+            raise TreeChangedError(f"待删文件不可访问/已变化: {path}: {error}") from error
+    if os.name == "nt":
+        _windows_delete_verified_file(
+            path,
+            expected_identity=expected_identity,
+            parent_path=parent_path,
+            parent_identity=parent_identity,
+        )
+        return
+    _verify_regular_expected(
+        path,
+        expected_identity=expected_identity,
+        parent_path=parent_path,
+        parent_identity=parent_identity,
+    )
+    try:
+        os.unlink(path)
+        return
+    except FileNotFoundError as error:
+        raise TreeChangedError(f"待删文件在 unlink 前消失（拒绝按已删除计）: {path}") from error
+    except OSError:
+        pass
+    _verify_regular_expected(
+        path,
+        expected_identity=expected_identity,
+        parent_path=parent_path,
+        parent_identity=parent_identity,
+    )
+    _chmod_writable(path)
+    _verify_regular_expected(
+        path,
+        expected_identity=expected_identity,
+        parent_path=parent_path,
+        parent_identity=parent_identity,
+    )
     try:
         os.unlink(path)
     except FileNotFoundError:
         return
-    except OSError as error:
-        try:
-            info = os.lstat(path)
-        except FileNotFoundError:
-            return
-        except OSError as error:
-            raise TreeChangedError(f"待删文件不可访问: {path}: {error}") from error
-        if _stat_is_link_like(info) or not stat.S_ISREG(info.st_mode):
-            raise TreeChangedError(
-                f"待删文件已变成链接/非普通文件，拒绝 chmod/重试: {path}"
-            ) from error
-        _chmod_writable(path)
-        try:
-            os.unlink(path)
-        except FileNotFoundError:
-            return
 
 
 def _unlink_link(path: Path, *, expected_identity: tuple[int, int] | None = None) -> None:
@@ -905,10 +1207,14 @@ def _wipe_quarantined_dir(
     identity: tuple[int, int],
     parent_path: Path,
     parent_identity: tuple[int, int],
+    expected_children: list[_ExpectedChild],
+    child_index: dict[str, list[_ExpectedChild]],
+    rel_prefix: str,
 ) -> None:
-    """Delete the contents of a verified quarantined directory, one verified entry at a time."""
+    """Delete one verified directory bound item-by-item to the pre-isolation manifest."""
     _verify_parent(parent_path, parent_identity)
-    children = _snapshot_children(directory, identity)
+    _verify_children_match(directory, identity, expected_children)
+    children = expected_children
     expected_names = {child.name for child in children}
     deleted: set[str] = set()
     for child in children:
@@ -955,7 +1261,12 @@ def _wipe_quarantined_dir(
             )
             try:
                 _verify_entry(quarantine, kind="file", identity=child_identity)
-                _unlink_file(quarantine)
+                _unlink_file(
+                    quarantine,
+                    expected_identity=child_identity,
+                    parent_path=directory,
+                    parent_identity=identity,
+                )
                 if os.path.lexists(quarantine):
                     raise TreeChangedError(f"文件删除后原路径仍存在: {quarantine}")
             except Exception:
@@ -970,11 +1281,15 @@ def _wipe_quarantined_dir(
                 parent_identity=identity,
             )
             try:
+                child_prefix = f"{rel_prefix}/{child.name}" if rel_prefix else child.name
                 _wipe_quarantined_dir(
                     quarantine,
                     identity=child_identity,
                     parent_path=directory,
                     parent_identity=identity,
+                    expected_children=child_index.get(child_prefix, []),
+                    child_index=child_index,
+                    rel_prefix=child_prefix,
                 )
             except Exception:
                 _restore_quarantine(quarantine, child_path)
@@ -1007,6 +1322,11 @@ def _force_rmtree(path: Path) -> None:
     device/inode/类型；枚举前后复核目录身份，逐项删除前复核身份/类型并拒绝新子项；
     失败时把隔离树回滚回原路径（若仍空缺）并抛出，交换进来的 junction/foreign 目录
     只被移动/回滚，绝不被跟随或删除。
+    2026-12-16（task-267）：新增**预隔离整棵身份清单**（相对路径/类型/device/inode）。
+    prune 在 scan 与 revalidation 各捕获一次并比对；scoped 在两次校验各捕获一次并比对；
+    进入 `_force_rmtree` 先捕获入口清单与调用方清单比对，root 隔离后再捕获整棵清单与
+    预期逐项比对，任何新增/替换（含 foreign 目录/普通文件/hardlink）立即回滚并失败。
+    之后每层目录都按清单子集逐项校验/绑定，而不是“快照时第一次 lstat 到谁就信任谁”。
     """
     target = Path(path)
     expectation = _DELETION_EXPECTATION.get()
@@ -1042,6 +1362,22 @@ def _force_rmtree(path: Path) -> None:
         parent_identity = _stat_identity(parent_info)
     # 父链在真正删除前再核验一次（防 root/祖先在 scan→delete 间被换成 junction）。
     _validate_temp_root(parent)
+    expected_manifest = expectation.manifest if expectation is not None else None
+    try:
+        entry_manifest, _entry_size = _capture_manifest(target, expected_identity=identity)
+    except Exception as error:
+        if isinstance(error, TreeChangedError):
+            raise
+        raise TreeChangedError(
+            f"无法建立预隔离身份清单（子项不可访问/变化），拒绝删除: {target}: {error}"
+        ) from error
+    if expected_manifest is not None and entry_manifest != expected_manifest:
+        raise TreeChangedError(
+            f"预隔离子项身份清单已变化（校验后被新增/替换），拒绝删除: {target}"
+        )
+    if expected_manifest is None:
+        expected_manifest = entry_manifest
+    child_index = _manifest_index(expected_manifest)
     try:
         quarantine = _quarantine_entry(
             target,
@@ -1055,11 +1391,22 @@ def _force_rmtree(path: Path) -> None:
             raise TreeChangedError(f"隔离校验失败且原路径不存在: {target}: {error}") from error
         raise
     try:
+        actual_manifest, _actual_size = _capture_manifest(
+            quarantine, expected_identity=identity
+        )
+        if actual_manifest != expected_manifest:
+            raise TreeChangedError(
+                f"同父隔离后整棵子项身份清单与预隔离清单不一致（疑似隔离前/快照前交换），"
+                f"已回滚且不删除: {target}"
+            )
         _wipe_quarantined_dir(
             quarantine,
             identity=identity,
             parent_path=parent,
             parent_identity=parent_identity,
+            expected_children=child_index.get("", []),
+            child_index=child_index,
+            rel_prefix="",
         )
     except Exception as error:
         restored = False
@@ -1079,8 +1426,8 @@ def _assert_deletable_candidate(
     include_legacy: bool,
     include_tmp: bool,
     root_identity: tuple[int, int] | None = None,
-) -> tuple[tuple[int, int], tuple[int, int]]:
-    """删除前重新校验：直系目录/身份/归属/root 身份未变；返回 (候选身份, root 身份)。"""
+) -> tuple[tuple[int, int], tuple[int, int], tuple[_ManifestEntry, ...]]:
+    """删除前重新校验：直系目录/身份/归属/root/整棵子项清单；返回 (身份, root 身份, 清单)。"""
     path = candidate.path
     if not _is_direct_child(root, path):
         raise UnsafePathError(f"候选路径不是临时根的直接子目录（拒绝逃逸）: {path}")
@@ -1109,7 +1456,17 @@ def _assert_deletable_candidate(
         raise UnsafePathError(
             f"候选归属事实已变化（{candidate.reason} -> {reason}），拒绝删除: {path}"
         )
-    return identity, root_identity_now
+    try:
+        current_manifest, _size = _capture_manifest(path, expected_identity=identity)
+    except OSError as error:
+        raise TreeChangedError(
+            f"无法捕获预隔离身份清单（子项不可访问/变化），拒绝删除: {path}: {error}"
+        ) from error
+    if candidate.manifest is not None and current_manifest != candidate.manifest:
+        raise TreeChangedError(
+            f"候选子项身份清单已变化（扫描后新增/替换），拒绝删除: {path}"
+        )
+    return identity, root_identity_now, current_manifest
 
 
 def prune(
@@ -1153,7 +1510,7 @@ def prune(
             emit(f"[temp-hygiene] 候选已不存在，按已删除计：{path.name}")
             continue
         try:
-            candidate_identity, root_identity_now = _assert_deletable_candidate(
+            candidate_identity, root_identity_now, candidate_manifest = _assert_deletable_candidate(
                 root,
                 candidate,
                 include_legacy=include_legacy,
@@ -1170,6 +1527,7 @@ def prune(
                 identity=candidate_identity,
                 parent_path=root,
                 parent_identity=root_identity_now,
+                manifest=candidate_manifest,
             ):
                 _force_rmtree(path)
         except Exception as error:  # noqa: BLE001 - 删除异常不得被包装成已删除

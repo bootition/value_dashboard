@@ -101,11 +101,13 @@ def _default_runner(env: dict[str, str], pytest_args: list[str]) -> int:
 
 def _assert_owned_run_root(
     base: Path, root: Path, token: str
-) -> tuple[tuple[int, int], tuple[int, int]] | None:
+) -> tuple[tuple[int, int], tuple[int, int], tuple[object, ...]] | None:
     """删除前校验：直接子目录 + 非链接/重解析 + owner token 匹配（防 rename 后误删）。
 
-    返回 ``((root_dev, root_ino), (base_dev, base_ino))``；root 已不存在时返回 None。
-    不会修改任何文件（尤其不再提前 unlink `.vd-active`）。
+    返回 ``((root_dev, root_ino), (base_dev, base_ino), manifest)``；root 已不存在时返回
+    None。``manifest`` 是整棵运行根的预隔离身份清单（相对路径/类型/device/inode），
+    供 `_cleanup_run_root` 比对两次校验并在隔离删除时逐项绑定。不会修改任何文件
+    （尤其不再提前 unlink `.vd-active`）。
     """
     if not temp_hygiene._is_direct_child(base, root):
         raise temp_hygiene.UnsafePathError(f"运行根不是临时根的直接子目录: {root}")
@@ -133,7 +135,16 @@ def _assert_owned_run_root(
         raise temp_hygiene.UnsafePathError(
             "运行根 owner token 不匹配（目录可能被 rename/替换），拒绝删除"
         )
-    return ((int(info.st_dev), int(info.st_ino)), base_identity)
+    root_identity = (int(info.st_dev), int(info.st_ino))
+    try:
+        manifest, _manifest_size = temp_hygiene._capture_manifest(
+            root, expected_identity=root_identity
+        )
+    except OSError as error:
+        raise temp_hygiene.TreeChangedError(
+            f"无法捕获运行根预隔离身份清单（子项不可访问/变化），拒绝删除: {root}: {error}"
+        ) from error
+    return (root_identity, base_identity, manifest)
 
 
 def _cleanup_failure(root: Path, reason: str, elapsed: float) -> temp_hygiene.CleanupFailedError:
@@ -167,13 +178,17 @@ def _cleanup_run_root(base: Path, root: Path, *, token: str, elapsed: float) -> 
     if second is None:
         logger.info("运行根已不存在（按已删除计，aftercheck=not exists）：%s（耗时 %.1fs）", root.name, elapsed)
         return
-    root_identity, base_identity = second
+    if first != second:
+        reason = "清理前二次校验失败：根/子项身份清单已变化（疑似替换）"
+        raise _cleanup_failure(root, reason, elapsed)
+    root_identity, base_identity, manifest = second
     try:
         with temp_hygiene.expected_removal(
             root,
             identity=root_identity,
             parent_path=base,
             parent_identity=base_identity,
+            manifest=manifest,
         ):
             temp_hygiene._force_rmtree(root)
     except Exception as error:  # noqa: BLE001 - 删除异常不得被包装成已删除
