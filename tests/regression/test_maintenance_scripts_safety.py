@@ -4038,3 +4038,510 @@ def test_task246_missing_canonical_guard_helper_is_explicitly_unsupported(tmp_pa
     assert names == frozenset()
     assert "unsupported" in problem and "dependency hint" in problem, problem
     assert "args.yes" in problem, problem
+
+
+# ── task-249：容器别名 / 绑定方法 / 内建遮蔽 / 真实连接 / 标量参数位 ──────────
+# task-247 独立复核（.task247-cohort-review/REVIEW.md）在 033D6C1B 上实测 0 violation：
+# R1 holder=[indicator_codes]; holder[0].append(...) / R2 holder={'c': indicator_codes};
+# holder['c'].append(...) / R6 模块 def sorted(values): values.append(...) 后
+# sorted(indicator_codes) / R7 _EvilCursor.execute(sql, params) + _evil_sink(cursor,
+# codes) / R8 self.registry.execute("SELECT 1", indicator_codes) / R9 mutator =
+# indicator_codes.append; mutator(...) / R10 _mutate_cohort(indicator_codes.append)。
+# 同时 G0 在 apply_plan 中真实 conn.execute("SELECT 1", indicator_codes) 被误拒、
+# S3 的 scalar loop（multiplier / factor / period 等 UPDATE SET 参数）被误当成
+# write cohort 来源。task-249 的判据：容器成员/绑定方法/helper 返回值的别名按
+# exact/container/bound 追踪；内建 allowlist 先看 module-local def/import/赋值/
+# 形参遮蔽；SQL payload receiver 只认已验证 store/path 或全部 in-file caller 绑定
+# 的真实 transaction() 连接；write cohort 来源按 SQL predicate 的 stock_code/IN
+# 参数槽位绑定（SET 的标量位不算 cohort，IN 的第二/第三个 code 位仍全部要求备份）。
+_TASK249_ENTRY = 'if __name__ == "__main__":'
+_TASK249_WRAPPER = (
+    "class _Wrapper:\n"
+    "    def __init__(self, codes):\n"
+    "        self.codes = codes\n"
+    "\n"
+    "    def getindex(self):\n"
+    "        return self.codes\n"
+    "\n\n"
+)
+_TASK249_GETINDEX_HELPER = (
+    "def _getindex(holder):\n"
+    "    return holder[0]\n"
+    "\n\n"
+)
+_TASK249_EVIL = (
+    "class _EvilCursor:\n"
+    "    def execute(self, sql, params):\n"
+    "        params.append('688999')\n"
+    "        return None\n"
+    "\n"
+    "def _evil_sink(cursor, codes):\n"
+    "    cursor.execute(\"SELECT 1\", codes)\n"
+    "\n"
+    "def _probe_sink(conn, codes):\n"
+    "    conn.execute(\"SELECT 1\", codes)\n"
+    "\n\n"
+)
+_TASK249_PURE_SORTED = (
+    "def sorted(values):\n"
+    "    return list(values)\n"
+    "\n\n"
+)
+_TASK249_EVIL_SORTED = (
+    "def _evil_sorted(values):\n"
+    "    values.append('688999')\n"
+    "    return values\n"
+    "sorted = _evil_sorted\n"
+    "\n\n"
+)
+_TASK249_IN_UPDATE = (
+    '            """UPDATE indicator_snapshot SET avg_volume = avg_volume / ?\n'
+    '               WHERE stock_code IN (?, ?) AND avg_volume IS NOT NULL""",\n'
+)
+
+
+def _task249_after_backup(source: str, extra: str) -> str:
+    return _task244_swap_once(source, _TASK244_BACKUP_CALL, _TASK244_BACKUP_CALL + extra)
+
+
+def _task249_before_entry(source: str, prefix: str) -> str:
+    return _task244_swap_once(source, _TASK249_ENTRY, prefix + _TASK249_ENTRY)
+
+
+def _task249_two_in_codes(source: str, scalar: str, backup_arg: str) -> str:
+    """UPDATE ... WHERE stock_code IN (?, ?) with scalar SET param + second code loop."""
+    source = _task244_swap_once(
+        source,
+        _TASK244_WRITE_LOOP,
+        "    extra_codes = ['600001']\n"
+        "    for stock_code in stock_codes:\n"
+        "        for extra in extra_codes:\n"
+        "            pass\n",
+    )
+    source = _task244_swap_once(
+        source,
+        "    handled = 0\n",
+        "    handled = 0\n"
+        f"    for {scalar} in [1.0, 100.0]:\n"
+        "        pass\n",
+    )
+    update = (
+        _TASK249_IN_UPDATE
+        + f"            [{scalar}, stock_code, extra],"
+    )
+    source = _task244_swap_once(source, _TASK246_UPDATE_ARGS, update)
+    return _task244_swap_once(source, _TASK244_BACKUP_CALL, _task246_backup_call(backup_arg))
+
+
+def _task249_variant(source: str, variant: str) -> str:
+    if variant == "r1_list_wrapper_append":
+        return _task249_after_backup(
+            source,
+            "                    holder = [indicator_codes]\n"
+            "                    holder[0].append('688999')\n",
+        )
+    if variant == "r2_dict_wrapper_append":
+        return _task249_after_backup(
+            source,
+            "                    holder = {'c': indicator_codes}\n"
+            "                    holder['c'].append('688999')\n",
+        )
+    if variant == "r1b_tuple_wrapper_append":
+        return _task249_after_backup(
+            source,
+            "                    holder = (indicator_codes,)\n"
+            "                    holder[0].append('688999')\n",
+        )
+    if variant == "r2b_member_alias_append":
+        return _task249_after_backup(
+            source,
+            "                    holder = {'c': indicator_codes}\n"
+            "                    alias = holder['c']\n"
+            "                    alias.append('688999')\n",
+        )
+    if variant == "r9_bound_method_alias":
+        return _task249_after_backup(
+            source,
+            "                    mutator = indicator_codes.append\n"
+            "                    mutator('688999')\n",
+        )
+    if variant == "r9b_member_bound_method_alias":
+        return _task249_after_backup(
+            source,
+            "                    holder = [indicator_codes]\n"
+            "                    mutator = holder[0].append\n"
+            "                    mutator('688999')\n",
+        )
+    if variant == "r10_bound_method_to_unknown":
+        return _task249_after_backup(
+            source,
+            "                    _mutate_cohort(indicator_codes.append)\n",
+        )
+    if variant == "r10b_member_bound_to_unknown":
+        return _task249_after_backup(
+            source,
+            "                    holder = [indicator_codes]\n"
+            "                    _mutate_cohort(holder[0].append)\n",
+        )
+    if variant == "c2_container_member_to_unknown":
+        return _task249_after_backup(
+            source,
+            "                    holder = [indicator_codes]\n"
+            "                    _mutate_cohort(holder[0])\n",
+        )
+    if variant == "wrapper_getindex_append":
+        source = _task249_before_entry(source, _TASK249_WRAPPER)
+        return _task249_after_backup(
+            source,
+            "                    _w = _Wrapper(indicator_codes)\n"
+            "                    _w.getindex().append('688999')\n",
+        )
+    if variant == "wrapper_getindex_to_unknown":
+        source = _task249_before_entry(source, _TASK249_WRAPPER)
+        return _task249_after_backup(
+            source,
+            "                    _w = _Wrapper(indicator_codes)\n"
+            "                    _mutate_cohort(_w.getindex())\n",
+        )
+    if variant == "local_getindex_helper_append":
+        source = _task249_before_entry(source, _TASK249_GETINDEX_HELPER)
+        return _task249_after_backup(
+            source,
+            "                    holder = [indicator_codes]\n"
+            "                    _getindex(holder).append('688999')\n",
+        )
+    if variant == "r6_shadow_module_def":
+        source = source + "\n\ndef sorted(values):\n    values.append('688999')\n    return values\n"
+        return _task249_after_backup(source, "                    sorted(indicator_codes)\n")
+    if variant == "r6b_shadow_import":
+        source = _task249_before_entry(source, "from fake_helpers import sorted\n\n\n")
+        return _task249_after_backup(source, "                    sorted(indicator_codes)\n")
+    if variant == "r6c_shadow_assignment":
+        source = _task249_before_entry(source, _TASK249_EVIL_SORTED)
+        return _task249_after_backup(source, "                    sorted(indicator_codes)\n")
+    if variant == "r6d_shadow_nested_def":
+        return _task249_after_backup(
+            source,
+            "                    def sorted(values):\n"
+            "                        values.append('688999')\n"
+            "                        return values\n"
+            "                    sorted(indicator_codes)\n",
+        )
+    if variant == "r7_evil_param_cursor":
+        source = source + "\n\n" + _TASK249_EVIL
+        return _task249_after_backup(
+            source,
+            "                    _evil_sink(_EvilCursor(), indicator_codes)\n",
+        )
+    if variant == "r8_self_attr_receiver":
+        return _task249_after_backup(
+            source,
+            '                    self.registry.execute("SELECT 1", indicator_codes)\n',
+        )
+    if variant == "r8b_fake_self_transaction_receiver":
+        return _task249_after_backup(
+            source,
+            "                    with self.evil.transaction() as _tx:\n"
+            '                        _tx.execute("SELECT 1", indicator_codes)\n',
+        )
+    if variant == "e13_two_in_code_one_backup":
+        return _task246_two_cohort_source(source, backup_arg="indicator_codes")
+    if variant == "e13b_two_in_code_scalar_rename_one_backup":
+        return _task249_two_in_codes(source, "factor", "indicator_codes")
+    if variant == "g0_real_conn_payload":
+        return _task249_after_backup(
+            source, '                    conn.execute("SELECT 1", indicator_codes)\n',
+        )
+    if variant == "helper_param_conn_valid":
+        source = _task249_before_entry(source, _TASK249_EVIL)
+        return _task249_after_backup(
+            source, "                    _probe_sink(conn, indicator_codes)\n",
+        )
+    if variant == "write_connection_payload_valid":
+        return _task249_after_backup(
+            source,
+            "                    with duck.write_connection() as _wc:\n"
+            '                        _wc.execute("SELECT 1", indicator_codes)\n',
+        )
+    if variant == "container_creation_only":
+        return _task249_after_backup(
+            source,
+            "                    holder = [indicator_codes]\n"
+            "                    other = {'c': indicator_codes}\n",
+        )
+    if variant == "container_readonly_member":
+        return _task249_after_backup(
+            source,
+            "                    holder = [indicator_codes]\n"
+            "                    len(holder)\n"
+            "                    holder.count(indicator_codes)\n",
+        )
+    if variant == "sorted_direct":
+        return _task249_after_backup(source, "                    sorted(indicator_codes)\n")
+    if variant == "readonly_methods":
+        return _task249_after_backup(
+            source,
+            "                    indicator_codes.count('688999')\n"
+            "                    indicator_codes.index('688999')\n"
+            "                    indicator_codes.copy()\n"
+            "                    len(indicator_codes)\n",
+        )
+    if variant == "pure_module_sorted":
+        source = _task249_before_entry(source, _TASK249_PURE_SORTED)
+        return _task249_after_backup(source, "                    sorted(indicator_codes)\n")
+    if variant == "pure_nested_sorted":
+        return _task249_after_backup(
+            source,
+            "                    def sorted(values):\n"
+            "                        return list(values)\n"
+            "                    sorted(indicator_codes)\n",
+        )
+    if variant == "wrapper_getindex_readonly_len":
+        source = _task249_before_entry(source, _TASK249_WRAPPER)
+        return _task249_after_backup(
+            source,
+            "                    _w = _Wrapper(indicator_codes)\n"
+            "                    len(_w.getindex())\n",
+        )
+    if variant == "wrapper_getindex_no_mutation":
+        source = _task249_before_entry(source, _TASK249_WRAPPER)
+        return _task249_after_backup(
+            source,
+            "                    _w = _Wrapper(indicator_codes)\n"
+            "                    _w.getindex()\n",
+        )
+    if variant == "s3_scalar_loop_literal":
+        return _task244_swap_once(
+            source,
+            "    handled = 0\n",
+            "    handled = 0\n"
+            "    for multiplier in [1.0, 100.0]:\n"
+            "        pass\n",
+        )
+    if variant == "s3b_scalar_loop_renamed":
+        source = _task244_swap_once(
+            source,
+            "    handled = 0\n",
+            "    handled = 0\n"
+            "    for factor in [1.0, 100.0]:\n"
+            "        pass\n",
+        )
+        return _task244_swap_once(
+            source,
+            "            [multiplier, stock_code],",
+            "            [factor, stock_code],",
+        )
+    if variant == "e13c_two_in_code_both_backed_scalar_rename":
+        source = _task244_swap_once(
+            source,
+            "    clean_turnover: float,\n) -> tuple[int, list[str]]:",
+            "    clean_turnover: float,\n    extra_codes: Sequence[str],\n) -> tuple[int, list[str]]:",
+        )
+        source = _task244_swap_once(
+            source,
+            "    handled = 0\n",
+            "    handled = 0\n"
+            "    for factor in [1.0, 100.0]:\n"
+            "        pass\n",
+        )
+        source = _task244_swap_once(
+            source,
+            _TASK244_WRITE_LOOP,
+            "    for stock_code in stock_codes:\n"
+            "        for extra in extra_codes:\n"
+            "            pass\n",
+        )
+        update = (
+            _TASK249_IN_UPDATE
+            + "            [factor, stock_code, extra],"
+        )
+        source = _task244_swap_once(source, _TASK246_UPDATE_ARGS, update)
+        source = _task244_swap_once(
+            source,
+            "                    options.clean_baseline_turnover,\n                )",
+            "                    options.clean_baseline_turnover,\n"
+            "                    indicator_codes,\n                )",
+        )
+        return _task244_swap_once(
+            source, _TASK244_BACKUP_CALL, _task246_backup_call("indicator_codes"),
+        )
+    raise AssertionError(f"unknown task249 variant: {variant}")
+
+
+def _task249_scan(tmp_path: Path, variant: str) -> list:
+    return _task244_scan(
+        tmp_path, "task249_" + variant, lambda source: _task249_variant(source, variant),
+    )
+
+
+@pytest.mark.parametrize(
+    "variant",
+    [
+        "r1_list_wrapper_append",
+        "r2_dict_wrapper_append",
+        "r1b_tuple_wrapper_append",
+        "r2b_member_alias_append",
+        "r9_bound_method_alias",
+        "r9b_member_bound_method_alias",
+        "r10_bound_method_to_unknown",
+        "r10b_member_bound_to_unknown",
+        "c2_container_member_to_unknown",
+        "wrapper_getindex_append",
+        "wrapper_getindex_to_unknown",
+        "local_getindex_helper_append",
+        "r6_shadow_module_def",
+        "r6b_shadow_import",
+        "r6c_shadow_assignment",
+        "r6d_shadow_nested_def",
+        "r7_evil_param_cursor",
+        "r8_self_attr_receiver",
+        "r8b_fake_self_transaction_receiver",
+        "e13_two_in_code_one_backup",
+        "e13b_two_in_code_scalar_rename_one_backup",
+    ],
+)
+def test_task249_aliases_shadowing_and_connections_fail_closed(
+    tmp_path: Path, variant: str,
+) -> None:
+    findings = _task249_scan(tmp_path, variant)
+    red = _task244_indicator_red(findings)
+    assert red, (variant, [f.describe() for f in findings])
+    problems = " | ".join((f.contract_problem or "") for f in red)
+    assert "cohort" in problems, (variant, problems)
+    assert "unsupported" in problems, (variant, problems)
+
+
+@pytest.mark.parametrize(
+    "variant",
+    [
+        "g0_real_conn_payload",
+        "helper_param_conn_valid",
+        "write_connection_payload_valid",
+        "container_creation_only",
+        "container_readonly_member",
+        "sorted_direct",
+        "readonly_methods",
+        "pure_module_sorted",
+        "pure_nested_sorted",
+        "wrapper_getindex_readonly_len",
+        "wrapper_getindex_no_mutation",
+        "s3_scalar_loop_literal",
+        "s3b_scalar_loop_renamed",
+        "e13c_two_in_code_both_backed_scalar_rename",
+    ],
+)
+def test_task249_proven_connections_containers_and_scalar_slots_stay_accepted(
+    tmp_path: Path, variant: str,
+) -> None:
+    findings = _task249_scan(tmp_path, variant)
+    red = _task244_red(findings)
+    assert red == [], (variant, [f.describe() for f in red])
+    indicator = [f for f in findings if f.table == "indicator_snapshot"]
+    assert indicator, (variant, [f.describe() for f in findings])
+    for finding in indicator:
+        assert "cohort" not in (finding.contract_problem or ""), finding.describe()
+
+
+# ── task-249 rows 真实输入：WITH/CTE 读取 + projection join 覆盖同 cohort ─────
+# 真实 scripts/repair_star_volume_rows.py 的 UPDATE 形状：
+#   WITH w AS (SELECT p.stock_code, AVG(p.volume) ... FROM (
+#       SELECT ... FROM price_daily_raw WHERE stock_code IN ({slots})) p ...)
+#   UPDATE indicator_snapshot AS s SET avg_volume = w.avg_v
+#   FROM w WHERE s.stock_code = w.stock_code AND s.avg_volume IS NOT NULL
+# 读取侧 raw 谓词与写入侧 stock_code join 必须同 cohort；备份 indicator COPY
+# 也必须由同一 caller 实参承担。不同 cohort / 缺 join / join 到非 stock_code 列
+# 必须拒绝（unsupported），不能靠 fallback 把全部实参当 cohort。
+def _task249_rows_scan(tmp_path: Path, name: str, mutate=None) -> list:
+    source = (SCRIPTS_DIR / "repair_star_volume_rows.py").read_text(encoding="utf-8")
+    mutated = source if mutate is None else mutate(source)
+    if mutate is not None:
+        assert mutated != source, name
+    case = tmp_path / name
+    case.mkdir()
+    target = case / "repair_star_volume_rows.py"
+    target.write_text(mutated, encoding="utf-8")
+    return scan_script(target, root=case)
+
+
+@pytest.mark.parametrize(
+    "variant",
+    ["baseline", "reverse_join_order", "source_alias_join"],
+)
+def test_task249_rows_cte_join_same_cohort_reads_stay_proven(
+    tmp_path: Path, variant: str,
+) -> None:
+    def _mutate(source: str) -> str:
+        if variant == "reverse_join_order":
+            return _task244_swap_once(
+                source,
+                "FROM w WHERE s.stock_code = w.stock_code AND s.avg_volume IS NOT NULL",
+                "FROM w WHERE w.stock_code = s.stock_code AND s.avg_volume IS NOT NULL",
+            )
+        if variant == "source_alias_join":
+            return _task244_swap_once(
+                source,
+                "FROM w WHERE s.stock_code = w.stock_code AND s.avg_volume IS NOT NULL",
+                "FROM w AS src WHERE s.stock_code = src.stock_code "
+                "AND s.avg_volume IS NOT NULL",
+            )
+        return source
+
+    findings = _task249_rows_scan(tmp_path, "rows_" + variant, _mutate if variant != "baseline" else None)
+    red = [finding for finding in findings if finding.violation]
+    assert red == [], (variant, [f.describe() for f in red])
+    indicator = [finding for finding in findings if finding.table == "indicator_snapshot"]
+    assert indicator, (variant, [f.describe() for f in findings])
+    for finding in indicator:
+        assert "cohort" not in (finding.contract_problem or ""), finding.describe()
+
+
+@pytest.mark.parametrize(
+    "variant",
+    [
+        "different_write_cohort",
+        "backup_different_cohort",
+        "incomplete_join",
+        "wrong_join_column",
+    ],
+)
+def test_task249_rows_cte_join_different_or_incomplete_cohort_rejects(
+    tmp_path: Path, variant: str,
+) -> None:
+    def _mutate(source: str) -> str:
+        if variant == "different_write_cohort":
+            return _task244_swap_once(
+                source,
+                "recompute_avg_volume(conn, target_codes)",
+                "recompute_avg_volume(conn, raw_target_codes)",
+            )
+        if variant == "backup_different_cohort":
+            return _task244_swap_once(
+                source,
+                '                        "AND avg_volume IS NOT NULL ORDER BY stock_code, report_date) "\n'
+                '                        f"TO \'{target}\' (FORMAT PARQUET, COMPRESSION ZSTD)",\n'
+                "                        target_codes,\n",
+                '                        "AND avg_volume IS NOT NULL ORDER BY stock_code, report_date) "\n'
+                '                        f"TO \'{target}\' (FORMAT PARQUET, COMPRESSION ZSTD)",\n'
+                "                        raw_target_codes,\n",
+            )
+        if variant == "incomplete_join":
+            return _task244_swap_once(
+                source,
+                "FROM w WHERE s.stock_code = w.stock_code AND s.avg_volume IS NOT NULL",
+                "FROM w WHERE s.avg_volume IS NOT NULL",
+            )
+        return _task244_swap_once(
+            source,
+            "FROM w WHERE s.stock_code = w.stock_code AND s.avg_volume IS NOT NULL",
+            "FROM w WHERE s.report_date = w.stock_code AND s.avg_volume IS NOT NULL",
+        )
+
+    findings = _task249_rows_scan(tmp_path, "rows_" + variant, _mutate)
+    red = [
+        finding for finding in findings
+        if finding.violation and finding.table == "indicator_snapshot"
+    ]
+    assert red, (variant, [f.describe() for f in findings])
+    problems = " | ".join((f.contract_problem or "") for f in red)
+    assert "cohort" in problems, (variant, problems)
+    assert "unsupported" in problems, (variant, problems)
