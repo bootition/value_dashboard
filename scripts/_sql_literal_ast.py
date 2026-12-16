@@ -3721,27 +3721,156 @@ def _module_sql_constant_names(tree: ast.Module) -> set[str]:
     return names
 
 
+_SQL_TEXT_RETURN_METHODS = frozenset({
+    "join", "format", "strip", "rstrip", "lstrip", "replace", "zfill",
+    "upper", "lower", "removeprefix", "removesuffix",
+})
+
+
+def _own_scope_nodes(
+    function: ast.FunctionDef | ast.AsyncFunctionDef,
+) -> list[ast.AST]:
+    """Nodes evaluated by this function, excluding nested def/class/lambda bodies."""
+    nodes: list[ast.AST] = []
+    stack: list[ast.AST] = list(function.body)
+    while stack:
+        node = stack.pop()
+        nodes.append(node)
+        if isinstance(
+            node, (ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef, ast.Lambda),
+        ):
+            continue
+        stack.extend(ast.iter_child_nodes(node))
+    return nodes
+
+
+def _expr_is_sql_text(
+    expr: ast.expr | None, module_sql_names: set[str], sql_locals: set[str],
+    sensitive: set[str] | frozenset[str] = frozenset(), depth: int = 0,
+) -> bool:
+    """True only when the expression itself produces SQL text (not data payload)."""
+    if expr is None or depth > 10:
+        return False
+    if isinstance(expr, ast.Constant):
+        return isinstance(expr.value, str) and _sql_capability_text(expr.value)
+    if isinstance(expr, ast.JoinedStr):
+        for value in expr.values:
+            if isinstance(value, ast.Constant) and isinstance(value.value, str):
+                if _sql_capability_text(value.value):
+                    return True
+            elif isinstance(value, ast.FormattedValue) and _expr_is_sql_text(
+                value.value, module_sql_names, sql_locals, sensitive, depth + 1,
+            ):
+                return True
+        return False
+    if isinstance(expr, ast.BinOp) and isinstance(expr.op, ast.Add):
+        return _expr_is_sql_text(
+            expr.left, module_sql_names, sql_locals, sensitive, depth + 1,
+        ) or _expr_is_sql_text(
+            expr.right, module_sql_names, sql_locals, sensitive, depth + 1,
+        )
+    if isinstance(expr, ast.IfExp):
+        return _expr_is_sql_text(
+            expr.body, module_sql_names, sql_locals, sensitive, depth + 1,
+        ) or _expr_is_sql_text(
+            expr.orelse, module_sql_names, sql_locals, sensitive, depth + 1,
+        )
+    if isinstance(expr, ast.Name):
+        return expr.id in module_sql_names or expr.id in sql_locals
+    if isinstance(expr, ast.BoolOp):
+        return any(
+            _expr_is_sql_text(item, module_sql_names, sql_locals, sensitive, depth + 1)
+            for item in expr.values
+        )
+    if isinstance(expr, (ast.GeneratorExp, ast.ListComp, ast.SetComp)):
+        return _expr_is_sql_text(
+            expr.elt, module_sql_names, sql_locals, sensitive, depth + 1,
+        )
+    if isinstance(expr, ast.Call):
+        func = expr.func
+        if isinstance(func, ast.Name) and func.id in sensitive:
+            return True
+        if isinstance(func, ast.Attribute) and func.attr in _SQL_TEXT_RETURN_METHODS:
+            if _expr_is_sql_text(
+                func.value, module_sql_names, sql_locals, sensitive, depth + 1,
+            ):
+                return True
+            return any(
+                _expr_is_sql_text(item, module_sql_names, sql_locals, sensitive, depth + 1)
+                for item in [*expr.args, *(kw.value for kw in expr.keywords)]
+            )
+        return False
+    return False
+
+
 def _function_sql_capable(
     function: ast.FunctionDef | ast.AsyncFunctionDef,
     module_sql_names: set[str],
+    sensitive: set[str] | frozenset[str] = frozenset(),
 ) -> bool:
-    docstring = None
-    if (
-        function.body
-        and isinstance(function.body[0], ast.Expr)
-        and isinstance(function.body[0].value, ast.Constant)
-        and isinstance(function.body[0].value.value, str)
-    ):
-        docstring = function.body[0].value
-    for node in ast.walk(function):
-        if (
-            isinstance(node, ast.Constant)
-            and isinstance(node.value, str)
-            and node is not docstring
-            and _sql_capability_text(node.value)
+    """Direct-return SQL text, module SQL constants, or SQL-returning callgraph.
+
+    A function that merely *contains* SQL-looking strings in a data payload (for
+    example a JSON formatter returning a dict with ``sql_preview``) is not a SQL
+    builder.  Detection is based on what the function actually returns or on a
+    SQL-returning callee, never on a substring anywhere in the body.
+    """
+    nodes = _own_scope_nodes(function)
+    sql_locals: set[str] = set()
+    for _ in range(4):
+        changed = False
+        for node in nodes:
+            value: ast.expr | None = None
+            targets: list[ast.expr] = []
+            if isinstance(node, ast.Assign):
+                value, targets = node.value, list(node.targets)
+            elif (
+                isinstance(node, ast.AnnAssign) and node.value is not None
+            ) or isinstance(node, ast.NamedExpr):
+                value, targets = node.value, [node.target]
+            if value is None or not _expr_is_sql_text(
+                value, module_sql_names, sql_locals, sensitive,
+            ):
+                continue
+            for target in targets:
+                for item in ast.walk(target):
+                    if isinstance(item, ast.Name) and item.id not in sql_locals:
+                        sql_locals.add(item.id)
+                        changed = True
+        if not changed:
+            break
+    for node in nodes:
+        if isinstance(node, ast.Return) and _expr_is_sql_text(
+            node.value, module_sql_names, sql_locals, sensitive,
         ):
             return True
-        if isinstance(node, ast.Name) and node.id in module_sql_names:
+    return False
+
+
+def _function_returns_opaque_parameter(
+    function: ast.FunctionDef | ast.AsyncFunctionDef,
+) -> bool:
+    """``def f(x): return x`` — an opaque value the bounded audit cannot classify.
+
+    Aliasing or wrapping such a callable is Unsupported: it could be a SQL
+    builder, and the audit has no metadata proving otherwise.  Calling it once
+    and using a scalar result is not itself a capability escape.
+    """
+    parameters = {
+        item.arg for item in [
+            *function.args.posonlyargs, *function.args.args,
+            *function.args.kwonlyargs,
+        ]
+    }
+    for extra in (function.args.vararg, function.args.kwarg):
+        if extra is not None:
+            parameters.add(extra.arg)
+    for node in _own_scope_nodes(function):
+        if (
+            isinstance(node, ast.Return)
+            and isinstance(node.value, ast.Name)
+            and node.value.id in parameters
+        ):
             return True
     return False
 
@@ -3762,6 +3891,12 @@ def _tree_capability_functions(
         name
         for name, definitions in top_functions.items()
         if any(_function_sql_capable(fn, module_sql_names) for fn in definitions)
+    }
+    sensitive |= {
+        name
+        for name, definitions in top_functions.items()
+        if name not in sensitive
+        and any(_function_returns_opaque_parameter(fn) for fn in definitions)
     }
     changed = True
     while changed:
@@ -3851,6 +3986,8 @@ class _CapabilityScanner:
             return f"function definition {name!r}"
         if isinstance(node, ast.ClassDef):
             return f"class definition {name!r}"
+        if isinstance(node, (ast.MatchAs, ast.MatchStar, ast.MatchMapping)):
+            return f"match capture {name!r}"
         if isinstance(node, ast.arg):
             return f"parameter {name!r}"
         if isinstance(node, (ast.Import, ast.ImportFrom)):
@@ -3858,6 +3995,39 @@ class _CapabilityScanner:
         if isinstance(node, ast.ExceptHandler):
             return f"exception binding {name!r}"
         return f"binding {name!r}"
+
+    def _pattern_bindings(
+        self, pattern: ast.pattern, out: list[tuple[str, ast.AST]],
+    ) -> None:
+        """Collect every name bound by a match pattern (``_`` is a wildcard)."""
+        if isinstance(pattern, ast.MatchAs):
+            if pattern.name and pattern.name != "_":
+                out.append((pattern.name, pattern))
+            if pattern.pattern is not None:
+                self._pattern_bindings(pattern.pattern, out)
+        elif isinstance(pattern, ast.MatchStar):
+            if pattern.name and pattern.name != "_":
+                out.append((pattern.name, pattern))
+        elif isinstance(pattern, ast.MatchMapping):
+            if pattern.rest and pattern.rest != "_":
+                out.append((pattern.rest, pattern))
+            for item in pattern.patterns:
+                self._pattern_bindings(item, out)
+        elif isinstance(pattern, ast.MatchSequence):
+            for item in pattern.patterns:
+                self._pattern_bindings(item, out)
+        elif isinstance(pattern, ast.MatchClass):
+            for item in [*pattern.patterns, *pattern.kwd_patterns]:
+                self._pattern_bindings(item, out)
+        elif isinstance(pattern, ast.MatchOr):
+            for item in pattern.patterns:
+                self._pattern_bindings(item, out)
+
+    @staticmethod
+    def _pattern_ast_name(name: str) -> ast.Name:
+        # Match pattern names are plain strings in the AST; binding them uses the
+        # same rebind checks / env clearing as any other assignment target.
+        return ast.Name(id=name, ctx=ast.Store())
 
     def _record_known(
         self, name: str, node: ast.AST, env: _CapabilityEnv,
@@ -5458,22 +5628,12 @@ class _CapabilityScanner:
                             f"exception type carries capability {type_taint}",
                         )
                 if handler.name is not None:
-                    env.bindings.pop(handler.name, None)
-                    env.modules.pop(handler.name, None)
-                    env.accessors.pop(handler.name, None)
-                    env.taints.pop(handler.name, None)
-                    env.constants.pop(handler.name, None)
-                    env.callable_aliases.pop(handler.name, None)
-                    env.known_callables.discard(handler.name)
-                    env.opaque_params.discard(handler.name)
-                    env.known.add(handler.name)
-                    if (
-                        handler.name in _CAPABILITY_SHADOWABLE_BUILTINS
-                        and handler.name not in env.shadowed
-                    ):
-                        env.shadowed[handler.name] = (
-                            handler, f"exception binding {handler.name!r}",
-                        )
+                    # ``except ... as name`` is a real binding: a protected or
+                    # capability name here replaces the module prototype (and is
+                    # cleared at handler exit), so reject it like any rebind.
+                    self._bind_target(
+                        self._pattern_ast_name(handler.name), env, handler,
+                    )
                 self._walk_body(handler.body, env)
             self._walk_body(statement.orelse, env)
             self._walk_body(statement.finalbody, env)
@@ -5524,6 +5684,12 @@ class _CapabilityScanner:
             if taint is not None and not _is_unresolved_taint(taint):
                 self._violation(statement, 0, f"match subject carries capability {taint}")
             for case in statement.cases:
+                bindings: list[tuple[str, ast.AST]] = []
+                self._pattern_bindings(case.pattern, bindings)
+                for name, pattern_node in bindings:
+                    self._bind_target(
+                        self._pattern_ast_name(name), env, pattern_node,
+                    )
                 if case.guard is not None:
                     self._walk_test(case.guard, env)
                 self._walk_body(case.body, env)
@@ -5567,6 +5733,21 @@ class _CapabilityScanner:
                     f"protected/capability function name {function.name!r} is "
                     "redefined inside a nested scope",
                 )
+        top_defs = self.top_functions.get(function.name, [])
+        identity_sensitive = (
+            not in_class
+            and function in top_defs
+            and (
+                function.name in self.capability_functions
+                or function.name in self.critical
+            )
+        )
+        if identity_sensitive and function.decorator_list:
+            self._violation(
+                function, 0,
+                f"protected/capability function {function.name!r} is decorated; "
+                "the module prototype is not provably the function's own body",
+            )
         for decorator in function.decorator_list:
             taint, _ = self._taint(decorator, env)
             if taint is not None and not _is_unresolved_taint(taint):

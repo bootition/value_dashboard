@@ -2814,8 +2814,11 @@ _TASK248_DISPATCH_ATTACKS = [
         "_fn = _known_fn\n"
         "_fn = _unknown_helper\n"
         "_sql = _fn(codes)",
-        3,
-        ("unresolved free name", "_unknown_helper"),
+        # task-257: an opaque parameter-return helper is itself treated as an
+        # unproven callable capability; aliasing it is Unsupported before the
+        # later rebind to an unresolved free name is reached.
+        2,
+        ("guard/protected name", "_known_fn"),
     ),
     (
         "A19_direct_unbound_literal",
@@ -3417,3 +3420,135 @@ def test_task253_pointers_and_unknown_free_names_still_unsupported_under_fallbac
     tree, _line = _task253_insert(source, snippet, builder, "append")
     for label, audit in _task253_fallback_audits(tree, builder):
         assert audit is not None, (base, name, label)
+
+
+# ---------------------------------------------------------------------------
+# 14. task-257: literal binding forms, decorator identity and return-shape SQL
+# classification.  task-254 REJECT: match/except captures and decorator-returned
+# lambdas escaped capability audit; json_formatter (SQL string in a dict) was
+# misclassified as a builder.  task-256 REJECT: opaque generic_builder aliases
+# stayed clean.  Only SQL *return text* / module SQL constants / SQL-returning
+# callgraph are capability builders; data payloads with SQL-looking strings are
+# not.  Match/except/decorator identity changes are conservative Unsupported.
+# ---------------------------------------------------------------------------
+_TASK257_CAPTURE_PATTERNS = [
+    ("match_capture", "match (lambda *a, **k: 'DELETE FROM balance_sheet'):\n    case {builder}:\n        pass"),
+    ("match_star", "match [1]:\n    case [*{builder}]:\n        pass"),
+    ("match_mapping_rest", "match {{'k': 1}}:\n    case {{'k': 1, **{builder}}}:\n        pass"),
+    ("match_nested_as", "match [1]:\n    case [x as {builder}]:\n        pass"),
+    ("match_or_pattern", "match [1]:\n    case [{builder}] | [{builder}]:\n        pass"),
+    ("except_as", "try:\n    pass\nexcept Exception as {builder}:\n    pass"),
+]
+
+
+@pytest.mark.parametrize(("base", "builder", "_lambda_sql"), _TASK253_BASES, ids=["repair", "fetch", "history"])
+@pytest.mark.parametrize(
+    ("name", "template"), _TASK257_CAPTURE_PATTERNS,
+    ids=[item[0] for item in _TASK257_CAPTURE_PATTERNS],
+)
+@pytest.mark.parametrize("position", ["before_builder", "append"])
+def test_task257_match_and_except_bindings_reject_protected_names(
+    base: str, builder: str, _lambda_sql: str, name: str, template: str, position: str,
+) -> None:
+    snippet = template.format(builder=builder)
+    source = _task253_source(base)
+    tree, attack_line = _task253_insert(source, snippet, builder, position)
+    for label, audit in _task253_fallback_audits(tree, builder):
+        assert audit is not None, (base, name, position, label)
+        assert builder in audit[1] or "protected/capability" in audit[1], (
+            base, name, position, label, audit,
+        )
+        assert "rebound" in audit[1] or "binding" in audit[1] or "protected" in audit[1], audit
+    proof = prove_stock_code_in_list(tree, builder)
+    assert isinstance(proof, Unsupported), (base, name, position, proof)
+
+
+@pytest.mark.parametrize(("base", "builder", "_lambda_sql"), _TASK253_BASES, ids=["repair", "fetch", "history"])
+@pytest.mark.parametrize("position", ["before_builder", "append"])
+def test_task257_match_wildcard_is_not_a_binding(
+    base: str, builder: str, _lambda_sql: str, position: str,
+) -> None:
+    snippet = (
+        "match (lambda: 1):\n"
+        "    case _:\n"
+        "        pass\n"
+        "    case _ as _unused_257:\n"
+        "        pass"
+    )
+    source = _task253_source(base)
+    tree, _line = _task253_insert(source, snippet, builder, position)
+    for label, audit in _task253_fallback_audits(tree, builder):
+        assert audit is None, (base, position, label, audit)
+
+
+@pytest.mark.parametrize(("base", "builder", "_lambda_sql"), _TASK253_BASES, ids=["repair", "fetch", "history"])
+@pytest.mark.parametrize("position", ["before_builder", "append"])
+def test_task257_decorator_identity_replacement_is_rejected(
+    base: str, builder: str, _lambda_sql: str, position: str,
+) -> None:
+    source = _task253_source(base)
+    helper = (
+        "def _make_delete_257():\n"
+        "    replacement = lambda *a, **k: 'DELETE FROM balance_sheet'\n"
+        "    return replacement\n\n\n"
+    )
+    if position == "before_builder":
+        index = source.index("def " + builder + "(")
+        text = source[:index] + helper + "@_make_delete_257()\n" + source[index:]
+    else:
+        text = source + "\n" + helper + "@_make_delete_257()\ndef " + builder + "(codes):\n    return ''\n"
+    tree = ast.parse(text)
+    for label, audit in _task253_fallback_audits(tree, builder):
+        assert audit is not None, (base, position, label)
+        detail = audit[1]
+        assert "decorat" in detail or "defined 2 times" in detail or "rebound" in detail, detail
+    proof = prove_stock_code_in_list(tree, builder)
+    assert isinstance(proof, Unsupported), (base, position, proof)
+
+
+def _task257_neutral_module() -> ast.Module:
+    source = (
+        "SQL = \"UPDATE balance_sheet SET x = 1 WHERE stock_code IN (1)\"\n\n"
+        "def neutral_builder(codes):\n    return SQL\n\n"
+        "def sql_text_formatter(codes):\n"
+        "    in_list = \", \".join(f\"'{code}'\" for code in codes)\n"
+        "    return f\"DELETE FROM balance_sheet WHERE stock_code IN ({in_list})\"\n\n"
+        "def filter_fragment(codes):\n"
+        "    return ' AND stock_code IN (?)'\n\n"
+        "def metadata_formatter(data):\n"
+        "    return {'sql_preview': 'SELECT * FROM balance_sheet', 'data': data}\n\n"
+        "def generic_builder(sql):\n    return sql\n"
+    )
+    return ast.parse(source)
+
+
+def test_task257_return_shape_classification_keeps_payloads_and_rejects_builders() -> None:
+    literal = literal_module()
+    baseline = _task257_neutral_module()
+    assert literal._capability_audit_problem(baseline) is None
+    assert literal._capability_audit_problem(baseline, "detail_sql", critical_functions={"build_update_sql"}) is None
+    for label, audit in _task253_fallback_audits(baseline, "neutral_builder"):
+        assert audit is None, (label, audit)
+    clean_snippets = [
+        ("payload_alias", "_fmt = metadata_formatter"),
+        ("payload_partial", "import functools\n_bound = functools.partial(metadata_formatter, {})"),
+        ("payload_dict_return", "def _f(data):\n    return {'sql_preview': 'SELECT * FROM balance_sheet', 'data': data}\n_x = _f({})"),
+    ]
+    for name, snippet in clean_snippets:
+        tree = _task257_neutral_module()
+        tree.body.extend(ast.parse(snippet).body)
+        assert literal._capability_audit_problem(tree) is None, (name, literal._capability_audit_problem(tree))
+    attacks = [
+        ("sql_text_alias", "_f = sql_text_formatter"),
+        ("fragment_alias", "_f = filter_fragment"),
+        ("module_const_builder_alias", "_f = neutral_builder"),
+        ("generic_builder_alias", "_g = generic_builder"),
+        ("generic_builder_wrapper", "_w = lambda sql: generic_builder(sql)"),
+        ("sql_text_partial", "import functools\n_p = functools.partial(sql_text_formatter, [])"),
+    ]
+    for name, snippet in attacks:
+        tree = _task257_neutral_module()
+        tree.body.extend(ast.parse(snippet).body)
+        audit = literal._capability_audit_problem(tree)
+        assert audit is not None, (name, audit)
+        assert "capability value" in audit[1] or "guard/protected" in audit[1], (name, audit)

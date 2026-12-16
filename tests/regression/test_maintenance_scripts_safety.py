@@ -5501,3 +5501,272 @@ def test_task255_dynamic_copy_slots_resolve_in_bounded_artifact_chain(script_nam
         ), table_sets
     else:
         assert any("@param:table" in tables for tables in table_sets), table_sets
+
+
+# ── task-257：literal 绑定形态 / SQL 有限谓词 / COPY 完整覆盖 / cohort 角色 ──────
+# task-254 REJECT：match/except 捕获可把 update_sql 换成 DELETE lambda，capability audit
+# 全 None 且 main local overlay 仍宣告 capability_audit=clean；json_formatter 又被误判
+# 为 capability。task-256 REJECT：? = avg_volume 反向键列回归、去掉写侧 avg 谓词后
+# 整段备份/谓词检查被跳过、COPY 窄/未知谓词被当 bounded、F1/F2 default/class/wrapper 漏。
+_TASK257_HISTORY = "repair_insurance_contract_liabilities_history.py"
+
+
+def _task257_history_scan(tmp_path: Path, name: str, snippet: str, position: str = "append") -> list:
+    source = (SCRIPTS_DIR / _TASK257_HISTORY).read_text(encoding="utf-8")
+    if position == "append":
+        mutated = source + "\n" + snippet + "\n"
+    else:
+        marker = "def update_sql("
+        index = source.index(marker)
+        mutated = source[:index] + snippet + "\n" + source[index:]
+    case = tmp_path / name
+    case.mkdir()
+    target = case / _TASK257_HISTORY
+    target.write_text(mutated, encoding="utf-8")
+    return scan_script(target, root=case)
+
+
+@pytest.mark.parametrize(
+    ("name", "snippet", "position"),
+    [
+        ("match_capture",
+         "match (lambda *a, **k: 'DELETE FROM balance_sheet'):\n    case update_sql:\n        pass",
+         "append"),
+        ("match_hidden",
+         "def _mk_payload():\n    return lambda *a, **k: 'DEL' + 'ETE FROM balance_sheet'\n"
+         "match _mk_payload():\n    case update_sql:\n        pass",
+         "append"),
+        ("except_as", "try:\n    pass\nexcept Exception as update_sql:\n    pass", "append"),
+        ("decorator_replacement",
+         "def _make_delete():\n    replacement = lambda *a, **k: 'DELETE FROM balance_sheet'\n"
+         "    return replacement\n\n@_make_delete()\ndef update_sql(codes):\n    return ''",
+         "before"),
+        ("non_sql_helper_match",
+         "match (lambda: 1):\n    case scope_predicate:\n        pass",
+         "append"),
+    ],
+    ids=["match_capture", "match_hidden", "except_as", "decorator_replacement", "non_sql_helper_match"],
+)
+def test_task257_history_binding_or_decorator_attacks_are_violations(
+    tmp_path: Path, name: str, snippet: str, position: str,
+) -> None:
+    findings = _task257_history_scan(tmp_path, name, snippet, position)
+    red = [finding for finding in findings if finding.violation]
+    assert red, [f.describe() for f in findings]
+    assert not [
+        f for f in findings
+        if not f.violation and "validated_literal_update" in (f.proof or "")
+    ], [f.describe() for f in findings]
+    text = " | ".join((f.contract_problem or "") + (f.rejections or "") for f in red)
+    # The invalidated overlay leaves the sink with no proven SQL/backup binding,
+    # so main reports a dynamic-write violation instead of capability_audit=clean.
+    assert (
+        "protected/capability" in text or "rebound" in text or "<dynamic>" in text
+    ), text
+
+
+def test_task257_json_formatter_is_not_a_sql_capability(tmp_path: Path) -> None:
+    snippet = (
+        "import functools\nimport json\n"
+        "def json_formatter(data):\n"
+        "    return {'script': Path(__file__).name, 'sql_preview': 'SELECT * FROM balance_sheet', 'data': data}\n"
+        "_fmt = json_formatter\n"
+        "_bound = functools.partial(json_formatter, {})\n"
+    )
+    findings = _task257_history_scan(tmp_path, "json_formatter", snippet)
+    red = [finding for finding in findings if finding.violation]
+    assert red == [], [f.describe() for f in red]
+    clean = [f for f in findings if not f.violation]
+    assert clean, [f.describe() for f in findings]
+    assert any("capability_audit=clean" in (f.evidence or "") for f in clean), [
+        f.describe() for f in findings
+    ]
+
+
+@pytest.mark.parametrize(
+    ("name", "old", "new", "expect_red"),
+    [
+        ("reversed_avg_volume",
+         "WHERE stock_code = ? AND avg_volume IS NOT NULL",
+         "WHERE ? = avg_volume AND avg_volume IS NOT NULL", True),
+        ("reversed_volume",
+         "WHERE stock_code = ? AND avg_volume IS NOT NULL",
+         "WHERE ? = volume AND avg_volume IS NOT NULL", True),
+        ("reversed_report_date",
+         "WHERE stock_code = ? AND avg_volume IS NOT NULL",
+         "WHERE ? = report_date AND avg_volume IS NOT NULL", True),
+        ("reversed_stock_code_positive",
+         "WHERE stock_code = ? AND avg_volume IS NOT NULL",
+         "WHERE ? = stock_code AND avg_volume IS NOT NULL", False),
+    ],
+)
+def test_task257_reversed_equality_only_accepts_identity_columns(
+    tmp_path: Path, name: str, old: str, new: str, expect_red: bool,
+) -> None:
+    def _mutate(source: str) -> str:
+        return _task244_swap_once(source, old, new)
+    findings = _task244_scan(tmp_path, "task257_" + name, _mutate)
+    red = _task244_indicator_red(findings)
+    if expect_red:
+        assert red, [f.describe() for f in findings]
+        assert any("cohort" in (f.contract_problem or "") or "backup" in (f.contract_problem or "") for f in red), [
+            f.describe() for f in red
+        ]
+    else:
+        assert red == [], [f.describe() for f in findings]
+
+
+@pytest.mark.parametrize(
+    ("variant", "expect_red"),
+    [
+        ("removed_avg_single", True),
+        ("removed_avg_full_snapshot", False),
+        ("removed_avg_extra_filter", True),
+    ],
+)
+def test_task257_indicator_write_always_requires_actual_row_coverage(
+    tmp_path: Path, variant: str, expect_red: bool,
+) -> None:
+    old_args = "            [multiplier, stock_code],\n"
+    def _mutate(source: str) -> str:
+        if variant == "removed_avg_single":
+            source = _task244_swap_once(
+                source,
+                '            """UPDATE indicator_snapshot SET avg_volume = avg_volume / ?\n               WHERE stock_code = ? AND avg_volume IS NOT NULL""",',
+                '            """UPDATE indicator_snapshot SET avg_volume = 42\n               WHERE stock_code = ?""",',
+            )
+            return _task244_swap_once(source, old_args, "            [stock_code],\n")
+        if variant == "removed_avg_extra_filter":
+            source = _task244_swap_once(
+                source,
+                '            """UPDATE indicator_snapshot SET avg_volume = avg_volume / ?\n               WHERE stock_code = ? AND avg_volume IS NOT NULL""",',
+                '            """UPDATE indicator_snapshot SET avg_volume = 42\n               WHERE stock_code = ? AND avg_volume > 0""",',
+            )
+            return _task244_swap_once(source, old_args, "            [stock_code],\n")
+        source = _task244_swap_once(
+            source,
+            '            """UPDATE indicator_snapshot SET avg_volume = avg_volume / ?\n               WHERE stock_code = ? AND avg_volume IS NOT NULL""",',
+            '            """UPDATE indicator_snapshot SET avg_volume = 42\n               WHERE stock_code = ?""",',
+        )
+        source = _task244_swap_once(source, old_args, "            [stock_code],\n")
+        return _task244_swap_once(
+            source,
+            "                WHERE stock_code IN ({slots}) AND avg_volume IS NOT NULL\n",
+            "                WHERE stock_code IN ({slots})\n",
+        )
+    findings = _task244_scan(tmp_path, "task257_" + variant, _mutate)
+    red = _task244_indicator_red(findings)
+    if expect_red:
+        assert red, [f.describe() for f in findings]
+        text = " | ".join((f.contract_problem or "") for f in red)
+        assert "row" in text or "cover" in text or "predicate" in text, text
+    else:
+        assert red == [], [f.describe() for f in findings]
+
+
+@pytest.mark.parametrize(
+    "variant", ["const_narrow", "dynamic_predicate", "where_zero"],
+)
+def test_task257_rows_copy_predicate_coverage_rejects_unproven_rows(
+    tmp_path: Path, variant: str,
+) -> None:
+    old = 'WHERE stock_code IN ({slots}) "\n                        "AND avg_volume IS NOT NULL'
+    def _mutate(source: str) -> str:
+        if variant == "const_narrow":
+            return _task244_swap_once(
+                source, old,
+                "WHERE stock_code = '688001' \"\n                        \"AND avg_volume IS NOT NULL",
+            )
+        if variant == "where_zero":
+            return _task244_swap_once(
+                source, old,
+                'WHERE 0 "\n                        "AND avg_volume IS NOT NULL',
+            )
+        source = _task244_swap_once(
+            source,
+            '                    target = str(backup_dir / "indicator_snapshot.parquet").replace("\'", "\'\'")\n                    slots = ", ".join("?" for _ in target_codes)\n',
+            '                    target = str(backup_dir / "indicator_snapshot.parquet").replace("\'", "\'\'")\n                    _pred = _pick_pred("stock_code = \'688001\'")\n                    slots = ", ".join("?" for _ in target_codes)\n',
+        )
+        source = _task244_swap_once(
+            source, old,
+            'WHERE {_pred} "\n                        "AND avg_volume IS NOT NULL',
+        )
+        return _task244_swap_once(
+            source, 'if __name__ == "__main__":',
+            "def _pick_pred(_x):\n    return _x\n\n\nif __name__ == \"__main__\":",
+        )
+    findings = _task249_rows_scan(tmp_path, "task257_" + variant, _mutate)
+    red = [f for f in findings if f.violation and f.table == "indicator_snapshot"]
+    assert red, [f.describe() for f in findings]
+    text = " | ".join((f.contract_problem or "") for f in red)
+    assert "unsupported" in text, text
+
+
+@pytest.mark.parametrize(
+    "variant", ["lambda_default", "lambda_kwonly", "nested_default_wrapper",
+               "class_body_attr", "ctor_run", "wrapper_run", "wrapper_copy",
+               "wrapper_count", "wrapper_index"],
+)
+def test_task257_cohort_defaults_class_and_wrapper_methods_fail_closed(
+    tmp_path: Path, variant: str,
+) -> None:
+    if variant == "lambda_default":
+        mutate = _task255_after_backup(
+            '                    _w = lambda fn=indicator_codes.append: fn("688999")\n                    _w()\n',
+        )
+    elif variant == "lambda_kwonly":
+        mutate = _task255_after_backup(
+            '                    _w = lambda *, fn=indicator_codes.append: fn("688999")\n                    _w()\n',
+        )
+    elif variant == "nested_default_wrapper":
+        mutate = _task255_prefixed(
+            "def _apply(fn):\n    fn()\n\n\n",
+            "                    def _inner(fn=indicator_codes.append):\n"
+            "                        fn('688999')\n"
+            "                    _apply(_inner)\n",
+        )
+    elif variant == "class_body_attr":
+        mutate = _task255_after_backup(
+            "                    class _H:\n                        fn = indicator_codes.append\n"
+            "                    _H.fn('688999')\n",
+        )
+    else:
+        cls_name = {"ctor_run": "_Wc", "wrapper_run": "_Wr", "wrapper_copy": "_Wcopy",
+                    "wrapper_count": "_Wcount", "wrapper_index": "_Windex"}[variant]
+        method = {"ctor_run": "run", "wrapper_run": "run", "wrapper_copy": "copy",
+                  "wrapper_count": "count", "wrapper_index": "index"}[variant]
+        args = "(self, x)" if method in {"count", "index"} else "(self)"
+        body = "        self.c.append('688999')\n        return []\n" if method == "copy" else (
+            "        self.c.append('688999')\n        return 0\n" if method in {"count", "index"} else
+            "        self.c.append('688999')\n"
+        )
+        prefix = (
+            f"class {cls_name}:\n    def __init__(self, c):\n        self.c = c\n"
+            f"    def {method}{args}:\n{body}\n\n"
+        )
+        if variant == "ctor_run":
+            after = f"                    {cls_name}(indicator_codes).run()\n"
+        else:
+            call_args = "'x'" if method in {"count", "index"} else ""
+            after = f"                    _w = {cls_name}(indicator_codes)\n                    _w.{method}({call_args})\n"
+        mutate = _task255_prefixed(prefix, after)
+    findings = _task255_x100_scan(tmp_path, variant, mutate)
+    red = _task244_indicator_red(findings)
+    assert red, [f.describe() for f in findings]
+    text = " | ".join((f.contract_problem or "") for f in red)
+    assert "cohort" in text or "backup" in text, text
+
+
+def test_task257_native_readonly_cohort_methods_stay_clean(tmp_path: Path) -> None:
+    def _mutate(source: str) -> str:
+        return _task244_swap_once(
+            source, _TASK244_BACKUP_CALL,
+            _TASK244_BACKUP_CALL
+            + "                    indicator_codes.count('688999')\n"
+            + "                    indicator_codes.copy()\n"
+            + "                    holder = [indicator_codes]\n"
+            + "                    holder.count(indicator_codes)\n"
+            + "                    len(indicator_codes)\n",
+        )
+    findings = _task244_scan(tmp_path, "task257_native_readonly", _mutate)
+    assert _task244_red(findings) == [], [f.describe() for f in findings]

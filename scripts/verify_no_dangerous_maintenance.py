@@ -707,7 +707,10 @@ def _cohort_sql_finite_indices(
             and tokens[1].value == "="
         ):
             key_col, after = _cohort_sql_key(tokens, 2, aliases)
-            if key_col is not None and after == len(tokens):
+            # Only a protected identity column (stock_code/code/symbol) defines
+            # the finite cohort; ``? = avg_volume`` / ``? = volume`` is a value
+            # comparison, not a code-cohort predicate.
+            if key_col in _COHORT_SQL_KEY_COLUMNS and after == len(tokens):
                 ordinal = placeholder_ord.get(id(tokens[0]))
                 if ordinal is None:
                     return None
@@ -749,6 +752,234 @@ def _cohort_sql_finite_indices(
             if not valid or expect_placeholder:
                 continue
     return selected or None
+
+
+def _cohort_tokens_text(tokens: list[_SqlToken]) -> str:
+    return " ".join(token.value for token in tokens)
+
+
+def _cohort_sql_avg_not_null(
+    conjunct: list[_SqlToken], aliases: set[str],
+) -> bool:
+    """True only for the exact ``[alias.]avg_volume IS NOT NULL`` conjunct."""
+    items = _cohort_sql_strip_parens(conjunct)
+    if len(items) >= 3 and items[1].value == ".":
+        if items[0].value not in aliases:
+            return False
+        items = items[2:]
+    return (
+        len(items) == 4
+        and items[0].kind in {"word", "name"}
+        and items[0].value == "avg_volume"
+        and items[1].value == "is"
+        and items[2].value == "not"
+        and items[3].value == "null"
+    )
+
+
+def _cohort_sql_has_avg_not_null(sql: str) -> bool:
+    """Whether the write statement's row predicate includes avg_volume IS NOT NULL."""
+    tokens = _cohort_sql_tokens(sql)
+    if tokens is None:
+        return False
+    for index, token in enumerate(tokens):
+        if token.kind in {"word", "name"} and token.value == "avg_volume":
+            following = [item.value for item in tokens[index + 1:index + 4]]
+            if following == ["is", "not", "null"]:
+                return True
+    return False
+
+
+def _cohort_sql_literal_code_set(
+    conjunct: list[_SqlToken], aliases: set[str],
+) -> set[str] | None:
+    """Constant 6-digit stock_code equality/IN set from a COPY predicate conjunct."""
+    tokens = _cohort_sql_strip_parens(conjunct)
+    key_col, after = _cohort_sql_key(tokens, 0, aliases)
+    if key_col not in _COHORT_SQL_KEY_COLUMNS or after >= len(tokens):
+        return None
+    if tokens[after].value == "=":
+        rhs = _cohort_sql_strip_parens(tokens[after + 1:])
+        if (
+            len(rhs) == 1
+            and rhs[0].kind == "string"
+            and re.fullmatch(r"[0-9]{6}", rhs[0].value)
+        ):
+            return {rhs[0].value}
+        return None
+    if tokens[after].value != "in" or after + 1 >= len(tokens) or tokens[after + 1].value != "(":
+        return None
+    end = _cohort_sql_paren_end(tokens, after + 1)
+    if end != len(tokens):
+        return None
+    inner = tokens[after + 2:end - 1]
+    if not inner:
+        return None
+    codes: set[str] = set()
+    expect_value = True
+    for item in inner:
+        if expect_value:
+            if item.kind != "string" or not re.fullmatch(r"[0-9]{6}", item.value):
+                return None
+            codes.add(item.value)
+        elif item.value != ",":
+            return None
+        expect_value = not expect_value
+    if expect_value or not codes:
+        return None
+    return codes
+
+
+def _copy_select_predicate_facts(
+    text: str,
+) -> tuple[dict[str, object] | None, str | None]:
+    """Prove the COPY source predicate is a bounded indicator row predicate.
+
+    Accepted row filters only: ``[alias.]stock_code [= ? | IN (?,...)]`` with
+    the placeholder(s) consumed exactly by that finite predicate, optionally
+    one literal 6-digit code equality/IN (checked against the writer's literal
+    set separately), and optional ``[alias.]avg_volume IS NOT NULL``.  Any OR,
+    UNION/JOIN, constant-truth (e.g. ``WHERE 0`` or ``WHERE FALSE``), unknown
+    conjunct, extra tail narrowing, or placeholder not consumed by the code
+    predicate is Unsupported — never stripped/normalized into a bounded proof.
+    """
+    tokens = _cohort_sql_tokens(text)
+    if tokens is None:
+        return None, "unsupported: COPY predicate is not a bounded tokenizable SELECT"
+    if any(token.value == ";" for token in tokens):
+        return None, "unsupported: COPY source has multiple statements"
+    if tokens and tokens[0].value == "(":
+        end = _cohort_sql_paren_end(tokens, 0)
+        if end != len(tokens):
+            return None, "unsupported: COPY source parentheses are not one bounded query"
+        tokens = tokens[1:-1]
+    if not tokens or tokens[0].kind != "word" or tokens[0].value != "select":
+        return None, "unsupported: COPY source is not a bounded SELECT"
+    if _cohort_sql_not_misuse(tokens):
+        return None, "unsupported: COPY source uses a non-null NOT predicate"
+    for forbidden in ("or", "union", "intersect", "except", "join", "recursive"):
+        if any(token.kind == "word" and token.value == forbidden for token in tokens):
+            return None, f"unsupported: COPY source contains {forbidden.upper()}"
+    depth = 0
+    from_index: int | None = None
+    for index, token in enumerate(tokens):
+        if token.value == "(":
+            depth += 1
+        elif token.value == ")":
+            depth -= 1
+        elif depth == 0 and token.kind == "word" and token.value == "from":
+            from_index = index
+            break
+    if from_index is None:
+        return None, "unsupported: COPY source has no FROM table"
+    projection = _cohort_sql_strip_parens(tokens[1:from_index])
+    projection_text = "".join(token.value for token in projection)
+    if projection_text not in {"*", "stock_code"} and not re.fullmatch(
+        r"[a-z_][a-z0-9_]*\.\*", projection_text,
+    ):
+        return None, (
+            f"unsupported: COPY SELECT projection {projection_text!r} is not a "
+            "row snapshot of the table"
+        )
+    cursor = from_index + 1
+    if cursor >= len(tokens) or tokens[cursor].kind not in {"word", "name"}:
+        return None, "unsupported: COPY FROM table is not an identifier"
+    table = tokens[cursor].value
+    cursor += 1
+    if table != "indicator_snapshot":
+        return None, f"unsupported: COPY predicate table {table!r} is not indicator_snapshot"
+    if cursor < len(tokens) and tokens[cursor].value == ".":
+        return None, "unsupported: COPY source uses an unexpected extra table part"
+    alias = table
+    if cursor < len(tokens) and tokens[cursor].value == "as":
+        cursor += 1
+        if cursor >= len(tokens) or tokens[cursor].kind not in {"word", "name"}:
+            return None, "unsupported: COPY source alias missing"
+        alias = tokens[cursor].value
+        cursor += 1
+    elif (
+        cursor < len(tokens)
+        and tokens[cursor].kind in {"word", "name"}
+        and tokens[cursor].value not in _COHORT_SQL_FROM_END
+    ):
+        alias = tokens[cursor].value
+        cursor += 1
+    if cursor >= len(tokens) or tokens[cursor].value != "where":
+        return None, "unsupported: COPY source has no WHERE row predicate"
+    where_index = cursor
+    where_end = len(tokens)
+    tail_index: int | None = None
+    scan_depth = 0
+    for index in range(where_index + 1, len(tokens)):
+        token = tokens[index]
+        if token.value == "(":
+            scan_depth += 1
+        elif token.value == ")":
+            scan_depth -= 1
+        elif scan_depth == 0 and token.kind == "word" and token.value in {
+            "order", "limit", "group", "having",
+        }:
+            where_end = index
+            tail_index = index
+            break
+    if tail_index is not None:
+        tail = tokens[tail_index:]
+        if tail[0].value != "order" or len(tail) < 3 or tail[1].value != "by":
+            return None, (
+                f"unsupported: COPY source tail {tail[0].value.upper()} is not a "
+                "pure ORDER BY (it can narrow rows)"
+            )
+        if any(token.kind == "word" and token.value in {"limit", "group", "having"} for token in tail):
+            return None, "unsupported: COPY source ORDER tail contains a row-narrowing clause"
+    conjuncts = _cohort_sql_split_and(tokens[where_index + 1:where_end])
+    if conjuncts is None:
+        return None, "unsupported: COPY WHERE is not top-level AND-only"
+    if any(_cohort_sql_constant_truth(item) for item in conjuncts):
+        return None, "unsupported: COPY WHERE contains a constant-truth predicate (e.g. WHERE 0/FALSE)"
+    placeholder_ord = {
+        id(token): index
+        for index, token in enumerate(item for item in tokens if item.kind == "placeholder")
+    }
+    aliases = {alias, table}
+    finite: set[int] = set()
+    literal_codes: set[str] | None = None
+    avg_not_null = False
+    for conjunct in conjuncts:
+        if _cohort_sql_avg_not_null(conjunct, aliases):
+            if avg_not_null:
+                return None, "unsupported: COPY WHERE repeats avg_volume IS NOT NULL"
+            avg_not_null = True
+            continue
+        literal = _cohort_sql_literal_code_set(conjunct, aliases)
+        if literal is not None:
+            if literal_codes is not None or finite:
+                return None, "unsupported: COPY predicate mixes constant and parameter code predicates"
+            literal_codes = literal
+            continue
+        selected = _cohort_sql_finite_indices([conjunct], placeholder_ord, aliases)
+        if selected:
+            if literal_codes is not None:
+                return None, "unsupported: COPY predicate mixes constant and parameter code predicates"
+            finite |= selected
+            continue
+        return None, (
+            "unsupported: COPY WHERE conjunct "
+            f"{_cohort_tokens_text(conjunct)!r} is not a proven stock_code equality/IN "
+            "or avg_volume IS NOT NULL row filter"
+        )
+    if not finite and literal_codes is None:
+        return None, "unsupported: COPY WHERE has no finite stock_code equality/IN predicate"
+    all_placeholders = set(placeholder_ord.values())
+    if finite != all_placeholders:
+        return None, (
+            "unsupported: COPY predicate has placeholder(s) not consumed by the finite "
+            "stock_code equality/IN predicate"
+        )
+    return {
+        "finite": finite,
+        "literal_codes": literal_codes,
+        "avg_not_null": avg_not_null,
+    }, None
 
 
 def _cohort_sql_projection_stock_code(
@@ -5669,6 +5900,14 @@ def _builder_identity_clean(
 ) -> bool:
     if len(functions.get(name, [])) != 1:
         return False
+    # task-257: use the literal module's shared canonical single-binding fact,
+    # not just ast.Name.ctx Store / ast.alias.  BindingInventory facts cover
+    # match captures (MatchAs/MatchStar/MatchMapping rest), ``except ... as``,
+    # walrus/for/with/delete/import/duplicate/nested rebinds and proof-function
+    # or SQL-constant overwrites.  A full-tree audit returning None must never
+    # downgrade a canonical rebind into a local overlay.
+    if _sql_literal_ast._critical_rebind_problem(tree, name) is not None:
+        return False
     call_funcs = {
         id(node.func)
         for node in ast.walk(tree)
@@ -6069,6 +6308,12 @@ def _local_update_contract_overlay(
     # imports, globals patch, reflection on a guard/builder) disqualifies it.
     audit_problem = _sql_literal_ast._capability_audit_problem(tree, builder)
     if audit_problem is not None:
+        return None
+    # task-257: the raw literal API already refuses a builder/proof-function
+    # prototype that is rebound by match/except/import/etc.  Re-check the exact
+    # same shared canonical-rebind fact here so a raw Unsupported can never be
+    # washed back to ``capability_audit=clean`` by this local contract.
+    if _sql_literal_ast._critical_rebind_problem(tree, builder) is not None:
         return None
     if builder_def.decorator_list or builder_def.args.vararg or builder_def.args.kwarg:
         return None
@@ -7650,12 +7895,35 @@ class _WritePathProofs:
                 continue
             source_part = match.group(1).strip()
             expanded = source_part
+            predicate_text = source_part
+            unresolved_source_formats: list[str] = []
+            placeholder_format_indices: list[int] = []
             for index, formatted in enumerate(formats):
+                token = "{" + str(index) + "}"
+                if token not in source_part:
+                    continue
                 expanded_text = self._sql_text_and_formats(
                     formatted, scope, strict_formats=False,
                 )
-                if expanded_text is not None:
-                    expanded = expanded.replace("{" + str(index) + "}", expanded_text[0])
+                if expanded_text is not None and not expanded_text[1]:
+                    expanded = expanded.replace(token, expanded_text[0])
+                    predicate_text = predicate_text.replace(token, expanded_text[0])
+                    continue
+                if self._known_placeholder_expr(formatted, scope):
+                    # A verified '?'-placeholder factory is the only unresolved
+                    # source slot that can keep a bounded COPY predicate alive.
+                    expanded = expanded.replace(token, "?")
+                    predicate_text = predicate_text.replace(token, "?")
+                    placeholder_format_indices.append(index)
+                    continue
+                # Unknown predicate/table interpolation: keep an explicit marker
+                # so the artifact proof cannot strip braces and pretend bounded.
+                # Angle-bracket marker: never an identifier, so table regexes and
+                # tokenizers cannot mistake an unresolved slot for a literal name.
+                marker = f"<slot{index}>"
+                expanded = expanded.replace(token, marker)
+                predicate_text = predicate_text.replace(token, marker)
+                unresolved_source_formats.append(ast.unparse(formatted))
             expanded = expanded.replace("{", " ").replace("}", " ")
             tables: set[str] = set()
             if expanded.lstrip().startswith("("):
@@ -7698,6 +7966,12 @@ class _WritePathProofs:
                 f"empty={empty_snapshot}; dest={ast.unparse(dest_expr)[:100] if dest_expr is not None else '<missing>'}",
                 dest_shared, dest_bad, bounded_rows, empty_snapshot,
                 " ".join(expanded.split()),
+                {
+                    "text": " ".join(predicate_text.split()),
+                    "unresolved": unresolved_source_formats,
+                    "placeholder_indices": placeholder_format_indices,
+                    "formats": formats,
+                },
             ))
         return artifacts
 
@@ -7753,13 +8027,17 @@ class _WritePathProofs:
         """cohort 别名模型：exact=集合对象本身；containers=可能装着它的容器；
         bound=从集合/容器上提取的绑定方法或属性对象；names=根标识符名。"""
 
-        __slots__ = ("exact", "containers", "bound", "names")
+        __slots__ = ("exact", "containers", "bound", "names", "attrs", "native")
 
         def __init__(self, root: str | None = None) -> None:
             self.exact: set[str] = set()
             self.containers: set[str] = set()
             self.bound: set[str] = set()
             self.names: set[str] = set()
+            # class-body field aliases (``class _H: fn = codes.append``) and
+            # containers proven to be plain native list/tuple/dict objects.
+            self.attrs: set[str] = set()
+            self.native: set[str] = set()
             if root is not None:
                 self.exact.add(root)
                 self.names.add(root)
@@ -7901,15 +8179,29 @@ class _WritePathProofs:
                         else:
                             changed |= model.add_container(ast.unparse(base))
                         continue
-                    if isinstance(target, ast.Name):
-                        if "bound" in kinds:
-                            changed |= model.add_bound(target.id)
-                        if "exact" in kinds:
-                            changed |= model.add_exact(target.id)
-                        if "container" in kinds:
-                            changed |= model.add_container(target.id)
-                        continue
-                    if isinstance(target, (ast.Tuple, ast.List)):
+                if isinstance(target, ast.Name):
+                    parent = self.parents.get(id(node))
+                    if (
+                        isinstance(parent, ast.ClassDef)
+                        and node in parent.body
+                        and isinstance(node, ast.Assign)
+                    ):
+                        model.attrs.add(target.id)
+                    if isinstance(value, (ast.List, ast.Tuple, ast.Dict, ast.Set)) or (
+                        isinstance(value, ast.Call)
+                        and isinstance(value.func, ast.Name)
+                        and value.func.id in {"list", "tuple", "dict", "set", "frozenset", "sorted"}
+                        and self._shadowed_builtin_kind(value.func.id, scope)[0] is None
+                    ):
+                        model.native.add(target.id)
+                    if "bound" in kinds:
+                        changed |= model.add_bound(target.id)
+                    if "exact" in kinds:
+                        changed |= model.add_exact(target.id)
+                    if "container" in kinds:
+                        changed |= model.add_container(target.id)
+                    continue
+                if isinstance(target, (ast.Tuple, ast.List)):
                         names = [item for item in target.elts if isinstance(item, ast.Name)]
                         if not names:
                             continue
@@ -7986,9 +8278,10 @@ class _WritePathProofs:
             return set()
         if isinstance(expr, ast.Attribute):
             base_kinds = self._expr_kind(expr.value, model, scope, bindings, depth + 1)
-            if base_kinds:
-                return {"bound"}
-            return set()
+            kinds = {"bound"} if base_kinds else set()
+            if expr.attr in model.attrs:
+                kinds.add("bound")
+            return kinds
         if isinstance(expr, ast.Call):
             return self._call_result_kinds(expr, model, scope, bindings, depth + 1)
         if isinstance(expr, ast.IfExp):
@@ -8005,7 +8298,21 @@ class _WritePathProofs:
             return self._expr_kind(expr.value, model, scope, bindings, depth + 1)
         if isinstance(expr, ast.Lambda):
             body_kinds = self._expr_kind(expr.body, model, scope, bindings, depth + 1)
-            return {"exact", "container"} if body_kinds else set()
+            default_kinds: set[str] = set()
+            for default in [*expr.args.defaults, *expr.args.kw_defaults]:
+                if default is not None:
+                    default_kinds |= self._expr_kind(
+                        default, model, scope, bindings, depth + 1,
+                    )
+            kinds = set(body_kinds) | default_kinds
+            if body_kinds:
+                kinds |= {"exact", "container"}
+            if default_kinds:
+                # A lambda whose defaults capture a bound method/cohort holds the
+                # original cohort capability; calling/forwarding it is not safe
+                # merely because its body does not name the root.
+                kinds.add("bound")
+            return kinds
         if isinstance(expr, (ast.ListComp, ast.SetComp, ast.GeneratorExp, ast.DictComp)):
             # 推导式结果只含元素；只有元素表达式本身承载 cohort/容器（或迭代的是
             # 一个装着 cohort 的容器，其目标名由 fixpoint 加入 model）时才把结果
@@ -8239,21 +8546,131 @@ class _WritePathProofs:
             self._passes_alias(keyword.value, model, scope) for keyword in node.keywords
         )
 
+    def _receiver_is_native_collection(
+        self, expr: ast.expr, model: _CohortAliasModel, scope: str,
+    ) -> bool:
+        """Native list/tuple/dict object proven to be the original collection/container."""
+        if isinstance(expr, ast.Name):
+            if expr.id in model.native:
+                return True
+            return (
+                expr.id in model.exact
+                and expr.id not in model.containers
+                and expr.id not in model.bound
+            )
+        if isinstance(expr, (ast.List, ast.Tuple, ast.Dict, ast.Set)):
+            return True
+        if (
+            isinstance(expr, ast.Call)
+            and isinstance(expr.func, ast.Name)
+            and expr.func.id in {"list", "tuple", "dict", "set", "frozenset", "sorted"}
+        ):
+            return self._shadowed_builtin_kind(expr.func.id, scope)[0] is None
+        return False
+
+    def _single_local_method(
+        self, attr: str,
+    ) -> tuple[ast.ClassDef, ast.FunctionDef | ast.AsyncFunctionDef] | None:
+        matches: list[tuple[ast.ClassDef, ast.FunctionDef | ast.AsyncFunctionDef]] = []
+        for node in ast.walk(self.tree):
+            if not isinstance(node, ast.ClassDef):
+                continue
+            for item in node.body:
+                if (
+                    isinstance(item, (ast.FunctionDef, ast.AsyncFunctionDef))
+                    and item.name == attr
+                ):
+                    matches.append((node, item))
+        if len(matches) != 1:
+            return None
+        return matches[0]
+
+    def _method_may_mutate_body(
+        self, class_node: ast.ClassDef, method: ast.FunctionDef | ast.AsyncFunctionDef,
+        model: _CohortAliasModel, caller_kinds: set[str], depth: int,
+    ) -> bool:
+        """Conservative bounded (max depth 4) body proof for a wrapper method."""
+        if depth > 4:
+            return True
+        if method.args.vararg is not None or method.args.kwarg is not None:
+            return True
+        ordered = [*method.args.posonlyargs, *method.args.args]
+        if not ordered or ordered[0].arg not in {"self", "cls"}:
+            return True
+        scope_name = f"<method:{class_node.name}.{method.name}@{method.lineno}>"
+        nodes = self._nodes_of_function(method)
+        local_model = self._cohort_alias_model(
+            scope_name, ordered[0].arg, nodes=nodes,
+            extra_roots=set(model.names),
+        )
+        if "bound" in caller_kinds:
+            local_model.add_bound(ordered[0].arg)
+        if "exact" in caller_kinds:
+            local_model.add_exact(ordered[0].arg)
+        if "container" in caller_kinds:
+            local_model.add_container(ordered[0].arg)
+        for node in nodes:
+            if self._declared_names(node) & local_model.names:
+                return True
+            if isinstance(node, ast.AugAssign) and self._target_binds(node.target, local_model.names):
+                return True
+            if isinstance(node, ast.Delete) and any(
+                self._target_binds(item, local_model.names) for item in node.targets
+            ):
+                return True
+            if isinstance(node, ast.Assign):
+                for target in node.targets:
+                    if isinstance(target, (ast.Subscript, ast.Attribute)) and self._target_binds(
+                        target, local_model.names,
+                    ):
+                        return True
+            if isinstance(node, ast.Call):
+                if self._call_mutates_alias(node, local_model, scope_name):
+                    return True
+                if self._call_passes_alias(node, local_model, scope_name) and not self._callee_readonly(
+                    node, local_model, depth + 1, scope_name,
+                ):
+                    return True
+        return False
+
     def _call_mutates_alias(
         self, node: ast.Call, model: _CohortAliasModel, scope: str,
     ) -> bool:
         """receiver.method(...) / 绑定方法别名调用是否改写 cohort。"""
         func = node.func
+        if isinstance(func, ast.Lambda):
+            return bool(self._expr_kind(func, model, scope))
         if isinstance(func, ast.Attribute):
             kinds = self._expr_kind(func.value, model, scope)
-            if func.attr in self._COHORT_READONLY_METHODS:
-                return False
+            attr_kinds = self._expr_kind(func, model, scope)
             if func.attr in self._COHORT_MUTATING_METHODS:
-                return bool(kinds)
-            # 任何方法调用落在 exact 别名对象上：可能是原地改写（旧行为保留）。
+                return bool(attr_kinds)
+            if func.attr in self._COHORT_READONLY_METHODS:
+                if not attr_kinds:
+                    return False
+                if self._receiver_is_native_collection(func.value, model, scope):
+                    return False
+                pair = self._single_local_method(func.attr)
+                if pair is None:
+                    # A wrapper/unknown receiver cannot borrow a readonly method
+                    # name (copy/count/index) as a blanket safety ticket.
+                    return True
+                return self._method_may_mutate_body(
+                    pair[0], pair[1], model, kinds or {"container"}, 0,
+                )
             if "exact" in kinds:
                 return True
-            return "bound" in kinds
+            if "bound" in kinds:
+                return True
+            if "container" in kinds:
+                pair = self._single_local_method(func.attr)
+                if pair is None:
+                    return True
+                return self._method_may_mutate_body(
+                    pair[0], pair[1], model, kinds, 0,
+                )
+            # class-body field / attribute holding a bound cohort method.
+            return "bound" in attr_kinds
         if isinstance(func, ast.Name):
             # 参数已按实参角色（exact/container/bound）绑定；被调用即可能带走原
             # cohort 能力（bound method 调用、包装对象 __call__ 或调用别名）。
@@ -8319,12 +8736,52 @@ class _WritePathProofs:
         if isinstance(func, ast.Attribute):
             if func.attr in _SQL_SINK_METHODS:
                 return self._sql_sink_payload_readonly(node, model, scope)
-            # count/index/copy 等只读方法即使把 cohort 作为比较值传入也不改写
-            # 原集合；未知方法/未知 receiver 仍 fail closed。
-            return (
-                func.attr in self._COHORT_READONLY_METHODS
-                and bool(self._expr_kind(func.value, model, scope))
-            )
+            receiver_kinds = self._expr_kind(func.value, model, scope)
+            if not receiver_kinds:
+                return False
+            if func.attr in self._COHORT_MUTATING_METHODS:
+                return False
+            native = self._receiver_is_native_collection(func.value, model, scope)
+            if native:
+                # Directly proven native list/tuple/dict: only the known readonly
+                # method names are safe; any other method stays fail-closed.
+                return func.attr in self._COHORT_READONLY_METHODS
+            pair = self._single_local_method(func.attr)
+            if pair is None:
+                return False
+            class_node, method = pair
+            if self._method_may_mutate_body(class_node, method, model, receiver_kinds, depth):
+                return False
+            # Arguments carrying the cohort must also be proven non-mutating by
+            # the wrapper method body (same check as the local-function path).
+            method_scope = f"<method:{class_node.name}.{method.name}@{method.lineno}>"
+            ordered = [*method.args.posonlyargs, *method.args.args]
+            parameters = _parameter_names(method)
+            arg_offset = 1 if ordered and ordered[0].arg in {"self", "cls"} else 0
+            if method.args.vararg is not None or method.args.kwarg is not None:
+                return False
+            for index, argument in enumerate(node.args):
+                if not self._passes_alias(argument, model, scope):
+                    continue
+                if isinstance(argument, ast.Starred):
+                    return False
+                position = index + arg_offset
+                if position >= len(ordered):
+                    return False
+                if self._param_may_mutate(
+                    method_scope, ordered[position].arg, depth + 1, method, model,
+                    self._expr_kind(argument, model, scope),
+                ):
+                    return False
+            for keyword in node.keywords:
+                if keyword.arg is None or keyword.arg not in parameters:
+                    return False
+                if self._passes_alias(keyword.value, model, scope) and self._param_may_mutate(
+                    method_scope, keyword.arg, depth + 1, method, model,
+                    self._expr_kind(keyword.value, model, scope),
+                ):
+                    return False
+            return True
         if not isinstance(func, ast.Name):
             return False
         name = func.id
@@ -8484,6 +8941,29 @@ class _WritePathProofs:
                 nested.setdefault(node.name, node)
         return nested
 
+    def _capturing_callables(
+        self, scope: str, model: _CohortAliasModel,
+    ) -> set[str]:
+        """Nested defs / assigned lambdas whose defaults or bodies capture the cohort."""
+        callables: dict[str, ast.AST] = {}
+        for node in self._deep_nodes(scope):
+            if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef)):
+                callables.setdefault(node.name, node)
+            elif (
+                isinstance(node, ast.Assign)
+                and isinstance(node.value, ast.Lambda)
+            ):
+                for target in node.targets:
+                    if isinstance(target, ast.Name):
+                        callables.setdefault(target.id, node.value)
+        return {
+            name for name, node in callables.items()
+            if any(
+                isinstance(item, ast.Name) and item.id in model.names
+                for item in ast.walk(node)
+            )
+        }
+
     def _loop_bindings(self, scope: str) -> dict[str, list[ast.expr]]:
         """scope 内（含嵌套）所有 for / 推导式目标名 → 对应可迭代对象表达式。"""
         bindings: dict[str, list[ast.expr]] = {}
@@ -8542,6 +9022,7 @@ class _WritePathProofs:
         """
         model = self._cohort_alias_model(scope, name)
         nested = self._nested_callables(scope)
+        capturing = self._capturing_callables(scope, model)
         for node in self._deep_nodes(scope):
             if getattr(node, "lineno", 0) <= after_line:
                 continue
@@ -8565,6 +9046,14 @@ class _WritePathProofs:
                         for item in ast.walk(captured)
                     ):
                         return True
+                if capturing and any(
+                    isinstance(item, ast.Name) and item.id in capturing
+                    for item in ast.walk(node)
+                ):
+                    # Forwarding a nested def/lambda that captured the cohort (for
+                    # example via a default bound method) lets an unknown wrapper
+                    # invoke or return it; fail closed regardless of call shape.
+                    return True
         return False
 
     # -- task-249：SQL payload receiver 必须真是已验证 store/path 的连接 -------- #
@@ -9054,6 +9543,184 @@ class _WritePathProofs:
                 )
         return True, ""
 
+    def _sources_carried_by(
+        self, write_sources, candidate_sources, call: ast.Call, artifact_call: ast.Call,
+    ) -> tuple[bool, str]:
+        """all-pair: every writer cohort source must be carried by candidate_sources."""
+        for write_scope, write_site, write_arg in write_sources:
+            write_text = ast.unparse(write_arg)
+            covered = False
+            for cand_scope, cand_site, cand_arg in candidate_sources:
+                if cand_scope != write_scope or ast.unparse(cand_arg) != write_text:
+                    continue
+                cand_line = cand_site.lineno if cand_site is not None else artifact_call.lineno
+                write_line = write_site.lineno if write_site is not None else call.lineno
+                if cand_line >= write_line:
+                    continue
+                if isinstance(write_arg, ast.Name) and self._cohort_rebound(
+                    write_scope, write_arg.id, cand_line,
+                ):
+                    continue
+                covered = True
+                break
+            if not covered:
+                return False, (
+                    f"source {write_text!r} in {write_scope} is not carried by a proven "
+                    "bounded argument before the write (all-pair: subset/alias mutation/"
+                    "unproven extra source is unsupported)"
+                )
+        return True, ""
+
+    def _placeholder_iter_expr(
+        self, value: ast.expr, scope: str, depth: int = 0,
+    ) -> ast.expr | None:
+        """The collection expression a verified '?'-placeholder join iterates over."""
+        if depth > 3 or not isinstance(value, ast.Call):
+            return None
+        func = value.func
+        if not (
+            isinstance(func, ast.Attribute)
+            and func.attr == "join"
+            and isinstance(func.value, ast.Constant)
+            and isinstance(func.value.value, str)
+            and "," in func.value.value
+            and len(value.args) == 1
+            and not value.keywords
+        ):
+            return None
+        argument = value.args[0]
+        if not isinstance(argument, (ast.GeneratorExp, ast.ListComp, ast.SetComp)):
+            return None
+        if len(argument.generators) != 1 or argument.generators[0].ifs:
+            return None
+        if not (
+            isinstance(argument.elt, ast.Constant) and argument.elt.value == "?"
+        ):
+            return None
+        return argument.generators[0].iter
+
+    def _placeholder_source_sources(
+        self, formatted: ast.expr, scope: str, artifact_call: ast.Call,
+    ) -> list[tuple[str, ast.Call | None, ast.expr]] | None:
+        """Resolve a COPY source '?'-slot factory to the caller cohort it consumes."""
+        iter_expr: ast.expr | None = None
+        if isinstance(formatted, ast.Name):
+            candidates: list[tuple[int, ast.expr]] = []
+            for statement in self._scope_statements(scope):
+                if isinstance(statement, ast.Assign):
+                    targets = list(statement.targets)
+                elif isinstance(statement, ast.AnnAssign) and statement.value is not None:
+                    targets = [statement.target]
+                else:
+                    continue
+                if any(
+                    isinstance(target, ast.Name) and target.id == formatted.id
+                    for target in targets
+                ):
+                    candidates.append((statement.lineno, statement.value))
+            before = [
+                item for item in candidates if item[0] < artifact_call.lineno
+            ]
+            if not before:
+                return None
+            _line, value = max(before, key=lambda item: item[0])
+            if not self._is_placeholder_join(value, scope):
+                return None
+            iter_expr = self._placeholder_iter_expr(value, scope)
+        elif self._is_placeholder_join(formatted, scope):
+            iter_expr = self._placeholder_iter_expr(formatted, scope)
+        if iter_expr is None:
+            return None
+        return self._cohort_sources(iter_expr, scope)
+
+    def _copy_predicate_aligned(
+        self, call: ast.Call, function_name: str, facts: dict[str, object],
+        copy_meta: dict[str, object], artifact_call: ast.Call, artifact_scope: str,
+    ) -> tuple[bool, str]:
+        """Prove the COPY predicate consumes exactly the writer's finite cohort."""
+        write_sources = self._write_cohort_sources(call, function_name)
+        if not write_sources:
+            return False, (
+                "write cohort is not provable from real call-site arguments "
+                "(SQL stock_code/IN predicate or CTE join cohort is unproven)"
+            )
+        artifact_sources = self._copy_cohort_sources(artifact_call, artifact_scope)
+        if not artifact_sources:
+            return False, (
+                "backup payload cohort is not provable from real call-site arguments"
+            )
+        ok, reason = self._sources_carried_by(
+            write_sources, artifact_sources, call, artifact_call,
+        )
+        if not ok:
+            return False, "backup payload does not consume the writer cohort: " + reason
+        literal_codes = facts.get("literal_codes")
+        if literal_codes is not None:
+            writer_codes: set[str] = set()
+            for _scope, _site, argument in write_sources:
+                if not (
+                    isinstance(argument, (ast.List, ast.Tuple))
+                    and argument.elts
+                    and all(
+                        isinstance(element, ast.Constant)
+                        and isinstance(element.value, str)
+                        and re.fullmatch(r"[0-9]{6}", element.value)
+                        for element in argument.elts
+                    )
+                ):
+                    return False, (
+                        "COPY uses a constant stock_code code set, but the writer cohort "
+                        "is not an equal literal code set (unsupported: no free fallback)"
+                    )
+                writer_codes.update(element.value for element in argument.elts)
+            if writer_codes != literal_codes:
+                return False, (
+                    f"COPY constant code set {sorted(literal_codes)!r} is not equal to "
+                    f"the writer literal cohort {sorted(writer_codes)!r}"
+                )
+            return True, ""
+        placeholder_indices = list(copy_meta.get("placeholder_indices") or [])
+        finite = set(facts.get("finite") or set())
+        if placeholder_indices:
+            if len(placeholder_indices) != len(finite):
+                return False, (
+                    "COPY mixes symbolic {slots} placeholders with raw placeholders; "
+                    "only verified '?' factories consuming one cohort are proven"
+                )
+            formats = list(copy_meta.get("formats") or [])
+            slot_sources: list[tuple[str, ast.Call | None, ast.expr]] = []
+            for index in placeholder_indices:
+                if not isinstance(index, int) or index >= len(formats):
+                    return False, "COPY placeholder index is not resolved to a source expression"
+                formatted = formats[index]
+                sources = self._placeholder_source_sources(
+                    formatted, artifact_scope, artifact_call,
+                )
+                if not sources:
+                    return False, (
+                        f"COPY placeholder source {ast.unparse(formatted)!r} is not a "
+                        "proven bounded '?' factory over one cohort collection"
+                    )
+                slot_sources.extend(sources)
+            ok, reason = self._sources_carried_by(
+                write_sources, slot_sources, call, artifact_call,
+            )
+            if not ok:
+                return False, (
+                    "COPY {slots} placeholder collection does not consume the writer "
+                    "cohort: " + reason
+                )
+            return True, ""
+        if len(finite) != 1:
+            return False, (
+                "COPY predicate has multiple raw placeholders not tied to one verified "
+                "'?' factory over the cohort"
+            )
+        payload = self._payload_arguments(artifact_call)
+        if len(payload) != 1:
+            return False, "COPY raw placeholder requires exactly one payload argument expression"
+        return True, ""
+
     def _write_sql_text(self, call: ast.Call, function_name: str) -> str:
         sql_expr = call.args[0] if call.args else next(
             (keyword.value for keyword in call.keywords if keyword.arg in _SQL_ARGUMENT_KEYWORDS), None,
@@ -9070,10 +9737,9 @@ class _WritePathProofs:
     ) -> tuple[bool, list[str]]:
         details: list[str] = []
         write_sql = self._write_sql_text(call, function_name)
-        write_has_avg_not_null = bool(re.search(r"\bavg_volume\s+IS\s+NOT\s+NULL\b", write_sql, re.I))
         for artifact in self.artifacts:
             (artifact_call, artifact_scope, tables, _note, dest_shared, dest_bad,
-             bounded_rows, empty_snapshot, artifact_sql) = artifact
+             bounded_rows, empty_snapshot, artifact_sql, copy_meta) = artifact
             symbolic = [item for item in tables if item.startswith("@param:")]
             symbolic_match = False
             if symbolic and table not in tables:
@@ -9133,11 +9799,47 @@ class _WritePathProofs:
                     + (dest_bad or "no shared resolver/reserve in destination trace")
                 )
                 continue
-            if table == "indicator_snapshot" and write_has_avg_not_null:
-                if not re.search(r"\bavg_volume\s+IS\s+NOT\s+NULL\b", artifact_sql, re.I):
+            if table == "indicator_snapshot":
+                # Every indicator write must prove its backup artifact covers the
+                # rows the write can actually change.  This is unconditional: a
+                # write predicate without 'avg_volume IS NOT NULL' is not a free
+                # pass, and a backup with an extra avg-null filter cannot cover
+                # NULL rows the write now touches.
+                if tables != {"indicator_snapshot"}:
                     details.append(
-                        f"artifact COPY@{artifact_line} in {artifact_scope} does not share the "
-                        "write predicate avg_volume IS NOT NULL"
+                        f"unsupported: artifact COPY@{artifact_line} in {artifact_scope} "
+                        f"tables {sorted(tables)!r} are not exactly ['indicator_snapshot']; "
+                        "indicator write coverage requires a single-table bounded snapshot "
+                        "of the written table"
+                    )
+                    continue
+                unresolved = list(copy_meta.get("unresolved") or [])
+                if unresolved:
+                    details.append(
+                        f"unsupported: artifact COPY@{artifact_line} in {artifact_scope} "
+                        f"source predicate has unresolved interpolation slot(s) {unresolved!r}; "
+                        "braces cannot be stripped to claim a bounded row predicate"
+                    )
+                    continue
+                facts, predicate_problem = _copy_select_predicate_facts(
+                    str(copy_meta.get("text", "")),
+                )
+                if predicate_problem is not None or facts is None:
+                    details.append(
+                        f"unsupported: artifact COPY@{artifact_line} in {artifact_scope} "
+                        f"row predicate is not a proven indicator snapshot predicate: "
+                        f"{predicate_problem}"
+                    )
+                    continue
+                writer_avg = _cohort_sql_has_avg_not_null(write_sql)
+                artifact_avg = bool(facts.get("avg_not_null"))
+                if artifact_avg != writer_avg:
+                    details.append(
+                        f"unsupported: artifact COPY@{artifact_line} in {artifact_scope} "
+                        f"avg_volume row constraint "
+                        f"({'IS NOT NULL' if artifact_avg else 'not filtered'}) does not match "
+                        f"the write predicate ({'IS NOT NULL' if writer_avg else 'not filtered'}); "
+                        "backup rows are not proven to cover the actually written old rows"
                     )
                     continue
                 cohort_ok, cohort_reason = self._cohort_aligned(
@@ -9147,6 +9849,17 @@ class _WritePathProofs:
                     details.append(
                         f"artifact COPY@{artifact_line} in {artifact_scope} cohort "
                         f"is not proven identical to the write cohort: {cohort_reason}"
+                    )
+                    continue
+                pred_ok, pred_reason = self._copy_predicate_aligned(
+                    call, function_name, facts, copy_meta,
+                    artifact_call, artifact_scope,
+                )
+                if not pred_ok:
+                    details.append(
+                        f"unsupported: artifact COPY@{artifact_line} in {artifact_scope} "
+                        f"predicate coverage is not proven identical to the written cohort: "
+                        f"{pred_reason}"
                     )
                     continue
             order_ok = False
@@ -9181,6 +9894,13 @@ class _WritePathProofs:
                 )
                 continue
             return True, []
+        if not details:
+            details.append(
+                f"unsupported: artifact_state.valid_candidate=false; no COPY artifact "
+                f"candidate proves a bounded row predicate covering table {table!r} before "
+                f"the write (candidates={len(self.artifacts)}; dynamic/unresolved/other-table "
+                "copies are not coverage)"
+            )
         return False, details
 
     def _backup_required(
