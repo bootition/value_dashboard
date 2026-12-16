@@ -1631,7 +1631,13 @@ def test_scoped_child_swap_between_validations_preserves_foreign_bytes(
 def test_prune_scan_manifest_failure_with_revalidation_swap_fails_closed(
     tmp_path: Path, monkeypatch, mode: str,
 ) -> None:
-    """F1a fail-open 反例：扫描清单失败 + revalidation 窗口换入 victim → 拒绝删除、字节保留。"""
+    """F1a fail-open 反例：扫描清单失败 + revalidation 窗口换入 victim → 拒绝删除、字节保留。
+
+    lstat_enoent 注入会真实 unlink 子项，从而由文件系统刷新候选目录 mtime；hook 随后把
+    候选目录 mtime 还原为拨旧值，避免 `_is_active(active_grace_seconds=0.0)` 因
+    `now - mtime` 的 1 ULP 负差把候选保守当 active 跳过而让本用例间歇性不进入
+    manifest_unavailable 分支（只修测试注入副作用，不改产品 active/future 保护）。
+    """
     victim = tmp_path / "victim"
     victim.mkdir()
     (victim / "keep.txt").write_bytes(b"victim-keep-bytes")
@@ -1643,9 +1649,17 @@ def test_prune_scan_manifest_failure_with_revalidation_swap_fails_closed(
     (candidate / "payload.bin").write_bytes(b"p" * 64)
     (candidate / "transient.bin").write_bytes(b"transient")
     _age_tree(candidate)
+    candidate_stamp_ns = (candidate.stat().st_atime_ns, candidate.stat().st_mtime_ns)
+    assert time.time() - candidate.stat().st_mtime > 60, "fixture 候选目录必须先拨旧"
     moved = tmp_path / "moved-original-sub"
     real_scandir, real_lstat, real_replace = os.scandir, os.lstat, os.replace
-    state = {"perm": False, "transient": False, "scandir_cand": 0, "swapped": False}
+    state = {
+        "perm": False,
+        "transient": False,
+        "scandir_cand": 0,
+        "swapped": False,
+        "mtime_restored_ns": None,
+    }
 
     def swap_now() -> None:
         state["swapped"] = True
@@ -1672,6 +1686,10 @@ def test_prune_scan_manifest_failure_with_revalidation_swap_fails_closed(
         ):
             state["transient"] = True
             os.unlink(target)
+            # unlink 会把候选目录 mtime 刷成“现在”；恢复旧 mtime，确保 _is_active
+            # 不会因 1 ULP 负差保守跳过候选（确定性进入 revalidation/manifest 分支）。
+            os.utime(candidate, ns=candidate_stamp_ns)
+            state["mtime_restored_ns"] = os.stat(candidate).st_mtime_ns
             raise FileNotFoundError(2, "injected vanished child during scan", str(target))
         return real_lstat(path, *args, **kwargs)
 
@@ -1680,6 +1698,11 @@ def test_prune_scan_manifest_failure_with_revalidation_swap_fails_closed(
     with pytest.raises(hygiene.CleanupFailedError) as excinfo:
         hygiene.prune(tmp_path, older_than_minutes=60, dry_run=False, active_grace_seconds=0.0)
     assert state["swapped"], "revalidation 窗口交换未触发：测试前提不成立"
+    if mode == "lstat_enoent":
+        assert state["mtime_restored_ns"] == candidate_stamp_ns[1], (
+            "注入 hook 必须还原候选目录旧 mtime，不得把候选刷成 active 而被跳过"
+        )
+        assert candidate_stamp_ns[1] < time.time_ns() - 60 * 10**9
     assert excinfo.value.removed == [], "扫描清单不可得时绝不能报告已删除"
     assert candidate.exists(), "失败后候选必须保留"
     assert (candidate / "sub" / "keep.txt").read_bytes() == b"victim-keep-bytes", (
