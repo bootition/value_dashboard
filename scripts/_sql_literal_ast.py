@@ -44,6 +44,7 @@ SQL is safe, and it must not be converted into a permission.
 from __future__ import annotations
 
 import ast
+import builtins as _py_builtins
 import contextlib
 import re
 from collections.abc import Mapping
@@ -3541,6 +3542,36 @@ _CAPABILITY_MODULES = frozenset({
 _CAPABILITY_PROTECTED_MODULE_ATTRS = _BOOTSTRAP_REGISTRY_ATTRS | frozenset({
     "modules", "_getframe", "settrace", "setprofile", "addaudithook",
 })
+_CAPABILITY_UNRESOLVED_TAINT_PREFIX = "unresolved free name"
+_CAPABILITY_SHADOW_TAINT_PREFIX = "shadowed builtin"
+_CAPABILITY_DATA_ACCESSORS = frozenset({
+    "get", "items", "keys", "values", "strip", "lstrip", "rstrip", "split",
+    "rsplit", "partition", "rpartition", "startswith", "endswith", "lower",
+    "upper", "casefold", "replace", "join", "format", "isdigit", "isdecimal",
+    "isnumeric", "isalpha", "isalnum", "zfill", "encode", "decode", "count",
+    "find", "rfind", "index", "rindex", "removeprefix", "removesuffix",
+})
+_CAPABILITY_SHADOWABLE_BUILTINS = _CAPABILITY_SAFE_BUILTINS | _REFLECT_CALL_NAMES | frozenset({
+    "object", "type", "super", "dir", "compile", "open", "hasattr", "setattr",
+    "delattr", "getattr", "eval", "exec", "__import__", "globals", "locals",
+    "vars", "breakpoint", "staticmethod", "classmethod", "property", "iter",
+    "next",
+})
+_CAPABILITY_BUILTIN_NAMES = frozenset(dir(_py_builtins))
+_CAPABILITY_SENTINEL_NAMES = frozenset({
+    "__file__", "__builtins__", "__annotations__", "__qualname__", "__module__",
+    "__path__", "__all__", "__cached__", "__loader__", "__spec__",
+    "__package__", "__class__", "__name__", "__doc__",
+})
+
+
+def _is_unresolved_taint(taint: str | None) -> bool:
+    """True when the value is an unresolved free name (ordinary unproven data)."""
+    return taint is not None and taint.startswith(_CAPABILITY_UNRESOLVED_TAINT_PREFIX)
+
+
+def _is_shadow_taint(taint: str | None) -> bool:
+    return taint is not None and taint.startswith(_CAPABILITY_SHADOW_TAINT_PREFIX)
 
 
 def _capability_constant_string(expr: ast.expr | None) -> str | None:
@@ -3582,7 +3613,11 @@ def _capability_unsafe_name(name: str) -> bool:
 class _CapabilityEnv:
     """Per-scope import/accessor/taint/static-value state for the scan."""
 
-    __slots__ = ("modules", "bindings", "accessors", "taints", "constants")
+    __slots__ = (
+        "modules", "bindings", "accessors", "taints", "constants",
+        "known", "shadowed", "known_callables", "callable_aliases",
+        "opaque_params",
+    )
 
     def __init__(
         self, modules: dict[str, str] | None = None,
@@ -3590,12 +3625,22 @@ class _CapabilityEnv:
         accessors: dict[str, tuple] | None = None,
         taints: dict[str, str] | None = None,
         constants: dict[str, object] | None = None,
+        known: set[str] | None = None,
+        shadowed: dict[str, tuple[ast.AST, str]] | None = None,
+        known_callables: set[str] | None = None,
+        callable_aliases: dict[str, str] | None = None,
+        opaque_params: set[str] | None = None,
     ) -> None:
         self.modules = dict(modules or {})
         self.bindings = dict(bindings or {})
         self.accessors = dict(accessors or {})
         self.taints = dict(taints or {})
         self.constants = dict(constants or {})
+        self.known = set(known or ())
+        self.shadowed = dict(shadowed or {})
+        self.known_callables = set(known_callables or ())
+        self.callable_aliases = dict(callable_aliases or {})
+        self.opaque_params = set(opaque_params or ())
 
 
 _STATIC_MISSING = object()
@@ -3613,6 +3658,8 @@ def _is_opaque_taint(taint: str | None) -> bool:
 def _copy_env(env: _CapabilityEnv) -> _CapabilityEnv:
     return _CapabilityEnv(
         env.modules, env.bindings, env.accessors, env.taints, env.constants,
+        env.known, env.shadowed, env.known_callables, env.callable_aliases,
+        env.opaque_params,
     )
 
 
@@ -3659,6 +3706,218 @@ class _CapabilityScanner:
             ) or isinstance(node, ast.If) and _bootstrap_guard_if_ok(node):
                 benign.add(id(node))
         return benign
+
+    # -- scope precollection ---------------------------------------------
+    def _binding_targets(
+        self, target: ast.expr, out: list[tuple[str, ast.AST]],
+    ) -> None:
+        if isinstance(target, ast.Name):
+            out.append((target.id, target))
+        elif isinstance(target, (ast.Tuple, ast.List)):
+            for item in target.elts:
+                self._binding_targets(item, out)
+        elif isinstance(target, ast.Starred):
+            self._binding_targets(target.value, out)
+
+    def _binding_label(self, node: ast.AST, name: str) -> str:
+        if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef)):
+            return f"function definition {name!r}"
+        if isinstance(node, ast.ClassDef):
+            return f"class definition {name!r}"
+        if isinstance(node, ast.arg):
+            return f"parameter {name!r}"
+        if isinstance(node, (ast.Import, ast.ImportFrom)):
+            return f"import binding {name!r}"
+        if isinstance(node, ast.ExceptHandler):
+            return f"exception binding {name!r}"
+        return f"binding {name!r}"
+
+    def _record_known(
+        self, name: str, node: ast.AST, env: _CapabilityEnv,
+        *, callable_def: bool = False, shadowable: bool = True,
+    ) -> None:
+        env.known.add(name)
+        if callable_def:
+            env.known_callables.add(name)
+        if (
+            shadowable
+            and name in _CAPABILITY_SHADOWABLE_BUILTINS
+            and name not in env.shadowed
+        ):
+            env.shadowed[name] = (node, self._binding_label(node, name))
+
+    def _precollect_scope(
+        self, statements: list[ast.stmt], env: _CapabilityEnv,
+    ) -> None:
+        for statement in statements:
+            self._precollect_statement(statement, env)
+
+    def _precollect_statement(
+        self, statement: ast.stmt, env: _CapabilityEnv,
+    ) -> None:
+        if isinstance(statement, (ast.FunctionDef, ast.AsyncFunctionDef)):
+            self._record_known(statement.name, statement, env, callable_def=True)
+            return
+        if isinstance(statement, ast.ClassDef):
+            self._record_known(statement.name, statement, env)
+            return
+        if isinstance(statement, (ast.Assign, ast.AnnAssign, ast.AugAssign)):
+            targets: list[tuple[str, ast.AST]] = []
+            if isinstance(statement, ast.Assign):
+                for target in statement.targets:
+                    self._binding_targets(target, targets)
+            else:
+                self._binding_targets(statement.target, targets)
+            for name, _node in targets:
+                self._record_known(name, statement, env)
+            value = statement.value
+            if (
+                isinstance(value, ast.Lambda)
+                or (
+                    isinstance(value, ast.Name)
+                    and value.id in env.known_callables
+                    and value.id not in env.shadowed
+                )
+            ):
+                for name, _node in targets:
+                    env.known_callables.add(name)
+            return
+        if isinstance(statement, (ast.For, ast.AsyncFor)):
+            targets = []
+            self._binding_targets(statement.target, targets)
+            for name, _node in targets:
+                self._record_known(name, statement, env)
+            self._precollect_scope(statement.body, env)
+            self._precollect_scope(statement.orelse, env)
+            return
+        if isinstance(statement, (ast.If, ast.While)):
+            self._precollect_scope(statement.body, env)
+            self._precollect_scope(statement.orelse, env)
+            return
+        if isinstance(statement, (ast.With, ast.AsyncWith)):
+            for item in statement.items:
+                if item.optional_vars is not None:
+                    targets = []
+                    self._binding_targets(item.optional_vars, targets)
+                    for name, _node in targets:
+                        self._record_known(name, statement, env)
+            self._precollect_scope(statement.body, env)
+            return
+        if isinstance(statement, ast.Try):
+            self._precollect_scope(statement.body, env)
+            for handler in statement.handlers:
+                if handler.name is not None:
+                    self._record_known(handler.name, handler, env)
+                self._precollect_scope(handler.body, env)
+            self._precollect_scope(statement.orelse, env)
+            self._precollect_scope(statement.finalbody, env)
+            return
+        if isinstance(statement, (ast.Import, ast.ImportFrom)):
+            pairs: list[tuple[str, str]] = []
+            if isinstance(statement, ast.Import):
+                for alias in statement.names:
+                    root_name = alias.name.split(".")[0]
+                    pairs.append((alias.asname or root_name, root_name))
+            elif statement.level == 0 and statement.module:
+                root_name = statement.module.split(".")[0]
+                for alias in statement.names:
+                    if alias.name != "*":
+                        pairs.append((alias.asname or alias.name, root_name))
+            for local, root_name in pairs:
+                self._record_known(local, statement, env, shadowable=False)
+                if (
+                    local in _CAPABILITY_SHADOWABLE_BUILTINS
+                    and root_name != "builtins"
+                ):
+                    env.shadowed.setdefault(
+                        local, (statement, f"import binding {local!r}"),
+                    )
+            return
+        if isinstance(statement, ast.Match):
+            for case in statement.cases:
+                for node in ast.walk(case.pattern):
+                    name = getattr(node, "name", None)
+                    if isinstance(name, str):
+                        self._record_known(name, case.pattern, env)
+                    rest = getattr(node, "rest", None)
+                    if isinstance(rest, str):
+                        self._record_known(rest, case.pattern, env)
+                self._precollect_scope(case.body, env)
+            return
+
+    def _alias_provenance(
+        self, value: ast.expr | None, env: _CapabilityEnv,
+    ) -> str | None:
+        if value is None:
+            return None
+        if isinstance(value, ast.Attribute):
+            return f"attribute member {self._snippet(value)!r}"
+        if isinstance(value, ast.Subscript):
+            return f"container element {self._snippet(value)!r}"
+        if isinstance(value, ast.Call):
+            if (
+                isinstance(value.func, ast.Name)
+                and value.func.id in env.known_callables
+                and value.func.id not in env.shadowed
+            ):
+                return None
+            kind, _name = self._resolve_call(value.func, env)
+            if kind == "unknown":
+                return f"unproven call result {self._snippet(value)!r}"
+            return None
+        if isinstance(value, ast.Name):
+            name = value.id
+            if name in env.callable_aliases:
+                return env.callable_aliases[name]
+            if name in env.opaque_params:
+                return f"function parameter alias {name!r}"
+            if name in env.bindings and name not in env.shadowed:
+                return f"import binding alias {name!r}"
+            if name in env.shadowed:
+                return f"shadowed builtin {name!r}"
+            return None
+        if isinstance(value, ast.IfExp):
+            left = self._alias_provenance(value.body, env)
+            right = self._alias_provenance(value.orelse, env)
+            if left is not None or right is not None:
+                return left or right
+            return None
+        return None
+
+    def _iter_alias_provenance(
+        self, expr: ast.expr, env: _CapabilityEnv,
+    ) -> str | None:
+        """Provenance for values pulled out of a container by iteration."""
+        if isinstance(expr, ast.Call):
+            func = expr.func
+            if isinstance(func, ast.Attribute) and func.attr in {
+                "items", "values", "keys", "get", "pop", "popitem", "setdefault",
+            }:
+                return f"container extraction {self._snippet(expr)!r}"
+            if (
+                isinstance(func, ast.Name)
+                and func.id in {
+                    "list", "tuple", "set", "frozenset", "iter", "reversed", "sorted",
+                }
+                and expr.args
+            ):
+                return self._iter_alias_provenance(expr.args[0], env)
+            return None
+        if isinstance(expr, ast.Subscript):
+            return f"container element {self._snippet(expr)!r}"
+        if isinstance(expr, ast.Name):
+            if expr.id in env.callable_aliases:
+                return env.callable_aliases[expr.id]
+            if expr.id in env.opaque_params:
+                return f"function parameter alias {expr.id!r}"
+            return None
+        if isinstance(expr, (ast.List, ast.Tuple, ast.Set)):
+            for item in expr.elts:
+                alias = self._iter_alias_provenance(item, env)
+                if alias is not None:
+                    return alias
+            return None
+        return None
 
     # -- diagnostics -----------------------------------------------------
     def _line(self, node: ast.AST) -> int:
@@ -3948,6 +4207,14 @@ class _CapabilityScanner:
                 env.accessors.pop(local, None)
                 env.taints.pop(local, None)
                 env.constants.pop(local, None)
+                env.callable_aliases.pop(local, None)
+                env.known_callables.discard(local)
+                env.opaque_params.discard(local)
+                env.known.add(local)
+                if local in _CAPABILITY_SHADOWABLE_BUILTINS and root != "builtins":
+                    env.shadowed.setdefault(
+                        local, (node, f"import binding {local!r}"),
+                    )
             return
         if node.level != 0 or not node.module:
             for alias in node.names:
@@ -3965,6 +4232,14 @@ class _CapabilityScanner:
             env.accessors.pop(local, None)
             env.taints.pop(local, None)
             env.constants.pop(local, None)
+            env.callable_aliases.pop(local, None)
+            env.known_callables.discard(local)
+            env.opaque_params.discard(local)
+            env.known.add(local)
+            if local in _CAPABILITY_SHADOWABLE_BUILTINS and root != "builtins":
+                env.shadowed.setdefault(
+                    local, (node, f"import binding {local!r}"),
+                )
 
     def _precollect_imports(self, statements: list[ast.stmt], env: _CapabilityEnv) -> None:
         for statement in statements:
@@ -4068,6 +4343,8 @@ class _CapabilityScanner:
             name = func.id
             if name == "Path":
                 return "path", "Path"
+            if name in env.shadowed:
+                return "shadowed_builtin", name
             if name in self.critical:
                 return "guard", name
             if name == "type":
@@ -4139,6 +4416,8 @@ class _CapabilityScanner:
             name = expr.id
             if name == "__builtins__":
                 return "reflection name '__builtins__'", None
+            if name in env.shadowed:
+                return f"{_CAPABILITY_SHADOW_TAINT_PREFIX} {name!r}", None
             if name in self.critical:
                 return f"guard/protected name {name!r}", None
             if name == "Path":
@@ -4163,7 +4442,11 @@ class _CapabilityScanner:
                 return self._binding_taint(binding), None
             if name in _REFLECT_CALL_NAMES:
                 return f"reflection callable {name!r}", None
-            return None, None
+            if name in env.known:
+                return None, None
+            if name in _CAPABILITY_BUILTIN_NAMES or name in _CAPABILITY_SENTINEL_NAMES:
+                return None, None
+            return f"{_CAPABILITY_UNRESOLVED_TAINT_PREFIX} {name!r}", None
         if isinstance(expr, ast.Attribute):
             return self._eval_attribute(expr, env)
         if isinstance(expr, ast.Subscript):
@@ -4276,19 +4559,28 @@ class _CapabilityScanner:
 
     def _child_env(self, env: _CapabilityEnv, arguments: ast.arguments) -> _CapabilityEnv:
         local = _copy_env(env)
-        names = {
-            arg.arg for arg in [
-                *arguments.posonlyargs, *arguments.args,
-                *arguments.kwonlyargs,
-            ]
-        }
-        names |= {arg.arg for arg in [arguments.vararg, arguments.kwarg] if arg is not None}
-        for name in names:
+        arg_nodes = [
+            *arguments.posonlyargs, *arguments.args, *arguments.kwonlyargs,
+        ]
+        arg_nodes.extend(
+            arg for arg in (arguments.vararg, arguments.kwarg) if arg is not None
+        )
+        for arg in arg_nodes:
+            name = arg.arg
             local.modules.pop(name, None)
             local.bindings.pop(name, None)
             local.accessors.pop(name, None)
             local.taints.pop(name, None)
             local.constants.pop(name, None)
+            local.callable_aliases.pop(name, None)
+            local.known_callables.discard(name)
+            local.opaque_params.add(name)
+            local.known.add(name)
+            if (
+                name in _CAPABILITY_SHADOWABLE_BUILTINS
+                and name not in local.shadowed
+            ):
+                local.shadowed[name] = (arg, f"parameter {name!r}")
         return local
 
     def _eval_attribute(
@@ -4347,6 +4639,20 @@ class _CapabilityScanner:
         base_taint, base_accessor = self._taint(expr.value, env)
         if base_accessor is not None:
             return None, base_accessor
+        if _is_unresolved_taint(base_taint):
+            parent = self.parents.get(id(expr))
+            if (
+                attr in _CAPABILITY_DATA_ACCESSORS
+                and isinstance(parent, ast.Call)
+                and parent.func is expr
+            ):
+                return None, None
+            self._violation(
+                expr, 0,
+                f"attribute {attr!r} on {base_taint} may deliver an unproven "
+                "callable/member; detached attribute pull on a free name is refused",
+            )
+            return f"unproven member {attr!r} on {base_taint}", None
         if base_taint is not None:
             self._violation(
                 expr, 0,
@@ -4378,7 +4684,11 @@ class _CapabilityScanner:
             iter_taint, _ = self._taint(generator.iter, local)
             if taint is None:
                 taint = iter_taint
-            self._bind_target(generator.target, local, generator, value_taint=iter_taint)
+            iter_alias = self._iter_alias_provenance(generator.iter, local)
+            self._bind_target(
+                generator.target, local, generator, value_taint=iter_taint,
+                value_callable_alias=iter_alias,
+            )
             for condition in generator.ifs:
                 condition_taint, _ = self._taint(condition, local)
                 if taint is None:
@@ -4403,6 +4713,23 @@ class _CapabilityScanner:
 
     def _eval_call(self, call: ast.Call, env: _CapabilityEnv) -> tuple[str | None, tuple | None]:
         kind, name = self._resolve_call(call.func, env)
+        if kind == "shadowed_builtin":
+            self._eval_args(call, env)
+            binding = env.shadowed.get(name)
+            if binding is not None:
+                node, label = binding
+                self._violation(
+                    node, 0,
+                    f"{_CAPABILITY_SHADOW_TAINT_PREFIX} name {name!r} is shadowed by "
+                    f"{label}; call {self._snippet(call)!r} is not the safe builtin",
+                )
+            else:
+                self._violation(
+                    call, 0,
+                    f"{_CAPABILITY_SHADOW_TAINT_PREFIX} name {name!r} is shadowed; "
+                    f"call {self._snippet(call)!r} is not the safe builtin",
+                )
+            return None, None
         if kind == "reflect":
             return self._eval_reflect_call(call, name, env)
         if kind == "factory":
@@ -4468,6 +4795,57 @@ class _CapabilityScanner:
         damaged = next((item for item in taints if item is not None), None)
         callee_text = self._snippet(call.func)
         selector = self._selector_argument(call, env)
+        if isinstance(call.func, ast.Call):
+            self._violation(
+                call, 0,
+                f"call through result of unproven call {callee_text!r} is "
+                "unproven dynamic dispatch",
+            )
+            return None, None
+        if isinstance(call.func, ast.Subscript):
+            detail = callee_taint or "unproven callable"
+            self._violation(
+                call, 0,
+                f"call through container/subscript {callee_text!r} is unproven "
+                f"dynamic dispatch ({detail})",
+            )
+            return None, None
+        if isinstance(call.func, ast.Name):
+            alias = env.callable_aliases.get(call.func.id)
+            if alias is not None:
+                self._violation(
+                    call, 0,
+                    f"call through detached local alias {call.func.id!r} "
+                    f"({alias}) is unproven dynamic dispatch",
+                )
+                return None, None
+            if _is_unresolved_taint(callee_taint):
+                if damaged is not None:
+                    self._violation(
+                        call, 0,
+                        f"call to unresolved/unbound free name {callee_text!r} "
+                        f"receives guard/capability argument {damaged}",
+                    )
+                elif selector is not None:
+                    self._violation(
+                        call, 0,
+                        f"call to unresolved/unbound free name {callee_text!r} "
+                        f"receives capability selector {selector!r}",
+                    )
+                else:
+                    self._violation(
+                        call, 0,
+                        f"call to unresolved/unbound free name {callee_text!r} "
+                        "is unproven dynamic dispatch",
+                    )
+                return None, None
+            if call.func.id in env.opaque_params and (call.args or call.keywords):
+                self._violation(
+                    call, 0,
+                    f"call to opaque function parameter {callee_text!r} with "
+                    "arguments is unproven dynamic dispatch",
+                )
+                return None, None
         if callee_taint is not None:
             self._violation(
                 call, 0,
@@ -4550,7 +4928,13 @@ class _CapabilityScanner:
                     call, 0,
                     f"getattr({target_taint}, {attr_name!r}) escapes a capability",
                 )
-            return None, None
+                return f"dynamic member {attr_name!r} from getattr", None
+            self._violation(
+                call, 0,
+                f"getattr reads unproven dynamic member {attr_name!r} from "
+                f"{self._snippet(call.args[0])!r}; reflection member dispatch is refused",
+            )
+            return f"dynamic member {attr_name!r} from getattr", None
         self._violation(
             call, 0,
             f"reflection/dynamic call {name!r} may rewrite function code, "
@@ -4643,29 +5027,53 @@ class _CapabilityScanner:
                 self._violation(call, 0, f"itemgetter receives capability argument {damaged}")
                 return None, None
             return None, ("itemgetter", tuple(keys))
-        # partial / partialmethod: bounded to capability-free arguments and an
-        # untainted target; guard/capability values, partial capability targets
-        # or unproven targets are rejected.
-        if not call.args or call.keywords and not call.args:
-            self._violation(call, 0, "functools.partial requires a target callable")
+        # partial / partialmethod: bounded to a proven benign callable root and
+        # capability-free arguments; attribute targets (for example
+        # conn.execute or _conn.execute) and unresolved callable aliases are
+        # refused instead of being trusted by method/parameter name.
+        if not call.args:
+            self._violation(call, 0, f"{name} requires a target callable")
             return None, None
-        target_taint = taints[0]
-        damaged = target_taint or next(
-            (item for item in taints[1:] if item is not None), None,
+        target = call.args[0]
+        target_kind, _target_name = self._resolve_call(target, env)
+        target_root_ok = (
+            isinstance(target, ast.Lambda)
+            or (
+                isinstance(target, ast.Name)
+                and target.id in env.known_callables
+                and target.id not in env.shadowed
+            )
+            or target_kind in {"safe_builtin", "guard", "path"}
         )
-        if damaged is not None:
+        if not target_root_ok:
             self._violation(
                 call, 0,
-                f"unproven/unsafe {name} receives capability/guard value {damaged}",
+                f"{name} target {self._snippet(target)!r} is not a proven "
+                "benign callable root; detached member/attribute dispatch is refused",
             )
             return None, None
-        target_accessor = self._taint(call.args[0], env)[1]
+        target_taint = taints[0] if taints else None
+        if target_taint is not None and not _is_unresolved_taint(target_taint):
+            self._violation(
+                call, 0,
+                f"unproven/unsafe {name} receives capability/guard target {target_taint}",
+            )
+            return None, None
+        for item in taints[1:]:
+            if item is None or _is_unresolved_taint(item):
+                continue
+            self._violation(
+                call, 0,
+                f"unproven/unsafe {name} receives capability/guard argument {item}",
+            )
+            return None, None
+        target_accessor = self._taint(target, env)[1]
         if target_accessor is not None and target_accessor[0] == "attrgetter":
             attrs = target_accessor[1]
             if not all(attr in _CAPABILITY_SAFE_META_ATTRS for attr in attrs):
                 self._violation(
                     call, 0,
-                    f"unproven partial target accessor reads {attrs!r}",
+                    f"unproven {name} target accessor reads {attrs!r}",
                 )
                 return None, None
         return None, ("partial",)
@@ -4711,6 +5119,8 @@ class _CapabilityScanner:
         self, target: ast.expr, env: _CapabilityEnv, node: ast.AST,
         *, value_taint: str | None = None, value_accessor: tuple | None = None,
         value_constant: object = _STATIC_MISSING,
+        value_callable_alias: str | None = None,
+        value_known_callable: bool = False,
     ) -> None:
         if isinstance(target, ast.Name):
             name = target.id
@@ -4725,24 +5135,41 @@ class _CapabilityScanner:
             env.accessors.pop(name, None)
             env.taints.pop(name, None)
             env.constants.pop(name, None)
+            env.callable_aliases.pop(name, None)
+            env.known_callables.discard(name)
+            env.opaque_params.discard(name)
+            env.known.add(name)
+            if (
+                name in _CAPABILITY_SHADOWABLE_BUILTINS
+                and name not in env.shadowed
+            ):
+                env.shadowed[name] = (node, self._binding_label(node, name))
             if value_accessor is not None:
                 env.accessors[name] = value_accessor
             if value_taint is not None:
                 env.taints[name] = value_taint
             if value_constant is not _STATIC_MISSING:
                 env.constants[name] = value_constant
+            if value_callable_alias is not None:
+                env.callable_aliases[name] = value_callable_alias
+            if value_known_callable and value_accessor is None and value_taint is None:
+                env.known_callables.add(name)
             return
         if isinstance(target, (ast.Tuple, ast.List)):
             for item in target.elts:
                 self._bind_target(
                     item, env, node,
                     value_taint=value_taint, value_accessor=value_accessor,
+                    value_callable_alias=value_callable_alias,
+                    value_known_callable=value_known_callable,
                 )
             return
         if isinstance(target, ast.Starred):
             self._bind_target(
                 target.value, env, node,
                 value_taint=value_taint, value_accessor=value_accessor,
+                value_callable_alias=value_callable_alias,
+                value_known_callable=value_known_callable,
             )
             return
         if isinstance(target, (ast.Attribute, ast.Subscript)):
@@ -4769,12 +5196,30 @@ class _CapabilityScanner:
             taint, accessor = (
                 self._taint(value, env) if value is not None else (None, None)
             )
+            alias = (
+                self._alias_provenance(value, env)
+                if value is not None and taint is None and accessor is None
+                else None
+            )
+            known_callable = value is not None and taint is None and accessor is None and (
+                isinstance(value, ast.Lambda)
+                or (
+                    isinstance(value, ast.Name)
+                    and value.id in env.known_callables
+                    and value.id not in env.shadowed
+                )
+            )
             if isinstance(statement, ast.Assign):
                 targets = statement.targets
             elif isinstance(statement, ast.AnnAssign):
                 targets = [statement.target]
             else:
                 targets = [statement.target]
+            single_name = (
+                len(targets) == 1
+                and isinstance(targets[0], ast.Name)
+                and not isinstance(statement, ast.AugAssign)
+            )
             for target in targets:
                 static_value = (
                     self._static_value(value, env) if value is not None
@@ -4784,6 +5229,8 @@ class _CapabilityScanner:
                     target, env, statement,
                     value_taint=taint, value_accessor=accessor,
                     value_constant=static_value,
+                    value_callable_alias=alias if single_name else None,
+                    value_known_callable=known_callable and single_name,
                 )
             if taint is not None:
                 self._violation(
@@ -4811,12 +5258,16 @@ class _CapabilityScanner:
             return
         if isinstance(statement, (ast.For, ast.AsyncFor)):
             iter_taint, _ = self._taint(statement.iter, env)
-            if iter_taint is not None:
+            if iter_taint is not None and not _is_unresolved_taint(iter_taint):
                 self._violation(
                     statement, 0,
                     f"loop iterable carries capability value {iter_taint}",
                 )
-            self._bind_target(statement.target, env, statement, value_taint=iter_taint)
+            iter_alias = self._iter_alias_provenance(statement.iter, env)
+            self._bind_target(
+                statement.target, env, statement, value_taint=iter_taint,
+                value_callable_alias=iter_alias,
+            )
             self._walk_body(statement.body, env)
             self._walk_body(statement.orelse, env)
             return
@@ -4851,6 +5302,17 @@ class _CapabilityScanner:
                     env.accessors.pop(handler.name, None)
                     env.taints.pop(handler.name, None)
                     env.constants.pop(handler.name, None)
+                    env.callable_aliases.pop(handler.name, None)
+                    env.known_callables.discard(handler.name)
+                    env.opaque_params.discard(handler.name)
+                    env.known.add(handler.name)
+                    if (
+                        handler.name in _CAPABILITY_SHADOWABLE_BUILTINS
+                        and handler.name not in env.shadowed
+                    ):
+                        env.shadowed[handler.name] = (
+                            handler, f"exception binding {handler.name!r}",
+                        )
                 self._walk_body(handler.body, env)
             self._walk_body(statement.orelse, env)
             self._walk_body(statement.finalbody, env)
@@ -4898,7 +5360,7 @@ class _CapabilityScanner:
             return
         if isinstance(statement, ast.Match):
             taint, _ = self._taint(statement.subject, env)
-            if taint is not None:
+            if taint is not None and not _is_unresolved_taint(taint):
                 self._violation(statement, 0, f"match subject carries capability {taint}")
             for case in statement.cases:
                 if case.guard is not None:
@@ -4930,7 +5392,7 @@ class _CapabilityScanner:
             )
         for decorator in function.decorator_list:
             taint, _ = self._taint(decorator, env)
-            if taint is not None:
+            if taint is not None and not _is_unresolved_taint(taint):
                 self._violation(
                     decorator, 0,
                     f"decorator expression carries capability {taint}",
@@ -4946,11 +5408,15 @@ class _CapabilityScanner:
                     f"function default value carries capability {taint}",
                 )
         local = self._child_env(env, arguments)
+        self._record_known(function.name, function, env, callable_def=True)
         env.bindings.pop(function.name, None)
         env.modules.pop(function.name, None)
         env.accessors.pop(function.name, None)
         env.taints.pop(function.name, None)
         env.constants.pop(function.name, None)
+        env.callable_aliases.pop(function.name, None)
+        env.opaque_params.discard(function.name)
+        self._precollect_scope(function.body, local)
         self._precollect_imports(function.body, local)
         self._walk_body(function.body, local)
 
@@ -4970,12 +5436,16 @@ class _CapabilityScanner:
                     keyword.value, 0,
                     f"class keyword carries capability {taint}",
                 )
+        self._record_known(klass.name, klass, env)
         env.bindings.pop(klass.name, None)
         env.modules.pop(klass.name, None)
         env.accessors.pop(klass.name, None)
         env.taints.pop(klass.name, None)
         env.constants.pop(klass.name, None)
+        env.callable_aliases.pop(klass.name, None)
+        env.opaque_params.discard(klass.name)
         local = _copy_env(env)
+        self._precollect_scope(klass.body, local)
         self._precollect_imports(klass.body, local)
         for statement in klass.body:
             if isinstance(statement, (ast.FunctionDef, ast.AsyncFunctionDef)):
@@ -5001,6 +5471,7 @@ class _CapabilityScanner:
 
     def run(self) -> tuple[int, str] | None:
         env = _CapabilityEnv()
+        self._precollect_scope(self.tree.body, env)
         self._precollect_imports(self.tree.body, env)
         self._walk_body(self.tree.body, env)
         return self._problem()

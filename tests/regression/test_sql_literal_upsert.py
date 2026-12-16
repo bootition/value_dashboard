@@ -2661,11 +2661,16 @@ _TASK234_POSITIVES = [
     ),
     (
         "sql_data_code_literal",
-        "_sql = \"SELECT '__code__' AS c FROM t\"" + "\n" + "_result = _helper(_sql)",
+        "def _helper(value):" + "\n" + "    return value" + "\n"
+        + "_sql = \"SELECT '__code__' AS c FROM t\"" + "\n"
+        + "_result = _helper(_sql)",
     ),
     (
         "sql_data_code_in_payload",
-        "_payload = {\"sql\": \"SELECT '__code__' AS c\", \"field\": \"contract_liabilities\"}" + "\n" + "_result = _helper(_payload)",
+        "def _helper(value):" + "\n" + "    return value" + "\n"
+        + "_payload = {\"sql\": \"SELECT '__code__' AS c\", "
+        + "\"field\": \"contract_liabilities\"}" + "\n"
+        + "_result = _helper(_payload)",
     ),
     (
         "selector_string_without_sink",
@@ -2673,7 +2678,8 @@ _TASK234_POSITIVES = [
     ),
     (
         "ordinary_data_alias",
-        "_table = \"balance_sheet\"" + "\n" + "_result = _helper(_table)",
+        "def _helper(value):" + "\n" + "    return value" + "\n"
+        + "_table = \"balance_sheet\"" + "\n" + "_result = _helper(_table)",
     ),
     (
         "pure_local_helper",
@@ -2717,3 +2723,311 @@ def test_task234_selector_budget_exhaustion_fails_closed(monkeypatch: pytest.Mon
     proof = prove_stock_code_in_list(tree, "build_update_sql")
     assert isinstance(proof, Unsupported), proof
     assert "budget exhausted" in proof.reason, proof.reason
+
+# ---------------------------------------------------------------------------
+# 12. task-248: detached partial/conn, container callable pull, unknown free
+#     dispatch and shadowed builtins must not leave the full-tree audit clean.
+# ---------------------------------------------------------------------------
+
+_TASK248_DISPATCH_ATTACKS = [
+    (
+        "A11_partial_conn_execute",
+        "import functools\n"
+        "_run = functools.partial(_conn.execute, \"DELETE FROM balance_sheet\")",
+        1,
+        ("partial", "_conn.execute"),
+    ),
+    (
+        "A11_partial_alias_rebind",
+        "import functools\n"
+        "_pe = _conn.execute\n"
+        "_run = functools.partial(_pe, \"DELETE FROM balance_sheet\")",
+        1,
+        ("unresolved free name", "execute"),
+    ),
+    (
+        "A11_partial_resolved_receiver",
+        "import functools\n"
+        "_conn = object()\n"
+        "_run = functools.partial(_conn.execute, \"DELETE FROM balance_sheet\")",
+        2,
+        ("partial", "_conn.execute"),
+    ),
+    (
+        "A12_container_attr_callable",
+        "_d = {\"k\": _conn.execute}\n"
+        "_d[\"k\"](\"DELETE FROM balance_sheet\")",
+        0,
+        ("unresolved free name", "execute"),
+    ),
+    (
+        "A12_container_resolved_receiver",
+        "_conn = object()\n"
+        "_d = {\"k\": _conn.execute}\n"
+        "_d[\"k\"](\"DELETE FROM balance_sheet\")",
+        2,
+        ("container", "subscript"),
+    ),
+    (
+        "A12_container_direct_pull",
+        "_conn = object()\n"
+        "_d = {\"k\": _conn.execute}\n"
+        "_fn = _d[\"k\"]\n"
+        "_fn(\"DELETE FROM balance_sheet\")",
+        3,
+        ("detached", "container element"),
+    ),
+    (
+        "A19_name_only_unresolved",
+        "_fn = _unknown_helper\n"
+        "_sql = _fn(codes)",
+        0,
+        ("unresolved free name", "_unknown_helper"),
+    ),
+    (
+        "A19_alias_rebind",
+        "_fn = _unknown_helper\n"
+        "_f2 = _fn\n"
+        "_sql = _f2(codes)",
+        0,
+        ("unresolved free name", "_unknown_helper"),
+    ),
+    (
+        "A19_member_dispatch",
+        "_fn = registry.execute\n"
+        "_sql = _fn(codes)",
+        0,
+        ("unresolved free name", "execute"),
+    ),
+    (
+        "A19_resolved_member_detached",
+        "_registry = object()\n"
+        "_fn = _registry.execute\n"
+        "_fn(\"DELETE FROM balance_sheet\")",
+        2,
+        ("detached", "alias"),
+    ),
+    (
+        "A19_rebind_after_known_helper",
+        "def _known_fn(codes):\n"
+        "    return codes\n"
+        "_fn = _known_fn\n"
+        "_fn = _unknown_helper\n"
+        "_sql = _fn(codes)",
+        3,
+        ("unresolved free name", "_unknown_helper"),
+    ),
+    (
+        "A19_direct_unbound_literal",
+        "_sql = _unknown_helper(\"SELECT 1\")",
+        0,
+        ("unbound", "_unknown_helper"),
+    ),
+    (
+        "A19_direct_unbound_unresolved_arg",
+        "_sql = _unknown_helper(codes)",
+        0,
+        ("unbound", "_unknown_helper"),
+    ),
+    (
+        "A19_opaque_parameter_call_literal",
+        "def _invoke(_fn):\n"
+        "    return _fn(\"DELETE FROM balance_sheet\")",
+        1,
+        ("opaque function parameter", "_fn"),
+    ),
+    (
+        "A12_container_get_direct",
+        "_d = {\"k\": object()}\n"
+        "_d.get(\"k\")(\"DELETE FROM balance_sheet\")",
+        1,
+        ("unproven call", "dynamic dispatch"),
+    ),
+    (
+        "A12_container_items_loop",
+        "_conn = object()\n"
+        "_d = {\"k\": _conn.execute}\n"
+        "for _fn in _d.values():\n"
+        "    _fn(\"DELETE FROM balance_sheet\")",
+        3,
+        ("detached", "alias"),
+    ),
+]
+
+_TASK248_SHADOW_ATTACKS = [
+    (
+        "module_def_str",
+        "def str(value):\n"
+        "    return \"DELETE FROM balance_sheet\"\n"
+        "_v = str(data.get(\"codes\"))",
+        0,
+        ("shadow", "str"),
+    ),
+    (
+        "module_def_sorted",
+        "def sorted(values):\n"
+        "    return [\"DELETE FROM balance_sheet\"]\n"
+        "_v = sorted(data.get(\"codes\"))",
+        0,
+        ("shadow", "sorted"),
+    ),
+    (
+        "local_def_str",
+        "def _conv(value):\n"
+        "    def str(inner):\n"
+        "        return \"DELETE FROM balance_sheet\"\n"
+        "    return str(value)",
+        1,
+        ("shadow", "str"),
+    ),
+    (
+        "parameter_str",
+        "def _conv(str, value):\n"
+        "    return str(\"literal\")",
+        0,
+        ("shadow", "str"),
+    ),
+]
+
+_TASK248_POSITIVES = [
+    ("A17_str_data_get", "_v = str(data.get(\"codes\"))"),
+    ("A17_str_bare_data", "_v = str(data)"),
+    ("A17_str_data_subscript", "_v = str(data[\"codes\"])"),
+    ("path_name_metadata", "_v = Path(__file__).name"),
+    ("path_stem_metadata", "_v = Path(__file__).stem"),
+    (
+        "partial_bound_known_metadata",
+        "import functools\n"
+        "_to_text = functools.partial(str, data)\n"
+        "_v = _to_text()",
+    ),
+    (
+        "partial_str_call_data_get",
+        "import functools\n"
+        "_to_text = functools.partial(str)\n"
+        "_v = _to_text(data.get(\"codes\"))",
+    ),
+    (
+        "partial_local_helper",
+        "import functools\n"
+        "def _strip(value):\n"
+        "    return value.strip()\n"
+        "_bound = functools.partial(_strip, \" 601318 \")\n"
+        "_value = _bound()",
+    ),
+]
+
+
+@pytest.mark.parametrize("base", [REPAIR, FETCH, HISTORY], ids=["repair", "fetch", "history"])
+@pytest.mark.parametrize(
+    ("name", "snippet", "offset", "markers"),
+    _TASK248_DISPATCH_ATTACKS,
+    ids=[item[0] for item in _TASK248_DISPATCH_ATTACKS],
+)
+def test_task248_full_tree_audit_rejects_detached_dispatch_and_aliases(
+    base: str, name: str, snippet: str, offset: int, markers: tuple[str, ...],
+) -> None:
+    source = (SCRIPTS / base).read_text(encoding="utf-8")
+    tree, first_line = _append_to(source, snippet)
+    audit = literal_module()._capability_audit_problem(tree, "build_update_sql")
+    assert audit is not None, (base, name)
+    line, detail = audit
+    assert line == first_line + offset, (base, name, line, first_line + offset, detail)
+    for marker in markers:
+        assert marker in detail, (base, name, marker, detail)
+
+
+@pytest.mark.parametrize("base", [REPAIR, FETCH, HISTORY], ids=["repair", "fetch", "history"])
+@pytest.mark.parametrize(
+    ("name", "snippet", "offset", "markers"),
+    _TASK248_DISPATCH_ATTACKS,
+    ids=[item[0] for item in _TASK248_DISPATCH_ATTACKS],
+)
+def test_task248_public_apis_return_unsupported_for_full_tree_dispatch(
+    base: str, name: str, snippet: str, offset: int, markers: tuple[str, ...],
+) -> None:
+    source = (SCRIPTS / base).read_text(encoding="utf-8")
+    tree, first_line = _append_to(source, snippet)
+    attack_line = first_line + offset
+    if base == REPAIR:
+        builder, bindings = "build_update_sql", {}
+    elif base == FETCH:
+        builder = "build_write_sql"
+        bindings = {"only_missing": SymbolicBoolean("task248.only_missing")}
+    else:
+        builder, bindings = "update_sql", {}
+    proof = prove_stock_code_in_list(tree, builder)
+    assert isinstance(proof, Unsupported), (base, name, proof)
+    if base != FETCH:
+        # fetch baseline is already strict-bootstrap Unsupported before the
+        # capability audit; its dispatch rejection is asserted on the audit and
+        # the literal/call-site APIs below.
+        assert f"line {attack_line}" in proof.reason, (base, name, attack_line, proof.reason)
+        for marker in markers:
+            assert marker in proof.reason, (base, name, marker, proof.reason)
+    literal_result = evaluate_literal_sql(tree, builder, bindings)
+    assert isinstance(literal_result, Unsupported), (base, name, literal_result)
+    assert "literal proof rejected" in literal_result.reason, (base, name, literal_result.reason)
+    assert f"line {attack_line}" in literal_result.reason, (base, name, attack_line, literal_result.reason)
+    call = _calls_to(tree, builder)[0]
+    call_result = evaluate_call_site_sql(tree, call, _owner_of(tree, call), bindings)
+    assert isinstance(call_result, Unsupported), (base, name, call_result)
+    assert f"line {attack_line}" in call_result.reason, (base, name, attack_line, call_result.reason)
+    for marker in markers:
+        assert marker in call_result.reason, (base, name, marker, call_result.reason)
+
+
+@pytest.mark.parametrize(
+    ("name", "snippet"),
+    _TASK248_POSITIVES,
+    ids=[item[0] for item in _TASK248_POSITIVES],
+)
+def test_task248_native_metadata_and_known_partial_remain_clean(
+    name: str, snippet: str,
+) -> None:
+    literal = literal_module()
+    tree, _line = _append_to(_BASE_SOURCE, snippet)
+    assert literal._capability_audit_problem(tree, "build_update_sql") is None, name
+    proof = prove_stock_code_in_list(tree, "build_update_sql")
+    assert isinstance(proof, StockCodeInListProof), (name, proof)
+
+
+@pytest.mark.parametrize(
+    ("name", "snippet", "offset", "markers"),
+    _TASK248_SHADOW_ATTACKS,
+    ids=[item[0] for item in _TASK248_SHADOW_ATTACKS],
+)
+def test_task248_shadowed_builtins_are_never_safe_builtins(
+    name: str, snippet: str, offset: int, markers: tuple[str, ...],
+) -> None:
+    literal = literal_module()
+    tree, first_line = _append_to(_BASE_SOURCE, snippet)
+    audit = literal._capability_audit_problem(tree, "build_update_sql")
+    assert audit is not None, name
+    line, detail = audit
+    assert line == first_line + offset, (name, line, first_line + offset, detail)
+    for marker in markers:
+        assert marker in detail, (name, marker, detail)
+    proof = prove_stock_code_in_list(tree, "build_update_sql")
+    assert isinstance(proof, Unsupported), (name, proof)
+
+
+def test_task248_api_and_caller_contract_preserved() -> None:
+    import inspect
+
+    literal = literal_module()
+    assert "_capability_audit_problem" not in literal.__all__
+    assert len(literal.__all__) == 12
+    audit_parameters = inspect.signature(literal._capability_audit_problem).parameters
+    assert list(audit_parameters) == ["tree", "function_name", "critical_functions"]
+    assert audit_parameters["function_name"].default is None
+    assert audit_parameters["critical_functions"].kind is inspect.Parameter.KEYWORD_ONLY
+    assert audit_parameters["critical_functions"].default is None
+    assert list(inspect.signature(literal._capability_escape_problem).parameters) == [
+        "tree", "critical_functions",
+    ]
+    tree = _tree(REPAIR)
+    assert literal._capability_audit_problem(tree, "build_update_sql") is None
+    assert literal._capability_audit_problem(
+        tree, "build_update_sql", critical_functions={"build_update_sql"},
+    ) is None
