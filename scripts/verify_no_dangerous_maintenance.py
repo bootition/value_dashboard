@@ -39,6 +39,7 @@ from __future__ import annotations
 import argparse
 import ast
 import copy
+import hashlib
 import re
 import sys
 from dataclasses import dataclass
@@ -482,10 +483,111 @@ def _sql_table(tokens: list[_SqlToken], index: int) -> tuple[str, str, int]:
     return "", first, index
 
 
+_DYNAMIC_SAFE_PREV_SYMBOLS = frozenset({
+    "=", "<", ">", "+", "-", "*", "/", "%", "|", "&", "^", "~", "!", ",", "(",
+})
+_DYNAMIC_SAFE_PREV_WORDS = frozenset({
+    "between", "like", "in", "limit", "offset", "values", "set", "then", "else", "when",
+    # table/source slots are handled by the dedicated DML/dynamic-target proofs;
+    # read-only dynamic-table SELECT/COPY paths are not injection tails.
+    "from", "into", "update", "table", "join", "to",
+    # dynamic projection after SELECT (e.g. SELECT {expr} FROM {table}) stays a
+    # read-only dynamic SELECT, like dynamic table names; only tails/operators
+    # outside a value slot are treated as fail-closed dynamic DML.
+    "select",
+})
+_DYNAMIC_UNSAFE_PREV_WORDS = frozenset({
+    "insert", "replace", "delete", "update", "drop", "truncate", "where", "set",
+    "on", "having", "order", "group", "by", "and", "or", "select", "union",
+    "except", "intersect", "create", "alter", "copy", "attach", "detach", "pragma",
+    "returning", "distinct", "null", "true", "false",
+})
+
+
+def _unsafe_dynamic_placeholder_statement(tokens: list[_SqlToken]) -> bool:
+    """task-271 C7: a top-level dynamic fragment is trusted only in a value slot.
+
+    SELECT 1; ? / SELECT 1 ? / WITH ... ? FROM covered place the runtime fragment
+    where an operator/keyword can carry DML or a predicate; only a placeholder
+    preceded by a real value-slot operator is accepted.
+    """
+    for index, token in enumerate(tokens):
+        if not (token.kind == "symbol" and token.value == "?"):
+            continue
+        if index == 0:
+            return True
+        previous = tokens[index - 1]
+        if previous.kind == "symbol" and previous.value in _DYNAMIC_SAFE_PREV_SYMBOLS:
+            continue
+        if previous.kind == "word" and previous.value in _DYNAMIC_SAFE_PREV_WORDS:
+            continue
+        if previous.kind == "word" and previous.value in {"and", "or"}:
+            window = tokens[max(0, index - 6):index]
+            if any(item.kind == "word" and item.value == "between" for item in window):
+                continue
+        if previous.kind == "word":
+            if previous.value in _DYNAMIC_UNSAFE_PREV_WORDS:
+                return True
+            # Identifier/table prefix fragments (e.g. INSERT INTO _tmp_{name} ...)
+            # are dynamic identifier/target positions handled by the dedicated
+            # DML/dynamic-target proofs, not a dynamic tail. Numeric/literal words
+            # stay unsafe.
+            if previous.value and (previous.value[0].isalpha() or previous.value[0] == "_"):
+                continue
+        return True
+    return False
+
+
+_DYNAMIC_SELECT_SAFE_PREV_SYMBOLS = _DYNAMIC_SAFE_PREV_SYMBOLS
+_DYNAMIC_SELECT_SAFE_PREV_WORDS = _DYNAMIC_SAFE_PREV_WORDS
+
+
+def _select_dynamic_tail_unsafe(tokens: list[_SqlToken]) -> bool:
+    """task-271 C7: SELECT/CTE dynamic tails fail closed without banning
+    dynamic identifiers/table names in ordinary read-only projections."""
+    for index, token in enumerate(tokens):
+        if not (token.kind == "symbol" and token.value == "?"):
+            continue
+        if index == 0:
+            return True
+        previous = tokens[index - 1]
+        if index == len(tokens) - 1:
+            if previous.kind == "symbol" and previous.value in _DYNAMIC_SELECT_SAFE_PREV_SYMBOLS:
+                continue
+            if previous.kind == "word" and previous.value in _DYNAMIC_SELECT_SAFE_PREV_WORDS:
+                continue
+            if previous.kind == "word" and previous.value in {"and", "or"}:
+                window = tokens[max(0, index - 6):index]
+                if any(item.kind == "word" and item.value == "between" for item in window):
+                    continue
+            return True
+        if index + 1 < len(tokens):
+            following = tokens[index + 1]
+            if (
+                following.kind == "word"
+                and following.value in {"from", "into", "update", "table", "delete", "insert", "replace", "drop", "truncate"}
+                and not (
+                    previous.kind == "symbol" and previous.value in _DYNAMIC_SELECT_SAFE_PREV_SYMBOLS
+                )
+                and not (
+                    previous.kind == "word" and previous.value in _DYNAMIC_SELECT_SAFE_PREV_WORDS
+                )
+            ):
+                return True
+    return False
+
+
 def _partial_dynamic_statement(tokens: list[_SqlToken]) -> bool:
     """task-270 C7: partially dynamic DML aimed at a covered table fails closed."""
     if not tokens or not any(token.kind == "symbol" and token.value == "?" for token in tokens):
         return False
+    first_word = next((token.value for token in tokens if token.kind == "word"), "")
+    if first_word in {"insert", "replace", "update", "delete"} and (
+        _unsafe_dynamic_placeholder_statement(tokens)
+    ):
+        return True
+    if first_word in {"select", "with"} and _select_dynamic_tail_unsafe(tokens):
+        return True
 
     def covered_target(index: int) -> bool:
         if index >= len(tokens):
@@ -656,7 +758,17 @@ def _dangerous_operations(sql: str) -> list[_DangerousOp]:
             has_where = any(item.kind == "word" and item.value == "where" for item in statement[remainder:])
             result.append((table, schema, has_where, operation))
     if not result:
-        for statement in statements:
+        for index, statement in enumerate(statements):
+            if not statement:
+                continue
+            if (
+                index > 0
+                and statement[0].kind == "symbol"
+                and statement[0].value == "?"
+            ):
+                # A later statement that begins with a runtime fragment can carry
+                # arbitrary DML (e.g. SELECT 1; <rest>).
+                return [("<dynamic>", "", False, "execute")]
             if _partial_dynamic_statement(statement):
                 return [("<dynamic>", "", False, "execute")]
     return result
@@ -1629,6 +1741,58 @@ def _none_rejecting_functions(tree: ast.Module) -> frozenset[str]:
         if has_none and has_other:
             result.add(function.name)
     return frozenset(result)
+
+
+#: Content identity of the independent-reviewed scripts/_maintenance_safety.py.
+#: This is NOT a filename/function allowlist: any byte deviation from the reviewed
+#: helper code invalidates its coverage-guard / backup / lock proofs fail closed.
+#: A legitimate helper change must update this digest in the same reviewed change.
+_TRUSTED_HELPER_SHA256 = "3EFE593BB474E455FFD9E9337C0F389D7416CA82D9769EC06BAAAF059E81462E"
+_HELPER_MARKER_FUNCTIONS = frozenset({
+    "require_update_backup_coverage", "_coverage_query",
+    "_coverage_parse_bounded_update", "_validate_coverage_backup_schema",
+})
+
+
+def _helper_content_digest(data: bytes) -> str:
+    # A text copy made through read_text/write_text on Windows gains CRLF; normalize
+    # line endings before hashing so only real content changes alter identity.
+    normalized = data.replace(b"\r\n", b"\n").replace(b"\r", b"\n")
+    return hashlib.sha256(normalized).hexdigest().upper()
+
+
+def _helper_like_tree(tree: ast.Module) -> bool:
+    names = {
+        node.name for node in tree.body
+        if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef))
+    }
+    return len(names & _HELPER_MARKER_FUNCTIONS) >= 2
+
+
+def _helper_identity_status(path: Path, root: Path, tree: ast.Module) -> tuple[bool, str]:
+    """Return (trusted, note) for the coverage helper code this scan relies on."""
+    candidates = (
+        [path] if _helper_like_tree(tree) else [
+            root / "_maintenance_safety.py",
+            root / "scripts" / "_maintenance_safety.py",
+            PROJECT_ROOT / "scripts" / "_maintenance_safety.py",
+        ]
+    )
+    for candidate in candidates:
+        if not candidate.is_file():
+            continue
+        digest = _helper_content_digest(candidate.read_bytes())
+        if digest == _TRUSTED_HELPER_SHA256:
+            return True, f"reviewed helper identity sha256={digest[:16]}…"
+        return False, (
+            "helper integrity mismatch: canonical _maintenance_safety.py must match the "
+            f"reviewed sha256 {_TRUSTED_HELPER_SHA256}; actual {digest} at "
+            f"{candidate}; coverage guard/backup/lock proofs fail closed"
+        )
+    return False, (
+        "helper integrity unavailable: canonical _maintenance_safety.py not found at "
+        f"{root} or project scripts/; coverage guard/backup/lock proofs fail closed"
+    )
 
 
 def _imported_guard_functions_ex(tree: ast.Module) -> tuple[frozenset[str], str]:
@@ -2908,7 +3072,7 @@ def _coverage_cross_file_findings(tree: ast.Module, path: Path, root: Path) -> l
         return []
     imported_functions: dict[str, str] = {}
     module_aliases: set[str] = set()
-    bare_script_modules: set[str] = set()
+    scripts_aliases: set[str] = set()
     for node in ast.walk(tree):
         if isinstance(node, ast.ImportFrom):
             module = node.module or ""
@@ -2922,53 +3086,69 @@ def _coverage_cross_file_findings(tree: ast.Module, path: Path, root: Path) -> l
                         module_aliases.add(item.asname or item.name)
         elif isinstance(node, ast.Import):
             for item in node.names:
-                if item.name == "scripts._maintenance_safety":
+                if item.name == "scripts":
+                    scripts_aliases.add(item.asname or "scripts")
+                elif item.name == "scripts._maintenance_safety":
                     if item.asname:
                         module_aliases.add(item.asname)
                     else:
-                        bare_script_modules.add("scripts")
+                        scripts_aliases.add("scripts")
                 elif item.name == "_maintenance_safety":
                     module_aliases.add(item.asname or "_maintenance_safety")
 
     def _is_helper_module(expr: ast.expr) -> bool:
+        if isinstance(expr, ast.NamedExpr):
+            return _is_helper_module(expr.value)
         if isinstance(expr, ast.Name):
             return expr.id in module_aliases
         return (
             isinstance(expr, ast.Attribute)
             and expr.attr == "_maintenance_safety"
             and isinstance(expr.value, ast.Name)
-            and expr.value.id in bare_script_modules
+            and expr.value.id in scripts_aliases
         )
 
-    for _ in range(10):
-        changed = False
+    def _binding_pairs():
         for node in ast.walk(tree):
-            if not (
-                isinstance(node, ast.Assign)
-                and len(node.targets) == 1
-                and isinstance(node.targets[0], ast.Name)
-            ):
+            if isinstance(node, ast.Assign):
+                for target in node.targets:
+                    yield target, node.value
+            elif isinstance(node, (ast.AnnAssign, ast.NamedExpr)) and node.value is not None:
+                yield node.target, node.value
+
+    def _executor_expr(expr: ast.expr | None) -> str | None:
+        if expr is None:
+            return None
+        if isinstance(expr, ast.NamedExpr):
+            return _executor_expr(expr.value)
+        if isinstance(expr, ast.Name):
+            return imported_functions.get(expr.id)
+        if (
+            isinstance(expr, ast.Attribute)
+            and expr.attr in executors
+            and _is_helper_module(expr.value)
+        ):
+            return expr.attr
+        return None
+
+    for _ in range(12):
+        changed = False
+        for target, value in list(_binding_pairs()):
+            target_names = _coverage_target_names(target)
+            if not target_names:
                 continue
-            target_name = node.targets[0].id
-            value = node.value
-            resolved_function = None
-            if isinstance(value, ast.Name) and value.id in imported_functions:
-                resolved_function = imported_functions[value.id]
-            elif (
-                isinstance(value, ast.Attribute)
-                and _is_helper_module(value.value)
-                and value.attr in executors
-            ):
-                resolved_function = value.attr
+            resolved_function = _executor_expr(value)
             if resolved_function is not None:
-                if imported_functions.get(target_name) != resolved_function:
-                    imported_functions[target_name] = resolved_function
-                    changed = True
+                for target_name in target_names:
+                    if imported_functions.get(target_name) != resolved_function:
+                        imported_functions[target_name] = resolved_function
+                        changed = True
                 continue
-            # task-270 C5: module object aliases (q = m; m = helper module / bare attr).
-            if _is_helper_module(value) and target_name not in module_aliases:
-                module_aliases.add(target_name)
-                changed = True
+            if _is_helper_module(value):
+                for target_name in target_names:
+                    if target_name not in module_aliases:
+                        module_aliases.add(target_name)
+                        changed = True
         if not changed:
             break
     parents = _parents(tree)
@@ -2976,15 +3156,7 @@ def _coverage_cross_file_findings(tree: ast.Module, path: Path, root: Path) -> l
     for node in ast.walk(tree):
         if not isinstance(node, ast.Call):
             continue
-        executor = None
-        if isinstance(node.func, ast.Name) and node.func.id in imported_functions:
-            executor = imported_functions[node.func.id]
-        elif (
-            isinstance(node.func, ast.Attribute)
-            and _is_helper_module(node.func.value)
-            and node.func.attr in executors
-        ):
-            executor = node.func.attr
+        executor = _executor_expr(node.func)
         if executor is None:
             continue
         signature = executors[executor]
@@ -3812,7 +3984,7 @@ class _WriterLockAnalysis:
     """Prove the CLI writer lock from real canonical imports, validated paths,
     call-site dominance and helper bodies; never from names or transactions."""
 
-    def __init__(self, tree: ast.Module, aliases: dict[str, str]):
+    def __init__(self, tree: ast.Module, aliases: dict[str, str], *, trusted_helper: bool = True):
         self.tree = tree
         self.functions = {
             node.name: node for node in tree.body
@@ -3820,7 +3992,13 @@ class _WriterLockAnalysis:
         }
         self.signatures = {name: _signature(function) for name, function in self.functions.items()}
         self.lock_bindings = _CanonicalBindings(tree, {_LOCK_MODULE: {"exclusive_update"}})
-        self.context_bindings = _CanonicalBindings(tree, _CONTEXT_MODULES)
+        context_modules = _CONTEXT_MODULES
+        if not trusted_helper:
+            context_modules = {
+                module: symbols for module, symbols in _CONTEXT_MODULES.items()
+                if module not in {"scripts._maintenance_safety", "_maintenance_safety"}
+            }
+        self.context_bindings = _CanonicalBindings(tree, context_modules)
         self.sorted_nodes: dict[str, list[ast.AST]] = {
             name: sorted(ast.walk(function), key=lambda item: getattr(item, "lineno", 0))
             for name, function in self.functions.items()
@@ -6508,7 +6686,10 @@ class _DeleteCallVisitor(ast.NodeVisitor):
             and (sqlite_readonly_receiver or not readonly_parameter)
         ):
             self._unknown_sql.add(id(node))
-        if supported and argument is not None and sql_values:
+        if (
+            supported and argument is not None and sql_values
+            and not (readonly_parameter and sql_values == ["?"] and not readonly_kind)
+        ):
             previous = self._current_sql_call
             self._current_sql_call = id(node)
             self._sql_values(argument)
@@ -11285,6 +11466,41 @@ class _WritePathProofs:
                 break
         return aliases, bound_mutators
 
+    def _pk_module_lambda_names(self):
+        """Module-level assigned lambdas/aliases that can mutate a passed cohort."""
+        def module_statements(nodes):
+            for node in nodes:
+                yield node
+                if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef)):
+                    continue
+                for child in ast.iter_child_nodes(node):
+                    if isinstance(child, ast.stmt):
+                        yield from module_statements([child])
+
+        entries: list[tuple[list[ast.expr], ast.expr]] = []
+        for node in module_statements(self.tree.body):
+            if isinstance(node, ast.Assign):
+                entries.append((list(node.targets), node.value))
+            elif isinstance(node, (ast.AnnAssign, ast.NamedExpr)) and node.value is not None:
+                entries.append(([node.target], node.value))
+        lambdas: set[str] = set()
+        for targets, value in entries:
+            if isinstance(value, ast.Lambda):
+                for target in targets:
+                    lambdas.update(_coverage_target_names(target))
+        for _ in range(4):
+            changed = False
+            for targets, value in entries:
+                if isinstance(value, ast.Name) and value.id in lambdas:
+                    for target in targets:
+                        for name in _coverage_target_names(target):
+                            if name not in lambdas:
+                                lambdas.add(name)
+                                changed = True
+            if not changed:
+                break
+        return lambdas
+
     def _pk_nested_mutator_names(self, scope, aliases, names):
         """Nested local defs that can mutate the guarded cohort (task-270 C4)."""
         function = self.functions.get(scope)
@@ -11393,6 +11609,7 @@ class _WritePathProofs:
             return set()
         aliases, bound_mutators = self._pk_mutable_aliases(scope, names)
         nested_mutators = self._pk_nested_mutator_names(scope, aliases, names)
+        module_lambdas = self._pk_module_lambda_names()
         mutating = self._COHORT_MUTATING_METHODS
         excluded_ids: set[int] = set()
         for root in exclude:
@@ -11442,7 +11659,17 @@ class _WritePathProofs:
                     changed |= target_names & names or (target_names & aliases)
             if isinstance(node, ast.Call):
                 func = node.func
-                if isinstance(func, ast.Attribute) and func.attr in mutating:
+                if isinstance(func, ast.Name) and func.id in module_lambdas:
+                    names_in_call = {
+                        item.id
+                        for argument in [*node.args, *(keyword.value for keyword in node.keywords)]
+                        for item in ast.walk(argument)
+                        if isinstance(item, ast.Name)
+                    }
+                    hit = names_in_call & aliases
+                    if hit:
+                        changed |= hit & names or (hit & aliases)
+                elif isinstance(func, ast.Attribute) and func.attr in mutating:
                     receiver_names = {
                         item.id for item in ast.walk(func.value) if isinstance(item, ast.Name)
                     }
@@ -13386,9 +13613,13 @@ def scan_script(path: Path, *, root: Path) -> list[DeleteFinding]:
         raise ValueError(f"cannot parse {path}: {error}") from error
     aliases = _aliases(tree)
     consts = _module_constants(tree)
+    helper_trusted, helper_identity_note = _helper_identity_status(path, root, tree)
     guard_helpers = _guard_helper_functions(tree, consts)
     none_rejecting = _none_rejecting_functions(tree)
     imported_guards, guard_dependency_problem = _imported_guard_functions_ex(tree)
+    if not helper_trusted:
+        imported_guards = frozenset()
+        guard_dependency_problem = ""
     quoted_helpers = _quoted_identifier_helpers(tree)
     dispatch_targets = _dispatch_targets(tree)
     connectors = _connector_summaries(tree, aliases)
@@ -13397,14 +13628,15 @@ def scan_script(path: Path, *, root: Path) -> list[DeleteFinding]:
     provenance = _LiteralSqlProvenance(tree, consts, aliases)
     visitor.literal_provenance = provenance
     visitor.readonly_sql_parameters = provenance.readonly_parameters()
-    for function_id, parameters in _coverage_helper_readonly_parameters(tree, consts).items():
-        visitor.readonly_sql_parameters.setdefault(function_id, set()).update(parameters)
+    if helper_trusted:
+        for function_id, parameters in _coverage_helper_readonly_parameters(tree, consts).items():
+            visitor.readonly_sql_parameters.setdefault(function_id, set()).update(parameters)
     visitor.readonly_connections = _ReadOnlyConnections(tree, aliases)
     visitor.tree = tree
     visitor.visit(tree)
-    overlays = _collect_proof_overlays(tree, path, root)
+    overlays = _collect_proof_overlays(tree, path, root) if helper_trusted else {}
     cli_audit = _analyze_cli(tree, aliases)
-    lock_analysis = _WriterLockAnalysis(tree, aliases)
+    lock_analysis = _WriterLockAnalysis(tree, aliases, trusted_helper=helper_trusted)
     guard_maps: dict[int, _GuardFacts] = {}
 
     def guards_for(function: ast.FunctionDef | ast.AsyncFunctionDef | None) -> _GuardFacts:
@@ -13537,6 +13769,8 @@ def scan_script(path: Path, *, root: Path) -> list[DeleteFinding]:
         return bool(facts.call_lock.get(id(call), False)) or bool(caller_locks.get(function_name, False))
 
     write_proofs = _WritePathProofs(tree, consts, aliases, lock_analysis, _dominated)
+    if not helper_trusted:
+        write_proofs.backup_imported = False
     confirm_used = bool(imported_guards)
     confirm_used = bool(imported_guards) or bool(guard_dependency_problem)
 
@@ -13893,6 +14127,13 @@ def scan_script(path: Path, *, root: Path) -> list[DeleteFinding]:
         tree, path, consts, aliases, write_proofs, covered_ids, existing_lines,
     ))
     findings.extend(_coverage_cross_file_findings(tree, path, root))
+    if not helper_trusted:
+        findings.append(DeleteFinding(
+            path=path, line=1, table="<helper-integrity>", function="",
+            sql="canonical _maintenance_safety.py identity", has_where=False,
+            has_guard=False, allowlisted=False, module_call=True, op="guard",
+            evidence=helper_identity_note,
+        ))
     return sorted(findings, key=lambda finding: (finding.line, finding.table, finding.sql))
 
 
