@@ -24,7 +24,7 @@ last-reviewed: 2026-12-18
 
 | 层面 | 状态 | 依据 |
 |---|---|---|
-| 第一性原理修复与有界验收闭环（2026-12-18） | ✅ **211 §6 未闭环项已在明确威胁模型与已披露残余内实现并通过独立复审**：结果列全链、初始化单写者、维护脚本默认安全与 SQL/清理扫描器、状态契约与业务健康、值守可见、I6 step progress 纵切均有实现/独立验收记录；最终事实见 `docs/evidence/evidence-first-principles-remediation-2026-12-13.json`。SQL 证明器是有界 AST 证明，配置/DB 动态 SQL、反射、复杂回调等残余**不宣称防注入**；未做生产 Web/E2E/部署，不宣称全工程认知成本已解决。磁盘卫生见 `docs/evidence/evidence-disk-hygiene-2026-12-16.json` | `reports/212`（2026-12-18） |
+| 第一性原理修复与有界验收闭环（2026-12-18） | ✅ **211 §6 未闭环项已在明确威胁模型与已披露残余内实现并通过独立复审**：结果列全链、初始化单写者、维护脚本默认安全与 SQL/清理扫描器、状态契约与业务健康、值守可见、I6 step progress 纵切均有实现/独立验收记录；最终事实见 `docs/evidence/evidence-first-principles-remediation-2026-12-13.json`。SQL 证明器是有界 AST 证明，配置/DB 动态 SQL、反射、复杂回调等残余**不宣称防注入**；未做生产 Web/E2E/部署，不宣称全工程认知成本已解决。磁盘卫生见 `docs/evidence/evidence-disk-hygiene-2026-12-16.json`。**额外 task-78 全局集成终审因 provider QUOTA 402 未完成（仅 PLAN 落盘、无 verdict，不计入 accepted_reviews）；本表不冒称该门槛通过** | `reports/212`（2026-12-18） |
 | 分红融资比复合指标 | ✅ `dividend_financing_ratio` v2 已发布（百分数口径，含回购注销）；中文名“分红融资比”；Schema v15、buyback_events 回购域、快照字段、DSL/筛选/详情/前端已接入；定向 S1 32 passed、Ruff、前端门禁全绿 | `reports/83`（2026-08-26）；数据前置见 `reports/82` |
 | 国债基准与历史统计 | ✅ 需求与可行性门禁通过：财政部曲线独立域、默认10年期、TTM股息率利差、统计型筛选；不做逐券债券投资、提示或结论 | `reports/68`（2026-08-10） |
 | 个股研究工作台 P1 | ✅ 驾驶舱、四组摘要、纵向章节、粘性目录、日/周/月研究型 K 线和全局偏好已实施；S1 490、Ruff、前端门禁全绿 | `reports/69`（2026-08-10） |
