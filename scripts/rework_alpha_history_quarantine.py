@@ -43,6 +43,8 @@ PLANNING = PROJECT_ROOT / ".planning" / "2026-12-17-backtest-completion"
 DEFAULT_STAGING = PLANNING / "alpha-history-staging"
 DEFAULT_KLINE = PLANNING / "alpha-opendata" / "kline" / "1d" / "cn"
 DEFAULT_U_DIAG = PLANNING / "review-data-u-diag.csv"
+DEFAULT_U_RESIDUAL = PLANNING / "review2-data-u-residual.json"
+DEFAULT_U_NEW = PLANNING / "review2-data-u-new.json"
 
 MAIN_FIELDS: dict[str, list[str]] = {
     "income_statement": [
@@ -237,6 +239,92 @@ def u_remediation_stats(u_path: Path, derived: pd.DataFrame) -> dict[str, Any]:
     }
 
 
+def u_fixable_items(residual_path: Path, new_path: Path) -> dict[str, Any]:
+    """task-39：从 review2 的 U 复算残留生成「可修项/不可修项」清单；不宣称 U 已修。"""
+    if not residual_path.is_file():
+        return {"available": False, "path": str(residual_path)}
+    residual = json.loads(residual_path.read_text(encoding="utf-8"))
+    new_u = []
+    if new_path.is_file():
+        new_u = json.loads(new_path.read_text(encoding="utf-8"))
+    rows = []
+    tax_total = debt_total = op_total = eq_total = u_est_total = 0
+    for x, nu in zip(residual, new_u or [{} for _ in residual], strict=False):
+        rs = x.get("reasons", {})
+        u_est = sum(v for k, v in rs.items() if k != "computable" and "nonpositive_pretax_profit" not in k)
+        tax = sum(v for k, v in rs.items() if k != "computable" and "nonpositive_pretax_profit" not in k and ("tax_rate_out_of_range" in k or "tax_fields_missing" in k))
+        debt = sum(v for k, v in rs.items() if k != "computable" and "nonpositive_pretax_profit" not in k and "missing_debt" in k)
+        op = sum(v for k, v in rs.items() if k != "computable" and "nonpositive_pretax_profit" not in k and "missing_operating_profit" in k)
+        eq = sum(v for k, v in rs.items() if k != "computable" and "nonpositive_pretax_profit" not in k and ("missing_total_equity" in k or "missing_prior_equity" in k))
+        u_est_total += u_est
+        tax_total += tax
+        debt_total += debt
+        op_total += op
+        eq_total += eq
+        rows.append({
+            "T": x["T"],
+            "review2_u_stock_side": nu.get("U_stock_side", x.get("U_stock_side")),
+            "missing_all_reasons": x.get("missing"),
+            "nonpositive_pretax_profit_B": rs.get("nonpositive_pretax_profit", 0),
+            "u_est_multi_cause": u_est,
+            "tax_related": tax, "debt_related": debt,
+            "missing_operating_profit_related": op, "equity_related": eq,
+        })
+    return {
+        "available": True,
+        "source_residual": str(residual_path),
+        "source_new_u": str(new_path),
+        "by_formation_date": rows,
+        "totals_multi_cause_not_additive": {
+            "review2_u_stock_side_sum": sum((r["review2_u_stock_side"] or 0) for r in rows),
+            "u_est_multi_cause_sum": u_est_total,
+            "tax_related": tax_total, "debt_related": debt_total,
+            "missing_operating_profit_related": op_total, "equity_related": eq_total,
+        },
+        "fixable_or_policy_candidates": [
+            {
+                "item": "tax_rate_out_of_range / tax_fields_missing（有效税率政策）",
+                "counts_by_T": [r["tax_related"] for r in rows],
+                "safe_fix": "不伪造税值；候选政策：(a) 允许负有效税率/税收益（需单列 tax_rate_invalid 与缺数据），"
+                            "或 (b) 对这类样本改用 ROIC_OPERATING（营业利润口径，少依赖有效税率；需引擎定义与重跑验证）。"
+                            "本次仅出候选规则，不改引擎、不宣称已修。",
+                "status": "candidate_policy_only",
+            },
+            {
+                "item": "missing_debt（interest-bearing debt 缺失）",
+                "counts_by_T": [r["debt_related"] for r in rows],
+                "safe_fix": "主表 short_term_loans/long_term_loans/bonds_payable 只有当前快照（无历史 PIT announce/available_at），"
+                            "**不能用于历史 PIT 回测**；不得用当前值回填。需补 AlphaPilot debt 覆盖或历史 PIT 有息负债源，"
+                            "否则保留 U。",
+                "status": "blocked_no_pit_source",
+            },
+            {
+                "item": "missing_operating_profit / 缺利润表",
+                "counts_by_T": [r["missing_operating_profit_related"] for r in rows],
+                "safe_fix": "000001 银行 2020–2024 Alpha 只有 8 项资产负债表字段，无利润表项目（2019 缺 debt）；"
+                            "源缺口，不得伪造；保留 U。",
+                "status": "source_gap_keep_u",
+            },
+            {
+                "item": "equity 相关（missing_total_equity / missing_prior_equity）",
+                "counts_by_T": [r["equity_related"] for r in rows],
+                "safe_fix": "derived total_equity=assets-liabilities 已做（可覆盖 000039 等 9 个 U 的当前权益）；"
+                            "missing_prior_equity / prior_debt 不可用主表当前值回填，保留 U。",
+                "status": "partially_done_derived_equity",
+            },
+            {
+                "item": "整组 quarantine 造成的 U（000333/600751/000539 等）",
+                "safe_fix": "主表+FRD 回填不是历史 PIT（主表仅最新/无逐公告可用时点），不得作为 PIT 修复；"
+                            "显式接受为质量隔离 U，并在结果中单列 U reason。",
+                "status": "accept_and_disclose",
+            },
+        ],
+        "residual_note": "review2 stock-side U = 249/230/222/173/174（2020-09-01..2024-09-02；旧 U 200/185/186/131/141）；"
+                         "000001 5/5 仍 U；旧 real-a-* 作废。本次只修报告类型 flags，U 未修；上述计数为多因重叠，不可相加；"
+                         "ROIC_OPERATING 与 tax 政策、debt 历史源均需 root/引擎后续决策，不得用当前主表兜底。",
+    }
+
+
 def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     parser.add_argument("--staging-dir", type=Path, default=DEFAULT_STAGING)
@@ -296,18 +384,25 @@ def main(argv: list[str] | None = None) -> int:
 
     eq_val = equity_validation(derived, revised, main["total_equity"])
     u_stats = u_remediation_stats(args.u_diag, derived)
+    u_fix = u_fixable_items(DEFAULT_U_RESIDUAL, DEFAULT_U_NEW)
+    (staging / "u_fixable_items.json").write_text(
+        json.dumps(u_fix, ensure_ascii=False, indent=2, default=str), encoding="utf-8"
+    )
 
     # 汇总更新
     old_summary_path = staging / "summary.json"
     old_summary = json.loads(old_summary_path.read_text(encoding="utf-8")) if old_summary_path.is_file() else {}
+    old_audit = old_summary.get("review_rework_task28", {}).get("audit", {})
+    if not audit.get("report_flag_reclassification") and old_audit.get("report_flag_reclassification"):
+        audit["report_flag_reclassification"] = old_audit["report_flag_reclassification"]
     new_summary = summarize_normalized(revised[list(norm.columns) + [c for c in ("ambiguous_same_day",) if c in revised.columns]] if "ambiguous_same_day" not in norm.columns else revised)
     new_summary["totals"]["raw_rows"] = 5_279_510
     new_summary["caveats"] = [
         "announced 是「该值所在定期报告的公告日」（原报告或后续报告里的比较数），不是中间更正公告生效日；"
         "AlphaPilot financials/cn 不返回中间更正公告（603398 2024 三轮更正只返回 2 版；600518 更正公告 1207936092 无行，"
         "重述值挂在 2019 年报 1207936073 下）。revision_kind 不输出 correction。",
-        "没有 certified 列；全部可导入行只是 mapped_candidate（3,838,490）或 usable_pit_candidate（3,792,329）候选，"
-        "不等于公告级 PIT 认证；pit_certified 恒 False。",
+        f"没有 certified 列；全部可导入行只是 mapped_candidate（{audit['mapped_candidate_rows']:,}）或 "
+        f"usable_pit_candidate（{audit['usable_pit_candidate_rows']:,}）候选，不等于公告级 PIT 认证；pit_certified 恒 False。",
         "revision_kind = first_observed 4,966,665 / later_observed 307,048 / ambiguous_same_day 5,797；"
         "不再叫 original/restatement。first_disclosure_status 只表达首个观测与 FRD 公告日的对齐："
         "original_confirmed 仅=首个观测公告日==FRD announce_date，不是独立原始版认证。",
@@ -317,10 +412,13 @@ def main(argv: list[str] | None = None) -> int:
         "不静默改 value。",
         "95 条 period_end_floor 行全部 quarantine、usable=False；available_at 改用 FRD announce_date 后下一交易日"
         "（available_at_basis=frd_announce_date_override；FRD 缺失则 NaT/withheld）。",
-        "announced<FRD 的 252,094 行不再直接 quarantine（FRD 不可靠、快报可能合理），只置 announced_before_frd=True + "
-        "period_report_flag ∈ {fast_report_or_early 131,185, official_periodic_report 4,493,505, "
-        "later_periodic_report 533,494, forecast 121,005, unknown_frd_missing 321}；"
-        "年报指标只取 official_periodic_report（000001 2019 快报 273.035b 与年报 312.983b 可区分，均 usable）。",
+        "【task-39】period_report_flag/observation_kind 统一重定义为四类报告表单："
+        "annual_report / quarterly_report / express_report / forecast；不再依赖 FRD 单日期，也不再用旧值 "
+        "official_periodic_report/fast_report_or_early/later_periodic_report/unknown_frd_missing。"
+        "判定：forecast=业绩预告；express_report=<=10 科目且含 net_income+revenue/operating_income、无 OCF/cost/income_tax/sga "
+        "的摘要快报且早于 FRD 或 FRD 缺失；其余 12-31 为 annual_report（含 FRD 缺失、8 项资产负债表型年报）；"
+        "其余 3/6/9 为 quarterly_report。另加 period_report_basis 审计列。"
+        "年报指标只取 annual_report；000001 2019 快报 273.035b=express_report、年报 312.983b=annual_report，均 usable。",
         "同日多公告且同日多值的 2,843 桶（5,797 行）ambiguous_same_day=True、revision_kind=ambiguous_same_day、"
         "previous_observation_key=NULL、version_order_authoritative=False、usable=False；不得按 announcement_id 决定最新。",
         "stockholders_equity 只映射 total_equity_parent，不再别名 total_equity；真实 total_equity 用同公告版本的 "
@@ -348,16 +446,19 @@ def main(argv: list[str] | None = None) -> int:
         "quarantine_summary_json": str(staging / "quarantine_summary.json"),
         "derived_total_equity_parquet": str(staging / "normalized" / "derived_total_equity.parquet"),
         "u_remediation_stats_json": str(staging / "u_remediation_stats.json"),
+        "u_fixable_items_json": str(staging / "u_fixable_items.json"),
     }
     new_summary["known_sample_checks"] = check_known_samples(revised)
     new_summary["review_rework_task28"] = {
         "audit": audit,
         "equity": eq_val,
         "u_remediation": u_stats,
+        "u_fixable_items": u_fix,
         "flags": {
             "mapped_candidate": "exact/conditional + periodic + field_name 非空；仅映射候选",
-            "usable_pit_candidate": "mapped_candidate & ~quarantine & ~ambiguous_same_day & available_at & FRD 存在；仅候选",
-            "period_report_flag": "official_periodic_report / fast_report_or_early / later_periodic_report / forecast / unknown_frd_missing；年报指标只取 official_periodic_report",
+            "usable_pit_candidate": "mapped_candidate & ~quarantine & ~ambiguous_same_day & available_at；仅候选，FRD 缺失不再自动排除",
+            "period_report_flag": "annual_report / quarterly_report / express_report / forecast（observation_kind 同值）；年报指标只取 annual_report；express 只作快报候选",
+            "period_report_basis": "forecast_item / sparse_summary_before_frd / sparse_summary_frd_missing / frd_match / later_than_frd / frd_missing_period_end / rich_content_before_frd / period_end_month",
             "quarantine": "值/单位异常或时点泄漏；quarantine_reason 可复算",
             "ambiguous_same_day": "同组同日多个不同值；不定序、不进 usable",
             "first_disclosure_status": "首个观测与 FRD 公告日的对齐状态；非认证",
@@ -379,13 +480,22 @@ def main(argv: list[str] | None = None) -> int:
     }
     new_summary["import_guidance"] = {
         **(old_summary.get("import_guidance", {})),
-        "task28_usable": "只把 usable_pit_candidate=True 的行当作 PIT 候选导入（不是 certified）；"
-                         "mapped_candidate=True 但 not usable 的行（quarantine / ambiguous / frd_missing）不得用于回测。"
-                         "年报 ROIC/ROE 类指标再要求 period_report_flag='official_periodic_report'（排除快报/早公告）。",
-        "task28_columns": "新增列：mapped_candidate, quarantine, quarantine_reason, quarantine_group, "
+        "task39_usable": "只把 usable_pit_candidate=True 的行当作 PIT 候选导入（不是 certified）；"
+                         "mapped_candidate=True 但 not usable 的行（quarantine / ambiguous）不得用于回测。"
+                         "年报 ROIC/ROE 类指标要求 period_report_flag='annual_report'；季报用 quarterly_report；"
+                         "express_report 不是年报（000001 2019 快报 273.035b 不应当年报），但保留为快报候选（usable=True）。",
+        "task39_report_flag": "period_report_flag 与 observation_kind 均为 annual_report / quarterly_report / express_report / forecast；"
+                              "旧值 official_periodic_report/later_periodic_report/fast_report_or_early/unknown_frd_missing 已移除；"
+                              "root 的 build_backtest_financial.py 必须把过滤改为 period_report_flag IN ('annual_report','quarterly_report')"
+                              "（年报再限 annual_report），并去掉 observation_kind='periodic_report' 等旧条件。",
+        "task39_columns": "新增/变更列：mapped_candidate, quarantine, quarantine_reason, quarantine_group, "
                           "ambiguous_same_day, usable_pit_candidate, review_status, frd_announce_date, "
                           "first_disclosure_status, available_at_basis, version_order_authoritative, "
-                          "quarantine_group；revision_kind 新值 first_observed/later_observed/ambiguous_same_day。",
+                          "period_report_flag, period_report_basis, observation_kind；"
+                          "revision_kind 新值 first_observed/later_observed/ambiguous_same_day。",
+        "task39_equity": "不要将 stockholders_equity 别名成 total_equity；用 normalized/derived_total_equity.parquet "
+                         "（total_assets-total_liabilities 同公告版本；field_name=total_equity；usable_pit_candidate 与源行联动；"
+                         "observation_kind/period_report_flag 现为 annual_report/quarterly_report）。",
         "task28_equity": "不要将 stockholders_equity 别名成 total_equity；用 normalized/derived_total_equity.parquet "
                          "（total_assets-total_liabilities 同公告版本；field_name=total_equity；usable_pit_candidate 与源行联动）。",
     }

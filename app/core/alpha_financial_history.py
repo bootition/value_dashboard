@@ -882,6 +882,7 @@ REWORK_EXTRA_COLUMNS: tuple[str, ...] = (
     "frd_announce_date",
     "first_disclosure_status",
     "period_report_flag",
+    "period_report_basis",
     "announced_before_frd",
     "available_at_basis",
     "mapped_candidate",
@@ -970,6 +971,17 @@ def apply_review_rework(
     drop_old = [c for c in ("frd_announce_date", "main_value") if c in df.columns]
     if drop_old:
         df = df.drop(columns=drop_old)
+    old_official_arr = None
+    if "period_report_flag" in df.columns:
+        old_vals = set(df["period_report_flag"].dropna().unique())
+        old_scheme = {
+            "official_periodic_report", "later_periodic_report",
+            "fast_report_or_early", "unknown_frd_missing", "forecast",
+        }
+        if old_vals and old_vals <= old_scheme:
+            old_official_arr = df["period_report_flag"].isin(
+                ["official_periodic_report", "later_periodic_report"]
+            ).to_numpy()
     stats: dict[str, Any] = {"input_rows": int(len(df))}
 
     # ---- FRD 公告日 ------------------------------------------------------
@@ -1019,7 +1031,7 @@ def apply_review_rework(
     mapped = (
         df["mapping_kind"].isin(["exact", "conditional"])
         & df["field_name"].notna()
-        & (df["observation_kind"] == "periodic_report")
+        & ~df["item"].isin(FORECAST_ITEMS)
     )
     df["mapped_candidate"] = mapped.astype(bool)
     value = df["value"].astype("float64")
@@ -1092,18 +1104,72 @@ def apply_review_rework(
     status.loc[earlier] = "first_observed_earlier_than_frd"
     df["first_disclosure_status"] = status
 
-    # 定期报告类型：区分快报/早公告 vs 正式定期报告 vs 后续报告比较数；年报指标应取
-    # period_report_flag='official_periodic_report'（如 000001 2019 快报 273.035b 不应当年报值）。
+    # 定期报告类型（task-39）：不再依赖 FRD 单日期（FRD 缺失/错误曾把 781 个 annual
+    # mapped 字段组整体丢掉）。按公告内实际字段丰富度 + 报告期末 + 是否早于 FRD 判定：
+    #   forecast        业绩预告区间（net_income_low/high）
+    #   express_report  业绩快报/摘要：<=10 个科目、含 net_income+revenue/operating_income，
+    #                   但无 OCF/cost_of_revenue/income_tax/sga，且早于 FRD 或 FRD 缺失
+    #   annual_report   其余 12-31 定期报告（包括 FRD 缺失、8 项资产负债表型年报）
+    #   quarterly_report 其余 3/6/9 定期报告（含半年报）
+    # 年报指标取 period_report_flag='annual_report'；express 仅作快报候选，不当年报。
     eq_frd = frd_present & (df["announcement_date"] == df["frd_announce_date"])
     early_frd = frd_present & (df["announcement_date"] < df["frd_announce_date"])
     later_frd = frd_present & (df["announcement_date"] > df["frd_announce_date"])
-    df["period_report_flag"] = np.select(
-        [df["observation_kind"] == "forecast", ~frd_present, eq_frd, early_frd, later_frd],
+    grp_keys = ["stock_code", "period_end", "announcement_id"]
+    ann_n = df.groupby(grp_keys, sort=False)["item"].transform("nunique")
+    has_ni = df["item"].eq("net_income").groupby(
+        [df["stock_code"], df["period_end"], df["announcement_id"]], sort=False
+    ).transform("max").astype(bool)
+    has_rev = df["item"].isin(["revenue", "operating_income"]).groupby(
+        [df["stock_code"], df["period_end"], df["announcement_id"]], sort=False
+    ).transform("max").astype(bool)
+    has_ocf = df["item"].eq("operating_cash_flow").groupby(
+        [df["stock_code"], df["period_end"], df["announcement_id"]], sort=False
+    ).transform("max").astype(bool)
+    has_cost = df["item"].eq("cost_of_revenue").groupby(
+        [df["stock_code"], df["period_end"], df["announcement_id"]], sort=False
+    ).transform("max").astype(bool)
+    has_tax = df["item"].eq("income_tax").groupby(
+        [df["stock_code"], df["period_end"], df["announcement_id"]], sort=False
+    ).transform("max").astype(bool)
+    has_sga = df["item"].eq("sga").groupby(
+        [df["stock_code"], df["period_end"], df["announcement_id"]], sort=False
+    ).transform("max").astype(bool)
+    is_forecast_row = df["item"].isin(FORECAST_ITEMS)
+    sparse_summary = (
+        (ann_n <= 10) & has_ni & has_rev
+        & ~has_ocf & ~has_cost & ~has_tax & ~has_sga
+    )
+    is_express = sparse_summary & ~is_forecast_row & (announced_before_frd | ~frd_present)
+    is_december = df["period_end"].dt.month == 12
+    kind = np.select(
+        [is_forecast_row, is_express],
+        ["forecast", "express_report"],
+        default=np.where(is_december, "annual_report", "quarterly_report"),
+    )
+    # observation_kind 与 period_report_flag 统一为四类报告表单（task-39 口径）。
+    df["observation_kind"] = kind
+    df["period_report_flag"] = kind
+    df["period_report_basis"] = np.select(
         [
-            "forecast", "unknown_frd_missing", "official_periodic_report",
-            "fast_report_or_early", "later_periodic_report",
+            is_forecast_row,
+            is_express & announced_before_frd,
+            is_express & ~frd_present,
+            eq_frd,
+            later_frd,
+            ~frd_present,
+            early_frd,
         ],
-        default="unknown_frd_missing",
+        [
+            "forecast_item",
+            "sparse_summary_before_frd",
+            "sparse_summary_frd_missing",
+            "frd_match",
+            "later_than_frd",
+            "frd_missing_period_end",
+            "rich_content_before_frd",
+        ],
+        default="period_end_month",
     )
 
     # ---- usable_pit_candidate（候选，不是 certified）-----------------------
@@ -1113,7 +1179,6 @@ def apply_review_rework(
         & ~df["quarantine"]
         & ~df["ambiguous_same_day"]
         & df["available_at"].notna()
-        & frd_present
     )
     df["usable_pit_candidate"] = usable.astype(bool)
     df["review_status"] = np.select(
@@ -1133,6 +1198,7 @@ def apply_review_rework(
     ordered = [
         *base_cols, "ambiguous_same_day", "version_order_authoritative",
         "frd_announce_date", "first_disclosure_status", "period_report_flag",
+        "period_report_basis",
         "announced_before_frd", "available_at_basis",
         "mapped_candidate", "quarantine", "quarantine_reason", "quarantine_group",
         "usable_pit_candidate", "review_status",
@@ -1140,6 +1206,34 @@ def apply_review_rework(
     ordered = list(dict.fromkeys(ordered))
     df = df[ordered].copy()
 
+    reclass: dict[str, Any] = {}
+    if old_official_arr is not None and len(old_official_arr) == len(df):
+        ann_mask = df["mapped_candidate"].to_numpy(dtype=bool) & (df["period_end"].dt.month.to_numpy() == 12)
+        tmp = pd.DataFrame({
+            "stock_code": df["stock_code"].to_numpy()[ann_mask],
+            "period_end": df["period_end"].to_numpy()[ann_mask],
+            "field_name": df["field_name"].to_numpy()[ann_mask],
+            "old_ok": old_official_arr[ann_mask],
+            "new_annual": (df["period_report_flag"].to_numpy() == "annual_report")[ann_mask],
+        })
+        if len(tmp):
+            gg = tmp.groupby(["stock_code", "period_end", "field_name"], sort=False).agg(
+                old_ok=("old_ok", "max"), new_annual=("new_annual", "max"),
+            ).reset_index()
+            old_lost = ~gg["old_ok"]
+            restored = old_lost & gg["new_annual"]
+            residual = old_lost & ~gg["new_annual"]
+            reclass = {
+                "annual_field_groups_total": int(len(gg)),
+                "old_scheme_annual_field_groups_lost": int(old_lost.sum()),
+                "old_scheme_annual_lost_stocks": int(gg.loc[old_lost, "stock_code"].nunique()),
+                "new_annual_field_groups": int(gg["new_annual"].sum()),
+                "restored_to_annual_field_groups": int(restored.sum()),
+                "restored_to_annual_stocks": int(gg.loc[restored, "stock_code"].nunique()),
+                "residual_express_only_field_groups": int(residual.sum()),
+                "residual_express_only_stocks": int(gg.loc[residual, "stock_code"].nunique()),
+                "old_official_but_now_nonannual_field_groups": int((gg["old_ok"] & ~gg["new_annual"]).sum()),
+            }
     stats.update({
         "mapped_candidate_rows": int(df["mapped_candidate"].sum()),
         "usable_pit_candidate_rows": int(df["usable_pit_candidate"].sum()),
@@ -1165,6 +1259,15 @@ def apply_review_rework(
         "period_report_flag_counts": {
             str(k): int(v) for k, v in df["period_report_flag"].value_counts().items()
         },
+        "observation_kind_counts": {
+            str(k): int(v) for k, v in df["observation_kind"].value_counts().items()
+        },
+        "period_report_basis_counts": {
+            str(k): int(v) for k, v in df["period_report_basis"].value_counts().items()
+        },
+        "express_rows_usable": int((df["observation_kind"].eq("express_report") & df["usable_pit_candidate"]).sum()),
+        "annual_rows_frd_missing": int((df["observation_kind"].eq("annual_report") & df["frd_announce_date"].isna()).sum()),
+        "report_flag_reclassification": reclass,
         "first_disclosure_status_counts": {
             str(k): int(v) for k, v in df["first_disclosure_status"].value_counts().items()
         },
@@ -1199,7 +1302,7 @@ DERIVED_EQUITY_COLUMNS: tuple[str, ...] = (
     "is_latest_version", "timing_flag", "period_end_floor_applied",
     "same_announced_multiple_announcements", "ambiguous_same_day",
     "version_order_authoritative", "frd_announce_date", "first_disclosure_status",
-    "period_report_flag", "announced_before_frd",
+    "period_report_flag", "period_report_basis", "announced_before_frd",
     "available_at_basis", "mapped_candidate", "quarantine", "quarantine_reason",
     "quarantine_group", "usable_pit_candidate", "review_status",
     "derivation", "derived_from_observation_keys", "source", "pit_certified",
@@ -1220,9 +1323,9 @@ def derive_total_equity(revised: pd.DataFrame) -> pd.DataFrame:
         "announcement_date", "value", "available_at", "quarantine",
         "quarantine_reason", "usable_pit_candidate", "ambiguous_same_day",
         "frd_announce_date", "first_disclosure_status", "period_report_flag",
-        "announced_before_frd", "available_at_basis",
+        "period_report_basis", "announced_before_frd", "available_at_basis",
         "revision_kind", "version_order", "version_count", "is_latest_version",
-        "timing_flag", "period_end_floor_applied",
+        "timing_flag", "period_end_floor_applied", "observation_kind",
         "same_announced_multiple_announcements", "source_file", "source_sha256",
         "source_row_no", "quarantine_group", "available_precision",
     ]
@@ -1255,7 +1358,7 @@ def derive_total_equity(revised: pd.DataFrame) -> pd.DataFrame:
         "item": "total_equity_derived",
         "field_name": "total_equity",
         "mapping_kind": "derived_equity_identity",
-        "observation_kind": "periodic_report",
+        "observation_kind": merged["observation_kind_a"],
         "period_start": pd.NaT,
         "period_end": merged["period_end"],
         "value": value,
@@ -1276,6 +1379,7 @@ def derive_total_equity(revised: pd.DataFrame) -> pd.DataFrame:
         "frd_announce_date": merged["frd_announce_date_a"],
         "first_disclosure_status": merged["first_disclosure_status_a"],
         "period_report_flag": merged["period_report_flag_a"],
+        "period_report_basis": merged["period_report_basis_a"],
         "announced_before_frd": merged["announced_before_frd_a"],
         "available_at_basis": merged["available_at_basis_a"],
         "mapped_candidate": True,

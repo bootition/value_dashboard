@@ -397,7 +397,8 @@ def test_generated_staging_artifact_when_present() -> None:
         "timing_flag", "pit_certified", "source", "source_file", "source_sha256",
         "mapped_candidate", "quarantine", "quarantine_reason", "usable_pit_candidate",
         "ambiguous_same_day", "first_disclosure_status", "available_at_basis",
-        "frd_announce_date", "review_status",
+        "frd_announce_date", "review_status", "period_report_flag",
+        "period_report_basis",
     } <= names
     assert "certified" not in names  # 撤回认证：不得再出现 certified 列
     summary = json.loads((staging / "summary.json").read_text(encoding="utf-8"))
@@ -416,12 +417,26 @@ def test_generated_staging_artifact_when_present() -> None:
     assert audit["ambiguous_same_day_rows"] == 5_797
     assert audit["quarantine_rows"] > 0 and audit["usable_pit_candidate_rows"] > 3_000_000
     assert audit["usable_pit_candidate_rows"] < audit["mapped_candidate_rows"] < 4_000_000
-    assert audit["usable_pit_candidate_rows"] == 3_792_329
+    assert audit["usable_pit_candidate_rows"] == 3_792_583
     assert audit["quarantine_rows"] == 53_463
     assert audit["announced_before_frd_rows"] == 252_094
     assert audit["announced_before_frd_quarantined_rows"] < 5_000  # 早公告/快报不再直接 quarantine
-    assert audit["period_report_flag_counts"]["fast_report_or_early"] > 0
-    assert audit["period_report_flag_counts"]["official_periodic_report"] > 0
+    assert audit["period_report_flag_counts"] == {
+        "quarterly_report": 3_718_987, "annual_report": 1_319_899,
+        "forecast": 121_005, "express_report": 119_619,
+    }
+    assert audit["observation_kind_counts"] == audit["period_report_flag_counts"]
+    reclass = audit["report_flag_reclassification"]
+    assert reclass["old_scheme_annual_field_groups_lost"] == 781
+    assert reclass["old_scheme_annual_lost_stocks"] == 370
+    assert reclass["restored_to_annual_field_groups"] == 339
+    assert reclass["restored_to_annual_stocks"] == 110
+    assert reclass["residual_express_only_field_groups"] == 442
+    assert reclass["residual_express_only_stocks"] == 263
+    assert reclass["old_official_but_now_nonannual_field_groups"] == 0
+    assert reclass["new_annual_field_groups"] == 911_303
+    assert audit["express_rows_usable"] > 100_000
+    assert audit["annual_rows_frd_missing"] == 47
     for case in ("600751_2019", "000333_2016_2021", "000539_2023_2024", "600871_2017", "601988_2024"):
         assert review["quarantine"]["known_review_cases"][case] > 0, case
     assert review["equity"]["derived_total_equity_vs_main_total_equity"]["close_rate"] > 0.98
@@ -430,6 +445,7 @@ def test_generated_staging_artifact_when_present() -> None:
     assert (staging / "normalized" / "derived_total_equity.parquet").is_file()
     assert (staging / "quarantine_rows.parquet").is_file()
     assert (staging / "quarantine_stock_fields.csv").is_file()
+    assert (staging / "u_fixable_items.json").is_file()
     # 反过杀回归：600518 2018 原值/重述两版都保留 usable，不被旧版本相对主表差异误杀。
     import duckdb
     con = duckdb.connect()
@@ -448,7 +464,30 @@ def test_generated_staging_artifact_when_present() -> None:
         "ORDER BY version_order",
         [str(parquet)],
     ).fetchall()
-    assert eq == [("fast_report_or_early", True), ("official_periodic_report", True)], eq
+    assert eq == [("express_report", True), ("annual_report", True)], eq
+    # task-39：FRD 缺失的 2025 年报（8 项资产负债表型）保留为 annual_report 候选。
+    for code in ("301660", "301686", "301718"):
+        rows = con.execute(
+            "SELECT period_report_flag, usable_pit_candidate, quarantine "
+            "FROM read_parquet(?) WHERE stock_code=? AND period_end=DATE '2025-12-31'",
+            [str(parquet), code],
+        ).fetchall()
+        assert len(rows) == 8, (code, rows)
+        assert all(r[0] == "annual_report" and not bool(r[2]) for r in rows), (code, rows)
+        assert sum(bool(r[1]) for r in rows) == 7, (code, rows)  # debt 是未映射项，不走 usable
+    # 600281 早公告（7 项摘要）是 express_report，随后 22 项年报是 annual_report；均保留可见。
+    flags_600281 = con.execute(
+        "SELECT DISTINCT period_report_flag, usable_pit_candidate FROM read_parquet(?) "
+        "WHERE stock_code='600281' AND period_end=DATE '2025-12-31' AND field_name='deducted_net_profit'",
+        [str(parquet)],
+    ).fetchall()
+    assert ("express_report", True) in flags_600281, flags_600281
+    annual_600281 = con.execute(
+        "SELECT DISTINCT period_report_flag, usable_pit_candidate FROM read_parquet(?) "
+        "WHERE stock_code='600281' AND period_end=DATE '2025-12-31' AND field_name='total_operating_revenue'",
+        [str(parquet)],
+    ).fetchall()
+    assert ("annual_report", True) in annual_600281, annual_600281
 
 
 # ---------------------------------------------------------------------------
@@ -485,6 +524,8 @@ def test_review_rework_floor_fix_quarantine_and_flash() -> None:
         _row("600751.SS", "net_income", date(2019, 1, 1), date(2019, 12, 31), -1000.0, "1207481837", date(2020, 4, 11)),
         # 业绩快报：announced < FRD
         _row("000001.SZ", "stockholders_equity", None, date(2019, 12, 31), 273035000000.0, "1200001", date(2020, 1, 14)),
+        _row("000001.SZ", "net_income", None, date(2019, 12, 31), 28195000000.0, "1200001", date(2020, 1, 14)),
+        _row("000001.SZ", "revenue", None, date(2019, 12, 31), 137958000000.0, "1200001", date(2020, 1, 14)),
         # 正式年报：announced == FRD
         _row("000001.SZ", "stockholders_equity", None, date(2019, 12, 31), 312983000000.0, "1200002", date(2020, 2, 14)),
     ]
@@ -509,7 +550,8 @@ def test_review_rework_floor_fix_quarantine_and_flash() -> None:
     assert "period_end_floor_future_leak" in floor["quarantine_reason"]
     assert "announced_before_frd_announce_date" not in floor["quarantine_reason"]
     assert bool(floor["announced_before_frd"]) is True
-    assert floor["period_report_flag"] == "fast_report_or_early"
+    assert floor["period_report_flag"] == "quarterly_report"
+    assert floor["observation_kind"] == "quarterly_report"
     assert floor["available_at_basis"] == "frd_announce_date_override"
     assert floor["available_at"] == pd.Timestamp("2016-10-27")  # FRD 2016-10-26 的下一交易日
     assert floor["available_at"] > pd.Timestamp("2016-10-26")
@@ -542,16 +584,19 @@ def test_review_rework_floor_fix_quarantine_and_flash() -> None:
     ) is False
 
     one = revised[revised["stock_code"] == "000001"].sort_values("version_order")
-    flash = one.iloc[0]
-    annual = one.iloc[1]
+    one_eq = one[one["item"] == "stockholders_equity"].sort_values("version_order")
+    flash = one_eq.iloc[0]
+    annual = one_eq.iloc[1]
     assert flash["first_disclosure_status"] == "first_observed_earlier_than_frd"
     assert bool(flash["announced_before_frd"]) is True
-    assert flash["period_report_flag"] == "fast_report_or_early"
-    assert bool(flash["quarantine"]) is False  # 快报/早公告只 flag，不再直接隔离
+    assert flash["period_report_flag"] == "express_report"
+    assert flash["observation_kind"] == "express_report"
+    assert bool(flash["quarantine"]) is False
     assert bool(flash["usable_pit_candidate"]) is True
     assert flash["available_at"] == pd.Timestamp("2020-01-15")
-    # 000001 2019 快报 273.035b 与年报 312.983b 可按 period_report_flag 区分；年报指标只取 official。
-    assert annual["period_report_flag"] == "official_periodic_report"
+    # 000001 2019 快报 273.035b 与年报 312.983b 可按 period_report_flag 区分；年报指标只取 annual_report。
+    assert annual["period_report_flag"] == "annual_report"
+    assert annual["observation_kind"] == "annual_report"
     assert annual["first_disclosure_status"] == "not_applicable_later_version"
     assert bool(annual["quarantine"]) is False
     assert bool(annual["usable_pit_candidate"]) is True
