@@ -3,7 +3,7 @@ title: 项目当前状态（Single Source of Truth）
 status: approved
 category: decisions
 created: 2026-07-31
-last-reviewed: 2026-12-17
+last-reviewed: 2026-12-18
 ---
 
 # 项目当前状态（单一真相源 / Single Source of Truth）
@@ -13,7 +13,7 @@ last-reviewed: 2026-12-17
 > 任何建议、结论、验收判断必须以此为准；`reports/`、`archive/` 中的历史报告只作为追溯证据。
 > 修改任何代码/数据/文档后，如影响状态，必须同步更新本文件；**禁止把变更日志追加回本文件**（见文末维护规则 7）。
 
-- **最后更新**：2026-12-17
+- **最后更新**：2026-12-18
 - **本次重构**：2026-11-18 变更日志移出至 `reports/141`，本文件只留当前状态（历史「更新人」记录见归档文档）。
 
 ## 当前裁决（Verdict）
@@ -24,6 +24,7 @@ last-reviewed: 2026-12-17
 
 | 层面 | 状态 | 依据 |
 |---|---|---|
+| 历史回测数据与证据闭环（2026-12-18） | ⛔ **仍未 BACKTEST READY / 未经独立复审 PASS**：已入 schema v54 CSMAR 1990–2014 原始披露候选长历史（`csmar_long_financial_observation` 686,340 行/2,917 只；`version` 743,197；`main_comparison` 375,816；全部 `pit_certified=False`；主库确认前视 36,534 组/5,090 只·年）。AlphaPilot 2014–2026 观测已以 `usable_pit_candidate`/`quarantine`/`ambiguous`/`observation_kind` 重造（usable 3,792,583，quarantine 53,463；**自证 certified 已撤回**）；v52/v53 新表已入行业全史/基准/成分/公司行动 combined 65,719/终局706；美股官方 opendata 231 文件 5.30GiB 已全量下载、归一库独立；港日韩仅样本实测。回测核心与门禁 67 tests，但两轮独立红队/数据复审均未整体 PASS：**U 仍约 14–22%**、行业 `capco_association` 全史混轴（2023前应为旧 csrc_2012）且年报日不等于行业标签可知证据（第三轮 FAIL，已撤回行业 P 认证）、逐股 ST/停牌仍待采集（2015–2026 最小字段单worker后台跑，5,481只约3–4.5h）、全收益基准/退市结算/全退出股票池仍缺、OOS 预注册须已提交冻结证据。旧 `invalidated-pre-review/real-a-*`、`real-p-1124*` 不可引用。不可宣称 U 已修/主库缺6,888/净利补到1990/全市场/BACKTEST READY | `.planning/2026-12-17-backtest-completion/review-data-finance-pit.md`、`review2-data-finance-pit.md`、`review-engine-redteam.md`、`review2-engine-redteam.md`、`review3-industry-evidence.md`、`progress.md`；`scripts/collect_security_status_only.py`、`scripts/build_industry_evidence_staging.py`；schema v54 `app/core/storage/schema.py` |
 | 财报版本仓与更正更新链（2026-12-17） | ✅ **更正修复与已发现候选扩围完成；全市场历史回测仍未就绪**：schema v51 的字段级版本仓已接入重述更新链（目标报告期解析、旧值非空且新值与源不同才落版本、与主表/审计同事务、失败回滚）。正式库现有 **620 条字段版本 / 320 条更正事件 / 300 个字段组**，覆盖 002714、002687、301378、002199、002717、300937、688196、920339、920892、603377 与 603398（2024H1/Q3 八科目逐轮多版，其中 2 条利息费用中间值为差额推断）；全部有变化字段的主表最新值 == 最新版本（0 不一致）。2026Q3 首次公告日已补 **5,575 只**（三表池 5,580 的 99.91%，缺 5 只报告期后上市新股），212 条历史旧值版用原公告日期修正可见时间（未伪造公告 ID，仍标 unknown）。已发现 43 条疑似更正候选全部用免费源探查：20 个报告期确有源差值并写入，23 个源与库一致未写入；另 11 条已有公告后审计的对照未改。10 只受影响股票的快照已按现有入口重算（4 只页面指标变化），快照行数仍 5580。**下一步重点转回退市行情/公司行动/行业历史等其余回测阻断项；尚未全市场验证，不能标 BACKTEST READY** | 代码 `app/core/financial_versions/`（含 `ingest.py`）、`app/core/storage/schema.py`、`app/core/update_parts/financial_history.py`、`announcement.py`、`flow.py`、`app/core/update.py`、`app/core/financial_report_dates.py`、`scripts/backfill_financial_report_dates.py`；测试 `tests/regression/test_financial_versions_*.py`、`test_restatement_refresh.py`、`test_restatement_version_wiring.py`、`test_financial_report_dates_backfill.py`；依据 `reports/213` 与真实样本证据 |
 | Gemini 行业量化与回测数据地基（2026-12-16） | ⛔ **NOT BACKTEST READY**：已有公告日期、`report_metadata` 更正标记、`industry_history`、原始 OHLC 和行业/筛选原料，但三张财务主表仍只存每股票/期一份当前值，所谓 `as-reported` 接口实际标 `latest_restated`；本地 CSMAR 原始利润表也没有可恢复的重复披露版本。真实库复核还发现非上市证券普遍缺行情、最近三表期公告日期全缺、股票/指数裸代码身份混淆及 qfq 负价。**先补 append-only 版本仓 + PIT 查询、历史证券全集/状态、total-return 与基准，再做行业面板和 A/B 回测**；不改变现有 `latest_restated` 研究链可用性 | `reports/211`、`reports/212`（均为2026-12-16）；`docs/evidence/evidence-backtest-data-readiness-2026-12-16.json`；`docs/evidence/evidence-csmar-version-source-2026-12-16.json`；`docs/evidence/evidence-archive-recovery-recheck-2026-12-16.json` |
 | 分红融资比复合指标 | ✅ `dividend_financing_ratio` v2 已发布（百分数口径，含回购注销）；中文名“分红融资比”；Schema v15、buyback_events 回购域、快照字段、DSL/筛选/详情/前端已接入；定向 S1 32 passed、Ruff、前端门禁全绿 | `reports/83`（2026-08-26）；数据前置见 `reports/82` |
