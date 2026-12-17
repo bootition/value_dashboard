@@ -9361,3 +9361,335 @@ def test_task277_builtins_dict_import_runtime_external_load_is_blocked(tmp_path:
     )
     assert completed.returncode == 0, completed.stderr
     assert marker.exists() and marker.read_text(encoding="utf-8") == "external-loaded"
+
+
+# --------------------------------------------------------------------------- #
+# task-278 (round 11): match captures, lambda default args, simple module-top
+# container/index/get/slice/unpack callback forms, helper tuple-unpack/dict
+# sys.path aliases.  Higher-order argv callbacks (partial/map/sorted key) are
+# accepted residuals per lead decision (tested as 0/0, NOT claimed intercepted).
+# --------------------------------------------------------------------------- #
+_TASK278_MATCH_SOURCES = {
+    "match_capture": (
+        "import sys, sqlite3\nconn = sqlite3.connect('x.db')\n"
+        "def run():\n    match sys.argv[1]:\n        case t:\n"
+        "            conn.execute(f'SELECT * FROM {t}')\n"
+        "if __name__ == '__main__':\n    run()\n"
+    ),
+    "match_mapping": (
+        "import sys, sqlite3\nconn = sqlite3.connect('x.db')\n"
+        "def run():\n    match {'t': sys.argv[1]}:\n        case {'t': t}:\n"
+        "            conn.execute(f'SELECT * FROM {t}')\n"
+        "if __name__ == '__main__':\n    run()\n"
+    ),
+    "match_star": (
+        "import sys, sqlite3\nconn = sqlite3.connect('x.db')\n"
+        "def run():\n    match sys.argv[1:]:\n        case [head, *rest]:\n"
+        "            conn.execute(f'SELECT * FROM {rest[0]}')\n"
+        "if __name__ == '__main__':\n    run()\n"
+    ),
+}
+
+
+@pytest.mark.parametrize("name, source", sorted(_TASK278_MATCH_SOURCES.items()))
+def test_task278_match_capture_taint_is_rejected(tmp_path: Path, name: str, source: str) -> None:
+    case = tmp_path / name
+    case.mkdir()
+    target = case / "probe.py"
+    target.write_text(source, encoding="utf-8")
+    red = _task266_red(scan_script(target, root=case))
+    assert red and any(f.table == "<dynamic>" for f in red), [f.describe() for f in red]
+
+
+def test_task278_match_constant_subject_is_clean(tmp_path: Path) -> None:
+    case = tmp_path / "match_control"
+    case.mkdir()
+    target = case / "probe.py"
+    target.write_text(
+        "import sqlite3\nconn = sqlite3.connect('x.db')\n"
+        "def run():\n    match 'fixed':\n        case t:\n"
+        "            conn.execute(f'SELECT * FROM {t}')\n"
+        "if __name__ == '__main__':\n    run()\n",
+        encoding="utf-8",
+    )
+    assert _task266_red(scan_script(target, root=case)) == []
+
+
+def test_task278_match_capture_runtime_injection_is_blocked(tmp_path: Path) -> None:
+    import sqlite3
+
+    case = tmp_path / "match_runtime"
+    case.mkdir()
+    conn = sqlite3.connect(case / "x.db")
+    conn.execute("CREATE TABLE manual_overrides(id INTEGER)")
+    conn.execute("INSERT INTO manual_overrides VALUES (1)")
+    conn.commit()
+    conn.close()
+    target = case / "probe.py"
+    target.write_text(
+        "import sys, sqlite3\nconn = sqlite3.connect('x.db')\n"
+        "def run():\n    match sys.argv[1]:\n        case t:\n"
+        "            conn.executescript(f'SELECT * FROM {t}')\n"
+        "if __name__ == '__main__':\n    run()\n",
+        encoding="utf-8",
+    )
+    assert _task266_red(scan_script(target, root=case))
+    payload = "manual_overrides; DELETE FROM manual_overrides; SELECT * FROM manual_overrides"
+    completed = subprocess.run(
+        [sys.executable, str(target), payload], cwd=case,
+        capture_output=True, text=True, timeout=30, check=False,
+    )
+    assert completed.returncode == 0, completed.stderr
+    conn = sqlite3.connect(case / "x.db")
+    rows = conn.execute("SELECT id FROM manual_overrides").fetchall()
+    conn.close()
+    assert rows == [], rows
+
+
+_TASK278_LAMBDA_DEFAULT_SOURCES = {
+    "main_guard_lambda_default": (
+        "import sys, sqlite3\nconn = sqlite3.connect('x.db')\n"
+        "if __name__ == '__main__':\n"
+        "    f = lambda t=sys.argv[1]: conn.execute(f'SELECT * FROM {t}')\n"
+        "    f()\n"
+    ),
+    "function_lambda_default": (
+        "import sys, sqlite3\nconn = sqlite3.connect('x.db')\n"
+        "def run():\n"
+        "    f = lambda t=sys.argv[1]: conn.execute(f'SELECT * FROM {t}')\n"
+        "    f()\n"
+        "if __name__ == '__main__':\n    run()\n"
+    ),
+    "lambda_kwonly_default": (
+        "import sys, sqlite3\nconn = sqlite3.connect('x.db')\n"
+        "def run():\n"
+        "    f = lambda *, t=sys.argv[1]: conn.execute(f'SELECT * FROM {t}')\n"
+        "    f()\n"
+        "if __name__ == '__main__':\n    run()\n"
+    ),
+}
+
+
+@pytest.mark.parametrize("name, source", sorted(_TASK278_LAMBDA_DEFAULT_SOURCES.items()))
+def test_task278_lambda_default_external_taint_is_rejected(
+    tmp_path: Path, name: str, source: str,
+) -> None:
+    case = tmp_path / name
+    case.mkdir()
+    target = case / "probe.py"
+    target.write_text(source, encoding="utf-8")
+    red = _task266_red(scan_script(target, root=case))
+    assert red and any(f.table == "<dynamic>" for f in red), [f.describe() for f in red]
+
+
+def test_task278_lambda_default_runtime_injection_is_blocked(tmp_path: Path) -> None:
+    import sqlite3
+
+    case = tmp_path / "lambda_runtime"
+    case.mkdir()
+    conn = sqlite3.connect(case / "x.db")
+    conn.execute("CREATE TABLE manual_overrides(id INTEGER)")
+    conn.execute("INSERT INTO manual_overrides VALUES (1)")
+    conn.commit()
+    conn.close()
+    target = case / "probe.py"
+    target.write_text(
+        "import sys, sqlite3\nconn = sqlite3.connect('x.db')\n"
+        "if __name__ == '__main__':\n"
+        "    f = lambda t=sys.argv[1]: conn.executescript(f'SELECT * FROM {t}')\n"
+        "    f()\n",
+        encoding="utf-8",
+    )
+    assert _task266_red(scan_script(target, root=case))
+    payload = "manual_overrides; DELETE FROM manual_overrides; SELECT * FROM manual_overrides"
+    completed = subprocess.run(
+        [sys.executable, str(target), payload], cwd=case,
+        capture_output=True, text=True, timeout=30, check=False,
+    )
+    assert completed.returncode == 0, completed.stderr
+    conn = sqlite3.connect(case / "x.db")
+    rows = conn.execute("SELECT id FROM manual_overrides").fetchall()
+    conn.close()
+    assert rows == [], rows
+
+
+# Accepted residual per lead decision: higher-order callbacks carrying explicit
+# argv into a dynamic-SQL function are NOT claimed as intercepted.
+_TASK278_HIGHER_ORDER_ARGV_RESIDUALS = {
+    "partial_argv": (
+        "import sys\nfrom functools import partial\nimport sqlite3\nconn = sqlite3.connect('x.db')\n"
+        "def run(t):\n    conn.execute(f'SELECT * FROM {t}')\n"
+        "if __name__ == '__main__':\n    f = partial(run, sys.argv[1])\n    f()\n"
+    ),
+    "map_argv": (
+        "import sys\nimport sqlite3\nconn = sqlite3.connect('x.db')\n"
+        "def run(t):\n    conn.execute(f'SELECT * FROM {t}')\n"
+        "if __name__ == '__main__':\n    list(map(run, sys.argv[1:]))\n"
+    ),
+    "sorted_key_argv": (
+        "import sys\nimport sqlite3\nconn = sqlite3.connect('x.db')\n"
+        "def run(t):\n    conn.execute(f'SELECT * FROM {t}')\n"
+        "if __name__ == '__main__':\n    sorted([sys.argv[1]], key=run)\n"
+    ),
+}
+
+
+@pytest.mark.parametrize("name, source", sorted(_TASK278_HIGHER_ORDER_ARGV_RESIDUALS.items()))
+def test_task278_higher_order_argv_callbacks_are_accepted_residuals(
+    tmp_path: Path, name: str, source: str,
+) -> None:
+    case = tmp_path / name
+    case.mkdir()
+    target = case / "probe.py"
+    target.write_text(source, encoding="utf-8")
+    assert _task266_red(scan_script(target, root=case)) == []
+
+
+_TASK278_CALLBACK_SOURCES = {
+    "dict_call_direct": (
+        "import json, sqlite3\nfrom pathlib import Path\nconn = sqlite3.connect('x.db')\n"
+        "def run(x=None):\n    tbl = json.loads(Path('cfg.json').read_text())['table']\n"
+        "    conn.execute(f'SELECT * FROM {tbl}')\n"
+        "funcs = {'x': run}\nfuncs['x']()\n"
+    ),
+    "dict_subscript_assign": (
+        "import json, sqlite3\nfrom pathlib import Path\nconn = sqlite3.connect('x.db')\n"
+        "def run(x=None):\n    tbl = json.loads(Path('cfg.json').read_text())['table']\n"
+        "    conn.execute(f'SELECT * FROM {tbl}')\n"
+        "d = {}\nd['cb'] = run\nlist(map(d['cb'], [1]))\n"
+    ),
+    "list_subscript_assign": (
+        "import json, sqlite3\nfrom pathlib import Path\nconn = sqlite3.connect('x.db')\n"
+        "def run(x=None):\n    tbl = json.loads(Path('cfg.json').read_text())['table']\n"
+        "    conn.execute(f'SELECT * FROM {tbl}')\n"
+        "cbs = [None]\ncbs[0] = run\nlist(map(cbs[0], [1]))\n"
+    ),
+    "dict_get": (
+        "import json, sqlite3\nfrom pathlib import Path\nconn = sqlite3.connect('x.db')\n"
+        "def run(x=None):\n    tbl = json.loads(Path('cfg.json').read_text())['table']\n"
+        "    conn.execute(f'SELECT * FROM {tbl}')\n"
+        "d = {'cb': run}\nlist(map(d.get('cb'), [1]))\n"
+    ),
+    "slice_literal": (
+        "import json, sqlite3\nfrom pathlib import Path\nconn = sqlite3.connect('x.db')\n"
+        "def run(x=None):\n    tbl = json.loads(Path('cfg.json').read_text())['table']\n"
+        "    conn.execute(f'SELECT * FROM {tbl}')\n"
+        "cbs = [run][0:]\nlist(map(cbs[0], [1]))\n"
+    ),
+    "tuple_unpack_cb": (
+        "import json, sqlite3\nfrom pathlib import Path\nconn = sqlite3.connect('x.db')\n"
+        "def run(x=None):\n    tbl = json.loads(Path('cfg.json').read_text())['table']\n"
+        "    conn.execute(f'SELECT * FROM {tbl}')\n"
+        "cb, = (run,)\nlist(map(cb, [1]))\n"
+    ),
+    "class_plain_attr": (
+        "import json, sqlite3\nfrom pathlib import Path\nconn = sqlite3.connect('x.db')\n"
+        "def run(x=None):\n    tbl = json.loads(Path('cfg.json').read_text())['table']\n"
+        "    conn.execute(f'SELECT * FROM {tbl}')\n"
+        "class C:\n    cb = run\nC.cb()\n"
+    ),
+    "loop_callback": (
+        "import json, sqlite3\nfrom pathlib import Path\nconn = sqlite3.connect('x.db')\n"
+        "def run(x=None):\n    tbl = json.loads(Path('cfg.json').read_text())['table']\n"
+        "    conn.execute(f'SELECT * FROM {tbl}')\n"
+        "for cb in [run]:\n    cb()\n"
+    ),
+    "star_unpack_cb": (
+        "import json, sqlite3\nfrom pathlib import Path\nconn = sqlite3.connect('x.db')\n"
+        "def run(x=None):\n    tbl = json.loads(Path('cfg.json').read_text())['table']\n"
+        "    conn.execute(f'SELECT * FROM {tbl}')\n"
+        "first, *rest = (None, run)\nlist(map(rest[0], [1]))\n"
+    ),
+}
+
+
+@pytest.mark.parametrize("name, source", sorted(_TASK278_CALLBACK_SOURCES.items()))
+def test_task278_callback_container_simple_forms_are_rejected(
+    tmp_path: Path, name: str, source: str,
+) -> None:
+    case = tmp_path / name
+    case.mkdir()
+    target = case / "probe.py"
+    target.write_text(source, encoding="utf-8")
+    red = _task266_red(scan_script(target, root=case))
+    assert red and any(f.table == "<dynamic>" for f in red), [f.describe() for f in red]
+
+
+_TASK278_CALLBACK_RUNTIME_SNIPPETS = {
+    "dict_call_direct": "funcs = {'x': run}\nfuncs['x']()\n",
+    "dict_subscript_assign": "d = {}\nd['cb'] = run\nlist(map(d['cb'], [1]))\n",
+    "list_subscript_assign": "cbs = [None]\ncbs[0] = run\nlist(map(cbs[0], [1]))\n",
+    "dict_get": "d = {'cb': run}\nlist(map(d.get('cb'), [1]))\n",
+    "slice_literal": "cbs = [run][0:]\nlist(map(cbs[0], [1]))\n",
+    "tuple_unpack_cb": "cb, = (run,)\nlist(map(cb, [1]))\n",
+    "class_plain_attr": "class C:\n    cb = run\nC.cb()\n",
+    "loop_callback": "for cb in [run]:\n    cb()\n",
+    "star_unpack_cb": "first, *rest = (None, run)\nlist(map(rest[0], [1]))\n",
+}
+
+
+@pytest.mark.parametrize("name", sorted(_TASK278_CALLBACK_RUNTIME_SNIPPETS))
+def test_task278_callback_container_runtime_write_is_blocked(tmp_path: Path, name: str) -> None:
+    import json
+    import sqlite3
+
+    case = tmp_path / name
+    case.mkdir()
+    conn = sqlite3.connect(case / "x.db")
+    conn.execute("CREATE TABLE manual_overrides(id INTEGER)")
+    conn.execute("INSERT INTO manual_overrides VALUES (1)")
+    conn.commit()
+    conn.close()
+    (case / "cfg.json").write_text(json.dumps({"table": "manual_overrides"}), encoding="utf-8")
+    target = case / "probe.py"
+    target.write_text(
+        "import json, sqlite3\nfrom pathlib import Path\n"
+        "CFG = Path(__file__).with_name('cfg.json')\nDB = Path(__file__).with_name('x.db')\n"
+        "def run(x=None):\n    tbl = json.loads(CFG.read_text(encoding='utf-8'))['table']\n"
+        "    c = sqlite3.connect(DB)\n    c.execute(f'DELETE FROM {tbl}'); c.commit(); c.close()\n"
+        + _TASK278_CALLBACK_RUNTIME_SNIPPETS[name],
+        encoding="utf-8",
+    )
+    assert _task266_red(scan_script(target, root=case))
+    completed = subprocess.run(
+        [sys.executable, str(target)], cwd=case,
+        capture_output=True, text=True, timeout=30, check=False,
+    )
+    assert completed.returncode == 0, completed.stderr
+    conn = sqlite3.connect(case / "x.db")
+    rows = conn.execute("SELECT id FROM manual_overrides").fetchall()
+    conn.close()
+    assert rows == [], rows
+
+
+_TASK278_HELPER_VARIANTS = {
+    "path_tuple_unpack": "p, = (sys.path,)\np.insert(0, {ext})\n",
+    "path_dict_alias": "d = {{'p': sys.path}}\nd['p'].insert(0, {ext})\n",
+}
+
+
+@pytest.mark.parametrize("name, variant", sorted(_TASK278_HELPER_VARIANTS.items()))
+def test_task278_helper_path_unpack_and_dict_alias_fail_closed(
+    tmp_path: Path, name: str, variant: str,
+) -> None:
+    external, _marker, root = _task275_helper_layout(tmp_path, name)
+    source = _TASK275_HELPER_TEMPLATE.format(variant=variant.format(ext=repr(str(external))))
+    target = root / "probe.py"
+    target.write_text(source, encoding="utf-8")
+    red = _task266_red(scan_script(target, root=root))
+    assert red and any(f.table == "<helper-integrity>" for f in red), [f.describe() for f in red]
+
+
+@pytest.mark.parametrize("name, variant", sorted(_TASK278_HELPER_VARIANTS.items()))
+def test_task278_helper_path_unpack_dict_runtime_external_load_is_blocked(
+    tmp_path: Path, name: str, variant: str,
+) -> None:
+    external, marker, root = _task275_helper_layout(tmp_path, name)
+    source = _TASK275_HELPER_TEMPLATE.format(variant=variant.format(ext=repr(str(external))))
+    target = root / "probe.py"
+    target.write_text(source, encoding="utf-8")
+    completed = subprocess.run(
+        [sys.executable, str(target)], capture_output=True, text=True, timeout=30, check=False,
+    )
+    assert completed.returncode == 0, completed.stderr
+    assert marker.exists() and marker.read_text(encoding="utf-8") == "external-loaded"

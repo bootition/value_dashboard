@@ -712,11 +712,21 @@ def _tainted_sql_call_ids(tree: ast.Module) -> set[int]:
             if isinstance(item, ast.Nonlocal):
                 nonlocals_in_function.setdefault(id(function), set()).update(item.names)
     returns_tainted: set[int] = set()
+    lambdas = [node for node in ast.walk(tree) if isinstance(node, ast.Lambda)]
+    lambda_tainted: dict[int, set[str]] = {id(lam): set() for lam in lambdas}
 
-    def context_tainted(chain: list[ast.FunctionDef | ast.AsyncFunctionDef]) -> set[str]:
+    def context_tainted(
+        chain: list[ast.FunctionDef | ast.AsyncFunctionDef], node: ast.AST | None = None,
+    ) -> set[str]:
         result = set(module_tainted)
         for function in chain:
             result |= function_tainted[id(function)]
+        if node is not None:
+            line = getattr(node, "lineno", 0)
+            for lam in lambdas:
+                end_line = getattr(lam, "end_lineno", None) or lam.lineno
+                if lam.lineno <= line <= end_line:
+                    result |= lambda_tainted[id(lam)]
         return result
 
     def expr_tainted(node: ast.AST, tainted: set[str]) -> bool:
@@ -762,6 +772,26 @@ def _tainted_sql_call_ids(tree: ast.Module) -> set[int]:
                 ):
                     function_tainted[id(function)].add(parameter.arg)
                     changed = True
+        # task-278: lambda defaults use the same external-default rule as defs.
+        for lam in lambdas:
+            lam_args = lam.args
+            lam_defaults = list(lam_args.defaults)
+            lam_positional = list(lam_args.posonlyargs) + list(lam_args.args)
+            lam_context = context_tainted(enclosing_chain(lam), lam)
+            lam_pairs = zip(
+                lam_positional[-len(lam_defaults):] if lam_defaults else [], lam_defaults, strict=True,
+            )
+            for parameter, default in lam_pairs:
+                if expr_tainted(default, lam_context) and parameter.arg not in lambda_tainted[id(lam)]:
+                    lambda_tainted[id(lam)].add(parameter.arg)
+                    changed = True
+            for parameter, default in zip(lam_args.kwonlyargs, lam_args.kw_defaults, strict=True):
+                if (
+                    default is not None and expr_tainted(default, lam_context)
+                    and parameter.arg not in lambda_tainted[id(lam)]
+                ):
+                    lambda_tainted[id(lam)].add(parameter.arg)
+                    changed = True
         # return-value propagation: only direct external values (argv/env/input)
         # propagate out of a function; object constructors carrying env config
         # (e.g. duckdb.connect(config={"memory_limit": os.environ...})) are not
@@ -806,7 +836,7 @@ def _tainted_sql_call_ids(tree: ast.Module) -> set[int]:
             if value is None:
                 continue
             chain = enclosing_chain(node)
-            context = context_tainted(chain)
+            context = context_tainted(chain, node)
             if not expr_tainted(value, context):
                 continue
             owner = chain[-1] if chain else None
@@ -826,7 +856,7 @@ def _tainted_sql_call_ids(tree: ast.Module) -> set[int]:
             if not isinstance(node, (ast.With, ast.AsyncWith)):
                 continue
             chain = enclosing_chain(node)
-            context = context_tainted(chain)
+            context = context_tainted(chain, node)
             owner = chain[-1] if chain else None
             for item in node.items:
                 if item.optional_vars is None or not expr_tainted(item.context_expr, context):
@@ -841,11 +871,35 @@ def _tainted_sql_call_ids(tree: ast.Module) -> set[int]:
                         changed = add_names(item.optional_vars, function_tainted[id(outer)]) or changed
                 destination = module_tainted if owner is None else function_tainted[id(owner)]
                 changed = add_names(item.optional_vars, destination) or changed
+        # task-278: match statement captures inherit subject taint.
+        for node in ast.walk(tree):
+            if not isinstance(node, ast.Match):
+                continue
+            chain = enclosing_chain(node)
+            context = context_tainted(chain, node)
+            if not expr_tainted(node.subject, context):
+                continue
+            owner = chain[-1] if chain else None
+            for case in node.cases:
+                capture_names: list[str] = []
+                for pattern in ast.walk(case.pattern):
+                    if isinstance(pattern, (ast.MatchAs, ast.MatchStar)) and pattern.name:
+                        capture_names.append(pattern.name)
+                    elif isinstance(pattern, ast.MatchMapping) and pattern.rest:
+                        capture_names.append(pattern.rest)
+                for capture_name in capture_names:
+                    if owner is not None and capture_name in globals_in_function.get(id(owner), set()):
+                        destination = module_tainted
+                    else:
+                        destination = module_tainted if owner is None else function_tainted[id(owner)]
+                    if capture_name not in destination:
+                        destination.add(capture_name)
+                        changed = True
         for node in ast.walk(tree):
             if not isinstance(node, ast.Call):
                 continue
             chain = enclosing_chain(node)
-            context = context_tainted(chain)
+            context = context_tainted(chain, node)
             owner = chain[-1] if chain else None
             # container/attribute mutations
             if (
@@ -917,7 +971,7 @@ def _tainted_sql_call_ids(tree: ast.Module) -> set[int]:
     for node in ast.walk(tree):
         if not isinstance(node, ast.Call):
             continue
-        context = context_tainted(enclosing_chain(node))
+        context = context_tainted(enclosing_chain(node), node)
         if node.args:
             sql_argument = node.args[0]
         else:
@@ -2331,7 +2385,29 @@ def _sys_path_bases(tree: ast.Module, path: Path) -> tuple[list[Path], list[str]
     """Statically evaluate sys.path.insert/append/extend/slice/index targets (task-275)."""
     sys_aliases, path_names, _modules_names = _sys_import_aliases(tree)
     path_names = set(path_names)
-    # task-276: follow ordinary assignment aliases (p = sys.path, q = sp, ...).
+
+    def _is_path_expr(expr: ast.AST) -> bool:
+        if _is_sys_attr_expr(expr, "path", sys_aliases, path_names):
+            return True
+        if isinstance(expr, ast.Subscript):
+            return _is_path_expr(expr.value)
+        return False
+
+    def _path_contains(expr: ast.AST) -> bool:
+        if _is_path_expr(expr):
+            return True
+        if isinstance(expr, ast.Name):
+            return expr.id in path_names
+        if isinstance(expr, (ast.List, ast.Tuple, ast.Set)):
+            return any(_path_contains(element) for element in expr.elts)
+        if isinstance(expr, ast.Dict):
+            return any(value is not None and _path_contains(value) for value in expr.values)
+        if isinstance(expr, ast.Subscript):
+            return _path_contains(expr.value)
+        return False
+
+    # task-276/278: follow assignment aliases, tuple/list unpack, dict/list
+    # container membership and simple iteration aliases of sys.path.
     changed_alias = True
     while changed_alias:
         changed_alias = False
@@ -2342,13 +2418,52 @@ def _sys_path_bases(tree: ast.Module, path: Path) -> tuple[list[Path], list[str]
             elif isinstance(alias_node, ast.AnnAssign) and alias_node.value is not None:
                 alias_targets = [alias_node.target]
                 alias_value = alias_node.value
+            elif isinstance(alias_node, ast.For) and isinstance(alias_node.target, ast.Name):
+                if _path_contains(alias_node.iter) and alias_node.target.id not in path_names:
+                    path_names.add(alias_node.target.id)
+                    changed_alias = True
+                continue
             else:
                 continue
-            if not _is_sys_attr_expr(alias_value, "path", sys_aliases, path_names):
+            if not _path_contains(alias_value):
                 continue
             for alias_target in alias_targets:
-                if isinstance(alias_target, ast.Name) and alias_target.id not in path_names:
-                    path_names.add(alias_target.id)
+                if isinstance(alias_target, ast.Name):
+                    if alias_target.id not in path_names:
+                        path_names.add(alias_target.id)
+                        changed_alias = True
+                elif isinstance(alias_target, (ast.Tuple, ast.List)):
+                    values = (
+                        alias_value.elts
+                        if isinstance(alias_value, (ast.Tuple, ast.List))
+                        else None
+                    )
+                    if values is not None and len(values) == len(alias_target.elts):
+                        for tgt, val in zip(alias_target.elts, values, strict=True):
+                            if (
+                                isinstance(tgt, ast.Name)
+                                and _path_contains(val) and tgt.id not in path_names
+                            ):
+                                path_names.add(tgt.id)
+                                changed_alias = True
+                            elif (
+                                isinstance(tgt, ast.Starred)
+                                and isinstance(tgt.value, ast.Name)
+                                and _path_contains(val) and tgt.value.id not in path_names
+                            ):
+                                path_names.add(tgt.value.id)
+                                changed_alias = True
+                    else:
+                        for sub_target in ast.walk(alias_target):
+                            if isinstance(sub_target, ast.Name) and sub_target.id not in path_names:
+                                path_names.add(sub_target.id)
+                                changed_alias = True
+                elif (
+                    isinstance(alias_target, ast.Subscript)
+                    and isinstance(alias_target.value, ast.Name)
+                    and alias_target.value.id not in path_names
+                ):
+                    path_names.add(alias_target.value.id)
                     changed_alias = True
     bases: list[Path] = []
     problems: list[str] = []
@@ -2364,7 +2479,7 @@ def _sys_path_bases(tree: ast.Module, path: Path) -> tuple[list[Path], list[str]
         targets: list[ast.expr] = []
         if isinstance(node, ast.Call) and isinstance(node.func, ast.Attribute):
             func = node.func
-            if _is_sys_attr_expr(func.value, "path", sys_aliases, path_names):
+            if _is_path_expr(func.value):
                 if func.attr == "insert" and len(node.args) >= 2:
                     targets.append(node.args[1])
                 elif func.attr in {"append", "extend"} and node.args:
@@ -2374,27 +2489,19 @@ def _sys_path_bases(tree: ast.Module, path: Path) -> tuple[list[Path], list[str]
                     continue
         elif isinstance(node, ast.AugAssign):
             target = node.target
-            is_path_target = _is_sys_attr_expr(target, "path", sys_aliases, path_names) or (
-                isinstance(target, ast.Subscript)
-                and _is_sys_attr_expr(target.value, "path", sys_aliases, path_names)
-            )
-            if is_path_target:
+            if _is_path_expr(target):
                 targets.append(node.value)
         elif isinstance(node, ast.Assign):
             for target in node.targets:
                 if (
-                    isinstance(target, ast.Attribute)
-                    and _is_sys_attr_expr(target, "path", sys_aliases, path_names)
+                    isinstance(target, ast.Attribute) and _is_path_expr(target)
                 ) or (
-                    isinstance(target, ast.Subscript)
-                    and _is_sys_attr_expr(target.value, "path", sys_aliases, path_names)
+                    isinstance(target, ast.Subscript) and _is_path_expr(target.value)
                 ):
                     targets.append(node.value)
         elif isinstance(node, ast.Delete):
             for target in node.targets:
-                if isinstance(target, ast.Subscript) and _is_sys_attr_expr(
-                    target.value, "path", sys_aliases, path_names
-                ):
+                if isinstance(target, ast.Subscript) and _is_path_expr(target.value):
                     problems.append(f"del sys.path mutation at line {node.lineno}")
             continue
         if not targets:
@@ -14796,6 +14903,22 @@ def scan_script(path: Path, *, root: Path) -> list[DeleteFinding]:
                     if node_path is not None:
                         attr_values[node_path] = value
 
+        # task-278: simple class-level attribute aliases (class C: cb = run;
+        # C.cb()).  Only literal function references are mapped.
+        for cls in ast.walk(tree):
+            if not isinstance(cls, ast.ClassDef):
+                continue
+            for stmt in cls.body:
+                if isinstance(stmt, ast.Assign):
+                    for class_target in stmt.targets:
+                        if isinstance(class_target, ast.Name):
+                            attr_values[(cls.name, class_target.id)] = stmt.value
+                elif (
+                    isinstance(stmt, ast.AnnAssign) and stmt.value is not None
+                    and isinstance(stmt.target, ast.Name)
+                ):
+                    attr_values[(cls.name, stmt.target.id)] = stmt.value
+
         def _function_scope_nodes(fn: ast.AST):
             stack = list(ast.iter_child_nodes(fn))
             while stack:
@@ -14873,9 +14996,58 @@ def scan_script(path: Path, *, root: Path) -> list[DeleteFinding]:
                     return None
                 selected = _select_data(data, expr.slice)
                 if len(selected) == 1:
-                    return _literal_data(selected[0], seen, locals_map)
+                    selected_data = _literal_data(selected[0], seen, locals_map)
+                    if selected_data is not None:
+                        return selected_data
                 return ("seq", selected) if selected else None
             return None
+
+        # task-278: apply module-top subscript assignments, tuple/list unpack
+        # and simple for-loop iteration to the static callback environment.
+        def _const_index(node: ast.AST):
+            if isinstance(node, ast.Constant):
+                return node.value
+            return None
+
+        for node in module_nodes:
+            if isinstance(node, ast.Assign):
+                for target in node.targets:
+                    if isinstance(target, (ast.Tuple, ast.List)):
+                        data = _literal_data(node.value)
+                        if data is None or data[0] != "seq":
+                            continue
+                        elements = data[1]
+                        for index, target_item in enumerate(target.elts):
+                            if isinstance(target_item, ast.Name) and index < len(elements):
+                                alias_values[target_item.id] = elements[index]
+                            elif (
+                                isinstance(target_item, ast.Starred)
+                                and isinstance(target_item.value, ast.Name)
+                            ):
+                                rest = elements[index:]
+                                alias_values[target_item.value.id] = ast.List(
+                                    elts=list(rest), ctx=ast.Load()
+                                )
+                    elif isinstance(target, ast.Subscript) and isinstance(target.value, ast.Name):
+                        container_value = alias_values.get(target.value.id)
+                        key = _const_index(target.slice)
+                        if isinstance(container_value, ast.Dict) and key is not None:
+                            replaced = False
+                            for index, dict_key in enumerate(container_value.keys):
+                                if isinstance(dict_key, ast.Constant) and dict_key.value == key:
+                                    container_value.values[index] = node.value
+                                    replaced = True
+                                    break
+                            if not replaced:
+                                container_value.keys.append(ast.Constant(value=key))
+                                container_value.values.append(node.value)
+                        elif isinstance(container_value, (ast.List, ast.Tuple)) and isinstance(key, int):
+                            if -len(container_value.elts) <= key < len(container_value.elts):
+                                container_value.elts[key] = node.value
+            elif isinstance(node, ast.For) and isinstance(node.target, ast.Name):
+                data = _literal_data(node.iter)
+                if data is not None and data[0] == "seq" and data[1]:
+                    alias_values[node.target.id] = data[1][0]
 
         def _resolve_cb_ref(
             expr: ast.AST, seen: frozenset[str] = frozenset(),
@@ -14911,6 +15083,15 @@ def scan_script(path: Path, *, root: Path) -> list[DeleteFinding]:
             if isinstance(expr, ast.Call):
                 out = set()
                 func = expr.func
+                if (
+                    isinstance(func, ast.Attribute) and func.attr == "get"
+                    and expr.args
+                ):
+                    data = _literal_data(func.value, frozenset(), locals_map)
+                    if data is not None and data[0] == "dict":
+                        for value in _select_data(data, expr.args[0]):
+                            out |= _resolve_cb_ref(value, seen, locals_map)
+                        return out
                 if isinstance(func, ast.Name):
                     target = func.id
                     if target not in function_returns:
@@ -14939,10 +15120,7 @@ def scan_script(path: Path, *, root: Path) -> list[DeleteFinding]:
             for argument in [*call.args, *(keyword.value for keyword in call.keywords)]:
                 callback_refs |= _resolve_cb_ref(argument)
             func = call.func
-            if isinstance(func, ast.Name) or (
-                isinstance(func, ast.Attribute) and isinstance(func.value, ast.Name)
-            ):
-                callback_refs |= _resolve_cb_ref(func)
+            callback_refs |= _resolve_cb_ref(func)
             callee_name = callee.rsplit(".", 1)[-1]
             for default_expr in function_defaults.get(callee_name, []):
                 callback_refs |= _resolve_cb_ref(default_expr)
