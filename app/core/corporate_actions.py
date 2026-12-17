@@ -105,6 +105,9 @@ FLAG_ORDER = (
     "alpha_split_missing",
     "alpha_overlap_quarantine_placeholder",
     "alpha_reverse_split",
+    # placeholder 除权日修复 / alpha_only 现金升级（scripts/resolve_action_placeholder_dates.py）
+    "resolved_placeholder_from_alpha_dividend",
+    "resolved_alpha_only_cash_from_alpha_dividend",
 )
 #: 未在 FLAG_ORDER 内的 flag 仍会追加到末尾；此集合用于稳定排序。
 _FLAG_INDEX = {name: i for i, name in enumerate(FLAG_ORDER)}
