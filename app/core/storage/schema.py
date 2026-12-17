@@ -23,7 +23,7 @@ logger = logging.getLogger(__name__)
 
 # 当前 schema 版本（依据 S3 方案 C 快速启动依据）：
 # 任何迁移新增后必须递增对应常量，否则 skip_if_current 会错误跳过待应用迁移。
-DUCKDB_SCHEMA_VERSION = 50
+DUCKDB_SCHEMA_VERSION = 51
 SQLITE_SCHEMA_VERSION = 23
 
 # ─── v50：被判「没用」的二级索引全清单（唯一来源）─────────────────────────
@@ -1370,6 +1370,62 @@ CREATE TABLE IF NOT EXISTS financial_sector_items (
 -- scripts/cold_archive_split.py / scripts/cold_archive_switch.py；主库仅留同名视图。
 
 
+-- ─── 字段级财务版本仓（schema v51，2026-12-17，依据 reports/213 §3 / reports/211 §3.2）───
+-- 现有三张表（balance_sheet / income_statement / cash_flow）继续作为「最新值投影」保留；
+-- 本表只 append、不删旧版本。**主键是业务内容指纹 version_key，不是 (stock_code, report_date)**：
+-- 同一股票/报告期/字段可以有多份公告版本（原公告 + 更正），不同字段各自独立成版本。
+-- available_at = 市场可见时间（北京时间 naive TIMESTAMP）；ingested_at = 系统首次导入时间（仅审计）。
+-- 公告只知日期时，可见时间保守取「公告日后的下一个交易日 00:00」，available_precision 标
+-- 'date_only_conservative'；不假设公告日当天可用。读法见 app/core/financial_versions/。
+-- v50 起 DuckDB 不再建二级索引（D2 / 静态守卫）：这里只靠 PRIMARY KEY，不新增索引。
+CREATE TABLE IF NOT EXISTS financial_statement_version (
+    version_key           VARCHAR PRIMARY KEY,  -- 业务内容指纹（幂等键），同公告同字段同值 = 同一个 key
+    stock_code            VARCHAR NOT NULL,     -- 6 位代码，与现有三表 PK 的 stock_code 对齐
+    source_symbol         VARCHAR,              -- 源原始标识（如 '002714.SZ'），便于回溯
+    statement             VARCHAR NOT NULL,     -- income_statement / balance_sheet / cash_flow
+    report_date           DATE NOT NULL,
+    statement_scope       VARCHAR NOT NULL DEFAULT 'consolidated',
+    field_name            VARCHAR NOT NULL,     -- 项目/字段，如 'interest_expense'
+    period_start          DATE,                 -- 累计期起（如 2026-01-01）
+    period_end            DATE,                 -- 累计期止（如 2026-09-30）
+    value                 DOUBLE,               -- 允许 NULL：明确的置空也是一条版本
+    unit                  VARCHAR,              -- 如 'CNY'
+    announcement_id       VARCHAR,              -- 公告编号；原公告与更正公告各一个
+    announcement_date     DATE,                 -- 公告日期（只有日期，没有时分秒）
+    available_at          TIMESTAMP NOT NULL,   -- 市场可见时间（北京时间）；绝不等于抓取时间
+    available_precision   VARCHAR NOT NULL,     -- 'datetime' | 'date_only_conservative'
+    ingested_at           TIMESTAMP NOT NULL,   -- 本系统首次导入时间（仅审计，不参与 PIT）
+    source                VARCHAR NOT NULL,
+    source_version_order  INTEGER NOT NULL DEFAULT 0, -- 同 available_at 时的源定义版本次序
+    revision_kind         VARCHAR NOT NULL DEFAULT 'original', -- original/correction/restatement/supplement/unknown
+    previous_version_key  VARCHAR,              -- 同字段上一版本（按 PIT 次序；无则为 NULL）
+    raw_evidence_hash     VARCHAR,              -- 原始证据哈希（可选）
+    raw_evidence_ref      VARCHAR,              -- 原始证据位置/URL（可选）
+    normalization_rule    VARCHAR,              -- 单位/口径归一规则（可选）
+    pit_certified         BOOLEAN NOT NULL DEFAULT FALSE -- 只有通过认证门禁的版本才可被要求过滤
+);
+
+-- 公告更正事件：一条「某公告把某股票某期某字段从旧版本改成新版本」的审计记录。
+-- 只在 revision_kind 属于 correction/restatement/supplement 且版本是**新插入**时写入（幂等）。
+CREATE TABLE IF NOT EXISTS financial_revision_event (
+    event_key             VARCHAR PRIMARY KEY,  -- 事件内容指纹（公告 + 字段 + 新版本）
+    stock_code            VARCHAR NOT NULL,
+    statement             VARCHAR NOT NULL,
+    report_date           DATE NOT NULL,
+    statement_scope       VARCHAR NOT NULL DEFAULT 'consolidated',
+    field_name            VARCHAR NOT NULL,
+    announcement_id       VARCHAR NOT NULL,
+    announcement_date     DATE,
+    available_at          TIMESTAMP NOT NULL,
+    previous_version_key  VARCHAR,
+    new_version_key       VARCHAR NOT NULL,
+    revision_kind         VARCHAR NOT NULL,
+    reason                VARCHAR,
+    evidence_ref          VARCHAR,
+    recorded_at           TIMESTAMP NOT NULL
+);
+
+
 """
 
 # ─── SQLite Schema (操作库) ───────────────────────────────────────────
@@ -2583,7 +2639,8 @@ def init_duckdb_schema(store: DuckDBStore) -> None:
     # CREATE INDEX 落在同一事务里触发的；这里只 DROP，且一条一个事务（见函数 docstring）。
     # 放在事务外的第二个理由：索引清理失败不能回滚/阻塞主 schema 迁移。
     result = drop_useless_secondary_indexes(store)
-    _record_v50_drop_migration(store, result)
+    v50_recorded = _record_v50_drop_migration(store, result)
+    _record_financial_versions_migration(store, v50_recorded=v50_recorded)
     logger.info("DuckDB schema 初始化完成")
 
 
@@ -2606,7 +2663,8 @@ def _record_v50_drop_migration(store: DuckDBStore, result: dict[str, Any]) -> bo
     所以这里把记账变成**清理完成的证书**：
     * `result["complete"]` 为真（目录读得到 + 无 failed + 无 remaining）→ 写 50；
     * 否则**不写**，并且把已存在的 50 行**删掉**（防"早先写过 50、后来索引又回来了"
-      把自己锁死），使 `MAX(version)` 停在 49 → 下次启动必跑完整 init → 自动重试。
+      把自己锁死）；依赖该清理证书的 51 记账也一并撤销，使 `MAX(version)` 停在 49 →
+      下次启动必跑完整 init → 自动重试。
 
     其它迁移步（v12–v49）不受影响：它们都在自己的事务里，失败即回滚即不记账，
     语义本来就是"没成功就没有记录"，这里只是把 v50 这种**容错型**步骤对齐到同一条契约。
@@ -2617,6 +2675,9 @@ def _record_v50_drop_migration(store: DuckDBStore, result: dict[str, Any]) -> bo
     with store.transaction() as connection:
         if not healthy:
             connection.execute("DELETE FROM schema_migrations WHERE version = 50")
+            # v51（财务版本仓）依赖 v50 的清理证书：50 被撤销时 51 也必须撤销，
+            # 否则 MAX(version) 会停在 51 把 v50 的「失败即重试」锁死。
+            connection.execute("DELETE FROM schema_migrations WHERE version = 51")
         else:
             connection.execute(
                 """
@@ -2635,6 +2696,57 @@ def _record_v50_drop_migration(store: DuckDBStore, result: dict[str, Any]) -> bo
         len(result.get("remaining") or []),
     )
     return False
+
+
+#: v51 记账行的描述（唯一来源；测试按它核对「谁写的 51」）。
+V51_FINANCIAL_VERSIONS_DESCRIPTION = (
+    "字段级财务版本仓: financial_statement_version / financial_revision_event"
+    "(保留三张最新值投影表; available_at 与 ingested_at 分离)"
+)
+
+
+def _record_financial_versions_migration(
+    store: DuckDBStore, *, v50_recorded: bool
+) -> bool:
+    """v51 条件记账：**只有 v50 已记账（索引清理完成）才写 51**。
+
+    v51 的两张表在 ``DUCKDB_SCHEMA_V1`` 里用 ``CREATE TABLE IF NOT EXISTS`` 幂等建出，
+    所以即使这里不记账，表也在；但 `MAX(version)` 不能提前变成 51 —— 否则当 v50 的
+    索引清理失败、50 被 `_record_v50_drop_migration` 删掉时，`MAX(version)` 仍会
+    停在 51，`init_all_schema(skip_if_current=True)` 会认为已到最新而跳过重试，
+    把 v50 的「未清干净必重试」保证破坏掉。
+
+    因此：
+    * ``v50_recorded`` 为真且 50 行确实存在 → 写 51（ON CONFLICT DO NOTHING）；
+    * 否则删除 51 行（若存在），让 ``MAX(version) < 51``，下次启动重跑完整 init。
+
+    Returns: 是否写成了 v51 记账。
+    """
+    if not v50_recorded:
+        with store.transaction() as connection:
+            connection.execute("DELETE FROM schema_migrations WHERE version = 51")
+        logger.warning(
+            "v51: v50 索引清理未完成 → **不写 v51 记账**，MAX(version) 保持 < 51，"
+            "下次启动会重跑完整 init 并重试"
+        )
+        return False
+    with store.transaction() as connection:
+        record = connection.execute(
+            "SELECT 1 FROM schema_migrations WHERE version = 50"
+        ).fetchone()
+        if record is None:
+            connection.execute("DELETE FROM schema_migrations WHERE version = 51")
+            logger.warning("v51: v50 记账不存在 → 不写 v51 记账，下次启动重试")
+            return False
+        connection.execute(
+            """
+            INSERT INTO schema_migrations (version, description)
+            VALUES (51, ?)
+            ON CONFLICT (version) DO NOTHING
+            """,
+            [V51_FINANCIAL_VERSIONS_DESCRIPTION],
+        )
+    return True
 
 
 def init_sqlite_schema(store: SQLiteStore) -> None:
@@ -3338,7 +3450,12 @@ def _schemas_at_current_version(
     duckdb_store: DuckDBStore, sqlite_store: SQLiteStore,
 ) -> bool:
     """Cheap version probe for the fast-start path; any failure falls back
-    to the full idempotent init."""
+    to the full idempotent init.
+
+    DuckDB 侧要求 ``MAX(version) == DUCKDB_SCHEMA_VERSION`` **且 v50 清理证书存在**：
+    v50 是条件记账，缺 50 时即使 51 已在也必须回落到完整 init 重新清理/补齐，
+    否则 ``test_schema_secondary_index_removal.py`` 的「失败即重试」会被快速启动锁死。
+    """
     try:
         rows = sqlite_store.query("SELECT MAX(version) AS v FROM schema_migrations")
         sqlite_version = rows[0].get("v") if rows else None
@@ -3346,6 +3463,14 @@ def _schemas_at_current_version(
             return False
         rows = duckdb_store.read_query("SELECT MAX(version) AS v FROM schema_migrations")
         duckdb_version = rows[0].get("v") if rows else None
-        return duckdb_version == DUCKDB_SCHEMA_VERSION
+        if duckdb_version != DUCKDB_SCHEMA_VERSION:
+            return False
+        # v50 是「二级索引已清干净」的条件记账（见 _record_v50_drop_migration）：
+        # 缺 50 即使 MAX 已是 51（如从 v49 备份恢复/只删了 50），也必须回落到完整
+        # init 重新清理并补齐 50，不能因为 MAX == DUCKDB_SCHEMA_VERSION 就跳过。
+        conditional = duckdb_store.read_query(
+            "SELECT 1 FROM schema_migrations WHERE version = 50"
+        )
+        return bool(conditional)
     except Exception:
         return False
