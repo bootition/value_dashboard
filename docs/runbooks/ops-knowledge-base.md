@@ -3,7 +3,7 @@ title: 运行期硬约束知识库（Ops Knowledge Base）
 status: approved
 category: runbooks
 created: 2026-09-01
-last-reviewed: 2026-12-16
+last-reviewed: 2026-12-17
 supersedes: null
 ---
 
@@ -982,3 +982,12 @@ supersedes: null
 | D-TS-PIT | **Tushare三表的report_type含调整前源保留，但公开页不证明全历史覆盖。** income/balancesheet需结合 `end_date/report_type/comp_type/ann_date/f_ann_date` 与原始hash验收，不按 `update_flag` 排版本；fina_indicator 缺 f_ann_date/report_type，不能照搬三表规则。若正规账号样本拿不到调整前数字，则降级为另行补证，不全量采购 | [income](https://tushare.pro/document/2?doc_id=33)、[balancesheet](https://tushare.pro/document/2?doc_id=36)、[fina_indicator](https://tushare.pro/document/2?doc_id=79) |
 | D-TS-MARKET | **停复牌、涨跌停、行业成员、指数价格必须分域。** `suspend_d` 有连续停复牌日期/部分时段，`stk_limit` 才接近逐日上下限；`limit_list_d`是有不含ST统计的事件表；`index_member_all`有纳入剔除日期但不当然等于公告可知时间；`index_weight`是月末而非每日。基本面、价格、交易限制、分类与总回报都需各自证据 | [suspend_d](https://tushare.pro/document/2?doc_id=214)、[stk_limit](https://tushare.pro/document/2?doc_id=183)、[index_member_all](https://tushare.pro/document/2?doc_id=335)、[index_weight](https://tushare.pro/document/2?doc_id=96) |
 | D-TS-CALENDAR | **预计披露日绝不可当公开日。** `disclosure_date` 分列 `pre_date/actual_date/modify_date/ann_date`；入库需保存各自语义和证据，预测和修正字段不与三表f_ann_date混用。BaoStock本轮没有足够官方正文证明历史财务版本、outDate/tradeStatus细节，不能凭记忆标成已验证 | [财报披露日](https://tushare.pro/document/2?doc_id=162)、[BaoStock PyPI](https://pypi.org/project/baostock/)；`reports/212` §14 |
+
+## 66. 2026-12-17 免费真实取数与字段级更正实证（`reports/213`）
+
+| # | 硬约束/事实 | 依据 |
+|---|---|---|
+| D-ALPHA-LIVE | **AlphaPilot已用已有登录账户的免费查询证明了一份真实更正版本对。** 本例通过其内建AI读取cn financials，按股票/报告期输出`symbol/item/start/end/value/announcement/announced`；源回答表明实际调用年份财务原文表，不是网页DEMO。当前只证明这笔取数，不代表全历史均完备、匿名公开接口已上线或所有用途的导出许可已确认 | `docs/evidence/evidence-alpha-live-correction-2026-12-17.json#alpha_real_correction_versions`；[Alpha数据页](https://alphapilot.tech/zh-CN/data) |
+| D-FIELD-VERSION | **财务事实必须至少按“股票+报告期+字段+公告”留版本，旧值不可在维修时抹掉。** 本期 Alpha 的原公告与后续更正实际不同，本库相同字段仍为原值且公告日期为空；其他科目仍为原公告值，不能用整期覆盖把全部科目伪作新公告发布 | 同一证据 `#local_before_vs_corrected`；`reports/213` §2–3 |
+| D-UPDATE-FIX | **追查更新问题时必须沿“公告→源返回→字段→版本→投影”查，不可仅怪表名。** 该次更正对应的source_audit只看到原值匹配批次，没有新值批次；下一步要核实实际源返回与映射，而不能把公告登记存在当作财务修正已生效 | 同一证据 `#local_audit_before_corrected`；`reports/213` §2C、§3.3 |
+| D-CLEANING-ORDER | **清洗不是看见不完美的数据就删。** 保留原公告和更正规值，将现有视图作为按字段得到的最新投影，以隔离导入/幂等/时点回归为顺序；历史证券、无效复权记录和原始公告不可因“整理数据库”直接删除。先证源并提供正确映射，再改正式表 | `reports/213` §3–4；`reports/211`、`reports/212`（P0基础与版本约束） |

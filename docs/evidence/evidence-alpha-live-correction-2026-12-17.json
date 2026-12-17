@@ -1,0 +1,83 @@
+{
+  "generated_at": "2026-12-17T18:50:40.891833+08:00",
+  "generator": ".planning/2026-12-17-free-data-verification/build_actual_sample_evidence.py",
+  "scope": "AlphaPilot authorized free built-in AI query, explicit two-row extraction, and production DB read-only comparisons; no production writes and no settlement/stock recommendation.",
+  "facts": {
+    "alpha_real_correction_versions": {
+      "value": [
+        {
+          "symbol": "002714.SZ",
+          "item": "interest_expense",
+          "start": "2026-01-01",
+          "end": "2026-09-30",
+          "value": "1686745877.51",
+          "announcement": "1225639870",
+          "announced": "2026-10-30",
+          "_source_url": "https://alphapilot.tech/zh-CN/agent-setup",
+          "_source_frame_url": "https://alphapilot.tech/zh-CN/agent-setup",
+          "_source_row": "2"
+        },
+        {
+          "symbol": "002714.SZ",
+          "item": "interest_expense",
+          "start": "2026-01-01",
+          "end": "2026-09-30",
+          "value": "1547080825.99",
+          "announcement": "1225706704",
+          "announced": "2026-12-04",
+          "_source_url": "https://alphapilot.tech/zh-CN/agent-setup",
+          "_source_frame_url": "https://alphapilot.tech/zh-CN/agent-setup",
+          "_source_row": "3"
+        }
+      ],
+      "unit": "two_explicitly_extracted_rows",
+      "source_url": "https://alphapilot.tech/zh-CN/data",
+      "query": "User-authorized AlphaPilot built-in AI with read-only filters: symbol=002714.SZ,end=2026-09-30,<=50 rows. Visible tool progress names apilot.datafeed.tables.load_table(cn,financials,...years=[2026]); table extracted with bsk extract table.",
+      "verification_level": "real_vendor_query_and_two_version_metadata, not a complete-history attestation"
+    },
+    "local_before_vs_corrected": {
+      "value": {
+        "local_interest_expense": "1686745877.51",
+        "alpha_original_interest_expense": "1686745877.51",
+        "alpha_corrected_interest_expense": "1547080825.99",
+        "local_matches_alpha_original": true,
+        "local_equals_corrected": false,
+        "old_minus_corrected_yuan": "139665051.52",
+        "local_announce_date": null,
+        "meaning": "The existing row still carries the original value and has no actual announcement date for this period. Do not overwrite it; preserve both a latest view and historical versions."
+      },
+      "source_url": "local read-only income_statement joined financial_report_dates, plus two AlphaPilot rows",
+      "query": "SELECT i.stock_code,i.report_date,i.interest_expense,i.financial_expenses, i.operating_profit,i.revenue,i.parent_net_profit, f.announce_date,f.source AS disclosure_source FROM income_statement AS i LEFT JOIN financial_report_dates AS f ON f.stock_code=i.stock_code AND f.report_date=i.report_date WHERE i.stock_code=? AND i.report_date=CAST(? AS DATE) LIMIT 2"
+    },
+    "local_audit_before_corrected": {
+      "value": {
+        "matching_audit_batches": 1,
+        "records": [
+          {
+            "value": 1686745877.51,
+            "fetch_time": "2026-10-30 09:59:23.739263",
+            "source": "sina",
+            "adapter_version": "sina-getFinanceReport2022-1",
+            "raw_response_hash": "78ac64ff94a9fbf329ea2c666305f62b935d6d89885dc1225d34992a12937c2d",
+            "fetch_batch_id": "400eb4ea-dbac-4217-8a5f-8db0267ef751"
+          }
+        ],
+        "scope": "source_audit_all joined fetch_batch by software-declared batch/raw hash/source; exact stock, interest field, report period only"
+      },
+      "query": "SELECT a.value,a.fetch_time,a.source,b.adapter_version,a.raw_response_hash,a.fetch_batch_id FROM source_audit_all AS a JOIN fetch_batch AS b ON a.fetch_batch_id=b.batch_id AND a.raw_response_hash=b.raw_response_hash AND a.source=b.source WHERE a.stock_code=? AND b.data_type='income_statement' AND a.field_name='interest_expense' AND a.report_date=CAST(? AS DATE) ORDER BY a.fetch_time DESC LIMIT 5",
+      "interpretation": "The matching source audit record is the original value. It gives no second corrected-value batch, so this is an ingestion/update gap, not a reason to discard the original observation."
+    },
+    "verification_boundary": {
+      "value": {
+        "real_correction_version_pair_proved": true,
+        "all_market_history_proved": false,
+        "field_mapping_fully_certified": false,
+        "existing_db_modified": false,
+        "paid_upgrade_or_recharge_used": false,
+        "full_dataset_download_performed": false,
+        "required_next_step": "Small append-only import in an isolated database, with source evidence, unit mapping, announcement-time handling and regression checks; do not revise production rows before proving that import."
+      },
+      "query": "Classification derived from actual vendor rows and read-only database comparisons; no claim of vendor coverage beyond this one case."
+    }
+  }
+}
