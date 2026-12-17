@@ -666,9 +666,15 @@ def _tainted_sql_call_ids(tree: ast.Module) -> set[int]:
                 base = item.value
                 if isinstance(base, ast.Name) and imported_modules.get(base.id) == "os":
                     return True
+            if isinstance(item, ast.Attribute) and item.attr == "input":
+                base = item.value
+                if isinstance(base, ast.Name) and imported_modules.get(base.id) == "builtins":
+                    return True
             if isinstance(item, ast.Name) and item.id in imported_names:
                 module, name = imported_names[item.id]
                 if (module == "sys" and name == "argv") or (module == "os" and name == "environ"):
+                    return True
+                if module == "builtins" and name == "input":
                     return True
             if isinstance(item, ast.Call):
                 func = item.func
@@ -678,8 +684,21 @@ def _tainted_sql_call_ids(tree: ast.Module) -> set[int]:
                     module, name = imported_names[func.id]
                     if module == "os" and name == "getenv":
                         return True
+                    if module == "builtins" and name == "input":
+                        return True
                 if isinstance(func, ast.Attribute) and func.attr == "getenv":
                     return True
+                if isinstance(func, ast.Name) and func.id == "getattr" and len(item.args) >= 2:
+                    base = item.args[0]
+                    attr = item.args[1]
+                    if isinstance(base, ast.Name) and isinstance(attr, ast.Constant):
+                        module = imported_modules.get(base.id)
+                        if (
+                            (module == "sys" and attr.value == "argv")
+                            or (module == "os" and attr.value == "environ")
+                            or (module == "builtins" and attr.value == "input")
+                        ):
+                            return True
         return False
 
     module_tainted: set[str] = set()
@@ -2289,6 +2308,26 @@ def _is_sys_attr_expr(expr: ast.expr, attr: str, sys_aliases: set[str], local_na
 def _sys_path_bases(tree: ast.Module, path: Path) -> tuple[list[Path], list[str]]:
     """Statically evaluate sys.path.insert/append/extend/slice/index targets (task-275)."""
     sys_aliases, path_names, _modules_names = _sys_import_aliases(tree)
+    path_names = set(path_names)
+    # task-276: follow ordinary assignment aliases (p = sys.path, q = sp, ...).
+    changed_alias = True
+    while changed_alias:
+        changed_alias = False
+        for alias_node in ast.walk(tree):
+            if isinstance(alias_node, ast.Assign):
+                alias_targets = list(alias_node.targets)
+                alias_value = alias_node.value
+            elif isinstance(alias_node, ast.AnnAssign) and alias_node.value is not None:
+                alias_targets = [alias_node.target]
+                alias_value = alias_node.value
+            else:
+                continue
+            if not _is_sys_attr_expr(alias_value, "path", sys_aliases, path_names):
+                continue
+            for alias_target in alias_targets:
+                if isinstance(alias_target, ast.Name) and alias_target.id not in path_names:
+                    path_names.add(alias_target.id)
+                    changed_alias = True
     bases: list[Path] = []
     problems: list[str] = []
     for_bindings: dict[str, list[ast.expr]] = {}
@@ -2321,11 +2360,21 @@ def _sys_path_bases(tree: ast.Module, path: Path) -> tuple[list[Path], list[str]
                 targets.append(node.value)
         elif isinstance(node, ast.Assign):
             for target in node.targets:
-                if _is_sys_attr_expr(target, "path", sys_aliases, path_names) or (
+                if (
+                    isinstance(target, ast.Attribute)
+                    and _is_sys_attr_expr(target, "path", sys_aliases, path_names)
+                ) or (
                     isinstance(target, ast.Subscript)
                     and _is_sys_attr_expr(target.value, "path", sys_aliases, path_names)
                 ):
                     targets.append(node.value)
+        elif isinstance(node, ast.Delete):
+            for target in node.targets:
+                if isinstance(target, ast.Subscript) and _is_sys_attr_expr(
+                    target.value, "path", sys_aliases, path_names
+                ):
+                    problems.append(f"del sys.path mutation at line {node.lineno}")
+            continue
         if not targets:
             continue
         for target in targets:
@@ -2355,8 +2404,27 @@ def _sys_path_bases(tree: ast.Module, path: Path) -> tuple[list[Path], list[str]
 
 
 def _unsafe_dynamic_helper_import(tree: ast.Module) -> str:
-    """task-274/275: helper-importing scripts may not manipulate import machinery."""
+    """task-274/275/276: helper-importing scripts may not manipulate import machinery."""
     sys_aliases, _path_names, modules_names = _sys_import_aliases(tree)
+    builtins_aliases = {"builtins", "__builtins__"}
+    builtins_import_names: set[str] = set()
+    runpy_imported = False
+    for scan_node in ast.walk(tree):
+        if isinstance(scan_node, ast.Import):
+            for item in scan_node.names:
+                if item.name == "builtins":
+                    builtins_aliases.add(item.asname or item.name)
+                if item.name == "runpy" or item.name.startswith("runpy."):
+                    runpy_imported = True
+        elif isinstance(scan_node, ast.ImportFrom):
+            if scan_node.module == "builtins":
+                for item in scan_node.names:
+                    if item.name == "__import__":
+                        builtins_import_names.add(item.asname or item.name)
+            if scan_node.module == "runpy" or (scan_node.module or "").startswith("runpy."):
+                runpy_imported = True
+    if runpy_imported:
+        return "runpy dynamic import at line 0"
     for node in ast.walk(tree):
         if isinstance(node, ast.Attribute) and node.attr == "modules":
             value = node.value
@@ -2364,6 +2432,16 @@ def _unsafe_dynamic_helper_import(tree: ast.Module) -> str:
                 return f"sys.modules reference at line {getattr(node, 'lineno', 0)}"
         if isinstance(node, ast.Name) and node.id in modules_names:
             return f"sys.modules reference at line {getattr(node, 'lineno', 0)}"
+        if isinstance(node, ast.Attribute) and node.attr == "__import__":
+            value = node.value
+            if isinstance(value, ast.Name) and value.id in builtins_aliases:
+                return f"builtins.__import__ reference at line {getattr(node, 'lineno', 0)}"
+        if isinstance(node, ast.Attribute) and node.attr == "__dict__":
+            value = node.value
+            if isinstance(value, ast.Name) and value.id in sys_aliases:
+                return f"sys.__dict__ reference at line {getattr(node, 'lineno', 0)}"
+        if isinstance(node, ast.Name) and node.id in builtins_import_names:
+            return f"builtins.__import__ name {node.id!r} at line {getattr(node, 'lineno', 0)}"
         if isinstance(node, ast.Import):
             for item in node.names:
                 if item.name == "importlib" or item.name.startswith("importlib."):
@@ -2379,22 +2457,29 @@ def _unsafe_dynamic_helper_import(tree: ast.Module) -> str:
                 return f"__import__ call at line {node.lineno}"
             if isinstance(func, ast.Name) and func.id in {"exec", "eval"}:
                 return f"dynamic {func.id} call at line {node.lineno}"
+            if (
+                isinstance(func, ast.Name) and func.id == "vars" and node.args
+                and isinstance(node.args[0], ast.Name) and node.args[0].id in sys_aliases
+            ):
+                return f"vars(sys) reference at line {node.lineno}"
             if isinstance(func, ast.Name) and func.id == "getattr" and len(node.args) >= 2:
                 base = node.args[0]
                 attr = node.args[1]
-                if (
-                    isinstance(base, ast.Name) and base.id in sys_aliases
-                    and isinstance(attr, ast.Constant) and attr.value in {"path", "modules"}
-                ):
-                    return f"getattr(sys, {attr.value!r}) at line {node.lineno}"
+                if isinstance(base, ast.Name) and isinstance(attr, ast.Constant):
+                    if base.id in sys_aliases and attr.value in {"path", "modules", "__dict__"}:
+                        return f"getattr(sys, {attr.value!r}) at line {node.lineno}"
+                    if base.id in builtins_aliases and attr.value == "__import__":
+                        return f"getattr(builtins, '__import__') at line {node.lineno}"
             if isinstance(func, ast.Name) and func.id in {
                 "import_module", "spec_from_file_location", "module_from_spec",
                 "exec_module", "load_module", "find_spec", "SourceFileLoader",
+                "run_path", "run_module",
             }:
                 return f"dynamic import call {func.id} at line {node.lineno}"
             if isinstance(func, ast.Attribute) and func.attr in {
                 "import_module", "spec_from_file_location", "module_from_spec",
                 "exec_module", "load_module", "find_spec", "SourceFileLoader",
+                "run_path", "run_module",
             }:
                 return f"dynamic import call {func.attr} at line {node.lineno}"
     return ""
@@ -14627,32 +14712,118 @@ def scan_script(path: Path, *, root: Path) -> list[DeleteFinding]:
                 if callees & reachable and caller not in reachable:
                     reachable.add(caller)
                     changed_graph = True
+        module_top_flagged: set[int] = set()
         for call, caller, callee in visitor.all_calls:
             if caller != "<module>":
                 continue
             if callee.rsplit(".", 1)[-1] in reachable:
                 direct.append((call, None, "?", False, "execute", "<dynamic>", "", ""))
-        # task-275: module-top callback registration (map/filter/Thread(target=...)
-        # /atexit.register) invokes a function reference at import time.  Treat
-        # the callback as a module-top call edge so a dynamic-SQL function is
-        # reported even though it never appears as Call.func.
-        callback_apis = {
-            "map", "filter", "reduce", "Thread", "Timer", "register", "partial",
-            "apply_async", "submit", "ensure_future", "create_task", "call_soon",
-            "call_later", "add_done_callback", "set_result", "run_in_executor",
-        }
-        for call, caller, callee in visitor.all_calls:
-            if caller != "<module>" or callee.rsplit(".", 1)[-1] not in callback_apis:
+                module_top_flagged.add(id(call))
+
+        # task-276: module-top (non-if __name__) callback family, without an
+        # API allowlist.  Any function reference passed as an argument/keyword/
+        # receiver to a module-top call is treated as reachable.  Resolve local
+        # assignment aliases, literal containers (cbs[0]), object attributes
+        # (h.cb) and lambda/partial bodies by AST recursion.
+        def _is_main_guard_if(node: ast.AST) -> bool:
+            return isinstance(node, ast.If) and any(
+                isinstance(item, ast.Constant) and item.value == "__main__" for item in ast.walk(node.test)
+            )
+
+        module_nodes: list[ast.AST] = []
+
+        def _collect_module_nodes(node: ast.AST) -> None:
+            for child in ast.iter_child_nodes(node):
+                if isinstance(child, (ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef)):
+                    continue
+                if _is_main_guard_if(child):
+                    continue
+                module_nodes.append(child)
+                _collect_module_nodes(child)
+
+        _collect_module_nodes(tree)
+        alias_values: dict[str, ast.expr] = {}
+        container_values: dict[str, ast.expr] = {}
+        attr_values: dict[tuple[str, str], ast.expr] = {}
+        for node in module_nodes:
+            if isinstance(node, ast.Assign):
+                targets = list(node.targets)
+                value = node.value
+            elif isinstance(node, ast.AnnAssign) and node.value is not None:
+                targets = [node.target]
+                value = node.value
+            else:
+                continue
+            for target in targets:
+                if isinstance(target, ast.Name):
+                    alias_values[target.id] = value
+                    if isinstance(value, (ast.List, ast.Tuple, ast.Set)):
+                        container_values[target.id] = value
+                elif isinstance(target, ast.Attribute) and isinstance(target.value, ast.Name):
+                    attr_values[(target.value.id, target.attr)] = value
+
+        def _resolve_cb_ref(expr: ast.AST, seen: frozenset[str] = frozenset()) -> set[str]:
+            if isinstance(expr, ast.Name):
+                out: set[str] = set()
+                if expr.id in reachable:
+                    out.add(expr.id)
+                value = alias_values.get(expr.id)
+                if (
+                    value is not None and expr.id not in seen
+                    and not isinstance(value, (ast.List, ast.Tuple, ast.Set))
+                ):
+                    out |= _resolve_cb_ref(value, seen | {expr.id})
+                return out
+            if isinstance(expr, ast.Attribute):
+                out = set()
+                if expr.attr in reachable:
+                    out.add(expr.attr)
+                if isinstance(expr.value, ast.Name):
+                    key = (expr.value.id, expr.attr)
+                    if key in attr_values and key not in seen:
+                        out |= _resolve_cb_ref(attr_values[key], seen | {key})
+                return out
+            if isinstance(expr, ast.Subscript):
+                out = set()
+                base = expr.value
+                container = None
+                if isinstance(base, ast.Name):
+                    container = container_values.get(base.id)
+                    if container is None and isinstance(alias_values.get(base.id), (ast.List, ast.Tuple, ast.Set)):
+                        container = alias_values[base.id]
+                if isinstance(container, (ast.List, ast.Tuple, ast.Set)):
+                    if isinstance(expr.slice, ast.Constant) and isinstance(expr.slice.value, int):
+                        index = expr.slice.value
+                        if -len(container.elts) <= index < len(container.elts):
+                            out |= _resolve_cb_ref(container.elts[index], seen)
+                    else:
+                        for element in container.elts:
+                            out |= _resolve_cb_ref(element, seen)
+                return out
+            if isinstance(expr, ast.Call):
+                # Nested calls are themselves module-top Call nodes in
+                # visitor.all_calls and are scanned separately; do not double
+                # report their arguments from the enclosing call.
+                return set()
+            out = set()
+            for child in ast.iter_child_nodes(expr):
+                out |= _resolve_cb_ref(child, seen)
+            return out
+
+        for call, caller, _callee in visitor.all_calls:
+            if caller != "<module>" or id(call) in module_top_flagged:
                 continue
             callback_refs: set[str] = set()
             for argument in [*call.args, *(keyword.value for keyword in call.keywords)]:
-                for item in ast.walk(argument):
-                    if isinstance(item, ast.Name) and item.id in reachable:
-                        callback_refs.add(item.id)
-                    elif isinstance(item, ast.Attribute) and item.attr in reachable:
-                        callback_refs.add(item.attr)
+                callback_refs |= _resolve_cb_ref(argument)
+            func = call.func
+            if isinstance(func, ast.Name) or (
+                isinstance(func, ast.Attribute) and isinstance(func.value, ast.Name)
+            ):
+                callback_refs |= _resolve_cb_ref(func)
             if callback_refs:
                 direct.append((call, None, "?", False, "execute", "<dynamic>", "", ""))
+                module_top_flagged.add(id(call))
 
     public_functions = {node.name for node in tree.body if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef))}
     unsafe: set[str] = set()

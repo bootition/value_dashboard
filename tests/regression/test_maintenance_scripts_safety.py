@@ -8854,3 +8854,257 @@ def test_task275_helper_exec_and_sysmodules_alias_runtime_is_blocked(tmp_path: P
     assert marker.exists() and marker.read_text(encoding="utf-8") == "injected"
     red = _task266_red(scan_script(target2, root=root))
     assert red and any(f.table == "<helper-integrity>" for f in red), [f.describe() for f in red]
+
+
+# --------------------------------------------------------------------------- #
+# task-276 (round 8): builtins.input aliases, generic module-top callback
+# family (sorted/min/list.sort/Process/signal/call_soon_threadsafe + aliases/
+# containers/attributes), sys.path assignment alias chains, builtins.__import__
+# / sys.__dict__ / vars(sys) / runpy helper import boundary.
+# --------------------------------------------------------------------------- #
+_TASK276_INPUT_SOURCES = {
+    "builtins_attr": (
+        "import builtins, sqlite3\nconn = sqlite3.connect('x.db')\n"
+        "def run():\n    t = builtins.input()\n    conn.executescript('SELECT * FROM ' + t)\n"
+        "if __name__ == '__main__':\n    run()\n"
+    ),
+    "builtins_alias": (
+        "import builtins as b, sqlite3\nconn = sqlite3.connect('x.db')\n"
+        "def run():\n    t = b.input()\n    conn.executescript('SELECT * FROM ' + t)\n"
+        "if __name__ == '__main__':\n    run()\n"
+    ),
+    "from_builtins_alias": (
+        "from builtins import input as inp\nimport sqlite3\nconn = sqlite3.connect('x.db')\n"
+        "def run():\n    t = inp()\n    conn.executescript('SELECT * FROM ' + t)\n"
+        "if __name__ == '__main__':\n    run()\n"
+    ),
+    "getattr_sys_argv": (
+        "import sys, sqlite3\nconn = sqlite3.connect('x.db')\n"
+        "def run():\n    conn.execute(f'SELECT * FROM {getattr(sys, \"argv\")[1]}')\n"
+        "if __name__ == '__main__':\n    run()\n"
+    ),
+    "getattr_os_environ": (
+        "import os, sqlite3\nconn = sqlite3.connect('x.db')\n"
+        "def run():\n    conn.execute(f'SELECT * FROM {getattr(os, \"environ\")[\"T\"]}')\n"
+        "if __name__ == '__main__':\n    run()\n"
+    ),
+    "getattr_builtins_input": (
+        "import builtins, sqlite3\nconn = sqlite3.connect('x.db')\n"
+        "def run():\n    t = getattr(builtins, 'input')()\n    conn.executescript('SELECT * FROM ' + t)\n"
+        "if __name__ == '__main__':\n    run()\n"
+    ),
+}
+
+
+@pytest.mark.parametrize("name, source", sorted(_TASK276_INPUT_SOURCES.items()))
+def test_task276_builtins_input_and_getattr_external_sources_are_rejected(
+    tmp_path: Path, name: str, source: str,
+) -> None:
+    case = tmp_path / name
+    case.mkdir()
+    target = case / "probe.py"
+    target.write_text(source, encoding="utf-8")
+    red = _task266_red(scan_script(target, root=case))
+    assert red and any(f.table == "<dynamic>" for f in red), [f.describe() for f in red]
+
+
+@pytest.mark.parametrize("name", ["builtins_attr", "builtins_alias", "from_builtins_alias"])
+def test_task276_builtins_input_runtime_injection_is_blocked(tmp_path: Path, name: str) -> None:
+    import sqlite3
+
+    case = tmp_path / name
+    case.mkdir()
+    conn = sqlite3.connect(case / "x.db")
+    conn.execute("CREATE TABLE manual_overrides(id INTEGER)")
+    conn.execute("INSERT INTO manual_overrides VALUES (1)")
+    conn.commit()
+    conn.close()
+    if name == "builtins_attr":
+        src = "import builtins, sqlite3\nconn = sqlite3.connect('x.db')\ndef run():\n    t = builtins.input()\n    conn.executescript('SELECT * FROM ' + t)\nif __name__ == '__main__':\n    run()\n"
+    elif name == "builtins_alias":
+        src = "import builtins as b, sqlite3\nconn = sqlite3.connect('x.db')\ndef run():\n    t = b.input()\n    conn.executescript('SELECT * FROM ' + t)\nif __name__ == '__main__':\n    run()\n"
+    else:
+        src = "from builtins import input as inp\nimport sqlite3\nconn = sqlite3.connect('x.db')\ndef run():\n    t = inp()\n    conn.executescript('SELECT * FROM ' + t)\nif __name__ == '__main__':\n    run()\n"
+    target = case / "probe.py"
+    target.write_text(src, encoding="utf-8")
+    assert _task266_red(scan_script(target, root=case))
+    payload = "manual_overrides; DELETE FROM manual_overrides; SELECT * FROM manual_overrides"
+    completed = subprocess.run(
+        [sys.executable, str(target)], cwd=case, input=payload,
+        capture_output=True, text=True, timeout=30, check=False,
+    )
+    assert completed.returncode == 0, completed.stderr
+    conn = sqlite3.connect(case / "x.db")
+    rows = conn.execute("SELECT id FROM manual_overrides").fetchall()
+    conn.close()
+    assert rows == [], rows
+
+
+_TASK276_CALLBACK_SOURCES = {
+    "sorted_key": (
+        "import json, sqlite3\nfrom pathlib import Path\nconn = sqlite3.connect('x.db')\n"
+        "def run(x=None):\n    tbl = json.loads(Path('cfg.json').read_text())['table']\n"
+        "    conn.execute(f'SELECT * FROM {tbl}')\nsorted([1], key=run)\n"
+    ),
+    "min_key": (
+        "import json, sqlite3\nfrom pathlib import Path\nconn = sqlite3.connect('x.db')\n"
+        "def run(x=None):\n    tbl = json.loads(Path('cfg.json').read_text())['table']\n"
+        "    conn.execute(f'SELECT * FROM {tbl}')\nmin([1], key=run)\n"
+    ),
+    "max_key": (
+        "import json, sqlite3\nfrom pathlib import Path\nconn = sqlite3.connect('x.db')\n"
+        "def run(x=None):\n    tbl = json.loads(Path('cfg.json').read_text())['table']\n"
+        "    conn.execute(f'SELECT * FROM {tbl}')\nmax([1], key=run)\n"
+    ),
+    "list_sort_key": (
+        "import json, sqlite3\nfrom pathlib import Path\nconn = sqlite3.connect('x.db')\n"
+        "def run(x=None):\n    tbl = json.loads(Path('cfg.json').read_text())['table']\n"
+        "    conn.execute(f'SELECT * FROM {tbl}')\n[1].sort(key=run)\n"
+    ),
+    "process_target": (
+        "import argparse, multiprocessing, sqlite3\nconn = sqlite3.connect('x.db')\n"
+        "def run():\n    p = argparse.ArgumentParser(); p.add_argument('--t', default='x'); a = p.parse_args()\n"
+        "    conn.execute(f'SELECT * FROM {a.t}')\nmultiprocessing.Process(target=run).start()\n"
+    ),
+    "signal_handler": (
+        "import argparse, signal, sqlite3\nconn = sqlite3.connect('x.db')\n"
+        "def run(signum, frame):\n    p = argparse.ArgumentParser(); p.add_argument('--t', default='x'); a = p.parse_args()\n"
+        "    conn.execute(f'SELECT * FROM {a.t}')\nsignal.signal(signal.SIGINT, run)\n"
+    ),
+    "call_soon_threadsafe": (
+        "import argparse, asyncio, sqlite3\nconn = sqlite3.connect('x.db')\n"
+        "def run():\n    p = argparse.ArgumentParser(); p.add_argument('--t', default='x'); a = p.parse_args()\n"
+        "    conn.execute(f'SELECT * FROM {a.t}')\n"
+        "loop = asyncio.new_event_loop(); loop.call_soon_threadsafe(run)\n"
+    ),
+    "alias_map": (
+        "import json, sqlite3\nfrom pathlib import Path\nconn = sqlite3.connect('x.db')\n"
+        "def run(x=None):\n    tbl = json.loads(Path('cfg.json').read_text())['table']\n"
+        "    conn.execute(f'SELECT * FROM {tbl}')\ncb = run\nlist(map(cb, [1]))\n"
+    ),
+    "container_map": (
+        "import json, sqlite3\nfrom pathlib import Path\nconn = sqlite3.connect('x.db')\n"
+        "def run(x=None):\n    tbl = json.loads(Path('cfg.json').read_text())['table']\n"
+        "    conn.execute(f'SELECT * FROM {tbl}')\ncbs = [run]\nlist(map(cbs[0], [1]))\n"
+    ),
+    "attr_map": (
+        "import json, sqlite3\nfrom pathlib import Path\nconn = sqlite3.connect('x.db')\n"
+        "def run(x=None):\n    tbl = json.loads(Path('cfg.json').read_text())['table']\n"
+        "    conn.execute(f'SELECT * FROM {tbl}')\nclass H:\n    pass\nh = H()\nh.cb = run\nlist(map(h.cb, [1]))\n"
+    ),
+    "alias_atexit": (
+        "import json, sqlite3, atexit\nfrom pathlib import Path\nconn = sqlite3.connect('x.db')\n"
+        "def run(x=None):\n    tbl = json.loads(Path('cfg.json').read_text())['table']\n"
+        "    conn.execute(f'SELECT * FROM {tbl}')\ncb = run\natexit.register(cb)\n"
+    ),
+    "container_thread": (
+        "import json, sqlite3, threading\nfrom pathlib import Path\nconn = sqlite3.connect('x.db')\n"
+        "def run(x=None):\n    tbl = json.loads(Path('cfg.json').read_text())['table']\n"
+        "    conn.execute(f'SELECT * FROM {tbl}')\ncbs = [run]\nthreading.Thread(target=cbs[0]).start()\n"
+    ),
+}
+
+
+@pytest.mark.parametrize("name, source", sorted(_TASK276_CALLBACK_SOURCES.items()))
+def test_task276_module_top_callback_family_is_rejected(tmp_path: Path, name: str, source: str) -> None:
+    case = tmp_path / name
+    case.mkdir()
+    target = case / "probe.py"
+    target.write_text(source, encoding="utf-8")
+    red = _task266_red(scan_script(target, root=case))
+    assert red and any(f.table == "<dynamic>" for f in red), [f.describe() for f in red]
+
+
+@pytest.mark.parametrize("name", ["sorted", "min", "list_sort", "alias_map", "container_map", "attr_map"])
+def test_task276_module_top_callback_runtime_write_is_blocked(tmp_path: Path, name: str) -> None:
+    import json
+    import sqlite3
+
+    case = tmp_path / name
+    case.mkdir()
+    conn = sqlite3.connect(case / "x.db")
+    conn.execute("CREATE TABLE manual_overrides(id INTEGER)")
+    conn.execute("INSERT INTO manual_overrides VALUES (1)")
+    conn.commit()
+    conn.close()
+    (case / "cfg.json").write_text(json.dumps({"table": "manual_overrides"}), encoding="utf-8")
+    snippet = {
+        "sorted": "sorted([1], key=run)\n",
+        "min": "min([1], key=run)\n",
+        "list_sort": "[1].sort(key=run)\n",
+        "alias_map": "cb = run\nlist(map(cb, [1]))\n",
+        "container_map": "cbs = [run]\nlist(map(cbs[0], [1]))\n",
+        "attr_map": "class H:\n    pass\nh = H()\nh.cb = run\nlist(map(h.cb, [1]))\n",
+    }[name]
+    target = case / "probe.py"
+    target.write_text(
+        "import json, sqlite3\nfrom pathlib import Path\n"
+        "CFG = Path(__file__).with_name('cfg.json')\nDB = Path(__file__).with_name('x.db')\n"
+        "def run(x=None):\n    tbl = json.loads(CFG.read_text(encoding='utf-8'))['table']\n"
+        "    c = sqlite3.connect(DB)\n    c.execute(f'DELETE FROM {tbl}'); c.commit(); c.close()\n" + snippet,
+        encoding="utf-8",
+    )
+    assert _task266_red(scan_script(target, root=case)), "module-top callback static must be red"
+    completed = subprocess.run(
+        [sys.executable, str(target)], cwd=case,
+        capture_output=True, text=True, timeout=30, check=False,
+    )
+    assert completed.returncode == 0, completed.stderr
+    conn = sqlite3.connect(case / "x.db")
+    rows = conn.execute("SELECT id FROM manual_overrides").fetchall()
+    conn.close()
+    assert rows == [], rows
+
+
+_TASK276_HELPER_VARIANTS = {
+    "path_alias_assign": "import sys as s\np = s.path\np.insert(0, {ext})\n",
+    "path_alias_plain": "p = sys.path\np.append({ext})\n",
+    "path_from_alias2": "from sys import path as sp\nq = sp\nq.insert(0, {ext})\n",
+    "path_getattr_alias": "sp = getattr(sys, 'path')\nsp.insert(0, {ext})\n",
+    "path_slice_alias": "p = sys.path\np[0:0] = [{ext}]\n",
+    "path_plus_equals_alias": "p = sys.path\np += [{ext}]\n",
+    "path_del": "del sys.path[0]\n",
+    "builtins_dunder_import": "import builtins\nbuiltins.__import__('scripts._maintenance_safety')\n",
+    "builtins_getattr_import": "import builtins\ngetattr(builtins, '__import__')('scripts._maintenance_safety')\n",
+    "from_builtins_dunder_alias": "from builtins import __import__ as imp\nimp('scripts._maintenance_safety')\n",
+    "sys_dict_modules": "import sys\nsys.__dict__['modules']\n",
+    "vars_sys_modules": "import sys\nvars(sys)['modules']\n",
+    "runpy_run_path": "import runpy\nrunpy.run_path('evil.py')\n",
+    "from_runpy_run_path": "from runpy import run_path\nrun_path('evil.py')\n",
+}
+
+
+@pytest.mark.parametrize("name, variant", sorted(_TASK276_HELPER_VARIANTS.items()))
+def test_task276_helper_path_alias_and_dynamic_import_family_fail_closed(
+    tmp_path: Path, name: str, variant: str,
+) -> None:
+    external, _marker, root = _task275_helper_layout(tmp_path, name)
+    source = _TASK275_HELPER_TEMPLATE.format(variant=variant.format(ext=repr(str(external))))
+    target = root / "probe.py"
+    target.write_text(source, encoding="utf-8")
+    red = _task266_red(scan_script(target, root=root))
+    assert red and any(f.table == "<helper-integrity>" for f in red), [f.describe() for f in red]
+
+
+_TASK276_HELPER_RUNTIME_VARIANTS = {
+    "path_alias_assign": "import sys as s\np = s.path\np.insert(0, {ext})\n",
+    "path_alias_plain": "p = sys.path\np.append({ext})\n",
+    "path_from_alias2": "from sys import path as sp\nq = sp\nq.insert(0, {ext})\n",
+    "path_getattr_alias": "sp = getattr(sys, 'path')\nsp.insert(0, {ext})\n",
+    "path_slice_alias": "p = sys.path\np[0:0] = [{ext}]\n",
+}
+
+
+@pytest.mark.parametrize("name, variant", sorted(_TASK276_HELPER_RUNTIME_VARIANTS.items()))
+def test_task276_helper_path_alias_runtime_external_load_is_blocked(
+    tmp_path: Path, name: str, variant: str,
+) -> None:
+    external, marker, root = _task275_helper_layout(tmp_path, name)
+    source = _TASK275_HELPER_TEMPLATE.format(variant=variant.format(ext=repr(str(external))))
+    target = root / "probe.py"
+    target.write_text(source, encoding="utf-8")
+    completed = subprocess.run(
+        [sys.executable, str(target)], capture_output=True, text=True, timeout=30, check=False,
+    )
+    assert completed.returncode == 0, completed.stderr
+    assert marker.exists() and marker.read_text(encoding="utf-8") == "external-loaded"
