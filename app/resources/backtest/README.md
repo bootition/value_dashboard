@@ -37,6 +37,17 @@ walk_forward and no pre-registration**, so the engine must return `PARTIAL` and
 `oos_claimable=False`; it is not alpha evidence, not an OOS result and not a
 certified strategy.
 
+`exploratory_quality_compounder_stock_long_2005_2024.json` is the same
+exploratory rule over **formation years 2005–2024** (20 cohorts). It requires
+the pre-2015 ST/halt status table (Baostock 1990–2014) and CSMAR 1990–2013
+financial candidates; the price load window is derived automatically as
+2004-01-01..2026-06-14. With the current data it returns `PARTIAL`: early years
+have high unprovable returns (pre-2015 action/placeholder evidence and
+2014–2016 suspension-at-exit), later years have financial U gaps, and there is
+no walk-forward. Across all 20 cohorts the exploratory density lift is ~0.99
+(no edge), so the shorter 2016–2024 lift ~1.37 does not generalise; neither
+set is alpha or OOS evidence.
+
 Certified/long-term claims require: all history/status/terminal coverage gates,
 total-return benchmark, clean action/return evidence, frozen pre-registration
 evidence with committed `source_commit`, walk-forward/OOS roles, and
