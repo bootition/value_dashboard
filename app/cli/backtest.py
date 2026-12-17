@@ -75,6 +75,12 @@ def run(
     )] = None,
     date_from: Annotated[str | None, typer.Option("--date-from", help="覆盖 formation.start / dates 下限")] = None,
     date_to: Annotated[str | None, typer.Option("--date-to", help="覆盖 formation.end / dates 上限")] = None,
+    price_from: Annotated[str | None, typer.Option(
+        "--price-from", help="仅覆盖价格/状态加载窗口起点，不改 formation 日期",
+    )] = None,
+    price_to: Annotated[str | None, typer.Option(
+        "--price-to", help="仅覆盖价格/状态加载窗口终点，不改 formation 日期",
+    )] = None,
     benchmark_id: Annotated[str | None, typer.Option("--benchmark-id", help="覆盖基准指数 code（须在 staging benchmark 中）")] = None,
     output: Annotated[Path | None, typer.Option(
         "--output", dir_okay=False,
@@ -94,6 +100,8 @@ def run(
             stock_codes_path=stock_codes,
             date_from=date_from,
             date_to=date_to,
+            price_from=price_from,
+            price_to=price_to,
             benchmark_id=benchmark_id,
             out_path=output,
         )

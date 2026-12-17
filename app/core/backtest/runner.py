@@ -123,6 +123,8 @@ def run_definition_from_staging(
     stock_codes_path: str | Path | None = None,
     date_from: str | None = None,
     date_to: str | None = None,
+    price_from: str | None = None,
+    price_to: str | None = None,
     benchmark_id: str | None = None,
     out_path: str | Path | None = None,
 ) -> dict[str, Any]:
@@ -177,8 +179,11 @@ def run_definition_from_staging(
         codes = load_stock_codes(stock_codes_path)
 
     auto_from, auto_to = default_price_window(definition)
-    load_from = date_from or auto_from
-    load_to = date_to or auto_to
+    # ``date_from/date_to`` are research-formation overrides (and also narrow the
+    # load window); ``price_from/price_to`` only narrow/extend the loaded
+    # price/status window without changing the definition's formation dates.
+    load_from = price_from or date_from or auto_from
+    load_to = price_to or date_to or auto_to
     data = from_backtest_staging(
         root,
         financial_path=financial,
@@ -190,7 +195,11 @@ def run_definition_from_staging(
     result = run_definition_on_data(definition, data, out_path=out_path)
     return {
         "result": result,
-        "price_window": {"date_from": load_from, "date_to": load_to, "inferred": not (date_from and date_to)},
+        "price_window": {
+            "date_from": load_from, "date_to": load_to,
+            "inferred": not (price_from or date_from) and not (price_to or date_to),
+            "price_override_only": bool(price_from or price_to) and not (date_from or date_to),
+        },
         "staging_warnings": list(data.staging_warnings),
         "staging_manifest": data.staging_manifest(),
     }

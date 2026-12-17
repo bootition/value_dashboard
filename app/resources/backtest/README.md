@@ -20,7 +20,11 @@ uv run --locked python -m app.cli.main backtest run `
   `terminals`, `industry`, `shares`, `benchmark` and `financial` parquet files.
 - `--stock-codes` — optional JSON list; use only for subset/smoke runs, never to
   call the subset a representative full-market sample.
-- `--date-from/--date-to/--benchmark-id` — optional overrides recorded in the run.
+- `--date-from/--date-to` — research-formation overrides (also narrow the load window).
+  **They change `formation.start/end`**; do not use them merely to tune loading.
+- `--price-from/--price-to` — only change the price/status load window; formation
+  dates stay exactly as in the definition.
+- `--benchmark-id` — optional benchmark override recorded in the run.
 - `--output` — full run record (definition, hashes, verdict, payload, audit).
 - `--fail-on-not-certified` — exit code 3 for PARTIAL/FAIL/INSUFFICIENT_SAMPLE.
 

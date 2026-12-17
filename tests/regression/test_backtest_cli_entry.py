@@ -81,6 +81,25 @@ def test_runner_from_staging_overrides_and_manifest(tmp_path: Path, monkeypatch)
     assert saved["verdict"] == "CERTIFIED"
     assert saved["definition"]["benchmark_id"] == "DEMO300"
     assert saved["definition"]["formation"]["dates"] == ["2019-05-01", "2020-05-01", "2022-05-02"]
+    assert envelope["price_window"]["inferred"] is False
+
+    # price_from/price_to only change the loaded price/status window; they must
+    # not rewrite formation dates (unlike date_from/date_to).
+    captured.clear()
+    out2 = tmp_path / "price-window-run.json"
+    envelope2 = run_definition_from_staging(
+        definition_file,
+        staging,
+        stock_codes_path=codes_file,
+        price_from="2015-01-01",
+        price_to="2025-12-31",
+        out_path=out2,
+    )
+    assert captured["date_from"] == "2015-01-01"
+    assert captured["date_to"] == "2025-12-31"
+    saved2 = json.loads(out2.read_text(encoding="utf-8"))
+    assert saved2["definition"]["formation"]["dates"] == ["2019-05-01", "2020-05-01", "2022-05-02"]
+    assert envelope2["price_window"]["price_override_only"] is True
 
 
 def test_load_stock_codes_shapes(tmp_path: Path):
