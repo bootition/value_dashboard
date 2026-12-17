@@ -86,8 +86,9 @@ supersedes: reports/211_REWORK_COGNITIVE_AND_ARCHITECTURE_AUDIT_2026-12-13.md
 ## 4. 已执行验证的层级
 
 - **最终独立证据**：`docs/evidence/evidence-first-principles-remediation-2026-12-13.json`（机器生成；包含 source HEAD、S1 日志计数/哈希、readonly facts、前端直接 Node 测试摘要、independent_acceptances 与关键源码哈希）。本文只引用路径，不手抄可复算数字。
-- **S1 全量回归**：仅由 lead 在其他会话测试/服务空闲后，按 `scripts/s1-pytest.ps1 tests/regression` 的包装器单次执行；它的实际日志、退出码、临时根清理与耗时写入最终证据 JSON（`s1.log` / `s1.log_sha256` / `s1.passed`）。不得把过去的 focused、scanner 自测或 Reviewer 的 full safety 称作全量 S1。
-- **SQL 独立复审**：task-261 第 12 轮在最终提交上复跑 natural、full safety 与定向测试，并重跑 R7–R12 的独立 probes 与隔离运行时；实际命令/计数见最终证据 JSON；见 `.task261-sql-recheck-review/SUMMARY_recheck12.md`。task-204 对写路径/备份/锁/别名边界的最终验收见 `.task204-final-sql-review/`；task-78 全局反证终审记录见最终证据。
+- **S1 全量回归**：仅由 lead 在其他会话测试/服务空闲后，按 `scripts/s1-pytest.ps1 tests/regression` 的包装器执行；最终通过轮的实际日志、计数、哈希、临时根清理与耗时写入最终证据 JSON（`s1.log` / `s1.log_sha256` / `s1.passed`）。不得把过去的 focused、scanner 自测或 Reviewer 的 full safety 称作全量 S1。
+- **S1 首跑未通过且保留**：首跑日志与 formal delta 原件在 `docs/evidence/evidence-s1/5e55054732ce4bdaa910842b6a0bec2f/`、`.task212-evidence/s1-final-wrapper.log` 与 `.task212-evidence/s1-first-run-app-fallback.log`。首跑暴露：1) `test_log_setup` 的 monkeypatch teardown 把已加载的 `pandas` 从 `sys.modules` 删除，后续 akshare/analyst_forecast 出现 `_pandas_datetime_CAPI` 缺失（全量顺序独有的跨文件污染）；2) `test_indicator_incremental_scope` 0.7 时间比值在小样本/共享主机下误报；3) snapshot_atomicity 与 source_result_contract 的测试前提停留于旧配置/零财报语义；4) 基线后新增 `test_sql_source_readonly.py` 的分类器 fixture 字面串被旧 schema 守卫误当可执行 `CREATE INDEX`；5) 首跑内测试相对 cwd 写出 `data/logs/app-fallback.log`，导致整棵 `data/` 指纹 FATAL，且运行根中的测试 junction 让 wrapper 清理安全拒绝。相关 5 个测试/守卫已最小修正（`a0cade1`）；临时根拆掉全部 junction/hardlink 后清理；第二次 S1 通过 `VD_LOG_DIR` 把测试日志引至 TEMP。首跑不是通过证据，也不以最终通过抹去它的失败细节。
+- **SQL 独立复审**：task-261 第 12 轮在最终提交上复跑 natural、full safety 与定向测试，并重跑 R7–R12 的独立 probes 与隔离运行时；实际命令/计数见最终证据 JSON；见 `.task261-sql-recheck-review/SUMMARY_recheck12.md`。task-204 对写路径/备份/锁/别名边界的最终验收见 `.task204-final-sql-review/REVIEW_task204.md`；task-78 全局反证终审见 `.task78-final-review/REVIEW_task78.md`。
 - **C7 独立复核**：task-32 第 7 轮复跑 fixtures_c7_5/6/7/8 与旧轮、`_clean_overrides` 干净对照、boundary 与 focused；`REVIEW_recheck_c7_7.md` 记录 ACCEPT 与残余。
 - **readonly 独立审查与当前纯 AST 复核**：历史全量 readonly 证据保存在 `.task177-review/full_readonly.log`；当前审计基于 current-readonly-facts（stable）和源码 AST，关键依赖仅在与候选同指纹时才能复用。最终证据标明 `not_a_current_s1_run` 与依赖变更清单。
 - **前端**：真实本地 module 命令运行 lint、test 类型检查、Node 单元测试、组件测试与生产构建；static 与 `frontend/dist` 完整 manifest 及 bundle 内容由 `review-ui-state198` 归档。只证明 jsdom/编译与静态交付一致，不是真实浏览器、线上服务或部署验收。
@@ -132,7 +133,7 @@ supersedes: reports/211_REWORK_COGNITIVE_AND_ARCHITECTURE_AUDIT_2026-12-13.md
 - 最终机器证据：`docs/evidence/evidence-first-principles-remediation-2026-12-13.json`（首次失败保留旧文件，不覆盖；由 `.task212-evidence/build_final_evidence.py --s1-log ... --output ...` 生成；输入缺失或哈希不一致即失败关闭）。
 - 磁盘卫生证据：`docs/evidence/evidence-disk-hygiene-2026-12-16.json`。
 - 独立验收索引：最终证据 JSON `independent_acceptances`（每项含 `task_id`、`scope`、`verdict`、`report_path`、`source_commit`、`report_sha256`）。
-- 最终独立 SQL 复审：`.task261-sql-recheck-review/SUMMARY_recheck12.md`；C7：`.task32-cleanup-review/REVIEW_recheck_c7_7.md`；task-204：`.task204-final-sql-review/`；task-78：`.task78-*`（路径见最终证据 JSON）。
+- 最终独立 SQL 复审：`.task261-sql-recheck-review/SUMMARY_recheck12.md`；C7：`.task32-cleanup-review/REVIEW_recheck_c7_7.md`；task-204：`.task204-final-sql-review/REVIEW_task204.md`；task-78：`.task78-final-review/REVIEW_task78.md`（尚待终审归档）。
 - 私有原始证据目录（不随 Git 发布，供本机追溯）：`.task177-review/`、`.task179-review/`、`.task182-cli/`、`.task261-sql-recheck-review/`、`.task32-cleanup-review/`、`.task262-disk-audit/`、`.task274-*` 至 `.task279-*` 等。
 
 **结论**：在明确威胁模型和已披露残余下，211 §6 的全部责任域完成了实现、独立复审/验收、文档回写与 Git 交付；本报告不将残余或同理可证的未知形态包装成已证明安全。
