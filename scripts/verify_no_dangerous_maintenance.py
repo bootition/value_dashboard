@@ -614,6 +614,137 @@ def _dynamic_cte_prefix_unsafe(marked_sql: str) -> bool:
         for i, tok in enumerate(tokens)
     )
 
+def _sentinel_only_quoted(marked_sql: str) -> bool:
+    sentinel = _DYNAMIC_FRAGMENT_SENTINEL.lower()
+    found = False
+    for token in _sqlite_tokens(marked_sql):
+        if sentinel in token.value.lower():
+            found = True
+            if token.kind not in {"name", "string"}:
+                return False
+    return found
+
+
+def _tainted_sql_call_ids(tree: ast.Module) -> set[int]:
+    """Return call ids reachable from external input (sys.argv/env/input)."""
+    functions = [
+        node for node in ast.walk(tree)
+        if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef))
+    ]
+    by_name: dict[str, list[ast.FunctionDef | ast.AsyncFunctionDef]] = {}
+    for function in functions:
+        by_name.setdefault(function.name, []).append(function)
+
+    def enclosing(node: ast.AST) -> ast.FunctionDef | ast.AsyncFunctionDef | None:
+        best = None
+        best_span = None
+        line = getattr(node, "lineno", 0)
+        for function in functions:
+            end = getattr(function, "end_lineno", None) or function.lineno
+            if function.lineno <= line <= end:
+                span = end - function.lineno
+                if best is None or span < best_span:
+                    best = function
+                    best_span = span
+        return best
+
+    def is_external(node: ast.AST) -> bool:
+        for item in ast.walk(node):
+            if isinstance(item, ast.Attribute) and item.attr in {"argv", "environ"}:
+                base = item.value
+                if isinstance(base, ast.Name) and base.id in {"sys", "os"}:
+                    return True
+            if isinstance(item, ast.Call):
+                func = item.func
+                if isinstance(func, ast.Name) and func.id == "input":
+                    return True
+                if isinstance(func, ast.Attribute) and func.attr == "getenv":
+                    return True
+        return False
+
+    def expr_tainted(node: ast.AST, tainted: set[str]) -> bool:
+        if is_external(node):
+            return True
+        return any(isinstance(item, ast.Name) and item.id in tainted for item in ast.walk(node))
+
+    def add_target(target: ast.AST, tainted: set[str]) -> bool:
+        changed = False
+        for item in ast.walk(target):
+            if isinstance(item, ast.Name) and isinstance(item.ctx, ast.Store) and item.id not in tainted:
+                tainted.add(item.id)
+                changed = True
+        return changed
+
+    module_tainted: set[str] = set()
+    function_tainted: dict[int, set[str]] = {id(function): set() for function in functions}
+    for _ in range(16):
+        changed = False
+        for node in ast.walk(tree):
+            if isinstance(node, ast.Assign):
+                targets = node.targets
+                value = node.value
+            elif isinstance(node, (ast.AnnAssign, ast.AugAssign)):
+                targets = [node.target]
+                value = node.value
+            elif isinstance(node, ast.For):
+                targets = [node.target]
+                value = node.iter
+            else:
+                continue
+            if value is None:
+                continue
+            owner = enclosing(node)
+            context = module_tainted if owner is None else (function_tainted[id(owner)] | module_tainted)
+            if expr_tainted(value, context):
+                destination = module_tainted if owner is None else function_tainted[id(owner)]
+                for target in targets:
+                    changed = add_target(target, destination) or changed
+        for node in ast.walk(tree):
+            if not isinstance(node, ast.Call) or not isinstance(node.func, ast.Name):
+                continue
+            candidates = by_name.get(node.func.id)
+            if not candidates:
+                continue
+            caller = enclosing(node)
+            context = module_tainted if caller is None else (function_tainted[id(caller)] | module_tainted)
+            for callee in candidates:
+                params = [
+                    arg.arg for arg in (
+                        list(callee.args.posonlyargs) + list(callee.args.args)
+                        + list(callee.args.kwonlyargs)
+                    )
+                ]
+                destination = function_tainted[id(callee)]
+                for index, argument in enumerate(node.args):
+                    if (
+                        index < len(params) and expr_tainted(argument, context)
+                        and params[index] not in destination
+                    ):
+                        destination.add(params[index])
+                        changed = True
+                for keyword in node.keywords:
+                    if (
+                        keyword.arg and keyword.arg in params
+                        and expr_tainted(keyword.value, context)
+                        and keyword.arg not in destination
+                    ):
+                        destination.add(keyword.arg)
+                        changed = True
+        if not changed:
+            break
+    tainted_calls: set[int] = set()
+    for node in ast.walk(tree):
+        if not isinstance(node, ast.Call):
+            continue
+        caller = enclosing(node)
+        context = module_tainted if caller is None else (function_tainted[id(caller)] | module_tainted)
+        if any(expr_tainted(argument, context) for argument in node.args) or any(
+            expr_tainted(keyword.value, context) for keyword in node.keywords
+        ):
+            tainted_calls.add(id(node))
+    return tainted_calls
+
+
 def _dynamic_structural_operation(marked_sql: str) -> tuple[str, str] | None:
     """task-272: fail closed on unresolved dynamic SQL *structure*.
 
@@ -1900,21 +2031,182 @@ _HELPER_SHADOW_PACKAGE_MARKERS = (
 )
 
 
-def _helper_identity_status(path: Path, root: Path, tree: ast.Module) -> tuple[bool, str]:
-    """Return (trusted, note) for the complete runtime-importable helper set.
+def _helper_importing_tree(tree: ast.Module) -> bool:
+    for node in ast.walk(tree):
+        if isinstance(node, ast.ImportFrom):
+            if node.module in {"_maintenance_safety", "scripts._maintenance_safety"}:
+                return True
+            if node.module == "scripts" and any(item.name == "_maintenance_safety" for item in node.names):
+                return True
+        elif isinstance(node, ast.Import):
+            if any(item.name in {"_maintenance_safety", "scripts._maintenance_safety"} for item in node.names):
+                return True
+    return False
 
-    Round-4 hardening: pin *every* candidate file Python could import as
-    ``_maintenance_safety`` from this scan's import ancestry (root, scripts, the
-    shadow scripts/scripts path, package __init__, and the owning project), not
-    just the first candidate.  Multiple candidates, a shadow package, or any
-    byte/structure deviation fail closed with a <helper-integrity> violation.
-    """
-    helper_like = _helper_like_tree(tree, path)
-    local_project = root.parent if root.name == "scripts" else root
+
+def _eval_path_expr(
+    node: ast.expr, path: Path, tree: ast.Module, seen: frozenset[str] = frozenset(),
+) -> Path | None:
+    """Resolve a bounded path expression against this script's real __file__."""
+    if isinstance(node, ast.Constant) and isinstance(node.value, str):
+        return Path(node.value)
+    if isinstance(node, ast.Name):
+        if node.id == "__file__":
+            return path
+        if node.id in seen:
+            return None
+        for statement in tree.body:
+            if isinstance(statement, ast.Assign):
+                if any(isinstance(target, ast.Name) and target.id == node.id for target in statement.targets):
+                    resolved = _eval_path_expr(statement.value, path, tree, seen | {node.id})
+                    if resolved is not None:
+                        return resolved
+            elif isinstance(statement, ast.AnnAssign) and isinstance(statement.target, ast.Name) and statement.target.id == node.id and statement.value is not None:
+                resolved = _eval_path_expr(statement.value, path, tree, seen | {node.id})
+                if resolved is not None:
+                    return resolved
+        return None
+    if isinstance(node, ast.Attribute):
+        if node.attr == "parent":
+            base = _eval_path_expr(node.value, path, tree, seen)
+            return base.parent if base is not None else None
+        if node.attr in {"resolve", "absolute"}:
+            return _eval_path_expr(node.value, path, tree, seen)
+        return None
+    if isinstance(node, ast.Subscript) and isinstance(node.value, ast.Attribute) and node.value.attr == "parents":
+        base = _eval_path_expr(node.value.value, path, tree, seen)
+        index = node.slice
+        if base is not None and isinstance(index, ast.Constant) and isinstance(index.value, int) and 0 <= index.value < len(base.parents):
+            return base.parents[index.value]
+        return None
+    if isinstance(node, ast.Call):
+        func = node.func
+        if isinstance(func, ast.Name) and func.id in {"str", "Path"} and len(node.args) == 1:
+            return _eval_path_expr(node.args[0], path, tree, seen)
+        if isinstance(func, ast.Attribute) and func.attr in {"resolve", "absolute"}:
+            return _eval_path_expr(func.value, path, tree, seen)
+        if isinstance(func, ast.Attribute) and func.attr == "as_posix":
+            return _eval_path_expr(func.value, path, tree, seen)
+        return None
+    if isinstance(node, ast.BinOp) and isinstance(node.op, (ast.Div, ast.Add)):
+        left = _eval_path_expr(node.left, path, tree, seen)
+        if left is not None:
+            if isinstance(node.right, ast.Constant) and isinstance(node.right.value, str):
+                return left / node.right.value
+            right_value = _eval_path_expr(node.right, path, tree, seen)
+            if right_value is not None:
+                return left / str(right_value)
+        return None
+    return None
+
+
+def _sys_path_bases(tree: ast.Module, path: Path) -> tuple[list[Path], list[str]]:
+    """Statically evaluate sys.path.insert/append/extend targets in this script."""
     bases: list[Path] = []
-    for base in ([path.parent] if helper_like else []) + [root, local_project]:
-        if all(base.resolve() != known.resolve() for known in bases):
-            bases.append(base)
+    problems: list[str] = []
+    for_bindings: dict[str, list[ast.expr]] = {}
+    for for_node in ast.walk(tree):
+        if (
+            isinstance(for_node, ast.For)
+            and isinstance(for_node.target, ast.Name)
+            and isinstance(for_node.iter, (ast.List, ast.Tuple))
+        ):
+            for_bindings[for_node.target.id] = list(for_node.iter.elts)
+    for node in ast.walk(tree):
+        targets: list[ast.expr] = []
+        if isinstance(node, ast.Call) and isinstance(node.func, ast.Attribute):
+            func = node.func
+            if (
+                isinstance(func.value, ast.Attribute)
+                and func.value.attr == "path"
+                and isinstance(func.value.value, ast.Name)
+                and func.value.value.id == "sys"
+            ):
+                if func.attr == "insert" and len(node.args) >= 2:
+                    targets.append(node.args[1])
+                elif func.attr in {"append", "extend"} and node.args:
+                    targets.append(node.args[0])
+                else:
+                    problems.append(f"dynamic sys.path mutation at line {node.lineno}")
+                    continue
+        elif isinstance(node, ast.AugAssign) and isinstance(node.target, ast.Attribute):
+            if (
+                isinstance(node.target.value, ast.Name)
+                and node.target.value.id == "sys"
+                and node.target.attr == "path"
+            ):
+                targets.append(node.value)
+        elif isinstance(node, ast.Assign):
+            if any(
+                isinstance(target, ast.Attribute)
+                and isinstance(target.value, ast.Name)
+                and target.value.id == "sys"
+                and target.attr == "path"
+                for target in node.targets
+            ):
+                targets.append(node.value)
+        if not targets:
+            continue
+        for target in targets:
+            items = target.elts if isinstance(target, (ast.List, ast.Tuple)) else [target]
+            for item in items:
+                candidates_eval = [item]
+                resolved = _eval_path_expr(item, path, tree)
+                if resolved is None and isinstance(item, ast.Name) and item.id in for_bindings:
+                    candidates_eval = for_bindings[item.id]
+                    resolved = []
+                if resolved is None:
+                    problems.append(f"dynamic sys.path target at line {node.lineno}")
+                elif isinstance(resolved, Path):
+                    if not resolved.is_absolute():
+                        resolved = (path.parent / resolved).resolve()
+                    bases.append(resolved)
+                else:
+                    for bound in candidates_eval:
+                        bound_value = _eval_path_expr(bound, path, tree)
+                        if bound_value is None:
+                            problems.append(f"dynamic sys.path target at line {node.lineno}")
+                        else:
+                            if not bound_value.is_absolute():
+                                bound_value = (path.parent / bound_value).resolve()
+                            bases.append(bound_value)
+    return bases, problems
+
+
+def _helper_identity_status(path: Path, root: Path, tree: ast.Module) -> tuple[bool, str]:
+    """Return (trusted, note) for the complete runtime-importable helper set."""
+    helper_like = _helper_like_tree(tree, path)
+    path = path.resolve()
+    root = root.resolve()
+    local_project = (root.parent if root.name == "scripts" else root).resolve()
+    helper_importing = _helper_importing_tree(tree)
+    extra_bases, path_problems = _sys_path_bases(tree, path)
+    allowed_roots = [root, local_project, PROJECT_ROOT.resolve()]
+    def _within_allowed(base: Path) -> bool:
+        for allowed in allowed_roots:
+            try:
+                base.resolve().relative_to(allowed.resolve())
+                return True
+            except ValueError:
+                continue
+        return False
+    extra_bases = [base for base in extra_bases if _within_allowed(base)]
+    if helper_importing and path_problems:
+        return False, (
+            "helper import ancestry unresolved: " + "; ".join(path_problems)
+            + "; coverage guard/backup/lock proofs fail closed"
+        )
+    raw_bases: list[Path] = []
+    for base in [path.parent, *extra_bases, root, local_project]:
+        if all(base.resolve() != known.resolve() for known in raw_bases):
+            raw_bases.append(base)
+    stoppers = {root, local_project}
+    for ancestor in [path.parent, *path.parent.parents]:
+        if all(ancestor.resolve() != known.resolve() for known in raw_bases):
+            raw_bases.append(ancestor)
+        if ancestor.resolve() in stoppers:
+            break
+    bases = raw_bases
     found: dict[Path, Path] = {}
     for base in bases:
         for parts in _HELPER_RELATIVE_CANDIDATES:
@@ -1925,25 +2217,23 @@ def _helper_identity_status(path: Path, root: Path, tree: ast.Module) -> tuple[b
         found.setdefault(path.resolve(), path)
     ambiguity: list[str] = []
     for base in bases:
-        for parts in _HELPER_SHADOW_PACKAGE_MARKERS:
+        for parts in (("scripts", "__init__.py"), ("scripts", "scripts", "__init__.py")):
             candidate = base.joinpath(*parts)
             if candidate.is_file():
                 ambiguity.append(str(candidate))
     if not found and not helper_like:
-        # Standalone fixture roots with no helper: keep the reviewed project helper
-        # as the single fallback, but validate its full candidate set too.
         for parts in _HELPER_RELATIVE_CANDIDATES:
             candidate = PROJECT_ROOT.joinpath(*parts)
             if candidate.is_file():
                 found.setdefault(candidate.resolve(), candidate)
-        for parts in _HELPER_SHADOW_PACKAGE_MARKERS:
+        for parts in (("scripts", "__init__.py"), ("scripts", "scripts", "__init__.py")):
             candidate = PROJECT_ROOT.joinpath(*parts)
             if candidate.is_file():
                 ambiguity.append(str(candidate))
     if ambiguity:
         return False, (
-            "helper import ambiguity: shadow package layout at "
-            f"{', '.join(sorted(ambiguity))}; coverage guard/backup/lock proofs fail closed"
+            "helper import ambiguity: package/script shadow layout at "
+            f"{', '.join(sorted(set(ambiguity)))}; coverage guard/backup/lock proofs fail closed"
         )
     if len(found) > 1:
         return False, (
@@ -13880,6 +14170,13 @@ def scan_script(path: Path, *, root: Path) -> list[DeleteFinding]:
     visitor.readonly_connections = _ReadOnlyConnections(tree, aliases)
     visitor.tree = tree
     visitor.visit(tree)
+    helper_file_trusted = helper_trusted and _helper_like_tree(tree, path)
+    has_dynamic_marked = any(
+        _DYNAMIC_FRAGMENT_SENTINEL.lower() in value.lower()
+        for values in visitor.dynamic_sql_values.values()
+        for value in values
+    )
+    tainted_call_ids = _tainted_sql_call_ids(tree) if has_dynamic_marked else set()
     overlays = _collect_proof_overlays(tree, path, root) if helper_trusted else {}
     cli_audit = _analyze_cli(tree, aliases)
     lock_analysis = _WriterLockAnalysis(tree, aliases, trusted_helper=helper_trusted)
@@ -13913,20 +14210,18 @@ def scan_script(path: Path, *, root: Path) -> list[DeleteFinding]:
         marked_values = visitor.dynamic_sql_values.get(id(call), sql_values)
         for sql_index, sql in enumerate(sql_values):
             operations = _dangerous_operations(sql)
-            if not operations and (
-                function is None or getattr(function, "name", "") == "<entrypoint>"
+            marked = marked_values[sql_index] if sql_index < len(marked_values) else sql
+            if (
+                not operations
+                and not helper_file_trusted
+                and _DYNAMIC_FRAGMENT_SENTINEL.lower() in marked.lower()
             ):
-                marked = marked_values[sql_index] if sql_index < len(marked_values) else sql
-                dynamic_structure = _dynamic_structural_operation(marked)
-                if dynamic_structure is not None:
-                    operations = [
-                        (dynamic_structure[0], "", False, dynamic_structure[1])
-                    ]
-            if not operations and function is not None and (
-                getattr(function, "name", "") != "<entrypoint>"
-            ):
-                marked = marked_values[sql_index] if sql_index < len(marked_values) else sql
-                if _dynamic_cte_prefix_unsafe(marked):
+                tainted = id(call) in tainted_call_ids
+                module_level = function is None or getattr(function, "name", "") == "<entrypoint>"
+                if module_level:
+                    if tainted or not _sentinel_only_quoted(marked):
+                        operations = [("<dynamic>", "", False, "execute")]
+                elif _dynamic_cte_prefix_unsafe(marked) or tainted:
                     operations = [("<dynamic>", "", False, "execute")]
             for table, schema, has_where, operation in operations:
                 effective_readonly = readonly_kind
