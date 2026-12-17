@@ -27,6 +27,7 @@ from collections import defaultdict
 from typing import Any
 
 from app.core.backtest.contracts import (
+    ANNUAL_OBSERVATION_KINDS,
     PANEL_FORMULA_VERSION,
     BacktestError,
     PanelMetric,
@@ -511,6 +512,7 @@ def compute_industry_panel(
                     code, dt.date(y - 1, 12, 31), cutoff_y,
                     fields=("parent_net_profit", "net_profit", "total_equity_parent", "total_equity"),
                     certified_only=certified_only, allow_latest=allow_latest,
+                    observation_kinds=ANNUAL_OBSERVATION_KINDS,
                 )
                 pnp = _parent_net_profit(obs_y) if obs_y else None
                 eq = _parent_equity(obs_y) if obs_y else None

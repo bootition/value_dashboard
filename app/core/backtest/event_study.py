@@ -34,7 +34,7 @@ from app.core.backtest.contracts import (
 from app.core.backtest.data import BacktestData
 from app.core.backtest.fundamentals import build_stock_metrics, interval_total_return
 from app.core.backtest.industry_panel import compute_industry_panel
-from app.core.backtest.rules import evaluate_conditions, normalize_rule
+from app.core.backtest.rules import evaluate_conditions, normalize_rule, rule_hash
 
 
 # ── 小工具 ────────────────────────────────────────────────────────────
@@ -215,6 +215,13 @@ def classify_universe(
     min_years = eligible_cfg["min_listing_years"]
     age_threshold = _subtract_years(T, min_years) if min_years > 0 else None
     target_year = T.year - 1
+    st_available = bool(getattr(data, "st_status_available", True))
+    suspend_available = bool(getattr(data, "suspend_status_available", True))
+    status_gaps: list[str] = []
+    if not eligible_cfg["include_st"] and not st_available:
+        status_gaps.append("st_status_unavailable")
+    if not eligible_cfg["include_suspended"] and not suspend_available:
+        status_gaps.append("suspend_status_unavailable")
 
     entries: list[dict[str, Any]] = []
     outside = Counter()
@@ -240,6 +247,15 @@ def classify_universe(
         if age_threshold is not None and sec.listing_date > age_threshold:
             excluded["listing_age"] += 1
             entries.append({"stock_code": code, "group": "E", "exclusion_reason": "listing_age", "reasons": ["listing_age"]})
+            continue
+        if status_gaps:
+            # 状态数据缺失：不能把"未知"当成"非 ST / 非停牌"；fail-closed 进 U 并带原因
+            for gap in status_gaps:
+                u_reasons[gap] += 1
+            entries.append({
+                "stock_code": code, "group": "U", "reasons": list(status_gaps),
+                "status_gaps": list(status_gaps),
+            })
             continue
         if not eligible_cfg["include_st"] and sec.is_st_as_of(T):
             excluded["st"] += 1
@@ -311,6 +327,8 @@ def classify_universe(
             "outside_universe": _counts(outside),
         },
         "outside_universe": _counts(outside),
+        "status_gaps": status_gaps,
+        "status_availability": {"st": st_available, "suspended": suspend_available},
         "partition_ok": len(entries) == n_listed and sum(counts.values()) == n_listed,
         "entries": entries,
         "panel_summary": {
@@ -378,6 +396,7 @@ def run_event_study(
     max_unprovable_ratio: float = 0.01,
     walk_forward: Mapping[str, Any] | None = None,
     rule_selected_on: dt.date | str | None = None,
+    rule_selection: Mapping[str, Any] | None = None,
     run_ablation: bool = False,
     include_entries: bool = True,
 ) -> dict[str, Any]:
@@ -407,6 +426,36 @@ def run_event_study(
         if not calendar.has(d):
             raise BacktestError(f"formation date {d} is not a trading day in calendar")
 
+    current_rule_hash = rule_hash(norm)
+    effective_selected_on = as_date(rule_selected_on) if rule_selected_on is not None else None
+    rule_evidence: dict[str, Any] | None = None
+    if rule_selection is not None:
+        rs = dict(rule_selection)
+        sel_on = as_date(rs.get("selected_on"))
+        sel_hash = str(rs.get("rule_hash") or "").strip()
+        if sel_on is None:
+            raise BacktestError("rule_selection.selected_on is required")
+        if not sel_hash:
+            raise BacktestError("rule_selection.rule_hash is required (external rule hash evidence)")
+        if sel_hash != current_rule_hash:
+            raise PolicyViolation(
+                "rule hash changed after selection: current rule "
+                f"{current_rule_hash[:16]} != selected {sel_hash[:16]}; cannot inherit old rule_selected_on "
+                "or claim OOS (pre-register/version the rule before OOS)"
+            )
+        if effective_selected_on is not None and effective_selected_on != sel_on:
+            raise PolicyViolation(
+                f"rule_selected_on {effective_selected_on} disagrees with rule_selection.selected_on {sel_on}"
+            )
+        effective_selected_on = sel_on
+        rule_evidence = {
+            "selected_on": sel_on.isoformat(),
+            "rule_hash": sel_hash,
+            "evidence_ref": str(rs.get("evidence_ref") or ""),
+            "variant_id": str(rs.get("variant_id") or ""),
+        }
+    selection_verified = bool(rule_evidence is not None and effective_selected_on is not None)
+
     wf: dict[str, Any] | None = None
     if walk_forward is not None:
         wf = dict(walk_forward)
@@ -421,24 +470,35 @@ def run_event_study(
                 f"walk_forward train_end {wf['train_end']} overlaps/after test_start {wf['test_start']}; "
                 "in-sample tuning must end before OOS starts"
             )
-        if rule_selected_on is not None and as_date(rule_selected_on) > wf["test_start"]:
+        if effective_selected_on is not None and effective_selected_on > wf["test_start"]:
             raise PolicyViolation(
-                f"rule/parameter selection date {as_date(rule_selected_on)} is after OOS start "
+                f"rule/parameter selection date {effective_selected_on} is after OOS start "
                 f"{wf['test_start']}; selection may only use training data"
             )
 
-    def role_for(day: dt.date) -> str:
+    def evaluate_window(day: dt.date, exit_days: list[dt.date]) -> tuple[str, list[str]]:
+        """按 formation 与 **exit** 双边界判角色；跨界不得算 in_sample/oos。"""
         if wf is None:
-            return "not_split"
+            return "not_split", []
         ts, te = wf["test_start"], wf.get("test_end")
+        tre, trs = wf.get("train_end"), wf.get("train_start")
+        exits = [x for x in exit_days if x is not None]
         if day >= ts and (te is None or day <= te):
-            return "oos"
-        trs, tre = wf.get("train_start"), wf.get("train_end")
-        if trs is not None and tre is not None and trs <= day <= tre:
-            return "in_sample"
-        if tre is not None and day <= tre:
-            return "in_sample"
-        return "unassigned"
+            reasons: list[str] = []
+            if te is None:
+                reasons.append("oos_test_end_missing")
+            elif any(x > te for x in exits):
+                reasons.append("oos_exit_after_test_end")
+            if reasons:
+                return "straddling", reasons
+            return "oos", []
+        if tre is not None and day <= tre and (trs is None or day >= trs):
+            if any(x >= ts for x in exits):
+                return "straddling", ["in_sample_exit_crosses_test_start"]
+            return "in_sample", []
+        if tre is not None and day > tre and day < ts:
+            return "unassigned", ["formation_between_train_and_test"]
+        return "unassigned", ["formation_outside_walk_forward_windows"]
 
     cohorts: list[dict[str, Any]] = []
     for T in dates:
@@ -446,20 +506,21 @@ def run_event_study(
             data, T, rule=norm, taxonomy=taxonomy, level=level,
             lookback_years=lookback_years, hurdle=hurdle, hurdle_basis=hurdle_basis,
         )
+        status_gaps = list(cls.get("status_gaps", []))
         counts = cls["counts"]
         nA, nB, nU = counts["A"], counts["B"], counts["U"]
         eligible = nA + nB + nU
         u_ratio = nU / eligible if eligible else 0.0
-        role = role_for(T)
         cohort: dict[str, Any] = {
             "formation_date": T.isoformat(),
             "cutoff": cls["cutoff"],
-            "sample_role": role,
+            "sample_role": None,
             "partition_ok": cls["partition_ok"],
             "counts": counts,
             "outside_universe": cls["outside_universe"],
             "u_ratio": u_ratio,
-            "sample_role_note": None if wf is not None else "no walk_forward split provided",
+            "status_gaps": status_gaps,
+            "sample_role_note": None,
             "entries": [],
         }
         A_entries = [e for e in cls["entries"] if e["group"] == "A"]
@@ -522,13 +583,32 @@ def run_event_study(
                             rec["benchmark_return"] = bm.get("return")
                             rec["benchmark_basis"] = bm.get("basis")
                             rec["benchmark_status"] = bm.get("status")
-                            rec["good_outcome"] = _is_good(
-                                rec["gross_return"], rec["benchmark_return"], holding_days, good_spec
-                            )
+                            rec["good_outcome"] = None
+                            if good_spec["kind"] == "beat_benchmark" and bm.get("basis") != "total_return_index":
+                                rec["benchmark_not_total_return_for_good_outcome"] = True
+                            else:
+                                rec["good_outcome"] = _is_good(
+                                    rec["gross_return"], rec["benchmark_return"], holding_days, good_spec
+                                )
                         else:
                             rec["return_status"] = "UNPROVABLE"
                             rec["return_reason"] = tr.get("reason") or "unprovable"
                 evaluated.append(rec)
+        exit_days = [
+            dt.date.fromisoformat(r["exit_date"])
+            for r in evaluated
+            if r.get("exit_date")
+        ]
+        role, window_reasons = evaluate_window(T, exit_days)
+        cohort["sample_role"] = role
+        cohort["sample_role_note"] = (
+            "no walk_forward split provided" if wf is None
+            else None if role in ("in_sample", "oos")
+            else ";".join(window_reasons)
+        )
+        status_gaps = cohort["status_gaps"]
+        price_index_only = any(r.get("benchmark_basis") == "price_index" for r in evaluated)
+        limit_not_required = not require_limit_data
         # 汇总 A/B
         def _group_stats(group: str, rows: list[dict[str, Any]] = evaluated) -> dict[str, Any]:
             ge = [r for r in rows if r["group"] == group]
@@ -588,8 +668,21 @@ def run_event_study(
             reason_codes.append("horizon_incomplete")
         if first_entry_day is None:
             reason_codes.append("no_next_trading_day")
+        for gap in status_gaps:
+            if gap not in reason_codes:
+                reason_codes.append(str(gap))
+        for wr in window_reasons:
+            if wr not in reason_codes:
+                reason_codes.append(wr)
+        if price_index_only:
+            reason_codes.append("price_index_only_benchmark")
+        if limit_not_required:
+            reason_codes.append("limit_data_not_required")
         if good_none > 0:
-            reason_codes.append("benchmark_missing_for_good_outcome")
+            if any(r.get("benchmark_not_total_return_for_good_outcome") for r in evaluated):
+                reason_codes.append("benchmark_not_total_return_for_good_outcome")
+            else:
+                reason_codes.append("benchmark_missing_for_good_outcome")
         if not sample_ok:
             reason_codes.append("insufficient_sample")
         if u_ratio > max_u_ratio:
@@ -598,18 +691,19 @@ def run_event_study(
             reason_codes.append("return_unprovable_ratio_above_threshold")
         if nA + nB == 0:
             reason_codes.append("no_evaluable_a_b")
-        if role == "oos":
-            pass
+        window_blocked = role in ("straddling", "unassigned")
         # cohort verdict
         if not cls["partition_ok"] or not horizon_complete or first_entry_day is None or (nA + nB == 0):
             verdict = "FAIL"
-        elif good_none > 0:
+        elif window_blocked or good_none > 0:
             verdict = "PARTIAL"
         elif not sample_ok:
             verdict = "INSUFFICIENT_SAMPLE"
         elif (
             u_ratio > max_u_ratio
             or unprov_ratio > max_unprovable_ratio
+            or price_index_only
+            or limit_not_required
         ):
             verdict = "PARTIAL"
         else:
@@ -645,9 +739,14 @@ def run_event_study(
             },
             "verdict": verdict,
             "reason_codes": reason_codes,
-            "warnings": (["PRICE_INDEX_ONLY_BENCHMARK"] if any(
-                r.get("benchmark_basis") == "price_index" for r in evaluated
-            ) else []),
+            "window_issues": window_reasons,
+            "limit_data_required": bool(require_limit_data),
+            "price_index_only_benchmark": bool(price_index_only),
+            "warnings": (
+                (["PRICE_INDEX_ONLY_BENCHMARK", "NOT_TOTAL_RETURN_COMPARABLE"] if price_index_only else [])
+                + (["LIMIT_DATA_NOT_REQUIRED"] if limit_not_required else [])
+                + ([str(g) for g in status_gaps] if status_gaps else [])
+            ),
             "U": [
                 {"stock_code": e["stock_code"], "reasons": e.get("reasons", [])}
                 for e in U_entries
@@ -691,21 +790,48 @@ def run_event_study(
         }
 
     aggregate = _aggregate(cohorts)
+    aggregate["scope"] = "all_cohorts_exploratory_including_in_sample_and_straddling"
     oos_rows = [c for c in cohorts if c["sample_role"] == "oos"]
     in_rows = [c for c in cohorts if c["sample_role"] == "in_sample"]
+    straddling_rows = [c for c in cohorts if c["sample_role"] == "straddling"]
+    unassigned_rows = [c for c in cohorts if c["sample_role"] == "unassigned"]
+    all_certified = bool(cohorts) and all(c["verdict"] == "CERTIFIED" for c in cohorts)
+    can_claim_oos = bool(
+        wf is not None
+        and all_certified
+        and selection_verified
+        and oos_rows
+        and not straddling_rows
+        and not unassigned_rows
+    )
     oos_summary = {
         "available": bool(oos_rows),
+        "claimable": can_claim_oos,
         "n_cohorts": len(oos_rows),
         "aggregate": _aggregate(oos_rows) if oos_rows else None,
         "in_sample_n_cohorts": len(in_rows),
+        "straddling_n_cohorts": len(straddling_rows),
+        "unassigned_n_cohorts": len(unassigned_rows),
+    }
+    in_sample_summary = {
+        "available": bool(in_rows),
+        "n_cohorts": len(in_rows),
+        "aggregate": _aggregate(in_rows) if in_rows else None,
     }
     overall_reasons: list[str] = []
+    if wf is None:
+        overall_reasons.append("no_walk_forward_split")
+    else:
+        if not selection_verified:
+            overall_reasons.append("rule_selection_unverified")
+        if not oos_rows:
+            overall_reasons.append("no_oos_cohorts")
+        if straddling_rows:
+            overall_reasons.append("cohort_window_straddling")
+        if unassigned_rows:
+            overall_reasons.append("formations_outside_walk_forward_windows")
     verdict_counts = aggregate["verdict_counts"]
-    if wf is not None and not oos_rows:
-        overall_reasons.append("no_oos_cohorts")
-    if verdict_counts.get("CERTIFIED", 0) == len(cohorts) and cohorts and (
-        wf is None or bool(oos_rows)
-    ):
+    if can_claim_oos:
         overall_verdict = "CERTIFIED"
     elif cohorts and (
         verdict_counts.get("CERTIFIED", 0) + verdict_counts.get("PARTIAL", 0) + verdict_counts.get("INSUFFICIENT_SAMPLE", 0) > 0
@@ -714,21 +840,42 @@ def run_event_study(
     else:
         overall_verdict = "FAIL"
     seen: set[str] = set()
+    for r in list(overall_reasons):
+        if r not in seen:
+            seen.add(r)
     for c in cohorts:
         for r in c["reason_codes"]:
             if r not in seen:
                 seen.add(r)
                 overall_reasons.append(r)
     warnings: list[str] = []
-    if any(c["warnings"] for c in cohorts):
-        warnings.append("PRICE_INDEX_ONLY_BENCHMARK")
+    for c in cohorts:
+        for w in c["warnings"]:
+            if w not in warnings:
+                warnings.append(w)
     if wf is None:
         warnings.append("NO_WALK_FORWARD_SPLIT")
+    if wf is not None and not selection_verified:
+        warnings.append("RULE_SELECTION_UNVERIFIED")
     if entry_defer_days > 0:
         warnings.append(f"ENTRY_DEFERRED_UP_TO_{entry_defer_days}_DAYS")
     if any(c["metrics"]["return_unprovable_ratio_AB"] > 0 for c in cohorts):
         warnings.append("SOME_RETURNS_UNPROVABLE")
 
+    wf_report = {
+        "train_start": wf.get("train_start").isoformat() if wf and wf.get("train_start") else None,
+        "train_end": wf.get("train_end").isoformat() if wf and wf.get("train_end") else None,
+        "test_start": wf["test_start"].isoformat() if wf else None,
+        "test_end": wf.get("test_end").isoformat() if wf and wf.get("test_end") else None,
+        "rule_hash": current_rule_hash,
+        "rule_selected_on": effective_selected_on.isoformat() if effective_selected_on else None,
+        "rule_selection_evidence": rule_evidence,
+        "selection_verified": selection_verified,
+        "oos_claimable": can_claim_oos,
+        "role_rule": "in_sample: formation<=train_end AND all exit<test_start; oos: test_start<=formation<=test_end AND all exit<=test_end; else straddling/unassigned",
+        "roles": {c["formation_date"]: c["sample_role"] for c in cohorts},
+        "straddling_cohorts": [c["formation_date"] for c in straddling_rows],
+    }
     payload: dict[str, Any] = {
         "mode": "research_ab",
         "formula_version": EVENT_STUDY_FORMULA_VERSION,
@@ -738,6 +885,10 @@ def run_event_study(
         "benchmark_id": benchmark_id,
         "good_outcome": good_spec,
         "rule": norm,
+        "rule_hash": current_rule_hash,
+        "rule_selected_on": effective_selected_on.isoformat() if effective_selected_on else None,
+        "rule_selection": rule_evidence,
+        "selection_verified": selection_verified,
         "thresholds": {
             "min_A": min_A, "min_B": min_B, "max_u_ratio": max_u_ratio,
             "max_unprovable_ratio": max_unprovable_ratio,
@@ -747,8 +898,10 @@ def run_event_study(
             {k: (v.isoformat() if isinstance(v, dt.date) else v) for k, v in wf.items()}
             if wf is not None else None
         ),
+        "walk_forward_report": wf_report,
         "cohorts": cohorts,
         "aggregate": aggregate,
+        "in_sample_summary": in_sample_summary,
         "oos_summary": oos_summary,
         "overall_verdict": overall_verdict,
         "reason_codes": overall_reasons,
@@ -762,6 +915,9 @@ def run_event_study(
             "exit_policy": f"close_of_trading_day_{holding_days}_after_entry",
             "rights_policy": rights_policy,
             "good_outcome_frozen": True,
+            "require_limit_data": bool(require_limit_data),
+            "rule_selection_verified": selection_verified,
+            "oos_claimable": can_claim_oos,
         },
     }
 
@@ -790,7 +946,7 @@ def run_event_study(
                 entry_defer_days=entry_defer_days, require_limit_data=require_limit_data,
                 min_A=min_A, min_B=min_B, max_u_ratio=max_u_ratio,
                 max_unprovable_ratio=max_unprovable_ratio,
-                walk_forward=wf, rule_selected_on=rule_selected_on,
+                walk_forward=wf, rule_selected_on=None, rule_selection=None,
                 run_ablation=False, include_entries=False,
             )
             def _delta(key: str, sub_result: dict[str, Any] = sub) -> float | None:

@@ -11,12 +11,14 @@ from app.core.backtest import (
     PolicyViolation,
     SecurityInfo,
     SyntheticBacktestData,
+    classify_universe,
     interval_total_return,
     make_bar,
     replay_run,
     run_backtest,
     run_event_study,
 )
+from app.core.backtest.rules import rule_hash
 from tests.regression.test_backtest_pit_panel import _rule, make_fixture
 
 WALK_FORWARD = {
@@ -25,12 +27,22 @@ WALK_FORWARD = {
 }
 
 
+def _selection(rule=None):
+    return {
+        "selected_on": "2020-12-31",
+        "rule_hash": rule_hash(rule if rule is not None else _rule()),
+        "evidence_ref": "test:preregistered_rule_v1",
+        "variant_id": "test_rule_v1",
+    }
+
+
 def _defn(**overrides):
     base = {
         "mode": "research_ab", "rule": _rule(), "benchmark_id": "BM",
         "good_outcome": {"kind": "beat_benchmark"},
         "formation": {"frequency": "annual", "start": "2019-01-01", "end": "2021-12-31", "holding_days": 40},
         "walk_forward": WALK_FORWARD, "rule_selected_on": "2020-12-31",
+        "rule_selection": _selection(),
         "thresholds": {"min_A": 2, "min_B": 2, "max_u_ratio": 0.05, "max_unprovable_ratio": 0.05},
         "research": {"run_ablation": True},
     }
@@ -216,3 +228,122 @@ def test_price_index_benchmark_is_labeled_not_total_return():
     c = payload["cohorts"][0]
     assert c["entries"][0]["benchmark_basis"] == "price_index"
     assert "PRICE_INDEX_ONLY_BENCHMARK" in c["warnings"]
+    # 价格指数不得输出"跑赢基准"好结果/密度（beat_benchmark 需要全收益基准）；整体不得 CERTIFIED
+    assert payload["overall_verdict"] != "CERTIFIED"
+    assert c["verdict"] != "CERTIFIED"
+    assert c["metrics"]["density_A"] is None and c["metrics"]["density_B"] is None
+    assert "price_index_only_benchmark" in payload["reason_codes"]
+    assert "benchmark_not_total_return_for_good_outcome" in payload["reason_codes"]
+    assert payload["oos_summary"]["claimable"] is False
+
+
+def test_rule_selection_must_be_preregistered_hash_and_verified():
+    data = make_fixture(corrected=("S2", 2019))
+    # 没有外部 rule_selection 证据：rule_selected_on 只是自填，不得 CERTIFIED / 不得宣称 OOS
+    no_evidence = _defn()
+    no_evidence.pop("rule_selection")
+    no_evidence.pop("rule_selected_on")
+    run = run_backtest(no_evidence, data)
+    assert run["verdict"] != "CERTIFIED"
+    assert "rule_selection_unverified" in run["reason_codes"]
+    assert run["payload"]["selection_verified"] is False
+    assert run["payload"]["oos_summary"]["claimable"] is False
+    assert run["payload"]["walk_forward_report"]["selection_verified"] is False
+    # 规则在选定后被改（hash 变）但沿用旧 selection 证据 → 严格拒绝
+    changed_rule = _rule()
+    changed_rule["conditions"].append({"field": "stock.net_margin", "op": ">=", "value": 0.0})
+    bad = _defn(rule=changed_rule)
+    bad["rule_selection"] = _selection()  # 旧规则 hash
+    with pytest.raises(PolicyViolation):
+        run_backtest(bad, data)
+    # rule_selection.selected_on 与 rule_selected_on 不一致 → 拒绝
+    mismatch = _defn()
+    mismatch["rule_selected_on"] = "2020-06-01"
+    with pytest.raises(PolicyViolation):
+        run_backtest(mismatch, data)
+    # 正确证据：可 CERTIFIED，且报告暴露 rule hash / 边界 / selected_on
+    ok = run_backtest(_defn(), data)
+    assert ok["verdict"] == "CERTIFIED", ok["reason_codes"]
+    wf = ok["payload"]["walk_forward_report"]
+    assert wf["rule_selected_on"] == "2020-12-31"
+    assert wf["rule_hash"] == rule_hash(_rule())
+    assert wf["train_end"] == "2020-12-31" and wf["test_start"] == "2021-01-01"
+    assert ok["payload"]["selection_verified"] is True and wf["oos_claimable"] is True
+
+
+def test_window_boundaries_use_exit_date_straddling_blocks_certified():
+    data = make_fixture()
+    # 持有 200 交易日：2020 形成日的 exit 跨入 2021 test；2021 形成日的 exit 越过 2021-12-31 test_end
+    defn = _defn(formation={"frequency": "annual", "start": "2019-01-01", "end": "2021-12-31", "holding_days": 200},
+                 research={"run_ablation": False})
+    run = run_backtest(defn, data)
+    p = run["payload"]
+    roles = {c["formation_date"]: c["sample_role"] for c in p["cohorts"]}
+    assert roles["2019-05-01"] == "in_sample"
+    assert roles["2020-05-01"] == "straddling"
+    assert roles["2021-05-03"] == "straddling"
+    c2020 = next(c for c in p["cohorts"] if c["formation_date"] == "2020-05-01")
+    c2021 = next(c for c in p["cohorts"] if c["formation_date"] == "2021-05-03")
+    assert "in_sample_exit_crosses_test_start" in c2020["reason_codes"]
+    assert "oos_exit_after_test_end" in c2021["reason_codes"]
+    # 实际 exit 边界证明
+    exits_2020 = [e["exit_date"] for e in c2020["entries"] if e["exit_date"]]
+    exits_2021 = [e["exit_date"] for e in c2021["entries"] if e["exit_date"]]
+    assert exits_2020 and all(x >= "2021-01-01" for x in exits_2020)
+    assert exits_2021 and all(x > "2021-12-31" for x in exits_2021)
+    assert run["verdict"] != "CERTIFIED"
+    assert "cohort_window_straddling" in run["reason_codes"]
+    assert p["oos_summary"]["claimable"] is False
+    assert p["oos_summary"]["n_cohorts"] == 0
+    assert c2020["verdict"] != "CERTIFIED" and c2021["verdict"] != "CERTIFIED"
+
+
+def test_no_walk_forward_cannot_claim_certified_or_oos():
+    data = make_fixture()
+    defn = _defn(walk_forward=None, rule_selection=None, rule_selected_on=None, research={"run_ablation": False})
+    run = run_backtest(defn, data)
+    assert run["verdict"] != "CERTIFIED"
+    assert "no_walk_forward_split" in run["reason_codes"]
+    p = run["payload"]
+    assert p["walk_forward_report"]["selection_verified"] is False
+    assert p["walk_forward_report"]["oos_claimable"] is False
+    assert p["oos_summary"]["available"] is False and p["oos_summary"]["claimable"] is False
+    assert all(c["sample_role"] == "not_split" for c in p["cohorts"])
+    assert "NO_WALK_FORWARD_SPLIT" in run["payload"]["warnings"]
+
+
+def test_require_limit_data_false_blocks_certified():
+    data = make_fixture()
+    defn = _defn(execution={"rights_policy": "decline", "entry_defer_days": 0, "require_limit_data": False},
+                 research={"run_ablation": False})
+    run = run_backtest(defn, data)
+    assert run["verdict"] == "PARTIAL"
+    assert "limit_data_not_required" in run["reason_codes"]
+    assert all(c["verdict"] != "CERTIFIED" for c in run["payload"]["cohorts"])
+    assert run["payload"]["audit"]["require_limit_data"] is False
+
+
+def test_missing_st_or_suspension_status_is_u_not_silent_non_st():
+    data = make_fixture()
+    data.st_status_available = False
+    r = _rule()
+    res = classify_universe(data, dt.date(2020, 5, 1), rule=r)
+    assert res["status_gaps"] == ["st_status_unavailable"]
+    assert res["counts"]["A"] == 0 and res["counts"]["B"] == 0 and res["counts"]["U"] == 6
+    assert all("st_status_unavailable" in e.get("reasons", []) for e in res["entries"])
+    assert res["partition_ok"] is True
+    data.st_status_available = True
+    data.suspend_status_available = False
+    res2 = classify_universe(data, dt.date(2020, 5, 1), rule=r)
+    assert res2["status_gaps"] == ["suspend_status_unavailable"]
+    assert res2["counts"]["U"] == 6 and res2["counts"]["A"] == 0
+    # 即使显式 include_st=True，停牌状态缺失仍不能 silently pass（include_suspended=False）
+    # 事件研究端：status gap → cohort FAIL / overall FAIL，原因带进 reason_codes
+    data2 = make_fixture()
+    data2.st_status_available = False
+    run = run_backtest(_defn(formation={"frequency": "annual", "start": "2019-01-01", "end": "2019-12-31", "holding_days": 40},
+                             research={"run_ablation": False}), data2)
+    assert run["verdict"] == "FAIL"
+    assert "st_status_unavailable" in run["reason_codes"]
+    assert run["payload"]["cohorts"][0]["counts"]["U"] == 6
+    assert run["payload"]["cohorts"][0]["status_gaps"] == ["st_status_unavailable"]

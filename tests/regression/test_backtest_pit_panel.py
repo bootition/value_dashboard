@@ -5,11 +5,13 @@
 
 from __future__ import annotations
 
+import dataclasses
 import datetime as dt
 
 import pytest
 
 from app.core.backtest import (
+    DataContractError,
     FinancialObservation,
     IndustryObservation,
     RuleError,
@@ -71,6 +73,7 @@ def _fin_series(code, year, *, missing=False, certified=True):
             field_name=f, value=float(v), available_at=avail,
             version_key=f"{code}-{year}-{f}-orig", certified=certified,
             announcement_id=f"{code}-{year}", source="synthetic",
+            observation_kind="annual_report",
         )
         for f, v in out.items()
     ]
@@ -117,6 +120,10 @@ def make_fixture(
                 level1_code=code_name, level1_name=code_name, level2_code=code_name, level2_name=code_name,
                 report_date=dt.date(year, 12, 31), available_at=dt.datetime(year + 1, 4, 30, 8, 0),
                 certified=True, source="synthetic",
+                availability_basis="max_statutory_and_announcement",
+                statutory_deadline=dt.date(year + 1, 4, 30),
+                actual_announcement_at=dt.datetime(year + 1, 4, 30, 8, 0),
+                announcement_evidence_ref=f"synthetic:ind:{code}:{year}",
             ))
         for year in range(2018, 2023):
             shares.append(ShareObservation(
@@ -167,6 +174,7 @@ def make_fixture(
                     field_name=obs.field_name, value=float(new_val), available_at=corr_avail,
                     version_key=f"{code}-{year}-{obs.field_name}-corr", certified=True,
                     revision_kind="correction", version_order=1, announcement_id="corr-ann",
+                    observation_kind="annual_report",
                 ))
     bench = []
     level = 1000.0
@@ -380,3 +388,111 @@ def test_rule_hash_stable_and_demo_l_never_backtest_eligible():
     pp = run_backtest({"mode": "industry_panel", "panel": {"as_of": "2020-05-01", "mode": "P"}}, data)
     assert pp["payload"]["backtest_eligible"] is True
     assert pp["audit"]["latest_restated_used"] is False
+
+
+def _clone_payload(p, *, industry=None, financial=None):
+    return SyntheticBacktestData(
+        calendar=p["trading_dates"], securities=p["securities"], prices=p["prices"],
+        corporate_actions=p["corporate_actions"], terminals=p["terminals"],
+        financial=financial if financial is not None else p["financial_observations"],
+        industry=industry if industry is not None else p["industry_observations"],
+        shares=p["share_observations"], benchmarks=p["benchmarks"],
+    )
+
+
+def test_industry_late_announcement_not_visible_and_statutory_basis_not_pit_verified():
+    """标签法定 4/30、真实财报/公告 5/20、cutoff 5/6：不得给出该股行业标签/分组。"""
+    base = make_fixture()
+    p = base.snapshot_payload()
+    s1_late = None
+    inds = []
+    for o in p["industry_observations"]:
+        if o.stock_code == "S1":
+            if o.report_date.year != 2019:
+                continue
+            s1_late = dataclasses.replace(
+                o,
+                availability_basis="max_statutory_and_announcement",
+                statutory_deadline=dt.date(2020, 4, 30),
+                actual_announcement_at=dt.datetime(2020, 5, 20, 20, 0),
+                available_at=dt.datetime(2020, 5, 20, 20, 0),
+                announcement_evidence_ref="test:late-announcement-2020-05-20",
+            )
+            inds.append(s1_late)
+            continue
+        inds.append(o)
+    assert s1_late is not None
+    data = _clone_payload(p, industry=inds)
+    cutoff = dt.datetime(2020, 5, 6, 15, 0)
+    assert data.industry_as_of("S1", cutoff, taxonomy="capco_association", certified_only=True) is None
+    assert data.industry_as_of("S2", cutoff, taxonomy="capco_association", certified_only=True) is not None
+    res = classify_universe(data, dt.date(2020, 5, 6), rule=_rule())
+    s1 = next(e for e in res["entries"] if e["stock_code"] == "S1")
+    assert s1["group"] == "U"
+    assert "missing_or_uncertified_industry" in ";".join(s1["reasons"])
+    # 5/20 20:00 之后真实公告可见才可用于分组
+    after = data.industry_as_of("S1", dt.datetime(2020, 5, 20, 21, 0), taxonomy="capco_association", certified_only=True)
+    assert after is not None and after.available_at == dt.datetime(2020, 5, 20, 20, 0)
+    # 构造时 available_at 早于 max(法定截止日, 真实公告) → 拒绝
+    with pytest.raises(DataContractError):
+        dataclasses.replace(s1_late, available_at=dt.datetime(2020, 4, 30, 8, 0))
+    # basis 仅 statutory_report_deadline：即使 certified=True 也不是 P 可认证（pit_verified=False）
+    stat = dataclasses.replace(
+        s1_late, availability_basis="statutory_report_deadline", certified=True,
+        available_at=dt.datetime(2020, 4, 30, 8, 0),
+    )
+    assert stat.pit_verified is False
+    stat_inds = [stat if o.stock_code == "S1" and o.report_date.year == 2019 else o for o in inds]
+    data_stat = _clone_payload(p, industry=stat_inds)
+    assert data_stat.industry_as_of("S1", cutoff, taxonomy="capco_association", certified_only=True) is None
+    # L/描述性路径仍可读取该观察（但明确不可回测）
+    assert data_stat.industry_as_of("S1", None, taxonomy="capco_association", allow_latest=True) is not None
+    panel_p = compute_industry_panel(data_stat, "2022-05-02", mode="P")
+    assert "S1" in panel_p["industry_unknown_codes"] or all(
+        m["value"] is None for m in panel_p["rows"][0]["metrics"].values()
+    )
+    # 认证撤回（全 certified=False）→ P 面板无行，不得复用旧结论
+    uncert_inds = [dataclasses.replace(o, certified=False) for o in p["industry_observations"]]
+    data_unc = _clone_payload(p, industry=uncert_inds)
+    run_p = run_backtest({"mode": "industry_panel", "panel": {"as_of": "2022-05-02", "mode": "P"}}, data_unc)
+    assert run_p["verdict"] == "FAIL" and "no_industry_panel_rows" in run_p["reason_codes"]
+
+
+def test_express_report_is_not_treated_as_annual_financials():
+    base = make_fixture()
+    p = base.snapshot_payload()
+    s1_2019 = [o for o in _fin_series("S1", 2019)]
+    express = [
+        dataclasses.replace(
+            o, observation_kind="express_report", available_at=dt.datetime(2020, 1, 20, 8, 0),
+            version_key=f"express-{o.field_name}", announcement_id="express-2019",
+        )
+        for o in s1_2019
+    ]
+    data = _clone_payload(p, financial=[*p["financial_observations"], *express])
+    cutoff_ex = dt.datetime(2020, 2, 14, 15, 0)
+    sm = build_stock_metrics(data, "S1", cutoff_ex, target_year=2019)
+    assert sm["target_year_available"] is False
+    assert sm["metrics"]["roic_nopat"] is None  # 快报不得当年报
+    stock_rule = {"name": "stock_only", "match": "all",
+                  "conditions": [{"field": "stock.roic_nopat", "op": ">=", "value": 0.05}],
+                  "eligible": {"include_st": False, "include_suspended": False, "min_listing_years": 1}}
+    early = classify_universe(data, dt.date(2020, 2, 14), rule=stock_rule)
+    assert next(e for e in early["entries"] if e["stock_code"] == "S1")["group"] == "U"
+    # 年报 2020-04-20 可见后才可用
+    later = classify_universe(data, dt.date(2020, 5, 1), rule=stock_rule)
+    assert next(e for e in later["entries"] if e["stock_code"] == "S1")["group"] == "A"
+
+
+def test_panel_verdict_small_sample_or_missing_core_metrics_not_certified():
+    data = make_fixture()
+    run = run_backtest({"mode": "industry_panel", "panel": {"as_of": "2022-05-02", "mode": "P"}}, data)
+    assert run["verdict"] == "PARTIAL"
+    reasons = run["reason_codes"]
+    assert any(r.startswith("industry_small_sample:") for r in reasons)
+    assert any(r.startswith("industry_metric_unavailable:") for r in reasons) or any(
+        r.startswith("industry_small_sample:") for r in reasons
+    )
+    # 每个 P 行都有 coverage 字段；覆盖不足/核心指标 null 出现即不能 CERTIFIED
+    rows = run["payload"]["rows"]
+    assert rows and all("coverage" in r["details"] for r in rows)

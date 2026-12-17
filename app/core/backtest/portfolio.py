@@ -41,6 +41,7 @@ from app.core.backtest.event_study import (
     sell_block_reason,
 )
 from app.core.backtest.fundamentals import (
+    corporate_action_policy,
     interval_total_return,  # noqa: F401  (re-export convenience)
 )
 from app.core.backtest.metrics import compute_nav_metrics
@@ -48,11 +49,19 @@ from app.core.backtest.metrics import compute_nav_metrics
 #: 默认研究费用表（须 G0/根代理核源；历史费率可能需补充/修订；缺适用条目时不会默认 0）。
 DEFAULT_FEE_SCHEDULE: tuple[dict[str, Any], ...] = (
     {
-        "effective_from": None, "effective_to": "2023-08-27",
+        # 2022-04-29 前：过户费 0.002% 双向；印花税卖出 0.1%；佣金 0.025% 最低 5 元
+        "effective_from": None, "effective_to": "2022-04-28",
+        "commission_rate": 0.00025, "min_commission": 5.0,
+        "stamp_duty_sell": 0.001, "transfer_fee_rate": 0.00002,
+    },
+    {
+        # 2022-04-29 起过户费降至 0.001%；印花税仍 0.1%
+        "effective_from": "2022-04-29", "effective_to": "2023-08-27",
         "commission_rate": 0.00025, "min_commission": 5.0,
         "stamp_duty_sell": 0.001, "transfer_fee_rate": 0.00001,
     },
     {
+        # 2023-08-28 起印花税减半至 0.05%
         "effective_from": "2023-08-28", "effective_to": None,
         "commission_rate": 0.00025, "min_commission": 5.0,
         "stamp_duty_sell": 0.0005, "transfer_fee_rate": 0.00001,
@@ -177,6 +186,8 @@ def run_portfolio(
     taxonomy: str = "capco_association",
     level: str = "L1",
     rights_policy: str = "decline",
+    share_event_policy: str = "verified_only",
+    conflict_policy: str = "prefer_dividends",
     lot_size: int = 100,
     fee_schedule: Iterable[Mapping[str, Any]] | None = None,
     slippage_bps: float = 0.0,
@@ -253,6 +264,7 @@ def run_portfolio(
             "counts": counts,
             "u_ratio": (counts["U"] / eligible) if eligible else 0.0,
             "partition_ok": cls["partition_ok"],
+            "status_gaps": list(cls.get("status_gaps", [])),
         }
         exec_plans[E] = plan
         rebalances.append(plan)
@@ -368,6 +380,20 @@ def run_portfolio(
             if blk is not None:
                 _add_unfilled(E, code, "SELL", sell_qty, blk, decision="rebalance_exit" if code not in target_set else "rebalance_trim", intended_value=sell_qty * bar.open)
                 continue
+            # 卖出流动性上限（与买入对称）：单日单票最多成交 volume*max_participation_pct；剩余记 liquidity
+            liquidity_remainder = 0.0
+            if max_participation_pct is not None:
+                if bar.volume is None:
+                    _add_unfilled(E, code, "SELL", sell_qty, "liquidity_volume_missing", decision="rebalance_exit" if code not in target_set else "rebalance_trim")
+                    continue
+                cap_shares = float(math.floor(float(bar.volume) * max_participation_pct))
+                if cap_shares <= 1e-9:
+                    _add_unfilled(E, code, "SELL", sell_qty, "liquidity", decision="rebalance_exit" if code not in target_set else "rebalance_trim", intended_value=sell_qty * bar.open)
+                    continue
+                if sell_qty > cap_shares:
+                    liquidity_remainder = sell_qty - cap_shares
+                    sell_qty = cap_shares
+            intended_sell = sell_qty
             exec_px = float(bar.open) * (1.0 - slippage_bps / 10000.0)
             notional = sell_qty * exec_px
             fees = fee_for_trade("SELL", notional, E, schedule)
@@ -382,7 +408,7 @@ def run_portfolio(
             trades.append({
                 "trade_date": E.isoformat(), "stock_code": code, "side": "SELL",
                 "decision_reason": "rebalance_exit" if code not in target_set else "rebalance_trim",
-                "intended_shares": round(sell_qty, 4), "filled_shares": round(sell_qty, 4),
+                "intended_shares": round(intended_sell, 4), "filled_shares": round(sell_qty, 4),
                 "price_raw": float(bar.open), "exec_price": round(exec_px, 6),
                 "slippage_cost": round(slip_cost, 4),
                 **{k: round(v, 4) for k, v in fees.items()},
@@ -390,11 +416,16 @@ def run_portfolio(
                 "acquisition_date_note": "FIFO lots acquired before trade_date only (T+1)",
                 "evidence_ref": "daily_market:" + E.isoformat(),
             })
-            # T+1 后仍有不可卖剩余（如除权日新送转股）且已非目标 → 如实记录
-            if code not in target_set:
-                remain = float(sum(float(lot["shares"]) for lot in positions.get(code, [])))
-                if remain > 1e-9:
-                    _add_unfilled(E, code, "SELL", remain, "t_plus_one", decision="rebalance_exit", intended_value=remain * float(bar.close))
+            if liquidity_remainder > 1e-9:
+                _add_unfilled(
+                    E, code, "SELL", liquidity_remainder, "liquidity",
+                    decision="rebalance_exit" if code not in target_set else "rebalance_trim",
+                    intended_value=liquidity_remainder * float(bar.open),
+                )
+            # T+1 当日新批次（如除权日送转股）不可卖 → 仅对未卖出的当日批次记 t_plus_one
+            t1_remain = max(cur_total - eligible, 0.0)
+            if code not in target_set and t1_remain > 1e-9:
+                _add_unfilled(E, code, "SELL", t1_remain, "t_plus_one", decision="rebalance_exit", intended_value=t1_remain * float(bar.close))
 
         # ② 买入（目标等权缺口，整手，费用/现金/流动性约束）
         for code in targets:
@@ -418,15 +449,18 @@ def run_portfolio(
                 _add_unfilled(E, code, "BUY", desired, blk, decision="rebalance_entry", intended_value=desired * exec_px)
                 continue
             qty = desired
+            liq_remainder = 0.0
             if max_participation_pct is not None:
                 if bar.volume is None:
                     _add_unfilled(E, code, "BUY", desired, "liquidity_volume_missing", decision="rebalance_entry", intended_value=desired * exec_px)
                     continue
                 cap_qty = float(math.floor(float(bar.volume) * max_participation_pct / lot_size) * lot_size)
-                qty = min(qty, cap_qty)
-                if qty <= 0:
+                if cap_qty <= 0:
                     _add_unfilled(E, code, "BUY", desired, "liquidity", decision="rebalance_entry", intended_value=desired * exec_px)
                     continue
+                if qty > cap_qty:
+                    liq_remainder = qty - cap_qty
+                    qty = cap_qty
             # 现金约束：费用后现金不得为负
             affordable = qty
             while affordable > 1e-9:
@@ -437,7 +471,13 @@ def run_portfolio(
                 affordable -= lot_size
             if affordable <= 1e-9:
                 _add_unfilled(E, code, "BUY", qty, "cash", decision="rebalance_entry", intended_value=qty * exec_px)
+                if liq_remainder > 1e-9:
+                    _add_unfilled(E, code, "BUY", liq_remainder, "liquidity", decision="rebalance_entry", intended_value=liq_remainder * exec_px)
                 continue
+            if liq_remainder > 1e-9:
+                _add_unfilled(E, code, "BUY", liq_remainder, "liquidity", decision="rebalance_entry", intended_value=liq_remainder * exec_px)
+            if affordable < qty:
+                _add_unfilled(E, code, "BUY", qty - affordable, "cash", decision="rebalance_entry", intended_value=(qty - affordable) * exec_px)
             qty = affordable
             notional = qty * exec_px
             fees = fee_for_trade("BUY", notional, E, schedule)
@@ -450,7 +490,7 @@ def run_portfolio(
             trades.append({
                 "trade_date": E.isoformat(), "stock_code": code, "side": "BUY",
                 "decision_reason": "rebalance_entry",
-                "intended_shares": round(desired, 4) if max_participation_pct is None else round(qty, 4),
+                "intended_shares": round(desired, 4),
                 "filled_shares": round(qty, 4),
                 "price_raw": float(bar.open), "exec_price": round(exec_px, 6),
                 "slippage_cost": round(slip_cost, 4),
@@ -499,66 +539,115 @@ def run_portfolio(
                     flags.append("delist_unsettled")
                     # 不强平：保留持仓，按最后有效收盘盯市
         # 1) 公司行动（除权日 d；按 d 开盘前持仓 = 前一日收盘持仓）
+        #    与 total_return 同一政策（corporate_action_policy）：partial/unresolved/quarantined/
+        #    announcement_after_event 一律不入账；每条事件（应用或跳过）都记 status/flags/applied。
         for code in sorted(list(positions)):
             evs = events_by_day.get(code, {}).get(d, [])
             for ev in evs:
-                if str(ev.status) == "quarantined":
-                    corporate_action_log.append({"trade_date": d.isoformat(), "stock_code": code, "event": "quarantined_skipped"})
-                    continue
                 lots = positions.get(code, [])
                 if not lots:
                     continue
                 entitled = float(sum(float(lot["shares"]) for lot in lots))
-                if ev.cash_per_share and ev.cash_per_share > 0:
-                    div_cash = entitled * float(ev.cash_per_share)
+                event_base = {
+                    "trade_date": d.isoformat(), "stock_code": code,
+                    "event_date": ev.event_date.isoformat(), "status": str(ev.status),
+                    "flags": list(ev.flags),
+                    "announcement_date": ev.announcement_date.isoformat() if ev.announcement_date else None,
+                    "entitled_shares": round(entitled, 4),
+                }
+                # 公告日晚于除权日 → 除权时未知，不得入账（判 PARTIAL）
+                if ev.announcement_date is not None and ev.announcement_date > ev.event_date:
+                    flags.append("announcement_after_event")
+                    corporate_action_log.append({
+                        **event_base, "type": "corporate_action_skipped", "applied": False,
+                        "reason": "announcement_after_event",
+                    })
+                    continue
+                if str(ev.status) == "quarantined":
+                    corporate_action_log.append({
+                        **event_base, "type": "corporate_action_skipped", "applied": False,
+                        "reason": "event_quarantined",
+                    })
+                    continue
+                policy = corporate_action_policy(
+                    ev, rights_policy=rights_policy,
+                    share_event_policy=share_event_policy, conflict_policy=conflict_policy,
+                )
+                if not policy["apply"]:
+                    flags.append(
+                        "corporate_action_partial_event" if policy["partial"]
+                        else "corporate_action_unresolved_event"
+                    )
+                    corporate_action_log.append({
+                        **event_base, "type": "corporate_action_skipped", "applied": False,
+                        "reason": policy["reason"], "policy_flags": list(policy["flags"]),
+                        "policy_status": policy["status"],
+                        "excluded_share_units": round(float(policy["excluded_share_units"]), 6),
+                    })
+                    continue
+                policy_flags = list(policy["flags"])
+                if policy["ignorable_decline_rights_price"]:
+                    policy_flags.append("rights_price_missing_ignored_under_decline")
+                if ev.announcement_date is None:
+                    policy_flags.append("announcement_date_missing")
+                applied_base = {
+                    **event_base, "applied": True, "type": None,
+                    "flags": policy_flags, "policy_flags": list(policy["flags"]),
+                    "policy_status": policy["status"],
+                }
+                cash_per = float(policy["cash"])
+                bonus = float(policy["bonus"])
+                transfer = float(policy["transfer"])
+                rights_ratio = float(policy["rights_ratio"])
+                rights_price = float(policy["rights_price"])
+                acted = False
+                if cash_per > 0:
+                    acted = True
+                    div_cash = entitled * cash_per
                     cash += div_cash
                     corporate_action_log.append({
-                        "trade_date": d.isoformat(), "stock_code": code, "type": "cash_dividend",
-                        "entitled_shares": round(entitled, 4), "cash_per_share": float(ev.cash_per_share),
-                        "cash": round(div_cash, 4), "cash_date_basis": "ex_date", "tax_basis": "pre_tax_dividend",
+                        **applied_base, "type": "cash_dividend",
+                        "cash_per_share": cash_per, "cash": round(div_cash, 4),
+                        "cash_date_basis": "ex_date", "tax_basis": "pre_tax_dividend",
                     })
-                add_shares = entitled * (float(ev.bonus_per_share or 0.0) + float(ev.transfer_per_share or 0.0))
+                add_shares = entitled * (bonus + transfer)
                 if add_shares > 1e-12:
+                    acted = True
                     positions[code].append({"shares": float(add_shares), "acquired_on": d})
                     corporate_action_log.append({
-                        "trade_date": d.isoformat(), "stock_code": code, "type": "bonus_or_transfer",
-                        "entitled_shares": round(entitled, 4), "new_shares": round(add_shares, 4),
-                        "acquired_on": d.isoformat(),
+                        **applied_base, "type": "bonus_or_transfer",
+                        "bonus_per_share": bonus, "transfer_per_share": transfer,
+                        "new_shares": round(add_shares, 4), "acquired_on": d.isoformat(),
                     })
-                if ev.rights_ratio is not None and ev.rights_ratio > 0:
-                    if rights_policy == "subscribe":
-                        if ev.rights_price is None or ev.rights_price <= 0:
-                            warnings.append("RIGHTS_UNRESOLVED_SUBSCRIBE")
-                            flags.append("rights_unresolved")
+                if policy["has_rights"]:
+                    acted = True
+                    if rights_policy == "subscribe" and policy["exercised"]:
+                        cost = entitled * rights_ratio * rights_price
+                        new_sh = entitled * rights_ratio
+                        if cash + 1e-9 >= cost:
+                            cash -= cost
+                            positions[code].append({"shares": float(new_sh), "acquired_on": d})
                             corporate_action_log.append({
-                                "trade_date": d.isoformat(), "stock_code": code, "type": "rights_unresolved",
-                                "rights_ratio": ev.rights_ratio, "rights_price": ev.rights_price,
-                                "policy": rights_policy,
+                                **applied_base, "type": "rights_subscribed",
+                                "new_shares": round(new_sh, 4), "cash_paid": round(cost, 4),
+                                "rights_price": rights_price,
                             })
                         else:
-                            cost = entitled * float(ev.rights_ratio) * float(ev.rights_price)
-                            new_sh = entitled * float(ev.rights_ratio)
-                            if cash + 1e-9 >= cost:
-                                cash -= cost
-                                positions[code].append({"shares": float(new_sh), "acquired_on": d})
-                                corporate_action_log.append({
-                                    "trade_date": d.isoformat(), "stock_code": code, "type": "rights_subscribed",
-                                    "entitled_shares": round(entitled, 4), "new_shares": round(new_sh, 4),
-                                    "cash_paid": round(cost, 4), "rights_price": float(ev.rights_price),
-                                })
-                            else:
-                                warnings.append("RIGHTS_DECLINED_INSUFFICIENT_CASH")
-                                flags.append("rights_unexercised_insufficient_cash")
-                                corporate_action_log.append({
-                                    "trade_date": d.isoformat(), "stock_code": code, "type": "rights_lapsed_insufficient_cash",
-                                    "entitled_shares": round(entitled, 4), "rights_ratio": ev.rights_ratio,
-                                })
-                    else:  # decline：不认购，不增股、不出现金；除权损失由原始价体现
+                            warnings.append("RIGHTS_DECLINED_INSUFFICIENT_CASH")
+                            flags.append("rights_unexercised_insufficient_cash")
+                            corporate_action_log.append({
+                                **applied_base, "type": "rights_lapsed_insufficient_cash",
+                                "rights_ratio": rights_ratio,
+                            })
+                    else:
                         corporate_action_log.append({
-                            "trade_date": d.isoformat(), "stock_code": code, "type": "rights_declined",
-                            "entitled_shares": round(entitled, 4), "rights_ratio": ev.rights_ratio,
-                            "policy": "decline",
+                            **applied_base, "type": "rights_declined",
+                            "rights_ratio": float(policy["event_rights_ratio"]), "policy": rights_policy,
                         })
+                if not acted:
+                    corporate_action_log.append({
+                        **applied_base, "type": "corporate_action_noop",
+                    })
         # 2) 调仓
         plan = exec_plans.get(d)
         if plan is not None:
@@ -678,11 +767,35 @@ def run_portfolio(
     if any(p["u_ratio"] > max_u_ratio for p in rebalances):
         flags.append("u_ratio_above_threshold")
         warnings.append("U_RATIO_ABOVE_THRESHOLD")
+    # 状态数据缺失 → 不能宣称已执行 ST/停牌约束（classify 已把资格未知者放 U；这里登记 not CERTIFIED）
+    status_gaps_all = sorted({g for p in rebalances for g in p.get("status_gaps", [])})
+    for gap in status_gaps_all:
+        flags.append(gap)
+        warnings.append(gap)
     if "missing_price_for_holding" in flags or missing_price_holdings:
         flags.append("missing_price_for_holding")
         warnings.append("MISSING_PRICE_FOR_HOLDING_MARKED_STALE")
     if "benchmark_stale" in flags or "benchmark_missing" in flags or "benchmark_missing_at_start" in flags:
         warnings.append("BENCHMARK_COVERAGE_INCOMPLETE")
+    if bench_basis == "price_index":
+        flags.append("price_index_only_benchmark")
+        warnings.extend(["PRICE_INDEX_ONLY_BENCHMARK", "NOT_TOTAL_RETURN_COMPARABLE"])
+    elif bench_basis is None:
+        flags.append("benchmark_missing")
+        warnings.append("BENCHMARK_COVERAGE_INCOMPLETE")
+    if not require_limit_data:
+        flags.append("limit_data_not_required")
+        warnings.append("LIMIT_DATA_NOT_REQUIRED")
+    if max_participation_pct is None:
+        warnings.append("UNCONSTRAINED_LIQUIDITY")
+    announcement_missing_n = sum(
+        1 for e in corporate_action_log if "announcement_date_missing" in (e.get("flags") or [])
+    )
+    if announcement_missing_n:
+        warnings.append("ACTION_ANNOUNCEMENT_DATE_MISSING")
+    if any(e.get("applied") is False and e.get("reason") == "announcement_after_event" for e in corporate_action_log):
+        flags.append("announcement_after_event")
+        warnings.append("ANNOUNCEMENT_AFTER_EVENT_NO_ACCRUAL")
     if not rebalances or not any(tr for tr in trades) and not any(s for s in settlements):
         flags.append("no_execution")
 
@@ -691,7 +804,10 @@ def run_portfolio(
     partial_reasons = {
         "delist_unsettled", "u_ratio_above_threshold", "benchmark_stale",
         "benchmark_missing", "benchmark_missing_at_start", "rights_unresolved",
-        "rights_unexercised_insufficient_cash",
+        "rights_unexercised_insufficient_cash", "corporate_action_partial_event",
+        "corporate_action_unresolved_event", "announcement_after_event",
+        "st_status_unavailable", "suspend_status_unavailable",
+        "price_index_only_benchmark", "limit_data_not_required",
     }
     if fail_reasons & set(reason_codes):
         verdict = "FAIL"
@@ -700,8 +816,35 @@ def run_portfolio(
     else:
         verdict = "CERTIFIED"
     if metrics.get("benchmark_price_index_only"):
-        warnings.append("PRICE_INDEX_ONLY_BENCHMARK")
-    long_term_claim_eligible = bool(len(nav_rows) >= 756 and len(rebalances) >= 3)
+        warnings.extend(["PRICE_INDEX_ONLY_BENCHMARK", "NOT_TOTAL_RETURN_COMPARABLE"])
+    # claim gate：长期回测资格必须 verdict==CERTIFIED + 全收益基准 + 实际成交调仓≥3 +
+    # 无 partial/未成交阻塞（非 below_one_lot）+ 无未结算退市。
+    executed_rebalance_days = {t["trade_date"] for t in trades}
+    blocking_unfilled = [u for u in unfilled_orders if u["reason"] != "below_one_lot"]
+    long_term_claim_eligible = bool(
+        verdict == "CERTIFIED"
+        and bench_basis == "total_return_index"
+        and len(nav_rows) >= 756
+        and len(executed_rebalance_days) >= 3
+        and not blocking_unfilled
+        and not unsettled_positions
+        and not status_gaps_all
+    )
+    long_term_blockers: list[str] = []
+    if verdict != "CERTIFIED":
+        long_term_blockers.append(f"verdict={verdict}")
+    if bench_basis != "total_return_index":
+        long_term_blockers.append(f"benchmark_basis={bench_basis}")
+    if len(nav_rows) < 756:
+        long_term_blockers.append("nav_days<756")
+    if len(executed_rebalance_days) < 3:
+        long_term_blockers.append("executed_rebalance_days<3")
+    if blocking_unfilled:
+        long_term_blockers.append("blocking_unfilled_orders")
+    if unsettled_positions:
+        long_term_blockers.append("unsettled_delisting")
+    if status_gaps_all:
+        long_term_blockers.append("status_gaps")
 
     payload = {
         "mode": "portfolio",
@@ -732,6 +875,9 @@ def run_portfolio(
             "unfilled_orders": len(unfilled_orders),
             "settlements": len(settlements),
             "corporate_action_log": len(corporate_action_log),
+            "corporate_action_applied": sum(1 for e in corporate_action_log if e.get("applied") is True),
+            "corporate_action_skipped": sum(1 for e in corporate_action_log if e.get("applied") is False),
+            "announcement_date_missing_events": announcement_missing_n,
             "stale_price_days": stale_price_days,
             "suspended_mark_days": suspended_mark_days,
             "unsettled_delisting_positions": len(unsettled_positions),
@@ -741,6 +887,8 @@ def run_portfolio(
         "unsettled_delisting_positions": sorted(unsettled_positions),
         "final_positions": final_positions,
         "long_term_claim_eligible": long_term_claim_eligible,
+        "long_term_blockers": long_term_blockers,
+        "status_gaps": status_gaps_all,
         "verdict": verdict,
         "reason_codes": reason_codes,
         "warnings": sorted(set(warnings)),
@@ -750,18 +898,28 @@ def run_portfolio(
             "lot_size": lot_size,
             "slippage_bps": slippage_bps,
             "max_participation_pct": max_participation_pct,
+            "liquidity_cap": "none (UNCONSTRAINED_LIQUIDITY)" if max_participation_pct is None else "symmetric buy/sell volume participation cap",
             "rights_policy": rights_policy,
+            "share_event_policy": share_event_policy,
+            "conflict_policy": conflict_policy,
+            "corporate_action_policy_source": "app.core.total_return.event_return_factor (single source)",
+            "corporate_action_partial_policy": "partial/unresolved/quarantined/announcement_after_event events are NOT accrued to NAV; logged with status/flags/applied",
             "dividend_cash_date_basis": "ex_date",
             "dividend_tax_basis": "pre_tax_dividend",
             "dividend_reinvestment": False,
             "delisting_policy": "settle when verified; never force-sell unsettled; mark last close",
+            "require_limit_data": bool(require_limit_data),
             "fee_schedule": [
                 {k: (v.isoformat() if isinstance(v, dt.date) else v) for k, v in e.items() if not k.startswith("_")}
                 for e in schedule
             ],
-            "fee_schedule_assumption": "default_research_schedule_v1" if fee_schedule is None else "caller_supplied",
+            "fee_schedule_assumption": "default_research_schedule_v2" if fee_schedule is None else "caller_supplied",
             "benchmark_start": "first execution day with non-empty targets; units=initial_cash/bench_open",
             "benchmark_price_index_only": bench_basis == "price_index",
+            "long_term_claim_gate": (
+                "verdict==CERTIFIED AND benchmark_basis==total_return_index AND nav_days>=756 AND "
+                "executed_rebalance_days>=3 AND no unfilled reason other than below_one_lot AND no unsettled delisting"
+            ),
         },
         "audit": {
             "lookahead_guard": True,
@@ -771,6 +929,9 @@ def run_portfolio(
             "execution_price": "next_trading_day raw_open (+/- slippage bps)",
             "raw_prices_only": True,
             "qfq_used": False,
+            "require_limit_data": bool(require_limit_data),
+            "corporate_action_policy_source": "app.core.total_return.event_return_factor",
+            "long_term_claim_gate_applied": True,
         },
     }
     return payload

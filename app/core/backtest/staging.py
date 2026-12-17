@@ -61,6 +61,7 @@ from typing import Any
 import pandas as pd
 
 from app.core.backtest.contracts import (
+    OBSERVATION_KINDS,
     BacktestError,
     BenchmarkPoint,
     CorporateActionEvent,
@@ -256,6 +257,31 @@ class StagingData(SyntheticBacktestData):
                 ])
             )
 
+        # ── 状态可用性（ST/停牌数据缺失不能当"非ST/可交易"）──────────
+        has_st_col = "is_st" in prices_frame.columns
+        st_vals = pd.to_numeric(prices_frame["is_st"], errors="coerce") if has_st_col else pd.Series(dtype=float)
+        st_nulls = int(st_vals.isna().sum()) if has_st_col else 0
+        st_any_true = bool((st_vals.fillna(0) > 0).any()) if has_st_col else False
+        st_status_available = bool(has_st_col and st_any_true and st_nulls == 0)
+        has_tradestatus_col = "tradestatus" in prices_frame.columns
+        tr_vals = (
+            pd.to_numeric(prices_frame["tradestatus"], errors="coerce")
+            if has_tradestatus_col else pd.Series(dtype=float)
+        )
+        tr_nulls = int(tr_vals.isna().sum()) if has_tradestatus_col else 0
+        tr_any_zero = bool((tr_vals.fillna(1) == 0).any()) if has_tradestatus_col else False
+        suspend_status_available = bool(has_tradestatus_col and tr_any_zero and tr_nulls == 0)
+        status_gap_warnings: list[str] = []
+        if not st_status_available:
+            if has_st_col and st_nulls > 0:
+                status_gap_warnings.append("ST_STATUS_PARTIAL")
+            status_gap_warnings.append("ST_STATUS_UNAVAILABLE")
+        if not suspend_status_available:
+            if has_tradestatus_col and tr_nulls > 0:
+                status_gap_warnings.append("SUSPEND_STATUS_PARTIAL")
+            status_gap_warnings.append("SUSPEND_STATUS_UNAVAILABLE")
+        warnings.extend(status_gap_warnings)
+
         # ── 证券/状态 ─────────────────────────────────────────────────
         securities: dict[str, SecurityInfo] = {}
         listing_dates: dict[str, dt.date | None] = {}
@@ -424,6 +450,12 @@ class StagingData(SyntheticBacktestData):
                     continue
                 cert_val = _clean(row.get("certified")) if "certified" in industry_frame.columns else None
                 certified = bool(cert_val) if cert_val is not None else bool(certify_industry)
+                basis = str(_pick(row, "availability_basis") or "")
+                statutory_deadline = as_date(_pick(row, "statutory_deadline", "statutory_deadline_date"))
+                actual_announcement_at = as_datetime(
+                    _pick(row, "actual_announcement_at", "actual_announcement", "announcement_at", "actual_frd_at")
+                )
+                ann_ref = str(_pick(row, "announcement_evidence_ref", "actual_announcement_ref", "evidence_ref") or "")
                 industry.append(IndustryObservation(
                     stock_code=code,
                     taxonomy=str(_clean(row.get("taxonomy")) or "capco_association"),
@@ -438,23 +470,46 @@ class StagingData(SyntheticBacktestData):
                     available_at_precision=str(_clean(row.get("available_at_precision")) or "date_only_conservative"),
                     disclosure_source=str(_clean(row.get("disclosure_source")) or ""),
                     evidence_id=f"industry:{code}:{rep.isoformat()}:{_clean(row.get('source')) or ''}",
+                    availability_basis=basis,
+                    statutory_deadline=statutory_deadline,
+                    actual_announcement_at=actual_announcement_at,
+                    announcement_evidence_ref=ann_ref,
                 ))
-        if not certify_industry:
-            warnings.append("industry_certified_default_false__p_panel_requires_root_certification")
+        if industry:
+            n_certified = sum(1 for o in industry if o.certified)
+            n_pit_verified = sum(1 for o in industry if o.pit_verified)
+            if n_certified == 0:
+                warnings.append("industry_certified_default_false__p_panel_requires_root_certification")
+            elif n_pit_verified == 0:
+                warnings.append("industry_certified_true_but_availability_basis_not_verified")
+            elif n_pit_verified < n_certified:
+                warnings.append("industry_certified_partial_availability_basis_verification")
+            if certify_industry and n_pit_verified == 0:
+                warnings.append("certify_industry_ignored_basis_not_verified")
 
         # ── 财务版本 / 股本 ───────────────────────────────────────────
         financial: list[FinancialObservation] = []
         if not financial_frame.empty:
             _required_cols(
                 financial_frame,
-                ("stock_code", "statement", "report_date", "field_name", "value", "available_at"),
+                ("stock_code", "statement", "report_date", "field_name", "value", "available_at", "observation_kind"),
                 "financial",
             )
+            if financial_frame["observation_kind"].map(_clean).isna().any():
+                raise DataContractError(
+                    "financial staging has rows with empty observation_kind; cannot distinguish annual/express/forecast"
+                )
             for _, row in financial_frame.iterrows():
                 code = str(_clean(row.get("stock_code"))).strip()
                 rep = as_date(_clean(row.get("report_date")))
                 avail = as_datetime(_clean(row.get("available_at")))
                 field = _clean(row.get("field_name"))
+                kind = str(_clean(row.get("observation_kind")) or "").strip().lower()
+                if kind not in OBSERVATION_KINDS:
+                    raise DataContractError(
+                        f"financial staging row {code} {rep} has unknown observation_kind={kind!r}; "
+                        f"allowed {OBSERVATION_KINDS}"
+                    )
                 if not code or rep is None or avail is None or not field:
                     continue
                 val = _clean(row.get("value"))
@@ -472,6 +527,7 @@ class StagingData(SyntheticBacktestData):
                     period_end=as_date(_clean(row.get("period_end"))),
                     version_order=int(_clean(row.get("version_order")) or 0),
                     source="staging:financial",
+                    observation_kind=kind,
                 ))
         shares: list[ShareObservation] = []
         if not shares_frame.empty:
@@ -533,6 +589,9 @@ class StagingData(SyntheticBacktestData):
             corporate_actions=actions, terminals=terminals, financial=financial,
             industry=industry, shares=shares, benchmarks=benchmark,
         )
+        self.st_status_available = st_status_available
+        self.suspend_status_available = suspend_status_available
+        self.status_gap_warnings = list(status_gap_warnings)
 
     def staging_manifest(self) -> dict[str, Any]:
         return {

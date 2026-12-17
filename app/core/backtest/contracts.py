@@ -23,6 +23,17 @@ RETURN_FORMULA_VERSION = "total_return_open_to_close_v1"
 EVENT_STUDY_FORMULA_VERSION = "event_study_v1"
 RIGHTS_POLICIES = ("decline", "subscribe")
 GOOD_OUTCOME_KINDS = ("beat_benchmark", "positive", "annualized_above")
+#: 财务观测口径（不得把快报/预告/季报当年报）。
+OBSERVATION_KINDS: tuple[str, ...] = (
+    "annual_report", "express_report", "forecast", "quarterly_report", "interim_report", "other", "unknown",
+)
+ANNUAL_OBSERVATION_KINDS: tuple[str, ...] = ("annual_report",)
+#: 行业 available_at 可进入 P 认证的 basis（必须含真实公告证据；仅法定截止日不算）。
+PIT_VERIFIED_INDUSTRY_BASES: tuple[str, ...] = (
+    "max_statutory_and_announcement",
+    "actual_announcement_verified",
+    "announcement_verified",
+)
 
 
 class BacktestError(ValueError):
@@ -418,6 +429,7 @@ class FinancialObservation:
     version_order: int = 0
     source: str = ""
     raw_evidence_ref: str = ""
+    observation_kind: str = "unknown"  # annual_report / express_report / forecast / quarterly_report / ...
 
     def __post_init__(self) -> None:
         object.__setattr__(self, "stock_code", str(self.stock_code).strip())
@@ -434,6 +446,10 @@ class FinancialObservation:
         object.__setattr__(self, "value", finite(self.value, name="value"))
         object.__setattr__(self, "certified", bool(self.certified))
         object.__setattr__(self, "version_order", int(self.version_order or 0))
+        kind = str(self.observation_kind or "unknown").strip().lower()
+        if kind not in OBSERVATION_KINDS:
+            raise DataContractError(f"unknown observation_kind: {self.observation_kind!r}; allowed {OBSERVATION_KINDS}")
+        object.__setattr__(self, "observation_kind", kind)
 
     def rank_key(self) -> tuple[dt.datetime, int, str]:
         return (self.available_at, self.version_order, self.version_key)
@@ -460,6 +476,10 @@ class IndustryObservation:
     available_at_precision: str = "date_only_conservative"
     disclosure_source: str = ""
     evidence_id: str = ""
+    availability_basis: str = ""
+    statutory_deadline: dt.date | None = None
+    actual_announcement_at: dt.datetime | None = None
+    announcement_evidence_ref: str = ""
 
     def __post_init__(self) -> None:
         object.__setattr__(self, "stock_code", str(self.stock_code).strip())
@@ -472,6 +492,38 @@ class IndustryObservation:
             if v is not None:
                 object.__setattr__(self, name, as_date(v))
         object.__setattr__(self, "certified", bool(self.certified))
+        basis = str(self.availability_basis or "").strip().lower()
+        object.__setattr__(self, "availability_basis", basis)
+        if self.statutory_deadline is not None:
+            object.__setattr__(self, "statutory_deadline", as_date(self.statutory_deadline))
+        if self.actual_announcement_at is not None:
+            object.__setattr__(self, "actual_announcement_at", as_datetime(self.actual_announcement_at))
+        # PIT 认证 basis 必须带真实公告证据；available_at 必须是 max(法定截止日, 真实公告时刻)。
+        if basis in PIT_VERIFIED_INDUSTRY_BASES:
+            if self.statutory_deadline is None or self.actual_announcement_at is None:
+                raise DataContractError(
+                    f"industry basis {basis!r} requires statutory_deadline and actual_announcement_at evidence"
+                )
+            if self.available_at < self.actual_announcement_at:
+                raise DataContractError(
+                    f"industry available_at {self.available_at} precedes actual announcement {self.actual_announcement_at}"
+                )
+            if self.available_at.date() < self.statutory_deadline:
+                raise DataContractError(
+                    f"industry available_at date {self.available_at.date()} precedes statutory deadline {self.statutory_deadline}"
+                )
+
+    @property
+    def pit_verified(self) -> bool:
+        """可进入 P 回测的行业观测：certified=True + 真实公告证据 basis + 时点一致。"""
+        return bool(
+            self.certified
+            and self.availability_basis in PIT_VERIFIED_INDUSTRY_BASES
+            and self.statutory_deadline is not None
+            and self.actual_announcement_at is not None
+            and self.available_at >= self.actual_announcement_at
+            and self.available_at.date() >= self.statutory_deadline
+        )
 
     def code_for(self, level: str) -> tuple[str | None, str | None]:
         if level == "L1":

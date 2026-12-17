@@ -49,6 +49,7 @@ DEFAULT_DEFINITION: dict[str, Any] = {
     "good_outcome": {"kind": "beat_benchmark"},
     "walk_forward": None,
     "rule_selected_on": None,
+    "rule_selection": None,
     "thresholds": {
         "min_A": 20, "min_B": 50, "max_u_ratio": 0.05, "max_unprovable_ratio": 0.01,
     },
@@ -101,6 +102,11 @@ def normalize_definition(definition: Mapping[str, Any]) -> dict[str, Any]:
         }
     if norm.get("rule_selected_on") is not None:
         norm["rule_selected_on"] = as_date(norm["rule_selected_on"]).isoformat()
+    rs = norm.get("rule_selection")
+    if isinstance(rs, Mapping) and rs.get("selected_on") is not None:
+        norm["rule_selection"] = {
+            **rs, "selected_on": as_date(rs["selected_on"]).isoformat(),
+        }
     pf = norm.get("formation") or {}
     for k in ("start", "end"):
         if pf.get(k) is not None:
@@ -117,20 +123,46 @@ def definition_hash(definition: Mapping[str, Any]) -> str:
     return stable_hash(normalize_definition(definition))
 
 
+PANEL_MIN_STOCKS = 5
+PANEL_CORE_METRICS: tuple[str, ...] = (
+    "roic_nopat_median", "roic_nopat_median_5y", "roic_hurdle_share",
+    "cr3", "cr5", "hhi", "capex_to_ocf", "fcf_to_net_profit", "pe_median", "pb_median",
+    "pe_percentile", "pb_percentile", "leader_top3_stability",
+)
+PANEL_MIN_COVERAGE = 0.95
+
+
 def _panel_verdict(payload: dict[str, Any]) -> tuple[str, list[str]]:
+    """面板认证门禁：P 模式只有小样本/覆盖/关键指标全部过关才可 CERTIFIED。"""
     reasons: list[str] = []
     mode = payload.get("mode")
-    if not payload.get("rows"):
+    rows = payload.get("rows") or []
+    if not rows:
         return "FAIL", ["no_industry_panel_rows"]
     if mode == "L":
         return "PARTIAL", ["latest_restated_descriptive_only", "backtest_eligible=false"]
     unknown = int(payload.get("n_industry_unknown") or 0)
     if unknown:
         reasons.append("industry_unknown_present")
-    if payload.get("warnings"):
-        for w in payload["warnings"]:
-            if w not in reasons:
-                reasons.append(str(w))
+    for row in rows:
+        code = row.get("industry_code", "?")
+        if int(row.get("n_stocks") or 0) < PANEL_MIN_STOCKS:
+            reasons.append(f"industry_small_sample:{code}")
+        cov = (row.get("details") or {}).get("coverage") or {}
+        ann_cov = cov.get("annual_report")
+        if ann_cov is None or float(ann_cov) < PANEL_MIN_COVERAGE:
+            reasons.append(f"industry_financial_coverage_below_0.95:{code}")
+        price_cov = cov.get("price_and_shares")
+        if price_cov is None or float(price_cov) < PANEL_MIN_COVERAGE:
+            reasons.append(f"industry_price_coverage_below_0.95:{code}")
+        metrics = row.get("metrics") or {}
+        for name in PANEL_CORE_METRICS:
+            cell = metrics.get(name)
+            if cell is None or cell.get("value") is None:
+                reasons.append(f"industry_metric_unavailable:{code}:{name}")
+    for w in payload.get("warnings") or []:
+        if w not in reasons:
+            reasons.append(str(w))
     return ("PARTIAL" if reasons else "CERTIFIED"), reasons
 
 
@@ -187,6 +219,7 @@ def run_backtest(definition: Mapping[str, Any], data: BacktestData) -> dict[str,
             max_unprovable_ratio=float(thresholds.get("max_unprovable_ratio", 0.01)),
             walk_forward=defn["walk_forward"],
             rule_selected_on=defn["rule_selected_on"],
+            rule_selection=defn.get("rule_selection"),
             run_ablation=bool(defn["research"].get("run_ablation", False)),
         )
         verdict = str(payload["overall_verdict"])

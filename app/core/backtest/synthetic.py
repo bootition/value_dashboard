@@ -26,6 +26,7 @@ from app.core.backtest.contracts import (
     round_price,
 )
 from app.core.backtest.data import SyntheticBacktestData
+from app.core.backtest.rules import rule_hash
 
 #: 演示/测试用股票池：代码、行业（初始 K1→后来 C1 的 600008 单列）、基础 ROIC 目标。
 DEMO_CODES = ("600001", "600002", "600003", "600004", "600005", "600006", "600007", "600008")
@@ -101,7 +102,7 @@ def _fin(
         value=float(value), available_at=available_at, version_key=version_key,
         announcement_id=announcement_id, revision_kind=revision_kind, certified=certified,
         unit="CNY", period_start=dt.date(report_date.year, 1, 1), period_end=report_date,
-        version_order=version_order, source="synthetic_demo",
+        version_order=version_order, source="synthetic_demo", observation_kind="annual_report",
     )
 
 
@@ -219,6 +220,10 @@ def build_demo_market() -> SyntheticBacktestData:
                 available_at_precision="date_only_conservative",
                 disclosure_source="periodic_report",
                 evidence_id=f"demo-ind-{code}-{year}",
+                availability_basis="max_statutory_and_announcement",
+                statutory_deadline=dt.date(year + 1, 4, 30),
+                actual_announcement_at=dt.datetime(year + 1, 4, 30, 8, 0),
+                announcement_evidence_ref=f"synthetic:demo-ind-{code}-{year}",
             ))
     # ── 股本（每年 1 月 2 日起 10 亿股）───────────────────────────────
     shares: list[ShareObservation] = []
@@ -328,7 +333,7 @@ def demo_definition(mode: str = "research_ab") -> dict[str, Any]:
         "mode": mode,
         "rule": demo_rule(),
         "formation": {
-            "frequency": "annual", "start": "2019-01-01", "end": "2022-12-31",
+            "dates": ["2019-05-01", "2020-05-01", "2022-05-02"],
             "holding_days": 250,
         },
         "market": {
@@ -339,9 +344,15 @@ def demo_definition(mode: str = "research_ab") -> dict[str, Any]:
         "good_outcome": {"kind": "beat_benchmark"},
         "walk_forward": {
             "train_start": "2019-01-01", "train_end": "2020-12-31",
-            "test_start": "2021-01-01", "test_end": "2022-12-31",
+            "test_start": "2022-01-01", "test_end": "2024-12-31",
         },
         "rule_selected_on": "2020-12-31",
+        "rule_selection": {
+            "selected_on": "2020-12-31",
+            "rule_hash": rule_hash(demo_rule()),
+            "evidence_ref": "synthetic:demo_definition:pre_registered_v1",
+            "variant_id": "demo_quality_industry_v1",
+        },
         "thresholds": {
             "min_A": 2, "min_B": 2, "max_u_ratio": 0.10, "max_unprovable_ratio": 0.05,
         },

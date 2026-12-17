@@ -32,10 +32,11 @@ def _daily_returns(values: list[float], *, prev0: float) -> list[float]:
     return out
 
 
-def _max_drawdown(nav: list[float]) -> float | None:
+def _max_drawdown(nav: list[float], *, initial: float | None = None) -> float | None:
+    """最大回撤从 initial（初始资金）与首日净值的较大者起算，首日费用/滑点跌幅不被漏掉。"""
     if not nav:
         return None
-    peak = nav[0]
+    peak = max(nav[0], float(initial)) if initial is not None else nav[0]
     mdd = 0.0
     for v in nav:
         peak = max(peak, v)
@@ -68,11 +69,12 @@ def compute_nav_metrics(
     vol = stdev(rets, ddof=1)
     annual_vol = vol * math.sqrt(252.0) if vol is not None else None
     sharpe = ((mean(rets) * 252.0 - risk_free_rate) / annual_vol) if annual_vol not in (None, 0.0) else None
-    mdd = _max_drawdown(nav)
+    mdd = _max_drawdown(nav, initial=initial_cash)
     calmar = (annualized / abs(mdd)) if annualized is not None and mdd not in (None, 0.0) else None
 
     bench_vals = [r.get("benchmark_nav") for r in nav_rows]
     bench_available = all(v is not None for v in bench_vals) and benchmark_basis is not None
+    is_total_return_benchmark = benchmark_basis == "total_return_index"
     bench_metrics: dict[str, Any] = {
         "benchmark_nav_start": float(bench_vals[0]) if bench_vals and bench_vals[0] is not None else None,
         "benchmark_nav_end": float(bench_vals[-1]) if bench_vals and bench_vals[-1] is not None else None,
@@ -81,6 +83,11 @@ def compute_nav_metrics(
         "benchmark_max_drawdown": None,
         "benchmark_basis": benchmark_basis,
         "benchmark_price_index_only": benchmark_basis == "price_index" if benchmark_basis else None,
+        "excess_comparable": False,
+        "excess_cumulative_return": None,
+        "excess_annualized_return": None,
+        "tracking_error": None,
+        "information_ratio": None,
     }
     if bench_available:
         b = [float(v) for v in bench_vals]
@@ -91,18 +98,27 @@ def compute_nav_metrics(
         bench_metrics.update({
             "benchmark_cumulative_return": bcum,
             "benchmark_annualized_return": bann,
-            "benchmark_max_drawdown": _max_drawdown(b),
+            "benchmark_max_drawdown": _max_drawdown(b, initial=initial_cash),
             "benchmark_volatility": bvol * math.sqrt(252.0) if bvol is not None else None,
         })
-        active = [a - c for a, c in zip(rets, bret, strict=True)]
-        te = stdev(active, ddof=1)
-        te = te * math.sqrt(252.0) if te is not None else None
-        bench_metrics.update({
-            "excess_cumulative_return": (cumulative - bcum) if cumulative is not None and bcum is not None else None,
-            "excess_annualized_return": (annualized - bann) if annualized is not None and bann is not None else None,
-            "tracking_error": te,
-            "information_ratio": (mean(active) * 252.0 / te) if te not in (None, 0.0) else None,
-        })
+        # 只有全收益基准才可计算"超额/跟踪误差/信息比率"；价格指数只给价格指数自身涨跌，
+        # 不输出未限定的 excess/IR（避免把价格指数差称 TR 超额）。
+        if is_total_return_benchmark:
+            active = [a - c for a, c in zip(rets, bret, strict=True)]
+            te = stdev(active, ddof=1)
+            te = te * math.sqrt(252.0) if te is not None else None
+            bench_metrics.update({
+                "excess_comparable": True,
+                "excess_cumulative_return": (cumulative - bcum) if cumulative is not None and bcum is not None else None,
+                "excess_annualized_return": (annualized - bann) if annualized is not None and bann is not None else None,
+                "tracking_error": te,
+                "information_ratio": (mean(active) * 252.0 / te) if te not in (None, 0.0) else None,
+            })
+        else:
+            bench_metrics["benchmark_note"] = (
+                "PRICE_INDEX_ONLY: benchmark is a price index, not total-return; "
+                "excess return / tracking error / information ratio are intentionally null (NOT_TOTAL_RETURN_COMPARABLE)"
+            )
 
     turnover_sum = 0.0
     cost_sum = 0.0
@@ -135,7 +151,10 @@ def compute_nav_metrics(
         "n_unfilled_orders": int(nav_rows[-1].get("_cum_unfilled") or 0),
         "n_settlements": int(nav_rows[-1].get("_cum_settlements") or 0),
         **bench_metrics,
-        "warnings": (["PRICE_INDEX_ONLY_BENCHMARK"] if benchmark_basis == "price_index" else []),
+        "warnings": (
+            ["PRICE_INDEX_ONLY_BENCHMARK", "NOT_TOTAL_RETURN_COMPARABLE"]
+            if benchmark_basis == "price_index" else []
+        ),
         "notes": {
             "benchmark_alignment": "benchmark_nav normalized to 1.0 at first execution open; pre-investment flat",
             "risk_free": "rf=0 research convention unless explicitly passed",

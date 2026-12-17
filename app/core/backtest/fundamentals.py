@@ -14,13 +14,15 @@ from dataclasses import dataclass, field
 from typing import Any
 
 from app.core.backtest.contracts import (
+    ANNUAL_OBSERVATION_KINDS,
     RETURN_FORMULA_VERSION,
     BacktestError,
+    CorporateActionEvent,
     FutureDataError,
     as_datetime,
 )
 from app.core.backtest.data import BacktestData
-from app.core.total_return import compute_total_return_series
+from app.core.total_return import compute_total_return_series, event_return_factor
 
 #: 参与 PIT 年度指标计算的规范字段（与正式库/ staging 的规范列对齐；别名见 _val）。
 STOCK_FIELDS: tuple[str, ...] = (
@@ -328,6 +330,7 @@ def build_stock_metrics(
             fields=STOCK_FIELDS,
             certified_only=certified_only,
             allow_latest=allow_latest,
+            observation_kinds=ANNUAL_OBSERVATION_KINDS,
         )
         # 只有至少一个核心字段才算该年年报“存在/可用”；全空不等于 0
         core = any(
@@ -357,6 +360,68 @@ def build_stock_metrics(
         "null_reasons": dict(target.null_reasons),
         "target_year_available": target.available,
         "annual_obs": annual_obs,  # 内部使用（panel 的集中度/ROE 可直接取原始值）
+    }
+
+
+# ── 公司行动统一政策（total_return 同源；组合/事件研究共用）────────────
+def is_ignorable_decline_rights_price(flags: Any, rights_policy: str) -> bool:
+    """decline（不认购）不依赖配股价：仅 rights_price_missing 不改变收益，可忽略。"""
+    return rights_policy == "decline" and set(flags or ()) <= {"rights_price_missing"}
+
+
+def corporate_action_policy(
+    event: CorporateActionEvent,
+    *,
+    rights_policy: str = "decline",
+    share_event_policy: str = "verified_only",
+    conflict_policy: str = "prefer_dividends",
+) -> dict[str, Any]:
+    """用 ``total_return.event_return_factor`` 对单事件做统一分类（不重复实现口径）。
+
+    返回：``apply``（是否可入账）、``partial``、``unresolved``、``flags``、有效
+    ``cash/bonus/transfer/rights_ratio/rights_price/exercised`` 与 ``reason``。
+    - partial/unresolved → apply=False（组合跳过整条事件；不静默入 NAV）。
+    - decline + 仅 rights_price_missing → 可 apply（与 interval_total_return 一致）。
+    - quarantined → apply=False。
+    """
+    row = event.ledger_row()
+    factor = event_return_factor(
+        row,
+        1.0,
+        1.0,
+        subscription="lapse" if rights_policy == "decline" else "exercise",
+        share_event_policy=share_event_policy,
+        conflict_policy=conflict_policy,
+    )
+    flags = tuple(sorted(set(factor.flags)))
+    ignorable = bool(factor.partial) and is_ignorable_decline_rights_price(flags, rights_policy) and not factor.unresolved
+    partial = bool(factor.partial) and not ignorable and not factor.unresolved
+    unresolved = bool(factor.unresolved)
+    apply = (not unresolved) and (not partial) and factor.factor is not None and str(event.status) != "quarantined"
+    reason: str | None = None
+    if str(event.status) == "quarantined":
+        reason = "event_quarantined"
+    elif unresolved:
+        reason = "action_unresolved"
+    elif partial:
+        reason = "action_partial_or_conflicting"
+    return {
+        "apply": bool(apply),
+        "partial": bool(partial),
+        "unresolved": bool(unresolved),
+        "ignorable_decline_rights_price": bool(ignorable),
+        "flags": flags,
+        "reason": reason,
+        "status": str(event.status),
+        "cash": float(factor.cash),
+        "bonus": float(factor.bonus),
+        "transfer": float(factor.transfer),
+        "rights_ratio": float(factor.rights_ratio),
+        "rights_price": float(factor.rights_price),
+        "has_rights": bool(event.rights_ratio is not None and event.rights_ratio > 0),
+        "event_rights_ratio": float(event.rights_ratio or 0.0),
+        "exercised": bool(factor.exercised),
+        "excluded_share_units": float(factor.excluded_share_units),
     }
 
 
@@ -424,6 +489,26 @@ def interval_total_return(
         ev for ev in data.corporate_actions(code)
         if entry_date < ev.event_date <= exit_date
     ]
+    # 公告日晚于除权日：事件在除权时不可知 → 不得使用（判 UNPROVABLE，不静默按 ex-date 入账）
+    late_ann = [
+        ev for ev in events
+        if ev.announcement_date is not None and ev.announcement_date > ev.event_date
+    ]
+    if late_ann:
+        return {
+            "status": "UNPROVABLE",
+            "reason": "announcement_after_event",
+            "stock_code": code,
+            "entry_date": entry_date.isoformat(),
+            "exit_date": exit_date.isoformat(),
+            "gross_return": None,
+            "delisted_during_hold": delisted_during,
+            "late_announcement_events": [
+                {"event_date": ev.event_date.isoformat(), "announcement_date": ev.announcement_date.isoformat()}
+                for ev in late_ann
+            ],
+            "formula_version": RETURN_FORMULA_VERSION,
+        }
     ledger = [ev.ledger_row() for ev in events]
     raw_prices = [b.raw_return_row() for b in bars]
     total_res = compute_total_return_series(
@@ -468,9 +553,7 @@ def interval_total_return(
     if total_res.partial:
         # decline 政策下不认购、不依赖配股价：仅 rights_price_missing 不改变收益，
         # 可按 lapse 因子正常计算（其余 partial 原因仍 fail-closed）。
-        ignorable_decline_flag = (
-            rights_policy == "decline" and set(total_res.flags) <= {"rights_price_missing"}
-        )
+        ignorable_decline_flag = is_ignorable_decline_rights_price(total_res.flags, rights_policy) and not total_res.unresolved_events
         if not ignorable_decline_flag:
             return {
                 **common,

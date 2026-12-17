@@ -74,6 +74,7 @@ class BacktestData(abc.ABC):
         fields: Iterable[str] | None = None,
         certified_only: bool = False,
         allow_latest: bool = False,
+        observation_kinds: Iterable[str] | None = None,
     ) -> dict[str, FinancialObservation]:
         raise NotImplementedError
 
@@ -224,6 +225,10 @@ class SyntheticBacktestData(BacktestData):
                 raise DataContractError(f"duplicate benchmark point for {bid}")
             self._benchmarks[bid] = ordered
         self._snapshot_cache: str | None = None
+        #: 状态可用性（Synthetic 视为已知；StagingData 会按列覆盖）。缺失时引擎 fail-closed。
+        self.st_status_available: bool = True
+        self.suspend_status_available: bool = True
+        self.status_gap_warnings: list[str] = []
 
     # ── 基础读取 ──────────────────────────────────────────────────────
     def trading_dates(self) -> list[dt.date]:
@@ -264,6 +269,7 @@ class SyntheticBacktestData(BacktestData):
         fields: Iterable[str] | None = None,
         certified_only: bool = False,
         allow_latest: bool = False,
+        observation_kinds: Iterable[str] | None = None,
     ) -> dict[str, FinancialObservation]:
         if cutoff is None and not allow_latest:
             raise FutureDataError(
@@ -272,10 +278,13 @@ class SyntheticBacktestData(BacktestData):
         rd = as_date(report_date)
         rows = self._financial.get((str(stock_code), rd), [])
         wanted = set(fields) if fields is not None else None
+        kinds = {str(k).strip().lower() for k in observation_kinds} if observation_kinds is not None else None
         cutoff_dt = None if cutoff is None else as_datetime(cutoff)
         best: dict[str, FinancialObservation] = {}
         for obs in rows:
             if wanted is not None and obs.field_name not in wanted:
+                continue
+            if kinds is not None and obs.observation_kind not in kinds:
                 continue
             if certified_only and not obs.certified:
                 continue
@@ -307,7 +316,7 @@ class SyntheticBacktestData(BacktestData):
             code, _ = obs.code_for(level)
             if not code:
                 continue
-            if certified_only and not obs.certified:
+            if certified_only and not obs.pit_verified:
                 continue
             if cutoff_dt is not None and obs.available_at > cutoff_dt:
                 continue

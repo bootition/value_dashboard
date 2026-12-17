@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import dataclasses
 import datetime as dt
 
 import pandas as pd
@@ -10,6 +11,7 @@ import pytest
 from app.core.backtest import (
     BenchmarkPoint,
     CorporateActionEvent,
+    DataContractError,
     FinancialObservation,
     PolicyViolation,
     RawPriceRequiredError,
@@ -17,8 +19,12 @@ from app.core.backtest import (
     ShareObservation,
     SyntheticBacktestData,
     TerminalInfo,
+    build_demo_market,
     business_days,
+    classify_universe,
+    demo_definition,
     fee_for_trade,
+    interval_total_return,
     make_bar,
     replay_run,
     run_backtest,
@@ -69,6 +75,7 @@ def _fin_rows(code: str, year: int, nopat: float) -> list[FinancialObservation]:
             stock_code=code, statement=stmt[f], report_date=dt.date(year, 12, 31),
             field_name=f, value=float(v), available_at=avail,
             version_key=f"{code}-{year}-{f}", certified=True,
+            observation_kind="annual_report",
         )
         for f, v in vals.items()
     ]
@@ -103,6 +110,7 @@ def pf_fixture(
                         field_name=obs.field_name, value=obs.value * 0.2, available_at=corr_avail,
                         version_key=f"P1-2019-{obs.field_name}-corr", certified=True,
                         revision_kind="correction", version_order=1, announcement_id="corr",
+                        observation_kind="annual_report",
                     ))
         shares.append(ShareObservation(
             stock_code=code, effective_date=dt.date(2020, 1, 2), total_shares=1_000_000_000.0,
@@ -159,7 +167,7 @@ def _pf_defn(**overrides):
         "mode": "portfolio", "rule": _rule(),
         "formation": {"dates": ["2020-06-01", "2020-09-01"]},
         "benchmark_id": "BM",
-        "thresholds": {"u_ratio": 0.05},
+        "thresholds": {"max_u_ratio": 0.05},
         "execution": {"rights_policy": "decline", "require_limit_data": True},
         "portfolio": {
             "initial_cash": 100_000.0, "lot_size": 100, "fee_schedule": ZERO_FEE,
@@ -505,3 +513,215 @@ def test_staging_adapter_maps_raw_rows_limits_and_rejects_qfq():
     qfq_df.loc[0, "adjustflag"] = "2"
     with pytest.raises(RawPriceRequiredError):
         StagingData(prices_df=qfq_df, securities_df=securities_df)
+
+
+def test_provisional_and_unresolved_events_not_accrued_with_status_flags_logged():
+    # 与 total_return 同源：provisional 冲突现金/送转→不入账，NAV 与无事件基线一致
+    provisional_actions = (
+        CorporateActionEvent("P1", dt.date(2020, 6, 15), cash_per_share=0.50,
+                             status="provisional", flags=("cash_source_conflict",), evidence_id="prov-cash"),
+        CorporateActionEvent("P1", dt.date(2020, 7, 15), bonus_per_share=0.10,
+                             status="provisional", flags=("share_source_conflict",), evidence_id="prov-share"),
+    )
+    base = run_backtest(_pf_defn(), pf_fixture())["payload"]
+    prov_data = pf_fixture(actions=provisional_actions)
+    p = run_backtest(_pf_defn(), prov_data)["payload"]
+    assert p["final_positions"] == base["final_positions"]
+    assert p["nav"][-1]["nav"] == pytest.approx(base["nav"][-1]["nav"], abs=0.01)
+    assert p["trades"] == base["trades"]
+    skipped = [e for e in p["corporate_action_log"] if e.get("applied") is False]
+    assert len(skipped) == 2 and all(e["stock_code"] == "P1" for e in skipped)
+    assert {e["status"] for e in skipped} == {"provisional"}
+    assert all(e["flags"] for e in skipped)
+    assert all(e["reason"] == "action_partial_or_conflicting" for e in skipped)
+    assert not any(e.get("type") in ("cash_dividend", "bonus_or_transfer") for e in p["corporate_action_log"])
+    assert "corporate_action_partial_event" in p["reason_codes"]
+    assert p["verdict"] == "PARTIAL"
+    assert p["long_term_claim_eligible"] is False
+    _assert_nav_identity(p)
+    # 同一事件在事件研究总回报里也是 UNPROVABLE（口径统一）
+    tr = interval_total_return(prov_data, "P1", dt.date(2020, 6, 2), dt.date(2020, 7, 31))
+    assert tr["status"] == "UNPROVABLE" and tr["reason"] == "action_events_partial"
+
+    # 配股 subscribe 缺价 unresolved → 不入账 + corporate_action_unresolved_event
+    unresolved = CorporateActionEvent("P1", dt.date(2020, 6, 15), rights_ratio=0.2,
+                                      rights_price=None, status="unresolved",
+                                      flags=("rights_price_missing",), evidence_id="rights-unresolved")
+    defn_sub = _pf_defn()
+    defn_sub["execution"] = {"rights_policy": "subscribe", "require_limit_data": True}
+    data_u = pf_fixture(actions=(unresolved,))
+    pu = run_backtest(defn_sub, data_u)["payload"]
+    assert pu["final_positions"] == base["final_positions"]
+    assert pu["nav"][-1]["nav"] == pytest.approx(base["nav"][-1]["nav"], abs=0.01)
+    sk = [e for e in pu["corporate_action_log"] if e.get("applied") is False]
+    assert len(sk) == 1 and sk[0]["status"] == "unresolved"
+    assert "rights_price_missing" in sk[0]["policy_flags"]
+    assert "corporate_action_unresolved_event" in pu["reason_codes"]
+    assert pu["verdict"] == "PARTIAL" and pu["long_term_claim_eligible"] is False
+    tr_u = interval_total_return(data_u, "P1", dt.date(2020, 6, 2), dt.date(2020, 7, 31), rights_policy="subscribe")
+    assert tr_u["status"] == "UNPROVABLE"
+
+
+def test_announcement_after_event_not_accrued_and_missing_date_disclosed():
+    baseline_actions: tuple[CorporateActionEvent, ...] = ()
+    base = run_backtest(_pf_defn(), pf_fixture(actions=baseline_actions))["payload"]
+    # 公告日晚于除权日：除权时不可知 → 不入账、PARTIAL、log 标注
+    late = CorporateActionEvent("P1", dt.date(2020, 6, 15), cash_per_share=0.50,
+                                announcement_date=dt.date(2020, 6, 20), evidence_id="late-ann")
+    late_data = pf_fixture(actions=(late,))
+    p = run_backtest(_pf_defn(), late_data)["payload"]
+    assert p["nav"][-1]["nav"] == pytest.approx(base["nav"][-1]["nav"], abs=0.01)
+    assert p["final_positions"] == base["final_positions"]
+    skipped = [e for e in p["corporate_action_log"] if e.get("applied") is False]
+    assert len(skipped) == 1 and skipped[0]["reason"] == "announcement_after_event"
+    assert skipped[0]["announcement_date"] == "2020-06-20"
+    assert "announcement_after_event" in p["reason_codes"]
+    assert p["verdict"] == "PARTIAL" and p["long_term_claim_eligible"] is False
+    tr = interval_total_return(late_data, "P1", dt.date(2020, 6, 2), dt.date(2020, 6, 30))
+    assert tr["status"] == "UNPROVABLE" and tr["reason"] == "announcement_after_event"
+    # 公告日缺失：可保守按 ex_date 入账，但必须 log flag + warning + count（不阻断但披露）
+    no_ann = CorporateActionEvent("P1", dt.date(2020, 6, 15), cash_per_share=0.50,
+                                  announcement_date=None, evidence_id="no-ann")
+    p2 = run_backtest(_pf_defn(), pf_fixture(actions=(no_ann,)))["payload"]
+    assert p2["nav"][-1]["nav"] > base["nav"][-1]["nav"] + 2000.0  # 5000 股 × 0.50 = 2500 现金入账
+    entries = [e for e in p2["corporate_action_log"] if e.get("applied") is True]
+    assert len(entries) == 1 and entries[0]["type"] == "cash_dividend"
+    assert "announcement_date_missing" in entries[0]["flags"]
+    assert entries[0]["announcement_date"] is None
+    assert "ACTION_ANNOUNCEMENT_DATE_MISSING" in p2["warnings"]
+    assert p2["counts"]["announcement_date_missing_events"] == 1
+    _assert_nav_identity(p2)
+
+
+def test_demo_long_term_gate_requires_certified_and_total_return_benchmark():
+    base = build_demo_market()
+    clean = run_backtest(demo_definition("portfolio"), base)
+    assert clean["verdict"] == "CERTIFIED", clean["reason_codes"]
+    cp = clean["payload"]
+    assert cp["long_term_claim_eligible"] is True
+    assert cp["long_term_blockers"] == []
+    assert cp["benchmark_basis"] == "total_return_index"
+    assert cp["metrics"]["excess_cumulative_return"] is not None
+    assert cp["metrics"]["information_ratio"] is not None
+    assert cp["counts"]["rebalances_executed"] == 3
+    assert cp["counts"]["corporate_action_skipped"] == 0
+    # 同一组合若基准改为价格指数：不得 CERTIFIED、不得输出 excess/IR、不得长期宣称
+    p = base.snapshot_payload()
+    bench_px = {
+        bid: [dataclasses.replace(pt, is_total_return=False) for pt in pts]
+        for bid, pts in p["benchmarks"].items()
+    }
+    px_data = SyntheticBacktestData(
+        calendar=p["trading_dates"], securities=p["securities"], prices=p["prices"],
+        corporate_actions=p["corporate_actions"], terminals=p["terminals"],
+        financial=p["financial_observations"], industry=p["industry_observations"],
+        shares=p["share_observations"], benchmarks=bench_px,
+    )
+    run_px = run_backtest(demo_definition("portfolio"), px_data)
+    pp = run_px["payload"]
+    assert run_px["verdict"] == "PARTIAL"
+    assert "price_index_only_benchmark" in run_px["reason_codes"]
+    m = pp["metrics"]
+    assert m["benchmark_price_index_only"] is True and m["excess_comparable"] is False
+    assert m["excess_cumulative_return"] is None and m["excess_annualized_return"] is None
+    assert m["tracking_error"] is None and m["information_ratio"] is None
+    assert "NOT_TOTAL_RETURN_COMPARABLE" in m["warnings"]
+    assert pp["long_term_claim_eligible"] is False
+    assert any("benchmark_basis=price_index" in b for b in pp["long_term_blockers"])
+    assert any("verdict=PARTIAL" in b for b in pp["long_term_blockers"])
+
+
+def test_default_fee_schedule_transfer_and_stamp_dates():
+    sched = _normalize_fee_schedule(DEFAULT_FEE_SCHEDULE)
+    before_2022 = fee_for_trade("SELL", 10_000.0, dt.date(2022, 4, 28), sched)
+    after_2022 = fee_for_trade("SELL", 10_000.0, dt.date(2022, 4, 29), sched)
+    assert before_2022["transfer_fee"] == pytest.approx(0.2)   # 0.002% 双向
+    assert after_2022["transfer_fee"] == pytest.approx(0.1)    # 0.001%
+    assert before_2022["stamp_duty"] == pytest.approx(10.0) and after_2022["stamp_duty"] == pytest.approx(10.0)
+    assert after_2022["commission"] == pytest.approx(5.0)      # 最低 5 元
+    after_2023 = fee_for_trade("SELL", 10_000.0, dt.date(2023, 8, 28), sched)
+    assert after_2023["stamp_duty"] == pytest.approx(5.0) and after_2023["transfer_fee"] == pytest.approx(0.1)
+
+
+def test_max_drawdown_measured_from_initial_capital():
+    rows = [
+        {"trade_date": "2020-01-02", "nav": n, "benchmark_nav": b, "turnover_ratio": 0.0, "cost": 0.0}
+        for n, b in zip([80.0, 90.0, 95.0], [100.0, 100.0, 100.0], strict=True)
+    ]
+    m = compute_nav_metrics(rows, initial_cash=100.0, benchmark_basis="total_return_index")
+    # 首日即亏损 20%：MDD 必须从初始资金起算，而不是从首日净值 80 起算得到 0
+    assert m["max_drawdown"] == pytest.approx(-0.20, abs=1e-12)
+
+
+def test_liquidity_cap_buy_intended_shares_and_sell_remainder():
+    # 买入：P1 当日 volume=10,000，cap=5%→500 股；目标 5000 股 → filled 500, intended 5000, 余 4500 记 liquidity
+    data_b = pf_fixture(overrides={("P1", dt.date(2020, 6, 2)): {"volume": 10_000.0}})
+    defn = _pf_defn()
+    defn["portfolio"]["max_participation_pct"] = 0.05
+    pb = run_backtest(defn, data_b)["payload"]
+    buys_p1 = [t for t in pb["trades"] if t["stock_code"] == "P1" and t["side"] == "BUY" and t["trade_date"] == "2020-06-02"]
+    assert len(buys_p1) == 1 and buys_p1[0]["intended_shares"] == 5000.0 and buys_p1[0]["filled_shares"] == 500.0
+    liq = [u for u in pb["unfilled_orders"] if u["stock_code"] == "P1" and u["side"] == "BUY" and u["reason"] == "liquidity"]
+    assert any(u["intended_shares"] == pytest.approx(4500.0) for u in liq)
+    _assert_nav_identity(pb)
+    # 卖出：P1 出局目标清仓 5000 股，E2 volume=10,000，cap=500；filled 500，余 4500 记 liquidity 且保留持仓
+    data_s = pf_fixture(restate_p1=True, overrides={("P1", dt.date(2020, 9, 2)): {"volume": 10_000.0}})
+    ps = run_backtest(defn, data_s)["payload"]
+    sells_p1 = [t for t in ps["trades"] if t["stock_code"] == "P1" and t["side"] == "SELL" and t["trade_date"] == "2020-09-02"]
+    assert len(sells_p1) == 1 and sells_p1[0]["filled_shares"] == 500.0
+    s_liq = [u for u in ps["unfilled_orders"] if u["stock_code"] == "P1" and u["side"] == "SELL" and u["reason"] == "liquidity"]
+    assert any(u["intended_shares"] == pytest.approx(4500.0) for u in s_liq)
+    assert ps["final_positions"].get("P1") == 4500.0
+    _assert_nav_identity(ps)
+    # 不设上限必须显式披露 UNCONSTRAINED_LIQUIDITY
+    pnone = run_backtest(_pf_defn(), pf_fixture())["payload"]
+    assert pnone["policies"]["max_participation_pct"] is None
+    assert "UNCONSTRAINED_LIQUIDITY" in pnone["warnings"]
+
+
+def test_staging_status_missing_flags_and_financial_observation_kind_contract():
+    prices_df = pd.DataFrame([
+        {"stock_code": "600001", "date": "2020-01-02", "open": 10.0, "high": 10.2, "low": 9.8,
+         "close": 10.0, "preclose": 10.0, "volume": 1_000_000.0, "amount": 10_000_000.0,
+         "adjustflag": "raw", "tradestatus": 1, "is_st": 0},
+        {"stock_code": "600001", "date": "2020-01-03", "open": 10.0, "high": 10.2, "low": 9.8,
+         "close": 10.0, "preclose": 10.0, "volume": 1_000_000.0, "amount": 10_000_000.0,
+         "adjustflag": "raw", "tradestatus": 1, "is_st": 0},
+    ])
+    securities_df = pd.DataFrame([
+        {"stock_code": "600001", "name": "测试", "exchange": "SSE", "listing_date": "1997-06-12",
+         "ipo_date": None, "out_date": None, "bs_name": None, "is_listed": True},
+    ])
+    sd = StagingData(prices_df=prices_df, securities_df=securities_df)
+    # 全部 is_st=0 / 全部 tradestatus=1：无法区分"真的非ST/未停牌"与"数据缺失"→ 标记不可用
+    assert sd.st_status_available is False and sd.suspend_status_available is False
+    assert "ST_STATUS_UNAVAILABLE" in sd.staging_warnings and "SUSPEND_STATUS_UNAVAILABLE" in sd.staging_warnings
+    rule = {"name": "r", "match": "all", "conditions": [{"field": "stock.roic_nopat", "op": ">=", "value": 0.0}],
+            "eligible": {"include_st": False, "include_suspended": False, "min_listing_years": 1}}
+    cls = classify_universe(sd, dt.date(2020, 1, 2), rule=rule)
+    assert cls["status_gaps"] == ["st_status_unavailable", "suspend_status_unavailable"]
+    assert cls["counts"]["A"] == 0 and cls["counts"]["B"] == 0 and cls["counts"]["U"] == 1
+    assert cls["entries"][0]["group"] == "U"
+    # 组合侧同样不得假绿：无目标 → no_execution + status gap → FAIL；long_term false
+    pf = run_backtest({
+        "mode": "portfolio", "rule": rule,
+        "formation": {"dates": ["2020-01-02"]}, "benchmark_id": "BM",
+        "portfolio": {"initial_cash": 100_000.0, "fee_schedule": ZERO_FEE, "max_participation_pct": None},
+    }, sd)
+    assert "st_status_unavailable" in pf["reason_codes"] and "suspend_status_unavailable" in pf["reason_codes"]
+    assert pf["verdict"] == "FAIL" and pf["payload"]["long_term_claim_eligible"] is False
+    # 财务 staging 必须带 observation_kind；缺失/空 → 安全拒绝，不把快报当年报
+    fin_base = {
+        "stock_code": "600001", "statement": "income_statement", "report_date": "2019-12-31",
+        "field_name": "operating_profit", "value": 100.0, "available_at": "2020-04-20 08:00:00",
+    }
+    fin_no_kind = pd.DataFrame([fin_base])
+    with pytest.raises(DataContractError):
+        StagingData(prices_df=prices_df, securities_df=securities_df, financial_df=fin_no_kind)
+    fin_null_kind = pd.DataFrame([{**fin_base, "observation_kind": None}])
+    with pytest.raises(DataContractError):
+        StagingData(prices_df=prices_df, securities_df=securities_df, financial_df=fin_null_kind)
+    fin_ok = pd.DataFrame([{**fin_base, "observation_kind": "annual_report"}])
+    sd_ok = StagingData(prices_df=prices_df, securities_df=securities_df, financial_df=fin_ok)
+    obs = sd_ok.financial_at("600001", dt.date(2019, 12, 31), dt.datetime(2020, 5, 1, 15, 0), certified_only=False)
+    assert obs["operating_profit"].observation_kind == "annual_report"
