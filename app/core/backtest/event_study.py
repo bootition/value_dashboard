@@ -709,11 +709,11 @@ def run_event_study(
         # cohort verdict
         if not cls["partition_ok"] or not horizon_complete or first_entry_day is None or (nA + nB == 0):
             verdict = "FAIL"
-        elif window_blocked or good_none > 0 or wf is None:
+        elif window_blocked or good_none > 0:
             verdict = "PARTIAL"
         elif not sample_ok:
             verdict = "INSUFFICIENT_SAMPLE"
-        elif (
+        elif wf is None or (
             u_ratio > max_u_ratio
             or unprov_max_group > max_unprovable_ratio
             or price_index_only
