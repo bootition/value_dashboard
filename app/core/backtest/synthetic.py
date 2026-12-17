@@ -350,8 +350,10 @@ def demo_definition(mode: str = "research_ab") -> dict[str, Any]:
         "rule_selection": {
             "selected_on": "2020-12-31",
             "rule_hash": rule_hash(demo_rule()),
-            "evidence_ref": "synthetic:demo_definition:pre_registered_v1",
+            "freeze_hash": "d395a0371764ec929a3ba4038080b4b021eef4310ba24483ef80a701b9725e65",
+            "evidence_ref": "app/core/backtest/frozen/demo_quality_industry_v1.json",
             "variant_id": "demo_quality_industry_v1",
+            "source_commit": "uncommitted",
         },
         "thresholds": {
             "min_A": 2, "min_B": 2, "max_u_ratio": 0.10, "max_unprovable_ratio": 0.05,

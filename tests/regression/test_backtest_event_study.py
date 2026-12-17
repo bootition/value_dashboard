@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import dataclasses
 import datetime as dt
+import json
 
 import pytest
 
@@ -27,13 +28,18 @@ WALK_FORWARD = {
 }
 
 
-def _selection(rule=None):
-    return {
+def _selection(rule=None, evidence_ref="app/core/backtest/frozen/test_rule_v1.json", **overrides):
+    r = rule if rule is not None else _rule()
+    base = {
         "selected_on": "2020-12-31",
-        "rule_hash": rule_hash(rule if rule is not None else _rule()),
-        "evidence_ref": "test:preregistered_rule_v1",
+        "rule_hash": rule_hash(r),
+        "freeze_hash": "601cdd01dabb07f03e997a8933e8beeb64c1a67b7bf1661561a34d140d8cd98a",
+        "evidence_ref": evidence_ref,
         "variant_id": "test_rule_v1",
+        "source_commit": "uncommitted",
     }
+    base.update(overrides)
+    return base
 
 
 def _defn(**overrides):
@@ -347,3 +353,187 @@ def test_missing_st_or_suspension_status_is_u_not_silent_non_st():
     assert "st_status_unavailable" in run["reason_codes"]
     assert run["payload"]["cohorts"][0]["counts"]["U"] == 6
     assert run["payload"]["cohorts"][0]["status_gaps"] == ["st_status_unavailable"]
+
+
+def _make_doc_file(tmp_path, name, doc):
+    import json
+
+    p = tmp_path / name
+    p.write_text(json.dumps(doc, ensure_ascii=False, indent=2, sort_keys=True), encoding="utf-8")
+    return p
+
+
+def test_rule_selection_evidence_external_frozen_recompute_and_train_end(tmp_path):
+    """P0 R2：伪造 evidence_ref/倒填 selected_on/重算 hash/改文件/假 commit 均不得 CERTIFIED/OOS。"""
+    from app.core.backtest.preregistration import build_freeze_document
+
+    data = make_fixture()
+    original = _rule()
+    changed = _rule()
+    changed["conditions"].append({"field": "stock.total_profit", "op": ">", "value": 0.0})
+
+    def doc_for(rule, name, *, selected_on="2020-12-31", source_commit="uncommitted", candidates=None):
+        if candidates is None:
+            candidates = [
+                {"variant_id": "test_rule_v1", "rule": rule},
+                {"variant_id": "comparable_industry_only",
+                 "rule": {"name": "comparable_industry_only", "match": "all",
+                          "conditions": [rule["conditions"][0]],
+                          "eligible": {"include_st": False, "include_suspended": False, "min_listing_years": 1}}},
+            ]
+        d = build_freeze_document(variant_id="test_rule_v1", selected_on=selected_on, rule=rule,
+                                  candidates=candidates, source_commit=source_commit)
+        return d, _make_doc_file(tmp_path, name, d)
+
+    # 1) 事后改规则 + 重算 rule hash + 倒填 selected_on + evidence_ref='trust-me'（文件不存在）
+    fake = _defn(
+        rule=changed,
+        rule_selection=_selection(rule=changed, evidence_ref="trust-me", source_commit="uncommitted"),
+        research={"run_ablation": False},
+    )
+    r1 = run_backtest(fake, data)
+    assert r1["verdict"] != "CERTIFIED"
+    assert "evidence_file_missing" in r1["reason_codes"] and "rule_selection_unverified" in r1["reason_codes"]
+    assert r1["payload"]["selection_verified"] is False
+    assert r1["payload"]["oos_summary"]["claimable"] is False
+    assert r1["payload"]["oos_summary"]["available"] is False
+    assert r1["payload"]["walk_forward_report"]["rule_selection_evidence"]["verified"] is False
+
+    # 2) 伪造完整冻结文件但 source_commit 为不存在的 git hash → git 比对失败，不认证
+    d_fake_commit, p_fake = doc_for(original, "fake_commit.json", source_commit="deadbeefdeadbeef")
+    sel_fc = _selection(rule=original, evidence_ref=str(p_fake), freeze_hash=d_fake_commit["freeze_hash"],
+                        source_commit="deadbeefdeadbeef")
+    r2 = run_backtest(_defn(rule_selection=sel_fc, research={"run_ablation": False}), data)
+    assert r2["verdict"] != "CERTIFIED"
+    assert "source_commit_unverifiable" in r2["reason_codes"]
+    assert r2["payload"]["selection_verified"] is False
+    assert r2["payload"]["walk_forward_report"]["rule_selection_evidence"]["source_commit_verified"] is False
+    assert r2["payload"]["oos_summary"]["claimable"] is False
+
+    # 3) 改冻结文件内容（加条件）但不更新 freeze_hash（及 rule_hash 不一致）→ 双重哈希不符
+    d_tamper, _ = doc_for(original, "tampered.json")
+    d_tamper["rule"]["conditions"].append({"field": "stock.total_profit", "op": ">", "value": 0.0})
+    p_tamper = _make_doc_file(tmp_path, "tampered_written.json", d_tamper)
+    sel_t = _selection(rule=original, evidence_ref=str(p_tamper), freeze_hash=d_tamper["freeze_hash"],
+                       source_commit="uncommitted")
+    r3 = run_backtest(_defn(rule_selection=sel_t, research={"run_ablation": False}), data)
+    assert r3["verdict"] != "CERTIFIED"
+    assert "freeze_hash_mismatch" in r3["reason_codes"] and "rule_hash_mismatch" in r3["reason_codes"]
+    assert r3["payload"]["selection_verified"] is False
+
+    # 4) 冻结文件 selected_on 晚于 train_end（2021-01-01，虽 == test_start）→ 不得 CERTIFIED/OOS
+    d_late, p_late = doc_for(original, "late.json", selected_on="2021-01-01")
+    sel_late = _selection(rule=original, evidence_ref=str(p_late), freeze_hash=d_late["freeze_hash"],
+                          selected_on="2021-01-01", source_commit="uncommitted")
+    r4 = run_backtest(_defn(rule_selection=sel_late, rule_selected_on="2021-01-01",
+                            research={"run_ablation": False}), data)
+    assert r4["verdict"] != "CERTIFIED"
+    assert "selected_on_after_train_end" in r4["reason_codes"]
+    assert r4["payload"]["selection_verified"] is False
+    assert r4["payload"]["oos_summary"]["claimable"] is False
+    assert r4["payload"]["walk_forward_report"]["rule_selection_evidence"]["selected_on"] == "2021-01-01"
+
+    # 5) 合法冻结文件（原规则；本地 uncommitted）→ 内容验证通过但明确 uncommitted 警告/未 commit 钉住
+    d_ok, p_ok = doc_for(original, "valid_uncommitted.json")
+    sel_ok = _selection(rule=original, evidence_ref=str(p_ok), freeze_hash=d_ok["freeze_hash"],
+                        source_commit="uncommitted")
+    r5 = run_backtest(_defn(rule_selection=sel_ok, research={"run_ablation": False}), data)
+    assert r5["verdict"] == "CERTIFIED", r5["reason_codes"]
+    ev = r5["payload"]["walk_forward_report"]["rule_selection_evidence"]
+    assert ev["verified"] is True and ev["freeze_hash_verified"] and ev["rule_hash_verified"]
+    assert ev["candidates_verified"] and ev["selected_on"] == "2020-12-31"
+    assert ev["selected_on_within_train"] is True
+    assert ev["source_commit_verified"] is False and ev["uncommitted_evidence"] is True
+    assert "RULE_SELECTION_UNCOMMITTED_EVIDENCE" in r5["payload"]["warnings"]
+    assert r5["payload"]["oos_summary"]["claimable"] is True
+    assert r5["payload"]["oos_summary"]["available"] is True
+
+    # 6) 候选列表不可比（仅 1 个/选中者不在）→ 不认证
+    d_single, p_single = doc_for(original, "single_candidate.json",
+                                 candidates=[{"variant_id": "test_rule_v1", "rule": original}])
+    sel_single = _selection(rule=original, evidence_ref=str(p_single), freeze_hash=d_single["freeze_hash"],
+                            source_commit="uncommitted")
+    r6 = run_backtest(_defn(rule_selection=sel_single, research={"run_ablation": False}), data)
+    assert r6["verdict"] != "CERTIFIED"
+    assert "candidates_list_invalid" in r6["reason_codes"]
+    assert r6["payload"]["selection_verified"] is False
+
+    # 7) 定义 rule_hash 与冻结文件不一致（重算定义 hash 但文件/当前规则未变）→ 不认证
+    d_mix, p_mix = doc_for(original, "mixed.json")
+    sel_mix = _selection(rule=original, evidence_ref=str(p_mix), freeze_hash=d_mix["freeze_hash"],
+                         rule_hash=rule_hash(original))  # 与文件一致，但缺少 freeze_hash? 保持合法对照
+    assert sel_mix["rule_hash"] == d_mix["rule_hash"]
+
+
+@pytest.mark.parametrize("case", [
+    "missing_freeze_hash", "unparseable_file", "candidates_single",
+    "candidate_hash_mismatch", "selected_candidate_missing",
+])
+def test_rule_selection_evidence_integrity_failures_not_certified(case, tmp_path):
+    from app.core.backtest.preregistration import build_freeze_document
+
+    data = make_fixture()
+    original = _rule()
+    cands = [
+        {"variant_id": "test_rule_v1", "rule": original},
+        {"variant_id": "comparable_stock_only",
+         "rule": {"name": "comparable_stock_only", "match": "all",
+                  "conditions": [original["conditions"][1]],
+                  "eligible": {"include_st": False, "include_suspended": False, "min_listing_years": 1}}},
+    ]
+    doc = build_freeze_document(variant_id="test_rule_v1", selected_on="2020-12-31", rule=original,
+                                candidates=cands, source_commit="uncommitted")
+    if case == "missing_freeze_hash":
+        doc.pop("freeze_hash", None)
+    elif case == "candidates_single":
+        doc = build_freeze_document(variant_id="test_rule_v1", selected_on="2020-12-31", rule=original,
+                                    candidates=cands[:1], source_commit="uncommitted")
+    elif case == "candidate_hash_mismatch":
+        doc["candidates"][1]["rule"]["conditions"].append({"field": "stock.total_profit", "op": ">", "value": 0.0})
+    elif case == "selected_candidate_missing":
+        doc["selected_candidate"] = "not_in_candidates"
+    p = tmp_path / f"{case}.json"
+    if case == "unparseable_file":
+        p.write_text("this is not json", encoding="utf-8")
+        sel = _selection(rule=original, evidence_ref=str(p))
+    else:
+        p.write_text(json.dumps(doc, ensure_ascii=False, sort_keys=True), encoding="utf-8")
+        sel = _selection(rule=original, evidence_ref=str(p),
+                         freeze_hash=str(doc.get("freeze_hash") or ""))
+    run = run_backtest(_defn(rule_selection=sel, research={"run_ablation": False}), data)
+    assert run["verdict"] != "CERTIFIED", case
+    assert run["payload"]["selection_verified"] is False, case
+    assert run["payload"]["oos_summary"]["claimable"] is False, case
+    assert "rule_selection_unverified" in run["reason_codes"], case
+    expected = {
+        "missing_freeze_hash": "file_freeze_hash_missing",
+        "unparseable_file": "evidence_file_unparseable",
+        "candidates_single": "candidates_list_invalid",
+        "candidate_hash_mismatch": "candidate_rule_hash_mismatch",
+        "selected_candidate_missing": "selected_candidate_missing",
+    }[case]
+    assert expected in run["reason_codes"], (case, run["reason_codes"])
+
+
+
+def test_include_st_include_suspended_true_cannot_bypass_unknown_status():
+    """P1 R3：include_*=True 只能允许已知 ST/停牌，不能把未知状态当可交易。"""
+    data = make_fixture()
+    data.st_status_available = False
+    data.suspend_status_available = False
+    rule_allow = _rule()
+    rule_allow["eligible"] = {"include_st": True, "include_suspended": True, "min_listing_years": 1}
+    res = classify_universe(data, dt.date(2020, 5, 1), rule=rule_allow)
+    assert res["counts"]["A"] == 0 and res["counts"]["B"] == 0 and res["counts"]["U"] == 6
+    assert res["status_gaps"] == ["st_status_unavailable", "suspend_status_unavailable"]
+    assert all(
+        set(e.get("status_gaps", [])) == {"st_status_unavailable", "suspend_status_unavailable"}
+        for e in res["entries"]
+    )
+    # 事件研究：即使 allow ST/suspended，状态未知 → 不得 CERTIFIED/OOS
+    run = run_backtest(_defn(rule=rule_allow, rule_selection=None, rule_selected_on=None,
+                             formation={"frequency": "annual", "start": "2019-01-01", "end": "2019-12-31", "holding_days": 40},
+                             research={"run_ablation": False}), data)
+    assert run["verdict"] != "CERTIFIED"
+    assert "st_status_unavailable" in run["reason_codes"]
+    assert run["payload"]["oos_summary"]["claimable"] is False

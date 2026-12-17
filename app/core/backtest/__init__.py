@@ -78,6 +78,11 @@ from app.core.backtest.portfolio import (
     run_portfolio,
     sellable_shares,
 )
+from app.core.backtest.preregistration import (
+    build_freeze_document,
+    compute_freeze_hash,
+    verify_rule_selection_evidence,
+)
 from app.core.backtest.rules import (
     FORBIDDEN_CURRENT_TOKENS,
     INDUSTRY_CONDITION_FIELDS,
@@ -111,6 +116,7 @@ __all__ = [
     "generate_formation_dates", "classify_universe", "benchmark_window",
     "compute_industry_panel", "build_stock_metrics", "compute_year_metrics",
     "interval_total_return", "compute_nav_metrics", "normalize_rule", "rule_hash",
+    "build_freeze_document", "compute_freeze_hash", "verify_rule_selection_evidence",
     "fee_for_trade", "sellable_shares", "build_demo_market", "demo_definition",
     "demo_rule", "business_days", "limit_prices", "make_bar",
     "StagingData", "from_backtest_staging", "from_staging_root",

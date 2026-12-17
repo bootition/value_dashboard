@@ -496,3 +496,36 @@ def test_panel_verdict_small_sample_or_missing_core_metrics_not_certified():
     # 每个 P 行都有 coverage 字段；覆盖不足/核心指标 null 出现即不能 CERTIFIED
     rows = run["payload"]["rows"]
     assert rows and all("coverage" in r["details"] for r in rows)
+
+
+def test_industry_pit_verified_requires_announcement_evidence_ref():
+    """P1 R4：basis/时点齐全但 announcement_evidence_ref 为空 → 不得 pit_verified/P。"""
+    base = make_fixture()
+    p = base.snapshot_payload()
+    inds = []
+    for o in p["industry_observations"]:
+        if o.stock_code == "S1":
+            if o.report_date.year != 2019:
+                continue
+            no_ref = dataclasses.replace(o, announcement_evidence_ref="")
+            assert no_ref.pit_verified is False
+            inds.append(no_ref)
+        else:
+            inds.append(o)
+    data = _clone_payload(p, industry=inds)
+    assert data.industry_as_of("S1", dt.datetime(2020, 5, 20, 21, 0), taxonomy="capco_association",
+                               certified_only=True) is None
+    assert data.industry_as_of("S1", None, taxonomy="capco_association", allow_latest=True) is not None
+    res = classify_universe(data, dt.date(2020, 5, 20), rule=_rule())
+    s1 = next(e for e in res["entries"] if e["stock_code"] == "S1")
+    assert s1["group"] == "U"
+
+
+@pytest.mark.parametrize("field", ["statutory_deadline", "actual_announcement_at", "announcement_evidence_ref"])
+def test_industry_pit_verified_requires_all_three_evidence_fields(field):
+    base = make_fixture()
+    p = base.snapshot_payload()
+    obs = next(o for o in p["industry_observations"] if o.stock_code == "S1" and o.report_date.year == 2019)
+    missing = dataclasses.replace(obs, **{field: None if field != "announcement_evidence_ref" else ""})
+    assert missing.pit_verified is False, field
+    assert obs.pit_verified is True

@@ -34,6 +34,7 @@ from app.core.backtest.contracts import (
 from app.core.backtest.data import BacktestData
 from app.core.backtest.fundamentals import build_stock_metrics, interval_total_return
 from app.core.backtest.industry_panel import compute_industry_panel
+from app.core.backtest.preregistration import verify_rule_selection_evidence
 from app.core.backtest.rules import evaluate_conditions, normalize_rule, rule_hash
 
 
@@ -217,11 +218,21 @@ def classify_universe(
     target_year = T.year - 1
     st_available = bool(getattr(data, "st_status_available", True))
     suspend_available = bool(getattr(data, "suspend_status_available", True))
-    status_gaps: list[str] = []
-    if not eligible_cfg["include_st"] and not st_available:
-        status_gaps.append("st_status_unavailable")
-    if not eligible_cfg["include_suspended"] and not suspend_available:
-        status_gaps.append("suspend_status_unavailable")
+    st_known_codes: set[str] | None = getattr(data, "st_known_codes", None)
+    suspend_known_codes: set[str] | None = getattr(data, "suspend_known_codes", None)
+
+    def _stock_status_gaps(code: str) -> list[str]:
+        """逐股状态可用性；独立于 include_st/include_suspended（数据缺失≠允许 ST/停牌交易）。"""
+        gaps: list[str] = []
+        st_ok = (code in st_known_codes) if st_known_codes is not None else st_available
+        susp_ok = (code in suspend_known_codes) if suspend_known_codes is not None else suspend_available
+        if not st_ok:
+            gaps.append("st_status_unavailable")
+        if not susp_ok:
+            gaps.append("suspend_status_unavailable")
+        return gaps
+
+    status_gaps_seen: Counter[str] = Counter()
 
     entries: list[dict[str, Any]] = []
     outside = Counter()
@@ -248,13 +259,15 @@ def classify_universe(
             excluded["listing_age"] += 1
             entries.append({"stock_code": code, "group": "E", "exclusion_reason": "listing_age", "reasons": ["listing_age"]})
             continue
-        if status_gaps:
-            # 状态数据缺失：不能把"未知"当成"非 ST / 非停牌"；fail-closed 进 U 并带原因
-            for gap in status_gaps:
+        stock_gaps = _stock_status_gaps(code)
+        if stock_gaps:
+            # 该股在所需数据窗口内状态未知：不能把"未知"当成"非 ST / 非停牌"；fail-closed 进 U。
+            for gap in stock_gaps:
                 u_reasons[gap] += 1
+                status_gaps_seen[gap] += 1
             entries.append({
-                "stock_code": code, "group": "U", "reasons": list(status_gaps),
-                "status_gaps": list(status_gaps),
+                "stock_code": code, "group": "U", "reasons": list(stock_gaps),
+                "status_gaps": list(stock_gaps),
             })
             continue
         if not eligible_cfg["include_st"] and sec.is_st_as_of(T):
@@ -327,7 +340,8 @@ def classify_universe(
             "outside_universe": _counts(outside),
         },
         "outside_universe": _counts(outside),
-        "status_gaps": status_gaps,
+        "status_gaps": sorted(status_gaps_seen),
+        "status_gap_counts": _counts(status_gaps_seen),
         "status_availability": {"st": st_available, "suspended": suspend_available},
         "partition_ok": len(entries) == n_listed and sum(counts.values()) == n_listed,
         "entries": entries,
@@ -428,33 +442,23 @@ def run_event_study(
 
     current_rule_hash = rule_hash(norm)
     effective_selected_on = as_date(rule_selected_on) if rule_selected_on is not None else None
-    rule_evidence: dict[str, Any] | None = None
-    if rule_selection is not None:
-        rs = dict(rule_selection)
-        sel_on = as_date(rs.get("selected_on"))
-        sel_hash = str(rs.get("rule_hash") or "").strip()
-        if sel_on is None:
-            raise BacktestError("rule_selection.selected_on is required")
-        if not sel_hash:
-            raise BacktestError("rule_selection.rule_hash is required (external rule hash evidence)")
-        if sel_hash != current_rule_hash:
+    declared_selection: dict[str, Any] | None = dict(rule_selection) if rule_selection is not None else None
+    if declared_selection is not None:
+        sel_hash = str(declared_selection.get("rule_hash") or "").strip()
+        rs_on = as_date(declared_selection.get("selected_on"))
+        # 当前运行规则与该证据声称选中的规则 hash 不一致 → 严格拒绝（规则选后被改/旧证据不可继承）
+        if sel_hash and sel_hash != current_rule_hash:
             raise PolicyViolation(
                 "rule hash changed after selection: current rule "
                 f"{current_rule_hash[:16]} != selected {sel_hash[:16]}; cannot inherit old rule_selected_on "
                 "or claim OOS (pre-register/version the rule before OOS)"
             )
-        if effective_selected_on is not None and effective_selected_on != sel_on:
+        if effective_selected_on is not None and rs_on is not None and effective_selected_on != rs_on:
             raise PolicyViolation(
-                f"rule_selected_on {effective_selected_on} disagrees with rule_selection.selected_on {sel_on}"
+                f"rule_selected_on {effective_selected_on} disagrees with rule_selection.selected_on {rs_on}"
             )
-        effective_selected_on = sel_on
-        rule_evidence = {
-            "selected_on": sel_on.isoformat(),
-            "rule_hash": sel_hash,
-            "evidence_ref": str(rs.get("evidence_ref") or ""),
-            "variant_id": str(rs.get("variant_id") or ""),
-        }
-    selection_verified = bool(rule_evidence is not None and effective_selected_on is not None)
+        if effective_selected_on is None and rs_on is not None:
+            effective_selected_on = rs_on
 
     wf: dict[str, Any] | None = None
     if walk_forward is not None:
@@ -470,11 +474,13 @@ def run_event_study(
                 f"walk_forward train_end {wf['train_end']} overlaps/after test_start {wf['test_start']}; "
                 "in-sample tuning must end before OOS starts"
             )
-        if effective_selected_on is not None and effective_selected_on > wf["test_start"]:
-            raise PolicyViolation(
-                f"rule/parameter selection date {effective_selected_on} is after OOS start "
-                f"{wf['test_start']}; selection may only use training data"
-            )
+
+    # R2：外部冻结 JSON 证据重算核验（存在/可解析/freeze_hash/rule_hash/candidates/selected_on<=train_end/source_commit）
+    rule_evidence = verify_rule_selection_evidence(
+        declared_selection, current_rule=norm, walk_forward=wf,
+    )
+    selection_verified = bool(rule_evidence["verified"])
+    selection_evidence_reasons = list(rule_evidence["reasons"])
 
     def evaluate_window(day: dt.date, exit_days: list[dt.date]) -> tuple[str, list[str]]:
         """按 formation 与 **exit** 双边界判角色；跨界不得算 in_sample/oos。"""
@@ -805,7 +811,8 @@ def run_event_study(
         and not unassigned_rows
     )
     oos_summary = {
-        "available": bool(oos_rows),
+        "available": can_claim_oos,
+        "has_oos_cohorts": bool(oos_rows),
         "claimable": can_claim_oos,
         "n_cohorts": len(oos_rows),
         "aggregate": _aggregate(oos_rows) if oos_rows else None,
@@ -824,6 +831,9 @@ def run_event_study(
     else:
         if not selection_verified:
             overall_reasons.append("rule_selection_unverified")
+            for er in selection_evidence_reasons:
+                if er not in overall_reasons:
+                    overall_reasons.append(er)
         if not oos_rows:
             overall_reasons.append("no_oos_cohorts")
         if straddling_rows:
@@ -857,6 +867,9 @@ def run_event_study(
         warnings.append("NO_WALK_FORWARD_SPLIT")
     if wf is not None and not selection_verified:
         warnings.append("RULE_SELECTION_UNVERIFIED")
+        warnings.append("RULE_SELECTION_EVIDENCE_INVALID")
+    if selection_verified and rule_evidence.get("uncommitted_evidence"):
+        warnings.append("RULE_SELECTION_UNCOMMITTED_EVIDENCE")
     if entry_defer_days > 0:
         warnings.append(f"ENTRY_DEFERRED_UP_TO_{entry_defer_days}_DAYS")
     if any(c["metrics"]["return_unprovable_ratio_AB"] > 0 for c in cohorts):
@@ -870,7 +883,9 @@ def run_event_study(
         "rule_hash": current_rule_hash,
         "rule_selected_on": effective_selected_on.isoformat() if effective_selected_on else None,
         "rule_selection_evidence": rule_evidence,
+        "rule_selection_declared": declared_selection,
         "selection_verified": selection_verified,
+        "selection_evidence_reasons": selection_evidence_reasons,
         "oos_claimable": can_claim_oos,
         "role_rule": "in_sample: formation<=train_end AND all exit<test_start; oos: test_start<=formation<=test_end AND all exit<=test_end; else straddling/unassigned",
         "roles": {c["formation_date"]: c["sample_role"] for c in cohorts},
@@ -888,7 +903,9 @@ def run_event_study(
         "rule_hash": current_rule_hash,
         "rule_selected_on": effective_selected_on.isoformat() if effective_selected_on else None,
         "rule_selection": rule_evidence,
+        "rule_selection_declared": declared_selection,
         "selection_verified": selection_verified,
+        "selection_evidence_reasons": selection_evidence_reasons,
         "thresholds": {
             "min_A": min_A, "min_B": min_B, "max_u_ratio": max_u_ratio,
             "max_unprovable_ratio": max_unprovable_ratio,

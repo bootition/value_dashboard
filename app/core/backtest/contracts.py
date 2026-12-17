@@ -221,6 +221,8 @@ class PriceBar:
     down_limit: float | None = None
     adjust: str = "raw"
     source: str = ""
+    status_known: bool = True  # 逐行状态证据：True=is_st/tradestatus 已知；False=来源未知
+    status_source: str = ""
 
     def __post_init__(self) -> None:
         code = str(self.stock_code).strip()
@@ -248,12 +250,13 @@ class PriceBar:
             object.__setattr__(self, name, v)
         for name in ("pre_close", "volume", "turnover", "up_limit", "down_limit"):
             object.__setattr__(self, name, finite(getattr(self, name), name=name))
-        object.__setattr__(self, "tradestatus", 1 if int(self.tradestatus or 0) == 1 else 0)
+        object.__setattr__(self, "status_known", bool(self.status_known))
+        object.__setattr__(self, "tradestatus", 1 if int(self.tradestatus or 0) == 1 and self.status_known else 0)
         object.__setattr__(self, "adjust", "raw")
 
     @property
     def tradable(self) -> bool:
-        return self.tradestatus == 1
+        return self.status_known and self.tradestatus == 1
 
     def raw_return_row(self) -> dict[str, Any]:
         """传给 app.core.total_return.compute_total_return_series 的原始价行。"""
@@ -430,6 +433,13 @@ class FinancialObservation:
     source: str = ""
     raw_evidence_ref: str = ""
     observation_kind: str = "unknown"  # annual_report / express_report / forecast / quarterly_report / ...
+    usable_pit_candidate: bool = True
+    period_report_flag: str = "official_periodic_report"
+    first_disclosure_status: str = "original_confirmed"
+    review_status: str = "usable_pit_candidate"
+    ambiguous_same_day: bool = False
+    quarantine_reason: str = ""
+    quarantine: bool = False
 
     def __post_init__(self) -> None:
         object.__setattr__(self, "stock_code", str(self.stock_code).strip())
@@ -450,6 +460,26 @@ class FinancialObservation:
         if kind not in OBSERVATION_KINDS:
             raise DataContractError(f"unknown observation_kind: {self.observation_kind!r}; allowed {OBSERVATION_KINDS}")
         object.__setattr__(self, "observation_kind", kind)
+        object.__setattr__(self, "usable_pit_candidate", bool(self.usable_pit_candidate))
+        object.__setattr__(self, "period_report_flag", str(self.period_report_flag or "").strip().lower())
+        object.__setattr__(self, "first_disclosure_status", str(self.first_disclosure_status or "").strip().lower())
+        object.__setattr__(self, "review_status", str(self.review_status or "").strip().lower())
+        object.__setattr__(self, "ambiguous_same_day", bool(self.ambiguous_same_day))
+        object.__setattr__(self, "quarantine_reason", str(self.quarantine_reason or "").strip())
+        object.__setattr__(self, "quarantine", bool(self.quarantine))
+
+    @property
+    def pit_candidate_usable(self) -> bool:
+        """财务 PIT 候选可用性：仅 usable_pit_candidate、official/later periodic、非隔离/非歧义。"""
+        return bool(
+            self.usable_pit_candidate
+            and not self.quarantine
+            and not self.quarantine_reason
+            and not self.ambiguous_same_day
+            and self.review_status == "usable_pit_candidate"
+            and self.period_report_flag in ("official_periodic_report", "later_periodic_report")
+            and self.first_disclosure_status not in ("ambiguous_same_day", "unknown_frd_missing")
+        )
 
     def rank_key(self) -> tuple[dt.datetime, int, str]:
         return (self.available_at, self.version_order, self.version_key)
@@ -498,12 +528,8 @@ class IndustryObservation:
             object.__setattr__(self, "statutory_deadline", as_date(self.statutory_deadline))
         if self.actual_announcement_at is not None:
             object.__setattr__(self, "actual_announcement_at", as_datetime(self.actual_announcement_at))
-        # PIT 认证 basis 必须带真实公告证据；available_at 必须是 max(法定截止日, 真实公告时刻)。
-        if basis in PIT_VERIFIED_INDUSTRY_BASES:
-            if self.statutory_deadline is None or self.actual_announcement_at is None:
-                raise DataContractError(
-                    f"industry basis {basis!r} requires statutory_deadline and actual_announcement_at evidence"
-                )
+        # 缺证据列不抛错（由 staging 逐行隔离；pit_verified=False）；但若给出矛盾时点则仍拒绝。
+        if basis in PIT_VERIFIED_INDUSTRY_BASES and self.statutory_deadline is not None and self.actual_announcement_at is not None:
             if self.available_at < self.actual_announcement_at:
                 raise DataContractError(
                     f"industry available_at {self.available_at} precedes actual announcement {self.actual_announcement_at}"
@@ -515,12 +541,13 @@ class IndustryObservation:
 
     @property
     def pit_verified(self) -> bool:
-        """可进入 P 回测的行业观测：certified=True + 真实公告证据 basis + 时点一致。"""
+        """可进入 P 回测的行业观测：certified + 真实公告证据 basis + 三件证据齐全 + 时点一致。"""
         return bool(
             self.certified
             and self.availability_basis in PIT_VERIFIED_INDUSTRY_BASES
             and self.statutory_deadline is not None
             and self.actual_announcement_at is not None
+            and str(self.announcement_evidence_ref or "").strip()
             and self.available_at >= self.actual_announcement_at
             and self.available_at.date() >= self.statutory_deadline
         )

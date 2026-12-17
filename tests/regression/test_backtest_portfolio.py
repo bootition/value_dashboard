@@ -693,7 +693,9 @@ def test_staging_status_missing_flags_and_financial_observation_kind_contract():
          "ipo_date": None, "out_date": None, "bs_name": None, "is_listed": True},
     ])
     sd = StagingData(prices_df=prices_df, securities_df=securities_df)
-    # 全部 is_st=0 / 全部 tradestatus=1：无法区分"真的非ST/未停牌"与"数据缺失"→ 标记不可用
+    # 全部 is_st=0 / 全部 tradestatus=1 且无 status_known 列：无法区分"真的非ST/未停牌"与"数据缺失"
+    # → 逐股 known 集合为空，整体不可用（legacy 无 status_known 的安全默认）
+    assert sd.st_known_codes == set() and sd.suspend_known_codes == set()
     assert sd.st_status_available is False and sd.suspend_status_available is False
     assert "ST_STATUS_UNAVAILABLE" in sd.staging_warnings and "SUSPEND_STATUS_UNAVAILABLE" in sd.staging_warnings
     rule = {"name": "r", "match": "all", "conditions": [{"field": "stock.roic_nopat", "op": ">=", "value": 0.0}],
@@ -711,9 +713,15 @@ def test_staging_status_missing_flags_and_financial_observation_kind_contract():
     assert "st_status_unavailable" in pf["reason_codes"] and "suspend_status_unavailable" in pf["reason_codes"]
     assert pf["verdict"] == "FAIL" and pf["payload"]["long_term_claim_eligible"] is False
     # 财务 staging 必须带 observation_kind；缺失/空 → 安全拒绝，不把快报当年报
+    fin_flags = {
+        "usable_pit_candidate": True, "period_report_flag": "official_periodic_report",
+        "review_status": "usable_pit_candidate", "ambiguous_same_day": False,
+        "quarantine_reason": "", "first_disclosure_status": "original_confirmed",
+    }
     fin_base = {
         "stock_code": "600001", "statement": "income_statement", "report_date": "2019-12-31",
         "field_name": "operating_profit", "value": 100.0, "available_at": "2020-04-20 08:00:00",
+        **fin_flags,
     }
     fin_no_kind = pd.DataFrame([fin_base])
     with pytest.raises(DataContractError):
@@ -725,3 +733,185 @@ def test_staging_status_missing_flags_and_financial_observation_kind_contract():
     sd_ok = StagingData(prices_df=prices_df, securities_df=securities_df, financial_df=fin_ok)
     obs = sd_ok.financial_at("600001", dt.date(2019, 12, 31), dt.datetime(2020, 5, 1, 15, 0), certified_only=False)
     assert obs["operating_profit"].observation_kind == "annual_report"
+
+
+def _staging_prices_secs(codes=("600001", "600002", "600003", "600004"), *, status_rows=None):
+    rows = []
+    for code in codes:
+        for day in ("2020-01-02", "2020-01-03"):
+            base = {
+                "stock_code": code, "date": day, "open": 10.0, "high": 10.1, "low": 9.9,
+                "close": 10.0, "preclose": 10.0, "volume": 1_000_000.0,
+                "amount": 10_000_000.0, "adjustflag": "raw",
+            }
+            rows.append({**base, **(status_rows(code, day) if status_rows else {})})
+    prices_df = pd.DataFrame(rows)
+    securities_df = pd.DataFrame([
+        {"stock_code": code, "name": code, "exchange": "SSE", "listing_date": "1997-06-12",
+         "ipo_date": None, "out_date": None, "bs_name": None, "is_listed": True}
+        for code in codes
+    ])
+    return prices_df, securities_df
+
+
+def test_per_stock_status_known_mixed_source_fails_closed_unknown_stocks():
+    """P0 R1：混合源——1 只 Baostock 已知 + 3 只无 status_known 硬编码 0/1 → 后 3 只逐股 U，不得假当非ST。"""
+    codes = ("600001", "600002", "600003", "600004")
+
+    def st_rows(code, day):
+        if code == "600001":
+            # Baostock：逐行 status_known=true，01-03 为已知 ST；01-02 已知非 ST
+            return {"tradestatus": 1, "is_st": 1 if day == "2020-01-03" else 0,
+                    "status_known": True, "status_source": "baostock"}
+        # Alpha/DB：无状态来源，硬编码 0/1 但 status_known=false（root 版为 NULL）
+        return {"tradestatus": 1, "is_st": 0, "status_known": False, "status_source": "unknown"}
+
+    prices_df, securities_df = _staging_prices_secs(codes, status_rows=st_rows)
+    sd = StagingData(prices_df=prices_df, securities_df=securities_df)
+    assert sd.st_known_codes == {"600001"} and sd.suspend_known_codes == {"600001"}
+    assert sd.st_status_available is True and sd.suspend_status_available is True  # dataset has some known
+    assert any(w.startswith("ST_STATUS_PARTIAL:1/4") for w in sd.staging_warnings)
+    assert any(w.startswith("SUSPEND_STATUS_PARTIAL:1/4") for w in sd.staging_warnings)
+    rule = {"name": "r", "match": "all", "conditions": [{"field": "stock.roic_nopat", "op": ">=", "value": 0.0}],
+            "eligible": {"include_st": False, "include_suspended": False, "min_listing_years": 1}}
+    cls = classify_universe(sd, dt.date(2020, 1, 2), rule=rule)
+    by = {e["stock_code"]: e for e in cls["entries"]}
+    for code in ("600002", "600003", "600004"):
+        assert by[code]["group"] == "U"
+        assert set(by[code]["status_gaps"]) == {"st_status_unavailable", "suspend_status_unavailable"}
+    # 已知非ST 的 600001 无状态 gap（它因缺财务/行业而 U，但不是状态未知）
+    assert "st_status_unavailable" not in by["600001"].get("status_gaps", [])
+    assert "suspend_status_unavailable" not in by["600001"].get("status_gaps", [])
+    assert cls["status_gap_counts"] == {"st_status_unavailable": 3, "suspend_status_unavailable": 3}
+    # Baostock 已知 ST 日：include_st=False → 600001 按 E(st) 排除；未知三只仍 U（不是 E/A）
+    cls_st = classify_universe(sd, dt.date(2020, 1, 3), rule=rule)
+    by_st = {e["stock_code"]: e for e in cls_st["entries"]}
+    assert by_st["600001"]["group"] == "E" and by_st["600001"]["exclusion_reason"] == "st"
+    for code in ("600002", "600003", "600004"):
+        assert by_st[code]["group"] == "U" and by_st[code]["status_gaps"]
+    # R3：include_st=True / include_suspended=True 不能绕过未知三只；已知 ST 的 600001 才可交易（不因 ST 被 E）
+    rule_allow = {"name": "r", "match": "all", "conditions": [{"field": "stock.roic_nopat", "op": ">=", "value": 0.0}],
+                  "eligible": {"include_st": True, "include_suspended": True, "min_listing_years": 1}}
+    cls_allow = classify_universe(sd, dt.date(2020, 1, 3), rule=rule_allow)
+    by_allow = {e["stock_code"]: e for e in cls_allow["entries"]}
+    assert by_allow["600001"]["group"] != "E"  # 已知 ST 允许 → 进入规则求值（缺财务为 U）
+    for code in ("600002", "600003", "600004"):
+        assert by_allow[code]["group"] == "U"
+        assert set(by_allow[code]["status_gaps"]) == {"st_status_unavailable", "suspend_status_unavailable"}
+
+
+def test_industry_staging_missing_evidence_columns_quarantines_rows_without_crash():
+    """P1 R4：缺证据列不整表崩；白名单 basis 缺证据逐行隔离；非白名单 basis P 排除；L 可读。"""
+    codes = ("600001", "600002", "600003")
+    prices_df, securities_df = _staging_prices_secs(codes)
+    base_ind = {
+        "report_date": "2019-12-31", "taxonomy": "capco_association", "taxonomy_version": "capco_association_v1",
+        "level1_code": "C1", "level1_name": "C1", "level2_code": "C101", "level2_name": "C1细类",
+        "available_at": "2020-04-30 08:00:00", "source": "test",
+    }
+    # (a) 缺 statutory_deadline / actual_announcement_at / announcement_evidence_ref 三列
+    ind_missing_cols = pd.DataFrame([
+        {**base_ind, "stock_code": "600001", "availability_basis": "max_statutory_and_announcement", "certified": True},
+        {**base_ind, "stock_code": "600002", "availability_basis": "statutory_deadline_plus_frd_unverified", "certified": True},
+    ])
+    sd_a = StagingData(prices_df=prices_df, securities_df=securities_df, industry_df=ind_missing_cols,
+                       certify_industry=True)
+    assert sd_a.industry_quarantined_rows == 1
+    assert any("industry_rows_quarantined_incomplete_or_invalid_evidence:1" in w for w in sd_a.staging_warnings)
+    assert sd_a._industry_by_code.get("600001", []) == []
+    assert [o.stock_code for o in sd_a._industry_by_code.get("600002", [])] == ["600002"]
+    assert sd_a.industry_as_of("600001", dt.datetime(2020, 5, 1, 15, 0), taxonomy="capco_association", certified_only=True) is None
+    assert sd_a.industry_as_of("600002", dt.datetime(2020, 5, 1, 15, 0), taxonomy="capco_association", certified_only=True) is None
+    assert sd_a.industry_as_of("600002", None, taxonomy="capco_association", allow_latest=True) is not None  # 非白名单仅 L 可读
+    # (b) 三列齐全：完整证据 basis 可 pit_verified；缺 evidence_ref 的行被隔离；非白名单 basis 排除
+    ind_full = pd.DataFrame([
+        {**base_ind, "stock_code": "600001", "availability_basis": "max_statutory_and_announcement",
+         "certified": True, "statutory_deadline": "2020-04-30",
+         "actual_announcement_at": "2020-04-20 08:00:00", "announcement_evidence_ref": "EV-600001-2019"},
+        {**base_ind, "stock_code": "600002", "availability_basis": "max_statutory_and_announcement",
+         "certified": True, "statutory_deadline": "2020-04-30",
+         "actual_announcement_at": "2020-04-20 08:00:00", "announcement_evidence_ref": ""},
+        {**base_ind, "stock_code": "600003", "availability_basis": "statutory_deadline_plus_frd_unverified",
+         "certified": True},
+    ])
+    sd_b = StagingData(prices_df=prices_df, securities_df=securities_df, industry_df=ind_full,
+                       certify_industry=True)
+    assert sd_b.industry_quarantined_rows == 1  # 600002 缺 announcement_evidence_ref 逐行隔离
+    got = sd_b.industry_as_of("600001", dt.datetime(2020, 5, 1, 15, 0), taxonomy="capco_association", certified_only=True)
+    assert got is not None and got.pit_verified is True and got.announcement_evidence_ref == "EV-600001-2019"
+    assert sd_b.industry_as_of("600002", dt.datetime(2020, 5, 1, 15, 0), taxonomy="capco_association", certified_only=True) is None
+    assert sd_b.industry_as_of("600003", dt.datetime(2020, 5, 1, 15, 0), taxonomy="capco_association", certified_only=True) is None
+    assert sd_b.industry_as_of("600003", None, taxonomy="capco_association", allow_latest=True) is not None
+
+
+def _n_fin(sd):
+    return sum(len(v) for v in sd._financial.values())
+
+
+def test_financial_staging_consumes_quarantine_and_usable_candidate_flags():
+    """P1 R5：只允许 usable candidate + official/later annual；隔离/歧义/无候选行排除；缺列拒绝。"""
+    codes = ("600001",)
+    prices_df, securities_df = _staging_prices_secs(codes)
+    base = {
+        "stock_code": "600001", "statement": "income_statement", "report_date": "2019-12-31",
+        "field_name": "operating_profit", "value": 100.0, "available_at": "2020-04-20 08:00:00",
+        "observation_kind": "annual_report", "usable_pit_candidate": True,
+        "period_report_flag": "official_periodic_report", "review_status": "usable_pit_candidate",
+        "ambiguous_same_day": False, "quarantine_reason": "", "first_disclosure_status": "original_confirmed",
+    }
+    # 基线可入
+    sd0 = StagingData(prices_df=prices_df, securities_df=securities_df, financial_df=pd.DataFrame([base]))
+    assert sd0.financial_excluded_rows == 0 and len(sd0.financial) == 1
+    obs = sd0.financial_at("600001", dt.date(2019, 12, 31), dt.datetime(2020, 5, 1, 15, 0))
+    assert obs["operating_profit"].value == 100.0
+    # 各类隔离/歧义/非候选 → 全部排除
+    bad_cases = [
+        {"usable_pit_candidate": False},
+        {"usable_pit_candidate": True, "ambiguous_same_day": True},
+        {"usable_pit_candidate": True, "review_status": "quarantined"},
+        {"usable_pit_candidate": True, "quarantine_reason": "unit_anomaly"},
+        {"usable_pit_candidate": True, "period_report_flag": "fast_report_or_early"},
+        {"usable_pit_candidate": True, "first_disclosure_status": "unknown_frd_missing"},
+        {"usable_pit_candidate": True, "observation_kind": "express_report"},
+    ]
+    for patch in bad_cases:
+        row = {**base, **patch, "value": 777.0}
+        sd = StagingData(prices_df=prices_df, securities_df=securities_df, financial_df=pd.DataFrame([row]))
+        assert len(sd.financial) == 0 and sd.financial_excluded_rows == 1, patch
+        assert sd.financial_at("600001", dt.date(2019, 12, 31), dt.datetime(2020, 5, 1, 15, 0)) == {}
+        assert any(w.startswith("financial_rows_excluded_not_usable_pit_candidate:1") for w in sd.staging_warnings)
+    # 可选 quarantine 列 True + usable True 也排除
+    row_q = {**base, "quarantine": True, "value": 888.0}
+    sd_q = StagingData(prices_df=prices_df, securities_df=securities_df, financial_df=pd.DataFrame([row_q]))
+    assert len(sd_q.financial) == 0 and sd_q.financial_excluded_rows == 1
+    # 缺任一标记列 → fail-closed（不明确旧语义），DataContractError
+    for col in ("usable_pit_candidate", "period_report_flag", "review_status",
+                "ambiguous_same_day", "quarantine_reason", "first_disclosure_status"):
+        with pytest.raises(DataContractError):
+            StagingData(prices_df=prices_df, securities_df=securities_df,
+                        financial_df=pd.DataFrame([{k: v for k, v in base.items() if k != col}]))
+
+
+@pytest.mark.parametrize("bad_patch", [
+    {"usable_pit_candidate": False},
+    {"ambiguous_same_day": True},
+    {"review_status": "quarantined"},
+    {"quarantine_reason": "unit_anomaly"},
+    {"period_report_flag": "fast_report_or_early"},
+    {"first_disclosure_status": "unknown_frd_missing"},
+    {"observation_kind": "express_report"},
+])
+def test_financial_flag_parametrized_rows_excluded(bad_patch):
+    prices_df, securities_df = _staging_prices_secs(("600001",))
+    row = {
+        "stock_code": "600001", "statement": "income_statement", "report_date": "2019-12-31",
+        "field_name": "operating_profit", "value": 777.0, "available_at": "2020-04-20 08:00:00",
+        "observation_kind": "annual_report", "usable_pit_candidate": True,
+        "period_report_flag": "official_periodic_report", "review_status": "usable_pit_candidate",
+        "ambiguous_same_day": False, "quarantine_reason": "", "first_disclosure_status": "original_confirmed",
+        **bad_patch,
+    }
+    sd = StagingData(prices_df=prices_df, securities_df=securities_df, financial_df=pd.DataFrame([row]))
+    assert len(sd.financial) == 0 and sd.financial_excluded_rows == 1, bad_patch
+    assert sd.financial_at("600001", dt.date(2019, 12, 31), dt.datetime(2020, 5, 1, 15, 0)) == {}
+    assert "financial_rows_excluded_not_usable_pit_candidate:1" in sd.staging_warnings

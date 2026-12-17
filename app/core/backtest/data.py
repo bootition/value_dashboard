@@ -225,10 +225,27 @@ class SyntheticBacktestData(BacktestData):
                 raise DataContractError(f"duplicate benchmark point for {bid}")
             self._benchmarks[bid] = ordered
         self._snapshot_cache: str | None = None
-        #: 状态可用性（Synthetic 视为已知；StagingData 会按列覆盖）。缺失时引擎 fail-closed。
+        #: 状态可用性（Synthetic 视为全代码已知；StagingData 按逐行 status_known 覆盖）。
+        #: ``*_known_codes`` 为 None 表示无需逐股集合（Synthetic 全已知）；StagingData 提供集合。
         self.st_status_available: bool = True
         self.suspend_status_available: bool = True
+        self.st_known_codes: set[str] | None = None
+        self.suspend_known_codes: set[str] | None = None
         self.status_gap_warnings: list[str] = []
+
+    @property
+    def financial(self) -> list[FinancialObservation]:
+        """已加载的财务观测（按 key/字段/版本排序；供审计/测试；不参与 PIT 选择）。"""
+        return [
+            obs for key in sorted(self._financial, key=lambda k: (k[0], k[1]))
+            for obs in sorted(self._financial[key], key=lambda o: (o.field_name, o.rank_key()))
+        ]
+
+    @property
+    def industry(self) -> list[IndustryObservation]:
+        return [
+            o for code in sorted(self._industry_by_code) for o in self._industry_by_code[code]
+        ]
 
     # ── 基础读取 ──────────────────────────────────────────────────────
     def trading_dates(self) -> list[dt.date]:
@@ -285,6 +302,9 @@ class SyntheticBacktestData(BacktestData):
             if wanted is not None and obs.field_name not in wanted:
                 continue
             if kinds is not None and obs.observation_kind not in kinds:
+                continue
+            # 隔离/歧义/非 usable 候选不得进入任何财务读取（P 或 L）；PIT 候选口径由 contract 单一实现
+            if not obs.pit_candidate_usable:
                 continue
             if certified_only and not obs.certified:
                 continue

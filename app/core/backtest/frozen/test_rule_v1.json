@@ -1,0 +1,113 @@
+{
+  "candidates": [
+    {
+      "role": "selected",
+      "rule": {
+        "conditions": [
+          {
+            "field": "industry.roic_nopat_median_5y",
+            "metric": "roic_nopat_median_5y",
+            "op": ">=",
+            "scope": "industry",
+            "value": 0.045
+          },
+          {
+            "field": "stock.roic_nopat",
+            "metric": "roic_nopat",
+            "op": ">=",
+            "scope": "stock",
+            "value": 0.05
+          }
+        ],
+        "eligible": {
+          "include_st": false,
+          "include_suspended": false,
+          "min_listing_years": 1
+        },
+        "match": "all",
+        "name": "test_rule"
+      },
+      "rule_hash": "54cd273b690816cd4ec870ff3acaa2b3df67f8c8a215e86aab9b6c87b26d5aef",
+      "variant_id": "test_rule_v1"
+    },
+    {
+      "role": "comparable",
+      "rule": {
+        "conditions": [
+          {
+            "field": "industry.roic_nopat_median_5y",
+            "metric": "roic_nopat_median_5y",
+            "op": ">=",
+            "scope": "industry",
+            "value": 0.045
+          }
+        ],
+        "eligible": {
+          "include_st": false,
+          "include_suspended": false,
+          "min_listing_years": 1
+        },
+        "match": "all",
+        "name": "comparable_industry_only"
+      },
+      "rule_hash": "a904c36e8bab5957fefddefb3b60a821d01594fe0729782f54366893e1e5bbaa",
+      "variant_id": "comparable_industry_only"
+    },
+    {
+      "role": "comparable",
+      "rule": {
+        "conditions": [
+          {
+            "field": "stock.roic_nopat",
+            "metric": "roic_nopat",
+            "op": ">=",
+            "scope": "stock",
+            "value": 0.05
+          }
+        ],
+        "eligible": {
+          "include_st": false,
+          "include_suspended": false,
+          "min_listing_years": 1
+        },
+        "match": "all",
+        "name": "comparable_stock_only"
+      },
+      "rule_hash": "89f45366984e11bfc5ac881549025bfe3a0dda6f486981bda53aaf46b46fe83e",
+      "variant_id": "comparable_stock_only"
+    }
+  ],
+  "freeze_hash": "601cdd01dabb07f03e997a8933e8beeb64c1a67b7bf1661561a34d140d8cd98a",
+  "notes": "regression test pre-registration fixture; not a real-data rule selection",
+  "rule": {
+    "conditions": [
+      {
+        "field": "industry.roic_nopat_median_5y",
+        "metric": "roic_nopat_median_5y",
+        "op": ">=",
+        "scope": "industry",
+        "value": 0.045
+      },
+      {
+        "field": "stock.roic_nopat",
+        "metric": "roic_nopat",
+        "op": ">=",
+        "scope": "stock",
+        "value": 0.05
+      }
+    ],
+    "eligible": {
+      "include_st": false,
+      "include_suspended": false,
+      "min_listing_years": 1
+    },
+    "match": "all",
+    "name": "test_rule"
+  },
+  "rule_hash": "54cd273b690816cd4ec870ff3acaa2b3df67f8c8a215e86aab9b6c87b26d5aef",
+  "schema_version": 1,
+  "selected_candidate": "test_rule_v1",
+  "selected_on": "2020-12-31",
+  "source_commit": "uncommitted",
+  "variant_id": "test_rule_v1"
+}
