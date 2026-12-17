@@ -13,6 +13,8 @@ from __future__ import annotations
 
 import abc
 import datetime as dt
+import hashlib
+import json
 from collections import defaultdict
 from collections.abc import Iterable, Mapping
 from typing import Any
@@ -31,8 +33,43 @@ from app.core.backtest.contracts import (
     TradingCalendar,
     as_date,
     as_datetime,
+    canonicalize,
     stable_hash,
 )
+
+
+def _snapshot_item_json(value: Any) -> str:
+    """Canonical JSON for one item (small); identical to stable_hash's encoding."""
+    return json.dumps(
+        canonicalize(value), ensure_ascii=False, sort_keys=True, separators=(",", ":")
+    )
+
+
+def _snapshot_stream_list(h: Any, items: Iterable[Any]) -> None:
+    h.update(b"[")
+    first = True
+    for item in items:
+        if not first:
+            h.update(b",")
+        first = False
+        h.update(_snapshot_item_json(item).encode("utf-8"))
+    h.update(b"]")
+
+
+def _snapshot_stream_map(h: Any, items: Iterable[tuple[str, Any]], *, lists: bool) -> None:
+    h.update(b"{")
+    first = True
+    for key, value in sorted(((str(k), v) for k, v in items), key=lambda kv: kv[0]):
+        if not first:
+            h.update(b",")
+        first = False
+        h.update(_snapshot_item_json(key).encode("utf-8"))
+        h.update(b":")
+        if lists:
+            _snapshot_stream_list(h, value)
+        else:
+            h.update(_snapshot_item_json(value).encode("utf-8"))
+    h.update(b"}")
 
 
 class BacktestData(abc.ABC):
@@ -411,22 +448,84 @@ class SyntheticBacktestData(BacktestData):
 
     def snapshot_hash(self) -> str:
         if self._snapshot_cache is None:
-            self._snapshot_cache = stable_hash(self.snapshot_payload())
+            # Memory-safe streaming of exactly the same canonical JSON that
+            # stable_hash(snapshot_payload()) produced.  Full-market loads hold
+            # millions of records; materialising one giant dict for json.dumps
+            # raises MemoryError.  This stream is byte-identical (tested against
+            # stable_hash(snapshot_payload()) on synthetic fixtures) so existing
+            # snapshot hashes stay reproducible.
+            h = hashlib.sha256()
+            h.update(b"{")
+            first = True
+
+            def section(key: str, kind: str, value: Any) -> None:
+                nonlocal first
+                if not first:
+                    h.update(b",")
+                first = False
+                h.update(_snapshot_item_json(key).encode("utf-8"))
+                h.update(b":")
+                if kind == "list":
+                    _snapshot_stream_list(h, value)
+                elif kind == "map_list":
+                    _snapshot_stream_map(h, value, lists=True)
+                else:
+                    _snapshot_stream_map(h, value, lists=False)
+
+            # Top-level keys in sorted order (json.dumps(sort_keys=True)).
+            section("benchmarks", "map_list", (
+                (bid, self._benchmarks[bid]) for bid in sorted(self._benchmarks)
+            ))
+            section("corporate_actions", "list", (
+                e for code in sorted(self._events_by_code)
+                for e in self._events_by_code[code]
+            ))
+            section("financial_observations", "list", (
+                obs for key in sorted(self._financial, key=lambda k: (k[0], k[1]))
+                for obs in sorted(
+                    self._financial[key], key=lambda o: (o.field_name, o.rank_key())
+                )
+            ))
+            section("industry_observations", "list", (
+                o for code in sorted(self._industry_by_code)
+                for o in self._industry_by_code[code]
+            ))
+            section("prices", "map_list", (
+                (code, self._prices[code]) for code in sorted(self._prices)
+            ))
+            section("securities", "list", (
+                self._securities[c] for c in sorted(self._securities)
+            ))
+            section("share_observations", "list", (
+                s for code in sorted(self._shares_by_code)
+                for s in self._shares_by_code[code]
+            ))
+            section("terminals", "map_obj", (
+                (code, self._terminals[code]) for code in sorted(self._terminals)
+            ))
+            section("trading_dates", "list", self._calendar.dates)
+            h.update(b"}")
+            self._snapshot_cache = h.hexdigest()
         return self._snapshot_cache
 
     def snapshot_manifest(self) -> dict[str, Any]:
-        payload = self.snapshot_payload()
         return {
             "snapshot_hash": self.snapshot_hash(),
             "counts": {
-                "trading_dates": len(payload["trading_dates"]),
-                "securities": len(payload["securities"]),
-                "prices": sum(len(v) for v in payload["prices"].values()),
-                "corporate_actions": len(payload["corporate_actions"]),
-                "terminals": len(payload["terminals"]),
-                "financial_observations": len(payload["financial_observations"]),
-                "industry_observations": len(payload["industry_observations"]),
-                "share_observations": len(payload["share_observations"]),
-                "benchmark_points": sum(len(v) for v in payload["benchmarks"].values()),
+                "trading_dates": len(self._calendar.dates),
+                "securities": len(self._securities),
+                "prices": sum(len(v) for v in self._prices.values()),
+                "corporate_actions": sum(len(v) for v in self._events_by_code.values()),
+                "terminals": len(self._terminals),
+                "financial_observations": sum(len(v) for v in self._financial.values()),
+                "industry_observations": sum(
+                    len(v) for v in self._industry_by_code.values()
+                ),
+                "share_observations": sum(
+                    len(v) for v in self._shares_by_code.values()
+                ),
+                "benchmark_points": sum(
+                    len(v) for v in self._benchmarks.values()
+                ),
             },
         }

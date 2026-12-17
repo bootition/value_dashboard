@@ -22,6 +22,17 @@ from app.core.backtest import (
 from app.core.backtest.rules import rule_hash
 from tests.regression.test_backtest_pit_panel import _rule, make_fixture
 
+
+def test_streaming_snapshot_hash_matches_legacy_stable_hash():
+    """Streaming snapshot_hash must be byte-identical to stable_hash(snapshot_payload)."""
+    from app.core.backtest.contracts import stable_hash
+
+    data = make_fixture()
+    assert data.snapshot_hash() == stable_hash(data.snapshot_payload())
+    manifest = data.snapshot_manifest()
+    assert manifest["snapshot_hash"] == data.snapshot_hash()
+    assert manifest["counts"]["financial_observations"] == len(data.financial)
+
 WALK_FORWARD = {
     "train_start": "2019-01-01", "train_end": "2020-12-31",
     "test_start": "2021-01-01", "test_end": "2021-12-31",
