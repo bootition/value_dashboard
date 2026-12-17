@@ -665,6 +665,9 @@ def run_event_study(
         valid_a, valid_b = sa["return_valid_n"], sb["return_valid_n"]
         unprov_ab = sa["return_unprovable_n"] + sb["return_unprovable_n"]
         unprov_ratio = (unprov_ab / (nA + nB)) if (nA + nB) else 0.0
+        unprov_a = (sa["return_unprovable_n"] / nA) if nA else 0.0
+        unprov_b = (sb["return_unprovable_n"] / nB) if nB else 0.0
+        unprov_max_group = max(unprov_a, unprov_b)
         good_none = (valid_a - sa["good_evaluable_n"]) + (valid_b - sb["good_evaluable_n"])
         sample_ok = valid_a >= min_A and valid_b >= min_B
         reason_codes: list[str] = []
@@ -693,21 +696,26 @@ def run_event_study(
             reason_codes.append("insufficient_sample")
         if u_ratio > max_u_ratio:
             reason_codes.append("u_ratio_above_threshold")
-        if unprov_ratio > max_unprovable_ratio:
+        # Spec gate is per group: both A and B must each have unprovable return ratio
+        # <= max_unprovable_ratio. Pooled A+B (legacy unprov_ratio) is kept for reporting
+        # but must not let a group with >1% unprovable pass (review-ab-v4 F11).
+        if unprov_max_group > max_unprovable_ratio:
             reason_codes.append("return_unprovable_ratio_above_threshold")
+        if wf is None:
+            reason_codes.append("no_walk_forward_split")
         if nA + nB == 0:
             reason_codes.append("no_evaluable_a_b")
         window_blocked = role in ("straddling", "unassigned")
         # cohort verdict
         if not cls["partition_ok"] or not horizon_complete or first_entry_day is None or (nA + nB == 0):
             verdict = "FAIL"
-        elif window_blocked or good_none > 0:
+        elif window_blocked or good_none > 0 or wf is None:
             verdict = "PARTIAL"
         elif not sample_ok:
             verdict = "INSUFFICIENT_SAMPLE"
         elif (
             u_ratio > max_u_ratio
-            or unprov_ratio > max_unprovable_ratio
+            or unprov_max_group > max_unprovable_ratio
             or price_index_only
             or limit_not_required
         ):
@@ -718,6 +726,9 @@ def run_event_study(
         cohort.update({
             "horizon_complete": horizon_complete,
             "unprovable_ratio_ab": unprov_ratio,
+            "unprovable_ratio_A": unprov_a,
+            "unprovable_ratio_B": unprov_b,
+            "unprovable_ratio_max_group": unprov_max_group,
             "sample_ok": sample_ok,
             "sample_thresholds": {"min_A": min_A, "min_B": min_B, "max_u_ratio": max_u_ratio, "max_unprovable_ratio": max_unprovable_ratio},
             "A": {k: v for k, v in sa.items() if k != "returns"},
