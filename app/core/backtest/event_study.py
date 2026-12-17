@@ -571,6 +571,8 @@ def run_event_study(
                     "industry_code": e.get("industry_code"),
                     "industry_version": e.get("industry_version"),
                     "matched_conditions": e.get("matched_conditions", []),
+                    "annual_metric_value_sources": e.get("annual_metric_value_sources", {}),
+                    "annual_metric_value_policy": ANNUAL_METRIC_VALUE_POLICY,
                     "entry_date": entry_day.isoformat() if entry_day else None,
                     "entry_delay_days": delay,
                     "exit_date": None,
@@ -904,6 +906,13 @@ def run_event_study(
     if any(c["metrics"]["return_unprovable_ratio_AB"] > 0 for c in cohorts):
         warnings.append("SOME_RETURNS_UNPROVABLE")
 
+    # Per-run provenance totals (aggregated from the per-stock entry sources).
+    annual_source_totals: dict[str, int] = {}
+    for c in cohorts:
+        for classes in (c.get("annual_metric_value_source_counts") or {}).values():
+            for cls, count in (classes or {}).items():
+                annual_source_totals[str(cls)] = annual_source_totals.get(str(cls), 0) + int(count)
+
     wf_report = {
         "train_start": wf.get("train_start").isoformat() if wf and wf.get("train_start") else None,
         "train_end": wf.get("train_end").isoformat() if wf and wf.get("train_end") else None,
@@ -955,7 +964,15 @@ def run_event_study(
         "audit": {
             "lookahead_guard": True,
             "pit_only": True,
+            # Legacy key: it only says "mode != L"; it is NOT a claim that no
+            # cutoff-known revision / later year-end comparative was used.
             "latest_restated_used": False,
+            "latest_restated_used_legacy_semantics": (
+                "only distinguishes L mode; annual metrics may use cutoff-known "
+                "revision and later year-end comparative fallback; see below"
+            ),
+            "annual_metric_value_policy": ANNUAL_METRIC_VALUE_POLICY,
+            "annual_metric_value_source_totals": annual_source_totals,
             "asof_cutoff": "formation_date 15:00 close",
             "entry_policy": f"next_tradable_open_within_{entry_defer_days + 1}_day(s)",
             "exit_policy": f"close_of_trading_day_{holding_days}_after_entry",

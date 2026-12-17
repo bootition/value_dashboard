@@ -67,6 +67,11 @@ def test_rolling_cohorts_oos_roles_and_ablation_run():
     assert payload["oos_summary"]["available"] is True
     assert payload["oos_summary"]["n_cohorts"] == 1
     assert payload["audit"]["lookahead_guard"] is True and payload["audit"]["latest_restated_used"] is False
+    # Per-stock provenance must survive into cohort.entries (red-team P1), and
+    # audit must expose the actual annual-metric source policy/totals because
+    # latest_restated_used only distinguishes L mode.
+    assert payload["audit"]["annual_metric_value_policy"]
+    assert isinstance(payload["audit"]["annual_metric_value_source_totals"], dict)
     # 每个 cohort 的 A/B/U/E 对账；每个返回都在 T+1 开盘之后、exit 在 entry+39 交易日
     for c in payload["cohorts"]:
         cnt = c["counts"]
@@ -74,6 +79,7 @@ def test_rolling_cohorts_oos_roles_and_ablation_run():
         assert cnt["A"] + cnt["B"] + cnt["U"] + cnt["E"] == 6
         assert c["partition_ok"] is True
         entries = c["entries"]
+        assert all("annual_metric_value_sources" in e for e in entries)
         a_entries = [e for e in entries if e["group"] == "A"]
         b_entries = [e for e in entries if e["group"] == "B"]
         assert len(a_entries) == cnt["A"] and len(b_entries) == cnt["B"]
