@@ -1,0 +1,155 @@
+{
+  "schema_version": 1,
+  "variant_id": "exploratory_quality_compounder_stock_v1",
+  "selected_on": "2021-12-31",
+  "rule_hash": "62bcd4e4b5ae44a3b06cc5b7429737ffb1372b9200fee2c4b7ceb95a8cb0eee4",
+  "rule": {
+    "name": "exploratory_quality_compounder_stock",
+    "match": "all",
+    "conditions": [
+      {
+        "scope": "stock",
+        "metric": "roe",
+        "field": "stock.roe",
+        "op": ">=",
+        "value": 0.15
+      },
+      {
+        "scope": "stock",
+        "metric": "ocf_to_net_profit",
+        "field": "stock.ocf_to_net_profit",
+        "op": ">=",
+        "value": 0.8
+      },
+      {
+        "scope": "stock",
+        "metric": "debt_ratio",
+        "field": "stock.debt_ratio",
+        "op": "<=",
+        "value": 0.6
+      },
+      {
+        "scope": "stock",
+        "metric": "net_margin",
+        "field": "stock.net_margin",
+        "op": ">=",
+        "value": 0.1
+      }
+    ],
+    "eligible": {
+      "include_st": false,
+      "include_suspended": false,
+      "min_listing_years": 1
+    }
+  },
+  "selected_candidate": "exploratory_quality_compounder_stock_v1",
+  "candidates": [
+    {
+      "variant_id": "exploratory_quality_compounder_stock_v1",
+      "rule": {
+        "name": "exploratory_quality_compounder_stock",
+        "match": "all",
+        "conditions": [
+          {
+            "scope": "stock",
+            "metric": "roe",
+            "field": "stock.roe",
+            "op": ">=",
+            "value": 0.15
+          },
+          {
+            "scope": "stock",
+            "metric": "ocf_to_net_profit",
+            "field": "stock.ocf_to_net_profit",
+            "op": ">=",
+            "value": 0.8
+          },
+          {
+            "scope": "stock",
+            "metric": "debt_ratio",
+            "field": "stock.debt_ratio",
+            "op": "<=",
+            "value": 0.6
+          },
+          {
+            "scope": "stock",
+            "metric": "net_margin",
+            "field": "stock.net_margin",
+            "op": ">=",
+            "value": 0.1
+          }
+        ],
+        "eligible": {
+          "include_st": false,
+          "include_suspended": false,
+          "min_listing_years": 1
+        }
+      },
+      "rule_hash": "62bcd4e4b5ae44a3b06cc5b7429737ffb1372b9200fee2c4b7ceb95a8cb0eee4",
+      "role": "selected"
+    },
+    {
+      "variant_id": "comparable_roe_only",
+      "rule": {
+        "name": "comparable_roe_only",
+        "match": "all",
+        "conditions": [
+          {
+            "scope": "stock",
+            "metric": "roe",
+            "field": "stock.roe",
+            "op": ">=",
+            "value": 0.15
+          }
+        ],
+        "eligible": {
+          "include_st": false,
+          "include_suspended": false,
+          "min_listing_years": 1
+        }
+      },
+      "rule_hash": "8bc74769044daabf5ea3fb5eff193043e47daea675e462aee3fed7185db77c40",
+      "role": "comparable"
+    },
+    {
+      "variant_id": "comparable_quality_no_margin",
+      "rule": {
+        "name": "comparable_quality_no_margin",
+        "match": "all",
+        "conditions": [
+          {
+            "scope": "stock",
+            "metric": "roe",
+            "field": "stock.roe",
+            "op": ">=",
+            "value": 0.15
+          },
+          {
+            "scope": "stock",
+            "metric": "ocf_to_net_profit",
+            "field": "stock.ocf_to_net_profit",
+            "op": ">=",
+            "value": 0.8
+          },
+          {
+            "scope": "stock",
+            "metric": "debt_ratio",
+            "field": "stock.debt_ratio",
+            "op": "<=",
+            "value": 0.6
+          }
+        ],
+        "eligible": {
+          "include_st": false,
+          "include_suspended": false,
+          "min_listing_years": 1
+        }
+      },
+      "rule_hash": "829e4559d4736856a32b487296734d7f2f78d0adf27a18d677040a5343dc334a",
+      "role": "comparable"
+    }
+  ],
+  "source_commit": "uncommitted",
+  "notes": "HISTORICAL BACKFILL, NOT A PROSPECTIVE PRE-REGISTRATION. Selection rule thresholds come from the original research material (ROE>=15%, OCF/NP>=80%, debt<=60%, net margin>=10%) and were not tuned. This freeze document was constructed on 2026-12-18 after the 2016-2024 data had already been examined; commit timestamp is after the historical test window. It exists to verify the walk-forward/OOS machinery and committed-evidence pinning only; it must not be cited as genuine prospective pre-registration or alpha/OOS evidence. selected_on=2021-12-31 (train_end) is a historical cutoff declaration, not a contemporaneous timestamp.",
+  "freeze_hash": "18d518a676c7f03209cea4d31538f7abc32958bd22a1991fdcf77c6c0bb9f65d"
+}
