@@ -23,7 +23,7 @@ logger = logging.getLogger(__name__)
 
 # 当前 schema 版本（依据 S3 方案 C 快速启动依据）：
 # 任何迁移新增后必须递增对应常量，否则 skip_if_current 会错误跳过待应用迁移。
-DUCKDB_SCHEMA_VERSION = 54
+DUCKDB_SCHEMA_VERSION = 55
 SQLITE_SCHEMA_VERSION = 23
 
 # ─── v50：被判「没用」的二级索引全清单（唯一来源）─────────────────────────
@@ -1733,6 +1733,46 @@ CREATE TABLE IF NOT EXISTS csmar_long_main_comparison (
     main_declare_before_original_announce BOOLEAN
 );
 
+-- CNINFO 全市场历史公告时间轴（2006–2026；schema v55，2026-12-18）：
+-- 511,702 唯一公告 / 6,205 只；period_report 302,606（annual 65,390 等）；
+-- correction_related 35,354；announcement_at = announcement_time_utc 的 TIMESTAMPTZ。
+-- 这是真实公告时间记录（非候选推断），但 period_type/报告期仍需与财务观测按公告ID/标题核对。
+CREATE TABLE IF NOT EXISTS announcement_timeline (
+    announcement_id         VARCHAR PRIMARY KEY,
+    stock_code              VARCHAR NOT NULL,
+    sec_name                VARCHAR,
+    org_id                  VARCHAR,
+    title                   VARCHAR,
+    announcement_time_ms    BIGINT,
+    announcement_time_utc   VARCHAR,
+    announcement_at         TIMESTAMPTZ,
+    announce_date           DATE,
+    adjunct_url             VARCHAR,
+    adjunct_size            VARCHAR,
+    adjunct_type            VARCHAR,
+    announcement_type       VARCHAR,
+    page_column             VARCHAR,
+    category                VARCHAR,
+    searchkey               VARCHAR,
+    query_kind              VARCHAR,
+    query_label             VARCHAR,
+    query_year              BIGINT,
+    query_key               VARCHAR,
+    window_start            VARCHAR,
+    window_end              VARCHAR,
+    page_num                BIGINT,
+    raw_hash                VARCHAR,
+    title_kind              VARCHAR,
+    period_type             VARCHAR,
+    inferred_report_date    DATE,
+    is_summary              BOOLEAN,
+    is_english              BOOLEAN,
+    query_keys              VARCHAR[],
+    categories              VARCHAR[],
+    searchkeys              VARCHAR[],
+    hit_count               BIGINT
+);
+
 
 """
 
@@ -2951,7 +2991,8 @@ def init_duckdb_schema(store: DuckDBStore) -> None:
     v51_recorded = _record_financial_versions_migration(store, v50_recorded=v50_recorded)
     v52_recorded = _record_history_layer_migration(store, v51_recorded=v51_recorded)
     v53_recorded = _record_market_history_migration(store, v52_recorded=v52_recorded)
-    _record_csmar_long_history_migration(store, v53_recorded=v53_recorded)
+    v54_recorded = _record_csmar_long_history_migration(store, v53_recorded=v53_recorded)
+    _record_announcement_timeline_migration(store, v54_recorded=v54_recorded)
     logger.info("DuckDB schema 初始化完成")
 
 
@@ -2992,6 +3033,7 @@ def _record_v50_drop_migration(store: DuckDBStore, result: dict[str, Any]) -> bo
             connection.execute("DELETE FROM schema_migrations WHERE version = 52")
             connection.execute("DELETE FROM schema_migrations WHERE version = 53")
             connection.execute("DELETE FROM schema_migrations WHERE version = 54")
+            connection.execute("DELETE FROM schema_migrations WHERE version = 55")
         else:
             connection.execute(
                 """
@@ -3040,6 +3082,7 @@ def _record_financial_versions_migration(
         with store.transaction() as connection:
             connection.execute("DELETE FROM schema_migrations WHERE version = 51")
             connection.execute("DELETE FROM schema_migrations WHERE version = 54")
+            connection.execute("DELETE FROM schema_migrations WHERE version = 55")
         logger.warning(
             "v51: v50 索引清理未完成 → **不写 v51 记账**，MAX(version) 保持 < 51，"
             "下次启动会重跑完整 init 并重试"
@@ -3084,6 +3127,7 @@ def _record_history_layer_migration(store: DuckDBStore, *, v51_recorded: bool) -
         if not v51_recorded or v51_row is None:
             connection.execute("DELETE FROM schema_migrations WHERE version = 52")
             connection.execute("DELETE FROM schema_migrations WHERE version = 54")
+            connection.execute("DELETE FROM schema_migrations WHERE version = 55")
             logger.warning("v52: v51 未记账 → 不写 v52，MAX(version) 保持 < 52，下次启动重试")
             return False
         connection.execute(
@@ -3123,6 +3167,7 @@ def _record_market_history_migration(store: DuckDBStore, *, v52_recorded: bool) 
         if not v52_recorded or v52_row is None:
             connection.execute("DELETE FROM schema_migrations WHERE version = 53")
             connection.execute("DELETE FROM schema_migrations WHERE version = 54")
+            connection.execute("DELETE FROM schema_migrations WHERE version = 55")
             logger.warning("v53: v52 未记账 → 不写 v53，MAX(version) 保持 < 53，下次启动重试")
             return False
         connection.execute(
@@ -3152,6 +3197,7 @@ def _record_csmar_long_history_migration(
         ).fetchone()
         if not v53_recorded or v53_row is None:
             connection.execute("DELETE FROM schema_migrations WHERE version = 54")
+            connection.execute("DELETE FROM schema_migrations WHERE version = 55")
             logger.warning("v54: v53 未记账 → 不写 v54，MAX(version) 保持 < 54，下次启动重试")
             return False
         connection.execute(
@@ -3161,6 +3207,35 @@ def _record_csmar_long_history_migration(
             ON CONFLICT (version) DO NOTHING
             """,
             [V54_CSMAR_LONG_HISTORY_DESCRIPTION],
+        )
+    return True
+
+
+V55_ANNOUNCEMENT_TIMELINE_DESCRIPTION = (
+    "CNINFO 全市场公告时间轴 2006–2026: announcement_timeline"
+    "（511,702唯一公告 / period_report 302,606 / correction_related 35,354）"
+)
+
+
+def _record_announcement_timeline_migration(
+    store: DuckDBStore, *, v54_recorded: bool
+) -> bool:
+    """v55 条件记账：只有 v54 已记账且存在时才写 55；否则撤销 55 让下次重试。"""
+    with store.transaction() as connection:
+        v54_row = connection.execute(
+            "SELECT 1 FROM schema_migrations WHERE version = 54"
+        ).fetchone()
+        if not v54_recorded or v54_row is None:
+            connection.execute("DELETE FROM schema_migrations WHERE version = 55")
+            logger.warning("v55: v54 未记账 → 不写 v55，MAX(version) 保持 < 55，下次启动重试")
+            return False
+        connection.execute(
+            """
+            INSERT INTO schema_migrations (version, description)
+            VALUES (55, ?)
+            ON CONFLICT (version) DO NOTHING
+            """,
+            [V55_ANNOUNCEMENT_TIMELINE_DESCRIPTION],
         )
     return True
 
