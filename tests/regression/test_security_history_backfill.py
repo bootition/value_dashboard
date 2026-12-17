@@ -42,6 +42,7 @@ from app.core.security_history import (
     QueryResponse,
     TargetSecurity,
     hash_query_response,
+    load_listed_targets,
     load_nonlisted_targets,
     materialize_staging,
     names_match,
@@ -121,6 +122,8 @@ def _target(
     name: str,
     exchange: str,
     listing_date: str | None = None,
+    *,
+    is_listed: bool = False,
 ) -> TargetSecurity:
     return TargetSecurity(
         stock_code=stock_code,
@@ -129,6 +132,7 @@ def _target(
         listing_date=listing_date,
         is_st=None,
         is_suspended=None,
+        is_listed=is_listed,
     )
 
 
@@ -770,6 +774,127 @@ def test_materialize_only_rebuilds_tables_without_network(tmp_path: Path) -> Non
 
 
 # ---------------------------------------------------------------------------
+# Listed universe（全市场历史 isST/tradestatus/原始价）
+# ---------------------------------------------------------------------------
+
+
+def _listed_sources() -> tuple[FakeSource, list[TargetSecurity]]:
+    maotai = _target("600519", "贵州茅台", "SSE", "2001-08-27", is_listed=True)
+    pingan = _target("000001", "平安银行", "SZSE", "1991-04-03", is_listed=True)
+    maotai_basic = _basic_response("sh.600519", "贵州茅台", "2001-08-27", "", status="1")
+    pingan_basic = _basic_response("sz.000001", "平安银行", "1991-04-03", "", status="1")
+    maotai_hist = _history_response(
+        [
+            _raw_row("2001-08-27", "sh.600519", close=35.0, preclose=31.39, volume="1000"),
+            _raw_row(
+                "2026-12-10",
+                "sh.600519",
+                close=1450.0,
+                preclose=1440.0,
+                volume="0",
+                tradestatus="0",
+            ),
+            _raw_row("2026-12-11", "sh.600519", close=1455.0, preclose=1450.0, volume="1000"),
+        ]
+    )
+    pingan_hist = _history_response(
+        [
+            _raw_row("1991-04-03", "sz.000001", close=10.0, preclose=9.8, volume="1000"),
+            _raw_row("2026-12-11", "sz.000001", close=11.0, preclose=10.9, volume="1000"),
+        ]
+    )
+    source = FakeSource(
+        {"sh.600519": maotai_basic, "sz.000001": pingan_basic},
+        {"sh.600519": maotai_hist, "sz.000001": pingan_hist},
+    )
+    return source, [maotai, pingan]
+
+
+def test_listed_run_uses_listed_scope_and_preserves_status(tmp_path: Path) -> None:
+    source, targets = _listed_sources()
+    staging = tmp_path / "listed"
+    summary = run_backfill(
+        targets,
+        staging,
+        scope="listed",
+        client=source,
+        request_interval=0,
+        materialize_every=0,
+    )
+    stats = summary["stats"]
+    assert summary["universe"] == "listed"
+    assert "上市" in summary["scope_note"] and "BSE" in summary["scope_note"]
+    assert stats["total_targets"] == 2
+    assert stats["completed"] == 2
+    assert stats["history_rows"] == 5
+    assert stats["is_st_days"] == 0
+    assert stats["suspended_days"] == 1
+    assert summary["status"] == "complete"
+
+    rec = json.loads((staging / "symbols" / "sh.600519.json").read_text(encoding="utf-8"))
+    assert rec["db"]["is_listed"] is True
+    assert rec["basic"]["status"] == "1"
+    assert rec["basic"]["out_date"] is None
+    assert rec["basic"]["ipo_date"] == "2001-08-27"
+    assert rec["history"]["rows"][1][11] == "0"  # 原始 tradestatus=0 停牌行保留
+    assert rec["history"]["rows"][1][7] == "0"
+
+    basic_lines = [
+        json.loads(line)
+        for line in (staging / "security_basic.jsonl").read_text(encoding="utf-8").splitlines()
+    ]
+    assert {row["stock_code"] for row in basic_lines} == {"600519", "000001"}
+    assert all(row["db_is_listed"] is True for row in basic_lines)
+    assert all(row["bs_status"] == "1" and row["out_date"] is None for row in basic_lines)
+    basic_table = pq.read_table(staging / "security_basic.parquet")
+    assert "db_is_listed" in basic_table.column_names
+    assert all(basic_table.column("db_is_listed").to_pylist())
+    daily_lines = [
+        json.loads(line)
+        for line in (staging / "security_daily.jsonl").read_text(encoding="utf-8").splitlines()
+    ]
+    assert len(daily_lines) == 5
+    susp = next(r for r in daily_lines if r["date"] == "2026-12-10")
+    assert susp["tradestatus"] == 0 and susp["volume"] == 0.0 and susp["is_st"] == 0
+    assert pq.read_table(staging / "security_daily.parquet").num_rows == 5
+
+
+def test_listed_identity_conflicts_are_quality_failed(tmp_path: Path) -> None:
+    # DB 标 is_listed=true，但 Baostock status=0（已退市/终止）→ 不得当上市股静默合并
+    target = _target("600002", "齐鲁石化", "SSE", "1998-04-08", is_listed=True)
+    conflict = _basic_response("sh.600002", "齐鲁石化", "1998-04-08", "2006-04-24", status="0")
+    source = FakeSource({"sh.600002": conflict}, {})
+    summary = run_backfill(
+        [target],
+        tmp_path / "listed",
+        scope="listed",
+        client=source,
+        request_interval=0,
+        materialize_every=0,
+    )
+    assert summary["stats"]["quality_failed"] == 1
+    assert summary["stats"]["completed"] == 0
+    assert source.history_calls == []
+    assert "identity_conflict" in [
+        i["code"] for i in summary["failures"][0]["quality_issues"]
+    ]
+
+    # status=1 却带 outDate：源自相矛盾 → identity_conflict
+    ok_target = _target("600519", "贵州茅台", "SSE", "2001-08-27", is_listed=True)
+    weird = parse_basic_response(
+        _basic_response("sh.600519", "贵州茅台", "2001-08-27", "2026-12-11", status="1")
+    )
+    issues = validate_basic(ok_target, weird)
+    assert any(i.code == "identity_conflict" for i in issues)
+
+    # 上市股：status=1 + outDate 空 → 通过
+    good = parse_basic_response(
+        _basic_response("sh.600519", "贵州茅台", "2001-08-27", "", status="1")
+    )
+    assert validate_basic(ok_target, good) == []
+
+
+# ---------------------------------------------------------------------------
 # Formal DB is read-only target loading + CLI
 # ---------------------------------------------------------------------------
 
@@ -804,6 +929,26 @@ def test_load_targets_only_reads_nonlisted_sh_sz(tmp_path: Path) -> None:
     ]
     assert targets[0].bs_code == "sh.600087"
     assert targets[1].bs_code == "sz.000003"
+
+
+def test_load_listed_targets_only_reads_listed_sh_sz(tmp_path: Path) -> None:
+    db = tmp_path / "universe.duckdb"
+    _make_universe_db(
+        db,
+        [
+            ("600519", "贵州茅台", "SSE", "2001-08-27", True, False, False),
+            ("000001", "平安银行", "SZSE", "1991-04-03", True, False, False),
+            ("920000", "安徽凤凰", "BSE", "2020-12-23", True, False, False),
+            ("600087", "*ST 长油", "SSE", None, False, None, None),
+        ],
+    )
+    targets = load_listed_targets(db)
+    assert [(t.stock_code, t.exchange, t.is_listed) for t in targets] == [
+        ("600519", "SSE", True),
+        ("000001", "SZSE", True),
+    ]
+    assert targets[0].bs_code == "sh.600519"
+    assert targets[0].listing_date == "2001-08-27"
 
 
 def test_cli_dry_run_and_unknown_codes(tmp_path: Path, capsys: pytest.CaptureFixture[str]) -> None:
@@ -848,6 +993,59 @@ def test_cli_dry_run_and_unknown_codes(tmp_path: Path, capsys: pytest.CaptureFix
     captured = capsys.readouterr()
     assert "920305" in captured.err
     assert "not in SH/SZ non-listed target set" in captured.err
+
+
+def test_cli_listed_universe_dry_run_and_unknown(
+    tmp_path: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    db = tmp_path / "universe.duckdb"
+    _make_universe_db(
+        db,
+        [
+            ("600519", "贵州茅台", "SSE", "2001-08-27", True, False, False),
+            ("000001", "平安银行", "SZSE", "1991-04-03", True, False, False),
+            ("920000", "安徽凤凰", "BSE", "2020-12-23", True, False, False),
+            ("600087", "*ST 长油", "SSE", None, False, None, None),
+        ],
+    )
+    staging = tmp_path / "listed"
+    rc = script.main(
+        [
+            "--db-path",
+            str(db),
+            "--staging-dir",
+            str(staging),
+            "--universe",
+            "listed",
+            "--dry-run",
+        ]
+    )
+    assert rc == 0
+    payload = json.loads(capsys.readouterr().out)
+    assert payload["universe"] == "listed"
+    assert payload["listed_sh_sz_total"] == 2
+    assert payload["bse_listed_out_of_scope"] == 358
+    assert payload["selected"] == 2
+    assert payload["requested_codes"] == ["000001", "600519"]
+    assert staging.exists() is False
+
+    rc = script.main(
+        [
+            "--db-path",
+            str(db),
+            "--staging-dir",
+            str(staging),
+            "--universe",
+            "listed",
+            "--codes",
+            "600519,920000",
+            "--dry-run",
+        ]
+    )
+    assert rc == 2
+    captured = capsys.readouterr()
+    assert "920000" in captured.err
+    assert "SH/SZ listed target set" in captured.err
 
 
 def test_cli_status_and_materialize_only_without_db(

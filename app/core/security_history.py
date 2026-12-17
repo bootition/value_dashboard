@@ -99,6 +99,22 @@ TARGET_EXCHANGES: tuple[str, ...] = ("SSE", "SZSE")
 SKIP_STATUSES: tuple[str, ...] = ("completed", "basic_missing")
 SESSION_EXPIRED_ERROR_CODE = "10001001"
 
+#: 两种采集宇宙的 scope_note（写入 checkpoint/summary，明确哪些不在范围、不猜）。
+NONLISTED_SCOPE_NOTE = (
+    "SH/SZ 非上市 A 股；BSE 246 只、B 股 115 只、无 Baostock 记录的 2 只"
+    "（601313、300646）不在可采集范围，不猜；outDate 不是退市结算价。"
+)
+LISTED_SCOPE_NOTE = (
+    "SH/SZ 上市 A 股（5,225 只）；BSE 上市 358 只 Baostock 不支持、不在本 staging。"
+    "历史 isST 为 binary flag（ST/*ST/PT 不细分）；preclose 不能单独算总回报；"
+    "本 staging 仅采集归档，不是正式表。"
+)
+SCOPE_NOTES: dict[str, str] = {
+    "nonlisted": NONLISTED_SCOPE_NOTE,
+    "listed": LISTED_SCOPE_NOTE,
+}
+UNIVERSE_CHOICES: tuple[str, ...] = ("nonlisted", "listed")
+
 
 class BackfillAborted(RuntimeError):
     """登录失败等导致采集无法继续；已完成部分保留在 checkpoint/staging。"""
@@ -106,7 +122,7 @@ class BackfillAborted(RuntimeError):
 
 @dataclass(frozen=True)
 class TargetSecurity:
-    """正式库中一只待回填的非上市证券。"""
+    """正式库中一只待回填证券（默认沿用非上市口径；``is_listed=True`` 为上市股）。"""
 
     stock_code: str
     name: str
@@ -114,6 +130,7 @@ class TargetSecurity:
     listing_date: str | None = None
     is_st: bool | None = None
     is_suspended: bool | None = None
+    is_listed: bool = False
 
     @property
     def bs_code(self) -> str:
@@ -386,11 +403,28 @@ def validate_basic(target: TargetSecurity, info: BasicInfo) -> list[QualityIssue
         add("basic_type_unexpected", f"type={info.security_type!r}; expected '1' (stock)")
     if info.status not in ("0", "1"):
         add("basic_status_invalid", f"status={info.status!r}; expected '0' or '1'")
-    if info.status == "0" and info.out_date is None:
-        add("basic_missing_out_date", "status=0 but outDate is empty")
-    if info.status == "1":
-        # 代码可能被重新使用；DB 非上市身份与 Baostock 上市状态冲突，不能静默合并。
-        add("identity_conflict", "db is_listed=false but baostock status=1 (code may be reused)")
+    if target.is_listed:
+        # 上市股：Baostock 必须 status=1 且无 outDate；status=0 说明 DB 与源冲突，
+        # 不能把“已终止”的行情当仍上市，也不能静默合并。
+        if info.status == "0":
+            add(
+                "identity_conflict",
+                "db is_listed=true but baostock status=0 (delisted/terminated in source)",
+            )
+        if info.status == "1" and info.out_date is not None:
+            add(
+                "identity_conflict",
+                f"db is_listed=true but baostock status=1 with outDate={info.out_date}",
+            )
+    else:
+        # 非上市股：Baostock 必须 status=0 且有 outDate；status=1 可能代码被复用。
+        if info.status == "0" and info.out_date is None:
+            add("basic_missing_out_date", "status=0 but outDate is empty")
+        if info.status == "1":
+            add(
+                "identity_conflict",
+                "db is_listed=false but baostock status=1 (code may be reused)",
+            )
     if info.ipo_date is None:
         add("basic_missing_ipo_date", "ipoDate is empty")
     if target.listing_date and info.ipo_date and target.listing_date != info.ipo_date:
@@ -573,6 +607,47 @@ def load_nonlisted_targets(
                 listing_date=listing_date.isoformat() if listing_date is not None else None,
                 is_st=bool(is_st) if is_st is not None else None,
                 is_suspended=bool(is_suspended) if is_suspended is not None else None,
+                is_listed=False,
+            )
+        )
+    return targets
+
+
+def load_listed_targets(
+    db_path: str | Path,
+    exchanges: Sequence[str] = TARGET_EXCHANGES,
+) -> list[TargetSecurity]:
+    """只读 ``stock_meta``：取 ``is_listed=true`` 且 exchange 在目标集合的证券。
+
+    默认 SSE/SZSE = 5,225 只（全市场上市 5,583 = 5,225 + BSE 358；BSE Baostock 无数据）。
+    """
+    import duckdb
+
+    path = Path(db_path)
+    if not path.exists():
+        raise FileNotFoundError(f"formal duckdb not found: {path}")
+    targets: list[TargetSecurity] = []
+    conn = duckdb.connect(str(path), read_only=True)
+    try:
+        placeholders = ",".join("?" for _ in exchanges)
+        rows = conn.execute(
+            "SELECT stock_code, name, exchange, listing_date, is_st, is_suspended "
+            "FROM stock_meta WHERE is_listed = true AND exchange IN (" + placeholders + ") "
+            "ORDER BY exchange, stock_code",
+            list(exchanges),
+        ).fetchall()
+    finally:
+        conn.close()
+    for code, name, exchange, listing_date, is_st, is_suspended in rows:
+        targets.append(
+            TargetSecurity(
+                stock_code=str(code),
+                name=str(name or ""),
+                exchange=str(exchange),
+                listing_date=listing_date.isoformat() if listing_date is not None else None,
+                is_st=bool(is_st) if is_st is not None else None,
+                is_suspended=bool(is_suspended) if is_suspended is not None else None,
+                is_listed=True,
             )
         )
     return targets
@@ -598,6 +673,8 @@ def load_checkpoint(root: str | Path) -> dict[str, Any]:
 def build_summary(root: str | Path) -> dict[str, Any]:
     """从 checkpoint 汇总当前统计；可在采集进行中/中断后随时调用。"""
     checkpoint = load_checkpoint(root)
+    universe = str(checkpoint.get("universe") or "nonlisted")
+    scope_note = str(checkpoint.get("scope_note") or SCOPE_NOTES.get(universe, NONLISTED_SCOPE_NOTE))
     entries: dict[str, dict[str, Any]] = checkpoint.get("symbols") or {}
     counts = Counter(str(e.get("status", "unknown")) for e in entries.values())
     completed = [e for e in entries.values() if e.get("status") == "completed"]
@@ -640,6 +717,7 @@ def build_summary(root: str | Path) -> dict[str, Any]:
     return {
         "schema_version": STAGING_SCHEMA_VERSION,
         "source": SECURITY_HISTORY_SOURCE,
+        "universe": universe,
         "generated_at": _utc_iso_now(),
         "status": (
             "running_or_incomplete"
@@ -652,10 +730,7 @@ def build_summary(root: str | Path) -> dict[str, Any]:
         "stats": stats,
         "failures": failures,
         "last_run": checkpoint.get("last_run"),
-        "scope_note": (
-            "SH/SZ 非上市 A 股；BSE 246 只、B 股 115 只、无 Baostock 记录的 2 只"
-            "（601313、300646）不在可采集范围，不猜；outDate 不是退市结算价。"
-        ),
+        "scope_note": scope_note,
     }
 
 
@@ -720,6 +795,7 @@ def run_backfill(
     targets: Sequence[TargetSecurity],
     staging_root: str | Path,
     *,
+    scope: str = "nonlisted",
     client: SecuritySource | None = None,
     start_date: str = DEFAULT_START_DATE,
     end_date: str = DEFAULT_END_DATE,
@@ -741,13 +817,18 @@ def run_backfill(
     root = Path(staging_root)
     paths = _staging_paths(root)
     paths["symbols"].mkdir(parents=True, exist_ok=True)
+    if scope not in SCOPE_NOTES:
+        raise ValueError(f"unknown scope: {scope!r}; expected one of {list(SCOPE_NOTES)}")
     source = client if client is not None else BaostockClient()
     log = log_fn or (lambda _message: None)
     checkpoint = load_checkpoint(root)
     entries: dict[str, dict[str, Any]] = checkpoint.setdefault("symbols", {})
     checkpoint["target_count"] = len(targets)
     checkpoint["source"] = SECURITY_HISTORY_SOURCE
+    checkpoint["universe"] = scope
+    checkpoint["scope_note"] = SCOPE_NOTES[scope]
     checkpoint["params"] = {
+        "scope": scope,
         "start_date": start_date,
         "end_date": end_date,
         "relogin_every": relogin_every,
@@ -902,7 +983,7 @@ def run_backfill(
                 "db": {
                     "name": target.name,
                     "listing_date": target.listing_date,
-                    "is_listed": False,
+                    "is_listed": target.is_listed,
                     "is_st": target.is_st,
                     "is_suspended": target.is_suspended,
                 },
@@ -999,6 +1080,7 @@ _BASIC_COLUMNS: tuple[tuple[str, str], ...] = (
     ("db_listing_date", "string"),
     ("db_is_st", "bool"),
     ("db_is_suspended", "bool"),
+    ("db_is_listed", "bool"),
     ("bs_name", "string"),
     ("ipo_date", "string"),
     ("out_date", "string"),
@@ -1100,6 +1182,7 @@ def _basic_row_from_record(record: dict[str, Any]) -> dict[str, Any]:
         "db_listing_date": record["db"]["listing_date"],
         "db_is_st": record["db"]["is_st"],
         "db_is_suspended": record["db"]["is_suspended"],
+        "db_is_listed": record["db"].get("is_listed", False),
         "bs_name": basic["bs_name"],
         "ipo_date": basic["ipo_date"],
         "out_date": basic["out_date"],
@@ -1150,7 +1233,12 @@ def _daily_rows_from_record(record: dict[str, Any]) -> list[dict[str, Any]]:
 
 
 def materialize_staging(staging_root: str | Path) -> dict[str, Any]:
-    """从已完成 symbol JSON 重建 JSONL + Parquet；原子替换，不破坏旧产物。"""
+    """从已完成 symbol JSON 重建 JSONL + Parquet；原子替换，不破坏旧产物。
+
+    daily 两路输出都采用**逐只流式**：JSONL 逐行写；Parquet 用 ``ParquetWriter``
+    逐只写 row group，不在内存中保留全市场 1,000万+ 行。适用于上市股约 5,225 只、
+    千万行级 staging；非上市 343 只同样走此路径。
+    """
     root = Path(staging_root)
     paths = _staging_paths(root)
     paths["root"].mkdir(parents=True, exist_ok=True)
@@ -1161,10 +1249,7 @@ def materialize_staging(staging_root: str | Path) -> dict[str, Any]:
         key=lambda bs: (entries[bs].get("exchange") or "", entries[bs].get("stock_code") or ""),
     )
     basic_rows: list[dict[str, Any]] = []
-    # 记录顺序与内存策略：逐只解析一次，basic 入列表；daily 行先缓存到 list。
-    # 343 只 ~100 万行，dict 列表约数百 MB；为了稳态可控，daily 采用二次解析流式写法。
     basic_columns: dict[str, list[Any]] = {name: [] for name, _ in _BASIC_COLUMNS}
-    daily_columns: dict[str, list[Any]] = {name: [] for name, _ in _DAILY_COLUMNS}
     record_files: list[dict[str, Any]] = []
     for bs_code in completed_codes:
         symbol_path = _symbol_file(root, bs_code)
@@ -1175,27 +1260,55 @@ def materialize_staging(staging_root: str | Path) -> dict[str, Any]:
         basic_rows.append(basic_row)
         for name, _ in _BASIC_COLUMNS:
             basic_columns[name].append(basic_row.get(name))
-        daily_rows = _daily_rows_from_record(record)
-        for daily_row in daily_rows:
-            for name, _ in _DAILY_COLUMNS:
-                daily_columns[name].append(daily_row.get(name))
         record_files.append(
-            {"bs_code": bs_code, "rows": len(daily_rows), "source_path": symbol_path.name}
+            {
+                "bs_code": bs_code,
+                "rows": int((record.get("history") or {}).get("row_count") or 0),
+                "source_path": symbol_path.name,
+            }
         )
-        del daily_rows
     # basic JSONL
     basic_jsonl_count = _write_jsonl_atomic(paths["basic_jsonl"], basic_rows)
     # basic Parquet
     _write_parquet_atomic(paths["basic_parquet"], basic_columns, _BASIC_COLUMNS)
-    # daily JSONL：流式，逐只重读/解析，避免同时保留全部 dict 与列数组
-    def _iter_daily_records() -> Iterable[dict[str, Any]]:
-        for bs_code in completed_codes:
-            record = json.loads(_symbol_file(root, bs_code).read_text(encoding="utf-8"))
-            yield from _daily_rows_from_record(record)
+    # daily：单遍流式写 JSONL（逐行）+ Parquet（逐只 row group），内存只保留单只。
+    import pyarrow as pa
+    import pyarrow.parquet as pq
 
-    daily_jsonl_count = _write_jsonl_atomic(paths["daily_jsonl"], _iter_daily_records())
-    # daily Parquet
-    _write_parquet_atomic(paths["daily_parquet"], daily_columns, _DAILY_COLUMNS)
+    daily_schema = pa.schema([(name, _pa_type(kind)) for name, kind in _DAILY_COLUMNS])
+    daily_jsonl_tmp = paths["daily_jsonl"].with_name(f"{paths['daily_jsonl'].name}.{os.getpid()}.tmp")
+    daily_parquet_tmp = paths["daily_parquet"].with_name(
+        f"{paths['daily_parquet'].name}.{os.getpid()}.tmp"
+    )
+    daily_count = 0
+    writer: Any = None
+    try:
+        writer = pq.ParquetWriter(daily_parquet_tmp, daily_schema)
+        with daily_jsonl_tmp.open("w", encoding="utf-8", newline="\n") as handle:
+            for bs_code in completed_codes:
+                record = json.loads(_symbol_file(root, bs_code).read_text(encoding="utf-8"))
+                if record.get("status") != "completed":
+                    continue
+                daily_rows = _daily_rows_from_record(record)
+                if daily_rows:
+                    for daily_row in daily_rows:
+                        handle.write(
+                            json.dumps(daily_row, ensure_ascii=False, separators=(",", ":"))
+                        )
+                        handle.write("\n")
+                    writer.write_table(pa.Table.from_pylist(daily_rows, schema=daily_schema))
+                daily_count += len(daily_rows)
+                del daily_rows
+        writer.close()
+        writer = None
+        os.replace(daily_jsonl_tmp, paths["daily_jsonl"])
+        os.replace(daily_parquet_tmp, paths["daily_parquet"])
+    finally:
+        if writer is not None:
+            writer.close()
+        for tmp_path in (daily_jsonl_tmp, daily_parquet_tmp):
+            if tmp_path.exists():
+                tmp_path.unlink(missing_ok=True)
     files = {}
     for key in ("basic_jsonl", "basic_parquet", "daily_jsonl", "daily_parquet"):
         file_path = paths[key]
@@ -1209,7 +1322,7 @@ def materialize_staging(staging_root: str | Path) -> dict[str, Any]:
         "generated_at": _utc_iso_now(),
         "completed_symbols": len(completed_codes),
         "basic_rows": basic_jsonl_count,
-        "daily_rows": daily_jsonl_count,
+        "daily_rows": daily_count,
         "files": files,
         "symbol_records": record_files,
     }
@@ -1219,7 +1332,7 @@ def materialize_staging(staging_root: str | Path) -> dict[str, Any]:
         "generated_at": manifest["generated_at"],
         "completed_symbols": len(completed_codes),
         "basic_rows": basic_jsonl_count,
-        "daily_rows": daily_jsonl_count,
+        "daily_rows": daily_count,
         "files": files,
         "manifest_path": str(paths["manifest"]),
         "staging_dir": str(root),
@@ -1236,9 +1349,13 @@ __all__ = [
     "DEFAULT_RELOGIN_EVERY",
     "DEFAULT_REQUEST_INTERVAL",
     "DEFAULT_START_DATE",
+    "LISTED_SCOPE_NOTE",
+    "NONLISTED_SCOPE_NOTE",
+    "SCOPE_NOTES",
     "SECURITY_HISTORY_SOURCE",
     "SKIP_STATUSES",
     "TARGET_EXCHANGES",
+    "UNIVERSE_CHOICES",
     "BackfillAborted",
     "BaostockClient",
     "BasicInfo",
@@ -1251,6 +1368,7 @@ __all__ = [
     "hash_query_response",
     "has_hard_failures",
     "load_checkpoint",
+    "load_listed_targets",
     "load_nonlisted_targets",
     "materialize_staging",
     "names_match",

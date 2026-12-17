@@ -1,16 +1,25 @@
-"""Baostock 退市/非上市 SH/SZ 证券历史行情与身份回填（staging-only）。
+"""Baostock 退市/非上市 + 上市 SH/SZ 证券历史行情、ST/停牌状态回填（staging-only）。
 
 做什么
 ------
-只读正式库 ``stock_meta`` 取 ``is_listed=false`` 且 ``exchange in (SSE, SZSE)`` 的
-345 只证券，逐只调用 Baostock：
+只读正式库 ``stock_meta``，按 ``--universe`` 选择：
+
+* ``nonlisted``（默认）：``is_listed=false`` 且 ``exchange in (SSE, SZSE)`` 的
+  345 只非上市证券；
+* ``listed``：``is_listed=true`` 且 ``exchange in (SSE, SZSE)`` 的 **5,225 只**
+  上市 A 股（全市场上市 5,583 = 5,225 + BSE 358；BSE Baostock 不支持，不猜）。
+
+逐只调用 Baostock：
 
 * ``query_stock_basic``：上市日、终止日、名称、status、type；
 * ``query_history_k_data_plus(adjustflag=3)``：原始未复权日线 + 每日 ``tradestatus`` /
   ``isST`` / ``preclose`` / ``volume`` 等（1990-01-01 ~ 2026-12-31 全区间）；
 * 约每 35 只重登、每次请求前 0.28s 限速、检查 ``error_code``、逐只原子 checkpoint；
 * 原始响应（rows/basic）与 SHA-256 哈希、逐只 JSON、汇总 JSONL/Parquet 全部写入
-  ``--staging-dir``；**不写正式库、不改 schema**。
+  ``--staging-dir``；**不写正式库、不改 schema**。上市股默认写入独立目录
+  ``security-backfill-listed/``，默认 ``--materialize-every 0``（只在结束/手动时物化，
+  因 5,225 只 × 千万行，避免每 25 只重写大 JSONL；中断后 per-symbol JSON 与 checkpoint
+  已足够，随时 `--materialize-only` 重建）。
 
 用法
 ----
@@ -32,16 +41,30 @@
     uv run --locked python scripts/backfill_security_history.py --status
     uv run --locked python scripts/backfill_security_history.py --materialize-only
 
+    # 5) 全市场上市股 5,225 只（独立 staging；默认 staging-dir 自动切到 listed）
+    uv run --locked python scripts/backfill_security_history.py --universe listed `
+        --db-path "D:\\Mr.Q\\掌控经济\\value-dashboard\\data\\valuedashboard.duckdb"
+    uv run --locked python scripts/backfill_security_history.py --universe listed --status
+
+    # 6) 上市股灰测 3 只（同一 listed staging；全量会跳过已完成）
+    uv run --locked python scripts/backfill_security_history.py --universe listed `
+        --codes 600519,000001,002594 `
+        --db-path "D:\\Mr.Q\\掌控经济\\value-dashboard\\data\\valuedashboard.duckdb"
+
 默认值：
 * ``--db-path`` = ``$VD_DUCKDB_PATH`` 或 ``<repo>/data/valuedashboard.duckdb``；
-* ``--staging-dir`` = ``<repo>/.planning/2026-12-17-backtest-completion/security-backfill-staging``；
+* ``--universe nonlisted|listed``（默认 nonlisted）；
+* ``--staging-dir``：nonlisted 默认 ``<repo>/.planning/.../security-backfill-staging``；
+  listed 默认 ``<repo>/.planning/.../security-backfill-listed``；
 * ``--relogin-every 35`` / ``--request-interval 0.28`` / ``--max-attempts 3``；
 * ``--start-date 1990-01-01`` / ``--end-date 2026-12-31``；
-* ``--materialize-every 25``，``--no-materialize`` 可关；``--limit N`` 只处理前 N 个未完成。
+* ``--materialize-every``：nonlisted 默认 25；listed 默认 0（只在结束物化，可用
+  ``--materialize-only`` 随时重建）；``--no-materialize`` 可关；``--limit N`` 只处理前 N 个未完成。
 
 范围与不猜清单：
 * BSE 246 只、B 股 115 只（UNKNOWN 2xxxxx/9xxxxx）、Baostock 无记录的 2 只
   （601313、300646）不做数据编造，只在 summary/failures 里如实出现；
+* listed 的 BSE 358 只同样不在 Baostock 覆盖范围，不纳入 listed 目标；
 * ``outDate`` 是最后记录/终止日，不等于退市结算价；``status=0`` 含合并/换股/代码转换。
 * 采集完成 ≠ 导入正式库；后续由单独导入器消费 staging，本轮未改正式库。
 """
@@ -71,6 +94,7 @@ from app.core.security_history import (  # noqa: E402
     BaostockClient,
     TargetSecurity,
     build_summary,
+    load_listed_targets,
     load_nonlisted_targets,
     materialize_staging,
     run_backfill,
@@ -78,6 +102,9 @@ from app.core.security_history import (  # noqa: E402
 
 DEFAULT_STAGING_DIR = (
     PROJECT_ROOT / ".planning" / "2026-12-17-backtest-completion" / "security-backfill-staging"
+)
+DEFAULT_LISTED_STAGING_DIR = (
+    PROJECT_ROOT / ".planning" / "2026-12-17-backtest-completion" / "security-backfill-listed"
 )
 
 
@@ -127,14 +154,21 @@ def _make_logger(log_path: Path) -> Any:
 
 def build_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(
-        description="Baostock 退市/非上市 SH/SZ 证券历史行情与身份回填（仅 staging）",
+        description="Baostock 非上市/上市 SH/SZ 证券历史行情、ST/停牌状态回填（仅 staging）",
         formatter_class=argparse.RawDescriptionHelpFormatter,
+    )
+    parser.add_argument(
+        "--universe",
+        choices=("nonlisted", "listed"),
+        default="nonlisted",
+        help="nonlisted=345 只非上市（默认，staging-dir security-backfill-staging）；"
+        "listed=5,225 只上市 A 股（staging-dir security-backfill-listed）",
     )
     parser.add_argument("--db-path", default=_default_db_path(), help="正式 DuckDB 路径（只读）")
     parser.add_argument(
         "--staging-dir",
-        default=str(DEFAULT_STAGING_DIR),
-        help="staging 输出目录（默认 .planning/.../security-backfill-staging）",
+        default=None,
+        help="staging 输出目录（省略时按 --universe 自动选择）",
     )
     parser.add_argument("--codes", default=None, help="只处理这些代码，逗号分隔，如 600087,000003")
     parser.add_argument("--limit", type=int, default=None, help="本次最多新处理 N 只（不含跳过）")
@@ -149,7 +183,12 @@ def build_parser() -> argparse.ArgumentParser:
     )
     parser.add_argument("--start-date", default=DEFAULT_START_DATE)
     parser.add_argument("--end-date", default=DEFAULT_END_DATE)
-    parser.add_argument("--materialize-every", type=int, default=DEFAULT_MATERIALIZE_EVERY)
+    parser.add_argument(
+        "--materialize-every",
+        type=int,
+        default=None,
+        help="每 N 只新处理刷新 JSONL/Parquet；nonlisted 默认 25，listed 默认 0（结束才物化）",
+    )
     parser.add_argument("--no-materialize", action="store_true", help="不生成 JSONL/Parquet")
     parser.add_argument("--dry-run", action="store_true", help="只列目标，不联网、不写 staging")
     parser.add_argument("--status", action="store_true", help="打印 checkpoint 汇总，不联网")
@@ -162,7 +201,17 @@ def build_parser() -> argparse.ArgumentParser:
 def main(argv: list[str] | None = None) -> int:
     parser = build_parser()
     args = parser.parse_args(argv)
-    staging_root = Path(args.staging_dir)
+    if args.staging_dir:
+        staging_root = Path(args.staging_dir)
+    else:
+        staging_root = (
+            DEFAULT_LISTED_STAGING_DIR if args.universe == "listed" else DEFAULT_STAGING_DIR
+        )
+    materialize_every = (
+        args.materialize_every
+        if args.materialize_every is not None
+        else (0 if args.universe == "listed" else DEFAULT_MATERIALIZE_EVERY)
+    )
 
     if args.status:
         summary = build_summary(staging_root)
@@ -175,31 +224,42 @@ def main(argv: list[str] | None = None) -> int:
         return 0
 
     try:
-        targets = load_nonlisted_targets(args.db_path)
+        targets = (
+            load_listed_targets(args.db_path)
+            if args.universe == "listed"
+            else load_nonlisted_targets(args.db_path)
+        )
     except FileNotFoundError as exc:
         print(f"ERROR: {exc}", file=sys.stderr)
         return 2
 
     selected, unknown = _select_targets(targets, args.codes)
     if unknown:
+        target_desc = (
+            "SH/SZ listed target set (BSE not supported by Baostock)"
+            if args.universe == "listed"
+            else "SH/SZ non-listed target set (BSE/B-shares not supported by Baostock)"
+        )
         print(
-            "ERROR: codes not in SH/SZ non-listed target set (BSE/B-shares not supported by "
-            f"Baostock): {unknown}",
+            f"ERROR: codes not in {target_desc}: {unknown}",
             file=sys.stderr,
         )
         return 2
     if args.dry_run:
+        payload: dict[str, Any] = {
+            "db_path": args.db_path,
+            "universe": args.universe,
+            "selected": len(selected),
+            "requested_codes": sorted({t.stock_code for t in selected}),
+            "staging_dir": str(staging_root),
+        }
+        if args.universe == "listed":
+            payload["listed_sh_sz_total"] = len(targets)
+            payload["bse_listed_out_of_scope"] = 358
+        else:
+            payload["nonlisted_sh_sz_total"] = len(targets)
         print(
-            json.dumps(
-                {
-                    "db_path": args.db_path,
-                    "nonlisted_sh_sz_total": len(targets),
-                    "selected": len(selected),
-                    "requested_codes": sorted({t.stock_code for t in selected}),
-                },
-                ensure_ascii=False,
-                indent=2,
-            )
+            json.dumps(payload, ensure_ascii=False, indent=2)
         )
         return 0
     if not selected:
@@ -209,7 +269,8 @@ def main(argv: list[str] | None = None) -> int:
     staging_root.mkdir(parents=True, exist_ok=True)
     log = _make_logger(staging_root / "backfill.log")
     log(
-        f"START source=baostock_security_history selected={len(selected)} limit={args.limit} "
+        f"START source=baostock_security_history universe={args.universe} "
+        f"selected={len(selected)} limit={args.limit} "
         f"relogin_every={args.relogin_every} interval={args.request_interval} "
         f"range={args.start_date}..{args.end_date} staging={staging_root}"
     )
@@ -217,6 +278,7 @@ def main(argv: list[str] | None = None) -> int:
         result = run_backfill(
             selected,
             staging_root,
+            scope=args.universe,
             client=BaostockClient(request_timeout=args.request_timeout),
             start_date=args.start_date,
             end_date=args.end_date,
@@ -224,7 +286,7 @@ def main(argv: list[str] | None = None) -> int:
             request_interval=args.request_interval,
             max_attempts=args.max_attempts,
             limit=args.limit,
-            materialize_every=args.materialize_every,
+            materialize_every=materialize_every,
             materialize=not args.no_materialize,
             log_fn=log,
         )
