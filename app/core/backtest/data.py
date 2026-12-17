@@ -241,6 +241,17 @@ class SyntheticBacktestData(BacktestData):
             for obs in sorted(self._financial[key], key=lambda o: (o.field_name, o.rank_key()))
         ]
 
+    def financial_observations(
+        self, stock_code: str, report_date: dt.date
+    ) -> list[FinancialObservation]:
+        """All financial observations for one stock/report_date (no selection).
+
+        Public accessor so annual-period selection can inspect every version
+        without reaching into the private ``_financial`` storage or falling
+        back to a lossy latest-only read.
+        """
+        return list(self._financial.get((str(stock_code), as_date(report_date)), []))
+
     @property
     def industry(self) -> list[IndustryObservation]:
         return [

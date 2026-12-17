@@ -286,26 +286,16 @@ def annual_period_financial_at(
     rd = as_date(report_date)
     wanted = set(fields) if fields is not None else None
     cutoff_dt = None if cutoff is None else as_datetime(cutoff)
-    store = getattr(data, "_financial", None)
     rows: list[FinancialObservation] = []
-    if store is not None:
-        source_rows = store.get((str(stock_code), rd), [])
-        for obs in source_rows:
-            if wanted is not None and obs.field_name not in wanted:
-                continue
-            if not annual_period_eligible(obs):
-                continue
-            if cutoff_dt is not None and obs.available_at > cutoff_dt:
-                continue
-            rows.append(obs)
-    else:
-        # 通用 BacktestData 回退：只能取公共 latest（无法恢复更早 original）；本仓两种数据均有 _financial。
-        best = data.financial_at(
-            stock_code, rd, cutoff, fields=wanted,
-            certified_only=certified_only, allow_latest=allow_latest,
-            observation_kinds=ANNUAL_PERIOD_OBSERVATION_KINDS,
-        )
-        rows = [o for o in best.values() if annual_period_eligible(o)]
+    source_rows = data.financial_observations(stock_code, rd)
+    for obs in source_rows:
+        if wanted is not None and obs.field_name not in wanted:
+            continue
+        if not annual_period_eligible(obs):
+            continue
+        if cutoff_dt is not None and obs.available_at > cutoff_dt:
+            continue
+        rows.append(obs)
     grouped: dict[str, list[FinancialObservation]] = {}
     for obs in rows:
         grouped.setdefault(obs.field_name, []).append(obs)
