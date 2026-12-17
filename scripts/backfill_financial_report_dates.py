@@ -220,7 +220,7 @@ def main(argv: list[str] | None = None) -> int:
             "ambiguous": sorted(after_plan.ambiguous),
         }
         logger.info("写后重规划：writes=%d already_covered=%d conflicts=%d missing=%s",
-                    after["writes"], after["already_covered"], len(after["conflicts"]),
+                    after["writes"], after["already_covered"], after["conflicts"],
                     after["missing"])
     else:
         logger.info("没有待写行（已覆盖或无可补行）")

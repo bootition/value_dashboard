@@ -22,6 +22,7 @@ from app.core.financial_versions import (
     latest_versions,
     record_versions,
 )
+from app.core.financial_versions.ingest import repair_unknown_old_version_visibilities
 from app.core.storage.duckdb_store import DuckDBStore
 from app.core.update import IncrementalUpdater
 from tests.regression.test_restatement_refresh import (
@@ -306,3 +307,282 @@ def test_missing_announcement_metadata_fails_without_writing(
     assert duckdb_store.read_query(
         "SELECT COUNT(*) AS c FROM financial_statement_version"
     )[0]["c"] == 0
+
+
+# ── 6) registry 无原公告时：financial_report_dates 回退 + 212 条修复 ─────
+
+
+def _seed_frd(
+    duckdb_store: DuckDBStore, report_date: str, announce_date,
+    *, source: str = "eastmoney_f10",
+) -> None:
+    duckdb_store.write_query(
+        "INSERT INTO financial_report_dates "
+        "(stock_code, report_date, announce_date, source, fetch_time, batch_id) "
+        "VALUES (?, ?, ?, ?, ?, ?)",
+        [CODE, report_date, announce_date, source, datetime(2026, 12, 17), "test-frd"],
+    )
+
+
+def test_registry_missing_old_value_uses_financial_report_dates_fallback(
+    duckdb_store: DuckDBStore, sqlite_store: Any,
+) -> None:
+    _prepare(duckdb_store)
+    # 注意：这里不往 announcement_registry 插原公告（模拟 registry 查不到）。
+    _seed_frd(duckdb_store, TARGET, date(2026, 10, 30))
+    updater = IncrementalUpdater(
+        duck=duckdb_store, sqlite=sqlite_store,
+        adapter_mgr=_AdapterManager(_source_rows()),
+    )
+
+    result = updater._refresh_financials(
+        [CODE], restatement_codes={CODE},
+        restatement_announcements={CODE: _meta()},
+        restatement_trading_dates=TRADING_DATES,
+    )
+
+    assert result["succeeded_codes"] == [CODE]
+    for field_name, (old_value, new_value) in {
+        "interest_expense": (OLD_INTEREST, NEW_INTEREST),
+        "interest_income": (OLD_INTEREST_INCOME, NEW_INTEREST_INCOME),
+    }.items():
+        history = get_field_history(
+            duckdb_store, CODE, "income_statement", TARGET, field_name,
+        )
+        assert [row.value for row in history] == [old_value, new_value]
+        old_row, new_row = history
+        # FRD 回退：原公告 id 不编造（NULL/unknown），但真实原公告日 + next_trading_day。
+        assert old_row.announcement_id is None
+        assert old_row.revision_kind == "unknown"
+        assert old_row.announcement_date == date(2026, 10, 30)
+        assert old_row.available_at == datetime(2026, 11, 2)
+        assert old_row.available_precision == "date_only_conservative"
+        assert old_row.previous_version_key is None
+        assert new_row.announcement_id == CORRECTION_AID
+        assert new_row.previous_version_key == old_row.version_key
+    # 更正前（12-04）as-of 能查到旧值；12-07 起是新值。
+    before = as_of_versions(
+        duckdb_store, "2026-12-04", stock_code=CODE,
+        statement="income_statement", report_date=TARGET,
+    )
+    assert {row.field_name: row.value for row in before} == {
+        "interest_expense": OLD_INTEREST,
+        "interest_income": OLD_INTEREST_INCOME,
+    }
+    after = as_of_versions(
+        duckdb_store, "2026-12-07", stock_code=CODE,
+        statement="income_statement", report_date=TARGET,
+    )
+    assert {row.field_name: row.value for row in after} == {
+        "interest_expense": NEW_INTEREST,
+        "interest_income": NEW_INTEREST_INCOME,
+    }
+
+
+def test_frd_announce_date_after_correction_is_not_used(
+    duckdb_store: DuckDBStore, sqlite_store: Any,
+) -> None:
+    """FRD 的公告日晚于更正日 → 不可信，不用；也不得把更正日当旧可见日。"""
+    _prepare(duckdb_store)
+    _seed_frd(duckdb_store, TARGET, date(2026, 12, 10))
+    updater = IncrementalUpdater(
+        duck=duckdb_store, sqlite=sqlite_store,
+        adapter_mgr=_AdapterManager(_source_rows()),
+    )
+
+    result = updater._refresh_financials(
+        [CODE], restatement_codes={CODE},
+        restatement_announcements={CODE: _meta()},
+        restatement_trading_dates=TRADING_DATES,
+    )
+
+    assert result["succeeded_codes"] == [CODE]
+    versions = duckdb_store.read_query(
+        "SELECT field_name, value, announcement_id, revision_kind, announcement_date, "
+        "available_at, previous_version_key FROM financial_statement_version "
+        "WHERE stock_code = ? ORDER BY field_name", [CODE],
+    )
+    # 无可靠原公告 → 不写旧值版；只写 2 个更正新版，且没有任何 old 用 12-10 当可见日。
+    assert len(versions) == 2
+    assert [row["field_name"] for row in versions] == [
+        "interest_expense", "interest_income",
+    ]
+    for row in versions:
+        assert row["value"] in {NEW_INTEREST, NEW_INTEREST_INCOME}
+        assert row["announcement_id"] == CORRECTION_AID
+        assert row["revision_kind"] == "correction"
+        assert row["announcement_date"] != date(2026, 12, 10)
+        assert row["previous_version_key"] is None
+    before = as_of_versions(
+        duckdb_store, "2026-12-04", stock_code=CODE,
+        statement="income_statement", report_date=TARGET,
+    )
+    assert before == []  # 既不伪造旧值可见性，新版也尚未可用
+
+
+def test_auto_calendar_covers_original_date_far_before_correction_window(
+    duckdb_store: DuckDBStore, sqlite_store: Any,
+) -> None:
+    """未显式注入日历时：旧值原公告日可能在更正日 ±20 天窗口之外，仍须正确算可见日。"""
+    _prepare(duckdb_store)
+    _seed_original_announcement(sqlite_store)
+    for trade_date in (date(2026, 10, 30), date(2026, 11, 2), date(2026, 12, 4), date(2026, 12, 7)):
+        duckdb_store.write_query(
+            "INSERT INTO price_daily_raw (stock_code, trade_date) VALUES (?, ?)",
+            [CODE, trade_date],
+        )
+    updater = IncrementalUpdater(
+        duck=duckdb_store, sqlite=sqlite_store,
+        adapter_mgr=_AdapterManager(_source_rows()),
+    )
+
+    result = updater._refresh_financials(
+        [CODE], restatement_codes={CODE},
+        restatement_announcements={CODE: _meta()},
+        restatement_trading_dates=None,  # 走默认 price_daily_raw 日历
+    )
+
+    assert result["succeeded_codes"] == [CODE]
+    old_row = duckdb_store.read_query(
+        "SELECT announcement_date, available_at, announcement_id, revision_kind "
+        "FROM financial_statement_version WHERE stock_code = ? AND field_name = "
+        "'interest_expense' AND revision_kind = 'original'", [CODE],
+    )[0]
+    # 原公告日 10-30 在更正日 12-04 的 -20 天窗口之外；仍必须取 11-02，而非窗口首日。
+    assert old_row["announcement_date"] == date(2026, 10, 30)
+    assert old_row["available_at"] == datetime(2026, 11, 2)
+    assert old_row["announcement_id"] == ORIGINAL_AID
+
+
+def _seed_unknown_old_pair(duckdb_store: DuckDBStore) -> tuple[str, str, datetime, datetime]:
+    """预置旧逻辑产物：unknown 旧值版挂在更正日、新版挂在严格更正公告上。"""
+    old_input = FinancialVersionInput(
+        stock_code=CODE, statement="income_statement", report_date=TARGET,
+        field_name="interest_expense", value=OLD_INTEREST,
+        announcement_id=None, announcement_date="2026-12-04",
+        period_start="2026-01-01", period_end=TARGET, unit="CNY",
+        source="sina", source_version_order=1, revision_kind="unknown",
+        revision_reason="pre-correction value; original announcement not resolved",
+    )
+    new_input = FinancialVersionInput(
+        stock_code=CODE, statement="income_statement", report_date=TARGET,
+        field_name="interest_expense", value=NEW_INTEREST,
+        announcement_id=CORRECTION_AID, announcement_date="2026-12-04",
+        period_start="2026-01-01", period_end=TARGET, unit="CNY",
+        source="sina", source_version_order=2, revision_kind="correction",
+        revision_reason="2026年第三季度报告（更正后）",
+    )
+    imported = record_versions(duckdb_store, [old_input, new_input], trading_dates=TRADING_DATES)
+    assert imported.inserted == 2 and imported.inserted_events == 1
+    old_before = duckdb_store.read_query(
+        "SELECT version_key, value, ingested_at, previous_version_key, announcement_date, "
+        "available_at FROM financial_statement_version WHERE announcement_id IS NULL"
+    )[0]
+    return (
+        old_before["version_key"], old_before["value"], old_before["ingested_at"],
+        old_before["available_at"],
+    )
+
+
+def test_repair_unknown_old_versions_uses_frd_and_restores_as_of_visibility(
+    duckdb_store: DuckDBStore,
+) -> None:
+    _prepare(duckdb_store)
+    old_key, old_value, old_ingested, old_avail_before = _seed_unknown_old_pair(duckdb_store)
+    _seed_frd(duckdb_store, TARGET, date(2026, 10, 30))
+    event_before = duckdb_store.read_query(
+        "SELECT * FROM financial_revision_event ORDER BY event_key"
+    )
+    # 修复前：更正前 12-04 的 as-of 查不到旧值（旧版 available_at 也是 12-07）。
+    assert old_avail_before == datetime(2026, 12, 7)
+    assert as_of_versions(
+        duckdb_store, "2026-12-04", stock_code=CODE,
+        statement="income_statement", report_date=TARGET,
+    ) == []
+
+    dry = repair_unknown_old_version_visibilities(
+        duckdb_store, apply=False, trading_dates=TRADING_DATES,
+    )
+    assert dry["candidates"] == 1
+    assert dry["updatable"] == 1 and dry["applied"] == 0
+    assert dry["unrepairable"] == []
+    assert duckdb_store.read_query(
+        "SELECT announcement_date FROM financial_statement_version WHERE version_key = ?",
+        [old_key],
+    )[0]["announcement_date"] == date(2026, 12, 4)  # dry-run 不写
+
+    result = repair_unknown_old_version_visibilities(
+        duckdb_store, apply=True, trading_dates=TRADING_DATES,
+    )
+    assert result["applied"] == 1
+    old_after = duckdb_store.read_query(
+        "SELECT version_key, value, ingested_at, previous_version_key, announcement_date, "
+        "available_at, available_precision, announcement_id, revision_kind "
+        "FROM financial_statement_version WHERE version_key = ?", [old_key],
+    )[0]
+    # 只改日期三列；version_key/值/ingested_at/链/announcement_id/kind 原样。
+    assert old_after["version_key"] == old_key
+    assert old_after["value"] == old_value
+    assert old_after["ingested_at"] == old_ingested
+    assert old_after["previous_version_key"] is None
+    assert old_after["announcement_id"] is None
+    assert old_after["revision_kind"] == "unknown"
+    assert old_after["announcement_date"] == date(2026, 10, 30)
+    assert old_after["available_at"] == datetime(2026, 11, 2)
+    assert old_after["available_precision"] == "date_only_conservative"
+    # 事件链/新版全部原样。
+    assert duckdb_store.read_query(
+        "SELECT * FROM financial_revision_event ORDER BY event_key"
+    ) == event_before
+    assert duckdb_store.read_query(
+        "SELECT COUNT(*) AS c FROM financial_statement_version"
+    )[0]["c"] == 2
+    # 修复后：更正前 12-04 的 as-of 能看到旧值；12-07 起看到新值。
+    before = as_of_versions(
+        duckdb_store, "2026-12-04", stock_code=CODE,
+        statement="income_statement", report_date=TARGET,
+    )
+    assert [(row.field_name, row.value) for row in before] == [
+        ("interest_expense", OLD_INTEREST),
+    ]
+    after = as_of_versions(
+        duckdb_store, "2026-12-07", stock_code=CODE,
+        statement="income_statement", report_date=TARGET,
+    )
+    assert [(row.field_name, row.value) for row in after] == [
+        ("interest_expense", NEW_INTEREST),
+    ]
+
+    # 幂等：第二次运行 applied=0、already_ok=1，不再改行。
+    again = repair_unknown_old_version_visibilities(
+        duckdb_store, apply=True, trading_dates=TRADING_DATES,
+    )
+    assert again["candidates"] == 1
+    assert again["already_ok"] == 1
+    assert again["updatable"] == 0 and again["applied"] == 0
+
+
+def test_repair_leaves_rows_unrepairable_when_no_frd_or_late_frd(
+    duckdb_store: DuckDBStore,
+) -> None:
+    _prepare(duckdb_store)
+    _seed_unknown_old_pair(duckdb_store)
+    # 先无 FRD：不可靠修复，不写。
+    none = repair_unknown_old_version_visibilities(
+        duckdb_store, apply=True, trading_dates=TRADING_DATES,
+    )
+    assert none["updatable"] == 0 and none["applied"] == 0
+    assert len(none["unrepairable"]) == 1
+    assert duckdb_store.read_query(
+        "SELECT announcement_date FROM financial_statement_version WHERE announcement_id IS NULL"
+    )[0]["announcement_date"] == date(2026, 12, 4)
+    # 只有晚于更正日的 FRD → 同样不用（不猜更早、不用更正日）。
+    _seed_frd(duckdb_store, TARGET, date(2026, 12, 10))
+    late = repair_unknown_old_version_visibilities(
+        duckdb_store, apply=True, trading_dates=TRADING_DATES,
+    )
+    assert late["updatable"] == 0 and late["applied"] == 0
+    assert len(late["unrepairable"]) == 1
+    assert duckdb_store.read_query(
+        "SELECT announcement_date FROM financial_statement_version WHERE announcement_id IS NULL"
+    )[0]["announcement_date"] == date(2026, 12, 4)
