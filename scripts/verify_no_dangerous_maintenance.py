@@ -695,7 +695,7 @@ def _tainted_sql_call_ids(tree: ast.Module) -> set[int]:
                         module = imported_modules.get(base.id)
                         if (
                             (module == "sys" and attr.value == "argv")
-                            or (module == "os" and attr.value == "environ")
+                            or (module == "os" and attr.value in {"environ", "getenv"})
                             or (module == "builtins" and attr.value == "input")
                         ):
                             return True
@@ -819,6 +819,28 @@ def _tainted_sql_call_ids(tree: ast.Module) -> set[int]:
                         changed = add_names(target, function_tainted[id(outer)]) or changed
                 destination = module_tainted if owner is None else function_tainted[id(owner)]
                 changed = add_names(target, destination) or changed
+        # task-277: with/async-with optional_vars inherit taint from the context
+        # expression, so handle methods (f.read().strip(), read_text, json.load)
+        # remain tainted through their base name.
+        for node in ast.walk(tree):
+            if not isinstance(node, (ast.With, ast.AsyncWith)):
+                continue
+            chain = enclosing_chain(node)
+            context = context_tainted(chain)
+            owner = chain[-1] if chain else None
+            for item in node.items:
+                if item.optional_vars is None or not expr_tainted(item.context_expr, context):
+                    continue
+                target_names = {
+                    child.id for child in ast.walk(item.optional_vars) if isinstance(child, ast.Name)
+                }
+                if owner is not None and target_names & globals_in_function.get(id(owner), set()):
+                    changed = add_names(item.optional_vars, module_tainted) or changed
+                elif owner is not None and target_names & nonlocals_in_function.get(id(owner), set()):
+                    for outer in chain:
+                        changed = add_names(item.optional_vars, function_tainted[id(outer)]) or changed
+                destination = module_tainted if owner is None else function_tainted[id(owner)]
+                changed = add_names(item.optional_vars, destination) or changed
         for node in ast.walk(tree):
             if not isinstance(node, ast.Call):
                 continue
@@ -2432,14 +2454,16 @@ def _unsafe_dynamic_helper_import(tree: ast.Module) -> str:
                 return f"sys.modules reference at line {getattr(node, 'lineno', 0)}"
         if isinstance(node, ast.Name) and node.id in modules_names:
             return f"sys.modules reference at line {getattr(node, 'lineno', 0)}"
+        if isinstance(node, ast.Name) and node.id == "__builtins__":
+            return f"__builtins__ reference at line {getattr(node, 'lineno', 0)}"
         if isinstance(node, ast.Attribute) and node.attr == "__import__":
             value = node.value
             if isinstance(value, ast.Name) and value.id in builtins_aliases:
                 return f"builtins.__import__ reference at line {getattr(node, 'lineno', 0)}"
         if isinstance(node, ast.Attribute) and node.attr == "__dict__":
             value = node.value
-            if isinstance(value, ast.Name) and value.id in sys_aliases:
-                return f"sys.__dict__ reference at line {getattr(node, 'lineno', 0)}"
+            if isinstance(value, ast.Name) and (value.id in sys_aliases or value.id in builtins_aliases):
+                return f"reflection __dict__ reference at line {getattr(node, 'lineno', 0)}"
         if isinstance(node, ast.Name) and node.id in builtins_import_names:
             return f"builtins.__import__ name {node.id!r} at line {getattr(node, 'lineno', 0)}"
         if isinstance(node, ast.Import):
@@ -2459,17 +2483,18 @@ def _unsafe_dynamic_helper_import(tree: ast.Module) -> str:
                 return f"dynamic {func.id} call at line {node.lineno}"
             if (
                 isinstance(func, ast.Name) and func.id == "vars" and node.args
-                and isinstance(node.args[0], ast.Name) and node.args[0].id in sys_aliases
+                and isinstance(node.args[0], ast.Name)
+                and (node.args[0].id in sys_aliases or node.args[0].id in builtins_aliases)
             ):
-                return f"vars(sys) reference at line {node.lineno}"
+                return f"vars(sys/builtins) reference at line {node.lineno}"
             if isinstance(func, ast.Name) and func.id == "getattr" and len(node.args) >= 2:
                 base = node.args[0]
                 attr = node.args[1]
                 if isinstance(base, ast.Name) and isinstance(attr, ast.Constant):
                     if base.id in sys_aliases and attr.value in {"path", "modules", "__dict__"}:
                         return f"getattr(sys, {attr.value!r}) at line {node.lineno}"
-                    if base.id in builtins_aliases and attr.value == "__import__":
-                        return f"getattr(builtins, '__import__') at line {node.lineno}"
+                    if base.id in builtins_aliases and attr.value in {"__import__", "__dict__"}:
+                        return f"getattr(builtins, {attr.value!r}) at line {node.lineno}"
             if isinstance(func, ast.Name) and func.id in {
                 "import_module", "spec_from_file_location", "module_from_spec",
                 "exec_module", "load_module", "find_spec", "SourceFileLoader",
@@ -14743,8 +14768,17 @@ def scan_script(path: Path, *, root: Path) -> list[DeleteFinding]:
 
         _collect_module_nodes(tree)
         alias_values: dict[str, ast.expr] = {}
-        container_values: dict[str, ast.expr] = {}
-        attr_values: dict[tuple[str, str], ast.expr] = {}
+        attr_values: dict[tuple[str, ...], ast.expr] = {}
+
+        def _attr_path(expr: ast.AST) -> tuple[str, ...] | None:
+            if isinstance(expr, ast.Name):
+                return (expr.id,)
+            if isinstance(expr, ast.Attribute):
+                base_path = _attr_path(expr.value)
+                if base_path is not None:
+                    return (*base_path, expr.attr)
+            return None
+
         for node in module_nodes:
             if isinstance(node, ast.Assign):
                 targets = list(node.targets)
@@ -14757,60 +14791,148 @@ def scan_script(path: Path, *, root: Path) -> list[DeleteFinding]:
             for target in targets:
                 if isinstance(target, ast.Name):
                     alias_values[target.id] = value
-                    if isinstance(value, (ast.List, ast.Tuple, ast.Set)):
-                        container_values[target.id] = value
-                elif isinstance(target, ast.Attribute) and isinstance(target.value, ast.Name):
-                    attr_values[(target.value.id, target.attr)] = value
+                elif isinstance(target, ast.Attribute):
+                    node_path = _attr_path(target)
+                    if node_path is not None:
+                        attr_values[node_path] = value
 
-        def _resolve_cb_ref(expr: ast.AST, seen: frozenset[str] = frozenset()) -> set[str]:
+        def _function_scope_nodes(fn: ast.AST):
+            stack = list(ast.iter_child_nodes(fn))
+            while stack:
+                child = stack.pop()
+                if isinstance(child, (ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef)):
+                    continue
+                yield child
+                stack.extend(ast.iter_child_nodes(child))
+
+        function_returns: dict[str, list[ast.expr]] = {}
+        function_local_aliases: dict[str, dict[str, ast.expr]] = {}
+        function_defaults: dict[str, list[ast.expr]] = {}
+        for fn in ast.walk(tree):
+            if not isinstance(fn, (ast.FunctionDef, ast.AsyncFunctionDef)):
+                continue
+            local: dict[str, ast.expr] = {}
+            for child in _function_scope_nodes(fn):
+                if isinstance(child, ast.Return) and child.value is not None:
+                    function_returns.setdefault(fn.name, []).append(child.value)
+                elif isinstance(child, ast.Assign):
+                    for target in child.targets:
+                        if isinstance(target, ast.Name):
+                            local[target.id] = child.value
+                elif (
+                    isinstance(child, ast.AnnAssign) and child.value is not None
+                    and isinstance(child.target, ast.Name)
+                ):
+                    local[child.target.id] = child.value
+            function_local_aliases.setdefault(fn.name, local)
+            defaults: list[ast.expr] = list(fn.args.defaults) + [
+                default for default in fn.args.kw_defaults if default is not None
+            ]
+            if defaults:
+                function_defaults.setdefault(fn.name, []).extend(defaults)
+
+        def _select_data(data, slice_node: ast.AST) -> list[ast.expr]:
+            kind, items = data
+            if kind == "seq":
+                if isinstance(slice_node, ast.Constant) and isinstance(slice_node.value, int):
+                    index = slice_node.value
+                    if -len(items) <= index < len(items):
+                        return [items[index]]
+                    return []
+                return list(items)
+            if isinstance(slice_node, ast.Constant):
+                selected = [
+                    value for key, value in items
+                    if isinstance(key, ast.Constant) and key.value == slice_node.value
+                ]
+                if selected:
+                    return selected
+            return [value for _key, value in items]
+
+        def _literal_data(
+            expr: ast.AST, seen: frozenset[str] = frozenset(),
+            locals_map: dict[str, ast.expr] | None = None,
+        ):
+            if isinstance(expr, (ast.List, ast.Tuple, ast.Set)):
+                return ("seq", list(expr.elts))
+            if isinstance(expr, ast.Dict):
+                return ("dict", list(zip(expr.keys, expr.values, strict=True)))
+            if isinstance(expr, ast.Name):
+                if expr.id in seen:
+                    return None
+                local_value = (locals_map or {}).get(expr.id)
+                if local_value is not None:
+                    return _literal_data(local_value, seen | {expr.id}, locals_map)
+                value = alias_values.get(expr.id)
+                if value is not None:
+                    return _literal_data(value, seen | {expr.id}, locals_map)
+                return None
+            if isinstance(expr, ast.Subscript):
+                data = _literal_data(expr.value, seen, locals_map)
+                if data is None:
+                    return None
+                selected = _select_data(data, expr.slice)
+                if len(selected) == 1:
+                    return _literal_data(selected[0], seen, locals_map)
+                return ("seq", selected) if selected else None
+            return None
+
+        def _resolve_cb_ref(
+            expr: ast.AST, seen: frozenset[str] = frozenset(),
+            locals_map: dict[str, ast.expr] | None = None,
+        ) -> set[str]:
             if isinstance(expr, ast.Name):
                 out: set[str] = set()
                 if expr.id in reachable:
                     out.add(expr.id)
-                value = alias_values.get(expr.id)
-                if (
-                    value is not None and expr.id not in seen
-                    and not isinstance(value, (ast.List, ast.Tuple, ast.Set))
-                ):
-                    out |= _resolve_cb_ref(value, seen | {expr.id})
+                if expr.id in seen:
+                    return out
+                local_value = (locals_map or {}).get(expr.id)
+                value = local_value if local_value is not None else alias_values.get(expr.id)
+                if value is not None and not isinstance(value, (ast.List, ast.Tuple, ast.Set, ast.Dict)):
+                    out |= _resolve_cb_ref(value, seen | {expr.id}, locals_map)
                 return out
             if isinstance(expr, ast.Attribute):
                 out = set()
                 if expr.attr in reachable:
                     out.add(expr.attr)
-                if isinstance(expr.value, ast.Name):
-                    key = (expr.value.id, expr.attr)
-                    if key in attr_values and key not in seen:
-                        out |= _resolve_cb_ref(attr_values[key], seen | {key})
+                attr_chain = _attr_path(expr)
+                if attr_chain is not None and attr_chain in attr_values and attr_chain not in seen:
+                    out |= _resolve_cb_ref(attr_values[attr_chain], seen | {attr_chain}, locals_map)
                 return out
             if isinstance(expr, ast.Subscript):
+                data = _literal_data(expr.value, frozenset(), locals_map)
+                if data is None:
+                    return set()
                 out = set()
-                base = expr.value
-                container = None
-                if isinstance(base, ast.Name):
-                    container = container_values.get(base.id)
-                    if container is None and isinstance(alias_values.get(base.id), (ast.List, ast.Tuple, ast.Set)):
-                        container = alias_values[base.id]
-                if isinstance(container, (ast.List, ast.Tuple, ast.Set)):
-                    if isinstance(expr.slice, ast.Constant) and isinstance(expr.slice.value, int):
-                        index = expr.slice.value
-                        if -len(container.elts) <= index < len(container.elts):
-                            out |= _resolve_cb_ref(container.elts[index], seen)
-                    else:
-                        for element in container.elts:
-                            out |= _resolve_cb_ref(element, seen)
+                for element in _select_data(data, expr.slice):
+                    out |= _resolve_cb_ref(element, seen, locals_map)
                 return out
             if isinstance(expr, ast.Call):
-                # Nested calls are themselves module-top Call nodes in
-                # visitor.all_calls and are scanned separately; do not double
-                # report their arguments from the enclosing call.
-                return set()
+                out = set()
+                func = expr.func
+                if isinstance(func, ast.Name):
+                    target = func.id
+                    if target not in function_returns:
+                        alias_value = alias_values.get(target)
+                        if alias_value is None and locals_map:
+                            alias_value = locals_map.get(target)
+                        if isinstance(alias_value, ast.Name):
+                            target = alias_value.id
+                    marker = f"fn:{target}"
+                    if target in function_returns and marker not in seen:
+                        local = function_local_aliases.get(target, {})
+                        for value in function_returns[target]:
+                            out |= _resolve_cb_ref(value, seen | {marker}, local)
+                if isinstance(func, ast.Lambda):
+                    out |= _resolve_cb_ref(func.body, seen, locals_map)
+                return out
             out = set()
             for child in ast.iter_child_nodes(expr):
-                out |= _resolve_cb_ref(child, seen)
+                out |= _resolve_cb_ref(child, seen, locals_map)
             return out
 
-        for call, caller, _callee in visitor.all_calls:
+        for call, caller, callee in visitor.all_calls:
             if caller != "<module>" or id(call) in module_top_flagged:
                 continue
             callback_refs: set[str] = set()
@@ -14821,6 +14943,9 @@ def scan_script(path: Path, *, root: Path) -> list[DeleteFinding]:
                 isinstance(func, ast.Attribute) and isinstance(func.value, ast.Name)
             ):
                 callback_refs |= _resolve_cb_ref(func)
+            callee_name = callee.rsplit(".", 1)[-1]
+            for default_expr in function_defaults.get(callee_name, []):
+                callback_refs |= _resolve_cb_ref(default_expr)
             if callback_refs:
                 direct.append((call, None, "?", False, "execute", "<dynamic>", "", ""))
                 module_top_flagged.add(id(call))
