@@ -417,9 +417,60 @@ def test_actual_staging_artifacts_and_summary() -> None:
     assert summary["versions"]["by_kind"]["restatement_cninfo"] == 3
     assert summary["versions"]["by_kind"]["correction_value_unknown"] == 56854
     assert summary["observations"]["pit_certified_rows"] == 0
+    assert summary["observations"]["timing_uncertified_rows"] == 1281
+    assert summary["observations"]["timing_uncertified_stocks"] == 44
     assert summary["known_samples"]["000001_1999_total_assets"]["max_version_count"] == 3
     assert summary["known_samples"]["000001_2000_total_assets"]["max_version_count"] == 2
     assert summary["known_samples"]["000507_1994_total_assets"]["quarantine_flag"] is True
+
+    # task-38 P0 回归：主库对照必须纳入所有年度 12-31 行（report_type NULL/annual/年报），
+    # 不能退回 report_type='annual' 的 25,147 行假缺口口径。
+    snap = summary["main_snapshot"]
+    assert snap["balance_sheet_rows"] == 45030
+    assert snap["balance_sheet_report_type_counts"] == {"annual": 25147, "<NULL>": 19314, "年报": 569}
+    assert snap["income_statement_rows"] == 45060
+    assert snap["income_statement_report_type_counts"] == {"annual": 25157, "<NULL>": 19334, "年报": 569}
+    assert snap["cash_flow_rows"] == 39789
+    assert snap["cash_flow_report_type_counts"] == {"annual": 23423, "<NULL>": 15801, "年报": 565}
+    mc = summary["main_comparison"]
+    assert mc["status_counts"] == {
+        "both_equal": 236520, "close_only": 58553, "main_missing": 3051,
+        "neither": 17281, "open_only_restated": 60411,
+    }
+    assert mc["lookahead_groups"] == 36534
+    assert mc["lookahead_stock_year_count"] == 5090
+    assert mc["quarantine_groups"] == 17281
+    assert mc["quarantine_stock_year_count"] == 9294
+    assert mc["lookahead_stock_year_count_by_statement"] == {
+        "balance_sheet": 4377, "income_statement": 3957, "cash_flow": 1581,
+    }
+    assert mc["quarantine_stock_year_count_by_statement"] == {
+        "balance_sheet": 333, "income_statement": 9229, "cash_flow": 67,
+    }
+    assert mc["main_missing_original_stock_year_count"] == 233
+    assert mc["main_missing_comparative_only_stock_year_count"] == 331
+    assert mc["main_missing_original_field_counts"] == {
+        "balance_sheet.total_assets": 1, "balance_sheet.total_equity": 1,
+        "balance_sheet.total_equity_parent": 87, "balance_sheet.total_liabilities": 1,
+        "income_statement.income_tax": 233, "income_statement.total_operating_revenue": 155,
+    }
+    assert mc["main_row_absence"]["balance_sheet"]["absent_from_main"] == 0
+    assert mc["main_row_absence"]["balance_sheet"]["matched"] == 29702
+    assert mc["main_row_absence"]["income_statement"]["absent_from_main"] == 0
+    assert mc["main_row_absence"]["cash_flow"]["absent_from_main"] == 0
+    assert mc["field_status_counts"]["balance_sheet.total_assets"] == {
+        "both_equal": 20269, "close_only": 5504, "main_missing": 209,
+        "neither": 174, "open_only_restated": 5535,
+    }
+    assert mc["open_only_restated_without_main_declare_groups"] == 17401
+    assert mc["main_declare_missing_groups"] == 20805
+    assert mc["main_declare_before_original_groups"] == 372
+    # 旧错误数字：main_missing 8,982只年/主库缺6,888/前视3,555只年 不得再出现
+    assert mc["main_missing_stock_year_count"] == 564
+    flags = pd.read_csv(ARTIFACTS / "csmar_long_main_flags.csv", dtype={"stock_code": str})
+    assert len(flags) == 12628
+    assert int(flags["lookahead"].sum()) == 5090
+    assert int(flags["quarantine"].sum()) == 9294
 
     # 直接从 parquet 复核 000001 1999 三层与 000507 quarantine
     key = comparison.loc[
