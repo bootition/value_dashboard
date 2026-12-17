@@ -48,6 +48,24 @@ no walk-forward. Across all 20 cohorts the exploratory density lift is ~0.99
 (no edge), so the shorter 2016–2024 lift ~1.37 does not generalise; neither
 set is alpha or OOS evidence.
 
+`exploratory_quality_compounder_stock_walkforward_2022_2024.json` is a
+**historical walk-forward variant** (2016–2024, holding 200 trading days so
+2022–2024 are clean OOS cohorts with no straddling/unassigned cohorts):
+train 2016-01-01..2021-12-31, test_start 2022-05-05, test_end 2025-12-31.
+It pins the committed freeze file
+`app/core/backtest/frozen/exploratory_quality_compounder_stock_v1.json`
+(commit `b296b65...`; file holds the `uncommitted` placeholder and the run
+definition pins the commit hash; `source_commit_verified=True`). The freeze
+document is a **historical backfill**, not a prospective pre-registration:
+its thresholds are unchanged original-material values, but it was created
+after the historical window had been examined. Results: 2016–2021 in-sample
+6 PARTIAL, 2022–2024 OOS 2 cohort-level CERTIFIED +1 PARTIAL, overall
+`PARTIAL`, `oos_claimable=false` because not all cohorts are certified and
+in-sample has U/unprovable gates. OOS aggregate shows A density 41.88% vs
+B 50.56%, median A −6.00% vs B +9.97%, lift ~0.83, A better in only 1/3
+cohorts: **no out-of-sample edge (indeed reversed)**; cohort data-gate
+CERTIFIED is not strategy/OOS certification.
+
 Certified/long-term claims require: all history/status/terminal coverage gates,
 total-return benchmark, clean action/return evidence, frozen pre-registration
 evidence with committed `source_commit`, walk-forward/OOS roles, and
