@@ -95,6 +95,7 @@ PRIMARY_TIME_ORDER = (
 )
 PERIOD_RE = re.compile(r"^\d{4}$|^\d{4}-\d{2}$")
 CURL_MAX_TIME = 1200
+API_RETRIES = 8
 CALL_LOCK = threading.Lock()
 
 
@@ -206,15 +207,34 @@ def iso(value: Any) -> str | None:
     return str(value)
 
 
-def call_data_urls(helper: Any, keys: list[str]) -> dict[str, str]:
-    with CALL_LOCK:
-        result = helper.call_tool("data_urls", {"keys": keys}, timeout=180)
-    data = helper.result_json(result)
-    urls = data.get("urls", {})
-    missing = [k for k in keys if k not in urls]
-    if missing:
-        raise RuntimeError(f"data_urls returned no link for {missing[:5]}")
-    return {k: urls[k] for k in keys}
+def call_data_urls(helper: Any, keys: list[str], log: RunLog | None = None) -> dict[str, str]:
+    """Ask the MCP for signed links, retrying transient TLS/API blips.
+
+    The token refresh inside ``alpha_mcp`` goes through the same flaky link, so a
+    single SSL EOF must not abort a multi-GB run; each attempt re-enters the
+    helper (which refreshes again when needed).
+    """
+    last_exc: Exception | None = None
+    for attempt in range(1, API_RETRIES + 1):
+        try:
+            with CALL_LOCK:
+                result = helper.call_tool("data_urls", {"keys": keys}, timeout=180)
+            data = helper.result_json(result)
+            urls = data.get("urls", {})
+            missing = [k for k in keys if k not in urls]
+            if missing:
+                raise RuntimeError(f"data_urls returned no link for {missing[:5]}")
+            return {k: urls[k] for k in keys}
+        except Exception as exc:
+            last_exc = exc
+            detail = f"{type(exc).__name__}: {str(exc)[:140]}"
+            if log is not None:
+                log(f"API retry {attempt}/{API_RETRIES} data_urls({len(keys)} keys): {detail}")
+            if attempt < API_RETRIES:
+                time.sleep(min(1.5 * attempt, 8.0))
+    raise RuntimeError(
+        f"data_urls failed after {API_RETRIES} attempts: {type(last_exc).__name__}: {str(last_exc)[:200]}"
+    )
 
 
 class Downloader:
@@ -255,7 +275,7 @@ class Downloader:
         return None
 
     def refresh_url(self, key: str) -> str:
-        return call_data_urls(self.helper, [key])[key]
+        return call_data_urls(self.helper, [key], self.log)[key]
 
     def probe_total(self, url: str) -> int | None:
         """Read the total object size from a 1-byte Range response."""
@@ -276,20 +296,26 @@ class Downloader:
     def download_one(self, key: str, url: str) -> dict[str, Any]:
         target = self.files_dir / key
         target.parent.mkdir(parents=True, exist_ok=True)
+        tmp = target.with_name(target.name + ".part")
         expected = self.expected_size(key)
         if expected is None:
             expected = self.probe_total(url)
         if target.exists() and not self.force:
             size = target.stat().st_size
-            size_ok = expected is None or size == expected
-            if size_ok and parquet_ok(target):
+            # A live current-period object can grow after probe-sizes.json was
+            # taken; the parquet footer, not the stale probe, is authoritative.
+            if parquet_ok(target):
+                if expected is not None and size != expected:
+                    self.log(
+                        f"PRESENT {key}: actual {size} bytes != probe {expected}; "
+                        "accepted (parquet footer ok)"
+                    )
+                if tmp.exists():
+                    tmp.unlink()
                 return {"key": key, "status": "present", "bytes": size, "attempts": 0}
             self.log(f"INVALID existing {key} ({size} bytes, expected {expected}); re-downloading")
             target.unlink()
-        tmp = target.with_name(target.name + ".part")
         if self.force and tmp.exists():
-            tmp.unlink()
-        if tmp.exists() and expected is not None and tmp.stat().st_size > expected:
             tmp.unlink()
 
         attempts = 0
@@ -298,11 +324,8 @@ class Downloader:
         while attempts < self.retries:
             attempts += 1
             size = tmp.stat().st_size if tmp.exists() else 0
-            if expected is not None and size == expected and parquet_ok(tmp):
+            if size > 0 and parquet_ok(tmp):
                 break
-            if expected is not None and size > expected:
-                tmp.unlink(missing_ok=True)
-                size = 0
             cmd = [
                 self.curl, "-sS", "-o", str(tmp),
                 "--connect-timeout", "20", "--max-time", str(CURL_MAX_TIME),
@@ -329,13 +352,16 @@ class Downloader:
             http = int(first) if first.isdigit() else 0
             if http in (401, 403, 410):
                 last_error = f"HTTP {http} (link expired?)"
-                current_url = self.refresh_url(key)
-                self.log(f"RENEW {key}: {last_error}; fetched fresh link")
+                try:
+                    current_url = self.refresh_url(key)
+                    self.log(f"RENEW {key}: {last_error}; fetched fresh link")
+                except Exception as exc:
+                    last_error = f"{last_error}; refresh failed {type(exc).__name__}: {str(exc)[:100]}"
+                    time.sleep(min(1.5 * attempts, 6.0))
                 continue
             if http == 416:
                 last_error = "HTTP 416 Range Not Satisfiable"
-                size = tmp.stat().st_size if tmp.exists() else 0
-                if expected is not None and size >= expected and parquet_ok(tmp):
+                if tmp.exists() and parquet_ok(tmp):
                     break
                 tmp.unlink(missing_ok=True)
                 continue
@@ -345,15 +371,9 @@ class Downloader:
                 time.sleep(min(0.4 + attempts * 0.2, 2.5))
                 continue
             size = tmp.stat().st_size if tmp.exists() else 0
-            oversized = expected is not None and size > expected
-            if proc.returncode != 0 or oversized:
+            if proc.returncode != 0:
                 last_error = f"curl exit {proc.returncode} after {size} bytes: {stderr}"
-                if oversized:
-                    tmp.unlink(missing_ok=True)
                 time.sleep(min(0.4 + attempts * 0.2, 2.5))
-                continue
-            if expected is not None and size < expected:
-                last_error = f"short {size}/{expected} (curl exit 0)"
                 continue
             if parquet_ok(tmp):
                 break
@@ -363,8 +383,12 @@ class Downloader:
 
         if tmp.exists():
             size = tmp.stat().st_size
-            size_ok = (expected is None or size == expected) and parquet_ok(tmp)
-            if size_ok:
+            if parquet_ok(tmp):
+                if expected is not None and size != expected:
+                    self.log(
+                        f"SIZE-CHANGED {key}: probe {expected} -> actual {size} bytes; "
+                        "accepted (parquet footer ok)"
+                    )
                 tmp.replace(target)
                 return {"key": key, "status": "downloaded", "bytes": size, "attempts": attempts}
             return {
@@ -421,7 +445,19 @@ class Downloader:
             for start in range(0, len(rank_keys), size):
                 batch = rank_keys[start : start + size]
                 self.log(f"BATCH rank={rank} {len(batch)} keys: {batch[0]} .. {batch[-1]}")
-                urls = call_data_urls(self.helper, batch)
+                try:
+                    urls = call_data_urls(self.helper, batch, self.log)
+                except Exception as exc:
+                    self.log(f"BATCH URL FAIL {len(batch)} keys: {type(exc).__name__}: {str(exc)[:140]}")
+                    for key in batch:
+                        failures[key] = {
+                            "key": key,
+                            "status": "failed",
+                            "bytes": 0,
+                            "attempts": 0,
+                            "error": f"data_urls failed: {type(exc).__name__}: {str(exc)[:140]}",
+                        }
+                    continue
                 results = self.run_batch(batch, urls)
                 for item in results:
                     if item["status"] in ("downloaded", "present"):
@@ -432,7 +468,12 @@ class Downloader:
                 pending = [k for k in rank_keys if k in failures]
                 if pending:
                     self.log(f"RETRY rank={rank}: {len(pending)} failed keys")
-                    results = self.run_batch(pending, call_data_urls(self.helper, pending))
+                    try:
+                        urls = call_data_urls(self.helper, pending, self.log)
+                    except Exception as exc:
+                        self.log(f"RETRY URL FAIL {len(pending)} keys: {str(exc)[:140]}")
+                        continue
+                    results = self.run_batch(pending, urls)
                     for item in results:
                         if item["status"] in ("downloaded", "present"):
                             done.append(item["key"])
@@ -683,11 +724,11 @@ def build_manifest(
 
 def fmt_bytes(value: int) -> str:
     if value >= 1 << 30:
-        return f"{value / (1 << 30):.2f} GB"
+        return f"{value / (1 << 30):.2f} GiB"
     if value >= 1 << 20:
-        return f"{value / (1 << 20):.2f} MB"
+        return f"{value / (1 << 20):.2f} MiB"
     if value >= 1 << 10:
-        return f"{value / (1 << 10):.2f} KB"
+        return f"{value / (1 << 10):.2f} KiB"
     return f"{value} B"
 
 
