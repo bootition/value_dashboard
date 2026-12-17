@@ -64,6 +64,10 @@ from typing import Any
 from app.core.financial_period import cn_today
 from app.core.job_status import aggregate_job_status
 from app.core.update_parts import calendar
+from app.core.update_parts.announcement import (
+    RESTATEMENT_MAX_VERIFY_ATTEMPTS,
+    is_restatement_announcement,
+)
 from app.core.update_parts.retry_tasks import (
     SUCCESS_WITH_RETRIES,
     retryable_failure_codes,
@@ -431,8 +435,26 @@ def run_incremental_update_flow(
     # 分红/除权公告命中"权益分派实施"等的股票：dividends/xdxr 的真输入变了，
     # 必须并入指标重算集合（见下方 plan_indicator_scope 的 dividend_event）。
     market_action_codes: list[str] = []
+    # 更正/修订/补充公告：同报告期重取 + 逐值 diff，不能沿用"只写更新期"过滤。
+    restatement_codes = sorted(
+        code for code in announcement_codes
+        if any(
+            is_restatement_announcement(item)
+            for item in announcement_check.get("affected_announcements", {}).get(code, [])
+        )
+    )
+    restatement_attempts: dict[str, int] = {}
+    for item in pending_items:
+        code = str(item["stock_code"])
+        if item.get("restatement"):
+            restatement_attempts[code] = max(
+                restatement_attempts.get(code, 0), int(item.get("attempts") or 0),
+            )
     if announcement_codes:
-        financials = owner._refresh_financials(announcement_codes, detail_cb=detail_cb)
+        financials = owner._refresh_financials(
+            announcement_codes, detail_cb=detail_cb,
+            restatement_codes=restatement_codes,
+        )
         report_step("financials", financials)
         # 只有同一批公告里出现“权益分派实施”等分红除权公告时，才刷新
         # dividends/xdxr。中报季每天上千份财报公告，逐股重拉分红域会
@@ -454,14 +476,66 @@ def run_incremental_update_flow(
         # 只有真正写入新报告期的股票才登记公告；
         # 数据源延迟（pending）或刷新失败（failed）保持公告 pending 并记录重试
         refreshed_codes = set(financials["succeeded_codes"])
+        restatement_states = financials.get("restatement_results") or {}
+        failed_now = set(financials.get("failed_codes") or [])
+        pending_now = set(financials.get("pending_codes") or [])
         for code, announcements in announcement_check["affected_announcements"].items():
             if code in refreshed_codes:
                 owner._mark_announcements_seen(code, announcements)
                 owner._resolve_announcement_retries(code)
+            elif code in restatement_codes:
+                # 更正公告：只有实际写入变化行才算成功（已在 refreshed_codes）；
+                # 源仍给旧值/同值时保持 pending，并累计核验轮次；到点转有限终态
+                # （不标 seen、不再自动重试、公告发现阶段也用终态 ID 去重）。
+                attempts = restatement_attempts.get(code, 0)
+                state = restatement_states.get(code) or (
+                    "failed" if code in failed_now else "no_diff"
+                )
+                payload: dict[str, Any] = {
+                    "announcement_ids": [item["announcement_id"] for item in announcements],
+                    "restatement": True,
+                    "attempts": attempts,
+                }
+                if state == "no_diff":
+                    payload["attempts"] = attempts + 1
+                    if payload["attempts"] >= RESTATEMENT_MAX_VERIFY_ATTEMPTS:
+                        payload["restatement_terminal"] = True
+                        reason = (
+                            "restatement not confirmed in source after "
+                            f"{payload['attempts']} checks; closed without marking seen"
+                        )
+                        logger.warning(
+                            "[增量] 更正公告核验终态 %s: %s（不标 seen、不再重试）",
+                            code, payload["announcement_ids"],
+                        )
+                    else:
+                        reason = (
+                            "restatement not yet reflected in source; "
+                            "announcement remains pending"
+                        )
+                else:
+                    reason = (
+                        "financial data source not yet ready; announcement remains pending"
+                        if code in pending_now
+                        else "financial refresh failed; announcement remains pending"
+                    )
+                owner._resolve_announcement_retries(code)
+                owner._record_failure(
+                    code, "announcements", "cninfo", reason,
+                    extra_json=json.dumps(payload, ensure_ascii=False),
+                )
+                if payload.get("restatement_terminal"):
+                    # 终态行不再是待办：retry_count 提到 max_retries，使它不会
+                    # 被 check_retry_tasks 当成 retry task（retry-only 判据）。
+                    owner.sqlite.execute(
+                        "UPDATE retry_list SET retry_count = max_retries "
+                        "WHERE stock_code = ? AND data_type = 'announcements'",
+                        [code],
+                    )
             else:
                 reason = (
                     "financial data source not yet ready; announcement remains pending"
-                    if code in set(financials.get("pending_codes", []))
+                    if code in pending_now
                     else "financial refresh failed; announcement remains pending"
                 )
                 owner._record_failure(
@@ -598,6 +672,9 @@ def run_incremental_update_flow(
     refreshed_financial_codes = list(
         financials.get("succeeded_codes", []) if financials else []
     )
+    for code in (financials.get("changed_codes", []) if financials else []):
+        if code not in refreshed_financial_codes:
+            refreshed_financial_codes.append(code)
     scope_plan = plan_indicator_scope(
         owner,
         sources={

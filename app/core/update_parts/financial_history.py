@@ -30,7 +30,9 @@ UPDATE_PY_MAX_LINES`，只许降）。本模块按该测试自己给出的方向
 
 from __future__ import annotations
 
+import json
 import logging
+import math
 from typing import Any
 
 logger = logging.getLogger(__name__)
@@ -111,6 +113,147 @@ def rows_to_write(
             if not latest_local or str(row.get("report_date") or "") > latest_local
         ]
     return list(rows)
+
+
+# ─── 定期报告更正/重述（restatement）──────────────────────────────────────
+#
+# 2026-12 现场（002714.SZ 2026Q3 interest_expense）：更正公告已发现、Sina 也
+# 重新抓回 1 行，但 `rows_to_write` 只放行 report_date > latest_local 的行，
+# 同报告期的更正值被整行丢弃；随后 `_refresh_financials` 又把"skipped 但本地
+# 已有最新期"判成功，公告被永久标 seen。restatement 模式解决两件事：
+#   1. 取全量历史（num=1000）并绕过日期水位过滤（含往年旧期更正）；
+#   2. 与本地逐值比较，只落"确实变了"的行/列（源仍给旧值或同值就不落）。
+
+#: restatement 瘦身行里保存完整源行的键。`_upsert_financial_row` 会忽略未知
+#: 键；持久化 helper 在 upsert 后用它回填 `raw_data`，避免只用变化列覆盖原始材料。
+RESTATEMENT_RAW_KEY = "_restatement_raw"
+#: 不参与差异比较的簿记列。
+_RESTATEMENT_BOOKKEEPING = frozenset({"stock_code", "report_date", "report_type", "raw_data"})
+
+
+def _values_differ(current: Any, incoming: Any) -> bool:
+    """incoming 为空 = 源未提供该列（COALESCE 保旧值），不算变化。"""
+    if incoming is None:
+        return False
+    if current is None:
+        return True
+    if isinstance(current, bool) or isinstance(incoming, bool):
+        return current != incoming
+    if isinstance(current, (int, float)) and isinstance(incoming, (int, float)):
+        try:
+            return not math.isclose(
+                float(current), float(incoming), rel_tol=1e-9, abs_tol=1e-6,
+            )
+        except (TypeError, ValueError, OverflowError):
+            return current != incoming
+    return current != incoming
+
+
+def local_rows_by_date(
+    owner: Any, stock_code: str, data_type: str,
+) -> dict[str, dict[str, Any]]:
+    """本地三表该股现行值（按 report_date 索引），供 restatement 逐值比较。"""
+    if data_type not in FINANCIAL_TABLES:
+        return {}
+    rows = owner.duck.read_query(
+        f"SELECT * FROM {data_type} WHERE stock_code = ?", [stock_code],
+    )
+    return {
+        str(row.get("report_date") or "")[:10]: dict(row)
+        for row in (rows or [])
+        if row.get("report_date")
+    }
+
+
+def restatement_rows_to_write(
+    rows: list[dict[str, Any]],
+    local_rows: dict[str, dict[str, Any]],
+    *,
+    stock_code: str,
+) -> tuple[list[dict[str, Any]], dict[str, list[str]]]:
+    """只挑出与本地现行值确有差异的行/列；返回 (瘦身行, 各期变化列)。
+
+    * 本地已有该报告期：只保留非空且与本地不同的列；全同 → 整行不返回。
+    * 本地没有该报告期：按整行新增（源多给的旧期也照常补）。
+    * 变化行带 ``RESTATEMENT_RAW_KEY``（完整源行），并在 ``report_date`` 上用
+      源值，便于 upsert 与回填 ``raw_data``。
+    """
+    changed_rows: list[dict[str, Any]] = []
+    changed_fields: dict[str, list[str]] = {}
+    for row in rows:
+        report_date = str(row.get("report_date") or "")[:10]
+        if not report_date:
+            continue
+        local = local_rows.get(report_date)
+        if local is None:
+            changed_rows.append(dict(row))
+            changed_fields[report_date] = sorted(
+                str(key) for key in row
+                if key not in _RESTATEMENT_BOOKKEEPING and key != RESTATEMENT_RAW_KEY
+            )
+            continue
+        changed: dict[str, Any] = {}
+        for key, value in row.items():
+            if key in _RESTATEMENT_BOOKKEEPING or key == RESTATEMENT_RAW_KEY:
+                continue
+            if key not in local:
+                continue  # 非主表列（如适配器内部字段）不参与比较
+            if _values_differ(local.get(key), value):
+                changed[str(key)] = value
+        if not changed:
+            continue
+        slim: dict[str, Any] = {
+            "stock_code": str(row.get("stock_code") or stock_code),
+            "report_date": row.get("report_date"),
+            **changed,
+            RESTATEMENT_RAW_KEY: dict(row),
+        }
+        changed_rows.append(slim)
+        changed_fields[report_date] = sorted(changed)
+    return changed_rows, changed_fields
+
+
+def restatement_outcome_state(outcomes: list[dict[str, Any]]) -> str:
+    """单只股票 restatement 的结算态：changed / no_diff / failed。
+
+    只有三表全部成功且至少一张表实际写入变化行，才是 ``changed``。
+    """
+    if any(outcome.get("status") != "success" for outcome in outcomes):
+        return "failed"
+    if any(not outcome.get("skipped") for outcome in outcomes):
+        return "changed"
+    return "no_diff"
+
+
+def persist_fetched_rows(
+    initializer: Any,
+    conn: Any,
+    stock_code: str,
+    fetched: dict[str, tuple[Any, list[dict[str, Any]]]],
+) -> None:
+    """把本批 fetched 行与 fetch_batch/source_audit 血缘写进调用方事务。
+
+    与 ``update.py::_persist_fetched_trio_in_connection`` 原实现等价；restatement
+    瘦身行带 ``RESTATEMENT_RAW_KEY`` 时，upsert 后用完整源行回填 ``raw_data``。
+    """
+    for data_type, (_, rows) in fetched.items():
+        for row in rows:
+            initializer._upsert_financial_row(conn, data_type, stock_code, row)
+            raw_payload = row.get(RESTATEMENT_RAW_KEY)
+            if raw_payload is not None and data_type in FINANCIAL_TABLES:
+                conn.execute(
+                    f"UPDATE {data_type} SET raw_data = ? "
+                    f"WHERE stock_code = ? AND report_date = ?",
+                    [json.dumps(raw_payload, ensure_ascii=False, default=str),
+                     stock_code, row.get("report_date")],
+                )
+    for data_type, (result, rows) in fetched.items():
+        batch_id = initializer._record_batch_in_connection(
+            conn, result, data_type, len(rows),
+        )
+        initializer._record_field_audit_in_connection(
+            conn, result, rows, stock_code, "report_date", batch_id,
+        )
 
 
 def thin_codes(owner: Any) -> list[str]:

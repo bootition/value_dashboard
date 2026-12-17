@@ -22,6 +22,7 @@
 
 from __future__ import annotations
 
+import json
 from typing import Any
 
 # ─── 公告分类（PRD §7.7）───────────────────────────────────────────
@@ -42,6 +43,10 @@ ANNOUNCEMENT_CHECK_CURSOR_KEY = "announcement_check_cursor"
 ANNOUNCEMENT_DIVIDEND_KEYWORDS: tuple[str, ...] = (
     "权益分派", "分红", "除权除息", "利润分配",
 )
+# 定期报告的更正/修订/补充：必须走 restatement 刷新（同报告期也要重取并比对）。
+ANNOUNCEMENT_RESTATEMENT_KEYWORDS: tuple[str, ...] = ("更正", "修订", "补充")
+#: 源仍返回旧值/同值时，最多核验几轮；到点转"有限核验终态"，不再重试也不标 seen。
+RESTATEMENT_MAX_VERIFY_ATTEMPTS = 5
 
 
 def classify_announcement(title: str | None) -> str:
@@ -53,6 +58,89 @@ def classify_announcement(title: str | None) -> str:
     if any(kw in title for kw in ANNOUNCEMENT_DIVIDEND_KEYWORDS):
         return "dividend"
     return "other"
+
+
+def is_restatement_announcement(item: dict[str, Any] | None) -> bool:
+    """是否"已披露定期报告的更正/修订/补充"公告。
+
+    判据 = 财务类定期报告 + 标题含更正/修订/补充；pending 重试项没有原标题时
+    用 retry_list.extra_json 里持久化的 ``restatement`` 标记兜底。
+    """
+    if not isinstance(item, dict):
+        return False
+    if item.get("restatement") is True or item.get("_restatement") is True:
+        return True
+    title = str(item.get("title") or "")
+    if not any(keyword in title for keyword in ANNOUNCEMENT_RESTATEMENT_KEYWORDS):
+        return False
+    if classify_announcement(title) == "financial":
+        return True
+    return str(item.get("_announcement_category") or "") in ANNOUNCEMENT_FINANCIAL_CATEGORIES
+
+
+def pending_announcement_items(sqlite: Any) -> list[dict[str, Any]]:
+    """从 retry_list 构造"财务公告待刷新"标记（实现原在 update.py）。
+
+    终态（``restatement_terminal``）行不再返回：核验已关闭，不得再自动重试。
+    返回项带 ``restatement`` / ``attempts``，供 flow 恢复通知类型与核验轮次。
+    """
+    try:
+        rows = sqlite.query(
+            "SELECT stock_code, extra_json FROM retry_list "
+            "WHERE data_type = 'announcements'"
+        )
+    except Exception:
+        return []
+    items: list[dict[str, Any]] = []
+    for row in rows or []:
+        code = str(row.get("stock_code") or "").strip()
+        if not code:
+            continue
+        try:
+            payload = json.loads(row.get("extra_json") or "{}")
+        except (json.JSONDecodeError, TypeError):
+            payload = {}
+        if not isinstance(payload, dict):
+            payload = {}
+        if payload.get("restatement_terminal"):
+            continue
+        ids = [str(item) for item in (payload.get("announcement_ids") or [])]
+        if not ids:
+            ids = [f"pending-{code}"]
+        try:
+            attempts = int(payload.get("attempts") or 0)
+        except (TypeError, ValueError):
+            attempts = 0
+        for announcement_id in ids:
+            items.append({
+                "stock_code": code,
+                "announcement_id": announcement_id,
+                "title": "pending financial announcement",
+                "announcement_time": "",
+                "restatement": bool(payload.get("restatement")),
+                "attempts": attempts,
+            })
+    return items
+
+
+def terminal_announcement_ids(sqlite: Any) -> set[str]:
+    """已转"有限核验终态"的更正公告 ID：公告发现阶段要用它们排除重新入队。"""
+    try:
+        rows = sqlite.query(
+            "SELECT extra_json FROM retry_list WHERE data_type = 'announcements'"
+        )
+    except Exception:
+        return set()
+    terminal: set[str] = set()
+    for row in rows or []:
+        try:
+            payload = json.loads(row.get("extra_json") or "{}")
+        except (json.JSONDecodeError, TypeError):
+            continue
+        if not isinstance(payload, dict) or not payload.get("restatement_terminal"):
+            continue
+        terminal.update(str(item) for item in (payload.get("announcement_ids") or []))
+    return terminal
 
 
 def announcement_step_result(check: dict[str, Any] | None) -> dict[str, Any]:

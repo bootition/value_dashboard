@@ -2853,6 +2853,8 @@ class IncrementalUpdater:
                         [item["announcement_id"]],
                     )
                 )
+        # 已转"有限核验终态"的更正公告视为已处理：不得每轮重新发现再重试。
+        existing_ids.update(announcement.terminal_announcement_ids(self.sqlite))
 
         affected: set[str] = set()
         affected_announcements: dict[str, list[dict[str, Any]]] = {}
@@ -2925,33 +2927,7 @@ class IncrementalUpdater:
 
     def _pending_announcement_items(self) -> list[dict[str, Any]]:
         """Return durable pending financial-announcement markers from retry_list."""
-        try:
-            rows = self.sqlite.query(
-                "SELECT stock_code, extra_json FROM retry_list "
-                "WHERE data_type = 'announcements'"
-            )
-        except Exception:
-            return []
-        items: list[dict[str, Any]] = []
-        for row in rows:
-            code = str(row.get("stock_code") or "").strip()
-            if not code:
-                continue
-            ids: list[str] = []
-            try:
-                ids = json.loads(row.get("extra_json") or "{}").get("announcement_ids", [])
-            except (json.JSONDecodeError, TypeError):
-                ids = []
-            if not ids:
-                ids = [f"pending-{code}"]
-            for announcement_id in ids:
-                items.append({
-                    "stock_code": code,
-                    "announcement_id": str(announcement_id),
-                    "title": "pending financial announcement",
-                    "announcement_time": "",
-                })
-        return items
+        return announcement.pending_announcement_items(self.sqlite)
 
     def _resolve_announcement_retries(self, stock_code: str) -> None:
         """Remove announcement pending markers once the stock's refresh succeeded."""
@@ -2979,9 +2955,13 @@ class IncrementalUpdater:
             logger.warning("清理公告源故障 retry 失败: %s", error)
 
     def _fetch_financial_trio(
-        self, stock_code: str,
+        self, stock_code: str, *, restatement: bool = False,
     ) -> tuple[list[dict[str, Any]], dict[str, tuple[Any, list[dict[str, Any]]]]]:
-        """Fetch latest rows for one stock's three statements without writing."""
+        """Fetch latest rows for one stock's three statements without writing.
+
+        ``restatement=True``（更正/修订/补充公告）：向源要全量历史（含往年
+        旧期更正），并与本地逐值 diff，只返回确有变化的行/列。
+        """
         data_types = ("balance_sheet", "income_statement", "cash_flow")
         fetched: dict[str, tuple[Any, list[dict[str, Any]]]] = {}
         outcomes: list[dict[str, Any]] = []
@@ -3000,10 +2980,11 @@ class IncrementalUpdater:
                 # 让 sina 把新股历史截断成 1 期），历史残缺时也不许按最新期过滤。
                 # 判据与原因见 `update_parts/financial_history.py` 的模块 docstring。
                 periods = self._count_financial_periods(stock_code, data_type)
+                num = "1000" if restatement else financial_history.fetch_num(periods)
                 result = self.adapter_mgr.fetch(FetchRequest(
                     data_type=data_type,
                     stock_codes=[stock_code],
-                    extra_params={"num": financial_history.fetch_num(periods)},
+                    extra_params={"num": num},
                 ))
                 if result.metadata.error or not result.data:
                     outcomes.append({
@@ -3011,21 +2992,35 @@ class IncrementalUpdater:
                         "error": result.metadata.error or "empty result",
                     })
                     continue
-                new_rows = financial_history.rows_to_write(periods, result.data, latest_local)
+                changed_fields: dict[str, list[str]] = {}
+                if restatement:
+                    new_rows, changed_fields = financial_history.restatement_rows_to_write(
+                        result.data,
+                        financial_history.local_rows_by_date(self, stock_code, data_type),
+                        stock_code=stock_code,
+                    )
+                else:
+                    new_rows = financial_history.rows_to_write(periods, result.data, latest_local)
                 if not new_rows:
-                    outcomes.append({
+                    outcome: dict[str, Any] = {
                         "status": "success", "data_type": data_type,
                         "skipped": True, "latest_local": latest_local,
-                    })
+                    }
+                    if restatement:
+                        outcome["restatement"] = True
+                    outcomes.append(outcome)
                     continue
                 fetched[data_type] = (result, new_rows)
-                outcomes.append({
+                outcome = {
                     "status": "success", "data_type": data_type, "skipped": False,
                     "latest_fetched": str(max(
                         (str(row.get("report_date") or "") for row in new_rows),
                         default=latest_local or "",
                     )),
-                })
+                }
+                if restatement:
+                    outcome.update({"restatement": True, "changed_fields": changed_fields})
+                outcomes.append(outcome)
             except Exception as error:
                 outcomes.append({
                     "status": "failed", "data_type": data_type, "error": str(error),
@@ -3040,16 +3035,7 @@ class IncrementalUpdater:
         fetched: dict[str, tuple[Any, list[dict[str, Any]]]],
     ) -> None:
         """Write fetched financial rows + lineage for one stock into conn."""
-        for data_type, (_, new_rows) in fetched.items():
-            for row in new_rows:
-                initializer._upsert_financial_row(conn, data_type, stock_code, row)
-        for data_type, (result, new_rows) in fetched.items():
-            batch_id = initializer._record_batch_in_connection(
-                conn, result, data_type, len(new_rows),
-            )
-            initializer._record_field_audit_in_connection(
-                conn, result, new_rows, stock_code, "report_date", batch_id,
-            )
+        financial_history.persist_fetched_rows(initializer, conn, stock_code, fetched)
 
     def _persist_financial_trio(
         self, stock_code: str, outcomes: list[dict[str, Any]],
@@ -3636,6 +3622,7 @@ class IncrementalUpdater:
         stock_codes: list[str],
         *,
         detail_cb: Callable[[str, dict[str, Any]], None] | None = None,
+        restatement_codes: set[str] | None = None,
     ) -> dict[str, Any]:
         """Refresh core statements for stocks with newly registered filings.
 
@@ -3646,13 +3633,27 @@ class IncrementalUpdater:
         succeeded_codes: list[str] = []
         pending_codes: list[str] = []
         failed: list[str] = []
+        changed_codes: list[str] = []
+        restatement_results: dict[str, str] = {}
+        restatement_set = set(restatement_codes or ())
         completed = 0
         batch_size = max(1, getattr(self, "financial_refresh_batch_size", 20))
         batch_items: list[tuple[str, list[dict[str, Any]], dict[str, tuple[Any, list[dict[str, Any]]]]]] = []
 
         def refresh_one(code: str) -> tuple[str, list[dict[str, Any]], dict[str, tuple[Any, list[dict[str, Any]]]]]:
             try:
-                outcomes, fetched = self._fetch_financial_trio(code)
+                if code in restatement_set:
+                    outcomes, fetched = self._fetch_financial_trio(code, restatement=True)
+                    if fetched and any(o["status"] != "success" for o in outcomes):
+                        # 更正三表全有或全无：部分失败时本轮一行不落，避免
+                        # 只修一半后下一轮因"无新差异"被当成核验通过。
+                        fetched = {}
+                        for outcome in outcomes:
+                            if outcome["status"] == "success":
+                                outcome["skipped"] = True
+                                outcome["discarded_partial"] = True
+                else:
+                    outcomes, fetched = self._fetch_financial_trio(code)
             except Exception as error:
                 outcomes = [
                     {"status": "failed", "error": str(error), "data_type": data_type}
@@ -3672,7 +3673,18 @@ class IncrementalUpdater:
         def finish_one(code: str, outcomes: list[dict[str, Any]]) -> None:
             nonlocal succeeded, completed
             completed += 1
-            if all(outcome["status"] == "success" for outcome in outcomes):
+            if code in restatement_set:
+                state = financial_history.restatement_outcome_state(outcomes)
+                restatement_results[code] = state
+                if state == "changed":
+                    succeeded += 1
+                    succeeded_codes.append(code)
+                    changed_codes.append(code)
+                elif state == "failed":
+                    failed.append(code)
+                else:
+                    pending_codes.append(code)
+            elif all(outcome["status"] == "success" for outcome in outcomes):
                 local_dates = [_latest_period(outcome) for outcome in outcomes]
                 # 三张报表都达到当前应发布报告期 → 公告目的已达成，标记成功
                 # 入册。任何一张表仍停留在旧报告期（源侧延迟/部分成功）都
@@ -3681,6 +3693,8 @@ class IncrementalUpdater:
                 if local_dates and all(d >= expected_period for d in local_dates):
                     succeeded += 1
                     succeeded_codes.append(code)
+                    if any(not outcome.get("skipped") for outcome in outcomes):
+                        changed_codes.append(code)
                 else:
                     pending_codes.append(code)
             else:
@@ -3721,6 +3735,7 @@ class IncrementalUpdater:
             "total": len(stock_codes), "success": succeeded, "failed": len(failed),
             "failed_codes": failed[:20], "succeeded_codes": succeeded_codes,
             "pending_codes": pending_codes[:20],
+            "changed_codes": changed_codes, "restatement_results": restatement_results,
         }
 
     _MARKET_ACTION_DATA_TYPES = ("dividends", "xdxr")
