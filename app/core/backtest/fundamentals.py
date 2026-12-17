@@ -75,6 +75,12 @@ METRIC_NAMES: tuple[str, ...] = (    "revenue",
     "net_margin",
 )
 
+# Baostock-original-report derived supplement: only fills a missing metric,
+# never overwrites an Alpha value.  Definitions validated against 30 stocks
+# with complete original Alpha data (alignment-evidence.json): roe/debt exact;
+# ocf/np exact when parent NP > 0; net_margin 29/30 <5% rel diff (max 5.93%).
+SUPPLEMENT_METRIC_KEYS = ("roe", "ocf_to_net_profit", "debt_ratio", "net_margin")
+
 
 def _val(obs: dict[str, Any], *names: str) -> float | None:
     for name in names:
@@ -476,8 +482,55 @@ def build_stock_metrics(
             ym = compute_year_metrics(obs, prev if prev else None)
             ym.year = y
         years[str(y)] = ym
+    # Opt-in derived supplement: only target years with explicit rows in the
+    # loaded staging; fills ONLY metrics still missing after Alpha selection.
+    supplement_used: dict[str, list[str]] = {}
+    for y in range(start_year, target_year + 1):
+        ym = years[str(y)]
+        rows = data.annual_metric_supplement_for(stock_code, y, cutoff)
+        if not rows:
+            continue
+        rec = rows[-1]  # all rows are <= cutoff; latest original publication
+        used: list[str] = []
+        for metric in SUPPLEMENT_METRIC_KEYS:
+            val = rec.get(metric)
+            if ym.metrics.get(metric) is not None:
+                continue  # never overwrite Alpha-derived metric
+            try:
+                num = float(val) if val is not None else None
+            except (TypeError, ValueError):
+                num = None
+            if num is None or not math.isfinite(num):
+                continue
+            ym.metrics[metric] = num
+            ym.null_reasons.pop(metric, None)
+            ym.available = True
+            annual_sources.setdefault(y, {})[metric] = {
+                "source_class": "baostock_original_derived",
+                "observation_kind": "baostock_annual_derived",
+                "first_disclosure_status": "original_baostock_annual",
+                "revision_kind": "derived_from_original_report",
+                "report_date": f"{y:04d}-12-31",
+                "period_end": f"{y:04d}-12-31",
+                "available_at": str(rec.get("available_at") or ""),
+                "pub_date": rec.get("pub_date"),
+                "version_key": f"baostock:{stock_code}:{y}:{metric}",
+                "version_order": 0,
+                "derivation_version": rec.get("derivation_version"),
+                "source": rec.get("source") or "baostock_original_derived_v1",
+                "parent_np_est": rec.get("parent_np_est"),
+                "ocf_est": rec.get("ocf_est"),
+                "revenue_est": rec.get("revenue_est"),
+            }
+            used.append(metric)
+        if used:
+            supplement_used[str(y)] = sorted(used)
+            years[str(y)] = ym
     target = years[str(target_year)]
-    available_years = [y for y in range(start_year, target_year + 1) if annual_obs.get(y)]
+    available_years = [
+        y for y in range(start_year, target_year + 1)
+        if annual_obs.get(y) or str(y) in supplement_used
+    ]
     target_sources = annual_sources.get(target_year, {})
     target_source_counts: dict[str, int] = {}
     for meta in target_sources.values():
@@ -503,6 +556,10 @@ def build_stock_metrics(
             for y in range(start_year, target_year + 1)
         },
         "target_year_source_counts": dict(sorted(target_source_counts.items())),
+        "supplement_metrics_used": supplement_used,
+        "annual_metric_supplement_policy": (
+            "baostock_original_derived_v1" if supplement_used else None
+        ),
     }
 
 

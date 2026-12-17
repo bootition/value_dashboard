@@ -138,6 +138,22 @@ class BacktestData(abc.ABC):
     ) -> ShareObservation | None:
         raise NotImplementedError
 
+    def annual_metric_supplement_for(
+        self,
+        stock_code: str,
+        target_year: int,
+        cutoff: dt.datetime | None,
+    ) -> list[dict[str, Any]]:
+        """Optional derived annual metric supplement available at cutoff.
+
+        Default: none.  Synthetic/Staging implementations return records only
+        when explicitly loaded, so canonical runs are unchanged.
+        """
+        return []
+
+    def annual_metric_supplement_manifest(self) -> dict[str, Any]:
+        return {"present": False, "n_rows": 0}
+
     @abc.abstractmethod
     def benchmark_points(
         self, benchmark_id: str, start: dt.date | None = None, end: dt.date | None = None
@@ -194,6 +210,7 @@ class SyntheticBacktestData(BacktestData):
         industry: Iterable[IndustryObservation] = (),
         shares: Iterable[ShareObservation] = (),
         benchmarks: Mapping[str, Iterable[BenchmarkPoint]] | Iterable[BenchmarkPoint] = (),
+        annual_metric_supplement: Iterable[Mapping[str, Any]] = (),
     ) -> None:
         self._calendar = calendar if isinstance(calendar, TradingCalendar) else TradingCalendar(tuple(calendar))
         self._securities = {s.stock_code: s for s in securities}
@@ -262,6 +279,18 @@ class SyntheticBacktestData(BacktestData):
                 raise DataContractError(f"duplicate benchmark point for {bid}")
             self._benchmarks[bid] = ordered
         self._snapshot_cache: str | None = None
+        # Optional Baostock-original-derived supplement rows.  Absent for
+        # canonical staging; when present they are part of the snapshot hash
+        # and only fill missing target-year metrics (never overwrite Alpha).
+        self._annual_metric_supplement: list[dict[str, Any]] = _sorted_records(
+            (dict(r) for r in annual_metric_supplement),
+            key=lambda r: (
+                str(r.get("stock_code") or ""),
+                int(r.get("target_year") or 0),
+                str(r.get("pub_date") or ""),
+                str(r.get("source") or ""),
+            ),
+        )
         #: 状态可用性（Synthetic 视为全代码已知；StagingData 按逐行 status_known 覆盖）。
         #: ``*_known_codes`` 为 None 表示无需逐股集合（Synthetic 全已知）；StagingData 提供集合。
         self.st_status_available: bool = True
@@ -288,6 +317,46 @@ class SyntheticBacktestData(BacktestData):
         back to a lossy latest-only read.
         """
         return list(self._financial.get((str(stock_code), as_date(report_date)), []))
+
+    def annual_metric_supplement_for(
+        self,
+        stock_code: str,
+        target_year: int,
+        cutoff: dt.datetime | None,
+    ) -> list[dict[str, Any]]:
+        if cutoff is None or not self._annual_metric_supplement:
+            return []
+        cut = as_datetime(cutoff)
+        out: list[dict[str, Any]] = []
+        for rec in self._annual_metric_supplement:
+            if str(rec.get("stock_code")) != str(stock_code):
+                continue
+            try:
+                year = int(rec.get("target_year"))
+            except (TypeError, ValueError):
+                continue
+            if year != int(target_year):
+                continue
+            adv = as_datetime(rec.get("available_at"))
+            if adv is not None and adv <= cut:
+                out.append(dict(rec))
+        return out
+
+    def annual_metric_supplement_manifest(self) -> dict[str, Any]:
+        if not self._annual_metric_supplement:
+            return {"present": False, "n_rows": 0}
+        sources = sorted({str(r.get("source") or "") for r in self._annual_metric_supplement})
+        return {
+            "present": True,
+            "n_rows": len(self._annual_metric_supplement),
+            "sources": sources,
+            "policy": "fill_missing_target_year_metrics_only",
+            "never_overwrites_alpha": True,
+            "derivation_version": sorted({
+                str(r.get("derivation_version") or "") for r in self._annual_metric_supplement
+                if r.get("derivation_version")
+            }),
+        }
 
     @property
     def industry(self) -> list[IndustryObservation]:
@@ -424,7 +493,7 @@ class SyntheticBacktestData(BacktestData):
         return [p for p in rows if (start is None or p.trade_date >= start) and (end is None or p.trade_date <= end)]
 
     def snapshot_payload(self) -> dict[str, Any]:
-        return {
+        payload = {
             "trading_dates": list(self._calendar.dates),
             "securities": [s for s in self.securities()],
             "prices": {code: list(self._prices[code]) for code in sorted(self._prices)},
@@ -445,6 +514,9 @@ class SyntheticBacktestData(BacktestData):
             ],
             "benchmarks": {bid: list(self._benchmarks[bid]) for bid in sorted(self._benchmarks)},
         }
+        if self._annual_metric_supplement:
+            payload["annual_metric_supplement"] = list(self._annual_metric_supplement)
+        return payload
 
     def snapshot_hash(self) -> str:
         if self._snapshot_cache is None:
@@ -473,6 +545,8 @@ class SyntheticBacktestData(BacktestData):
                     _snapshot_stream_map(h, value, lists=False)
 
             # Top-level keys in sorted order (json.dumps(sort_keys=True)).
+            if self._annual_metric_supplement:
+                section("annual_metric_supplement", "list", self._annual_metric_supplement)
             section("benchmarks", "map_list", (
                 (bid, self._benchmarks[bid]) for bid in sorted(self._benchmarks)
             ))
@@ -509,7 +583,7 @@ class SyntheticBacktestData(BacktestData):
         return self._snapshot_cache
 
     def snapshot_manifest(self) -> dict[str, Any]:
-        return {
+        manifest = {
             "snapshot_hash": self.snapshot_hash(),
             "counts": {
                 "trading_dates": len(self._calendar.dates),
@@ -529,3 +603,7 @@ class SyntheticBacktestData(BacktestData):
                 ),
             },
         }
+        if self._annual_metric_supplement:
+            manifest["counts"]["annual_metric_supplement"] = len(self._annual_metric_supplement)
+            manifest["annual_metric_supplement"] = self.annual_metric_supplement_manifest()
+        return manifest

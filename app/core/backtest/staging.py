@@ -54,6 +54,7 @@
 from __future__ import annotations
 
 import datetime as dt
+import hashlib
 from collections import Counter
 from collections.abc import Iterable
 from pathlib import Path
@@ -156,6 +157,7 @@ class StagingData(SyntheticBacktestData):
         industry_path: str | Path | None = None,
         industry_new_scope_path: str | Path | None = None,
         financial_path: str | Path | None = None,
+        annual_supplement_path: str | Path | None = None,
         shares_path: str | Path | None = None,
         benchmark_path: str | Path | None = None,
         benchmark_id: str | None = None,
@@ -229,6 +231,49 @@ class StagingData(SyntheticBacktestData):
         financial_frame = _read(financial_df, financial_path)
         if not financial_frame.empty and code_filter is not None and "stock_code" in financial_frame.columns:
             financial_frame = financial_frame[financial_frame["stock_code"].astype(str).isin(code_filter)]
+        # Optional derived annual-metric supplement (Baostock original-report
+        # ratios).  Only loaded when the staging directory explicitly contains
+        # the file, so canonical staging keeps its snapshot hash unchanged.
+        annual_supplement: list[dict[str, Any]] = []
+        annual_supplement_source: dict[str, Any] = {"present": False, "n_rows": 0}
+        if annual_supplement_path is not None and Path(annual_supplement_path).is_file():
+            supp_path = Path(annual_supplement_path)
+            supp_frame = pd.read_parquet(supp_path)
+            for _, row in supp_frame.iterrows():
+                rec: dict[str, Any] = {}
+                for col in supp_frame.columns:
+                    v = row[col]
+                    try:
+                        if pd.isna(v):
+                            rec[str(col)] = None
+                            continue
+                    except (TypeError, ValueError):
+                        pass
+                    if isinstance(v, (pd.Timestamp, dt.datetime, dt.date)):
+                        rec[str(col)] = v.isoformat()
+                    elif hasattr(v, "item"):
+                        rec[str(col)] = v.item()
+                    else:
+                        rec[str(col)] = v
+                rec["stock_code"] = str(rec.get("stock_code") or "").strip()
+                if not rec["stock_code"]:
+                    continue
+                if code_filter is not None and rec["stock_code"] not in code_filter:
+                    continue
+                annual_supplement.append(rec)
+            annual_supplement_source = {
+                "present": bool(annual_supplement),
+                "file": supp_path.name,
+                "sha256": hashlib.sha256(supp_path.read_bytes()).hexdigest(),
+                "n_rows": len(annual_supplement),
+                "policy": "fill_missing_target_year_metrics_only",
+                "never_overwrites_alpha": True,
+                "sources": sorted({str(r.get("source") or "") for r in annual_supplement}),
+                "derivation": sorted({
+                    str(r.get("derivation_version") or "") for r in annual_supplement
+                    if r.get("derivation_version")
+                }),
+            }
         shares_frame = _read(shares_df, shares_path)
         if not shares_frame.empty:
             if code_filter is not None and "stock_code" in shares_frame.columns:
@@ -718,7 +763,9 @@ class StagingData(SyntheticBacktestData):
             calendar=cal_dates, securities=list(securities.values()), prices=prices,
             corporate_actions=actions, terminals=terminals, financial=financial,
             industry=industry, shares=shares, benchmarks=benchmark,
+            annual_metric_supplement=annual_supplement,
         )
+        self.annual_supplement_source = annual_supplement_source
         self.st_status_available = st_status_available
         self.suspend_status_available = suspend_status_available
         self.st_known_codes = set(st_known_codes)
@@ -730,12 +777,24 @@ class StagingData(SyntheticBacktestData):
         self.industry_quarantine_reasons = dict(industry_quarantine_reasons)
 
     def staging_manifest(self) -> dict[str, Any]:
-        return {
+        manifest = {
             "kind": "staging_parquet",
             "warnings": list(self.staging_warnings),
             "sources": dict(self.staging_sources),
             "snapshot": self.snapshot_manifest(),
         }
+        if self.annual_supplement_source.get("present"):
+            manifest["annual_metric_supplement"] = dict(self.annual_supplement_source)
+        return manifest
+
+    def annual_metric_supplement_manifest(self) -> dict[str, Any]:
+        base = super().annual_metric_supplement_manifest()
+        if base.get("present") and self.annual_supplement_source.get("present"):
+            base = {**base, **{
+                k: v for k, v in self.annual_supplement_source.items()
+                if k in ("file", "sha256", "n_rows", "policy", "never_overwrites_alpha", "sources", "derivation")
+            }}
+        return base
 
 
 def from_backtest_staging(
@@ -750,6 +809,7 @@ def from_backtest_staging(
     stock_codes: Iterable[str] | None = None,
     date_from: dt.date | str | None = None,
     date_to: dt.date | str | None = None,
+    annual_supplement_path: str | Path | None = None,
 ) -> StagingData:
     """读 root 的 ``.planning/.../backtest-staging/{prices,securities,actions,terminals,industry,shares,benchmark}.parquet``。
 
@@ -758,6 +818,16 @@ def from_backtest_staging(
     加载由 root 的导入任务负责（或后续向量化适配）。
     """
     r = Path(root)
+    if annual_supplement_path is None:
+        candidate = r / "annual_metric_supplement.parquet"
+        if candidate.is_file():
+            annual_supplement_path = candidate
+    source_manifest: dict[str, Any] = {"staging_root": str(r), "layout": "backtest-staging"}
+    if annual_supplement_path is not None and Path(annual_supplement_path).is_file():
+        source_manifest["annual_metric_supplement_file"] = {
+            "path": str(Path(annual_supplement_path).name),
+            "sha256": hashlib.sha256(Path(annual_supplement_path).read_bytes()).hexdigest(),
+        }
     return StagingData(
         prices_path=r / "prices.parquet",
         securities_path=r / "securities.parquet",
@@ -766,6 +836,7 @@ def from_backtest_staging(
         industry_path=r / "industry.parquet",
         benchmark_path=r / "benchmark.parquet",
         financial_path=financial_path,
+        annual_supplement_path=annual_supplement_path,
         shares_path=shares_path if shares_path is not None else r / "shares.parquet",
         benchmark_id=benchmark_id,
         benchmark_is_total_return=benchmark_is_total_return,
@@ -774,7 +845,7 @@ def from_backtest_staging(
         stock_codes=stock_codes,
         date_from=date_from,
         date_to=date_to,
-        source_manifest={"staging_root": str(r), "layout": "backtest-staging"},
+        source_manifest=source_manifest,
     )
 
 

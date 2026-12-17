@@ -204,6 +204,10 @@ def classify_universe(
         raise BacktestError(f"formation_date {T} is not a trading day in the data calendar")
     eff_cutoff = _closed_cutoff(T, cutoff)
     norm = normalize_rule(rule)
+    supp_present = bool(data.annual_metric_supplement_manifest().get("present"))
+    annual_policy = ANNUAL_METRIC_VALUE_POLICY + (
+        "; +baostock_original_derived_fill_missing_target_year_only" if supp_present else ""
+    )
     if panel is None:
         panel = compute_industry_panel(
             data, T, mode="P", taxonomy=taxonomy, level=level, cutoff=eff_cutoff,
@@ -341,7 +345,7 @@ def classify_universe(
         "formation_date": T.isoformat(),
         "cutoff": eff_cutoff.isoformat(),
         "rule_name": norm["name"],
-        "annual_metric_value_policy": ANNUAL_METRIC_VALUE_POLICY,
+        "annual_metric_value_policy": annual_policy,
         "annual_period_eligible": True,
         "annual_metric_value_source_counts": value_source_counts,
         "counts": {
@@ -434,6 +438,11 @@ def run_event_study(
     if rights_policy not in ("decline", "subscribe"):
         raise BacktestError(f"unknown rights_policy: {rights_policy!r}")
     norm = normalize_rule(rule)
+    supp_manifest = data.annual_metric_supplement_manifest()
+    supp_present = bool(supp_manifest.get("present"))
+    annual_policy = ANNUAL_METRIC_VALUE_POLICY + (
+        "; +baostock_original_derived_fill_missing_target_year_only" if supp_present else ""
+    )
     good_spec = _normalize_good_outcome(good_outcome)
     calendar = data.calendar()
     fcfg = dict(formation or {})
@@ -542,7 +551,7 @@ def run_event_study(
             "outside_universe": cls["outside_universe"],
             "u_ratio": u_ratio,
             "status_gaps": status_gaps,
-            "annual_metric_value_policy": ANNUAL_METRIC_VALUE_POLICY,
+            "annual_metric_value_policy": annual_policy,
             "annual_metric_value_source_counts": cls.get("annual_metric_value_source_counts", {}),
             "sample_role_note": None,
             "entries": [],
@@ -572,7 +581,7 @@ def run_event_study(
                     "industry_version": e.get("industry_version"),
                     "matched_conditions": e.get("matched_conditions", []),
                     "annual_metric_value_sources": e.get("annual_metric_value_sources", {}),
-                    "annual_metric_value_policy": ANNUAL_METRIC_VALUE_POLICY,
+                    "annual_metric_value_policy": annual_policy,
                     "entry_date": entry_day.isoformat() if entry_day else None,
                     "entry_delay_days": delay,
                     "exit_date": None,
@@ -905,6 +914,8 @@ def run_event_study(
         warnings.append(f"ENTRY_DEFERRED_UP_TO_{entry_defer_days}_DAYS")
     if any(c["metrics"]["return_unprovable_ratio_AB"] > 0 for c in cohorts):
         warnings.append("SOME_RETURNS_UNPROVABLE")
+    if supp_present:
+        warnings.append("ANNUAL_METRIC_SUPPLEMENT_DERIVED_BAOSTOCK")
 
     # Per-run provenance totals (aggregated from the per-stock entry sources).
     annual_source_totals: dict[str, int] = {}
@@ -971,8 +982,9 @@ def run_event_study(
                 "only distinguishes L mode; annual metrics may use cutoff-known "
                 "revision and later year-end comparative fallback; see below"
             ),
-            "annual_metric_value_policy": ANNUAL_METRIC_VALUE_POLICY,
+            "annual_metric_value_policy": annual_policy,
             "annual_metric_value_source_totals": annual_source_totals,
+            **({"annual_metric_supplement": supp_manifest} if supp_present else {}),
             "asof_cutoff": "formation_date 15:00 close",
             "entry_policy": f"next_tradable_open_within_{entry_defer_days + 1}_day(s)",
             "exit_policy": f"close_of_trading_day_{holding_days}_after_entry",
