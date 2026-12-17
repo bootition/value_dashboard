@@ -306,8 +306,9 @@ class SyntheticBacktestData(BacktestData):
             # 隔离/歧义/非 usable 候选不得进入任何财务读取（P 或 L）；PIT 候选口径由 contract 单一实现
             if not obs.pit_candidate_usable:
                 continue
-            if certified_only and not obs.certified:
-                continue
+            # task-39 已把 AlphaPilot 观测统一为 usable candidate flags 并撤回自证 certified；
+            # P 读取的财务认证门槛由 pit_candidate_usable（上面已强制）唯一承担，不能再用
+            # 永远为 False 的 certified 列把全部候选静默清空。最终对外仍按复审披露“候选”。
             if cutoff_dt is not None and obs.available_at > cutoff_dt:
                 continue
             current = best.get(obs.field_name)

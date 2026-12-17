@@ -611,11 +611,15 @@ class StagingData(SyntheticBacktestData):
                     excl_reasons.append("ambiguous_same_day")
                 if review_status != "usable_pit_candidate":
                     excl_reasons.append("review_status_not_usable")
-                if period_flag not in ("official_periodic_report", "later_periodic_report"):
+                if period_flag not in (
+                    "official_periodic_report", "later_periodic_report",
+                    "annual_report", "quarterly_report", "express_report", "forecast",
+                ):
                     excl_reasons.append("period_report_not_official_or_later")
                 if first_disc not in (
                     "original_confirmed", "first_observed_later_comparative",
                     "first_observed_earlier_than_frd", "not_applicable_later_version",
+                    "unknown_frd_missing",
                 ):
                     excl_reasons.append("first_disclosure_quarantined_or_unknown")
                 if kind not in ("annual_report", "quarterly_report", "interim_report"):

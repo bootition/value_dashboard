@@ -470,15 +470,24 @@ class FinancialObservation:
 
     @property
     def pit_candidate_usable(self) -> bool:
-        """财务 PIT 候选可用性：仅 usable_pit_candidate、official/later periodic、非隔离/非歧义。"""
+        """财务 PIT 候选可用性：仅 usable_pit_candidate、periodic 候选、非隔离/非歧义。
+
+        task-39 起 period_report_flag 与 observation_kind 统一为四类
+        （annual_report/quarterly_report/express_report/forecast）；旧 official/later 值
+        保留兼容。unknown_frd_missing 是完整年报/季报但 FRD 缺失，task-39 已恢复为
+        usable 候选，因此不再在这里排除；ambiguous_same_day 仍必须排除。
+        """
         return bool(
             self.usable_pit_candidate
             and not self.quarantine
             and not self.quarantine_reason
             and not self.ambiguous_same_day
             and self.review_status == "usable_pit_candidate"
-            and self.period_report_flag in ("official_periodic_report", "later_periodic_report")
-            and self.first_disclosure_status not in ("ambiguous_same_day", "unknown_frd_missing")
+            and self.period_report_flag in (
+                "official_periodic_report", "later_periodic_report",
+                "annual_report", "quarterly_report", "express_report", "forecast",
+            )
+            and self.first_disclosure_status != "ambiguous_same_day"
         )
 
     def rank_key(self) -> tuple[dt.datetime, int, str]:

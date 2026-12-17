@@ -871,7 +871,7 @@ def test_financial_staging_consumes_quarantine_and_usable_candidate_flags():
         {"usable_pit_candidate": True, "review_status": "quarantined"},
         {"usable_pit_candidate": True, "quarantine_reason": "unit_anomaly"},
         {"usable_pit_candidate": True, "period_report_flag": "fast_report_or_early"},
-        {"usable_pit_candidate": True, "first_disclosure_status": "unknown_frd_missing"},
+            {"usable_pit_candidate": True, "first_disclosure_status": "mystery_status"},
         {"usable_pit_candidate": True, "observation_kind": "express_report"},
     ]
     for patch in bad_cases:
@@ -898,7 +898,7 @@ def test_financial_staging_consumes_quarantine_and_usable_candidate_flags():
     {"review_status": "quarantined"},
     {"quarantine_reason": "unit_anomaly"},
     {"period_report_flag": "fast_report_or_early"},
-    {"first_disclosure_status": "unknown_frd_missing"},
+        {"first_disclosure_status": "mystery_status"},
     {"observation_kind": "express_report"},
 ])
 def test_financial_flag_parametrized_rows_excluded(bad_patch):
