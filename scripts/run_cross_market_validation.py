@@ -481,6 +481,13 @@ def _report(verdict: dict[str, Any], defs: dict[str, Any], out: Path,
     lines.append("- US 无 ST/涨跌停；`require_limit_data=False` 仅表示无该制度，不代表可成交性/市场冲击已建模；组合执行仅按开盘价+滑点+5% volume 参与上限近似。")
     lines.append("- 规则仅 stock-level；行业/ROIC/估值维度未跨市场验证；结论不得外推到 `quality_industry` 全规则。")
     lines.append("")
+    rec = verdict.get("normalization_reconciliation") or {}
+    if rec:
+        lines.append("## 与 us-normalize 最终口径对账（task-24）")
+        lines.append("")
+        for s in rec.get("summary_lines", []):
+            lines.append(f"- {s}")
+        lines.append("")
     lines.append("## 复跑")
     lines.append("")
     lines.append("```powershell")
@@ -507,6 +514,9 @@ def stage_verdict(args: argparse.Namespace) -> dict[str, Any]:
     a_pf = _read_json(out / "a_portfolio_summary.json") if (out / "a_portfolio_summary.json").exists() else None
     us_pf = _read_json(out / "us_portfolio_summary.json") if (out / "us_portfolio_summary.json").exists() else None
     verdict = cross_market_verdict(a_run["payload"], us_run["payload"], us_tr_summary=tr)
+    rec_path = out / "normalization_reconciliation.json"
+    if rec_path.exists():
+        verdict["normalization_reconciliation"] = _read_json(rec_path)
     verdict["run_hashes"] = {
         "a": {k: a_run.get(k) for k in ("run_id", "config_hash", "snapshot_hash", "result_hash", "verdict", "reason_codes", "generated_at", "engine_version")},
         "us": {k: us_run.get(k) for k in ("run_id", "config_hash", "snapshot_hash", "result_hash", "verdict", "reason_codes", "generated_at", "engine_version")},

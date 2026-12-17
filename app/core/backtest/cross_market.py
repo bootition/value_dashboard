@@ -686,7 +686,7 @@ def cross_market_verdict(
     universe_caveat = (
         "US 适用域 = 有 ciks 映射 + profile 普通股名称分类 + 至少一份年度 SEC 年报（10-K/10-K/A/10-KT/20-F/40-F）"
         "且 2016-04..2023-09 有 kline 的普通股（3,845 个 symbol#cik；同一 CIK 多类别股票各计一个证券）；"
-        "ETF/权证/Units/优先股/票据/无年报工具/2016 前已退市者不在池内——不是随机全市场样本。"
+        "比 us-normalize strict common (10,513) 更窄（额外要求年度年报+kline）；ETF/权证/Units/优先股/票据/无年报工具/2016 前已退市者不在池内——不是随机全市场样本。"
     )
     return {
         "protocol": CROSS_MARKET_PROTOCOL_VERSION,
@@ -721,7 +721,7 @@ def cross_market_verdict(
             "US 基准 SPY 为 ETF 价格指数（官方 index/1d/us 缺失）；SPY_TR 用 SPY 分红自建做敏感性。"
             + (" SPY_TR 也已重算。" if us_tr_summary else ""),
             "US 仅 2016–2026 可交易普通股；2016 年前退市、无 2016+ kline 的普通股不在池内（幸存者偏差缺口）。",
-            "US 退市/并购结算缺失 → 持有期退市回报 UNPROVABLE；不做末行强平。",
+            "US 终端定义：我们在 [2016-04, 2023-09] 窗口内以“ciks 映射结束 / 最后成交根早于窗口末”推导 104 个终局代码并统一 terminal=delist_settlement_missing；其可能含真实退市、被并购、代码更名或停更，未逐一区分（us-normalize 最终证券表对同一 3,845 池标 0 vendor-delisted、12 stale、3,833 在 2026 仍活跃）。持有期内终局/尾部缺价一律 UNPROVABLE、不做末行强平；故 `delist_settlement_missing=39` 是保守不可证计数，不是已核实退市数。",
             "US 财年按 end.year 映射到 12-31 日历槽，非 Dec 财年最多滞后约 11 个月；available_at 为 SEC acceptance 时刻。",
             "US 上市日由 ciks from（覆盖起点）近似，非真实 IPO 日；min_listing_years=1 仅排除 2016 后新股。",
             "A 股 staging 财务认证自 2014 年报起；2016 形成日依赖 2015/2014 年报；前一年缺失 → U，不补 0。",
@@ -730,6 +730,8 @@ def cross_market_verdict(
             "US 交易 T+0 当日可卖、T+1 结算（2024-05 起）；组合引擎对两市场统一用 lot 锁（买入当日不可卖，仅影响当日往返；年度调仓不发生当日往返）且现金即时记账（未建模结算占用），故 T+0/T+1 对年度结果无实质影响；这是保守近似，未改共享引擎。",
             "US 组合未建模订单路由/暗池/做空/融资/融券；假设次日开盘市价成交 + 5bps 滑点 + 5% 当日 volume 参与上限；A 股组合用引擎默认研究费率表（非官方认证），US 用研究费用表（佣金 2bps 无最低、卖出 SEC fee 0.00278%、无印花）——两市场费用假设不同且均为研究近似。",
             "财报时点认证：US available 采用 AlphaPilot financials/us 的 SEC acceptanceDateTime（naive UTC；task-24 小样核对与 EDGAR acceptance 逐秒一致），本分支未独立全量逐 accn 复验；filingDate 常晚于 acceptance（UTC 跨日），PIT 取 acceptance 更保守。A 股 staging 财务认证自 2014 年报起，2013 及以前无 certified → 2005–2014 长周期滚动 cohort 不可做，只有 2016–2022 七个年度形成日。",
+            "与 us-normalize 最终口径（task-24，commit 5269fe5/61a670a）对账：本分支 US 数据由 raw opendata 独立构建，未直接消费 us-normalized；对同一 3,845 池，我们 raw 财务键为归一 financial_observation 的严格子集（ours_only=0）；归一修正的 form_effective/SEC acceptance 时区/版本对 6 个形成日仅 3 个代码改变规则组，不影响判定。对账细节见报告“与 us-normalize 最终口径对账”一节及 `normalization_reconciliation.json`。",
+            "口径注意：us-normalize 的 FY 过滤若照字面只用 `is_annual_period=True` 会丢掉资产负债表时点项（`span='I'` 时 `is_annual_period=False`、`is_annual_report_form=True`）；必须显式保留 `span='I'` 的 10-K 行，否则 equity/assets/liabilities 缺失→全员 U。本适配器已按 `span` 处理。",
             "US 无 ST/涨跌停；`require_limit_data=False` 仅表示无该制度，不代表可成交性/市场冲击已建模；组合执行仅按开盘价+滑点+5% volume 参与上限近似。",
         ],
     }
