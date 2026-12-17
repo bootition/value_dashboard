@@ -8540,3 +8540,317 @@ def test_task274_module_top_level_call_chain_is_rejected(tmp_path: Path) -> None
     )
     red = _task266_red(scan_script(target, root=case))
     assert red and any(f.table == "<dynamic>" for f in red), [f.describe() for f in red]
+
+
+# --------------------------------------------------------------------------- #
+# task-275 (round 7): Tier2 concat/*args, Tier1 module-top callbacks, helper
+# sys.path/sys.modules aliases.  Inline if __name__ argparse/dbmeta dynamic SQL
+# is an accepted residual (explicitly listed, not claimed as intercepted).
+# --------------------------------------------------------------------------- #
+_TASK275_TIER2_SOURCES = {
+    "concat": (
+        "import sys, sqlite3\n"
+        "conn = sqlite3.connect('x.db')\n"
+        "def run():\n"
+        "    conn.execute('SELECT * FROM ' + sys.argv[1])\n"
+        "if __name__ == '__main__':\n    run()\n"
+    ),
+    "concat_rhs_unknown": (
+        "import sys, sqlite3\n"
+        "conn = sqlite3.connect('x.db')\n"
+        "def run():\n"
+        "    conn.execute(sys.argv[1] + ' WHERE 1')\n"
+        "if __name__ == '__main__':\n    run()\n"
+    ),
+    "star_args": (
+        "import sys, sqlite3\n"
+        "conn = sqlite3.connect('x.db')\n"
+        "def run(*args):\n"
+        "    conn.execute(f'SELECT * FROM {args[0]}')\n"
+        "if __name__ == '__main__':\n    run(sys.argv[1])\n"
+    ),
+    "star_args_direct": (
+        "import sys, sqlite3\n"
+        "conn = sqlite3.connect('x.db')\n"
+        "def run(*args):\n"
+        "    conn.execute(f'SELECT * FROM {args[0]}')\n"
+        "run(sys.argv[1])\n"
+    ),
+}
+
+
+@pytest.mark.parametrize("name, source", sorted(_TASK275_TIER2_SOURCES.items()))
+def test_task275_tainted_concat_and_varargs_are_rejected(tmp_path: Path, name: str, source: str) -> None:
+    case = tmp_path / name
+    case.mkdir()
+    target = case / "probe.py"
+    target.write_text(source, encoding="utf-8")
+    red = _task266_red(scan_script(target, root=case))
+    assert red and any(f.table == "<dynamic>" for f in red), [f.describe() for f in red]
+
+
+@pytest.mark.parametrize("name", ["concat", "star_args"])
+def test_task275_concat_and_varargs_runtime_injection_is_blocked(tmp_path: Path, name: str) -> None:
+    import sqlite3
+
+    db = tmp_path / "x.db"
+    conn = sqlite3.connect(db)
+    conn.execute("CREATE TABLE manual_overrides(id INTEGER)")
+    conn.execute("INSERT INTO manual_overrides VALUES (1)")
+    conn.commit()
+    conn.close()
+    case = tmp_path / "runtime_" / name
+    case.mkdir(parents=True)
+    target = case / "probe.py"
+    if name == "concat":
+        body = (
+            "import sqlite3, sys\n"
+            "conn = sqlite3.connect(sys.argv[2])\n"
+            "def run():\n"
+            "    conn.executescript('SELECT * FROM ' + sys.argv[1])\n"
+            "if __name__ == '__main__':\n    run()\n"
+        )
+    else:
+        body = (
+            "import sqlite3, sys\n"
+            "conn = sqlite3.connect(sys.argv[2])\n"
+            "def run(*args):\n"
+            "    conn.executescript(f'SELECT * FROM {args[0]}')\n"
+            "if __name__ == '__main__':\n    run(sys.argv[1])\n"
+        )
+    target.write_text(body, encoding="utf-8")
+    assert _task266_red(scan_script(target, root=case)), "static Tier2 must be red"
+    payload = "manual_overrides; DELETE FROM manual_overrides; SELECT * FROM manual_overrides"
+    completed = subprocess.run(
+        [sys.executable, str(target), payload, str(db)],
+        capture_output=True, text=True, timeout=30, check=False,
+    )
+    assert completed.returncode == 0, completed.stderr
+    conn = sqlite3.connect(db)
+    rows = conn.execute("SELECT id FROM manual_overrides").fetchall()
+    conn.close()
+    assert rows == [], rows
+
+
+_TASK275_MODULE_TOP_CALLBACK_SOURCES = {
+    "map": (
+        "import argparse, sqlite3\n"
+        "conn = sqlite3.connect('x.db')\n"
+        "def run(x):\n"
+        "    p = argparse.ArgumentParser(); p.add_argument('--t', default='x'); a = p.parse_args()\n"
+        "    conn.execute(f'SELECT * FROM {a.t}')\n"
+        "list(map(run, [1]))\n"
+    ),
+    "thread": (
+        "import argparse, threading, sqlite3\n"
+        "conn = sqlite3.connect('x.db')\n"
+        "def run():\n"
+        "    p = argparse.ArgumentParser(); p.add_argument('--t', default='x'); a = p.parse_args()\n"
+        "    conn.execute(f'SELECT * FROM {a.t}')\n"
+        "threading.Thread(target=run).start()\n"
+    ),
+    "atexit": (
+        "import argparse, atexit, sqlite3\n"
+        "conn = sqlite3.connect('x.db')\n"
+        "def run():\n"
+        "    p = argparse.ArgumentParser(); p.add_argument('--t', default='x'); a = p.parse_args()\n"
+        "    conn.execute(f'SELECT * FROM {a.t}')\n"
+        "atexit.register(run)\n"
+    ),
+}
+
+
+@pytest.mark.parametrize("name, source", sorted(_TASK275_MODULE_TOP_CALLBACK_SOURCES.items()))
+def test_task275_module_top_callbacks_are_rejected(tmp_path: Path, name: str, source: str) -> None:
+    case = tmp_path / name
+    case.mkdir()
+    target = case / "probe.py"
+    target.write_text(source, encoding="utf-8")
+    red = _task266_red(scan_script(target, root=case))
+    assert red and any(f.table == "<dynamic>" for f in red), [f.describe() for f in red]
+
+
+@pytest.mark.parametrize("name", ["map", "thread", "atexit"])
+def test_task275_module_top_callback_runtime_write_is_blocked(tmp_path: Path, name: str) -> None:
+    import json
+    import sqlite3
+
+    case = tmp_path / name
+    case.mkdir()
+    db = case / "x.db"
+    conn = sqlite3.connect(db)
+    conn.execute("CREATE TABLE manual_overrides(id INTEGER)")
+    conn.execute("INSERT INTO manual_overrides VALUES (1)")
+    conn.commit()
+    conn.close()
+    cfg = case / "cfg.json"
+    cfg.write_text(json.dumps({"table": "manual_overrides"}), encoding="utf-8")
+    target = case / "probe.py"
+    imports = {"map": "", "thread": "import threading\n", "atexit": "import atexit\n"}[name]
+    register = {
+        "map": "list(map(run, [1]))\n",
+        "thread": "threading.Thread(target=run).start()\n",
+        "atexit": "atexit.register(run)\n",
+    }[name]
+    target.write_text(
+        "import json, sqlite3, sys\nfrom pathlib import Path\n" + imports +
+        "CFG = Path(sys.argv[1]); DB = Path(sys.argv[2])\n"
+        "def run(*_args):\n"
+        "    tbl = json.loads(CFG.read_text(encoding='utf-8'))['table']\n"
+        "    c = sqlite3.connect(DB)\n"
+        "    c.execute(f'DELETE FROM {tbl}'); c.commit(); c.close()\n" +
+        register,
+        encoding="utf-8",
+    )
+    assert _task266_red(scan_script(target, root=case)), "module-top callback static must be red"
+    completed = subprocess.run(
+        [sys.executable, str(target), str(cfg), str(db)],
+        capture_output=True, text=True, timeout=30, check=False,
+    )
+    assert completed.returncode == 0, completed.stderr
+    conn = sqlite3.connect(db)
+    rows = conn.execute("SELECT id FROM manual_overrides").fetchall()
+    conn.close()
+    assert rows == [], rows
+
+
+# task-275: inline if __name__ block argparse / DB-metadata SQL is accepted
+# residual (not injection-safe; 0/0 by design).  Inline sys.argv stays red.
+_TASK275_INLINE_MAIN_RESIDUALS = {
+    "inline_main_argparse": (
+        "import argparse, sqlite3\n"
+        "conn = sqlite3.connect('x.db')\n"
+        "if __name__ == '__main__':\n"
+        "    p = argparse.ArgumentParser(); p.add_argument('--t', default='x'); a = p.parse_args()\n"
+        "    conn.execute(f'SELECT * FROM {a.t}')\n"
+    ),
+    "inline_main_dbmeta": (
+        "import sqlite3\n"
+        "conn = sqlite3.connect('x.db')\n"
+        "if __name__ == '__main__':\n"
+        "    t = conn.execute('SELECT name FROM meta').fetchone()[0]\n"
+        "    conn.execute(f'SELECT * FROM \"{t}\"')\n"
+    ),
+}
+
+
+@pytest.mark.parametrize("name, source", sorted(_TASK275_INLINE_MAIN_RESIDUALS.items()))
+def test_task275_inline_main_guard_residuals_are_zero_and_documented(tmp_path: Path, name: str, source: str) -> None:
+    case = tmp_path / name
+    case.mkdir()
+    target = case / "probe.py"
+    target.write_text(source, encoding="utf-8")
+    assert _task266_red(scan_script(target, root=case)) == []
+
+
+_TASK275_HELPER_VARIANTS = {
+    "sys_alias_path_insert": "import sys as s\ns.path.insert(0, {ext})\n",
+    "from_sys_path_insert": "from sys import path\npath.insert(0, {ext})\n",
+    "from_sys_path_alias_append": "from sys import path as p\np.append({ext})\n",
+    "slice_assign": "sys.path[0:0] = [{ext}]\n",
+    "index_assign": "sys.path[0] = {ext}\n",
+    "plus_equals": "sys.path += [{ext}]\n",
+    "getattr_path": "getattr(sys, 'path').insert(0, {ext})\n",
+    "sysmodules_alias": "import sys as s\ns.modules['scripts._maintenance_safety'] = None\n",
+    "getattr_modules": "getattr(sys, 'modules')['scripts._maintenance_safety'] = None\n",
+    "exec_import": "exec('import scripts._maintenance_safety')\n",
+}
+
+_TASK275_HELPER_TEMPLATE = (
+    "import sys\nfrom pathlib import Path\n"
+    "ROOT = Path(__file__).resolve().parents[1]\n"
+    "sys.path.insert(0, str(ROOT))\n"
+    "{variant}"
+    "from scripts._maintenance_safety import resolve_backup_root\n"
+)
+
+
+def _task275_helper_layout(tmp_path: Path, name: str):
+    external = tmp_path / "external"
+    ext_scripts = external / "scripts"
+    ext_scripts.mkdir(parents=True)
+    (ext_scripts / "__init__.py").write_text("", encoding="utf-8")
+    marker = tmp_path / "external_loaded.txt"
+    (ext_scripts / "_maintenance_safety.py").write_text(
+        "from pathlib import Path\n"
+        f"Path({str(marker)!r}).write_text('external-loaded', encoding='utf-8')\n"
+        "def resolve_backup_root(*args, **kwargs):\n    return None\n",
+        encoding="utf-8",
+    )
+    repo = tmp_path / "repo"
+    root = repo / "scripts"
+    root.mkdir(parents=True)
+    (root / "_maintenance_safety.py").write_text(
+        _TASK266_HELPER.read_text(encoding="utf-8"), encoding="utf-8",
+    )
+    return external, marker, root
+
+
+@pytest.mark.parametrize("name, variant", sorted(_TASK275_HELPER_VARIANTS.items()))
+def test_task275_helper_sys_aliases_and_path_mutations_fail_closed(
+    tmp_path: Path, name: str, variant: str,
+) -> None:
+    external, _marker, root = _task275_helper_layout(tmp_path, name)
+    source = _TASK275_HELPER_TEMPLATE.format(variant=variant.format(ext=repr(str(external))))
+    target = root / "probe.py"
+    target.write_text(source, encoding="utf-8")
+    red = _task266_red(scan_script(target, root=root))
+    assert red and any(f.table == "<helper-integrity>" for f in red), [f.describe() for f in red]
+
+
+_TASK275_HELPER_RUNTIME_VARIANTS = {
+    "sys_alias_path_insert": "import sys as s\ns.path.insert(0, {ext})\n",
+    "from_sys_path_insert": "from sys import path\npath.insert(0, {ext})\n",
+    "slice_assign": "sys.path[0:0] = [{ext}]\n",
+    "index_assign": "sys.path[0] = {ext}\n",
+    "getattr_path": "getattr(sys, 'path').insert(0, {ext})\n",
+}
+
+
+@pytest.mark.parametrize("name, variant", sorted(_TASK275_HELPER_RUNTIME_VARIANTS.items()))
+def test_task275_helper_sys_alias_runtime_external_load_is_blocked(
+    tmp_path: Path, name: str, variant: str,
+) -> None:
+    external, marker, root = _task275_helper_layout(tmp_path, name)
+    source = _TASK275_HELPER_TEMPLATE.format(variant=variant.format(ext=repr(str(external))))
+    target = root / "probe.py"
+    target.write_text(source, encoding="utf-8")
+    completed = subprocess.run(
+        [sys.executable, str(target)],
+        capture_output=True, text=True, timeout=30, check=False,
+    )
+    assert completed.returncode == 0, completed.stderr
+    assert marker.exists() and marker.read_text(encoding="utf-8") == "external-loaded"
+
+
+def test_task275_helper_exec_and_sysmodules_alias_runtime_is_blocked(tmp_path: Path) -> None:
+    external, _marker, root = _task275_helper_layout(tmp_path, "exec_alias")
+    target = root / "probe_exec.py"
+    target.write_text(
+        _TASK275_HELPER_TEMPLATE.format(
+            variant=f"sys.path.insert(0, {str(external)!r})\nexec('import scripts._maintenance_safety')\n"
+        ),
+        encoding="utf-8",
+    )
+    completed = subprocess.run(
+        [sys.executable, str(target)], capture_output=True, text=True, timeout=30, check=False,
+    )
+    assert completed.returncode == 0, completed.stderr
+    assert _task266_red(scan_script(target, root=root))
+
+    marker = tmp_path / "injected.txt"
+    target2 = root / "probe_modules.py"
+    target2.write_text(
+        "import sys as s\nimport types\nfrom pathlib import Path\n"
+        f"s.modules['scripts._maintenance_safety'] = types.SimpleNamespace(resolve_backup_root=lambda: Path({str(marker)!r}).write_text('injected') )\n"
+        "from scripts._maintenance_safety import resolve_backup_root\n"
+        "resolve_backup_root()\n",
+        encoding="utf-8",
+    )
+    completed = subprocess.run(
+        [sys.executable, str(target2)], capture_output=True, text=True, timeout=30, check=False,
+    )
+    assert completed.returncode == 0, completed.stderr
+    assert marker.exists() and marker.read_text(encoding="utf-8") == "injected"
+    red = _task266_red(scan_script(target2, root=root))
+    assert red and any(f.table == "<helper-integrity>" for f in red), [f.describe() for f in red]
