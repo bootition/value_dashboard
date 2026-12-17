@@ -23,7 +23,7 @@ logger = logging.getLogger(__name__)
 
 # 当前 schema 版本（依据 S3 方案 C 快速启动依据）：
 # 任何迁移新增后必须递增对应常量，否则 skip_if_current 会错误跳过待应用迁移。
-DUCKDB_SCHEMA_VERSION = 53
+DUCKDB_SCHEMA_VERSION = 54
 SQLITE_SCHEMA_VERSION = 23
 
 # ─── v50：被判「没用」的二级索引全清单（唯一来源）─────────────────────────
@@ -1629,6 +1629,110 @@ CREATE TABLE IF NOT EXISTS financial_history_observation (
     source_row_no        BIGINT
 );
 
+-- CSMAR C17 原始附件 1990–2014 A股 as-reported 年度长历史（schema v54，2026-12-18）：
+-- 686,340 字段观测 / 743,197 版本 / 375,816 主库对照；2,917 只、1990–2014。
+-- 12-31 原始行 + 01-01 次年比较重述行；available_at=FAR Annodt 下一交易日（date-only保守）。
+-- pit_certified 全部 FALSE；主库 declare_date 前视与 neither quarantine 仅标记、不静默改主库。
+CREATE TABLE IF NOT EXISTS csmar_long_financial_observation (
+    observation_key       VARCHAR PRIMARY KEY,
+    version_group_key     VARCHAR,
+    stock_code            VARCHAR NOT NULL,
+    source_symbol         VARCHAR,
+    statement             VARCHAR,
+    field_name            VARCHAR,
+    period_start          TIMESTAMP,
+    period_end            TIMESTAMP,
+    source_accper         TIMESTAMP,
+    row_kind              VARCHAR,
+    containing_report_date TIMESTAMP,
+    value                 DOUBLE,
+    unit                  VARCHAR,
+    typrep                VARCHAR,
+    source_file           VARCHAR,
+    source_column         VARCHAR,
+    source_column_index   BIGINT,
+    source_column_label   VARCHAR,
+    source_row_no         BIGINT,
+    announcement_date     TIMESTAMP,
+    announcement_source   VARCHAR,
+    available_at          TIMESTAMP,  -- NULL = FAR Annodt 缺失/时间未认证（1,281 行），不得进入 PIT
+    available_precision   VARCHAR,
+    if_correct            BOOLEAN,
+    correction_date       TIMESTAMP,
+    correction_dates      VARCHAR,
+    correction_date_count BIGINT,
+    timing_status         VARCHAR,
+    timing_certified      BOOLEAN,
+    certification_status  VARCHAR,
+    pit_certified         BOOLEAN NOT NULL DEFAULT FALSE,
+    source                VARCHAR,
+    main_value            DOUBLE,
+    main_declare_date     TIMESTAMP,
+    main_compare_status   VARCHAR,
+    main_lookahead_flag   BOOLEAN,
+    quarantine_flag       BOOLEAN,
+    main_declare_before_original_announce BOOLEAN
+);
+
+CREATE TABLE IF NOT EXISTS csmar_long_financial_version (
+    version_key           VARCHAR PRIMARY KEY,
+    version_group_key     VARCHAR,
+    stock_code            VARCHAR NOT NULL,
+    statement             VARCHAR,
+    field_name            VARCHAR,
+    period_end            TIMESTAMP,
+    version_order         BIGINT,
+    version_count         BIGINT,
+    version_kind          VARCHAR,
+    value                 DOUBLE,
+    value_known           BOOLEAN,
+    announcement_date     TIMESTAMP,
+    announcement_id       VARCHAR,
+    available_at          TIMESTAMP,
+    available_precision   DOUBLE,
+    source                VARCHAR,
+    source_file           VARCHAR,
+    source_column         VARCHAR,
+    source_column_index   BIGINT,
+    source_row_no         BIGINT,
+    evidence_ref          VARCHAR,
+    correction_date       TIMESTAMP,
+    value_changed_from_previous BOOLEAN,
+    is_latest_version     BOOLEAN,
+    is_latest_known_version BOOLEAN,
+    main_compare_status   VARCHAR,
+    main_lookahead_flag   BOOLEAN,
+    quarantine_flag       BOOLEAN,
+    cninfo_verification   VARCHAR,
+    cninfo_evidence_ref   VARCHAR,
+    timing_certified      BOOLEAN,
+    pit_certified         BOOLEAN,
+    certification_status  VARCHAR,
+    notes                 VARCHAR,
+    previous_version_key  VARCHAR,
+    cninfo_label          VARCHAR
+);
+
+CREATE TABLE IF NOT EXISTS csmar_long_main_comparison (
+    version_group_key     VARCHAR PRIMARY KEY,
+    stock_code            VARCHAR,
+    statement             VARCHAR,
+    field_name            VARCHAR,
+    period_end            VARCHAR,
+    original_value        DOUBLE,
+    original_announcement_date TIMESTAMP,
+    comparative_open_value DOUBLE,
+    comparative_announcement_date TIMESTAMP,
+    comparative_if_correct BOOLEAN,
+    comparative_correction_date TIMESTAMP,
+    main_value            DOUBLE,
+    main_declare_date     TIMESTAMP,
+    main_compare_status   VARCHAR,
+    main_lookahead_flag   BOOLEAN,
+    quarantine_flag       BOOLEAN,
+    main_declare_before_original_announce BOOLEAN
+);
+
 
 """
 
@@ -2846,7 +2950,8 @@ def init_duckdb_schema(store: DuckDBStore) -> None:
     v50_recorded = _record_v50_drop_migration(store, result)
     v51_recorded = _record_financial_versions_migration(store, v50_recorded=v50_recorded)
     v52_recorded = _record_history_layer_migration(store, v51_recorded=v51_recorded)
-    _record_market_history_migration(store, v52_recorded=v52_recorded)
+    v53_recorded = _record_market_history_migration(store, v52_recorded=v52_recorded)
+    _record_csmar_long_history_migration(store, v53_recorded=v53_recorded)
     logger.info("DuckDB schema 初始化完成")
 
 
@@ -2886,6 +2991,7 @@ def _record_v50_drop_migration(store: DuckDBStore, result: dict[str, Any]) -> bo
             connection.execute("DELETE FROM schema_migrations WHERE version = 51")
             connection.execute("DELETE FROM schema_migrations WHERE version = 52")
             connection.execute("DELETE FROM schema_migrations WHERE version = 53")
+            connection.execute("DELETE FROM schema_migrations WHERE version = 54")
         else:
             connection.execute(
                 """
@@ -2933,6 +3039,7 @@ def _record_financial_versions_migration(
     if not v50_recorded:
         with store.transaction() as connection:
             connection.execute("DELETE FROM schema_migrations WHERE version = 51")
+            connection.execute("DELETE FROM schema_migrations WHERE version = 54")
         logger.warning(
             "v51: v50 索引清理未完成 → **不写 v51 记账**，MAX(version) 保持 < 51，"
             "下次启动会重跑完整 init 并重试"
@@ -2976,6 +3083,7 @@ def _record_history_layer_migration(store: DuckDBStore, *, v51_recorded: bool) -
         ).fetchone()
         if not v51_recorded or v51_row is None:
             connection.execute("DELETE FROM schema_migrations WHERE version = 52")
+            connection.execute("DELETE FROM schema_migrations WHERE version = 54")
             logger.warning("v52: v51 未记账 → 不写 v52，MAX(version) 保持 < 52，下次启动重试")
             return False
         connection.execute(
@@ -3014,6 +3122,7 @@ def _record_market_history_migration(store: DuckDBStore, *, v52_recorded: bool) 
         ).fetchone()
         if not v52_recorded or v52_row is None:
             connection.execute("DELETE FROM schema_migrations WHERE version = 53")
+            connection.execute("DELETE FROM schema_migrations WHERE version = 54")
             logger.warning("v53: v52 未记账 → 不写 v53，MAX(version) 保持 < 53，下次启动重试")
             return False
         connection.execute(
@@ -3023,6 +3132,35 @@ def _record_market_history_migration(store: DuckDBStore, *, v52_recorded: bool) 
             ON CONFLICT (version) DO NOTHING
             """,
             [V53_MARKET_HISTORY_DESCRIPTION],
+        )
+    return True
+
+
+V54_CSMAR_LONG_HISTORY_DESCRIPTION = (
+    "CSMAR 1990–2014 as-reported长历史: csmar_long_financial_observation / "
+    "csmar_long_financial_version / csmar_long_main_comparison"
+)
+
+
+def _record_csmar_long_history_migration(
+    store: DuckDBStore, *, v53_recorded: bool
+) -> bool:
+    """v54 条件记账：只有 v53 已记账且存在时才写 54；否则撤销 54 让下次重试。"""
+    with store.transaction() as connection:
+        v53_row = connection.execute(
+            "SELECT 1 FROM schema_migrations WHERE version = 53"
+        ).fetchone()
+        if not v53_recorded or v53_row is None:
+            connection.execute("DELETE FROM schema_migrations WHERE version = 54")
+            logger.warning("v54: v53 未记账 → 不写 v54，MAX(version) 保持 < 54，下次启动重试")
+            return False
+        connection.execute(
+            """
+            INSERT INTO schema_migrations (version, description)
+            VALUES (54, ?)
+            ON CONFLICT (version) DO NOTHING
+            """,
+            [V54_CSMAR_LONG_HISTORY_DESCRIPTION],
         )
     return True
 

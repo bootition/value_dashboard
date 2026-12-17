@@ -105,6 +105,7 @@ def test_v51_upgrade_keeps_existing_projection_rows_and_is_idempotent(
     duck.write_query("DELETE FROM schema_migrations WHERE version = 51")
     duck.write_query("DELETE FROM schema_migrations WHERE version = 52")
     duck.write_query("DELETE FROM schema_migrations WHERE version = 53")
+    duck.write_query("DELETE FROM schema_migrations WHERE version = 54")
     assert max(_migration_versions(duck)) == 50
     assert VERSION_TABLE not in _tables(duck)
 
