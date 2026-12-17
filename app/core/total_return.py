@@ -75,6 +75,14 @@ PARTIAL_FLAGS = frozenset(
         "share_event_unclassified",
         "xdxr_only_distribution",
         "share_event_excluded_by_policy",
+        # AlphaPilot overlay：新增/冲突事件使结果 partial（minor diff 仅 flag，不 partial）。
+        "alpha_only",
+        "alpha_cash_added",
+        "alpha_split_added",
+        "alpha_cash_added_on_db",
+        "alpha_share_added_on_db",
+        "alpha_cash_conflict",
+        "alpha_split_conflict",
     }
 )
 FLAG_SHARE_EXCLUDED = "share_event_excluded_by_policy"
@@ -257,7 +265,7 @@ def event_return_factor(
         if has_rights and rights_price <= 0 and "rights_price_missing" not in flags:
             flags.append("rights_price_missing")
 
-    provisional = bool(conflict_names) or any(
+    provisional = status == "provisional" or bool(conflict_names) or any(
         name in flags
         for name in (
             "share_event_unclassified",

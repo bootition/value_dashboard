@@ -53,9 +53,22 @@ SHARE_CLASS_XDXR_ONLY_SHARE = "xdxr_only_share"
 SHARE_CLASS_SHARE_REFORM = "suspected_share_reform_consideration"
 SHARE_CLASS_RESTRUCTURING = "suspected_restructuring_or_unclassified"
 SHARE_CLASS_QUARANTINED = "quarantined_cash"
+#: AlphaPilot opendata `splits/cn` 独有（DB 缺失）的送转事件：`bonus_per_share = numerator/denominator - 1`。
+#: 注意 Alpha numerator 与 DB 送转合计 95/5,488 条有 >0.005 差异（见 alpha-overlay 报告），
+#: 冲突时保留 DB 主值，仅 Alpha 独有/DB 无送转时采用。
+SHARE_CLASS_ALPHA_SPLIT = "alpha_split"
+#: AlphaPilot 偶发反向拆股/缩股（numerator < denominator → bonus 为负；实测 0 条）。
+SHARE_CLASS_ALPHA_REVERSE = "alpha_reverse_split"
 
 #: 默认计入 TR 的股份事件类别（dividends 官方送转/转增）。其余类别由调用方策略决定。
-INCLUDE_DEFAULT_CLASSES = frozenset({SHARE_CLASS_DISTRIBUTION, SHARE_CLASS_XDXR_ONLY_DISTRIBUTION})
+INCLUDE_DEFAULT_CLASSES = frozenset(
+    {
+        SHARE_CLASS_DISTRIBUTION,
+        SHARE_CLASS_XDXR_ONLY_DISTRIBUTION,
+        SHARE_CLASS_ALPHA_SPLIT,
+        SHARE_CLASS_ALPHA_REVERSE,
+    }
+)
 #: 股改对价类别：调用方用 `share_event_policy="include_share_reform"` 显式计入。
 SHARE_REFORM_CLASSES = frozenset({SHARE_CLASS_SHARE_REFORM})
 #: 其余未分类股份事件：用 `share_event_policy="include_all"` 显式计入。
@@ -78,6 +91,20 @@ FLAG_ORDER = (
     "xdxr_only_distribution",
     "placeholder_ex_date",
     "quarantine_overlap",
+    # AlphaPilot overlay（actions-alpha-overlay.parquet）新增 flags。
+    "alpha_only",
+    "alpha_cash_added",
+    "alpha_split_added",
+    "alpha_cash_added_on_db",
+    "alpha_share_added_on_db",
+    "alpha_cash_conflict",
+    "alpha_cash_minor_diff",
+    "alpha_split_conflict",
+    "alpha_split_minor_diff",
+    "alpha_cash_missing",
+    "alpha_split_missing",
+    "alpha_overlap_quarantine_placeholder",
+    "alpha_reverse_split",
 )
 #: 未在 FLAG_ORDER 内的 flag 仍会追加到末尾；此集合用于稳定排序。
 _FLAG_INDEX = {name: i for i, name in enumerate(FLAG_ORDER)}
