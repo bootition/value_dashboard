@@ -1,6 +1,7 @@
 ---
 title: 返工根因、接手成本与 Git 架构考古综合审计
-status: approved
+status: superseded
+superseded-by: reports/212_FIRST_PRINCIPLES_REMEDIATION_2026-12-13.md
 category: reports
 created: 2026-12-13
 last-reviewed: 2026-12-13

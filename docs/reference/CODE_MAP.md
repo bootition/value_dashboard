@@ -3,7 +3,7 @@ title: 代码地图（CODE MAP）—— 想改 X 就读 Y
 status: approved
 category: reference
 created: 2026-11-17
-last-reviewed: 2026-12-13
+last-reviewed: 2026-12-18
 ---
 
 # 代码地图
@@ -60,6 +60,7 @@ last-reviewed: 2026-12-13
 | 2 | `app/core/adapters/manager.py` | 多源回退、熔断、错误分类 |
 | 3 | `app/core/job_status.py` | 状态怎么归并；新状态还要核 controller 日志、前端文案与持久化 |
 | 4 | `app/core/update_steps.py` | **`STEP_ORDER` 是可读步骤清单的唯一来源**（实现顺序由结构测试核对）（每步带 `label`）；`auto_update.py` 的 `STEP_LABELS` 由它派生，不要再手写第二份 |
+| 5 | `app/core/update_parts/step_progress.py` | **step 进度/回调/持久摘要的单一归属（报告212 的 I6 纵向切片）**；`flow.py` 只调用 `StepProgressReporter`。这只是进度职责切片，不代表 `update.py` 或巨型 updater 已重构 |
 
 > 反直觉：`auto_update.py` 只负责**调度与子进程生命周期**，不负责更新内容；内容全在 `update.py`。
 
@@ -99,7 +100,10 @@ last-reviewed: 2026-12-13
 | 改库结构 | `storage/schema.py`（DDL + `schema_migrations`） | `docs/STATUS.md` 的 schema 版本、`data_quality` 的 `SCHEMA_DDL_DRIFT` |
 | 改前端页面 | `frontend/src/views/*.vue` + `frontend/src/types/*.ts` + `frontend/src/http.ts` | `npm run build` 会同步到 `app/web/static/`（`sync-static.mjs`），**不要手改 static/** |
 | 加 CLI 命令 | `app/cli/main.py`（Typer 子 app） | 历史命令 snake/kebab 混用，**新增一律 kebab-case，旧名保留兼容** |
-| 跑/修数据 | `scripts/` 下对应的 `repair_*` / `fetch_*` / `import_*`，**不能假设默认 dry-run**；先查入口副作用、备份与单写者协调。`scripts/_clean_overrides.py` 是已确认的反例，禁止 import 验证 | 危险脚本规范见 `scripts/verify_no_dangerous_maintenance.py` |
+| 改筛选结果列/保存-载入-再运行 | `core/screening/engine.py::normalize_columns` + `web/api/screening.py::_normalized_result_columns` / `_prepare_run_rule_and_locks` | `frontend/src/composables/useScreeningColumns.ts`、`ScreeningPage.vue` 的存取/重跑；参数和冻结指标锁须共用规范化结果，不可仅转换列表中的字符串 |
+| 改后台终态、业务健康或值守反馈 | `core/job_status.py` + `core/update_parts/step_progress.py` + `core/update_health.py` | `update_parts/flow.py`、`web/main.py::_merge_initialization_readiness` 和 `web/api/data_status.py::_with_operational_health`；进程完成不等于业务追平，watchdog JSON 的持久出口由前端读取，不能停在日志 |
+| 跑/修数据或改 SQL 证明 | `scripts/verify_no_dangerous_maintenance.py`，以及 `scripts/_sql_readonly_ast.py`、`scripts/_sql_ast_bindings.py`、`scripts/_sql_literal_ast.py`、`scripts/_maintenance_safety.py`（备份目的地与唯一备份 cohort）、`scripts/_cold_ddl_ast.py` | **不能假设默认 dry-run**。初始化和写连接均有独立数据影响；显式批准、已验证路径上的 `exclusive_update`、备份和真实 `store.transaction()` 分开证明。维护 COPY 目的地须走 `resolve_backup_destination/root` 与 `reserve_backup_cohort`，事实见 KB D64，不能只匹配 `.planning` 路径片段或把 resolve 目标重授权；只读恢复输入路径须与备份输出目的地分开处理。只读/冷 DDL 是有界 file-local AST 证明，未知或预算耗尽必须 Unsupported/拒绝，不把白名单当豁免。固定 `legacy_dangerous` fixture 仍禁止 import | `tests/regression/test_maintenance_scripts_safety.py`；`scripts/_clean_overrides.py` 已有默认只读与受控写入口，但固定负例目录不得拿来试执行 |
+| 清测试临时目录/磁盘残留 | `scripts/temp_hygiene.py`（默认 dry-run；owner/active PID/链接/身份边界） + `scripts/scoped_pytest.py`（运行根 finally 严格清理） + S1 包装器开跑前回收 | **禁止手搓 `mktemp`/`--basetemp` 留根**；不得按前缀泛删 `D:\` 测试目录、数据库副本/彩排目录、冷归档、`.planning` 或 worktrees。2026-12-16 的已批准低风险清理与保留项见 `docs/evidence/evidence-disk-hygiene-2026-12-16.json`；未获用户确认的高风险副本不动。 |
 | **删任何"看起来多余"的东西** | 本文件 §9 + `AGENTS.md` 不要删清单 | `reports/136` 已 historical；先核当前消费者、事故防线、runbook 和打包路径 |
 | **加一个"全局隐藏某只股票"的机制**（黑名单/白名单/忽略名单） | `app/core/blacklist.py`（排除谓词的**唯一**生成点 `exclusion_condition()`） | 读侧出口清单见 `docs/runbooks/ops-knowledge-base.md` §20；单股端点写进 `stock_detail.py` 的 `_guarded_router`，否则结构性测试会红；**不要**停止抓取，理由见 KB U2 |
 | **加一条「自动拉黑」规则 / 改浮动黑名单口径** | `app/core/floating_blacklist.py`（`PRESET_RULES` 与 `refresh()`） | 规则**禁写绝对日期**（用相对年限/滚动指标，否则第二年就失效），门禁在 `test_floating_blacklist_rules.py`；求值必须 `pool_excludes_floating=False`，否则自筛自；口径裁定见 KB §22 |
@@ -132,6 +136,7 @@ last-reviewed: 2026-12-13
 | `masked_fields_for_codes()` vs `masked_indicator_fields()` | 曾**同一个函数两个名字**（别名）。2026-11-17 已删除别名（`reports/137`），现在只有 `masked_fields_for_codes()` 一个公开入口，由 `test_trust_gate_single_entry.py` 守护 |
 | `app/core/pdf/` | `reports/123` 说"PDF 方案已删除"——删的是**分红除权日 PDF 解析链**；`pdf/manager.py` 是**公告 PDF 下载/归档**，仍然活着（CLI `vd data download_pdf`） |
 | `scripts/` vs `app/core/` 里的同名能力 | 很多维护脚本直接连库，承载"一次性/维护"逻辑。财务 UPSERT 已有部分复用，但 backfill、价格维护和增量仍有独立写入链；没有统一仓储层 |
+| SQL 扫描器 0 violations vs 安全 | 它是**有界 AST 证明器**，不是任意 Python/SQL 安全判定；自然 0 violations 只对声明结构与已登记残余之外成立。Tier1/2 强制边界、明确残余与 211→212 的 REJECT→回修史见 `reports/212` §3；不得引用为“已防任意动态 SQL 注入” |
 | `update.py` vs `init.py` vs `backfill.py` | 三个都能写行情/财务：`init`=首次全量、`backfill`=补历史缺口、`update`=日常增量。**同一个数据可能有三条写入路径**，改口径要三处一起看 |
 | `domain` | 至少三种用法：①数据域（treasury/business）②DSL 字段域（`balance.`/`income.`）③空值原因域（`snapshot`/`ext`）。看上下文判断 |
 
@@ -164,7 +169,7 @@ last-reviewed: 2026-12-13
 
 **第 1 周（按任务深入）**
 8. `screening/engine.py` + `dsl/`（如果要做指标/筛选）
-9. `codegraph`/import 图：`uv run python scripts/onboarding_metrics.py --compare <baseline>`；当前复核入口为 `reports/211` §3，旧数字只看历史基线
+9. `codegraph`/import 图：`uv run python scripts/onboarding_metrics.py --compare <baseline>`；当前复核入口为 `reports/212`，旧数字只看历史基线
 10. **门禁**：`scripts/check_rework_guards.py`（一条命令跑 RG1–RG10）——代码语义与仓库完整性两组
     （编号唯一 / supersede 闭环 / 真相源不引用作废结论 / 测试资产必须入库）；仓库完整性部分在 `scripts/repo_integrity_guards.py`，带基线棘轮 `docs/evidence/repo-integrity-baseline.json`
 11. **提交钩子**：`.githooks/pre-commit`（已装，`core.hooksPath=.githooks`）提交时自动跑上面门禁 + 对暂存快照的 ruff
@@ -189,7 +194,7 @@ last-reviewed: 2026-12-13
 ## 9. 当前删除决策与后续简化
 
 **先读 `AGENTS.md` 的不要删清单，再查 tests/scripts/spec/runbooks/打包消费者。**
-`reports/136` 已 historical，只能追溯；本次复核见 `reports/211`（last-reviewed 2026-12-13）。
+`reports/136` 已 historical，只能追溯；本次复核见 `reports/212`（last-reviewed 2026-12-18）；`reports/211` 已 superseded、仅追溯。
 **本次没有找到新的、已证明安全的现行文件删除项。**
 
 - **已移除，勿重复派工**：`_domestic_direct`、预览页、旧公共遮蔽别名、运行时 CSMAR 裁定器及已删的一次性脚本。

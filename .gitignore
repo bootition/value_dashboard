@@ -58,6 +58,8 @@ findings.md
 progress.md
 .planning/
 .workbuddy/
+# Private per-task evidence/review dirs (kept on disk for audit; never committed)
+/.task*/
 
 # Machine evidence artifacts (only ever tracked deliberately, never swept)
 docs/evidence/evidence-s0/

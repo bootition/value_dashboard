@@ -1,0 +1,512 @@
+{
+  "schema": 1,
+  "generated_at_cn": "2026-12-16T19:29:55.235451+08:00",
+  "source_report": "D:\\AI聊天专用文件夹\\价值看板_磁盘内容清单与清理决策报告_2026-12-16.md",
+  "authorization": {
+    "user_selected": "先清测试残留",
+    "scope": "仅报告列出的 122 个旧测试目录；TEMP 仅按 owner/active/age 规则处理，本次实际命中 0 个",
+    "not_authorized": [
+      "D:\\vdspeed",
+      "D:\\vdk2",
+      "C:\\vdspeed",
+      "D:\\Mr.Q\\掌控经济\\.vd-rehearsal-star-volume",
+      ".planning/maintenance-backup-*",
+      "冷归档",
+      "正式数据库与备份"
+    ]
+  },
+  "policy": {
+    "metadata_only_no_database_contents": true,
+    "sql_against_formal_database": false,
+    "selection": "D:\\ 直属、报告清单内、非链接/重解析、无 .vd-active、最后写入早于 21 天且元数据可读；临时根另按 owner/active/age 规则",
+    "boundary": "删除仅由主控在确认无 Python/DuckDB/pytest 活动进程后执行；按显式路径，不做 glob 清扫"
+  },
+  "inventory": {
+    "before": {
+      "captured_ns": 1797416270326331300,
+      "groups": {
+        "test_residuals": {
+          "count": 122,
+          "logical_bytes": 21462293751,
+          "physical_estimate_bytes": 21306745106
+        },
+        "copies": {
+          "count": 4,
+          "logical_bytes": 198332446375,
+          "physical_estimate_bytes": 170247772333
+        },
+        "other": {
+          "count": 2,
+          "logical_bytes": 30805578577,
+          "physical_estimate_bytes": 30769842442
+        },
+        "cold": {
+          "count": 3,
+          "logical_bytes": 9127924897,
+          "physical_estimate_bytes": 9124369701
+        },
+        "main_db": {
+          "count": 2,
+          "logical_bytes": 30544252928,
+          "physical_estimate_bytes": 0
+        },
+        "temp_vd_roots": {
+          "count": 113,
+          "logical_bytes": 211904260,
+          "physical_estimate_bytes": 109334528
+        },
+        "planning_backups": {
+          "count": 17,
+          "logical_bytes": 1454571047,
+          "physical_estimate_bytes": 1450839024
+        },
+        "worktrees": {
+          "count": 9,
+          "logical_bytes": 9298988895,
+          "physical_estimate_bytes": 3046314768
+        }
+      }
+    },
+    "after": {
+      "captured_ns": 1797418756834857400,
+      "groups": {
+        "test_residuals": {
+          "count": 0,
+          "logical_bytes": 0,
+          "physical_estimate_bytes": 0
+        },
+        "copies": {
+          "count": 4,
+          "logical_bytes": 198332446375,
+          "physical_estimate_bytes": 170247772333
+        },
+        "other": {
+          "count": 2,
+          "logical_bytes": 30805578577,
+          "physical_estimate_bytes": 30769842442
+        },
+        "cold": {
+          "count": 3,
+          "logical_bytes": 9127924897,
+          "physical_estimate_bytes": 9124369701
+        },
+        "main_db": {
+          "count": 2,
+          "logical_bytes": 30544252928,
+          "physical_estimate_bytes": 30544252928
+        },
+        "temp_vd_roots": {
+          "count": 81,
+          "logical_bytes": 56343854,
+          "physical_estimate_bytes": 0
+        },
+        "planning_backups": {
+          "count": 17,
+          "logical_bytes": 1454571047,
+          "physical_estimate_bytes": 1450839024
+        },
+        "worktrees": {
+          "count": 9,
+          "logical_bytes": 9303465910,
+          "physical_estimate_bytes": 3046314768
+        }
+      }
+    }
+  },
+  "cleanup": {
+    "plan_schema": "authorized-low-risk-test-cleanup-v1",
+    "selected_test_roots": 122,
+    "held_test_roots": 0,
+    "removed_test_roots": 122,
+    "failed_test_roots": 0,
+    "selected_logical_bytes": 21462293751,
+    "free_before_bytes": {
+      "C:": 110901202944,
+      "D:": 101116690432
+    },
+    "free_after_bytes": {
+      "C:": 110901202944,
+      "D:": 122578862080
+    },
+    "observed_free_delta_bytes": {
+      "C:": 0,
+      "D:": 21462171648
+    },
+    "free_space_measurement": "Get-CimInstance Win32_LogicalDisk immediately before and after the same execute invocation",
+    "temp_prune": {
+      "owned_before_dirs": 13,
+      "owned_after_dirs": 13,
+      "removed_this_run": 0,
+      "error": null
+    },
+    "removed_paths": [
+      "D:\\vd-accept-1077",
+      "D:\\vd-accept-2185",
+      "D:\\vd-accept-a4-synth",
+      "D:\\vd-accept-a4b-synth",
+      "D:\\vd-agent17-test-run-20261118",
+      "D:\\vd-e2e-6ec4ca",
+      "D:\\vd-idx",
+      "D:\\vd-inst-12857",
+      "D:\\vd-inst-24182",
+      "D:\\vd-inst-27858",
+      "D:\\vd-inst-31587",
+      "D:\\vd-manual-181548",
+      "D:\\vd-prewarm-copy-2111",
+      "D:\\vd-risk-export",
+      "D:\\vd-selfaudit-223037",
+      "D:\\vd-test-3rd-175634",
+      "D:\\vd-test-ah-180018",
+      "D:\\vd-test-ah2-180205",
+      "D:\\vd-test-asof-175838",
+      "D:\\vd-test-asof2-175843",
+      "D:\\vd-test-asof3-175848",
+      "D:\\vd-test-asof4-175852",
+      "D:\\vd-test-asof5-175857",
+      "D:\\vd-test-dsl-181124",
+      "D:\\vd-test-dsl2-181151",
+      "D:\\vd-test-final-175025",
+      "D:\\vd-test-final3-200516",
+      "D:\\vd-test-final4-215155",
+      "D:\\vd-test-full-181221",
+      "D:\\vd-test-inst-203612",
+      "D:\\vd-test-inst2-203620",
+      "D:\\vd-test-r2-175919",
+      "D:\\vd-test-r2b-175921",
+      "D:\\vd-test-ready-181545",
+      "D:\\vd-test-ready2-181552",
+      "D:\\vd-test-ready3-183019",
+      "D:\\vd-test-ready4-192859",
+      "D:\\vd-test-rerun-172431",
+      "D:\\vd-test-s1fix-174700",
+      "D:\\vd-test-s1fix2-174813",
+      "D:\\vd-test-s1fix3-174820",
+      "D:\\vd-verify-r3-2846112753",
+      "D:\\vd-verify-r3-525931432",
+      "D:\\vd-verify-r3-fake-343126237",
+      "D:\\vd-verify-r3-fc-279422645",
+      "D:\\vd-verify-r3-final-32230",
+      "D:\\vd-verify-r3-synth-1713715238",
+      "D:\\vd-verify-stage2-9f1c",
+      "D:\\vd-verify-stage2-scratch",
+      "D:\\vdtest-1794987953",
+      "D:\\vdtest-1794987962",
+      "D:\\vdtest-1794987974",
+      "D:\\vdtest-1794988575",
+      "D:\\vdtest-1794989647",
+      "D:\\vdtest-1794989690",
+      "D:\\vdtest-1794992774",
+      "D:\\vdtest-1795067286",
+      "D:\\vdtest-1795067293",
+      "D:\\vdtest-1795067311",
+      "D:\\vdtest-1795067316",
+      "D:\\vdtest-1795067325",
+      "D:\\vdtest-1795067330",
+      "D:\\vdtest-1795067338",
+      "D:\\vdtest-1795067345",
+      "D:\\vdtest-1795067433",
+      "D:\\vdtest-1795067443",
+      "D:\\vdtest-1795067461",
+      "D:\\vdtest-1795067465",
+      "D:\\vdtest-1795067470",
+      "D:\\vdtest-1795067984",
+      "D:\\vdtest-1795067991",
+      "D:\\vdtest-1795067996",
+      "D:\\vdtest-1795068002",
+      "D:\\vdtest-1795068202",
+      "D:\\vdtest-1795068298",
+      "D:\\vdtest-1795068878",
+      "D:\\vdtest-1795069204",
+      "D:\\vdtest-1795069213",
+      "D:\\vdtest-1795069427",
+      "D:\\vdtest-1795069605",
+      "D:\\vdtest-1795070140",
+      "D:\\vdtest-1795070448",
+      "D:\\vdtest-1795070870",
+      "D:\\vdtest-1795070873",
+      "D:\\vdtest-1795070881",
+      "D:\\vdtest-1795070885",
+      "D:\\vdtest-1795070890",
+      "D:\\vdtest-1795070957",
+      "D:\\vdtest-1795071627",
+      "D:\\vdtest-1795071630",
+      "D:\\vdtest-1795071637",
+      "D:\\vdtest-1795071643",
+      "D:\\vdtest-1795071649",
+      "D:\\vdtest-1795071656",
+      "D:\\vdtest-1795071675",
+      "D:\\vdtest-1795072255",
+      "D:\\vdtest-1795072306",
+      "D:\\vdtest-1795072313",
+      "D:\\vdtest-1795072321",
+      "D:\\vdtest-1795072476",
+      "D:\\vdtest-1795072523",
+      "D:\\vdtest-1795072572",
+      "D:\\vdtest-1795072637",
+      "D:\\vdtest-1795073118",
+      "D:\\vdtest-1795073837",
+      "D:\\vdtest-1795073843",
+      "D:\\vdtest-1795073849",
+      "D:\\vdtest-1795073858",
+      "D:\\vdtest-1795073865",
+      "D:\\vdtest-1795073888",
+      "D:\\vdtest-1795074233",
+      "D:\\vdtest-1795074724",
+      "D:\\vdtest-1795074795",
+      "D:\\vdtest-1795074819",
+      "D:\\vdtest-1795074836",
+      "D:\\vdtest-1795074851",
+      "D:\\vdtest-1795074912",
+      "D:\\vdtest-1795074926",
+      "D:\\vdtest-1795074939",
+      "D:\\vdtest-1795074949",
+      "D:\\vdtest-1795074962",
+      "D:\\vdtest-1795074969"
+    ],
+    "note": "报告授权前，D: 空闲 101,116,690,432 B；执行后 122,578,862,080 B。观察到的 +21,462,171,648 B 与逐目录逻辑大小 21,462,293,751 B 接近但不声称完全相等（同机并发活动与分配粒度）。C: 无变化。"
+  },
+  "preserved": {
+    "production_data_main_worktree": [
+      {
+        "path": "D:\\Mr.Q\\掌控经济\\value-dashboard\\data\\valuedashboard.duckdb",
+        "exists": true,
+        "bytes": 30457737216,
+        "is_dir": false,
+        "mtime_ns": 1796983644066880500
+      },
+      {
+        "path": "D:\\Mr.Q\\掌控经济\\value-dashboard\\data\\valuedashboard.sqlite",
+        "exists": true,
+        "bytes": 86515712,
+        "is_dir": false,
+        "mtime_ns": 1796999689125042300
+      },
+      {
+        "path": "D:\\Mr.Q\\掌控经济\\value-dashboard\\data\\screening_snapshot.duckdb",
+        "exists": true,
+        "bytes": 480784384,
+        "is_dir": false,
+        "mtime_ns": 1796983661338448300
+      },
+      {
+        "path": "D:\\Mr.Q\\掌控经济\\value-dashboard\\data\\valuedashboard.bak-20261119174216.sqlite",
+        "exists": true,
+        "bytes": 80007168,
+        "is_dir": false,
+        "mtime_ns": 1795081317801107000
+      },
+      {
+        "path": "D:\\Mr.Q\\掌控经济\\value-dashboard\\data\\backup_accept",
+        "exists": true,
+        "entries": [
+          {
+            "name": "hk_dividends_before_fx_repair_20261114_205310.parquet",
+            "bytes": 139672,
+            "is_dir": false
+          },
+          {
+            "name": "valuedashboard.PRE-AGENT-20261125-194129.sqlite",
+            "bytes": 85409792,
+            "is_dir": false
+          }
+        ]
+      }
+    ],
+    "cold_archives": [
+      {
+        "path": "D:\\vd-cold-archive",
+        "exists": true,
+        "bytes": null,
+        "is_dir": true,
+        "mtime_ns": 1788502986462830000
+      },
+      {
+        "path": "D:\\vd-cold-archive-raw-staging",
+        "exists": true,
+        "bytes": null,
+        "is_dir": true,
+        "mtime_ns": 1794789716955512300
+      },
+      {
+        "path": "D:\\vd-cold-archive-20261115-r17",
+        "exists": true,
+        "bytes": null,
+        "is_dir": true,
+        "mtime_ns": 1794746022878642500
+      }
+    ],
+    "database_copies_untouched": [
+      {
+        "path": "D:\\vdspeed",
+        "logical_bytes": 113939998561,
+        "physical_estimate_bytes": 85855329664,
+        "files": 149
+      },
+      {
+        "path": "D:\\vdk2",
+        "logical_bytes": 28156891136,
+        "physical_estimate_bytes": 28156891136,
+        "files": 2
+      },
+      {
+        "path": "C:\\vdspeed",
+        "logical_bytes": 28159130413,
+        "physical_estimate_bytes": 28159130413,
+        "files": 3
+      },
+      {
+        "path": "D:\\Mr.Q\\掌控经济\\.vd-rehearsal-star-volume",
+        "logical_bytes": 28076426265,
+        "physical_estimate_bytes": 28076421120,
+        "files": 6
+      }
+    ],
+    "database_copy_physical_estimate_total": 170247772333,
+    "planning_maintenance_backups_untouched": [
+      {
+        "path": "D:\\Mr.Q\\掌控经济\\value-dashboard\\.planning\\maintenance-backup-bs-subjects-20261118_181024",
+        "logical_bytes": 2359,
+        "physical_estimate_bytes": 0
+      },
+      {
+        "path": "D:\\Mr.Q\\掌控经济\\value-dashboard\\.planning\\maintenance-backup-bs-subjects-20261118_200206",
+        "logical_bytes": 4112,
+        "physical_estimate_bytes": 0
+      },
+      {
+        "path": "D:\\Mr.Q\\掌控经济\\value-dashboard\\.planning\\maintenance-backup-core-tier1-null-20261208_150318",
+        "logical_bytes": 1528,
+        "physical_estimate_bytes": 0
+      },
+      {
+        "path": "D:\\Mr.Q\\掌控经济\\value-dashboard\\.planning\\maintenance-backup-etf-cashflow-20261117_122347",
+        "logical_bytes": 50181612,
+        "physical_estimate_bytes": 50181612
+      },
+      {
+        "path": "D:\\Mr.Q\\掌控经济\\value-dashboard\\.planning\\maintenance-backup-etf-cashflow-20261117_135217",
+        "logical_bytes": 50190122,
+        "physical_estimate_bytes": 50190122
+      },
+      {
+        "path": "D:\\Mr.Q\\掌控经济\\value-dashboard\\.planning\\maintenance-backup-lineage-backfill-20261117_142606",
+        "logical_bytes": 4126,
+        "physical_estimate_bytes": 0
+      },
+      {
+        "path": "D:\\Mr.Q\\掌控经济\\value-dashboard\\.planning\\maintenance-backup-p06-contract-liab-20261117_122028",
+        "logical_bytes": 205784168,
+        "physical_estimate_bytes": 205784168
+      },
+      {
+        "path": "D:\\Mr.Q\\掌控经济\\value-dashboard\\.planning\\maintenance-backup-p06-contract-liab-history-20261118_172617",
+        "logical_bytes": 206083377,
+        "physical_estimate_bytes": 205783557
+      },
+      {
+        "path": "D:\\Mr.Q\\掌控经济\\value-dashboard\\.planning\\maintenance-backup-p06-insurance-contract-liability-20261117_151246",
+        "logical_bytes": 437131,
+        "physical_estimate_bytes": 0
+      },
+      {
+        "path": "D:\\Mr.Q\\掌控经济\\value-dashboard\\.planning\\maintenance-backup-restore-cashflow-20250630-20261117_151229",
+        "logical_bytes": 53560923,
+        "physical_estimate_bytes": 53560923
+      },
+      {
+        "path": "D:\\Mr.Q\\掌控经济\\value-dashboard\\.planning\\maintenance-backup-share-align-20261116_210910",
+        "logical_bytes": 3754,
+        "physical_estimate_bytes": 0
+      },
+      {
+        "path": "D:\\Mr.Q\\掌控经济\\value-dashboard\\.planning\\maintenance-backup-star-volume-20261117_122019",
+        "logical_bytes": 1958836,
+        "physical_estimate_bytes": 0
+      },
+      {
+        "path": "D:\\Mr.Q\\掌控经济\\value-dashboard\\.planning\\maintenance-backup-star-volume-rows-20261117_185446",
+        "logical_bytes": 881032381,
+        "physical_estimate_bytes": 881032381
+      },
+      {
+        "path": "D:\\Mr.Q\\掌控经济\\value-dashboard\\.planning\\maintenance-backup-stock-beta-20261118_173418",
+        "logical_bytes": 343,
+        "physical_estimate_bytes": 0
+      },
+      {
+        "path": "D:\\Mr.Q\\掌控经济\\value-dashboard\\.planning\\maintenance-backup-stock-beta-20261118_173542",
+        "logical_bytes": 1020014,
+        "physical_estimate_bytes": 0
+      },
+      {
+        "path": "D:\\Mr.Q\\掌控经济\\value-dashboard\\.planning\\maintenance-backup-technical-indicators-20261117_122132",
+        "logical_bytes": 2233941,
+        "physical_estimate_bytes": 2233941
+      },
+      {
+        "path": "D:\\Mr.Q\\掌控经济\\value-dashboard\\.planning\\maintenance-backup-yoy-calibers-20261117_122034",
+        "logical_bytes": 2072320,
+        "physical_estimate_bytes": 2072320
+      }
+    ],
+    "planning_backup_physical_estimate_total": 1450839024,
+    "hardlink_observation": {
+      "description": "D:\\d 下的 valuedashboard.duckdb 不是独立备份，而是正式 DuckDB 的硬链接（links=2，同尺寸）；删除链接不释放物理空间，故保留。",
+      "fsutil": {
+        "D:\\Mr.Q\\掌控经济\\value-dashboard\\data\\valuedashboard.duckdb": {
+          "exit_code": 0,
+          "stdout": [
+            "\\Mr.Q\\掌控经济\\value-dashboard\\data\\valuedashboard.duckdb",
+            "\\d\\Mr.Q\\掌控经济\\_vd_shares_cmp_901\\valuedashboard.duckdb"
+          ],
+          "stderr": ""
+        },
+        "D:\\d\\Mr.Q\\掌控经济\\_vd_shares_cmp_901\\valuedashboard.duckdb": {
+          "exit_code": 0,
+          "stdout": [
+            "\\Mr.Q\\掌控经济\\value-dashboard\\data\\valuedashboard.duckdb",
+            "\\d\\Mr.Q\\掌控经济\\_vd_shares_cmp_901\\valuedashboard.duckdb"
+          ],
+          "stderr": ""
+        }
+      },
+      "inventory_links": {
+        "formal": [
+          {
+            "sample_path": "D:\\Mr.Q\\掌控经济\\value-dashboard\\data\\valuedashboard.duckdb",
+            "links": 2,
+            "bytes": 30457737216,
+            "device": 15442344018301283135,
+            "inode": 13229323905565982
+          }
+        ],
+        "d_drive": [
+          {
+            "sample_path": "D:\\d\\Mr.Q\\掌控经济\\_vd_shares_cmp_901\\valuedashboard.duckdb",
+            "links": 2,
+            "bytes": 30457737216
+          }
+        ]
+      }
+    }
+  },
+  "pending_decisions": [
+    "四份数据库/彩排副本（D:\\vdspeed、D:\\vdk2、C:\\vdspeed、D:\\Mr.Q\\掌控经济\\.vd-rehearsal-star-volume）未删除；物理估算合计见 preserved.database_copy_physical_estimate_total，保留原报告需用户另行裁决。",
+    "17 个 .planning/maintenance-backup-* 目录未删除；报告 §3.2 建议清理的部分仍需单独确认，不得泛删 .planning。",
+    "本次未删除任何维护备份、冷归档、正式数据库/备份、worktrees 或当前审查证据；用户选择范围仅为测试残留。"
+  ],
+  "residual_limits": [
+    "121 个 TEMP 之外的旧目录不在本工具或本轮授权范围；本轮仅删报告清单中的 D:\\ 测试目录。",
+    "TEMP 的 vd-* 根从 113 降到 81 属于同机并发的 scoped pytest/其他进程清理，本轮 temp_hygiene 实际删除 0 个；不得把该变化归因于本轮释放空间计算。",
+    "报告的 C:/D: 初始空闲数字为 2026-12-16 报告时快照（C 103.22 GB / D 94.21 GB）；本证据只采用执行前后同一时点实测值，不把报告估算当实际释放。",
+    "当前 worktree 的 data/ 不是正式数据；正式文件在主工作树，已只读 stat 确认存在，未做任何 SQL 或内容读取。",
+    "物理字节估算来自元数据与链接计数，不能替代 Windows 簇分配/压缩/其他进程影响；逐项实际回收量以卷空闲差值为准。"
+  ],
+  "private_evidence": [
+    ".task262-disk-audit/current_inventory.json",
+    ".task262-disk-audit/cleanup_plan.json",
+    ".task262-disk-audit/cleanup_result.json",
+    ".task262-disk-audit/authorized_cleanup_summary.json",
+    ".task262-disk-audit/after_cleanup_inventory.json"
+  ]
+}

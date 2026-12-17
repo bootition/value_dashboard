@@ -3,7 +3,7 @@ title: 运行期硬约束知识库（Ops Knowledge Base）
 status: approved
 category: runbooks
 created: 2026-09-01
-last-reviewed: 2026-12-13
+last-reviewed: 2026-12-18
 supersedes: null
 ---
 
@@ -311,6 +311,10 @@ supersedes: null
 | D61 | **分析师一致预期只能「从现在开始打点」，且源数据有重复行**：`ak.stock_profit_forecast_em` 只返回**当期快照**（无历史、不可回补），因此建 `analyst_forecast_snapshot`（主键 `snapshot_date+stock_code+fiscal_year`）并接进自动更新（每天最多 1 次，失败只 partial）。源端内部 6 页拼接重叠 → 2,802 行里 **442 只股票重复**（载荷逐字相同），去重后真实覆盖 **2,360 只 = 42.3%**（此前按行数报的 50.3% 是虚高）。**越晚开始打点，历史越短**——这是唯一一个「今晚不做就永远没有」的数据 | `reports/139` §11.4；`app/core/analyst_forecast.py`；`data_forecast-snapshot.md` |
 | D62 | **当前 DuckDB schema 版本 = 48**（v47 = `roce_10y_min`/`roce_10y_cv`；v48 = `balance_sheet` 7 个补采科目 + `macro_series`/`bond_yield_curve`/`stock_beta`/`analyst_forecast_snapshot` 四表）。新增这四张表目前只有「抓取脚本」一个消费者，**按 D38 必须在下一个指标落地时接上真实消费方**（GDP→#8、CPI→#34/#41、AAA 利差→#3/#5/#35、beta→#24、一致预期→#13），否则按零引用表处理 | `reports/139` §11.4；`app/core/storage/schema.py` |
 | D63 | **机构持仓域 `institution_holdings`（schema v49）**：唯一实现 `app/core/institution_holdings.py` + `scripts/fetch_institution_holdings.py`（默认 dry-run / `--yes` 单写者锁 / `--resume` / 逐期逐股隔离）。**数据源必须绕过 akshare 的 `stock_report_fund_hold`**：东财 `dataapi/zlsj/list` 返回 **22** 个字段，akshare 1.18.81 按 **23** 列名套用，导致从第 3 列起整体左移一格并丢掉 9 个字段（含 `FREESHARES_RATIO`）——「股票代码」列里出现市值就是这个原因。直接读具名字段即可，`FREESHARES_RATIO` 是**百分数**、`TOTAL_SHARES` 是**股**。口径：6 类持有人（基金/QFII/社保/券商/保险/信托）、**2005-06-30 起**、全市场 × 1 期 = 1 次请求（11 页/约 6 秒）。正式库已回补 432,523 行 / 86 期 / 5,934 只、失败 0。首个消费方 = #17 CANSLIM 的 I 项（必须过滤 `ratio_of_float IS NOT NULL`）；按 D38 已登记零引用条目 | `reports/139` §11.4；`app/core/institution_holdings.py`；`.planning/2026-11-18-indicator-feasibility-audit/out/inst_holdings_probe.md` |
+
+| D64 | **初始化与维护写入有独立的数据影响**：`init_duckdb_schema` 不只执行 DDL，还会执行迁移 DML（例如 `stock_meta.is_listed=NULL→TRUE`、schema_migrations、raw_response_archive_valid_hash/partitions），可能改变后续修复的候选集合。在既有数据库上调用必须属于显式批准的 `exclusive_update(已验证的 duckdb_path)` 写路径，预览不要调用。目标表的 COPY 备份不承诺回滚 schema 初始化或所有其他数据迁移；若初始化先于备份，报告必须分别披露初始化影响与目标写结果。`DuckDBStore.write_connection()` 仅提供写连接和内部锁，**不是事务**；要求数据、fetch_batch、source_audit 一并成功或回滚，必须使用同一 `DuckDBStore.transaction()` 的 BEGIN/COMMIT/ROLLBACK。维护写数应按锁内同一谓词实测前后值，不把计划长度或驱动 rowcount 当事实；写后目标谓词仍不为零应校验失败并回滚，不得宣称零写入。备份写入目的地统一经 `scripts/_maintenance_safety.py::resolve_backup_destination` / `resolve_backup_root`：只允许项目 `.planning` 或已验证 TEST/STAGING `run_root` 内的路径，检查真实锚点与父链，不能将 resolve 后的正式 `data` 根或 junction 目标反过来当授权根；拒绝 `..`、嵌套链接和父链文件。`reserve_backup_cohort` 为每个备份组原子创建保持原时间戳前缀的唯一目录，冲突取有界序号，不覆盖或隐式复用旧快照；报告与日志使用实际目录。COPY 是 Parquet 文件产物，不是只读 SQL 事实。保险 `repair(yes=True)` 必须 `backup=True` 且锁路径解析后与该 store 的 `duck.db_path` 相同；有候选和零候选都先检查写意图，合法零候选不取锁、不备份，`yes=False` 仍可只读预览。只读恢复的输入路径不可与备份输出目的地混为同一授权类别 | `app/core/storage/schema.py:1770,1979-2039`；`app/core/storage/duckdb_store.py:1474,1705`；`tests/regression/test_revert_sse_circ_guard.py`；`scripts/_maintenance_safety.py`；`tests/regression/test_insurance_liability_transaction.py` |
+
+| D65 | **测试临时根与磁盘残留清理的边界**：pytest 定向入口只用 `scripts/scoped_pytest.py`（建根后 finally 严格删根；默认只清有主/历史有界模式且受 active/PID/链接/身份保护）；禁止手搓 `mktemp`/`--basetemp` 留根。`scripts/temp_hygiene.py` 默认只预览，删除只走同父隔离+逐项身份/类型/子进程核验，失败显式报 `cleanup_failed`；`--include-legacy` 仅认有界历史命名，不按宽前缀碰同名 foreign 目录；S1 包装器开跑前也会调用它回收旧 owned 根。2026-12-16 用户只授权“先清测试残留”：已按清单清理旧测试根，`D:\vdspeed`/`D:\vdk2`/`C:\vdspeed`/彩排目录、`.planning/maintenance-backup-*`、`D:\vd-cold-archive*`、正式库与 `data/backup_accept`、worktrees 均未删除（`D:\d` 中 DB 是正式库硬链接，不是备份）。实际释放空间、保留清单与未决副本见 `docs/evidence/evidence-disk-hygiene-2026-12-16.json`；不得为清理在正式库上执行任何 SQL（含 SELECT）或自动跑维护备份 | `reports/212_FIRST_PRINCIPLES_REMEDIATION_2026-12-13.md`；`docs/evidence/evidence-disk-hygiene-2026-12-16.json`；`scripts/temp_hygiene.py`；`scripts/scoped_pytest.py`；`scripts/s1-pytest.ps1` |
 
 | I-RANKMODE | **横截面排名不再铺扁平字段，改为条件级 `rank_mode`**（方案 C，`reports/142`）：历史上为 155 个可排名指标各铺 6 条派生字段（`{指标}_market_rank` / `_industry_percentile` / `_sw2_rank` …）= **930 条**，与 DSL 的 `rank()/rank_industry()/percentile()/zscore()` 重复实现，且把主指标淹没（ROCE 独占 21 条）。现在条件里写 `{"field":"pe_ttm","rank_mode":"sw2_rank"}`，后端 `expand_rank_modes()` 在**入口**展开成 `pe_ttm_sw2_rank` 复用既有 SQL。**旧字段名写法仍兼容**。新增派生字段前先自问：DSL 函数是不是已经能表达了？ | `reports/142` §4 |
 | I-PCTUNIT | **`*_market_percentile` 存的是 0–1 小数，单位必须声明为 ratio 而不是 plain**：声明成 plain 时用户输入 90（想要前 10%）会命中 0 只且**不报错**。已实测：`>=0.9` → 399 只，`>=90` → 0 只 | `reports/142` §3 |
@@ -938,7 +942,9 @@ supersedes: null
 | I-CONSERV | **二次意见整体比审计更保守（**剔除 183/184 两格后为 6/9 家**，T1 中位低 3%–8%），方向是「审计略偏乐观」而非「审计偏保守」。** 这意味着：**用审计结论做买入决策时，实际安全边际比报告写的还要小一点。** 唯一大幅反向的是宁沪（+30.9%），但那是区间宽度之争（剩余年限未知 → 条件区间拉宽），不是估值方法之争。规则：**引审计买点时，向下取整而不是向上** | `reports/206` §1 |
 | I-GRABCHECK | **`grab.py` 不是每家公司都输出财务数据。** 东鹏的 `grab.py` 是纯网页搜索脚本（抓市占率），跑出来只有 4KB、不含任何财务。补救办法：另写通用脚本 `scripts/analysis/pack_db.py <code>` 输出标准财务包再拼接。规则：**跑二次意见前先看 `PACK.txt` 大小，低于 15KB 就要怀疑缺财务数据**（正常 23–49KB） | `reports/206` §5 |
 
-## 63. 2026-12-13 工程验证与状态语义：同一索引、未知不等于正常（`reports/211`）
+## 63. 2026-12-13 工程验证与状态语义：同一索引、未知不等于正常（`reports/211` → `reports/212`）
+
+> 2026-12-13 审计基线 `reports/211` 已被 `reports/212` 取代；下列 C-* 的验证语义仍有效，当前修复/验收、SQL 证明器有界范围与明确残余以 `reports/212` §3.2 与 `docs/evidence/evidence-first-principles-remediation-2026-12-13.json` 为准。
 
 | # | 约束 | 依据 |
 |---|---|---|
@@ -946,6 +952,8 @@ supersedes: null
 | C-DUEFAIL | **自动更新到期检查的未知异常沿 `raw` 退回整轮**，不可折成空原因（那等于停止调度）；也不是伪造 qfq/retry 的乐观理由。disabled/paused/write-lock 这些明确的判断仍是原始不启动语义；子进程与实际更新的锁不变 | `app/web/main.py::auto_update_due_reason`；`tests/regression/test_auto_update_due_gate.py` |
 | C-WORKTREE | **worktree 用 `--porcelain` 采集；去除路径时只移除前缀和换行，不做 blank strip。** 机器格式里的 HEAD/branch 不算额外 worktree；租约探测失败 = WARN（未知），不能说无人占用 | `scripts/session_preflight.py`；`tests/regression/test_session_preflight.py` |
 | C-SUCCESSMEANING | **进程/轮次完成 ≠ 数据已经追平。** `last_success_at`、health、heartbeat 不能独立证明 qfq/retry 已清；业务追平要有持久 pending 和最后追平时间。21:30 qfq 旁路只是不再按缺口触发的防整夜空转权衡，不能冒称强制补齐 | `app/core/auto_update.py`；`app/web/main.py`；`reports/202` |
+| C-SQLBOUNDED | **`verify_no_dangerous_maintenance.py` 是有界 AST 证明器，不是任意 Python/SQL 的安全证明。** Tier 1（helper import-set、模块级/import-time 与模块顶层调用链动态 SQL）、Tier 2（`sys.argv`/`os.environ`/`os.getenv`/`input()` 及声明的简单传播形态）之外，argparse/config/DB 元数据驱动动态 SQL、高阶回调传参、动态反射/descriptor、函数返回容器/跨函数别名等是**明确残余**，可能仍为 0/0 并可注入；不得将自然扫描 0 violations 或“ACCEPT”外推为已防任意注入。 | `reports/212` §3.2；`.task261-sql-recheck-review/SUMMARY_recheck12.md`；`scripts/verify_no_dangerous_maintenance.py` |
+| C-HELPERIMPORT | **维护脚本的 canonical helper 以内容哈希信任，不走可篡改的 sys.path 优先序。** 合法 helper 改动必须同步 `_TRUSTED_HELPER_SHA256` 并重审；helper-importing 脚本只允许 canonical bootstrap（PROJECT_ROOT/SCRIPTS_DIR/REPO_ROOT），外部/动态 `sys.path` mutation、`sys.modules`/`__dict__` 注入、builtins/importlib/runpy/exec/eval 动态导入、shadow/多候选/hidden-exec 均 fail-closed（`<helper-integrity>`）；helper 函数的返回容器/返回 path 别名目前仍为明确残余，不宣称解除。 | `scripts/_maintenance_safety.py`；`reports/212` §3.2；`tests/regression/test_maintenance_scripts_safety.py` |
 
 ## 55-b. 2026-12-04 A/H 溢价必须分解：股息税 25pp 是盈亏线，最大折价来自正在缩水的资产
 

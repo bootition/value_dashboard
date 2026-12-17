@@ -1,0 +1,138 @@
+---
+title: 第一性原理修复与有界验收闭环（报告 212）
+status: approved
+category: reports
+created: 2026-12-16
+last-reviewed: 2026-12-18
+supersedes: reports/211_REWORK_COGNITIVE_AND_ARCHITECTURE_AUDIT_2026-12-13.md
+---
+
+# 第一性原理修复与有界验收闭环
+
+> 本报告是 211 §6 未闭环项的修复与有界验收记录，不是“所有缺陷已消灭”的声明。每个责任域先由实现者落盘，再交独立 reviewer 复现；缺陷回修后重新送审，REJECT→修复→独立 ACCEPT 的过程全部保留。最终机器事实、原始日志路径、源码提交与哈希见 `docs/evidence/evidence-first-principles-remediation-2026-12-13.json`；本文不手抄可由证据复算的计数。
+
+## 0. 一页结论
+
+211 指出的主要未闭环项已在明确范围内修复并获独立验收：结果列存取/恢复/再运行同源；Web 空库初始化与 CLI 共用排他锁且失败不缓存为就绪；维护脚本默认安全、显式确认、锁/备份/事务对应；进程终态与业务健康/值守事实分开；旧清理脚本 import-time 删除与扫描器盲区收口；StepProgressReporter 纵切与联合结构预算落地。
+
+验收不是“跑绿就完”。报告保留全部独立 REJECT：包括只读 SQL 边界、SQL 静态证明器多轮动态 SQL/污点/helper 导入绕过、C7 清理扫描器多轮顶层 SQLite 写入绕过。最终验收所依赖的边界是**明确威胁模型**：静态扫描器是有界 AST 分析器，不是任意 Python/SQL 的完备安全判定；语义上无法枚举的形态以“明确残余”列出，不把它们说成已防注入。
+
+本轮未执行生产 Web、真实浏览器 E2E、外部取数、部署或真实维护写正式库；正式数据库内容查询在严格约束下未被本验收使用（早期一次独立 reviewer 的只读事故已保留在 §6）。未完成事项、残余和过程偏差均在 §4–§8 列出。
+
+## 1. 目标、真正闭环对象与边界
+
+1. **结果列不是只在入口处转字符串。** `app/core/screening/engine.py::normalize_columns`、`app/web/api/screening.py::_normalized_result_columns` 与 `_prepare_run_rule_and_locks` 统一保存、读取、再运行及冻结指标锁；前端 `useScreeningColumns.ts` 与 ScreeningPage 的真实 POST、草稿、watchlist/CSV 消费者有对应行为回归。
+2. **Web 初始化不把失败的初始化缓存为就绪。** `app/web/main.py::_merge_initialization_readiness` 复用数据库路径对应的排他更新，区分持有锁等待、初始化失败、另一写者完成后的实际状态；初始化不是只读动作，也不是 DDL-only，运行期硬约束见 KB D64。
+3. **维护面把批准和锁证明分开。** 新增/强化 CLI 均有默认计划与真正绑定 argv 的显式批准；写路径要求 canonical confirm 与 `exclusive_update(已验证的 duckdb_path)`，再核 schema、备份、真实事务、调用点支配。`write_connection()` 不是入局即自动具备事务边界；deducted 目标、`fetch_batch`、`source_audit` 已在同一 `duck.transaction()` 并用中途故障验证回滚。
+4. **更新进程完成不再等同业务健康。** 状态策略、事实驱动的 `app/core/update_health.py` 与 `app/web/api/data_status.py::_with_operational_health` 分开进程状态与业务追平/持续缺失；controller、持久事实和前端展示各有真实消费者。
+5. **值守反馈必须被看见。** `update_health.py::read_watchdog_latest` 提供持久值守事实的 Web 消费入口，不再把 watchdog 留在控制台；前端保存/运行对象、按钮状态与说明使用同一响应式投影。
+6. **结构简化只承认已完成的纵向切片。** `update_parts/step_progress.py::StepProgressReporter` 建立类型边界并接线到流；`update.py` 与巨型 updater 未消失，不能称为全仓去耦或认知成本问题已全部消失。
+
+## 2. 按责任域的改动与独立验收
+
+| 责任域 | 改动/提交 | 独立验收记录 |
+|---|---|---|
+| I1 结果列全链 | `7852b54`、`2f0f833`；engine/API/前端同源投影与锁身份测试 | `review-results-semantic-chain` ACCEPT；`review-save-shape-contract` 自身契约领域 ACCEPT；I1 的拒收→回修史见 `.planning/2026-12-13-first-principles-remediation/progress.md` |
+| I2 初始化单写者 | `32cf704`；Web 初始化整段包入 `exclusive_update(duck.db_path)`，readiness 不再被后续缓存覆盖 | I2 独立验收记录（交付记录）；隔离锁冲突测试与 CLI 重入测试 |
+| I4/I5 状态与健康 | `f75e91f`、`6a55b93`、`6d3543b`；终态单点、业务健康事实、持久化及前端展示 | I4/I5 独立验收记录（交付记录）；隔离健康事实与 Web overlay 回归 |
+| I7 值守可见 | `61bf850`；watchdog 原子写持久报告、Web 读取并分级；runbook `service-watchdog.md` | I7 独立验收记录（交付记录）；隔离路径/坏 JSON/陈旧用例 |
+| I6 认知成本纵切 | `c98e588`（新模块先入库）、`e7be76d`（consumer 接线与联合预算） | I6 只验收 `StepProgressReporter` 纵向职责与 joint structure budget；不宣称巨型 updater 已重构 |
+| 冷库证明/范围 | `b27d103`、`9c0caae`、`6d1e736`；required/allowed/present 集合、file identity 与计划库存边界 | 冷库 scope 独立验收；hash 非密码学认证，非授权表不能被 pending 冒充 |
+| CSMAR 有限放行 | `219f1c3`、`f74c9db`、`99ae559`、`0a79aba`、`4d7f3fa`；共享原子写 core、三入口、repository、废弃 FI_T7、时区/残留引用 | CSMAR 独立验收；只覆盖三导入脚本，不是全仓统一仓储 |
+| 成交量修复 | `00e92b3`；三表同目标集、锁内候选、备份回读、提交前终检与回滚 | task-224/226/228/237/243/222 等独立验收（见最终证据 JSON 的 `independent_acceptances`） |
+| watchlist 迁移测试 | `ab1ffc6`；不硬编码版本、合成库迁移与幂等验证 | 独立合成库验证（交付记录） |
+| 清理脚本与 C7 扫描 | `_clean_overrides.py` 系列提交；最终 C7 复核对象 `61551b3` + 最终 SQL 证明器 `59b61f2` | task-32 C7 最终 ACCEPT（`.task32-cleanup-review/REVIEW_recheck_c7_7.md`）；task-261 最终 ACCEPT（`.task261-sql-recheck-review/SUMMARY_recheck12.md`） |
+| SQL 主扫描器收口 | `f6f3571`、`914a284`、`446c8e8`，此后多轮收口至最终提交（见 §3） | task-261 十二轮独立复审最终 ACCEPT；task-204 最终写路径/别名验收；task-78 全局反证终审记录见证据 JSON |
+
+前端真实本地 Node 命令（lint/类型检查/单元与组件测试/生产构建）及 `frontend/dist` 与 tracked `index.html` 的 manifest 由 `review-ui-state198` 归档；这只是 jsdom/编译与静态交付一致，不是真实浏览器、线上服务或部署验收。
+
+## 3. 维护脚本安全：从“证明域不可信”到最终有界证明器
+
+维护脚本安全不是一次改完的：211 之后先有 readonly AST 边界与 sql-ast-soundness 的独立 REJECT，再有 task-72/77 的 fresh/cold/CSMAR/调用图反例、只读 Query adapter 误报与 main dispatch 回归。修复采用“告知真实结构事实，不接受名字/注释/同名 helper/静态 token”的方向；最终证明器对锁、确认、schema/backup/transaction 支配、canonical helper import-set、冷库 required/allowed/present、CSMAR 有限注册、SQL literal/结构、动态 SQL 的来源均设失败关闭条件。
+
+### 3.1 SQL 证明器与 C7 的多轮 REJECT→回修→ACCEPT（全部保留）
+
+- 早期：旧 scanner 有真实 finding/violation 与大量误报并存；task-72/77 与 sql-ast-soundness 均未给全量 ACCEPT。修复后建立证据/日志入口，不将中间绿当最终。
+- C7 清理脚本专线：`_clean_overrides` 默认 dry-run、显式确认、锁→备份回读→按 id DELETE→回滚先独立通过；问题转到扫描器。C7 第 5 轮公开的多重顶层/动态 SQLite 写入反例（quoted dynamic、argparse、DB 元数据、helper shadow）逐轮修复。C7 第 6 轮（task-32）接受明确威胁模型与残余后 ACCEPT；此结论对 61551b3 冻结字节成立，其后只增扫描约束、不改 `_clean_overrides`。
+- SQL 主证明器（task-261）：从第 5 轮起公开并修复了 helper 外部绝对 `sys.path`/`sys.modules`/importlib、import 别名/from-import/global、argparse/config/DB 元数据/容器/闭包/返回/**args/**kwargs/默认参数、模块级 quoted dynamic、顶层调用链、`*args` 与 concat、模块顶层回调、helper sys 别名/切片/下标/`__dict__`/runpy/builtins 反射、with/文件二级污点、match 捕获、lambda 默认参数、dict/list 下标赋值/直调/get/slice/unpack、helper 条件/or/walrus 与 tuple/dict path 别名等反例。每一轮 reviewer 有真实 probe 与隔离子进程运行时证据（只使用私有临时 DuckDB/SQLite，不访问正式库内容），作者按完整族修复后 lead 复验、提交、重新冻结、重送独立复审。
+- 关键收敛决策：当“所有 argparse/config/manifest/DB 元数据/内部变量动态 SQL 都要求证明”会使数十个合法自然函数站点（清单见 `.task274-sql-repair6/remaining_after_exp3.txt`；涉及 x100/rebuild/cold_archive/backfill 等）全部判红并迫使大规模改写既有脚本时，lead 明确定义威胁模型：守卫对象是维护脚本误写/危险结构，不是恶意运维操作者的完整安全边界；Tier 1/2 强制边界之外列为 accepted residual，并在 212 和证据中逐项披露。该决策不是把已知强制边界反例放过：每一轮新发现的 Tier 1/2 漏检都继续回修，直到第 12 轮 reviewer 对 59b61f2 明确 ACCEPT。
+- 最终 task-261 第 12 轮独立复审：重跑 natural、full safety、定向、ruff 及第 7–12 轮全部反例矩阵与运行时；确认 R7–R11 阻断全闭、R12 条件族收口，无违反已声明 Tier 1/2 的新 fail-open，才给 ACCEPT（附残余清单）。
+
+### 3.2 威胁模型：Tier 1、Tier 2 与 accepted residual
+
+**强制拦截的 Tier 1**：helper import-set 完整性（允许的 canonical bootstrap 之外的外部/动态 `sys.path` mutation、`sys.modules`/`__dict__` 注入、`builtins.__import__`/importlib/runpy/exec/eval 等动态导入通道、shadow/多候选/hidden-exec）→ `<helper-integrity>`；模块级/import-time 的任何未证明动态 SQL fragment（含 quoted、DB 元数据、argparse、config、nested CTE/subquery）以及模块顶层（非 `if __name__`）可达未证明动态 SQL 函数的调用链 → `<dynamic>`。
+
+**强制拦截的 Tier 2**：真正外部源 `sys.argv`、`os.environ`、`os.getenv`、`input()`（含 import 别名/from-import/属性/getattr、`builtins.input`）及其通过赋值、global/nonlocal、容器/属性 mutation、闭包、返回值、`**kwargs`、`*args`、默认参数、With 文件读取链、match 捕获、lambda 默认参数、条件/or/walrus/元组解包/下标/切片等简单传播形态驱动的函数内动态 SQL → `<dynamic>`。
+
+**明确 accepted residual（不宣称防注入）**：
+1. `if __name__ == "__main__"` main guard 或普通函数体内，由 argparse/config/manifest/DB 元数据/operator 输入驱动的动态 SQL（自然函数站点清单见 `.task274-sql-repair6/remaining_after_exp3.txt`；残例包括 `resid_fn_*`、fixtures main-guard、inline main argparse/dbmeta、`taint_argparse_fn_entry`）。
+2. 通过高阶回调把显式外部值传入动态 SQL 的构造（`partial(run, sys.argv[1])()`、`map(run, sys.argv[1:])`、`sorted([...], key=run)` 等）。
+3. 其它未枚举 C1 getattr 反射/深层反射/动态 import 通道（`globals()["run"]()`、动态 `getattr` 名、`object.__getattribute__`、descriptor、`helper object.__getattribute__` 取 path/modules 等）。
+4. 类属性动态构建（非 class body 静态字面属性）、更复杂动态函数引用构造与函数返回容器/跨函数容器（例如 `def get(): return {"cb": run}; get()["cb"]`、更深嵌套返回容器、`lambda`/`def` 返回 `sys.path` 后的别名 mutation）。
+5. 既有 C1/C4/C5/C7 边界：例如 C1 getattr，C4 外部 helper/方法/list.sort/random.shuffle/立即 lambda，C5 容器 tuple/importlib/exec，C7 main/extra INSERT、main DROP、restore_boundary；helper 合法改动须同步 `_TRUSTED_HELPER_SHA256` 重审。
+
+这些残余与自然扫描的 0 violations 一致：自然 61 findings 中没有 violations，不代表所有残余被防住；残余类在独立探针下仍有 0/0 并能在隔离运行时注入，证据与清单保留。对外不得引用本报告称“SQL 证明器可防任意动态 SQL 注入”。
+
+### 3.3 其它关键维护修复与残余
+
+- CSMAR 三导入脚本采用有限表注册、标识符拒绝、真实 CLI/调用点证明与共享原子写；不是把任意 SQL 模板或公共 literal API 全面放行。合法全量重载也是受控操作，须兼有备份、真实事务、确认及协调锁。
+- Share-capital 数值不再直接引用计划长度；锁内候选、匹配、真实字段变化、完整修复与仍缺另一字段分别报告；revert 的更新后终态必须满足同一目标谓词，否则回滚及可见失败。
+- `init_duckdb_schema` 可能规范化 NULL 上市标志，也会写 schema/archive 的迁移数据。它可能改变后续 SQL 的候选；目标表备份不能被描述成 schema 初始化的全量回滚。
+- legacy `import_csmar.py` 仍有既存的 `INSERT ... SELECT *` 列数不匹配；隔离临时库中 balance_sheet 实测 BinderException 并回滚。本次只验证 dividends 的可完成正例，未改厂商数据语义，也不宣称默认全部导入源能成功。
+- 默认安全是行为变更：若干维护 CLI 的旧缺省（write）改为 dry-run，`main()` 变为可注入 `argv`，`repair(duck, dry_run)` 被移除；不是无声兼容承诺。
+- readonly/冷 DDL 证明是有界 file-local AST 证明，不是任意 Python 的完全安全判定。Unsupported 与 class-body callback 等未知不可证不可当安全；预算耗尽必须失败关闭。COPY 是文件产物，不是只读 SQL 事实。
+- 自动攻击回归使用 AST 或隔离子进程；Python audit hook 不覆盖 DuckDB/SQLite native open；加倍端点、真实临时库读回与 canary 是有界行为证据，不冒充 native 文件访问的完备证明。
+
+## 4. 已执行验证的层级
+
+- **最终独立证据**：`docs/evidence/evidence-first-principles-remediation-2026-12-13.json`（机器生成；包含 source HEAD、S1 日志计数/哈希、readonly facts、前端直接 Node 测试摘要、independent_acceptances 与关键源码哈希）。本文只引用路径，不手抄可复算数字。
+- **S1 全量回归**：仅由 lead 在其他会话测试/服务空闲后，按 `scripts/s1-pytest.ps1 tests/regression` 的包装器单次执行；它的实际日志、退出码、临时根清理与耗时写入最终证据 JSON（`s1.log` / `s1.log_sha256` / `s1.passed`）。不得把过去的 focused、scanner 自测或 Reviewer 的 full safety 称作全量 S1。
+- **SQL 独立复审**：task-261 第 12 轮在最终提交上复跑 natural、full safety 与定向测试，并重跑 R7–R12 的独立 probes 与隔离运行时；实际命令/计数见最终证据 JSON；见 `.task261-sql-recheck-review/SUMMARY_recheck12.md`。task-204 对写路径/备份/锁/别名边界的最终验收见 `.task204-final-sql-review/`；task-78 全局反证终审记录见最终证据。
+- **C7 独立复核**：task-32 第 7 轮复跑 fixtures_c7_5/6/7/8 与旧轮、`_clean_overrides` 干净对照、boundary 与 focused；`REVIEW_recheck_c7_7.md` 记录 ACCEPT 与残余。
+- **readonly 独立审查与当前纯 AST 复核**：历史全量 readonly 证据保存在 `.task177-review/full_readonly.log`；当前审计基于 current-readonly-facts（stable）和源码 AST，关键依赖仅在与候选同指纹时才能复用。最终证据标明 `not_a_current_s1_run` 与依赖变更清单。
+- **前端**：真实本地 module 命令运行 lint、test 类型检查、Node 单元测试、组件测试与生产构建；static 与 `frontend/dist` 完整 manifest 及 bundle 内容由 `review-ui-state198` 归档。只证明 jsdom/编译与静态交付一致，不是真实浏览器、线上服务或部署验收。
+- **canonical checkout `.venv` 可移植性**：隔离用例保留运行时并切断源码/editable fallback，证明当前 worktree 的 junction 不是通过判据的必要条件。
+- **磁盘卫生**：见 §7 的独立证据 `docs/evidence/evidence-disk-hygiene-2026-12-16.json`。
+
+## 5. 验证对象与提交纪律
+
+- 最终提交在 `fix-first-principles-remediation` 分支 worktree 内；所有 lead 提交按显式路径，不泛 add/commit-a，不 restore 他人改动；提交前 `git diff --cached --check`，通过 RG1–RG10 pre-commit 与按变更集 ruff。
+- 独立 reviewers 只写自己的私有证据目录；最终 review 前的冻结期间实现者不修改 tracked 文件，前后 hash 一致。一轮中 reviewer 曾观察到评审期间工作树被 lead 派生下一轮回修并发修改，该轮报告明确记为不可据此 ACCEPT；之后改为冻结→复审→裁定后再修，避免重叠。
+- 不将实现者绿色自测当最终验收；关键域的最终意见来自未参与实现的 DeepSeek 独立 reviewer（task-261/task-32/task-204/task-78）。
+- `git fetch` 后确认远程无冲突，再 `git push -u origin fix-first-principles-remediation`，并以 `git ls-remote origin` 校验远端提交；推送失败会如实报告而不冒充已推送。
+
+## 6. 过程误差必须保留
+
+- 早期不被接受的正式库只读 query 事故：一名 reviewer 违反“正式数据库禁止内容访问（含 SELECT）”的严格约定；未报告数据修改。本验收不声称全程零正式库读取，不把其精确数据行数当本验收依据。
+- 早期错误 WORK 指向造成 schema 修复意外写入后的恢复，以及把整段 regression 误启后中途停止；它们不是本报告认可的正式库验证或 S1。
+- 本轮 `pnpm run` 曾实际触发依赖迁移与下载，违反禁安装约束；那次验证被拒绝作证据，并删除新生成的 PNPM lock。随后一组 `Run-Step` 包装被静态产物核对证明没有完成声称的构建验收；最终只保留逐条真实本地 Node 命令的 stdout、退出码与产物一致性。
+- 未操作主工作树用户已有的静态 `index.html` 修改；本会话只在本 worktree 写入。
+- lead 在一次 ruff 复验中发现实现者声称 clean 但 `SIM114` 仍在，遂要求只修该风格并重冻结、重跑全量；没有把旧 hash 的通过当最终通过。
+- 所有 reviewer REJECT 报告与证据保留在各自私有目录，不在报告正文隐去；最终裁定为接受的部分只在其明确声明残余与已复验状态下成立。
+
+## 7. 磁盘卫生补充（用户选项：“先清测试残留”）
+
+用户指定清理的是清理报告列出的旧测试根残留；实际 cleaned 项都来自已核实的测试残留，未删除正式库、备份、冷库、用户证据、活跃 worktree 或尚未获授权的副本。D:/C: 前后可用空间、释放字节、各产物分类与未决保留名单由独立生成的 `docs/evidence/evidence-disk-hygiene-2026-12-16.json` 与私有 `.task262-disk-audit/` 原始 JSON 支撑；正文不手抄释放数字。
+
+保留/未决：`D:\vdspeed`、`D:\vdk2`、`C:\vdspeed`（名称以盘点 JSON 实测为准）、`.vd-rehearsal-star-volume`、17 个 `.planning/maintenance-backup-*`、冷归档、正式库/备份与 worktrees。正式数据主副本在主工作树 `data/`（本 worktree 的 `data/` 只有 `.locks`）；`D:\d` 中的 `valuedashboard.duckdb` 与正式库同为硬链接（links=2），不是独立备份；三处冷归档均保留。所有“未授权删除”的项没有执行，不在报告里冒充已清理。
+
+目录清理工具（`temp_hygiene.py`/`scoped_pytest.py`/private tests）经多轮独立复审最终 ACCEPT；已知残余：空移动目录 final-rmdir/aftercheck 语义、旧 Windows 无 FileDispositionInfoEx 时只读多硬链接 fail-closed、POSIX 未实跑。测试临时根清理入口与 from-source 清理不依赖正式数据库内容访问。
+
+## 8. 显式限制与不适用范围
+
+- I6 只是 progress 纵向切片；CSMAR 共享仅限三导入脚本；`update.py`/巨型 updater 仍存在，不能宣称全工程认知成本完成。
+- SQL 分析仅覆盖声明的 AST 结构/有界数据与调用来源；未知形态应 violation 或明确列为残余，不是任意 Python/SQL parser，不等于形式化安全证明。接受残余后可出现的 0/0 注入构造见 §3.2；自然 0 violations 不能外推为“不存在可注入动态 SQL”。
+- 冷库 hash 与 volume plan 不是密码学认证；不保证联合伪造和 TOCTOU 全被挡；pending 库存项不能作为 DDL 合法表。
+- 未做生产 Web、真实浏览器 E2E、外部取数、部署、真实维护写正式库。SQL/维护验证只在隔离 temp DB、内存 DuckDB、mock/recording spy 或真实子进程临时库内进行。
+- 不宣称所有低风险既有问题（历史脏 JSON、旧 CLI malformed JSON 等）一次消灭；不擅改历史 rule JSON/锁成貌似正确值。
+- 数据语义边界：自动/人工 update、厂商数据内容、全部财务域业务健康未纳入全覆盖；本报告只承认已列测试与有界行为证据。
+
+## 9. 机器证据与复现
+
+- 最终机器证据：`docs/evidence/evidence-first-principles-remediation-2026-12-13.json`（首次失败保留旧文件，不覆盖；由 `.task212-evidence/build_final_evidence.py --s1-log ... --output ...` 生成；输入缺失或哈希不一致即失败关闭）。
+- 磁盘卫生证据：`docs/evidence/evidence-disk-hygiene-2026-12-16.json`。
+- 独立验收索引：最终证据 JSON `independent_acceptances`（每项含 `task_id`、`scope`、`verdict`、`report_path`、`source_commit`、`report_sha256`）。
+- 最终独立 SQL 复审：`.task261-sql-recheck-review/SUMMARY_recheck12.md`；C7：`.task32-cleanup-review/REVIEW_recheck_c7_7.md`；task-204：`.task204-final-sql-review/`；task-78：`.task78-*`（路径见最终证据 JSON）。
+- 私有原始证据目录（不随 Git 发布，供本机追溯）：`.task177-review/`、`.task179-review/`、`.task182-cli/`、`.task261-sql-recheck-review/`、`.task32-cleanup-review/`、`.task262-disk-audit/`、`.task274-*` 至 `.task279-*` 等。
+
+**结论**：在明确威胁模型和已披露残余下，211 §6 的全部责任域完成了实现、独立复审/验收、文档回写与 Git 交付；本报告不将残余或同理可证的未知形态包装成已证明安全。

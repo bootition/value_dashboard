@@ -3,7 +3,7 @@ title: 文档地图（Documentation Map）
 status: approved
 category: decisions
 created: 2026-07-31
-last-reviewed: 2026-12-13
+last-reviewed: 2026-12-18
 ---
 
 # 文档地图（Documentation Map）
@@ -61,7 +61,7 @@ superseded-by: ...        # 可选：被谁取代（相对 docs/ 的路径）
 | 状态唯一权威 | `STATUS.md` — Verdict / 剩余缺口 / 进行中工作 / 当前有效文档表 |
 | 产品需求 | `decisions/01_PRODUCT_REQUIREMENTS_V1.md`（活文档） |
 | 技术约束（历史选型） | `decisions/02_TECH_CONSTRAINTS.md`（historical，仅追溯；当前需求以 `decisions/01` 与 CODE_MAP 为准） |
-| 报告（事件型） | `reports/` — 事件证据，不自动等于当前结论；当前交接综合审计见 `reports/211`，新增先按文件名列出最大空闲编号 |
+| 报告（事件型） | `reports/` — 事件证据，不自动等于当前结论；当前交接综合审计与修复验收见 `reports/212`（`reports/211` 已 superseded、只追溯），新增先按文件名列出最大空闲编号 |
 | 运行手册 | `runbooks/` — user-first-use、ops-backup-restore、ops-auto-update-retry、ops-data-rebuild、ops-build-release-s1、ops-duckdb-rebuild、ops-knowledge-base（`s0-evidence-preservation` 已 `historical`，仅作 07-22 事故证据口径留档） |
 | 合同 | `contracts/path-isolation-contract.md` |
 
