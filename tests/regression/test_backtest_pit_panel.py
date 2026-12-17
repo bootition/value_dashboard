@@ -529,3 +529,181 @@ def test_industry_pit_verified_requires_all_three_evidence_fields(field):
     missing = dataclasses.replace(obs, **{field: None if field != "announcement_evidence_ref" else ""})
     assert missing.pit_verified is False, field
     assert obs.pit_verified is True
+
+
+# ── task-56 年度指标口径：annual_period_eligible（年末 period_end，不含快报/中期/歧义）──
+def _annual_fin(
+    code: str, year: int, field: str, value: float, avail: dt.datetime, *,
+    kind: str = "annual_report", status: str = "original_confirmed",
+    revision_kind: str = "first_observed", version_order: int = 0,
+    period_end: dt.date | None = None, ambiguous: bool = False,
+) -> FinancialObservation:
+    return FinancialObservation(
+        stock_code=code, statement="income_statement", report_date=dt.date(year, 12, 31),
+        field_name=field, value=float(value), available_at=avail,
+        version_key=f"{code}-{year}-{field}-{kind}-{version_order}",
+        revision_kind=revision_kind, certified=True, period_end=period_end or dt.date(year, 12, 31),
+        observation_kind=kind, period_report_flag=kind,
+        first_disclosure_status=status, usable_pit_candidate=True,
+        review_status="usable_pit_candidate", ambiguous_same_day=ambiguous,
+        announcement_id=f"{code}-{year}",
+    )
+
+
+def _q_year_end_from_annual(o: FinancialObservation, *, avail: dt.datetime, status="not_applicable_later_version") -> FinancialObservation:
+    return dataclasses.replace(
+        o, observation_kind="quarterly_report", period_report_flag="quarterly_report",
+        first_disclosure_status=status, revision_kind="later_observed",
+        available_at=avail, version_key=o.version_key + "-qcompare",
+    )
+
+
+def test_annual_period_includes_nonambiguous_year_end_quarterly_but_excludes_interim_express_ambiguous():
+    from app.core.backtest.fundamentals import annual_period_eligible, build_stock_metrics
+
+    base = make_fixture()
+    p = base.snapshot_payload()
+    s1_2019 = [o for o in _fin_series("S1", 2019)]
+    q_compare = [_q_year_end_from_annual(o, avail=dt.datetime(2020, 4, 30, 8, 0)) for o in s1_2019]
+    interim = [
+        dataclasses.replace(
+            _annual_fin("S1", 2019, "total_assets", 99999.0, dt.datetime(2019, 10, 25, 8, 0),
+                        kind="quarterly_report", status="original_confirmed", revision_kind="first_observed"),
+            report_date=dt.date(2019, 9, 30), period_end=dt.date(2019, 9, 30),
+            observation_kind="quarterly_report", period_report_flag="quarterly_report",
+        ),
+    ]
+    express = [
+        _annual_fin("S1", 2019, "total_assets", 88888.0, dt.datetime(2020, 1, 20, 8, 0),
+                    kind="express_report", status="first_observed_earlier_than_frd"),
+    ]
+    ambiguous_q = [
+        _annual_fin("S1", 2019, "total_assets", 77777.0, dt.datetime(2020, 4, 30, 8, 0),
+                    kind="quarterly_report", status="ambiguous_same_day", revision_kind="ambiguous_same_day",
+                    ambiguous=True, period_end=dt.date(2019, 12, 31)),
+    ]
+    for bad in (*interim, *express, *ambiguous_q):
+        assert annual_period_eligible(bad) is False, bad.observation_kind
+    fin = [o for o in p["financial_observations"] if not (o.stock_code == "S1" and o.report_date.year == 2019)]
+    data = _clone_payload(p, financial=[*fin, *q_compare, *interim, *express, *ambiguous_q])
+    sm = build_stock_metrics(data, "S1", dt.datetime(2020, 5, 1, 15, 0), target_year=2019)
+    assert sm["target_year_available"] is True
+    # 年末季报比较值被采用，但原义保留：不是 original_annual，也不改写成 original_confirmed
+    ta = sm["annual_obs"][2019]["total_assets"]
+    orig_ta = next(o for o in s1_2019 if o.field_name == "total_assets")
+    assert ta.value == pytest.approx(orig_ta.value)  # 未被 interim/express/ambiguous 大值污染
+    meta = sm["annual_metric_value_source"]["2019"]["total_assets"]
+    assert meta["source_class"] == "later_comparative"
+    assert meta["observation_kind"] == "quarterly_report"
+    assert meta["is_year_end_quarterly"] is True
+    assert meta["first_disclosure_status"] == "not_applicable_later_version"
+    assert meta["revision_kind"] == "later_observed"
+    assert sm["annual_metric_value_source_classes"]["2019"]["total_assets"] == "later_comparative"
+    assert "original_annual" not in sm["target_year_source_counts"]
+    assert sm["annual_metric_value_policy"] == "asof_revision_then_original_annual_then_later_comparative"
+    assert sm["metrics"]["roe"] is not None and sm["metrics"]["debt_ratio"] is not None
+
+
+def test_original_annual_preferred_over_later_comparative_and_available_revision_supersedes():
+    from app.core.backtest.fundamentals import build_stock_metrics
+
+    # 原始 annual（2020-04-01）有资产/负债/收入；q 年末比较（04-30）覆盖资产/负债并只补 capex；年报重述（04-20）覆盖资产
+    orig = [
+        _annual_fin("S1", 2019, f, v, dt.datetime(2020, 4, 1, 8, 0)) for f, v in {
+            "total_assets": 100.0, "total_liabilities": 40.0, "revenue": 200.0,
+            "operating_profit": 30.0, "total_profit": 35.0, "income_tax": 8.0,
+            "parent_net_profit": 20.0, "total_equity_parent": 150.0,
+            "total_equity": 160.0, "cf_from_operating": 25.0,
+        }.items()
+    ]
+    q_late = [
+        _annual_fin("S1", 2019, "total_assets", 999.0, dt.datetime(2020, 4, 30, 8, 0),
+                    kind="quarterly_report", status="not_applicable_later_version", revision_kind="later_observed"),
+        _annual_fin("S1", 2019, "total_liabilities", 888.0, dt.datetime(2020, 4, 30, 8, 0),
+                    kind="quarterly_report", status="not_applicable_later_version", revision_kind="later_observed"),
+        _annual_fin("S1", 2019, "capex", 10.0, dt.datetime(2020, 4, 30, 8, 0),
+                    kind="quarterly_report", status="not_applicable_later_version", revision_kind="later_observed"),
+    ]
+    revision = [
+        _annual_fin("S1", 2019, "total_assets", 120.0, dt.datetime(2020, 4, 20, 8, 0),
+                    status="later_revision", revision_kind="restatement", version_order=1),
+    ]
+    data = SyntheticBacktestData(
+        calendar=CAL, securities=[SecurityInfo(stock_code="S1", listing_date=dt.date(2015, 1, 5))],
+        financial=[*orig, *q_late, *revision],
+    )
+    before = build_stock_metrics(data, "S1", dt.datetime(2020, 4, 10, 15, 0), target_year=2019)
+    # cutoff 4/10：重述与 q 均未到 → 原始 annual；不偷看未来
+    assert before["annual_obs"][2019]["total_assets"].value == pytest.approx(100.0)
+    assert before["annual_metric_value_source"]["2019"]["total_assets"]["source_class"] == "original_annual"
+    assert "capex" not in before["annual_obs"][2019]
+    after = build_stock_metrics(data, "S1", dt.datetime(2020, 5, 1, 15, 0), target_year=2019)
+    # 重述在 cutoff 前可见 → revision 优先；q 的比较值不覆盖仍有原始 annual 的负债（40，非 888）
+    ta_meta = after["annual_metric_value_source"]["2019"]["total_assets"]
+    assert after["annual_obs"][2019]["total_assets"].value == pytest.approx(120.0)
+    assert ta_meta["source_class"] == "revision"
+    assert ta_meta["first_disclosure_status"] == "later_revision" and ta_meta["observation_kind"] == "annual_report"
+    tl_meta = after["annual_metric_value_source"]["2019"]["total_liabilities"]
+    assert after["annual_obs"][2019]["total_liabilities"].value == pytest.approx(40.0)
+    assert tl_meta["source_class"] == "original_annual"
+    assert after["annual_obs"][2019]["revenue"].value == pytest.approx(200.0)
+    # 原 annual 缺失字段 capex 才由年末 q 比较值兜底；来源如实标 later_comparative/quarterly_report
+    capex_meta = after["annual_metric_value_source"]["2019"]["capex"]
+    assert after["annual_obs"][2019]["capex"].value == pytest.approx(10.0)
+    assert capex_meta["source_class"] == "later_comparative" and capex_meta["is_year_end_quarterly"] is True
+    assert capex_meta["first_disclosure_status"] == "not_applicable_later_version"
+    # 兜底值即使 q 是唯一来源也不冒充原始年报
+    assert after["target_year_source_counts"].get("original_annual", 0) >= 5
+    assert after["target_year_source_counts"].get("later_comparative", 0) >= 1
+
+
+def test_600004_ambiguous_annual_and_year_end_q_still_excluded():
+    from app.core.backtest.fundamentals import annual_period_eligible, build_stock_metrics
+
+    obs = [
+        _annual_fin("600004", 2019, "total_assets", 100.0, dt.datetime(2020, 4, 1, 8, 0),
+                    status="ambiguous_same_day", revision_kind="ambiguous_same_day", ambiguous=True),
+        _annual_fin("600004", 2019, "total_assets", 101.0, dt.datetime(2020, 4, 30, 8, 0),
+                    kind="quarterly_report", status="ambiguous_same_day", revision_kind="ambiguous_same_day",
+                    ambiguous=True, period_end=dt.date(2019, 12, 31)),
+        _annual_fin("600004", 2019, "revenue", 500.0, dt.datetime(2020, 4, 1, 8, 0),
+                    status="ambiguous_same_day", revision_kind="ambiguous_same_day", ambiguous=True),
+        _annual_fin("600004", 2019, "revenue", 501.0, dt.datetime(2020, 4, 30, 8, 0),
+                    kind="quarterly_report", status="ambiguous_same_day", revision_kind="ambiguous_same_day",
+                    ambiguous=True, period_end=dt.date(2019, 12, 31)),
+    ]
+    for o in obs:
+        assert o.period_end == dt.date(2019, 12, 31)
+        assert annual_period_eligible(o) is False
+    data = SyntheticBacktestData(
+        calendar=CAL, securities=[SecurityInfo(stock_code="600004", listing_date=dt.date(2015, 1, 5))],
+        financial=obs,
+    )
+    sm = build_stock_metrics(data, "600004", dt.datetime(2020, 5, 6, 15, 0), target_year=2019)
+    assert sm["target_year_available"] is False
+    assert sm["annual_obs"][2019] == {}
+    assert sm["metrics"]["roe"] is None and sm["metrics"]["debt_ratio"] is None
+    assert sm["annual_metric_value_source"]["2019"] == {}
+
+
+def test_panel_uses_same_annual_period_policy_and_discloses_source():
+    base = make_fixture()
+    p = base.snapshot_payload()
+    s1_2019 = [o for o in _fin_series("S1", 2019)]
+    q_compare = [_q_year_end_from_annual(o, avail=dt.datetime(2020, 4, 30, 8, 0)) for o in s1_2019]
+    fin = [o for o in p["financial_observations"] if not (o.stock_code == "S1" and o.report_date.year == 2019)]
+    data = _clone_payload(p, financial=[*fin, *q_compare])
+    before = compute_industry_panel(data, "2020-04-07", mode="P")
+    after = compute_industry_panel(data, "2020-05-01", mode="P")
+    c1_before = next(r for r in before["rows"] if r["industry_code"] == "C1")
+    c1_after = next(r for r in after["rows"] if r["industry_code"] == "C1")
+    # 4/7 cutoff 时 2019 年度期末观测均不可见 → 目标年财务 valid=0；5/1 时 S1 年末 q 比较 + S2/S3 annual 均可见
+    assert c1_before["n_financial_valid"] == 0
+    assert c1_before["annual_metric_value_source_counts"] == {}
+    assert c1_after["n_financial_valid"] == 3
+    assert c1_after["details"]["annual_period_eligible"] is True
+    assert c1_after["details"]["annual_metric_value_policy"] == "asof_revision_then_original_annual_then_later_comparative"
+    assert c1_after["annual_metric_value_source_counts"].get("later_comparative", 0) >= 1
+    assert c1_after["details"]["coverage"]["annual_period_eligible"] == pytest.approx(1.0)
+    # P/面板同口径：S1 的 2019 指标由年末 q 比较补齐（年度指标可算），不再 annual-only U
+    assert c1_after["metrics"]["roic_nopat_median"]["n_effective"] == 3

@@ -14,11 +14,12 @@ from dataclasses import dataclass, field
 from typing import Any
 
 from app.core.backtest.contracts import (
-    ANNUAL_OBSERVATION_KINDS,
     RETURN_FORMULA_VERSION,
     BacktestError,
     CorporateActionEvent,
+    FinancialObservation,
     FutureDataError,
+    as_date,
     as_datetime,
 )
 from app.core.backtest.data import BacktestData
@@ -46,8 +47,7 @@ STOCK_FIELDS: tuple[str, ...] = (
     "capex",
 )
 
-METRIC_NAMES: tuple[str, ...] = (
-    "revenue",
+METRIC_NAMES: tuple[str, ...] = (    "revenue",
     "parent_net_profit",
     "net_profit",
     "operating_profit",
@@ -180,6 +180,142 @@ class YearMetrics:
             "metrics": dict(self.metrics),
             "null_reasons": dict(self.null_reasons),
         }
+
+
+# ── 年度期末口径（annual period eligibility）────────────────────────────
+#: 年末 period_end 年度指标可纳入的 observation_kind（不含 express_report/forecast/中期季报）。
+ANNUAL_PERIOD_OBSERVATION_KINDS: tuple[str, ...] = ("annual_report", "quarterly_report")
+#: 年度值来源类别（保持 first_disclosure/revision/kind 原义，不把后续比较数改标 original）。
+ANNUAL_VALUE_SOURCE_CLASSES: tuple[str, ...] = ("original_annual", "later_comparative", "revision")
+#: P 模式版本优先级：cutoff 可知的年度报表重述/更正 > 原始年报 > 后续比较/后续年度值兜底。
+ANNUAL_METRIC_VALUE_POLICY = "asof_revision_then_original_annual_then_later_comparative"
+_ORIGINAL_ANNUAL_REVISION_KINDS: tuple[str, ...] = ("first_observed", "original")
+_REVISION_KINDS: tuple[str, ...] = ("restatement", "correction", "restated")
+
+
+def annual_period_eligible(obs: FinancialObservation) -> bool:
+    """年度期末值资格：仅年末 period_end，annual_report 或年末 quarterly_report（非 express/中期/歧义/隔离）。
+
+    - 只检查观测自身时可纳入年度指标；是否 available<=cutoff、certified 由调用方过滤。
+    - ``pit_candidate_usable`` 已排除 ambiguous/quarantine/not usable/review 非候选；不放松。
+    - 保留 observation_kind / first_disclosure_status / revision_kind 原值，不改写、不冒充 original。
+    """
+    if obs.observation_kind not in ANNUAL_PERIOD_OBSERVATION_KINDS:
+        return False
+    rd = as_date(obs.report_date)
+    pe = as_date(obs.period_end) if obs.period_end is not None else rd
+    if rd is None or pe is None:
+        return False
+    if (rd.month, rd.day) != (12, 31) or (pe.month, pe.day) != (12, 31):
+        return False
+    return bool(obs.pit_candidate_usable)
+
+
+def annual_observation_source_class(obs: FinancialObservation) -> str:
+    """来源类别：original_annual / later_comparative / revision（由原始 flag 派生，不修改 flag）。"""
+    kind = obs.observation_kind
+    fds = str(obs.first_disclosure_status or "").strip().lower()
+    rk = str(obs.revision_kind or "").strip().lower()
+    if rk in _REVISION_KINDS or fds == "later_revision":
+        return "revision"
+    if kind == "annual_report" and fds == "original_confirmed" and rk in _ORIGINAL_ANNUAL_REVISION_KINDS:
+        return "original_annual"
+    return "later_comparative"
+
+
+def _annual_source_meta(obs: FinancialObservation) -> dict[str, Any]:
+    pe = as_date(obs.period_end) if obs.period_end is not None else as_date(obs.report_date)
+    return {
+        "source_class": annual_observation_source_class(obs),
+        "observation_kind": obs.observation_kind,
+        "first_disclosure_status": obs.first_disclosure_status,
+        "revision_kind": obs.revision_kind,
+        "report_date": as_date(obs.report_date).isoformat() if obs.report_date else None,
+        "period_end": pe.isoformat() if pe else None,
+        "is_year_end_quarterly": bool(obs.observation_kind == "quarterly_report"),
+        "available_at": obs.available_at.isoformat(),
+        "version_key": obs.version_key,
+        "version_order": int(obs.version_order),
+    }
+
+
+def _pick_annual_field(rows: list[FinancialObservation], *, allow_latest: bool) -> FinancialObservation:
+    """同 (stock, period_end, field) 多条可用年度期末观测的选择规则。
+
+    - L/allow_latest：按 (available_at, version_order, version_key) 取最新（保留 latest_restated 描述语义）。
+    - P/as-of：
+      1) 有 *年度报表* revision/restatement（observation_kind=annual_report 且 revision 类）→ 取 cutoff 可知的最新重述；
+      2) 否则有原始年报（annual_report + original_confirmed + revision_kind first_observed/original）→ 取最新原始年报；
+      3) 否则取 cutoff 可知的最新后续比较/年末季报值（兜底；不覆盖原始年报）。
+    """
+    def latest(rs: list[FinancialObservation]) -> FinancialObservation:
+        return max(rs, key=lambda o: o.rank_key())
+    if allow_latest:
+        return latest(rows)
+    annual_revisions = [
+        o for o in rows
+        if annual_observation_source_class(o) == "revision" and o.observation_kind == "annual_report"
+    ]
+    if annual_revisions:
+        return latest(annual_revisions)
+    originals = [o for o in rows if annual_observation_source_class(o) == "original_annual"]
+    if originals:
+        return latest(originals)
+    return latest(rows)
+
+
+def annual_period_financial_at(
+    data: BacktestData,
+    stock_code: str,
+    report_date: dt.date,
+    cutoff: dt.datetime | None,
+    *,
+    fields: tuple[str, ...] | list[str] | None = None,
+    certified_only: bool = True,
+    allow_latest: bool = False,
+) -> tuple[dict[str, FinancialObservation], dict[str, dict[str, Any]]]:
+    """年度期末 PIT 读取（唯一选择实现；build_stock_metrics 与面板估值共用）。
+
+    返回 ``(field→obs, field→provenance)``。只纳入 ``annual_period_eligible`` 观测；cutoff 可知；
+    ``certified`` 列在 task-39 后不再作为 P 门槛（由 ``pit_candidate_usable`` 唯一承担，与
+    ``data.financial_at`` 同一语义；``certified_only`` 参数仅为旧签名兼容保留）。先按字段分组
+    再用 ``_pick_annual_field``。
+    """
+    if cutoff is None and not allow_latest:
+        raise FutureDataError("annual_period_financial_at needs cutoff; latest values require allow_latest=True")
+    rd = as_date(report_date)
+    wanted = set(fields) if fields is not None else None
+    cutoff_dt = None if cutoff is None else as_datetime(cutoff)
+    store = getattr(data, "_financial", None)
+    rows: list[FinancialObservation] = []
+    if store is not None:
+        source_rows = store.get((str(stock_code), rd), [])
+        for obs in source_rows:
+            if wanted is not None and obs.field_name not in wanted:
+                continue
+            if not annual_period_eligible(obs):
+                continue
+            if cutoff_dt is not None and obs.available_at > cutoff_dt:
+                continue
+            rows.append(obs)
+    else:
+        # 通用 BacktestData 回退：只能取公共 latest（无法恢复更早 original）；本仓两种数据均有 _financial。
+        best = data.financial_at(
+            stock_code, rd, cutoff, fields=wanted,
+            certified_only=certified_only, allow_latest=allow_latest,
+            observation_kinds=ANNUAL_PERIOD_OBSERVATION_KINDS,
+        )
+        rows = [o for o in best.values() if annual_period_eligible(o)]
+    grouped: dict[str, list[FinancialObservation]] = {}
+    for obs in rows:
+        grouped.setdefault(obs.field_name, []).append(obs)
+    selected: dict[str, FinancialObservation] = {}
+    provenance: dict[str, dict[str, Any]] = {}
+    for field_name, group in grouped.items():
+        pick = _pick_annual_field(group, allow_latest=allow_latest)
+        selected[field_name] = pick
+        provenance[field_name] = _annual_source_meta(pick)
+    return selected, provenance
 
 
 def compute_year_metrics(obs: dict[str, Any], prev_obs: dict[str, Any] | None) -> YearMetrics:
@@ -322,34 +458,41 @@ def build_stock_metrics(
     start_year = target_year - lookback_years
     years: dict[str, YearMetrics] = {}
     annual_obs: dict[int, dict[str, Any]] = {}
+    annual_sources: dict[int, dict[str, dict[str, Any]]] = {}
     for y in range(start_year, target_year + 1):
-        obs = data.financial_at(
+        obs, prov = annual_period_financial_at(
+            data,
             stock_code,
             dt.date(y, 12, 31),
             cutoff,
             fields=STOCK_FIELDS,
             certified_only=certified_only,
             allow_latest=allow_latest,
-            observation_kinds=ANNUAL_OBSERVATION_KINDS,
         )
-        # 只有至少一个核心字段才算该年年报“存在/可用”；全空不等于 0
+        # 只有至少一个核心字段才算该年年度期末观测“存在/可用”；全空不等于 0
         core = any(
             obs.get(f) is not None
             for f in ("revenue", "total_operating_revenue", "operating_profit", "total_assets", "total_equity")
         )
         annual_obs[y] = obs if core else {}
+        annual_sources[y] = prov if core else {}
     for y in range(start_year, target_year + 1):
         obs = annual_obs.get(y) or {}
         prev = annual_obs.get(y - 1) or {}
         if not obs:
             ym = YearMetrics(year=y, available=False, metrics={n: None for n in METRIC_NAMES},
-                             null_reasons={n: "missing_annual_report" for n in METRIC_NAMES})
+                             null_reasons={n: "missing_annual_period_observation" for n in METRIC_NAMES})
         else:
             ym = compute_year_metrics(obs, prev if prev else None)
             ym.year = y
         years[str(y)] = ym
     target = years[str(target_year)]
     available_years = [y for y in range(start_year, target_year + 1) if annual_obs.get(y)]
+    target_sources = annual_sources.get(target_year, {})
+    target_source_counts: dict[str, int] = {}
+    for meta in target_sources.values():
+        cls = str(meta.get("source_class") or "unknown")
+        target_source_counts[cls] = target_source_counts.get(cls, 0) + 1
     return {
         "stock_code": stock_code,
         "target_year": target_year,
@@ -360,6 +503,16 @@ def build_stock_metrics(
         "null_reasons": dict(target.null_reasons),
         "target_year_available": target.available,
         "annual_obs": annual_obs,  # 内部使用（panel 的集中度/ROE 可直接取原始值）
+        "annual_metric_value_policy": ANNUAL_METRIC_VALUE_POLICY,
+        "annual_period_eligible": True,
+        "annual_metric_value_source": {
+            str(y): annual_sources.get(y, {}) for y in range(start_year, target_year + 1)
+        },
+        "annual_metric_value_source_classes": {
+            str(y): {f: m["source_class"] for f, m in annual_sources.get(y, {}).items()}
+            for y in range(start_year, target_year + 1)
+        },
+        "target_year_source_counts": dict(sorted(target_source_counts.items())),
     }
 
 

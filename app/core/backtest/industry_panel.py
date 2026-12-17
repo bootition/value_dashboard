@@ -27,7 +27,6 @@ from collections import defaultdict
 from typing import Any
 
 from app.core.backtest.contracts import (
-    ANNUAL_OBSERVATION_KINDS,
     PANEL_FORMULA_VERSION,
     BacktestError,
     PanelMetric,
@@ -37,10 +36,12 @@ from app.core.backtest.contracts import (
 )
 from app.core.backtest.data import BacktestData
 from app.core.backtest.fundamentals import (
+    ANNUAL_METRIC_VALUE_POLICY,
     _net_profit,
     _parent_equity,
     _parent_net_profit,
     _revenue,
+    annual_period_financial_at,
     build_stock_metrics,
 )
 
@@ -213,6 +214,13 @@ def compute_industry_panel(
                 n_price_valid += 1
 
         # ── 1. 盈利/分布 ──────────────────────────────────────────────
+        # 年度期末口径（annual_period_eligible）来源构成：original_annual / later_comparative / revision
+        panel_source_counts: dict[str, int] = {}
+        for sm in group:
+            for cls in (
+                sm.get("annual_metric_value_source_classes", {}).get(str(target_year), {}).values()
+            ):
+                panel_source_counts[str(cls)] = panel_source_counts.get(str(cls), 0) + 1
         latest_roic_nopat = [
             v for sm in group
             if (v := _year_metric(sm, target_year, "roic_nopat")) is not None
@@ -508,11 +516,10 @@ def compute_industry_panel(
                 sh = data.total_shares_at(code, cutoff_y, allow_latest=allow_latest)
                 if bar is None or sh is None:
                     continue
-                obs_y = data.financial_at(
-                    code, dt.date(y - 1, 12, 31), cutoff_y,
+                obs_y, _prov_y = annual_period_financial_at(
+                    data, code, dt.date(y - 1, 12, 31), cutoff_y,
                     fields=("parent_net_profit", "net_profit", "total_equity_parent", "total_equity"),
                     certified_only=certified_only, allow_latest=allow_latest,
-                    observation_kinds=ANNUAL_OBSERVATION_KINDS,
                 )
                 pnp = _parent_net_profit(obs_y) if obs_y else None
                 eq = _parent_equity(obs_y) if obs_y else None
@@ -574,14 +581,21 @@ def compute_industry_panel(
             "n_financial_valid": n_target_valid,
             "n_price_valid": n_price_valid,
             "metrics": {k: v.to_dict() for k, v in metrics.items()},
+            "annual_metric_value_source_counts": dict(sorted(panel_source_counts.items())),
             "details": {
                 "target_year": target_year,
                 "lookback_years": lookback_years,
                 "hurdle": hurdle,
                 "hurdle_basis": hurdle_basis,
                 "window_years": window_years,
+                "annual_metric_value_policy": ANNUAL_METRIC_VALUE_POLICY,
+                "annual_period_eligible": True,
+                "annual_metric_value_source_counts": dict(sorted(panel_source_counts.items())),
                 "coverage": {
+                    # 兼容键：annual_report 现按 annual-period 口径（年末 annual_report 或非歧义
+                    # 年末 quarterly_report 比较/后续值；express/中期季报/ambiguous 排除）。
                     "annual_report": n_target_valid / n_members if n_members else None,
+                    "annual_period_eligible": n_target_valid / n_members if n_members else None,
                     "price_and_shares": n_price_valid / n_members if n_members else None,
                 },
                 "profit_by_year": profit_by_year,

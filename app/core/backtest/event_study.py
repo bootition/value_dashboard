@@ -32,7 +32,11 @@ from app.core.backtest.contracts import (
     median,
 )
 from app.core.backtest.data import BacktestData
-from app.core.backtest.fundamentals import build_stock_metrics, interval_total_return
+from app.core.backtest.fundamentals import (
+    ANNUAL_METRIC_VALUE_POLICY,
+    build_stock_metrics,
+    interval_total_return,
+)
 from app.core.backtest.industry_panel import compute_industry_panel
 from app.core.backtest.preregistration import verify_rule_selection_evidence
 from app.core.backtest.rules import evaluate_conditions, normalize_rule, rule_hash
@@ -301,6 +305,9 @@ def classify_universe(
             certified_only=True, allow_latest=False,
         )
         stock_metrics = sm["metrics"]
+        annual_source_classes = dict(
+            sm.get("annual_metric_value_source_classes", {}).get(str(target_year), {})
+        )
         group, details, u_reason_list = evaluate_conditions(
             norm["conditions"], norm["match"], industry_metrics, stock_metrics
         )
@@ -311,6 +318,7 @@ def classify_universe(
             "industry_version": ind_version,
             "industry_missing": industry_missing,
             "matched_conditions": details,
+            "annual_metric_value_sources": annual_source_classes,
             "reasons": list(u_reason_list),
         }
         if group == "U":
@@ -324,10 +332,18 @@ def classify_universe(
         entries.append(record)
 
     counts = Counter(e["group"] for e in entries)
+    value_source_counts: dict[str, dict[str, int]] = {}
+    for e in entries:
+        for fld, cls in (e.get("annual_metric_value_sources") or {}).items():
+            bucket = value_source_counts.setdefault(str(fld), {})
+            bucket[str(cls)] = bucket.get(str(cls), 0) + 1
     return {
         "formation_date": T.isoformat(),
         "cutoff": eff_cutoff.isoformat(),
         "rule_name": norm["name"],
+        "annual_metric_value_policy": ANNUAL_METRIC_VALUE_POLICY,
+        "annual_period_eligible": True,
+        "annual_metric_value_source_counts": value_source_counts,
         "counts": {
             "universe_listed_asof": n_listed,
             "eligible": counts.get("A", 0) + counts.get("B", 0) + counts.get("U", 0),
@@ -526,6 +542,8 @@ def run_event_study(
             "outside_universe": cls["outside_universe"],
             "u_ratio": u_ratio,
             "status_gaps": status_gaps,
+            "annual_metric_value_policy": ANNUAL_METRIC_VALUE_POLICY,
+            "annual_metric_value_source_counts": cls.get("annual_metric_value_source_counts", {}),
             "sample_role_note": None,
             "entries": [],
         }
