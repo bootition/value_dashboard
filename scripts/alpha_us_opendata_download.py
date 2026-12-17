@@ -105,7 +105,8 @@ class RunLog:
     def __init__(self, out_dir: Path) -> None:
         self.path = out_dir / "download.log"
         self.path.parent.mkdir(parents=True, exist_ok=True)
-        self.path.write_text("", encoding="utf-8")
+        if not self.path.exists():
+            self.path.write_text("", encoding="utf-8")
 
     def __call__(self, message: str) -> None:
         line = f"[{datetime.now(UTC).strftime('%H:%M:%S')}] {message}"
