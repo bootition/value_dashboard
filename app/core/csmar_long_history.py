@@ -954,6 +954,63 @@ def summarize_long_history(result: Mapping[str, Any]) -> dict[str, Any]:
         }
 
     status_counts = comparison.groupby("main_compare_status").size().to_dict() if len(comparison) else {}
+    lookahead_field_counts: dict[str, int] = {}
+    quarantine_field_counts: dict[str, int] = {}
+    main_missing_original_field_counts: dict[str, int] = {}
+    main_missing_comparative_only_field_counts: dict[str, int] = {}
+    main_missing_original_sy = 0
+    main_missing_comparative_only_sy = 0
+    if len(comparison):
+        dcl_missing = comparison["main_declare_date"].isna()
+        open_only = comparison["main_compare_status"].eq("open_only_restated")
+        neither = comparison["main_compare_status"].eq("neither")
+        mm_mask = comparison["main_compare_status"].eq("main_missing")
+        has_orig = comparison["original_value"].notna()
+        for (st, field), n in comparison.loc[
+            comparison["main_lookahead_flag"].astype(bool)
+        ].groupby(["statement", "field_name"]).size().items():
+            lookahead_field_counts[f"{st}.{field}"] = int(n)
+        for (st, field), n in comparison.loc[neither].groupby(
+            ["statement", "field_name"]
+        ).size().items():
+            quarantine_field_counts[f"{st}.{field}"] = int(n)
+        for (st, field), n in comparison.loc[mm_mask & has_orig].groupby(
+            ["statement", "field_name"]
+        ).size().items():
+            main_missing_original_field_counts[f"{st}.{field}"] = int(n)
+        for (st, field), n in comparison.loc[mm_mask & ~has_orig].groupby(
+            ["statement", "field_name"]
+        ).size().items():
+            main_missing_comparative_only_field_counts[f"{st}.{field}"] = int(n)
+        main_missing_original_sy = int(
+            len(comparison.loc[mm_mask & has_orig, ["stock_code", "period_end"]].drop_duplicates())
+        )
+        main_missing_comparative_only_sy = int(
+            len(comparison.loc[mm_mask & ~has_orig, ["stock_code", "period_end"]].drop_duplicates())
+        )
+        dcl_missing_sy = comparison.loc[dcl_missing, ["stock_code", "period_end"]].drop_duplicates()
+        open_only_missing_sy = comparison.loc[
+            open_only & dcl_missing, ["stock_code", "period_end"]
+        ].drop_duplicates()
+        extra_main = {
+            "main_declare_missing_groups": int(dcl_missing.sum()),
+            "main_declare_missing_stock_year_count": int(len(dcl_missing_sy)),
+            "open_only_restated_with_main_declare_groups": int((open_only & ~dcl_missing).sum()),
+            "open_only_restated_without_main_declare_groups": int((open_only & dcl_missing).sum()),
+            "open_only_restated_without_main_declare_stock_year_count": int(len(open_only_missing_sy)),
+            "neither_with_main_declare_groups": int((neither & ~dcl_missing).sum()),
+            "neither_without_main_declare_groups": int((neither & dcl_missing).sum()),
+        }
+    else:
+        extra_main = {
+            "main_declare_missing_groups": 0,
+            "main_declare_missing_stock_year_count": 0,
+            "open_only_restated_with_main_declare_groups": 0,
+            "open_only_restated_without_main_declare_groups": 0,
+            "open_only_restated_without_main_declare_stock_year_count": 0,
+            "neither_with_main_declare_groups": 0,
+            "neither_without_main_declare_groups": 0,
+        }
     field_status_counts: dict[str, dict[str, int]] = {}
     if len(comparison):
         grouped = comparison.groupby(["statement", "field_name", "main_compare_status"]).size()
@@ -981,6 +1038,7 @@ def summarize_long_history(result: Mapping[str, Any]) -> dict[str, Any]:
             "if_correct_close_rows": int(corr_close.shape[0]),
             "timing_certified_rows": int(obs["timing_certified"].astype(bool).sum()),
             "timing_uncertified_rows": int((~obs["timing_certified"].astype(bool)).sum()),
+            "timing_uncertified_stocks": int(obs.loc[~obs["timing_certified"].astype(bool), "stock_code"].nunique()),
             "pit_certified_rows": int(obs["pit_certified"].astype(bool).sum()),
         },
         "statement_stats": stats,
@@ -1001,9 +1059,16 @@ def summarize_long_history(result: Mapping[str, Any]) -> dict[str, Any]:
             "groups": int(len(comparison)),
             "status_counts": {str(k): int(v) for k, v in status_counts.items()},
             "field_status_counts": field_status_counts,
+            "lookahead_field_counts": lookahead_field_counts,
+            "quarantine_field_counts": quarantine_field_counts,
+            "main_missing_original_field_counts": main_missing_original_field_counts,
+            "main_missing_comparative_only_field_counts": main_missing_comparative_only_field_counts,
+            "main_missing_original_stock_year_count": main_missing_original_sy,
+            "main_missing_comparative_only_stock_year_count": main_missing_comparative_only_sy,
             "lookahead_groups": int(comparison["main_lookahead_flag"].astype(bool).sum()) if len(comparison) else 0,
             "quarantine_groups": int(comparison["quarantine_flag"].astype(bool).sum()) if len(comparison) else 0,
             "main_declare_before_original_groups": int(comparison["main_declare_before_original_announce"].astype(bool).sum()) if len(comparison) else 0,
+            **extra_main,
             **stock_year,
         },
         "date_policy": {
@@ -1024,6 +1089,7 @@ def summarize_long_history(result: Mapping[str, Any]) -> dict[str, Any]:
             "IfCorrect=1 的更正数值未知；DeclareDate 仅作为事件日期，不能当原始值可见时间",
             "pit_certified 全为 False：FAR Annodt 与主库 declare_date 交叉一致 12,337/12,433，但仍非公告级原始证据",
             "主库 neither 并非必然主库错（如 000507 1994 无对应 CSMAR 重述行，可能来自其他 vintage）；必须 quarantine 待公告核对",
+            "主库对照已纳入所有年度 12-31 行（report_type NULL/'annual'/'年报' 等，排除季度/半年）；main_declare_date 仅取 report_metadata.declare_date（1990–2014 共 34,222 个 12-31 只·年），部分主库年度行无 report_metadata → lookahead 无法确认，见 open_only_restated_without_main_declare_* 计数",
         ],
     }
     return summary

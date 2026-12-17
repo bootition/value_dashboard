@@ -152,17 +152,37 @@ def load_main_snapshot(main_db: Path) -> tuple[dict[str, pd.DataFrame], pd.DataF
     con = duckdb.connect(str(main_db), read_only=True)
     tables: dict[str, pd.DataFrame] = {}
     info: dict[str, Any] = {"path": str(main_db), "read_only": True}
+    # task-38 P0 修复：主库 1990–2014 年度 12-31 行中 report_type 既有 'annual'，也有
+    # NULL 19,314 与 '年报' 569；原 `report_type='annual'` 过滤造成假缺口/低估前视。
+    # 现按"所有年度 12-31 行"取数（含 NULL / 'annual' / '年报' / '年度报告'），
+    # 仅显式排除明显的季度/半年类型（12-31 上实测无此类，保留防御）。
+    annual_1231_filter = (
+        "year(report_date) between 1990 and 2014 "
+        "and strftime(report_date, '%m-%d') = '12-31' "
+        "and (report_type is null or cast(report_type as varchar) not in "
+        "('quarterly', 'semi_annual', '一季报', '中报', '三季报', '半年报'))"
+    )
+    info["annual_1231_filter"] = annual_1231_filter
     try:
         for table_name, cols in MAIN_TABLES.items():
             try:
                 select_cols = ", ".join(cols)
                 df = con.execute(
                     f"select stock_code, strftime(report_date, '%Y-%m-%d') as report_date, {select_cols} "
-                    f"from {table_name} where report_type = 'annual' "
-                    f"and year(report_date) between 1990 and 2014"
+                    f"from {table_name} where {annual_1231_filter}"
                 ).df()
                 tables[table_name] = df
                 info[f"{table_name}_rows"] = int(len(df))
+                type_rows = con.execute(
+                    f"select coalesce(cast(report_type as varchar), '<NULL>') as rt, count(*) as n "
+                    f"from {table_name} where {annual_1231_filter} group by 1 order by n desc"
+                ).fetchall()
+                info[f"{table_name}_report_type_counts"] = {str(k): int(n) for k, n in type_rows}
+                distinct_years = con.execute(
+                    f"select count(distinct (stock_code, report_date)) from {table_name} "
+                    f"where {annual_1231_filter}"
+                ).fetchone()[0]
+                info[f"{table_name}_distinct_stock_years"] = int(distinct_years)
             except Exception as exc:  # noqa: BLE001
                 print(f"[warn] main table {table_name} unavailable: {exc}", flush=True)
                 info[f"{table_name}_error"] = str(exc)
@@ -269,6 +289,37 @@ def main(argv: list[str] | None = None) -> int:
 
     # 硬校验：样本值/日期/分类（失败则退出，避免落坏数据）
     summary = summarize_long_history(result)
+    if main_db is not None:
+        gap_by_statement: dict[str, Any] = {}
+        stmt_tables = {
+            "balance_sheet": "balance_sheet", "income_statement": "income_statement",
+            "cash_flow": "cash_flow",
+        }
+        for statement, table_name in stmt_tables.items():
+            obs_keys = set(
+                zip(
+                    obs.loc[(obs["statement"] == statement) & (obs["row_kind"] == "original_period_end"), "stock_code"],
+                    pd.to_datetime(obs.loc[(obs["statement"] == statement) & (obs["row_kind"] == "original_period_end"), "period_end"]).dt.strftime("%Y-%m-%d"),
+                    strict=True,
+                )
+            )
+            mt = main_tables.get(table_name)
+            main_keys: set[tuple[str, str]] = set()
+            if mt is not None and len(mt):
+                main_keys = set(
+                    zip(
+                        mt["stock_code"].astype(str).str.zfill(6),
+                        pd.to_datetime(mt["report_date"]).dt.strftime("%Y-%m-%d"),
+                        strict=True,
+                    )
+                )
+            gap_by_statement[statement] = {
+                "csmar_original_stock_years": len(obs_keys),
+                "main_1231_stock_years": len(main_keys),
+                "matched": len(obs_keys & main_keys),
+                "absent_from_main": len(obs_keys - main_keys),
+            }
+        summary["main_comparison"]["main_row_absence"] = gap_by_statement
     ks = summary["known_samples"]
     assert ks["000001_1999_total_assets"]["max_version_count"] == 3, ks["000001_1999_total_assets"]
     assert ks["000001_2000_total_assets"]["max_version_count"] == 2, ks["000001_2000_total_assets"]
