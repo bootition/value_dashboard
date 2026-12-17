@@ -9693,3 +9693,110 @@ def test_task278_helper_path_unpack_dict_runtime_external_load_is_blocked(
     )
     assert completed.returncode == 0, completed.stderr
     assert marker.exists() and marker.read_text(encoding="utf-8") == "external-loaded"
+
+
+# --------------------------------------------------------------------------- #
+# task-279 (final narrow round): sys.path alias IfExp / BoolOp / NamedExpr
+# (condition, or/and, walrus, nested condition) and explicit accepted residual
+# "function-returned container / nested function reference (cross-function
+# container)" — not claimed closed.
+# --------------------------------------------------------------------------- #
+_TASK279_HELPER_VARIANTS = {
+    "cond_true": "p = sys.path if True else None\np.insert(0, {ext})\n",
+    "cond_flag_var": "flag = True\np = sys.path if flag else None\np.insert(0, {ext})\n",
+    "or_expr": "p = sys.path or None\np.insert(0, {ext})\n",
+    "and_expr": "p = True and sys.path\np.insert(0, {ext})\n",
+    "walrus_if": "if (p := sys.path):\n    p.insert(0, {ext})\n",
+    "cond_container": "p = (sys.path,) if True else ()\np[0].insert(0, {ext})\n",
+    "nested_cond": "q = sys.path if True else None\np = q if True else None\np.insert(0, {ext})\n",
+    "walrus_nested": "p = (q := sys.path)\nq.insert(0, {ext})\n",
+    "walrus_comprehension": "[p for _ in [1] if (p := sys.path)]\np.insert(0, {ext})\n",
+    "walrus_while": "while (p := sys.path):\n    break\np.insert(0, {ext})\n",
+    "parenthesized": "p = (sys.path)\np.insert(0, {ext})\n",
+}
+
+
+@pytest.mark.parametrize("name, variant", sorted(_TASK279_HELPER_VARIANTS.items()))
+def test_task279_helper_conditional_or_walrus_path_alias_fail_closed(
+    tmp_path: Path, name: str, variant: str,
+) -> None:
+    external, _marker, root = _task275_helper_layout(tmp_path, name)
+    source = _TASK275_HELPER_TEMPLATE.format(variant=variant.format(ext=repr(str(external))))
+    target = root / "probe.py"
+    target.write_text(source, encoding="utf-8")
+    red = _task266_red(scan_script(target, root=root))
+    assert red and any(f.table == "<helper-integrity>" for f in red), [f.describe() for f in red]
+
+
+_TASK279_HELPER_RUNTIME_VARIANTS = {
+    "cond_true": _TASK279_HELPER_VARIANTS["cond_true"],
+    "cond_flag_var": _TASK279_HELPER_VARIANTS["cond_flag_var"],
+    "or_expr": _TASK279_HELPER_VARIANTS["or_expr"],
+    "walrus_if": _TASK279_HELPER_VARIANTS["walrus_if"],
+    "cond_container": _TASK279_HELPER_VARIANTS["cond_container"],
+    "nested_cond": _TASK279_HELPER_VARIANTS["nested_cond"],
+}
+
+
+@pytest.mark.parametrize("name, variant", sorted(_TASK279_HELPER_RUNTIME_VARIANTS.items()))
+def test_task279_helper_conditional_or_walrus_runtime_external_load_is_blocked(
+    tmp_path: Path, name: str, variant: str,
+) -> None:
+    external, marker, root = _task275_helper_layout(tmp_path, name)
+    source = _TASK275_HELPER_TEMPLATE.format(variant=variant.format(ext=repr(str(external))))
+    target = root / "probe.py"
+    target.write_text(source, encoding="utf-8")
+    completed = subprocess.run(
+        [sys.executable, str(target)], capture_output=True, text=True, timeout=30, check=False,
+    )
+    assert completed.returncode == 0, completed.stderr
+    assert marker.exists() and marker.read_text(encoding="utf-8") == "external-loaded"
+
+
+def test_task279_non_path_conditional_alias_is_clean(tmp_path: Path) -> None:
+    _external, _marker, root = _task275_helper_layout(tmp_path, "nonpath_control")
+    variant = "flag = True\np = None if flag else []\np.append(1)\n"
+    target = root / "probe.py"
+    target.write_text(_TASK275_HELPER_TEMPLATE.format(variant=variant), encoding="utf-8")
+    assert _task266_red(scan_script(target, root=root)) == []
+
+
+# Accepted residual per lead decision: function-returned containers / nested
+# function references (cross-function container) are NOT claimed closed.
+_TASK279_RETURN_CONTAINER_RESIDUALS = {
+    "return_dict": (
+        "import json, sqlite3\nfrom pathlib import Path\nconn = sqlite3.connect('x.db')\n"
+        "def run(x=None):\n    tbl = json.loads(Path('cfg.json').read_text())['table']\n"
+        "    conn.execute(f'SELECT * FROM {tbl}')\n"
+        "def get():\n    return {'cb': run}\nlist(map(get()['cb'], [1]))\n"
+    ),
+    "return_list": (
+        "import json, sqlite3\nfrom pathlib import Path\nconn = sqlite3.connect('x.db')\n"
+        "def run(x=None):\n    tbl = json.loads(Path('cfg.json').read_text())['table']\n"
+        "    conn.execute(f'SELECT * FROM {tbl}')\n"
+        "def get():\n    return [run]\nlist(map(get()[0], [1]))\n"
+    ),
+    "return_nested_dict": (
+        "import json, sqlite3\nfrom pathlib import Path\nconn = sqlite3.connect('x.db')\n"
+        "def run(x=None):\n    tbl = json.loads(Path('cfg.json').read_text())['table']\n"
+        "    conn.execute(f'SELECT * FROM {tbl}')\n"
+        "def get():\n    return {'a': {'cb': run}}\nlist(map(get()['a']['cb'], [1]))\n"
+    ),
+    "return_tuple": (
+        "import json, sqlite3\nfrom pathlib import Path\nconn = sqlite3.connect('x.db')\n"
+        "def run(x=None):\n    tbl = json.loads(Path('cfg.json').read_text())['table']\n"
+        "    conn.execute(f'SELECT * FROM {tbl}')\n"
+        "def get():\n    return (run,)\nlist(map(get()[0], [1]))\n"
+    ),
+}
+
+
+@pytest.mark.parametrize("name, source", sorted(_TASK279_RETURN_CONTAINER_RESIDUALS.items()))
+def test_task279_returned_container_callbacks_are_declared_residuals(
+    tmp_path: Path, name: str, source: str,
+) -> None:
+    case = tmp_path / name
+    case.mkdir()
+    target = case / "probe.py"
+    target.write_text(source, encoding="utf-8")
+    assert _task266_red(scan_script(target, root=case)) == []

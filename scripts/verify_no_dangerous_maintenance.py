@@ -2391,6 +2391,12 @@ def _sys_path_bases(tree: ast.Module, path: Path) -> tuple[list[Path], list[str]
             return True
         if isinstance(expr, ast.Subscript):
             return _is_path_expr(expr.value)
+        if isinstance(expr, ast.IfExp):
+            return _is_path_expr(expr.body) or _is_path_expr(expr.orelse)
+        if isinstance(expr, ast.BoolOp):
+            return any(_is_path_expr(value) for value in expr.values)
+        if isinstance(expr, ast.NamedExpr):
+            return _is_path_expr(expr.value)
         return False
 
     def _path_contains(expr: ast.AST) -> bool:
@@ -2403,6 +2409,12 @@ def _sys_path_bases(tree: ast.Module, path: Path) -> tuple[list[Path], list[str]
         if isinstance(expr, ast.Dict):
             return any(value is not None and _path_contains(value) for value in expr.values)
         if isinstance(expr, ast.Subscript):
+            return _path_contains(expr.value)
+        if isinstance(expr, ast.IfExp):
+            return _path_contains(expr.body) or _path_contains(expr.orelse)
+        if isinstance(expr, ast.BoolOp):
+            return any(_path_contains(value) for value in expr.values)
+        if isinstance(expr, ast.NamedExpr):
             return _path_contains(expr.value)
         return False
 
@@ -2420,6 +2432,11 @@ def _sys_path_bases(tree: ast.Module, path: Path) -> tuple[list[Path], list[str]
                 alias_value = alias_node.value
             elif isinstance(alias_node, ast.For) and isinstance(alias_node.target, ast.Name):
                 if _path_contains(alias_node.iter) and alias_node.target.id not in path_names:
+                    path_names.add(alias_node.target.id)
+                    changed_alias = True
+                continue
+            elif isinstance(alias_node, ast.NamedExpr) and isinstance(alias_node.target, ast.Name):
+                if _path_contains(alias_node.value) and alias_node.target.id not in path_names:
                     path_names.add(alias_node.target.id)
                     changed_alias = True
                 continue
