@@ -1,0 +1,531 @@
+"""PIT 年度基本面指标 + 区间总回报（调用 app.core.total_return）。
+
+- 所有财务值都经 ``data.financial_at(code, report_date, cutoff, certified_only=...)`` 读取；
+  P 模式强制 cutoff + certified_only；L 模式显式 ``allow_latest=True`` 并标 backtest_eligible=False。
+- 指标以公司公告年报表述；平均投入资本用期初/期末均值；缺上一年不得用期末代替。
+- 配股政策映射：decline→total_return.subscription="lapse"；subscribe→"exercise"。
+"""
+
+from __future__ import annotations
+
+import datetime as dt
+import math
+from dataclasses import dataclass, field
+from typing import Any
+
+from app.core.backtest.contracts import (
+    RETURN_FORMULA_VERSION,
+    BacktestError,
+    FutureDataError,
+    as_datetime,
+)
+from app.core.backtest.data import BacktestData
+from app.core.total_return import compute_total_return_series
+
+#: 参与 PIT 年度指标计算的规范字段（与正式库/ staging 的规范列对齐；别名见 _val）。
+STOCK_FIELDS: tuple[str, ...] = (
+    "revenue",
+    "total_operating_revenue",
+    "operating_profit",
+    "total_profit",
+    "income_tax",
+    "net_profit",
+    "parent_net_profit",
+    "total_equity",
+    "total_equity_parent",
+    "total_assets",
+    "total_liabilities",
+    "short_term_loans",
+    "long_term_loans",
+    "bonds_payable",
+    "interest_bearing_debt",
+    "cf_from_operating",
+    "ocf",
+    "capex",
+)
+
+METRIC_NAMES: tuple[str, ...] = (
+    "revenue",
+    "parent_net_profit",
+    "net_profit",
+    "operating_profit",
+    "total_profit",
+    "income_tax",
+    "total_equity",
+    "total_equity_parent",
+    "total_assets",
+    "total_liabilities",
+    "invested_capital_end",
+    "invested_capital_avg",
+    "debt",
+    "ocf",
+    "capex",
+    "fcf",
+    "revenue_growth",
+    "net_profit_growth",
+    "roe",
+    "roic_operating",
+    "roic_nopat",
+    "effective_tax_rate",
+    "debt_ratio",
+    "ocf_to_net_profit",
+    "capex_to_ocf",
+    "net_margin",
+)
+
+
+def _val(obs: dict[str, Any], *names: str) -> float | None:
+    for name in names:
+        o = obs.get(name)
+        if o is not None and o.value is not None and math.isfinite(o.value):
+            return float(o.value)
+    return None
+
+
+def _revenue(obs: dict[str, Any]) -> float | None:
+    return _val(obs, "revenue", "total_operating_revenue")
+
+
+def _operating_profit(obs: dict[str, Any]) -> float | None:
+    return _val(obs, "operating_profit")
+
+
+def _total_profit(obs: dict[str, Any]) -> float | None:
+    return _val(obs, "total_profit")
+
+
+def _income_tax(obs: dict[str, Any]) -> float | None:
+    return _val(obs, "income_tax")
+
+
+def _net_profit(obs: dict[str, Any]) -> float | None:
+    return _val(obs, "net_profit", "parent_net_profit")
+
+
+def _parent_net_profit(obs: dict[str, Any]) -> float | None:
+    return _val(obs, "parent_net_profit", "net_profit")
+
+
+def _total_equity(obs: dict[str, Any]) -> float | None:
+    return _val(obs, "total_equity")
+
+
+def _parent_equity(obs: dict[str, Any]) -> float | None:
+    return _val(obs, "total_equity_parent", "total_equity")
+
+
+def _total_assets(obs: dict[str, Any]) -> float | None:
+    return _val(obs, "total_assets")
+
+
+def _total_liabilities(obs: dict[str, Any]) -> float | None:
+    return _val(obs, "total_liabilities")
+
+
+def _debt(obs: dict[str, Any]) -> float | None:
+    """有息负债 = 短借+长借+应付债券（可显式 interest_bearing_debt 覆盖）。"""
+    direct = _val(obs, "interest_bearing_debt")
+    if direct is not None:
+        return direct
+    parts = [_val(obs, n) for n in ("short_term_loans", "long_term_loans", "bonds_payable")]
+    present = [p for p in parts if p is not None]
+    if not present:
+        return None
+    return float(sum(present))
+
+
+def _ocf(obs: dict[str, Any]) -> float | None:
+    return _val(obs, "cf_from_operating", "ocf")
+
+
+def _capex(obs: dict[str, Any]) -> float | None:
+    return _val(obs, "capex")
+
+
+def invested_capital(obs: dict[str, Any]) -> float | None:
+    eq = _total_equity(obs)
+    debt = _debt(obs)
+    if eq is None or debt is None:
+        return None
+    return eq + debt
+
+
+def effective_tax_rate(obs: dict[str, Any]) -> tuple[float | None, str | None]:
+    """有效税率 = 所得税费用/利润总额；只接受 (0, 1] 且两者为正的有效值。"""
+    profit = _total_profit(obs)
+    tax = _income_tax(obs)
+    if profit is None or tax is None:
+        return None, "tax_fields_missing"
+    if profit <= 0:
+        return None, "nonpositive_pretax_profit"
+    rate = tax / profit
+    if rate < 0 or rate > 1:
+        return None, "tax_rate_out_of_range"
+    return rate, None
+
+
+@dataclass
+class YearMetrics:
+    year: int
+    available: bool
+    metrics: dict[str, float | None] = field(default_factory=dict)
+    null_reasons: dict[str, str] = field(default_factory=dict)
+
+    def to_dict(self) -> dict[str, Any]:
+        return {
+            "year": self.year,
+            "available": self.available,
+            "metrics": dict(self.metrics),
+            "null_reasons": dict(self.null_reasons),
+        }
+
+
+def compute_year_metrics(obs: dict[str, Any], prev_obs: dict[str, Any] | None) -> YearMetrics:
+    """由同一年报观测与上一年报观测计算年度指标；缺失只置 None + 原因，不补 0。"""
+    year = as_datetime(next(iter(obs.values())).available_at).year if obs else 0
+    # year 由调用方覆盖；此处返回占位、由 build_stock_metrics 设正确年份。
+    metrics: dict[str, float | None] = {name: None for name in METRIC_NAMES}
+    reasons: dict[str, str] = {}
+    rev = _revenue(obs)
+    op = _operating_profit(obs)
+    tp = _total_profit(obs)
+    tax = _income_tax(obs)
+    np_ = _net_profit(obs)
+    pnp = _parent_net_profit(obs)
+    eq = _total_equity(obs)
+    peq = _parent_equity(obs)
+    ta = _total_assets(obs)
+    tl = _total_liabilities(obs)
+    debt = _debt(obs)
+    ic_end = invested_capital(obs)
+    ocf = _ocf(obs)
+    capex = _capex(obs)
+    prev = prev_obs or {}
+    prev_ic = invested_capital(prev) if prev else None
+    prev_peq = _parent_equity(prev) if prev else None
+    prev_rev = _revenue(prev) if prev else None
+    prev_np = _net_profit(prev) if prev else None
+
+    metrics.update(
+        revenue=rev, parent_net_profit=pnp, net_profit=np_, operating_profit=op,
+        total_profit=tp, income_tax=tax, total_equity=eq, total_equity_parent=peq,
+        total_assets=ta, total_liabilities=tl, invested_capital_end=ic_end,
+        debt=debt, ocf=ocf, capex=capex,
+    )
+    if ic_end is not None:
+        metrics["invested_capital_avg"] = (
+            (ic_end + prev_ic) / 2.0 if prev_ic is not None else None
+        )
+        if prev_ic is None:
+            reasons["invested_capital_avg"] = "missing_prior_capital"
+    # ROIC（营业利润口径；不是 NOPAT）：营业利润 / 平均投入资本
+    avg_ic = metrics["invested_capital_avg"]
+    if op is not None and avg_ic is not None:
+        if avg_ic > 0:
+            metrics["roic_operating"] = op / avg_ic
+        else:
+            reasons["roic_operating"] = "nonpositive_invested_capital"
+    else:
+        reasons["roic_operating"] = (
+            "missing_operating_profit" if op is None else "missing_prior_capital"
+        )
+    # NOPAT ROIC：EBIT 取营业利润，乘 (1 - 有效税率)；税率无效时不冒充
+    rate, rate_reason = effective_tax_rate(obs)
+    metrics["effective_tax_rate"] = rate
+    if rate is None:
+        reasons["roic_nopat"] = rate_reason or "tax_rate_unavailable_or_invalid"
+    elif op is None:
+        reasons["roic_nopat"] = "missing_operating_profit"
+    elif avg_ic is None:
+        reasons["roic_nopat"] = "missing_prior_capital"
+    elif avg_ic <= 0:
+        reasons["roic_nopat"] = "nonpositive_invested_capital"
+    else:
+        metrics["roic_nopat"] = op * (1.0 - rate) / avg_ic
+    # ROE（归母净利润/平均归母权益）
+    if pnp is not None and peq is not None and prev_peq is not None:
+        avg_eq = (peq + prev_peq) / 2.0
+        if avg_eq > 0:
+            metrics["roe"] = pnp / avg_eq
+        else:
+            reasons["roe"] = "nonpositive_equity"
+    else:
+        missing = []
+        if pnp is None:
+            missing.append("missing_parent_net_profit")
+        if peq is None or prev_peq is None:
+            missing.append("missing_prior_equity")
+        reasons["roe"] = ";".join(missing) or "insufficient_equity"
+    # 增长率：仅上年基数 >0 时计算
+    if rev is not None and prev_rev is not None:
+        if prev_rev > 0:
+            metrics["revenue_growth"] = rev / prev_rev - 1.0
+        else:
+            reasons["revenue_growth"] = "nonpositive_prior_revenue"
+    else:
+        reasons["revenue_growth"] = "missing_revenue" if rev is None else "missing_prior_revenue"
+    if np_ is not None and prev_np is not None:
+        if prev_np > 0:
+            metrics["net_profit_growth"] = np_ / prev_np - 1.0
+        else:
+            reasons["net_profit_growth"] = "nonpositive_prior_profit"
+    else:
+        reasons["net_profit_growth"] = "missing_net_profit" if np_ is None else "missing_prior_profit"
+    # 比率类四问：分母 <=0 / 缺失均标原因，不截断、不置 0
+    if tl is not None and ta is not None and ta > 0:
+        metrics["debt_ratio"] = tl / ta
+    else:
+        reasons["debt_ratio"] = "invalid_assets_denominator"
+    if ocf is not None and capex is not None:
+        metrics["fcf"] = ocf - capex
+    else:
+        reasons["fcf"] = "missing_ocf_or_capex"
+    if ocf is not None and np_ is not None:
+        if np_ > 0:
+            metrics["ocf_to_net_profit"] = ocf / np_
+        else:
+            reasons["ocf_to_net_profit"] = "INVALID_DENOMINATOR"
+    else:
+        reasons["ocf_to_net_profit"] = "missing_ocf_or_net_profit"
+    if ocf is not None and capex is not None:
+        if ocf > 0:
+            metrics["capex_to_ocf"] = capex / ocf
+        else:
+            reasons["capex_to_ocf"] = "INVALID_DENOMINATOR"
+    else:
+        reasons["capex_to_ocf"] = "missing_ocf_or_capex"
+    if np_ is not None and rev is not None:
+        if rev > 0:
+            metrics["net_margin"] = np_ / rev
+        else:
+            reasons["net_margin"] = "nonpositive_revenue"
+    else:
+        reasons["net_margin"] = "missing_net_profit_or_revenue"
+    return YearMetrics(year=year, available=bool(obs), metrics=metrics, null_reasons=reasons)
+
+
+def build_stock_metrics(
+    data: BacktestData,
+    stock_code: str,
+    cutoff: dt.datetime | None,
+    *,
+    target_year: int,
+    lookback_years: int = 5,
+    certified_only: bool = True,
+    allow_latest: bool = False,
+) -> dict[str, Any]:
+    """读取 [target_year-lookback .. target_year] 年报并计算逐年/最新指标（PIT）。"""
+    if cutoff is None and not allow_latest:
+        raise FutureDataError("build_stock_metrics needs cutoff; latest values require allow_latest=True")
+    start_year = target_year - lookback_years
+    years: dict[str, YearMetrics] = {}
+    annual_obs: dict[int, dict[str, Any]] = {}
+    for y in range(start_year, target_year + 1):
+        obs = data.financial_at(
+            stock_code,
+            dt.date(y, 12, 31),
+            cutoff,
+            fields=STOCK_FIELDS,
+            certified_only=certified_only,
+            allow_latest=allow_latest,
+        )
+        # 只有至少一个核心字段才算该年年报“存在/可用”；全空不等于 0
+        core = any(
+            obs.get(f) is not None
+            for f in ("revenue", "total_operating_revenue", "operating_profit", "total_assets", "total_equity")
+        )
+        annual_obs[y] = obs if core else {}
+    for y in range(start_year, target_year + 1):
+        obs = annual_obs.get(y) or {}
+        prev = annual_obs.get(y - 1) or {}
+        if not obs:
+            ym = YearMetrics(year=y, available=False, metrics={n: None for n in METRIC_NAMES},
+                             null_reasons={n: "missing_annual_report" for n in METRIC_NAMES})
+        else:
+            ym = compute_year_metrics(obs, prev if prev else None)
+            ym.year = y
+        years[str(y)] = ym
+    target = years[str(target_year)]
+    available_years = [y for y in range(start_year, target_year + 1) if annual_obs.get(y)]
+    return {
+        "stock_code": stock_code,
+        "target_year": target_year,
+        "lookback_years": lookback_years,
+        "available_years": available_years,
+        "years": {k: v.to_dict() for k, v in years.items()},
+        "metrics": dict(target.metrics),
+        "null_reasons": dict(target.null_reasons),
+        "target_year_available": target.available,
+        "annual_obs": annual_obs,  # 内部使用（panel 的集中度/ROE 可直接取原始值）
+    }
+
+
+# ── 区间总回报（open→close，含公司行动；调用 total_return）─────────────
+def interval_total_return(
+    data: BacktestData,
+    stock_code: str,
+    entry_date: dt.date,
+    exit_date: dt.date,
+    *,
+    rights_policy: str = "decline",
+    share_event_policy: str = "verified_only",
+    conflict_policy: str = "prefer_dividends",
+    unresolved_policy: str = "stop",
+) -> dict[str, Any]:
+    """从 entry_date 开盘到 exit_date 收盘的区间总回报（含公司行动、退市结算）。
+
+    约定：
+    - 只在 (entry, exit] 应用公司行动：entry 日开盘买入者不享有 entry 日除权事件；
+      持有到 exit 日收盘者享有 exit 日除权事件。
+    - 除权日收盘价由原始价提供；收益 = (期末财富/期初开盘价) - 1。
+    - 退市：若 delisting_date<=exit 或尾部缺价且有 terminal；terminal 未核实→UNPROVABLE；
+      已核实→用 realized_nav。不退市但尾部缺价（非退市）→UNPROVABLE(price_tail_missing)。
+    - total_return 报 partial（未分类送转/冲突等）→ UNPROVABLE(action_events_partial)，不静默采用。
+    """
+    if rights_policy not in ("decline", "subscribe"):
+        raise BacktestError(f"unknown rights_policy: {rights_policy!r}")
+    subscription = "lapse" if rights_policy == "decline" else "exercise"
+    code = str(stock_code)
+    sec = data.security(code)
+    bars = data.price_bars(code, start=entry_date, end=exit_date)
+    if not bars:
+        return {
+            "status": "UNPROVABLE", "reason": "missing_entry_bar",
+            "stock_code": code, "entry_date": entry_date.isoformat(),
+            "exit_date": exit_date.isoformat(), "gross_return": None,
+            "formula_version": RETURN_FORMULA_VERSION,
+        }
+    entry_bar = bars[0]
+    if entry_bar.trade_date != entry_date:
+        return {
+            "status": "UNPROVABLE", "reason": "missing_entry_bar",
+            "stock_code": code, "entry_date": entry_date.isoformat(),
+            "exit_date": exit_date.isoformat(), "gross_return": None,
+            "formula_version": RETURN_FORMULA_VERSION,
+        }
+    last_bar = bars[-1]
+    delisting_date = sec.delisting_date if sec is not None else None
+    terminal = data.terminal(code)
+    delisted_during = bool(
+        (delisting_date is not None and delisting_date <= exit_date)
+        or (last_bar.trade_date < exit_date and terminal is not None)
+    )
+    tail_missing = last_bar.trade_date < exit_date
+    if tail_missing and not delisted_during:
+        return {
+            "status": "UNPROVABLE", "reason": "price_tail_missing",
+            "stock_code": code, "entry_date": entry_date.isoformat(),
+            "exit_date": exit_date.isoformat(), "last_bar_date": last_bar.trade_date.isoformat(),
+            "gross_return": None, "delisted_during_hold": False,
+            "formula_version": RETURN_FORMULA_VERSION,
+        }
+    # 事件：严格在 (entry, exit] 内
+    events = [
+        ev for ev in data.corporate_actions(code)
+        if entry_date < ev.event_date <= exit_date
+    ]
+    ledger = [ev.ledger_row() for ev in events]
+    raw_prices = [b.raw_return_row() for b in bars]
+    total_res = compute_total_return_series(
+        raw_prices,
+        ledger,
+        stock_code=code,
+        subscription=subscription,
+        share_event_policy=share_event_policy,
+        conflict_policy=conflict_policy,
+        unresolved_policy=unresolved_policy,
+        terminal=terminal.terminal_row() if (delisted_during and terminal is not None) else None,
+    )
+    close_entry = entry_bar.close
+    open_entry = entry_bar.open
+    base = close_entry / open_entry
+    common = {
+        "stock_code": code,
+        "entry_date": entry_date.isoformat(),
+        "exit_date": exit_date.isoformat(),
+        "entry_price": open_entry,
+        "last_close": close_entry,
+        "bars": len(bars),
+        "events_in_window": len(events),
+        "events_applied": int(total_res.frame["event_applied"].sum()) if len(total_res.frame) else 0,
+        "completion_status": total_res.completion_status,
+        "partial": bool(total_res.partial),
+        "flags": list(total_res.flags),
+        "rights_policy": rights_policy,
+        "formula_version": RETURN_FORMULA_VERSION,
+    }
+    if total_res.unresolved_events or total_res.skipped_events:
+        return {
+            **common,
+            "status": "UNPROVABLE",
+            "reason": "action_events_unresolved_or_skipped",
+            "gross_return": None,
+            "delisted_during_hold": delisted_during,
+            "unresolved_events": total_res.unresolved_events,
+            "skipped_events": total_res.skipped_events,
+        }
+    partial_ok = False
+    if total_res.partial:
+        # decline 政策下不认购、不依赖配股价：仅 rights_price_missing 不改变收益，
+        # 可按 lapse 因子正常计算（其余 partial 原因仍 fail-closed）。
+        ignorable_decline_flag = (
+            rights_policy == "decline" and set(total_res.flags) <= {"rights_price_missing"}
+        )
+        if not ignorable_decline_flag:
+            return {
+                **common,
+                "status": "UNPROVABLE",
+                "reason": "action_events_partial",
+                "gross_return": None,
+                "delisted_during_hold": delisted_during,
+                "excluded_events": total_res.excluded_events,
+                "provisional_events": total_res.provisional_events,
+            }
+        partial_ok = True
+    if delisted_during:
+        if total_res.settled and total_res.total_return is not None and total_res.realized_nav is not None:
+            gross = total_res.realized_nav * base - 1.0
+            return {
+                **common,
+                "status": "PROVABLE",
+                "gross_return": gross,
+                "delisted_during_hold": True,
+                "settled": True,
+                "exit_price": last_bar.close,
+                "terminal": total_res.terminal,
+                "mark_return": (total_res.mark_nav * base - 1.0) if total_res.mark_nav is not None else None,
+                "realized_nav_from_open": total_res.realized_nav * base,
+                "action_coverage": "complete",
+            }
+        return {
+            **common,
+            "status": "UNPROVABLE",
+            "reason": "delist_settlement_missing",
+            "gross_return": None,
+            "delisted_during_hold": True,
+            "settled": False,
+            "mark_return": (total_res.mark_nav * base - 1.0) if total_res.mark_nav is not None else None,
+            "terminal": total_res.terminal,
+            "action_coverage": "unsettled",
+        }
+    # 未退市：期末按 exit 日原始收盘价盯市；mark_nav 相对 entry 日收盘，换算到开盘
+    if total_res.mark_nav is None or (total_res.completion_status != "complete" and not partial_ok):
+        return {
+            **common,
+            "status": "UNPROVABLE",
+            "reason": "total_return_incomplete",
+            "gross_return": None,
+            "delisted_during_hold": False,
+        }
+    gross = total_res.mark_nav * base - 1.0
+    return {
+        **common,
+        "status": "PROVABLE",
+        "gross_return": gross,
+        "delisted_during_hold": False,
+        "settled": False,
+        "exit_price": last_bar.close,
+        "mark_return": gross,
+        "action_coverage": "complete" if not partial_ok else "partial_decline_rights_price_not_required",
+        "policy_notes": (["rights_price_missing_ignored_under_decline"] if partial_ok else []),
+    }

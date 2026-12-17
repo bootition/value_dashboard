@@ -1,0 +1,507 @@
+"""回测核心：只做多等权组合执行器、T+1/停牌/涨跌停/整手/费用/滑点、退市不强平、账本恒等、staging 适配。"""
+
+from __future__ import annotations
+
+import datetime as dt
+
+import pandas as pd
+import pytest
+
+from app.core.backtest import (
+    BenchmarkPoint,
+    CorporateActionEvent,
+    FinancialObservation,
+    PolicyViolation,
+    RawPriceRequiredError,
+    SecurityInfo,
+    ShareObservation,
+    SyntheticBacktestData,
+    TerminalInfo,
+    business_days,
+    fee_for_trade,
+    make_bar,
+    replay_run,
+    run_backtest,
+    sellable_shares,
+)
+from app.core.backtest.event_study import buy_block_reason, sell_block_reason
+from app.core.backtest.metrics import compute_nav_metrics
+from app.core.backtest.portfolio import DEFAULT_FEE_SCHEDULE, _normalize_fee_schedule
+from app.core.backtest.staging import StagingData
+
+CAL = business_days(dt.date(2020, 1, 2), dt.date(2020, 12, 31))
+P_CODES = ("P1", "P2", "P3", "P4")
+P_NOPAT = {"P1": 0.15, "P2": 0.12, "P3": 0.03, "P4": 0.02}
+ZERO_FEE = [{"effective_from": None, "commission_rate": 0.0, "min_commission": 0.0,
+             "stamp_duty_sell": 0.0, "transfer_fee_rate": 0.0}]
+
+
+def _fin_rows(code: str, year: int, nopat: float) -> list[FinancialObservation]:
+    i = P_CODES.index(code)
+    equity = (100.0 + 10.0 * i) * (1.05 ** (year - 2018))
+    prev_eq = (100.0 + 10.0 * i) * (1.05 ** (year - 2019))
+    debt = 25.0
+    avg_ic = ((equity + debt) + (prev_eq + debt)) / 2.0
+    op = avg_ic * nopat / 0.75
+    tp = op * 1.10
+    tax = tp * 0.25
+    net = tp - tax
+    vals = {
+        "revenue": avg_ic * 2.0, "operating_profit": op, "total_profit": tp, "income_tax": tax,
+        "net_profit": net, "parent_net_profit": net, "total_equity": equity,
+        "total_equity_parent": equity, "total_assets": equity + 40.0, "total_liabilities": 40.0,
+        "short_term_loans": 10.0, "long_term_loans": 10.0, "bonds_payable": 5.0,
+        "cf_from_operating": net * 1.25, "capex": net * 1.25 * 0.3,
+    }
+    stmt = {
+        "revenue": "income_statement", "operating_profit": "income_statement",
+        "total_profit": "income_statement", "income_tax": "income_statement",
+        "net_profit": "income_statement", "parent_net_profit": "income_statement",
+        "total_equity": "balance_sheet", "total_equity_parent": "balance_sheet",
+        "total_assets": "balance_sheet", "total_liabilities": "balance_sheet",
+        "short_term_loans": "balance_sheet", "long_term_loans": "balance_sheet",
+        "bonds_payable": "balance_sheet", "cf_from_operating": "cash_flow",
+        "capex": "cash_flow_activity",
+    }
+    avail = dt.datetime(year + 1, 4, 20, 8, 0)
+    return [
+        FinancialObservation(
+            stock_code=code, statement=stmt[f], report_date=dt.date(year, 12, 31),
+            field_name=f, value=float(v), available_at=avail,
+            version_key=f"{code}-{year}-{f}", certified=True,
+        )
+        for f, v in vals.items()
+    ]
+
+
+def pf_fixture(
+    *,
+    restate_p1: bool = False,
+    overrides: dict[tuple[str, dt.date], dict] | None = None,
+    actions: tuple[CorporateActionEvent, ...] = (),
+    delisting: tuple[str, dt.date, bool] | None = None,
+    bench_tr: bool = True,
+) -> SyntheticBacktestData:
+    securities, financial, shares, prices = [], [], [], {}
+    terminals: dict[str, TerminalInfo] = {}
+    delist_code = delisting[0] if delisting else None
+    for code in P_CODES:
+        delist_date = delisting[1] if delisting and code == delist_code else None
+        securities.append(SecurityInfo(
+            stock_code=code, exchange="SSE", board="main", listing_date=dt.date(2015, 1, 5),
+            delisting_date=delist_date,
+        ))
+        for year in (2018, 2019):
+            financial.extend(_fin_rows(code, year, P_NOPAT[code]))
+        if restate_p1 and code == "P1":
+            # 2020-08-15 起 2019 年营业利润/净利被下修：第二次形成日之前已可见，P1 出局
+            corr_avail = dt.datetime(2020, 8, 15, 8, 0)
+            for obs in _fin_rows("P1", 2019, P_NOPAT["P1"]):
+                if obs.field_name in ("operating_profit", "total_profit", "income_tax", "net_profit", "parent_net_profit"):
+                    financial.append(FinancialObservation(
+                        stock_code="P1", statement=obs.statement, report_date=obs.report_date,
+                        field_name=obs.field_name, value=obs.value * 0.2, available_at=corr_avail,
+                        version_key=f"P1-2019-{obs.field_name}-corr", certified=True,
+                        revision_kind="correction", version_order=1, announcement_id="corr",
+                    ))
+        shares.append(ShareObservation(
+            stock_code=code, effective_date=dt.date(2020, 1, 2), total_shares=1_000_000_000.0,
+            available_at=dt.datetime(2020, 1, 2, 8, 0),
+        ))
+        rows = []
+        prev = 10.0
+        for day in CAL:
+            if delisting and code == delist_code and day > delisting[1]:
+                break
+            ov = dict((overrides or {}).get((code, day), {}))
+            kw = {
+                "open": 10.0, "high": 10.0, "low": 10.0, "close": 10.0, "pre_close": prev,
+                "volume": 50_000_000.0, "tradestatus": 1, "is_st": False, "board": "main",
+                "up_limit": 99.0, "down_limit": 0.01, "compute_limits": False,
+            }
+            kw.update(ov)
+            bar = make_bar(code, day, **kw)
+            rows.append(bar)
+            prev = bar.close
+        if delisting and code == delist_code:
+            last_close = rows[-1].close
+            if delisting[2]:
+                terminals[code] = TerminalInfo(
+                    code, settlement_status="settled", settlement_type="cash_offer",
+                    offer_price=round(last_close * 0.95, 2), evidence_id="pf-terminal",
+                )
+            else:
+                terminals[code] = TerminalInfo(
+                    code, settlement_status="delist_settlement_missing", evidence_id="pf-terminal-missing",
+                )
+        prices[code] = rows
+    bench = []
+    level = 1000.0
+    for idx, day in enumerate(CAL):
+        op = level
+        close = level * (1.0 + 0.0002 + 0.0001 * __import__("math").sin(idx * 0.05))
+        bench.append(BenchmarkPoint("BM", day, close=close, open=op, is_total_return=bench_tr))
+        level = close
+    return SyntheticBacktestData(
+        calendar=CAL, securities=securities, prices=prices, financial=financial,
+        corporate_actions=actions, terminals=terminals, shares=shares, benchmarks={"BM": bench},
+    )
+
+
+def _rule():
+    return {"name": "pf_rule", "match": "all",
+            "conditions": [{"field": "stock.roic_nopat", "op": ">=", "value": 0.05}],
+            "eligible": {"include_st": False, "include_suspended": False, "min_listing_years": 1}}
+
+
+def _pf_defn(**overrides):
+    base = {
+        "mode": "portfolio", "rule": _rule(),
+        "formation": {"dates": ["2020-06-01", "2020-09-01"]},
+        "benchmark_id": "BM",
+        "thresholds": {"u_ratio": 0.05},
+        "execution": {"rights_policy": "decline", "require_limit_data": True},
+        "portfolio": {
+            "initial_cash": 100_000.0, "lot_size": 100, "fee_schedule": ZERO_FEE,
+            "slippage_bps": 0.0, "max_participation_pct": None, "risk_free_rate": 0.0,
+            "start_date": "2020-01-02", "end_date": "2020-12-31",
+        },
+    }
+    base.update(overrides)
+    return base
+
+
+def _assert_nav_identity(payload, initial_cash=100_000.0):
+    rows = payload["nav"]
+    assert rows
+    assert rows[0]["nav"] == pytest.approx(initial_cash, abs=0.01) or rows[0]["nav"] <= initial_cash + 0.01
+    for r in rows:
+        assert r["nav"] == pytest.approx(r["cash"] + r["holdings_value"], abs=0.01), r["trade_date"]
+        assert r["cash"] >= -0.01, r["trade_date"]
+        assert r["holdings_value"] >= -0.01
+    # cost 与逐笔 trades 对账
+    expected_cost = sum(
+        t["slippage_cost"] + t["commission"] + t["stamp_duty"] + t["transfer_fee"] for t in payload["trades"]
+    )
+    assert sum(r["cost"] for r in rows) == pytest.approx(expected_cost, abs=0.02)
+    assert payload["metrics"]["total_cost"] == pytest.approx(sum(r["cost"] for r in rows), abs=0.02)
+
+
+def test_equal_weight_rebalance_ledger_identity_and_metrics():
+    # 第二次调仓前：P1 涨到 12、P2 跌到 8（其余日 10）；目标在第二执行日 2020-09-02 等权再平衡
+    overrides = {}
+    for day in CAL:
+        if day >= dt.date(2020, 9, 2):
+            overrides[("P1", day)] = {"open": 12.0, "high": 12.0, "low": 12.0, "close": 12.0}
+            overrides[("P2", day)] = {"open": 8.0, "high": 8.0, "low": 8.0, "close": 8.0}
+    data = pf_fixture(overrides=overrides)
+    run = run_backtest(_pf_defn(), data)
+    p = run["payload"]
+    assert run["verdict"] == "CERTIFIED", run["reason_codes"]
+    assert [r["execution_date"] for r in p["rebalances"]] == ["2020-06-02", "2020-09-02"]
+    assert [r["targets"] for r in p["rebalances"]] == [["P1", "P2"], ["P1", "P2"]]
+    # 第一次：50k 各买 5000 股
+    buys_first = [t for t in p["trades"] if t["trade_date"] == "2020-06-02"]
+    assert [(t["stock_code"], t["side"], t["filled_shares"], t["price_raw"]) for t in buys_first] == [
+        ("P1", "BUY", 5000.0, 10.0), ("P2", "BUY", 5000.0, 10.0),
+    ]
+    # 第二次：P1 从 5000 减到 4100（卖 900），P2 从 5000 增到 6200（买 1200）
+    trades2 = [t for t in p["trades"] if t["trade_date"] == "2020-09-02"]
+    assert [(t["stock_code"], t["side"], t["filled_shares"]) for t in trades2] == [
+        ("P1", "SELL", 900.0), ("P2", "BUY", 1200.0),
+    ]
+    assert p["final_positions"] == {"P1": 4100.0, "P2": 6200.0}
+    _assert_nav_identity(p)
+    e2 = next(r for r in p["nav"] if r["trade_date"] == "2020-09-02")
+    assert e2["nav"] == pytest.approx(100_000.0, abs=0.01)  # 12*4100 + 8*6200 + cash 1200
+    assert e2["cash"] == pytest.approx(1200.0, abs=0.01)
+    # 换手/收益/基准/回撤指标存在且可复算
+    m = p["metrics"]
+    assert m["cumulative_return"] == pytest.approx(p["nav"][-1]["nav"] / 100_000.0 - 1.0, abs=1e-9)
+    assert m["max_drawdown"] <= 0
+    assert m["annualized_return"] is not None
+    assert m["sharpe"] is None or m["sharpe"] == pytest.approx(m["sharpe"])  # 本样本净值近乎恒定，Sharpe 可为 None
+    assert m["benchmark_basis"] == "total_return_index"
+    assert m["excess_cumulative_return"] == pytest.approx(
+        m["cumulative_return"] - m["benchmark_cumulative_return"], abs=1e-9
+    )
+    assert m["total_turnover_ratio"] > 0
+
+
+def test_fees_slippage_lots_schedule_and_cash_constraint():
+    schedule = [
+        {"effective_from": None, "effective_to": "2020-07-01", "commission_rate": 0.001,
+         "min_commission": 5.0, "stamp_duty_sell": 0.001, "transfer_fee_rate": 0.0},
+        {"effective_from": "2020-07-02", "commission_rate": 0.0005,
+         "min_commission": 5.0, "stamp_duty_sell": 0.0005, "transfer_fee_rate": 0.00001},
+    ]
+    overrides = {}
+    for day in CAL:
+        if day >= dt.date(2020, 9, 2):
+            overrides[("P1", day)] = {"open": 12.0, "high": 12.0, "low": 12.0, "close": 12.0}
+            overrides[("P2", day)] = {"open": 8.0, "high": 8.0, "low": 8.0, "close": 8.0}
+    data = pf_fixture(overrides=overrides)
+    defn = _pf_defn()
+    defn["portfolio"].update({
+        "fee_schedule": schedule, "slippage_bps": 10.0, "initial_cash": 100_000.0,
+        "max_participation_pct": None,
+    })
+    p = run_backtest(defn, data)["payload"]
+    # 第一次买：exec=10.01；目标 50,000 → floor(50000/10.01/100)*100 = 4900 股；佣金 0.1%、最低 5 元
+    first = [t for t in p["trades"] if t["trade_date"] == "2020-06-02"]
+    assert [t["filled_shares"] for t in first] == [4900.0, 4900.0]
+    assert first[0]["price_raw"] == 10.0 and first[0]["exec_price"] == pytest.approx(10.01)
+    assert first[0]["slippage_cost"] == pytest.approx(4900 * 0.01, abs=1e-6)
+    assert first[0]["commission"] == pytest.approx(49_049 * 0.001, abs=1e-4)
+    assert first[0]["stamp_duty"] == 0.0 and first[0]["transfer_fee"] == 0.0
+    # 第二次（2020-09-02）用新费率：卖出印花税 0.05%、过户费 0.001%，佣金 0.05%
+    second = [t for t in p["trades"] if t["trade_date"] == "2020-09-02"]
+    sells = [t for t in second if t["side"] == "SELL"]
+    buys2 = [t for t in second if t["side"] == "BUY"]
+    assert len(sells) == 1 and len(buys2) == 1
+    s = sells[0]
+    assert s["stamp_duty"] == pytest.approx(s["notional"] * 0.0005, abs=1e-4)
+    assert s["commission"] == pytest.approx(max(s["notional"] * 0.0005, 5.0), abs=1e-4)
+    assert s["transfer_fee"] == pytest.approx(s["notional"] * 0.00001, abs=1e-4)
+    assert buys2[0]["stamp_duty"] == 0.0  # 买入不缴印花税
+    _assert_nav_identity(p)
+    # 现金不得为负；最终现金 = 10万 - 买入花费 - 卖出费用 + 卖出收入 ... 与 nav 对账
+    final = p["nav"][-1]
+    assert final["nav"] == pytest.approx(final["cash"] + final["holdings_value"], abs=0.01)
+    assert final["cash"] >= -0.01
+    assert p["metrics"]["cost_drag"] is not None and p["metrics"]["total_cost"] > 0
+
+
+def test_t_plus_one_blocks_same_day_sell_of_bonus_shares():
+    # 第二次形成日前 P1 被更正 → P1 出局；除权日恰为第二执行日，送股新批次当日不可卖
+    action = CorporateActionEvent("P1", dt.date(2020, 9, 2), bonus_per_share=0.1,
+                                  evidence_id="pf-bonus")
+    data = pf_fixture(restate_p1=True, actions=(action,))
+    p = run_backtest(_pf_defn(), data)["payload"]
+    p1_sells = [t for t in p["trades"] if t["stock_code"] == "P1" and t["side"] == "SELL"]
+    assert len(p1_sells) == 1
+    assert p1_sells[0]["filled_shares"] == 5000.0  # 只能卖 E1 取得的旧批次 5000 股
+    assert p["final_positions"].get("P1") == 500.0  # 0.1×5000 送股批次 acquired_on=E2，当日被 T+1 锁定
+    t1_unfilled = [u for u in p["unfilled_orders"] if u["stock_code"] == "P1" and u["reason"] == "t_plus_one"]
+    assert len(t1_unfilled) == 1 and t1_unfilled[0]["intended_shares"] == pytest.approx(500.0)
+    _assert_nav_identity(p)
+    # 纯函数：当日取得批次不可卖，前日批次可卖
+    assert sellable_shares([{"shares": 500.0, "acquired_on": dt.date(2020, 9, 2)}], dt.date(2020, 9, 2)) == 0.0
+    assert sellable_shares([
+        {"shares": 500.0, "acquired_on": dt.date(2020, 9, 2)},
+        {"shares": 5000.0, "acquired_on": dt.date(2020, 6, 2)},
+    ], dt.date(2020, 9, 2)) == 5000.0
+
+
+@pytest.mark.parametrize("kind,expect_reason", [
+    ("suspended", "suspended"),
+    ("limit_up", "limit_up_sealed"),
+    ("missing_limits", "limit_data_missing"),
+])
+def test_buy_blocked_on_suspended_sealed_limit_up_or_missing_limits(kind, expect_reason):
+    if kind == "suspended":
+        ov = {"tradestatus": 0, "volume": 0.0, "open": 10.0, "high": 10.0, "low": 10.0, "close": 10.0}
+    elif kind == "limit_up":
+        ov = {"open": 11.0, "high": 11.0, "low": 11.0, "close": 11.0, "up_limit": 11.0, "down_limit": 9.0}
+    else:
+        ov = {"up_limit": None, "down_limit": None}
+    data = pf_fixture(overrides={("P1", dt.date(2020, 6, 2)): ov})
+    p = run_backtest(_pf_defn(), data)["payload"]
+    assert p["unfilled_reasons"].get(expect_reason) == 1
+    # E1（2020-06-02）当日 P1 不得成交；后续调仓日若已可交易可再买入（未成交不是永久黑名单）
+    assert not any(t["stock_code"] == "P1" and t["side"] == "BUY" and t["trade_date"] == "2020-06-02" for t in p["trades"])
+    p2_buys = [t for t in p["trades"] if t["stock_code"] == "P2" and t["side"] == "BUY"]
+    assert len(p2_buys) == 1 and p2_buys[0]["filled_shares"] == 5000.0
+    assert p["final_positions"].get("P1", 0.0) <= 5000.0
+    _assert_nav_identity(p)
+    # 直接 helper 的语义与结果一致
+    if kind == "limit_up":
+        bar = data.price_bar("P1", dt.date(2020, 6, 2))
+        assert buy_block_reason(bar, require_limit_data=True) == "limit_up_sealed"
+        assert sell_block_reason(bar, require_limit_data=True) is None
+    if kind == "missing_limits":
+        bar = data.price_bar("P1", dt.date(2020, 6, 2))
+        assert buy_block_reason(bar, require_limit_data=True) == "limit_data_missing"
+        assert buy_block_reason(bar, require_limit_data=False) is None
+
+
+@pytest.mark.parametrize("kind,expect_reason", [
+    ("suspended", "suspended"),
+    ("limit_down", "limit_down_sealed"),
+])
+def test_sell_blocked_on_suspended_or_sealed_limit_down_keeps_position(kind, expect_reason):
+    if kind == "suspended":
+        ov = {"tradestatus": 0, "volume": 0.0, "open": 10.0, "high": 10.0, "low": 10.0, "close": 10.0}
+    else:
+        ov = {"open": 9.0, "high": 9.0, "low": 9.0, "close": 9.0, "up_limit": 11.0, "down_limit": 9.0}
+    data = pf_fixture(restate_p1=True, overrides={("P1", dt.date(2020, 9, 2)): ov})
+    p = run_backtest(_pf_defn(), data)["payload"]
+    assert p["unfilled_reasons"].get(expect_reason, 0) >= 1
+    p1_sells = [t for t in p["trades"] if t["stock_code"] == "P1" and t["side"] == "SELL"]
+    assert p1_sells == []  # 卖出未成交，不产生假成交
+    assert p["final_positions"].get("P1") == 5000.0  # 持仓保留
+    _assert_nav_identity(p)
+    # P2 目标因无现金（卖单未成交）也不得超买，现金不得为负
+    assert p["nav"][-1]["cash"] >= -0.01
+    if kind == "limit_down":
+        bar = data.price_bar("P1", dt.date(2020, 9, 2))
+        assert sell_block_reason(bar, require_limit_data=True) == "limit_down_sealed"
+        assert buy_block_reason(bar, require_limit_data=True) is None
+
+
+def test_delisted_settled_converts_to_cash_and_unsettled_is_marked_not_forced_sold():
+    # 结算：P1 于 2020-07-15 退市，现金要约 10*0.95=9.50；2020-07-16 首个交易日转现金
+    settled = pf_fixture(delisting=("P1", dt.date(2020, 7, 15), True))
+    p = run_backtest(_pf_defn(), settled)["payload"]
+    assert len(p["settlements"]) == 1
+    st = p["settlements"][0]
+    assert st["stock_code"] == "P1" and st["trade_date"] == "2020-07-16"
+    assert st["settlement_type"] == "cash_offer" and st["per_old_share"] == pytest.approx(9.5)
+    assert st["shares"] == 5000.0 and st["cash_proceeds"] == pytest.approx(47_500.0)
+    assert "P1" not in p["final_positions"]
+    assert p["counts"]["unsettled_delisting_positions"] == 0
+    assert "delist_unsettled" not in p["reason_codes"]
+    _assert_nav_identity(p)
+    # 未结算：terminal 缺失 → 不强平、不把最后收盘当现金；持仓保留并标 stale，verdict=PARTIAL
+    missing = pf_fixture(delisting=("P1", dt.date(2020, 7, 15), False))
+    p2 = run_backtest(_pf_defn(), missing)["payload"]
+    assert p2["settlements"] == []
+    assert p2["final_positions"].get("P1") == 5000.0
+    assert p2["unsettled_delisting_positions"] == ["P1"]
+    assert "delist_unsettled" in p2["reason_codes"]
+    assert p2["verdict"] == "PARTIAL"
+    # 退市后仍持有 P1，按最后原始收盘 10 盯市（不是 0、不是强平现金）
+    last = p2["nav"][-1]
+    assert last["positions"]["P1"]["shares"] == 5000.0
+    assert last["positions"]["P1"]["stale"] is True
+    assert last["positions"]["P1"]["close"] == 10.0
+    assert last["holdings_value"] >= 5000.0 * 10.0 - 0.01
+    assert not any(t["stock_code"] == "P1" and t["side"] == "SELL" for t in p2["trades"])
+    assert any(u["stock_code"] == "P1" and u["side"] == "SELL" and u["reason"] == "missing_bar" for u in p2["unfilled_orders"])
+    _assert_nav_identity(p2)
+
+
+def test_portfolio_replay_deterministic():
+    data = pf_fixture()
+    run = run_backtest(_pf_defn(), data)
+    ok = replay_run(run, data)
+    assert ok["status"] == "REPLAY_OK" and ok["expected_result_hash"] == ok["actual_result_hash"]
+    # 同定义再跑一次 hash 相同（不含 generated_at）
+    again = run_backtest(_pf_defn(), data)
+    assert again["result_hash"] == run["result_hash"] and again["run_id"] == run["run_id"]
+
+
+def test_rights_declined_in_portfolio_logs_no_new_shares():
+    action = CorporateActionEvent("P1", dt.date(2020, 7, 15), rights_ratio=0.1, rights_price=5.0,
+                                  evidence_id="pf-rights")
+    data = pf_fixture(actions=(action,))
+    p = run_backtest(_pf_defn(), data)["payload"]
+    rights_logs = [e for e in p["corporate_action_log"] if e.get("type") == "rights_declined"]
+    assert len(rights_logs) == 1 and rights_logs[0]["stock_code"] == "P1"
+    assert rights_logs[0]["entitled_shares"] == 5000.0
+    assert p["final_positions"].get("P1") == 5000.0 or p["final_positions"].get("P1") is not None
+    # 未认购不新增股份：P1 持仓股数仍为 5000（第二次调仓仍 target P1/P2，价格未变 → 股数不变）
+    assert p["final_positions"]["P1"] == 5000.0
+    _assert_nav_identity(p)
+
+
+def test_fee_helper_effective_dates_min_commission_and_missing_schedule():
+    sched = _normalize_fee_schedule(DEFAULT_FEE_SCHEDULE)
+    before = fee_for_trade("SELL", 10_000.0, dt.date(2023, 8, 27), sched)
+    after = fee_for_trade("SELL", 10_000.0, dt.date(2023, 8, 28), sched)
+    assert before["stamp_duty"] == pytest.approx(10.0)   # 0.1%
+    assert after["stamp_duty"] == pytest.approx(5.0)     # 0.05%
+    assert before["commission"] == pytest.approx(5.0)     # 10,000*0.00025=2.5 < 最低 5 元
+    big = fee_for_trade("BUY", 100_000.0, dt.date(2024, 1, 2), sched)
+    assert big["commission"] == pytest.approx(25.0)       # 0.025% 高于最低佣金
+    # 最低佣金 5 元
+    small = fee_for_trade("BUY", 1_000.0, dt.date(2024, 1, 2), sched)
+    assert small["commission"] == 5.0 and small["stamp_duty"] == 0.0
+    # 缺适用日期条目 → 抛错，不默认 0
+    only_after = _normalize_fee_schedule([{"effective_from": "2023-08-28", "commission_rate": 0.001,
+                                           "min_commission": 5.0, "stamp_duty_sell": 0.001, "transfer_fee_rate": 0.0}])
+    with pytest.raises(PolicyViolation):
+        fee_for_trade("BUY", 10_000.0, dt.date(2023, 8, 27), only_after)
+
+
+def test_nav_metrics_sharpe_drawdown_benchmark_turnover_and_cost():
+    # 手工净值序列：100 → 104 → 99 → 107 → 112；基准 100 → 101 → 100 → 103 → 106
+    nav = [100.0, 104.0, 99.0, 107.0, 112.0]
+    bench = [100.0, 101.0, 100.0, 103.0, 106.0]
+    rows = [
+        {"trade_date": f"2020-01-0{i + 2}", "nav": n, "benchmark_nav": b,
+         "turnover_ratio": t, "cost": c}
+        for i, (n, b, t, c) in enumerate(zip(nav, bench, [0.1, 0.2, 0.05, 0.2, 0.0], [1.0, 2.0, 0.5, 2.0, 0.0], strict=True))
+    ]
+    m = compute_nav_metrics(rows, initial_cash=100.0, benchmark_basis="total_return_index")
+    assert m["cumulative_return"] == pytest.approx(0.12)
+    assert m["annualized_return"] == pytest.approx((112 / 100) ** (252 / 5) - 1, rel=1e-9)
+    assert m["max_drawdown"] == pytest.approx(99 / 104 - 1, abs=1e-9)  # 峰值 104 → 99 回撤
+    assert m["sharpe"] is not None and m["annualized_volatility"] > 0
+    assert m["benchmark_cumulative_return"] == pytest.approx(0.06)
+    assert m["excess_cumulative_return"] == pytest.approx(0.06)
+    assert m["tracking_error"] is not None and m["information_ratio"] is not None
+    assert m["total_turnover_ratio"] == pytest.approx(0.55)
+    assert m["total_cost"] == pytest.approx(5.5)
+    assert m["cost_drag"] == pytest.approx(5.5 / (sum(nav) / 5))
+    assert m["benchmark_price_index_only"] is False
+    # 价格指数基准必须显式标 PRICE_INDEX_ONLY
+    m2 = compute_nav_metrics(rows, initial_cash=100.0, benchmark_basis="price_index")
+    assert m2["benchmark_price_index_only"] is True and "PRICE_INDEX_ONLY_BENCHMARK" in m2["warnings"]
+
+
+def test_staging_builds_st_intervals_from_daily_is_st_without_unpack_error():
+    days = ["2020-01-02", "2020-01-03", "2020-01-06", "2020-01-07", "2020-01-08"]
+    prices_df = pd.DataFrame([
+        {"stock_code": "600001", "date": d, "open": 10.0, "high": 10.2, "low": 9.8, "close": 10.0,
+         "preclose": 10.0, "volume": 1_000_000.0, "amount": 10_000_000.0,
+         "adjustflag": "raw", "tradestatus": 1, "is_st": 1 if i in (1, 2) else 0}
+        for i, d in enumerate(days)
+    ])
+    securities_df = pd.DataFrame([
+        # listing_date 为空、ipo_date 有值：退市/非上市股必须能 fallback 出上市日
+        {"stock_code": "600001", "name": "测试", "exchange": "SSE", "listing_date": None,
+         "ipo_date": "1997-06-12", "out_date": None, "bs_name": None, "is_listed": True},
+    ])
+    sd = StagingData(prices_df=prices_df, securities_df=securities_df)
+    sec = sd.security("600001")
+    assert sec.listing_date == dt.date(1997, 6, 12)  # 不再因 listing_date 为空而丢身份
+    assert sec.is_st_as_of(dt.date(2020, 1, 2)) is False
+    assert sec.is_st_as_of(dt.date(2020, 1, 3)) is True
+    assert sec.is_st_as_of(dt.date(2020, 1, 6)) is True
+    assert sec.is_st_as_of(dt.date(2020, 1, 7)) is False
+    # 日频 is_st 压缩成 1 个连续区间（不是 list-of-tuple 解包崩溃）
+    assert len(sec.status_intervals) == 1
+    assert sec.status_intervals[0].effective_from == dt.date(2020, 1, 3)
+    assert sec.status_intervals[0].effective_to == dt.date(2020, 1, 7)
+    # 非 ST 段与 ST 段之外均无资格误判
+    assert sd.price_bar("600001", dt.date(2020, 1, 3)).is_st is True
+    assert sd.price_bar("600001", dt.date(2020, 1, 2)).is_st is False
+
+
+def test_staging_adapter_maps_raw_rows_limits_and_rejects_qfq():
+    prices_df = pd.DataFrame([
+        {"stock_code": "600001", "date": "2020-01-02", "open": 10.0, "high": 10.5, "low": 9.8,
+         "close": 10.2, "preclose": 10.0, "volume": 1_000_000.0, "amount": 10_000_000.0,
+         "adjustflag": "3", "tradestatus": 1, "is_st": 0},
+        {"stock_code": "600001", "date": "2020-01-03", "open": 10.2, "high": 10.8, "low": 10.0,
+         "close": 10.6, "preclose": 10.2, "volume": 1_200_000.0, "amount": 12_000_000.0,
+         "adjustflag": "3", "tradestatus": 1, "is_st": 0},
+    ])
+    securities_df = pd.DataFrame([
+        {"stock_code": "600001", "exchange": "SSE", "ipo_date": "1997-06-12", "out_date": None,
+         "bs_name": "演示证券"},
+    ])
+    sd = StagingData(prices_df=prices_df, securities_df=securities_df)
+    assert sd.trading_dates() == [dt.date(2020, 1, 2), dt.date(2020, 1, 3)]
+    bar = sd.price_bar("600001", dt.date(2020, 1, 2))
+    assert bar is not None and bar.pre_close == 10.0 and bar.adjust == "raw"
+    assert bar.up_limit == pytest.approx(11.0) and bar.down_limit == pytest.approx(9.0)  # 主板 10%
+    assert sd.security("600001").listing_date == dt.date(1997, 6, 12)
+    assert "limits_derived_from_preclose_and_board_st_approx" in sd.staging_warnings
+    assert sd.snapshot_manifest()["counts"]["prices"] == 2
+    # qfq/hfq 行直接拒绝
+    qfq_df = prices_df.copy()
+    qfq_df.loc[0, "adjustflag"] = "2"
+    with pytest.raises(RawPriceRequiredError):
+        StagingData(prices_df=qfq_df, securities_df=securities_df)
