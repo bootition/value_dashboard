@@ -1,0 +1,22 @@
+{
+  "name": "exploratory_quality_compounder_stock",
+  "mode": "research_ab",
+  "rule": {
+    "name": "exploratory_quality_compounder_stock",
+    "match": "all",
+    "conditions": [
+      {"field": "stock.roe", "op": ">=", "value": 0.15},
+      {"field": "stock.ocf_to_net_profit", "op": ">=", "value": 0.80},
+      {"field": "stock.debt_ratio", "op": "<=", "value": 0.60},
+      {"field": "stock.net_margin", "op": ">=", "value": 0.10}
+    ],
+    "eligible": {"include_st": false, "include_suspended": false, "min_listing_years": 1}
+  },
+  "formation": {"frequency": "annual", "start": "2016-01-01", "end": "2024-12-31", "holding_days": 250},
+  "market": {"taxonomy": "csrc_2012", "level": "L1", "lookback_years": 5, "hurdle": 0.08, "hurdle_basis": "after_tax"},
+  "benchmark_id": "000300",
+  "good_outcome": {"kind": "beat_benchmark"},
+  "thresholds": {"min_A": 20, "min_B": 50, "max_u_ratio": 0.05, "max_unprovable_ratio": 0.01},
+  "execution": {"rights_policy": "decline", "entry_defer_days": 0, "require_limit_data": true},
+  "research": {"run_ablation": false}
+}

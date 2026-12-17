@@ -16,6 +16,7 @@ from typing import Any
 
 import typer
 
+from app.cli.backtest import backtest_app
 from app.core.financial_period import cn_today
 
 
@@ -311,6 +312,8 @@ app.add_typer(data_app, name="data")
 
 etf_app = typer.Typer(help="ETF 轮动工作台")
 app.add_typer(etf_app, name="etf")
+
+app.add_typer(backtest_app, name="backtest")
 
 _ETF_XLSX_PATH_ARG = typer.Argument(..., help="A股ETF交易记录.xlsx 路径")
 
