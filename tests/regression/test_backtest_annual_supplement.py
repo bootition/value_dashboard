@@ -117,3 +117,16 @@ def test_classify_and_run_apply_supplement_with_audit_warning_and_source_totals(
     assert "baostock_original_derived" in audit["annual_metric_value_source_totals"]
     assert audit["annual_metric_value_source_totals"]["baostock_original_derived"] == 4
     assert "baostock_original_derived" in payload["cohorts"][0]["annual_metric_value_policy"]
+
+
+def test_supplement_never_fills_lookback_year_metrics():
+    """Only target_year may be filled; a supplement row for a lookback year is ignored."""
+    base = make_fixture(missing_stock_fin=("S2", 2018))
+    data = _with_supplement(base, [_supp("S2", 2018, roe=0.25)])
+    cutoff = dt.datetime(2020, 5, 1, 15, 0)
+    sm = build_stock_metrics(data, "S2", cutoff, target_year=2019)
+    assert sm["supplement_metrics_used"] == {}
+    assert sm["years"]["2018"]["metrics"]["roe"] is None
+    # 2019 raw metrics are still evaluated; ROE fails only because prior-year
+    # parent equity is missing (the 2018 supplement row must not be used).
+    assert sm["metrics"]["roe"] is None

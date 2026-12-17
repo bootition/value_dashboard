@@ -485,7 +485,9 @@ def build_stock_metrics(
     # Opt-in derived supplement: only target years with explicit rows in the
     # loaded staging; fills ONLY metrics still missing after Alpha selection.
     supplement_used: dict[str, list[str]] = {}
-    for y in range(start_year, target_year + 1):
+    # Contract: fill ONLY the target year.  Lookback-year metrics stay exactly
+    # as Alpha computes them; supplement rows for other years are ignored here.
+    for y in (target_year,):
         ym = years[str(y)]
         rows = data.annual_metric_supplement_for(stock_code, y, cutoff)
         if not rows:
