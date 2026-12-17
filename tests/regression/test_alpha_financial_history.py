@@ -25,9 +25,11 @@ from app.core.alpha_financial_history import (
     _KNOWN_SAMPLES,
     ITEM_MAPPING,
     ITEM_MAPPING_ORDER,
+    apply_review_rework,
     check_known_samples,
     compare_latest_to_main,
     compute_available_at,
+    derive_total_equity,
     latest_versions,
     mapping_table,
     next_trading_day,
@@ -181,7 +183,7 @@ def test_version_order_and_revision_kind() -> None:
     norm = _norm(rows).sort_values("version_order")
     assert norm["version_order"].tolist() == [1, 2, 3]
     assert norm["version_count"].tolist() == [3, 3, 3]
-    assert norm["revision_kind"].tolist() == ["original", "restatement", "restatement"]
+    assert norm["revision_kind"].tolist() == ["first_observed", "later_observed", "later_observed"]
     assert norm["value_changed_from_previous"].tolist() == [False, True, False]
     assert norm["is_same_value_repeat"].tolist() == [False, False, True]
     assert norm["is_latest_version"].tolist() == [False, False, True]
@@ -203,7 +205,7 @@ def test_duplicate_identical_observation_is_deduplicated() -> None:
     assert len(norm) == 1
     assert norm["version_count"].tolist() == [1]
     assert norm["version_order"].tolist() == [1]
-    assert norm["revision_kind"].tolist() == ["original"]
+    assert norm["revision_kind"].tolist() == ["first_observed"]
 
 
 def test_same_announced_date_uses_announcement_id_numeric_tiebreak() -> None:
@@ -237,7 +239,7 @@ def test_premature_periodic_announcement_is_floored_at_period_end() -> None:
     assert forecast["observation_kind"] == "forecast"
     assert forecast["mapping_kind"] == "forecast"
     assert forecast["field_name"] is None
-    assert forecast["revision_kind"] == "original"
+    assert forecast["revision_kind"] == "first_observed"
 
 
 def test_period_start_is_null_for_balance_sheet_instant_items() -> None:
@@ -300,14 +302,15 @@ def test_known_real_samples_regression() -> None:
     sub = norm[(norm["stock_code"] == "600518") & (norm["item"] == "revenue")].sort_values("version_order")
     assert sub["version_order"].tolist() == [1, 2]
     assert sub["value"].tolist() == [19356233375.88, 17065079139.45]
-    assert sub["revision_kind"].tolist() == ["original", "restatement"]
+    assert sub["revision_kind"].tolist() == ["first_observed", "later_observed"]
     assert sub["announcement_id"].tolist() == ["1206168292", "1207936073"]
     # 002714：更正前（2026-12-04）只看到旧值，公开后（2026-12-07）才看到新值。
     sub = norm[(norm["stock_code"] == "002714") & (norm["item"] == "interest_expense")].sort_values("version_order")
     assert sub["available_at"].tolist() == [pd.Timestamp("2026-11-02"), pd.Timestamp("2026-12-07")]
     assert sub["value"].tolist() == [1686745877.51, 1547080825.99]
-    # Alpha 不能证明中间更正公告：revision_kind 永不出现 correction。
-    assert set(norm["revision_kind"]) <= {"original", "restatement"}
+    # 不再默认首行=original；Alpha 也不能证明中间更正公告（correction 永不出现）。
+    assert set(norm["revision_kind"]) <= {"first_observed", "later_observed", "ambiguous_same_day"}
+    assert "original" not in set(norm["revision_kind"])
     assert "correction" not in set(norm["revision_kind"])
 
 
@@ -330,8 +333,9 @@ def test_latest_versions_and_summary() -> None:
     summary = summarize_normalized(norm)
     assert summary["totals"]["unique_rows"] == 3
     assert summary["totals"]["groups"] == 2
-    assert summary["versioning"]["original_rows"] == 2
-    assert summary["versioning"]["restatement_rows"] == 1
+    assert summary["versioning"]["first_observed_rows"] == 2
+    assert summary["versioning"]["later_observed_rows"] == 1
+    assert summary["versioning"]["ambiguous_same_day_rows"] == 0
     assert summary["versioning"]["multi_version_groups"] == 1
     assert summary["versioning"]["groups_all_same_value"] == 0
     assert summary["versioning"]["groups_with_value_change"] == 1
@@ -376,7 +380,7 @@ def test_compare_latest_to_main_reports_mismatch_rates_and_derived() -> None:
 
 
 def test_generated_staging_artifact_when_present() -> None:
-    """生成物回归（.planning 不入库；未生成时 skip）：5.28M 全量行、32 列、全量可回溯。"""
+    """生成物回归（.planning 不入库；未生成时 skip）：5.28M 全量行、返工 flags 齐全。"""
     staging = Path(".planning/2026-12-17-backtest-completion/alpha-history-staging")
     parquet = staging / "normalized" / "financial_observations.parquet"
     if not parquet.is_file():
@@ -391,10 +395,240 @@ def test_generated_staging_artifact_when_present() -> None:
         "available_precision", "version_group_key", "version_order", "version_count",
         "previous_observation_key", "revision_kind", "is_latest_version",
         "timing_flag", "pit_certified", "source", "source_file", "source_sha256",
+        "mapped_candidate", "quarantine", "quarantine_reason", "usable_pit_candidate",
+        "ambiguous_same_day", "first_disclosure_status", "available_at_basis",
+        "frd_announce_date", "review_status",
     } <= names
+    assert "certified" not in names  # 撤回认证：不得再出现 certified 列
     summary = json.loads((staging / "summary.json").read_text(encoding="utf-8"))
     assert summary["totals"]["raw_rows"] == summary["totals"]["unique_rows"] == 5_279_510
     assert summary["totals"]["groups"] == 4_968_494
     assert summary["versioning"]["correction_rows"] == 0
+    assert "original_rows" not in summary["versioning"]
+    assert summary["versioning"]["revision_kinds"] == {
+        "first_observed": 4_966_665, "later_observed": 307_048, "ambiguous_same_day": 5_797,
+    }
     assert all(item["all_match"] for item in summary["known_sample_checks"].values())
     assert summary["timing"]["available_precision"] == "date_only_conservative"
+    review = summary["review_rework_task28"]
+    audit = review["audit"]
+    assert audit["floor_rows"] == 95 and audit["floor_withheld_rows"] == 0
+    assert audit["ambiguous_same_day_rows"] == 5_797
+    assert audit["quarantine_rows"] > 0 and audit["usable_pit_candidate_rows"] > 3_000_000
+    assert audit["usable_pit_candidate_rows"] < audit["mapped_candidate_rows"] < 4_000_000
+    assert audit["usable_pit_candidate_rows"] == 3_792_329
+    assert audit["quarantine_rows"] == 53_463
+    assert audit["announced_before_frd_rows"] == 252_094
+    assert audit["announced_before_frd_quarantined_rows"] < 5_000  # 早公告/快报不再直接 quarantine
+    assert audit["period_report_flag_counts"]["fast_report_or_early"] > 0
+    assert audit["period_report_flag_counts"]["official_periodic_report"] > 0
+    for case in ("600751_2019", "000333_2016_2021", "000539_2023_2024", "600871_2017", "601988_2024"):
+        assert review["quarantine"]["known_review_cases"][case] > 0, case
+    assert review["equity"]["derived_total_equity_vs_main_total_equity"]["close_rate"] > 0.98
+    assert review["equity"]["old_parent_alias_as_total_equity"]["close_rate"] < 0.3
+    assert review["u_remediation"]["missing_equity_fillable_by_derived_total_equity"] > 0
+    assert (staging / "normalized" / "derived_total_equity.parquet").is_file()
+    assert (staging / "quarantine_rows.parquet").is_file()
+    assert (staging / "quarantine_stock_fields.csv").is_file()
+    # 反过杀回归：600518 2018 原值/重述两版都保留 usable，不被旧版本相对主表差异误杀。
+    import duckdb
+    con = duckdb.connect()
+    protected = con.execute(
+        "SELECT item, version_order, usable_pit_candidate, quarantine, quarantine_group "
+        "FROM read_parquet(?) WHERE stock_code='600518' AND period_end=DATE '2018-12-31' "
+        "AND item IN ('revenue','operating_income') ORDER BY item, version_order",
+        [str(parquet)],
+    ).fetchall()
+    assert len(protected) == 4
+    assert all(bool(row[2]) and not bool(row[3]) and not bool(row[4]) for row in protected), protected
+    # 000001 2019 权益快报 vs 年报可按 period_report_flag 区分。
+    eq = con.execute(
+        "SELECT period_report_flag, usable_pit_candidate FROM read_parquet(?) "
+        "WHERE stock_code='000001' AND period_end=DATE '2019-12-31' AND item='stockholders_equity' "
+        "ORDER BY version_order",
+        [str(parquet)],
+    ).fetchall()
+    assert eq == [("fast_report_or_early", True), ("official_periodic_report", True)], eq
+
+
+# ---------------------------------------------------------------------------
+# task-28 返工层：撤回认证 / 异常隔离 / floor 时点 / 同日 ambiguous / 权益推导
+# ---------------------------------------------------------------------------
+
+
+def _frd(*rows: tuple[str, str, str]) -> pd.DataFrame:
+    return pd.DataFrame(
+        [{"stock_code": code, "report_date": pd.Timestamp(end), "announce_date": pd.Timestamp(ann)}
+         for code, end, ann in rows]
+    )
+
+
+def _main_long(*rows: tuple[str, str, str, float]) -> pd.DataFrame:
+    return pd.DataFrame(
+        [{"stock_code": c, "report_date": pd.Timestamp(e), "field_name": f, "main_value": v}
+         for c, e, f, v in rows]
+    )
+
+
+def test_review_rework_floor_fix_quarantine_and_flash() -> None:
+    rows = [
+        # floor 泄漏行（2016Q3 公告日 2016-04-26 早于 period_end）
+        _row("600123.SS", "revenue", date(2016, 1, 1), date(2016, 9, 30), 1.0, "1001", date(2016, 4, 26)),
+        # 正常两版本：FRD 2019-04-30 == 首版公告日 → original_confirmed
+        _row("600518.SS", "revenue", date(2018, 1, 1), date(2018, 12, 31), 19356233375.88, "1206168292", date(2019, 4, 30)),
+        _row("600518.SS", "revenue", date(2018, 1, 1), date(2018, 12, 31), 17065079139.45, "1207936073", date(2020, 6, 18)),
+        # 600518 2018 原值 operating_income 1.358b vs 最新重述 0.687b（旧版本差异 >15%，但不是异常）
+        _row("600518.SS", "operating_income", date(2018, 1, 1), date(2018, 12, 31), 1358770601.52, "1206168292", date(2019, 4, 30)),
+        _row("600518.SS", "operating_income", date(2018, 1, 1), date(2018, 12, 31), 686920707.07, "1207936073", date(2020, 6, 18)),
+        # 600751 极端值 + 同股同期另一字段（group broadcast）
+        _row("600751.SS", "revenue", date(2019, 1, 1), date(2019, 12, 31), 3.27153202336472e20, "1207481836", date(2020, 4, 11)),
+        _row("600751.SS", "net_income", date(2019, 1, 1), date(2019, 12, 31), -1000.0, "1207481837", date(2020, 4, 11)),
+        # 业绩快报：announced < FRD
+        _row("000001.SZ", "stockholders_equity", None, date(2019, 12, 31), 273035000000.0, "1200001", date(2020, 1, 14)),
+        # 正式年报：announced == FRD
+        _row("000001.SZ", "stockholders_equity", None, date(2019, 12, 31), 312983000000.0, "1200002", date(2020, 2, 14)),
+    ]
+    norm = _norm(rows, financial_codes={"000001"})
+    frd = _frd(
+        ("600123", "2016-09-30", "2016-10-26"),
+        ("600518", "2018-12-31", "2019-04-30"),
+        ("600751", "2019-12-31", "2020-04-11"),
+        ("000001", "2019-12-31", "2020-02-14"),
+    )
+    main_long = _main_long(
+        ("600518", "2018-12-31", "revenue", 17065079139.45),
+        ("600518", "2018-12-31", "operating_profit", 686920707.07),
+        ("600751", "2019-12-31", "revenue", 327153202000.0),
+        ("000001", "2019-12-31", "total_equity_parent", 312983000000.0),
+    )
+    revised, audit = apply_review_rework(norm, frd=frd, main_long=main_long, trading_dates=_calendar())
+    assert "certified" not in revised.columns
+
+    floor = revised[(revised["stock_code"] == "600123") & (revised["item"] == "revenue")].iloc[0]
+    assert bool(floor["quarantine"]) is True
+    assert "period_end_floor_future_leak" in floor["quarantine_reason"]
+    assert "announced_before_frd_announce_date" not in floor["quarantine_reason"]
+    assert bool(floor["announced_before_frd"]) is True
+    assert floor["period_report_flag"] == "fast_report_or_early"
+    assert floor["available_at_basis"] == "frd_announce_date_override"
+    assert floor["available_at"] == pd.Timestamp("2016-10-27")  # FRD 2016-10-26 的下一交易日
+    assert floor["available_at"] > pd.Timestamp("2016-10-26")
+    assert bool(floor["usable_pit_candidate"]) is False
+    assert floor["first_disclosure_status"] == "first_observed_earlier_than_frd"
+
+    normal_rev = revised[(revised["stock_code"] == "600518") & (revised["item"] == "revenue")].sort_values("version_order")
+    assert normal_rev["first_disclosure_status"].tolist() == [
+        "original_confirmed", "not_applicable_later_version",
+    ]
+    assert normal_rev["usable_pit_candidate"].tolist() == [True, True]
+    assert normal_rev["quarantine"].tolist() == [False, False]
+    assert normal_rev["available_at"].iloc[0] > pd.Timestamp("2019-04-30")
+    assert normal_rev["available_at"].iloc[1] == pd.Timestamp("2020-06-19")
+    # 600518 2018 operating_income 原值 vs 当前主表差 97.8%，但它是旧版本 → 不 quarantine、不传播整期。
+    normal_op = revised[(revised["stock_code"] == "600518") & (revised["item"] == "operating_income")].sort_values("version_order")
+    assert normal_op["value"].tolist() == [1358770601.52, 686920707.07]
+    assert normal_op["usable_pit_candidate"].tolist() == [True, True]
+    assert normal_op["quarantine"].tolist() == [False, False]
+    assert normal_op["quarantine_group"].tolist() == [False, False]
+
+    extreme = revised[(revised["stock_code"] == "600751")].sort_values("item")
+    assert bool(extreme["quarantine"].all()) is True
+    assert bool(extreme["usable_pit_candidate"].any()) is False
+    assert "abs_value_gt_1e15" in extreme.loc[extreme["item"] == "revenue", "quarantine_reason"].iloc[0]
+    assert "group_contains_quarantined_row" in extreme.loc[extreme["item"] == "net_income", "quarantine_reason"].iloc[0]
+    assert extreme.loc[extreme["item"] == "revenue", "value"].iloc[0] == 3.27153202336472e20  # 不静默改值
+    assert extreme.loc[extreme["item"] == "revenue", "quarantine_group"].iloc[0] is np.False_ or bool(
+        extreme.loc[extreme["item"] == "revenue", "quarantine_group"].iloc[0]
+    ) is False
+
+    one = revised[revised["stock_code"] == "000001"].sort_values("version_order")
+    flash = one.iloc[0]
+    annual = one.iloc[1]
+    assert flash["first_disclosure_status"] == "first_observed_earlier_than_frd"
+    assert bool(flash["announced_before_frd"]) is True
+    assert flash["period_report_flag"] == "fast_report_or_early"
+    assert bool(flash["quarantine"]) is False  # 快报/早公告只 flag，不再直接隔离
+    assert bool(flash["usable_pit_candidate"]) is True
+    assert flash["available_at"] == pd.Timestamp("2020-01-15")
+    # 000001 2019 快报 273.035b 与年报 312.983b 可按 period_report_flag 区分；年报指标只取 official。
+    assert annual["period_report_flag"] == "official_periodic_report"
+    assert annual["first_disclosure_status"] == "not_applicable_later_version"
+    assert bool(annual["quarantine"]) is False
+    assert bool(annual["usable_pit_candidate"]) is True
+    assert audit["floor_rows"] == 1 and audit["floor_frd_override_rows"] == 1
+    assert audit["quarantine_rows"] >= 3
+
+
+def test_review_rework_ambiguous_same_day_is_not_ordered() -> None:
+    rows = [
+        _row("000005.SZ", "current_assets", None, date(2020, 12, 31), 1368568000.0, "1209866901", date(2021, 4, 30)),
+        _row("000005.SZ", "current_assets", None, date(2020, 12, 31), 1366568000.0, "1209866903", date(2021, 4, 30)),
+        _row("000005.SZ", "current_assets", None, date(2020, 12, 31), 1366568000.0, "1209866904", date(2022, 4, 30)),
+    ]
+    norm = _norm(rows)
+    assert norm["ambiguous_same_day"].tolist().count(True) == 2
+    revised, audit = apply_review_rework(
+        norm,
+        frd=_frd(("000005", "2020-12-31", "2021-04-30")),
+        main_long=_main_long(("000005", "2020-12-31", "total_current_assets", 1366568000.0)),
+        trading_dates=_calendar(),
+    )
+    amb = revised[revised["ambiguous_same_day"]]
+    assert len(amb) == 2
+    assert set(amb["revision_kind"]) == {"ambiguous_same_day"}
+    assert amb["usable_pit_candidate"].tolist() == [False, False]
+    assert amb["version_order_authoritative"].tolist() == [False, False]
+    assert all(pd.isna(v) for v in amb["previous_observation_key"])
+    assert set(amb["first_disclosure_status"]) == {"ambiguous_same_day"}
+    # 第三版（不同日）仍可用于 PIT；前一版 ambiguous 不应使其被误标。
+    later = revised[~revised["ambiguous_same_day"]].iloc[0]
+    assert later["revision_kind"] == "later_observed"
+    assert audit["ambiguous_same_day_rows"] == 2
+
+
+def test_derive_total_equity_uses_assets_minus_liabilities_not_parent() -> None:
+    rows = [
+        _row("000068.SZ", "total_assets", None, date(2023, 12, 31), 2000.0, "9001", date(2024, 4, 30)),
+        _row("000068.SZ", "total_liabilities", None, date(2023, 12, 31), 900.0, "9001", date(2024, 4, 30)),
+        _row("000068.SZ", "stockholders_equity", None, date(2023, 12, 31), 700.0, "9001", date(2024, 4, 30)),
+    ]
+    norm = _norm(rows)
+    revised, _ = apply_review_rework(
+        norm,
+        frd=_frd(("000068", "2023-12-31", "2024-04-30")),
+        main_long=_main_long(
+            ("000068", "2023-12-31", "total_assets", 2000.0),
+            ("000068", "2023-12-31", "total_liabilities", 900.0),
+            ("000068", "2023-12-31", "total_equity_parent", 700.0),
+        ),
+        trading_dates=_calendar(),
+    )
+    derived = derive_total_equity(revised)
+    assert len(derived) == 1
+    row = derived.iloc[0]
+    assert row["field_name"] == "total_equity"
+    assert row["item"] == "total_equity_derived"
+    assert row["value"] == 1100.0  # 2000 - 900；不是归母 700
+    assert row["derivation"] == "total_assets - total_liabilities"
+    assert bool(row["usable_pit_candidate"]) is True
+    assert row["mapping_kind"] == "derived_equity_identity"
+    assert "certified" not in derived.columns
+    # 父公司权益仍单独映射 total_equity_parent，且没有被改名成 total_equity。
+    parent = revised[revised["item"] == "stockholders_equity"].iloc[0]
+    assert parent["field_name"] == "total_equity_parent"
+
+    # 源资产行被 quarantine（极端值）→ 派生权益也 quarantine，不 usable。
+    bad_rows = [
+        _row("600751.SS", "total_assets", None, date(2019, 12, 31), 1.2e20, "9101", date(2020, 4, 11)),
+        _row("600751.SS", "total_liabilities", None, date(2019, 12, 31), 1.0e11, "9101", date(2020, 4, 11)),
+    ]
+    bad_revised, _ = apply_review_rework(
+        _norm(bad_rows),
+        frd=_frd(("600751", "2019-12-31", "2020-04-11")),
+        main_long=_main_long(("600751", "2019-12-31", "total_assets", 1.0e11)),
+        trading_dates=_calendar(),
+    )
+    bad_derived = derive_total_equity(bad_revised)
+    assert len(bad_derived) == 1
+    assert bool(bad_derived.iloc[0]["quarantine"]) is True
+    assert bool(bad_derived.iloc[0]["usable_pit_candidate"]) is False

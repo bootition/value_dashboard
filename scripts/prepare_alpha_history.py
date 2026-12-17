@@ -17,6 +17,11 @@
   README.md                                 字段字典、语义与导入建议（脚本不改它）
 
 本脚本只读正式库（duckdb read_only）与 AlphaPilot opendata；不写数据库、不改 schema/docs。
+
+⚠️ task-28 起：本脚本只生成基础 normalized（无返工 flags）；生成后必须再跑
+``uv run --locked python scripts/rework_alpha_history_quarantine.py`` 才会得到
+修订版（mapped_candidate/quarantine/usable_pit_candidate/period_report_flag 等）。
+当前 staging 已是修订版；不要只重跑本脚本而忘了 rework。
 """
 
 from __future__ import annotations

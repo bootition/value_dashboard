@@ -139,7 +139,8 @@ ITEM_MAPPING: dict[str, dict[str, Any]] = {
     "stockholders_equity": {
         "statement": "balance_sheet", "mapping_kind": "exact",
         "field_name": "total_equity_parent", "unit": "CNY", "derived_formula": None,
-        "note": "归母股东权益（不是 total_equity；值匹配 99.0%；total_equity 仅 19.8%）",
+        "note": "归母股东权益，只映射 total_equity_parent；不得别名 total_equity（旧别名与主表总权益仅 20.2% 匹配）；"
+                "真实 total_equity 用 normalized/derived_total_equity.parquet（assets-liabilities，99.1% 匹配）",
     },
     "current_assets": {
         "statement": "balance_sheet", "mapping_kind": "exact",
@@ -226,6 +227,7 @@ NORMALIZED_COLUMNS: tuple[str, ...] = (
     "timing_flag",
     "period_end_floor_applied",
     "same_announced_multiple_announcements",
+    "ambiguous_same_day",
     "pit_certified",
     "source",
     "source_file",
@@ -485,11 +487,18 @@ def normalize_observations(
     is_later = df["version_order"] > 1
     df["value_changed_from_previous"] = (is_later & (df["value"] != prev_value)).fillna(False).astype(bool)
     df["is_same_value_repeat"] = (is_later & (df["value"] == prev_value)).fillna(False).astype(bool)
-    df["revision_kind"] = np.where(df["version_order"] == 1, "original", "restatement")
-
     # 同公告日多公告（顺序只能按 announcement id 数值假设）
     day_counts = df.groupby(["version_group_key", "announcement_date"], sort=False)["announcement_id"].transform("nunique")
     df["same_announced_multiple_announcements"] = (day_counts > 1).astype(bool)
+    day_values = df.groupby(["version_group_key", "announcement_date"], sort=False)["value"].transform("nunique")
+    df["ambiguous_same_day"] = ((day_counts > 1) & (day_values > 1)).astype(bool)
+    # 同日多值桶无法证明先后：不叫 original/restatement，也不提供 previous 链。
+    df.loc[df["ambiguous_same_day"], "previous_observation_key"] = None
+    df["revision_kind"] = np.select(
+        [df["ambiguous_same_day"], df["version_order"] == 1],
+        ["ambiguous_same_day", "first_observed"],
+        default="later_observed",
+    )
 
     # 可见时间：公告日后的下一个交易日 00:00；定期报告 announced<=end 的异常行用 end 作下限
     announced_le_end = df["announcement_date"] <= df["period_end"]
@@ -513,8 +522,9 @@ def normalize_observations(
         "multi_version_groups": int(
             (df.groupby("version_group_key", sort=False)["version_count"].first() > 1).sum()
         ),
-        "original_rows": int((df["version_order"] == 1).sum()),
-        "restatement_rows": int((df["version_order"] > 1).sum()),
+        "first_observed_rows": int(((df["version_order"] == 1) & ~df["ambiguous_same_day"]).sum()),
+        "later_observed_rows": int(((df["version_order"] > 1) & ~df["ambiguous_same_day"]).sum()),
+        "ambiguous_same_day_rows": int(df["ambiguous_same_day"].sum()),
         "same_value_repeat_rows": int(df["is_same_value_repeat"].sum()),
         "value_changed_rows": int(df["value_changed_from_previous"].sum()),
         "period_end_floor_rows": int(df["period_end_floor_applied"].sum()),
@@ -626,8 +636,13 @@ def summarize_normalized(norm: pd.DataFrame, stats: dict[str, Any] | None = None
         },
         "versioning": {
             "group_size_distribution": patterns,
-            "original_rows": int((norm["version_order"] == 1).sum()),
-            "restatement_rows": int((norm["version_order"] > 1).sum()),
+            "first_observed_rows": int(
+                ((norm["version_order"] == 1) & ~norm["ambiguous_same_day"]).sum()
+            ),
+            "later_observed_rows": int(
+                ((norm["version_order"] > 1) & ~norm["ambiguous_same_day"]).sum()
+            ),
+            "ambiguous_same_day_rows": int(norm["ambiguous_same_day"].sum()),
             "value_changed_rows": int(norm["value_changed_from_previous"].sum()),
             "same_value_repeat_rows": int(norm["is_same_value_repeat"].sum()),
             "multi_version_groups": int((group_sizes > 1).sum()),
@@ -841,5 +856,462 @@ def compare_latest_to_main(
         "derived": derived,
         "note": "差异率反映 Alpha 最新观测与当前主表 latest_restated 的差异；"
                 "可能来自主表口径/源差异、主表未同步 Alpha 的新更正、或 Alpha 自身版本不全。"
-                "差异不等于 Alpha 错，也不等于主表错；仅作导入前审计。",
+               "差异不等于 Alpha 错，也不等于主表错；仅作导入前审计。",
     }
+
+
+# ---------------------------------------------------------------------------
+# task-28 返工：独立审查 P0 修复（撤回认证 / 隔离异常 / 修时点泄漏 / 权益推导）
+# ---------------------------------------------------------------------------
+
+#: 经济含义上不允许为负的 item（出现负值 → quarantine 行级异常）。
+NON_NEGATIVE_ITEMS: frozenset[str] = frozenset({
+    "total_assets", "total_liabilities", "revenue", "cost_of_revenue",
+    "current_assets", "current_liabilities", "cash", "share_capital",
+    "rnd", "sga", "capex", "dividends_interest_paid",
+    "shareholders", "shares_outstanding",
+})
+QUARANTINE_ABS_CAP = 1e15
+QUARANTINE_RATIO_HIGH = 20.0
+QUARANTINE_RATIO_LOW = 0.05
+QUARANTINE_REL_DIFF = 0.15
+
+REWORK_EXTRA_COLUMNS: tuple[str, ...] = (
+    "ambiguous_same_day",
+    "version_order_authoritative",
+    "frd_announce_date",
+    "first_disclosure_status",
+    "period_report_flag",
+    "announced_before_frd",
+    "available_at_basis",
+    "mapped_candidate",
+    "quarantine",
+    "quarantine_reason",
+    "quarantine_group",
+    "usable_pit_candidate",
+    "review_status",
+)
+
+
+def _append_reason(reasons: pd.Series, mask: pd.Series, label: str) -> pd.Series:
+    m = mask.fillna(False).to_numpy(dtype=bool)
+    if not m.any():
+        return reasons
+    values = reasons.to_numpy(dtype=object)
+    values[m] = np.where(values[m] == "", label, values[m] + ";" + label)
+    return pd.Series(values, index=reasons.index, dtype="object")
+
+
+def _ensure_ambiguous_columns(norm: pd.DataFrame) -> pd.DataFrame:
+    """兼容旧 parquet：没有 ambiguous_same_day / 新 revision_kind 时按同一规则补齐。"""
+    df = norm.copy()
+    if "ambiguous_same_day" not in df.columns:
+        day_counts = df.groupby(
+            ["version_group_key", "announcement_date"], sort=False
+        )["announcement_id"].transform("nunique")
+        day_values = df.groupby(
+            ["version_group_key", "announcement_date"], sort=False
+        )["value"].transform("nunique")
+        df["ambiguous_same_day"] = ((day_counts > 1) & (day_values > 1)).astype(bool)
+    if "same_announced_multiple_announcements" not in df.columns:
+        day_counts = df.groupby(
+            ["version_group_key", "announcement_date"], sort=False
+        )["announcement_id"].transform("nunique")
+        df["same_announced_multiple_announcements"] = (day_counts > 1).astype(bool)
+    amb = df["ambiguous_same_day"].astype(bool)
+    df["previous_observation_key"] = df["previous_observation_key"].where(~amb)
+    df["revision_kind"] = np.select(
+        [amb, df["version_order"] == 1],
+        ["ambiguous_same_day", "first_observed"],
+        default="later_observed",
+    )
+    return df
+
+
+def apply_review_rework(
+    norm: pd.DataFrame,
+    *,
+    frd: pd.DataFrame,
+    main_long: pd.DataFrame,
+    trading_dates: Iterable[date | datetime | str],
+) -> tuple[pd.DataFrame, dict[str, Any]]:
+    """独立审查 task-28 P0 返工层（不静默改值，只加 flags / 可复核时间修正）。
+
+    输入
+    ----
+    norm : 基础 normalized 观测（5,279,510 行；旧版或新版 revision_kind 均可）
+    frd : ``financial_report_dates`` 投影：``stock_code, report_date, announce_date``
+    main_long : ``stock_code, report_date, field_name, main_value``（仅映射字段）
+    trading_dates : 交易日历（主表 price_daily_raw ∪ Alpha kline dates）
+
+    新 flags
+    --------
+    mapped_candidate        exact/conditional + periodic + field_name 非空（不含任何认证含义）
+    quarantine              值异常/group 污染/floor 泄漏/announced 早于 FRD → 不可用于 PIT
+    quarantine_reason        分号分隔的可复算规则（见 QUARANTINE_*）
+    quarantine_group         因同 (stock, period_end) 其他字段值异常而被保守连带隔离
+    ambiguous_same_day       同组同公告日出现多个不同值；不定序、不进 usable
+    usable_pit_candidate     mapped_candidate & ~quarantine & ~ambiguous & available_at &
+                             FRD 存在 & announced >= FRD（**候选**，不是 certified）
+    first_disclosure_status  original_confirmed（仅表示首个观测公告日==FRD 公告日）/
+                             first_observed_later_comparative /
+                             first_observed_earlier_than_frd / unknown_frd_missing /
+                             not_applicable_later_version / ambiguous_same_day
+    available_at_basis       announced_next_trading_day / frd_announce_date_override /
+                             withheld_frd_missing
+    revision_kind            first_observed / later_observed / ambiguous_same_day（不再用
+                             original/restatement，不默认首行=原始首次披露）
+    """
+    df = _ensure_ambiguous_columns(norm)
+    # 清理任何历史/外部误加的 certified 列（本层永不产生 certified）。
+    if "certified" in df.columns:
+        df = df.drop(columns=["certified"])
+    # 幂等重跑：允许输入已经是修订版（带 frd/main_value 等）；先清掉旧派生列再重建。
+    drop_old = [c for c in ("frd_announce_date", "main_value") if c in df.columns]
+    if drop_old:
+        df = df.drop(columns=drop_old)
+    stats: dict[str, Any] = {"input_rows": int(len(df))}
+
+    # ---- FRD 公告日 ------------------------------------------------------
+    if frd is None or len(frd) == 0:
+        frd_view = pd.DataFrame({
+            "stock_code": pd.Series(dtype="object"),
+            "report_date": pd.Series(dtype="datetime64[ns]"),
+            "announce_date": pd.Series(dtype="datetime64[ns]"),
+        })
+    else:
+        frd_view = frd[["stock_code", "report_date", "announce_date"]].copy()
+        frd_view["stock_code"] = frd_view["stock_code"].astype(str)
+        frd_view["report_date"] = pd.to_datetime(frd_view["report_date"]).dt.normalize()
+        frd_view["announce_date"] = pd.to_datetime(frd_view["announce_date"]).dt.normalize()
+        frd_view = frd_view.drop_duplicates(["stock_code", "report_date"], keep="first")
+    df = df.merge(
+        frd_view.rename(columns={"announce_date": "frd_announce_date"}),
+        left_on=["stock_code", "period_end"], right_on=["stock_code", "report_date"],
+        how="left",
+    )
+    if "report_date" in df.columns:
+        df = df.drop(columns=["report_date"])
+    df["frd_announce_date"] = pd.to_datetime(df["frd_announce_date"]).dt.normalize()
+
+    # ---- 主表当前值（只用于异常检测；不写回主表、不删除/修改 value）---------
+    if main_long is None or len(main_long) == 0:
+        main_view = pd.DataFrame({
+            "stock_code": pd.Series(dtype="object"),
+            "report_date": pd.Series(dtype="datetime64[ns]"),
+            "field_name": pd.Series(dtype="object"),
+            "main_value": pd.Series(dtype="float64"),
+        })
+    else:
+        main_view = main_long[["stock_code", "report_date", "field_name", "main_value"]].copy()
+        main_view["stock_code"] = main_view["stock_code"].astype(str)
+        main_view["report_date"] = pd.to_datetime(main_view["report_date"]).dt.normalize()
+        main_view["main_value"] = pd.to_numeric(main_view["main_value"], errors="coerce")
+        main_view = main_view.drop_duplicates(["stock_code", "report_date", "field_name"], keep="first")
+    df = df.merge(
+        main_view, left_on=["stock_code", "period_end", "field_name"],
+        right_on=["stock_code", "report_date", "field_name"], how="left",
+    )
+    if "report_date" in df.columns:
+        df = df.drop(columns=["report_date"])
+    df["main_value"] = pd.to_numeric(df["main_value"], errors="coerce")
+
+    mapped = (
+        df["mapping_kind"].isin(["exact", "conditional"])
+        & df["field_name"].notna()
+        & (df["observation_kind"] == "periodic_report")
+    )
+    df["mapped_candidate"] = mapped.astype(bool)
+    value = df["value"].astype("float64")
+    main_val = df["main_value"].astype("float64")
+    abs_val = value.abs()
+    main_abs = main_val.abs()
+    ratio = abs_val / main_abs.where(main_abs > 0)
+    rel_diff = (value - main_val).abs() / main_abs.clip(lower=1.0)
+
+    flag_abs = abs_val > QUARANTINE_ABS_CAP
+    flag_neg = (value < 0) & df["item"].isin(NON_NEGATIVE_ITEMS)
+    flag_ratio = mapped & main_abs.notna() & (main_abs > 0) & (
+        (ratio > QUARANTINE_RATIO_HIGH) | (ratio < QUARANTINE_RATIO_LOW)
+    )
+    # 旧版本与当前主表不同 = 历史重述本质，不能当异常；相对差异只判「最新版本 vs 当前主表」。
+    is_latest = df["is_latest_version"].fillna(False).astype(bool)
+    flag_diff = mapped & main_abs.notna() & (rel_diff > QUARANTINE_REL_DIFF) & is_latest
+    # group 传播只由真正异常（|value|>1e15 / 负值 / 量级比极端）触发；
+    # 最新版相对差异只 quarantine 该行本身，不连带整期。
+    group_basis = (flag_abs | flag_neg | flag_ratio).fillna(False).astype(bool)
+    value_row_flag = (group_basis | flag_diff).fillna(False).astype(bool)
+    group_flag = group_basis.groupby(
+        [df["stock_code"], df["period_end"]], sort=False
+    ).transform("any").astype(bool)
+
+    frd_present = df["frd_announce_date"].notna()
+    floor = df["period_end_floor_applied"].fillna(False).astype(bool)
+    announced_before_frd = frd_present & (df["announcement_date"] < df["frd_announce_date"])
+    df["announced_before_frd"] = announced_before_frd.astype(bool)
+    df["quarantine_group"] = (group_flag & ~group_basis).astype(bool)
+    # 早公告/快报不再直接 quarantine（FRD 自身不可靠）；只 flag + period_report_flag 区分快报/年报。
+    quarantine = value_row_flag | group_flag | floor
+    df["quarantine"] = quarantine.astype(bool)
+
+    # 可复算的隔离原因（不改 value；只标注）。
+    reasons = pd.Series("", index=df.index, dtype="object")
+    reasons = _append_reason(reasons, flag_abs, "abs_value_gt_1e15")
+    reasons = _append_reason(reasons, flag_neg, "negative_nonnegative_item")
+    reasons = _append_reason(reasons, flag_ratio, "value_ratio_vs_main_extreme")
+    reasons = _append_reason(reasons, flag_diff, "relative_diff_vs_main_gt15pct")
+    reasons = _append_reason(reasons, df["quarantine_group"], "group_contains_quarantined_row")
+    reasons = _append_reason(reasons, floor, "period_end_floor_future_leak")
+    df["quarantine_reason"] = reasons
+
+    # ---- 时点：floor 泄漏行用 FRD 公告日重算 available_at；仍标 quarantine ----
+    df["available_at_basis"] = "announced_next_trading_day"
+    floor_with_frd = floor & frd_present
+    floor_without_frd = floor & ~frd_present
+    df.loc[floor_with_frd, "available_at_basis"] = "frd_announce_date_override"
+    df.loc[floor_without_frd, "available_at_basis"] = "withheld_frd_missing"
+    if floor_with_frd.any():
+        overridden = compute_available_at(
+            df.loc[floor_with_frd, "frd_announce_date"], trading_dates
+        )
+        df.loc[floor_with_frd, "available_at"] = overridden.to_numpy()
+    if floor_without_frd.any():
+        df.loc[floor_without_frd, "available_at"] = pd.NaT
+    df["available_at"] = pd.to_datetime(df["available_at"])
+
+    # ---- 首次披露语义（不默认首行=original）-------------------------------
+    first = (df["version_order"] == 1) & ~df["ambiguous_same_day"]
+    status = pd.Series("not_applicable_later_version", index=df.index, dtype="object")
+    status.loc[df["ambiguous_same_day"]] = "ambiguous_same_day"
+    status.loc[first & ~frd_present] = "unknown_frd_missing"
+    eq = first & frd_present & (df["announcement_date"] == df["frd_announce_date"])
+    later = first & frd_present & (df["announcement_date"] > df["frd_announce_date"])
+    earlier = first & frd_present & (df["announcement_date"] < df["frd_announce_date"])
+    status.loc[eq] = "original_confirmed"
+    status.loc[later] = "first_observed_later_comparative"
+    status.loc[earlier] = "first_observed_earlier_than_frd"
+    df["first_disclosure_status"] = status
+
+    # 定期报告类型：区分快报/早公告 vs 正式定期报告 vs 后续报告比较数；年报指标应取
+    # period_report_flag='official_periodic_report'（如 000001 2019 快报 273.035b 不应当年报值）。
+    eq_frd = frd_present & (df["announcement_date"] == df["frd_announce_date"])
+    early_frd = frd_present & (df["announcement_date"] < df["frd_announce_date"])
+    later_frd = frd_present & (df["announcement_date"] > df["frd_announce_date"])
+    df["period_report_flag"] = np.select(
+        [df["observation_kind"] == "forecast", ~frd_present, eq_frd, early_frd, later_frd],
+        [
+            "forecast", "unknown_frd_missing", "official_periodic_report",
+            "fast_report_or_early", "later_periodic_report",
+        ],
+        default="unknown_frd_missing",
+    )
+
+    # ---- usable_pit_candidate（候选，不是 certified）-----------------------
+    df["version_order_authoritative"] = (~df["ambiguous_same_day"]).astype(bool)
+    usable = (
+        df["mapped_candidate"]
+        & ~df["quarantine"]
+        & ~df["ambiguous_same_day"]
+        & df["available_at"].notna()
+        & frd_present
+    )
+    df["usable_pit_candidate"] = usable.astype(bool)
+    df["review_status"] = np.select(
+        [
+            ~df["mapped_candidate"],
+            df["quarantine"],
+            df["ambiguous_same_day"],
+            df["usable_pit_candidate"],
+        ],
+        ["not_mapped", "quarantined", "ambiguous_same_day", "usable_pit_candidate"],
+        default="mapped_not_usable_other",
+    )
+    # 明确不保留任何“certified”列（撤回认证）。
+    df = df.drop(columns=["main_value"], errors="ignore")
+
+    base_cols = [c for c in norm.columns if c in df.columns and c not in REWORK_EXTRA_COLUMNS]
+    ordered = [
+        *base_cols, "ambiguous_same_day", "version_order_authoritative",
+        "frd_announce_date", "first_disclosure_status", "period_report_flag",
+        "announced_before_frd", "available_at_basis",
+        "mapped_candidate", "quarantine", "quarantine_reason", "quarantine_group",
+        "usable_pit_candidate", "review_status",
+    ]
+    ordered = list(dict.fromkeys(ordered))
+    df = df[ordered].copy()
+
+    stats.update({
+        "mapped_candidate_rows": int(df["mapped_candidate"].sum()),
+        "usable_pit_candidate_rows": int(df["usable_pit_candidate"].sum()),
+        "quarantine_rows": int(df["quarantine"].sum()),
+        "quarantine_group_rows": int(df["quarantine_group"].sum()),
+        "value_row_quarantine_rows": int(value_row_flag.sum()),
+        "ambiguous_same_day_rows": int(df["ambiguous_same_day"].sum()),
+        "floor_rows": int(floor.sum()),
+        "floor_frd_override_rows": int(floor_with_frd.sum()),
+        "floor_withheld_rows": int(floor_without_frd.sum()),
+        "announced_before_frd_rows": int(announced_before_frd.sum()),
+        "announced_before_frd_quarantined_rows": int((announced_before_frd & df["quarantine"]).sum()),
+        "frd_missing_rows": int((~frd_present).sum()),
+        "available_at_null_rows": int(df["available_at"].isna().sum()),
+        "quarantine_rule_counts": {
+            "abs_value_gt_1e15": int(flag_abs.sum()),
+            "negative_nonnegative_item": int(flag_neg.sum()),
+            "value_ratio_vs_main_extreme": int(flag_ratio.sum()),
+            "relative_diff_vs_main_gt15pct": int(flag_diff.sum()),
+            "group_contains_quarantined_row": int(df["quarantine_group"].sum()),
+            "period_end_floor_future_leak": int(floor.sum()),
+        },
+        "period_report_flag_counts": {
+            str(k): int(v) for k, v in df["period_report_flag"].value_counts().items()
+        },
+        "first_disclosure_status_counts": {
+            str(k): int(v) for k, v in df["first_disclosure_status"].value_counts().items()
+        },
+        "revision_kind_counts": {
+            str(k): int(v) for k, v in df["revision_kind"].value_counts().items()
+        },
+        "review_status_counts": {
+            str(k): int(v) for k, v in df["review_status"].value_counts().items()
+        },
+        "mapped_candidate_by_year": {
+            str(int(y)): int(n)
+            for y, n in df.loc[df["mapped_candidate"]].groupby(df["period_end"].dt.year).size().items()
+        },
+        "usable_pit_candidate_by_year": {
+            str(int(y)): int(n)
+            for y, n in df.loc[df["usable_pit_candidate"]].groupby(df["period_end"].dt.year).size().items()
+        },
+        "quarantine_by_year": {
+            str(int(y)): int(n)
+            for y, n in df.loc[df["quarantine"]].groupby(df["period_end"].dt.year).size().items()
+        },
+    })
+    return df, stats
+
+
+DERIVED_EQUITY_COLUMNS: tuple[str, ...] = (
+    "observation_key", "stock_code", "statement", "item", "field_name",
+    "mapping_kind", "observation_kind", "period_start", "period_end", "value", "unit",
+    "announcement_id", "announcement_date", "available_at", "available_precision",
+    "version_group_key", "version_order", "version_count", "previous_observation_key",
+    "revision_kind", "value_changed_from_previous", "is_same_value_repeat",
+    "is_latest_version", "timing_flag", "period_end_floor_applied",
+    "same_announced_multiple_announcements", "ambiguous_same_day",
+    "version_order_authoritative", "frd_announce_date", "first_disclosure_status",
+    "period_report_flag", "announced_before_frd",
+    "available_at_basis", "mapped_candidate", "quarantine", "quarantine_reason",
+    "quarantine_group", "usable_pit_candidate", "review_status",
+    "derivation", "derived_from_observation_keys", "source", "pit_certified",
+    "source_file", "source_sha256", "source_row_no",
+)
+
+
+def derive_total_equity(revised: pd.DataFrame) -> pd.DataFrame:
+    """由**同一公告版本**的 total_assets − total_liabilities 推导真实 total_equity。
+
+    不把 stockholders_equity（归母）冒充 total_equity；仅当同一
+    (stock_code, period_end, announcement_id) 下资产与负债都存在时生成一行。
+    任一源行被 quarantine / ambiguous 时，派生行也标 quarantine/ambiguous 且
+    usable_pit_candidate=False；不修改源行值。
+    """
+    keep = [
+        "observation_key", "stock_code", "period_end", "announcement_id",
+        "announcement_date", "value", "available_at", "quarantine",
+        "quarantine_reason", "usable_pit_candidate", "ambiguous_same_day",
+        "frd_announce_date", "first_disclosure_status", "period_report_flag",
+        "announced_before_frd", "available_at_basis",
+        "revision_kind", "version_order", "version_count", "is_latest_version",
+        "timing_flag", "period_end_floor_applied",
+        "same_announced_multiple_announcements", "source_file", "source_sha256",
+        "source_row_no", "quarantine_group", "available_precision",
+    ]
+    assets = revised.loc[revised["item"] == "total_assets", keep].copy()
+    liab = revised.loc[revised["item"] == "total_liabilities", keep].copy()
+    if not len(assets) or not len(liab):
+        return pd.DataFrame(columns=list(DERIVED_EQUITY_COLUMNS))
+    merged = assets.merge(
+        liab, on=["stock_code", "period_end", "announcement_id"],
+        suffixes=("_a", "_l"), how="inner",
+    )
+    if not len(merged):
+        return pd.DataFrame(columns=list(DERIVED_EQUITY_COLUMNS))
+    value = (merged["value_a"] - merged["value_l"]).astype("float64")
+    quarantine = (merged["quarantine_a"] | merged["quarantine_l"]).astype(bool)
+    ambiguous = (merged["ambiguous_same_day_a"] | merged["ambiguous_same_day_l"]).astype(bool)
+    usable = (
+        merged["usable_pit_candidate_a"] & merged["usable_pit_candidate_l"]
+        & ~quarantine & ~ambiguous
+        & merged["available_at_a"].notna() & merged["available_at_l"].notna()
+    )
+    reason = (
+        merged["quarantine_reason_a"].fillna("") + ";"
+        + merged["quarantine_reason_l"].fillna("")
+    ).str.strip(";").str.replace(";;", ";", regex=False)
+    available_at = merged[["available_at_a", "available_at_l"]].max(axis=1)
+    out = pd.DataFrame({
+        "stock_code": merged["stock_code"],
+        "statement": "balance_sheet",
+        "item": "total_equity_derived",
+        "field_name": "total_equity",
+        "mapping_kind": "derived_equity_identity",
+        "observation_kind": "periodic_report",
+        "period_start": pd.NaT,
+        "period_end": merged["period_end"],
+        "value": value,
+        "unit": "CNY",
+        "announcement_id": merged["announcement_id"],
+        "announcement_date": merged["announcement_date_a"],
+        "available_at": available_at,
+        "available_precision": merged["available_precision_a"],
+        "version_order": merged["version_order_a"],
+        "version_count": merged["version_count_a"],
+        "revision_kind": merged["revision_kind_a"],
+        "is_latest_version": merged["is_latest_version_a"],
+        "timing_flag": merged["timing_flag_a"],
+        "period_end_floor_applied": merged["period_end_floor_applied_a"],
+        "same_announced_multiple_announcements": merged["same_announced_multiple_announcements_a"],
+        "ambiguous_same_day": ambiguous,
+        "version_order_authoritative": ~ambiguous,
+        "frd_announce_date": merged["frd_announce_date_a"],
+        "first_disclosure_status": merged["first_disclosure_status_a"],
+        "period_report_flag": merged["period_report_flag_a"],
+        "announced_before_frd": merged["announced_before_frd_a"],
+        "available_at_basis": merged["available_at_basis_a"],
+        "mapped_candidate": True,
+        "quarantine": quarantine,
+        "quarantine_reason": reason,
+        "quarantine_group": merged["quarantine_group_a"] | merged["quarantine_group_l"],
+        "usable_pit_candidate": usable.astype(bool),
+        "review_status": np.select(
+            [quarantine, ambiguous, usable],
+            ["quarantined", "ambiguous_same_day", "usable_pit_candidate"],
+            default="mapped_not_usable_other",
+        ),
+        "derivation": "total_assets - total_liabilities",
+        "derived_from_observation_keys": merged["observation_key_a"] + "|" + merged["observation_key_l"],
+        "source": "alphapilot_opendata_derived",
+        "pit_certified": False,
+        "source_file": merged["source_file_a"],
+        "source_sha256": merged["source_sha256_a"],
+        "source_row_no": merged["source_row_no_a"],
+    })
+    out["observation_key"] = _hash_tokens(
+        out["stock_code"].astype(str) + "|total_equity|" + _date_token(out["period_end"])
+        + "|" + out["announcement_id"].astype(str) + "|" + _value_token(out["value"]),
+        "ao_eq_",
+    )
+    out["version_group_key"] = _hash_tokens(
+        out["stock_code"].astype(str) + "|total_equity_derived|" + _date_token(out["period_end"]),
+        "ag_eq_",
+    )
+    out = out.sort_values(["version_group_key", "announcement_date", "announcement_id"], kind="mergesort")
+    grouped = out.groupby("version_group_key", sort=False)
+    out["version_order"] = grouped.cumcount().astype("int64") + 1
+    out["version_count"] = grouped["version_group_key"].transform("size").astype("int64")
+    out["is_latest_version"] = out["version_order"] == out["version_count"]
+    out["previous_observation_key"] = out["observation_key"].shift(1).where(out["version_order"] > 1)
+    prev_value = out["value"].shift(1)
+    out["value_changed_from_previous"] = ((out["version_order"] > 1) & (out["value"] != prev_value)).fillna(False).astype(bool)
+    out["is_same_value_repeat"] = ((out["version_order"] > 1) & (out["value"] == prev_value)).fillna(False).astype(bool)
+    return out[list(DERIVED_EQUITY_COLUMNS)].reset_index(drop=True)
