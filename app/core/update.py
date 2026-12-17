@@ -2956,6 +2956,7 @@ class IncrementalUpdater:
 
     def _fetch_financial_trio(
         self, stock_code: str, *, restatement: bool = False,
+        target_report_date: str | None = None, period_ambiguous: bool = False,
     ) -> tuple[list[dict[str, Any]], dict[str, tuple[Any, list[dict[str, Any]]]]]:
         """Fetch latest rows for one stock's three statements without writing.
 
@@ -2998,6 +2999,8 @@ class IncrementalUpdater:
                         result.data,
                         financial_history.local_rows_by_date(self, stock_code, data_type),
                         stock_code=stock_code,
+                        target_report_date=target_report_date,
+                        ambiguous_period=period_ambiguous,
                     )
                 else:
                     new_rows = financial_history.rows_to_write(periods, result.data, latest_local)
@@ -3033,77 +3036,38 @@ class IncrementalUpdater:
         conn: Any,
         stock_code: str,
         fetched: dict[str, tuple[Any, list[dict[str, Any]]]],
+        *,
+        restatement_meta: dict[str, Any] | None = None,
+        trading_dates: Any = None,
     ) -> None:
         """Write fetched financial rows + lineage for one stock into conn."""
-        financial_history.persist_fetched_rows(initializer, conn, stock_code, fetched)
+        financial_history.persist_fetched_rows(
+            initializer, conn, stock_code, fetched,
+            restatement_meta=restatement_meta, trading_dates=trading_dates,
+        )
 
     def _persist_financial_trio(
         self, stock_code: str, outcomes: list[dict[str, Any]],
         fetched: dict[str, tuple[Any, list[dict[str, Any]]]],
+        *, restatement_meta: dict[str, Any] | None = None, trading_dates: Any = None,
     ) -> list[dict[str, Any]]:
         """Persist one stock's fetched trio in its own transaction."""
-        if not fetched:
-            return outcomes
-        from app.core.init import DataInitializer
-
-        initializer = DataInitializer(
-            duck=self.duck, sqlite=self.sqlite, adapter_mgr=self.adapter_mgr,
+        return financial_history.persist_financial_trio(
+            self, stock_code, outcomes, fetched,
+            restatement_meta=restatement_meta, trading_dates=trading_dates,
         )
-        try:
-            with self.duck.transaction() as conn:
-                self._persist_fetched_trio_in_connection(
-                    initializer, conn, stock_code, fetched,
-                )
-        except Exception as error:
-            for outcome in outcomes:
-                if outcome.get("status") == "success" and not outcome.get("skipped"):
-                    outcome["status"] = "failed"
-                    outcome["error"] = str(error)
-            return outcomes
-        balance = fetched.get("balance_sheet")
-        if balance is not None:
-            try:
-                initializer._record_missing_financial_sector_fields(
-                    stock_code, balance[1],
-                )
-            except Exception:
-                logger.debug("记录 %s 金融业缺失字段失败（非致命）", stock_code)
-        return outcomes
 
     def _persist_financial_batch(
         self, items: list[tuple[str, list[dict[str, Any]], dict[str, tuple[Any, list[dict[str, Any]]]]]],
+        *, restatement_meta_by_code: dict[str, dict[str, Any]] | None = None,
+        trading_dates: Any = None,
     ) -> None:
         """Persist up to batch_size stocks in one transaction; fallback per stock."""
-        from app.core.init import DataInitializer
-
-        if not items:
-            return
-        initializer = DataInitializer(
-            duck=self.duck, sqlite=self.sqlite, adapter_mgr=self.adapter_mgr,
+        financial_history.persist_financial_batch(
+            self, items,
+            restatement_meta_by_code=restatement_meta_by_code,
+            trading_dates=trading_dates,
         )
-        try:
-            with self.duck.transaction() as conn:
-                for code, _, fetched in items:
-                    self._persist_fetched_trio_in_connection(
-                        initializer, conn, code, fetched,
-                    )
-        except Exception as error:
-            logger.warning(
-                "财务批量写入失败，退化为逐股单事务: %s", error,
-            )
-            for code, outcomes, fetched in items:
-                self._persist_financial_trio(code, outcomes, fetched)
-            return
-        for code, _, fetched in items:
-            balance = fetched.get("balance_sheet")
-            if balance is None:
-                continue
-            try:
-                initializer._record_missing_financial_sector_fields(
-                    code, balance[1],
-                )
-            except Exception:
-                logger.debug("记录 %s 金融业缺失字段失败（非致命）", code)
 
     def refetch_financial_trio(self, stock_code: str) -> list[dict[str, Any]]:
         """Refresh one stock's three statements (fetch + single transaction)."""
@@ -3623,6 +3587,8 @@ class IncrementalUpdater:
         *,
         detail_cb: Callable[[str, dict[str, Any]], None] | None = None,
         restatement_codes: set[str] | None = None,
+        restatement_announcements: dict[str, dict[str, Any]] | None = None,
+        restatement_trading_dates: Any = None,
     ) -> dict[str, Any]:
         """Refresh core statements for stocks with newly registered filings.
 
@@ -3636,6 +3602,7 @@ class IncrementalUpdater:
         changed_codes: list[str] = []
         restatement_results: dict[str, str] = {}
         restatement_set = set(restatement_codes or ())
+        restatement_meta = dict(restatement_announcements or {})
         completed = 0
         batch_size = max(1, getattr(self, "financial_refresh_batch_size", 20))
         batch_items: list[tuple[str, list[dict[str, Any]], dict[str, tuple[Any, list[dict[str, Any]]]]]] = []
@@ -3643,7 +3610,20 @@ class IncrementalUpdater:
         def refresh_one(code: str) -> tuple[str, list[dict[str, Any]], dict[str, tuple[Any, list[dict[str, Any]]]]]:
             try:
                 if code in restatement_set:
-                    outcomes, fetched = self._fetch_financial_trio(code, restatement=True)
+                    meta = restatement_meta.get(code)
+                    if not meta:
+                        outcomes = [
+                            {"status": "failed", "data_type": data_type,
+                             "error": "missing restatement announcement metadata"}
+                            for data_type in ("balance_sheet", "income_statement", "cash_flow")
+                        ]
+                        fetched = {}
+                    else:
+                        outcomes, fetched = self._fetch_financial_trio(
+                            code, restatement=True,
+                            target_report_date=meta.get("target_report_date"),
+                            period_ambiguous=bool(meta.get("period_ambiguous")),
+                        )
                     if fetched and any(o["status"] != "success" for o in outcomes):
                         # 更正三表全有或全无：部分失败时本轮一行不落，避免
                         # 只修一半后下一轮因"无新差异"被当成核验通过。
@@ -3719,14 +3699,22 @@ class IncrementalUpdater:
                 if fetched:
                     batch_items.append((code, outcomes, fetched))
                     if len(batch_items) >= batch_size:
-                        self._persist_financial_batch(batch_items)
+                        self._persist_financial_batch(
+                            batch_items,
+                            restatement_meta_by_code=restatement_meta,
+                            trading_dates=restatement_trading_dates,
+                        )
                         for item_code, item_outcomes, _ in batch_items:
                             finish_one(item_code, item_outcomes)
                         batch_items.clear()
                 else:
                     finish_one(code, outcomes)
         if batch_items:
-            self._persist_financial_batch(batch_items)
+            self._persist_financial_batch(
+                batch_items,
+                restatement_meta_by_code=restatement_meta,
+                trading_dates=restatement_trading_dates,
+            )
             for item_code, item_outcomes, _ in batch_items:
                 finish_one(item_code, item_outcomes)
             batch_items.clear()

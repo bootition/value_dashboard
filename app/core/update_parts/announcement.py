@@ -23,6 +23,8 @@
 from __future__ import annotations
 
 import json
+import re
+from datetime import date, datetime
 from typing import Any
 
 # ─── 公告分类（PRD §7.7）───────────────────────────────────────────
@@ -47,6 +49,76 @@ ANNOUNCEMENT_DIVIDEND_KEYWORDS: tuple[str, ...] = (
 ANNOUNCEMENT_RESTATEMENT_KEYWORDS: tuple[str, ...] = ("更正", "修订", "补充")
 #: 源仍返回旧值/同值时，最多核验几轮；到点转"有限核验终态"，不再重试也不标 seen。
 RESTATEMENT_MAX_VERIFY_ATTEMPTS = 5
+
+#: 定期报告标题 → 目标报告期（月, 日）。更正公告必须按目标期收敛，绝不能拿
+#: 全历史逐期 diff 把"本地 NULL → 源有值"的历史缺口当成更正。
+_ANNOUNCEMENT_PERIOD_RE = re.compile(
+    r"(?P<year>(?:19|20)\d{2})\s*年?\s*(?P<period>"
+    r"半年度报告|半年报|中期报告|第一季度报告|一季度报告|一季报|"
+    r"第三季度报告|三季度报告|三季报|年度报告)"
+)
+_ANNOUNCEMENT_PERIOD_MD: dict[str, tuple[int, int]] = {
+    "半年度报告": (6, 30), "半年报": (6, 30), "中期报告": (6, 30),
+    "第一季度报告": (3, 31), "一季度报告": (3, 31), "一季报": (3, 31),
+    "第三季度报告": (9, 30), "三季度报告": (9, 30), "三季报": (9, 30),
+    "年度报告": (12, 31),
+}
+_ANNOUNCEMENT_CATEGORY_MD: dict[str, tuple[int, int]] = {
+    "semi_annual": (6, 30), "q1": (3, 31), "q3": (9, 30), "annual": (12, 31),
+}
+
+
+def _as_date(value: Any) -> date | None:
+    if isinstance(value, datetime):
+        return value.date()
+    if isinstance(value, date):
+        return value
+    text = str(value or "").strip()
+    if len(text) < 10:
+        return None
+    try:
+        return date.fromisoformat(text[:10])
+    except ValueError:
+        return None
+
+
+def parse_announcement_report_period(
+    title: str | None,
+    *,
+    announcement_date: Any = None,
+    announcement_category: str | None = None,
+) -> tuple[date | None, bool]:
+    """解析更正公告指向的报告期 → ``(target_report_date, ambiguous)``。
+
+    * 标题里只有一个明确期间（如「2026年第三季度报告（更正后）」）→ 2026-09-30；
+    * 标题同时点出多个不同期间（如「2021-2025年度报告」）→ ``(None, True)``，
+      调用方必须保守跳过，不得靠全历史 diff 猜；
+    * 标题没有期间 → 可回退到 `_announcement_category` + announcement_date 推年份；
+      仍推不出则 ``(None, False)``，调用方按"只比较本地非 NULL 旧值"的保守模式。
+    """
+    matches: set[date] = set()
+    for match in _ANNOUNCEMENT_PERIOD_RE.finditer(str(title or "")):
+        month, day = _ANNOUNCEMENT_PERIOD_MD[match.group("period")]
+        try:
+            matches.add(date(int(match.group("year")), month, day))
+        except ValueError:
+            continue
+    if len(matches) == 1:
+        return matches.pop(), False
+    if len(matches) > 1:
+        return None, True
+    category = str(announcement_category or "").strip()
+    announced = _as_date(announcement_date)
+    if category in _ANNOUNCEMENT_CATEGORY_MD and announced is not None:
+        month, day = _ANNOUNCEMENT_CATEGORY_MD[category]
+        year = announced.year
+        if category == "annual" and announced.month <= 6:
+            year -= 1
+        try:
+            return date(year, month, day), False
+        except ValueError:
+            return None, False
+    return None, False
 
 
 def classify_announcement(title: str | None) -> str:
@@ -119,6 +191,10 @@ def pending_announcement_items(sqlite: Any) -> list[dict[str, Any]]:
                 "announcement_time": "",
                 "restatement": bool(payload.get("restatement")),
                 "attempts": attempts,
+                "announcement_date": payload.get("announcement_date"),
+                "announcement_title": payload.get("announcement_title"),
+                "target_report_date": payload.get("target_report_date"),
+                "period_ambiguous": bool(payload.get("period_ambiguous")),
             })
     return items
 

@@ -127,6 +127,8 @@ def rows_to_write(
 #: restatement 瘦身行里保存完整源行的键。`_upsert_financial_row` 会忽略未知
 #: 键；持久化 helper 在 upsert 后用它回填 `raw_data`，避免只用变化列覆盖原始材料。
 RESTATEMENT_RAW_KEY = "_restatement_raw"
+#: 瘦身行里保存"变更字段 → 本地旧值"的键（版本仓写旧值/新版本用）。
+RESTATEMENT_OLD_KEY = "_restatement_old"
 #: 不参与差异比较的簿记列。
 _RESTATEMENT_BOOKKEEPING = frozenset({"stock_code", "report_date", "report_type", "raw_data"})
 
@@ -170,34 +172,46 @@ def restatement_rows_to_write(
     local_rows: dict[str, dict[str, Any]],
     *,
     stock_code: str,
+    target_report_date: str | None = None,
+    ambiguous_period: bool = False,
 ) -> tuple[list[dict[str, Any]], dict[str, list[str]]]:
-    """只挑出与本地现行值确有差异的行/列；返回 (瘦身行, 各期变化列)。
+    """更正公告专用的"变化行/列"挑选；返回 (瘦身行, 各期变化列)。
 
-    * 本地已有该报告期：只保留非空且与本地不同的列；全同 → 整行不返回。
-    * 本地没有该报告期：按整行新增（源多给的旧期也照常补）。
-    * 变化行带 ``RESTATEMENT_RAW_KEY``（完整源行），并在 ``report_date`` 上用
-      源值，便于 upsert 与回填 ``raw_data``。
+    2026-12 新证据：sina num=1000 返回 60 期，若全历史与本地比较，绝大多数
+    "变化"是本地 NULL 的历史明细缺口，不能借更正公告当更正落库/写版本。
+    因此：
+    * 有目标报告期（标题解析）→ **只比较该期**，其余期一律不进入；
+    * 无目标期 → 只比较本地本来就有行的期、且只比较本地本来非 NULL 的字段
+      （不插入新期、不填 NULL、不扩散）；
+    * 目标期本地无行或缺字段（旧值 NULL）→ 视为数据缺口，不落更正。
+    * 变化行带 ``RESTATEMENT_OLD_KEY``（真实旧值）与 ``RESTATEMENT_RAW_KEY``。
     """
+    if ambiguous_period:
+        return [], {}
+    target = str(target_report_date or "")[:10] or None
     changed_rows: list[dict[str, Any]] = []
     changed_fields: dict[str, list[str]] = {}
     for row in rows:
         report_date = str(row.get("report_date") or "")[:10]
         if not report_date:
             continue
+        if target is not None and report_date != target:
+            continue
         local = local_rows.get(report_date)
         if local is None:
-            changed_rows.append(dict(row))
-            changed_fields[report_date] = sorted(
-                str(key) for key in row
-                if key not in _RESTATEMENT_BOOKKEEPING and key != RESTATEMENT_RAW_KEY
-            )
+            # 更正不是补历史缺口：本地没有这一期就不写。
             continue
         changed: dict[str, Any] = {}
         for key, value in row.items():
-            if key in _RESTATEMENT_BOOKKEEPING or key == RESTATEMENT_RAW_KEY:
+            if key in _RESTATEMENT_BOOKKEEPING or key in {
+                RESTATEMENT_RAW_KEY, RESTATEMENT_OLD_KEY,
+            }:
                 continue
             if key not in local:
                 continue  # 非主表列（如适配器内部字段）不参与比较
+            current = local.get(key)
+            if current is None:
+                continue  # 本地本来 NULL：缺口 ≠ 更正，不得用源值悄悄填
             if _values_differ(local.get(key), value):
                 changed[str(key)] = value
         if not changed:
@@ -206,6 +220,7 @@ def restatement_rows_to_write(
             "stock_code": str(row.get("stock_code") or stock_code),
             "report_date": row.get("report_date"),
             **changed,
+            RESTATEMENT_OLD_KEY: {key: local.get(key) for key in changed},
             RESTATEMENT_RAW_KEY: dict(row),
         }
         changed_rows.append(slim)
@@ -230,11 +245,16 @@ def persist_fetched_rows(
     conn: Any,
     stock_code: str,
     fetched: dict[str, tuple[Any, list[dict[str, Any]]]],
+    *,
+    restatement_meta: dict[str, Any] | None = None,
+    trading_dates: Any = None,
 ) -> None:
     """把本批 fetched 行与 fetch_batch/source_audit 血缘写进调用方事务。
 
     与 ``update.py::_persist_fetched_trio_in_connection`` 原实现等价；restatement
     瘦身行带 ``RESTATEMENT_RAW_KEY`` 时，upsert 后用完整源行回填 ``raw_data``。
+    ``restatement_meta``（公告 id/日期/标题）非空时，在**同一事务**里追写字段级
+    版本仓：版本写入失败会连同主表/审计一起回滚 → 不会出现"公告标成功但无版本"。
     """
     for data_type, (_, rows) in fetched.items():
         for row in rows:
@@ -254,6 +274,97 @@ def persist_fetched_rows(
         initializer._record_field_audit_in_connection(
             conn, result, rows, stock_code, "report_date", batch_id,
         )
+    if restatement_meta:
+        from app.core.financial_versions.ingest import record_restatement_versions_in_connection
+
+        record_restatement_versions_in_connection(
+            conn,
+            sqlite=getattr(initializer, "sqlite", None),
+            stock_code=stock_code,
+            fetched=fetched,
+            announcement=restatement_meta,
+            trading_dates=trading_dates,
+        )
+
+
+def persist_financial_trio(
+    owner: Any,
+    stock_code: str,
+    outcomes: list[dict[str, Any]],
+    fetched: dict[str, tuple[Any, list[dict[str, Any]]]],
+    *,
+    restatement_meta: dict[str, Any] | None = None,
+    trading_dates: Any = None,
+) -> list[dict[str, Any]]:
+    """单股三表 + 版本落库（独立事务；原 update.IncrementalUpdater 实现搬入）。"""
+    if not fetched:
+        return outcomes
+    from app.core.init import DataInitializer
+
+    initializer = DataInitializer(
+        duck=owner.duck, sqlite=owner.sqlite, adapter_mgr=owner.adapter_mgr,
+    )
+    try:
+        with owner.duck.transaction() as conn:
+            persist_fetched_rows(
+                initializer, conn, stock_code, fetched,
+                restatement_meta=restatement_meta, trading_dates=trading_dates,
+            )
+    except Exception as error:
+        for outcome in outcomes:
+            if outcome.get("status") == "success" and not outcome.get("skipped"):
+                outcome["status"] = "failed"
+                outcome["error"] = str(error)
+        return outcomes
+    balance = fetched.get("balance_sheet")
+    if balance is not None:
+        try:
+            initializer._record_missing_financial_sector_fields(stock_code, balance[1])
+        except Exception:
+            logger.debug("记录 %s 金融业缺失字段失败（非致命）", stock_code)
+    return outcomes
+
+
+def persist_financial_batch(
+    owner: Any,
+    items: list[tuple[str, list[dict[str, Any]], dict[str, tuple[Any, list[dict[str, Any]]]]]],
+    *,
+    restatement_meta_by_code: dict[str, dict[str, Any]] | None = None,
+    trading_dates: Any = None,
+) -> None:
+    """批量三表 + 版本落库（一个事务；失败退化逐股；原 update.py 实现搬入）。"""
+    from app.core.init import DataInitializer
+
+    if not items:
+        return
+    meta_by_code = restatement_meta_by_code or {}
+    initializer = DataInitializer(
+        duck=owner.duck, sqlite=owner.sqlite, adapter_mgr=owner.adapter_mgr,
+    )
+    try:
+        with owner.duck.transaction() as conn:
+            for code, _, fetched in items:
+                persist_fetched_rows(
+                    initializer, conn, code, fetched,
+                    restatement_meta=meta_by_code.get(code),
+                    trading_dates=trading_dates,
+                )
+    except Exception as error:
+        logger.warning("财务批量写入失败，退化为逐股单事务: %s", error)
+        for code, outcomes, fetched in items:
+            persist_financial_trio(
+                owner, code, outcomes, fetched,
+                restatement_meta=meta_by_code.get(code), trading_dates=trading_dates,
+            )
+        return
+    for code, _, fetched in items:
+        balance = fetched.get("balance_sheet")
+        if balance is None:
+            continue
+        try:
+            initializer._record_missing_financial_sector_fields(code, balance[1])
+        except Exception:
+            logger.debug("记录 %s 金融业缺失字段失败（非致命）", code)
 
 
 def thin_codes(owner: Any) -> list[str]:

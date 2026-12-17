@@ -61,6 +61,7 @@ from app.core.financial_versions.repository import (
     latest_versions,
     list_revision_events,
     record_versions,
+    record_versions_in_connection,
 )
 
 __all__ = [
@@ -89,6 +90,7 @@ __all__ = [
     "normalize_cutoff",
     "normalize_stock_code",
     "record_versions",
+    "record_versions_in_connection",
     "resolve_availability",
     "resolve_version",
 ]

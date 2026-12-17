@@ -202,6 +202,155 @@ def _fetch_existing_keys(connection: Any, keys: Iterable[str]) -> set[str]:
     return {str(row[0]) for row in rows}
 
 
+def _sorted_resolved(
+    versions: Iterable[FinancialVersionInput],
+    *,
+    trading_dates: Iterable[date | str] | None,
+) -> list[ResolvedFinancialVersion]:
+    resolved = [resolve_version(version, trading_dates=trading_dates) for version in versions]
+    # 同一批内先处理更早的版本，后处理更正，previous_version_key 才能落在先插入的行上。
+    resolved.sort(
+        key=lambda v: (
+            v.available_at,
+            v.source_version_order,
+            v.announcement_date or date.min,
+            v.version_key,
+        )
+    )
+    return resolved
+
+
+def _record_resolved_in_connection(
+    connection: Any,
+    resolved: list[ResolvedFinancialVersion],
+    ingest_ts: datetime,
+) -> VersionImportResult:
+    """已 resolve 的版本写入给定事务连接（唯一实现；两个入口共用）。"""
+    inserted_keys: list[str] = []
+    existing_keys: list[str] = []
+    inserted_events: list[str] = []
+    seen_batch: set[str] = set()
+
+    already_in_db = _fetch_existing_keys(connection, [v.version_key for v in resolved])
+    for version in resolved:
+        if version.version_key in seen_batch:
+            existing_keys.append(version.version_key)
+            continue
+        seen_batch.add(version.version_key)
+        if version.version_key in already_in_db:
+            existing_keys.append(version.version_key)
+            continue
+
+        previous_key = _resolve_previous_key(connection, version, ingest_ts)
+        values = [
+            version.version_key,
+            version.stock_code,
+            version.source_symbol,
+            version.statement,
+            version.report_date,
+            version.statement_scope,
+            version.field_name,
+            version.period_start,
+            version.period_end,
+            version.value,
+            version.unit,
+            version.announcement_id,
+            version.announcement_date,
+            version.available_at,
+            version.available_precision,
+            ingest_ts,
+            version.source,
+            version.source_version_order,
+            version.revision_kind,
+            previous_key,
+            version.raw_evidence_hash,
+            version.raw_evidence_ref,
+            version.normalization_rule,
+            version.pit_certified,
+        ]
+        placeholders = ", ".join("?" for _ in _VERSION_COLUMNS)
+        inserted = connection.execute(
+            f"""
+            INSERT INTO {VERSION_TABLE} ({", ".join(_VERSION_COLUMNS)})
+            VALUES ({placeholders})
+            ON CONFLICT (version_key) DO NOTHING
+            RETURNING version_key
+            """,
+            values,
+        ).fetchone()
+        if inserted is None:  # 并发写者的同 key 已落库：仍按幂等跳过
+            existing_keys.append(version.version_key)
+            already_in_db.add(version.version_key)
+            continue
+
+        inserted_keys.append(version.version_key)
+        already_in_db.add(version.version_key)
+
+        if version.revision_kind in REVISION_EVENT_KINDS:
+            event_key = build_event_key(
+                stock_code=version.stock_code,
+                statement=version.statement,
+                report_date=version.report_date,
+                statement_scope=version.statement_scope,
+                field_name=version.field_name,
+                announcement_id=version.announcement_id,
+                new_version_key=version.version_key,
+            )
+            event_values = [
+                event_key,
+                version.stock_code,
+                version.statement,
+                version.report_date,
+                version.statement_scope,
+                version.field_name,
+                version.announcement_id,
+                version.announcement_date,
+                version.available_at,
+                previous_key,
+                version.version_key,
+                version.revision_kind,
+                version.revision_reason,
+                version.raw_evidence_ref,
+                ingest_ts,
+            ]
+            placeholders = ", ".join("?" for _ in _EVENT_COLUMNS)
+            event_inserted = connection.execute(
+                f"""
+                INSERT INTO {EVENT_TABLE} ({", ".join(_EVENT_COLUMNS)})
+                VALUES ({placeholders})
+                ON CONFLICT (event_key) DO NOTHING
+                RETURNING event_key
+                """,
+                event_values,
+            ).fetchone()
+            if event_inserted is not None:
+                inserted_events.append(event_key)
+
+    return VersionImportResult(
+        inserted_version_keys=tuple(inserted_keys),
+        existing_version_keys=tuple(existing_keys),
+        inserted_event_keys=tuple(inserted_events),
+    )
+
+
+def record_versions_in_connection(
+    connection: Any,
+    versions: Iterable[FinancialVersionInput],
+    *,
+    trading_dates: Iterable[date | str] | None = None,
+    ingested_at: datetime | str | None = None,
+) -> VersionImportResult:
+    """在调用方持有的 DuckDB 事务连接里追加版本（不自行 BEGIN/COMMIT）。
+
+    与 :func:`record_versions` 同一实现、同一幂等口径；供更新链把"主表 + 审计 +
+    版本仓"放进同一个事务（版本写失败 → 主表/审计一起回滚）。
+    """
+    resolved = _sorted_resolved(versions, trading_dates=trading_dates)
+    return _record_resolved_in_connection(
+        connection, resolved, _ingest_timestamp(ingested_at),
+    )
+
+
 def record_versions(
     store: DuckDBStore,
     versions: Iterable[FinancialVersionInput],
@@ -224,128 +373,10 @@ def record_versions(
     不新增事件；同批重复出现的同一 key 也只算一次。已存在版本的字段不会更新
     （append-only）。
     """
-    resolved_inputs = list(versions)
-    resolved = [
-        resolve_version(version, trading_dates=trading_dates)
-        for version in resolved_inputs
-    ]
+    resolved = _sorted_resolved(versions, trading_dates=trading_dates)
     ingest_ts = _ingest_timestamp(ingested_at)
-    # 同一批内先处理更早的版本，后处理更正，previous_version_key 才能落在先插入的行上。
-    resolved.sort(
-        key=lambda v: (
-            v.available_at,
-            v.source_version_order,
-            v.announcement_date or date.min,
-            v.version_key,
-        )
-    )
-
-    inserted_keys: list[str] = []
-    existing_keys: list[str] = []
-    inserted_events: list[str] = []
-    seen_batch: set[str] = set()
-
     with store.transaction() as connection:
-        already_in_db = _fetch_existing_keys(connection, [v.version_key for v in resolved])
-        for version in resolved:
-            if version.version_key in seen_batch:
-                existing_keys.append(version.version_key)
-                continue
-            seen_batch.add(version.version_key)
-            if version.version_key in already_in_db:
-                existing_keys.append(version.version_key)
-                continue
-
-            previous_key = _resolve_previous_key(connection, version, ingest_ts)
-            values = [
-                version.version_key,
-                version.stock_code,
-                version.source_symbol,
-                version.statement,
-                version.report_date,
-                version.statement_scope,
-                version.field_name,
-                version.period_start,
-                version.period_end,
-                version.value,
-                version.unit,
-                version.announcement_id,
-                version.announcement_date,
-                version.available_at,
-                version.available_precision,
-                ingest_ts,
-                version.source,
-                version.source_version_order,
-                version.revision_kind,
-                previous_key,
-                version.raw_evidence_hash,
-                version.raw_evidence_ref,
-                version.normalization_rule,
-                version.pit_certified,
-            ]
-            placeholders = ", ".join("?" for _ in _VERSION_COLUMNS)
-            inserted = connection.execute(
-                f"""
-                INSERT INTO {VERSION_TABLE} ({", ".join(_VERSION_COLUMNS)})
-                VALUES ({placeholders})
-                ON CONFLICT (version_key) DO NOTHING
-                RETURNING version_key
-                """,
-                values,
-            ).fetchone()
-            if inserted is None:  # 并发写者的同 key 已落库：仍按幂等跳过
-                existing_keys.append(version.version_key)
-                already_in_db.add(version.version_key)
-                continue
-
-            inserted_keys.append(version.version_key)
-            already_in_db.add(version.version_key)
-
-            if version.revision_kind in REVISION_EVENT_KINDS:
-                event_key = build_event_key(
-                    stock_code=version.stock_code,
-                    statement=version.statement,
-                    report_date=version.report_date,
-                    statement_scope=version.statement_scope,
-                    field_name=version.field_name,
-                    announcement_id=version.announcement_id,
-                    new_version_key=version.version_key,
-                )
-                event_values = [
-                    event_key,
-                    version.stock_code,
-                    version.statement,
-                    version.report_date,
-                    version.statement_scope,
-                    version.field_name,
-                    version.announcement_id,
-                    version.announcement_date,
-                    version.available_at,
-                    previous_key,
-                    version.version_key,
-                    version.revision_kind,
-                    version.revision_reason,
-                    version.raw_evidence_ref,
-                    ingest_ts,
-                ]
-                placeholders = ", ".join("?" for _ in _EVENT_COLUMNS)
-                event_inserted = connection.execute(
-                    f"""
-                    INSERT INTO {EVENT_TABLE} ({", ".join(_EVENT_COLUMNS)})
-                    VALUES ({placeholders})
-                    ON CONFLICT (event_key) DO NOTHING
-                    RETURNING event_key
-                    """,
-                    event_values,
-                ).fetchone()
-                if event_inserted is not None:
-                    inserted_events.append(event_key)
-
-    return VersionImportResult(
-        inserted_version_keys=tuple(inserted_keys),
-        existing_version_keys=tuple(existing_keys),
-        inserted_event_keys=tuple(inserted_events),
-    )
+        return _record_resolved_in_connection(connection, resolved, ingest_ts)
 
 
 def _normalize_filter_fields(fields: Iterable[str] | None) -> list[str] | None:

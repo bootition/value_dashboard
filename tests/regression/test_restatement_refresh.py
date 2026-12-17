@@ -1,23 +1,25 @@
 """定期报告更正/修订（restatement）刷新的回归测试（2026-12 002714 事故）。
 
-事故：2026-12-04 的 `2026年第三季度报告（更正后）` 公告被正常发现、Sina 也
+事故一：2026-12-04 的 `2026年第三季度报告（更正后）` 公告被正常发现、Sina 也
 重新抓回 2026-09-30 一行，但被 `rows_to_write` 的 `report_date > latest_local`
 过滤掉；随后 `_refresh_financials` 仍以"本地已有最新期"判成功，公告被永久
 标 seen，`interest_expense` 旧值永久保留。
 
-这里钉死：
+事故二（2026-12-17 新证据）：Sina num=1000 返回 60 期，若全历史 diff，会把
+本地 NULL 的历史明细缺口当成"更正"（1205 项/60 期）。因此这里钉死：
 
-1. restatement 模式要取全量历史（num=1000），同报告期变更行必须进入候选；
-2. 只有与本地值确有差异的行/列才写入（含 `raw_data` 保留完整源行）；
-3. 源仍返回旧值/同值 → 不得 succeeded / 不得标 seen；累计有限轮次后转终态；
-4. 普通定期报告保持原过滤与原成功判据；终态公告不再被重新发现。
+1. 更正公告要从标题/类别解析目标报告期；只有目标期进入 diff/落库；
+2. 无目标期时保守：只比较本地本来有行、本来非 NULL 的字段，绝不插入新期/NULL→值；
+3. 2026Q3 同时变化 interest_expense 与 interest_income 两字段；
+4. 源仍返回旧值/同值 → 不得 succeeded / 不得标 seen；累计有限轮次后转终态；
+5. 普通定期报告保持原过滤与原成功判据；终态公告不再被重新发现。
 """
 
 from __future__ import annotations
 
 import hashlib
 import json
-from datetime import UTC, datetime
+from datetime import UTC, date, datetime
 from typing import Any
 
 from app.core.adapters.base import FetchRequest, FetchResult, SourceMetadata
@@ -27,6 +29,7 @@ from app.core.update_parts import announcement, financial_history
 from app.core.update_parts.announcement import (
     RESTATEMENT_MAX_VERIFY_ATTEMPTS,
     is_restatement_announcement,
+    parse_announcement_report_period,
 )
 from tests.support.seed import Seed
 from tests.support.seed_sqlite import SeedSqlite, sql_now
@@ -42,6 +45,22 @@ READY_PERIODS = (
 )
 OLD_INTEREST = 1686745877.51
 NEW_INTEREST = 1547080825.99
+OLD_INTEREST_INCOME = 202391626.58
+NEW_INTEREST_INCOME = 62726575.06
+TARGET_PERIOD = "2026-09-30"
+TRADING_DATES = (
+    date(2026, 10, 30), date(2026, 11, 2), date(2026, 12, 4), date(2026, 12, 7),
+)
+
+
+def _meta() -> dict[str, Any]:
+    return {
+        "announcement_id": "1225706704",
+        "announcement_date": date(2026, 12, 4),
+        "title": "2026年第三季度报告（更正后）",
+        "target_report_date": date(2026, 9, 30),
+        "period_ambiguous": False,
+    }
 
 
 def _result(rows: list[dict[str, Any]], *, source: str = "sina") -> FetchResult:
@@ -84,7 +103,8 @@ def _seed_periods(seed: Seed, code: str, periods: tuple[str, ...]) -> None:
             code, period, total_assets=100.0, total_liabilities=20.0, total_equity=80.0,
         )
         seed.income(
-            code, period, revenue=100.0, interest_expense=100.0, selling_expenses=42.0,
+            code, period, revenue=100.0, interest_expense=100.0,
+            interest_income=100.0, selling_expenses=42.0,
         )
         seed.cash_flow(code, period, cf_from_operating=10.0)
 
@@ -95,30 +115,48 @@ def _prepare(duckdb_store: DuckDBStore) -> None:
     _seed_periods(seed, CODE, READY_PERIODS)
     seed.income(
         CODE, "2026-09-30", overwrite=True,
-        revenue=100.0, interest_expense=OLD_INTEREST, selling_expenses=42.0,
+        revenue=100.0, interest_expense=OLD_INTEREST,
+        interest_income=OLD_INTEREST_INCOME, selling_expenses=42.0,
     )
+    # 历史明细缺口：本地只有 revenue，interest_expense/interest_income 为 NULL。
+    seed.income(CODE, "2019-12-31", revenue=1.0)
 
 
 def _source_rows() -> dict[str, list[dict[str, Any]]]:
-    """Sina 返回全量历史：只有 2026-09-30 的 interest_expense 变了。"""
+    """模拟 Sina num=1000 的 60 期全历史：只有 2026-09-30 两个字段是目标期变更。
+
+    另刻意加入：
+    * 2019-12-31（本地 NULL 字段，源有值）→ 不得当更正；
+    * 2018-12-31（本地整期缺失，源有值）→ 不得插新期；
+    * 2024-12-31（本地非 NULL、源不同）→ 非目标期，不得进入本次更正。
+    """
+    income = [
+        {"stock_code": CODE, "report_date": "2026-09-30", "revenue": 100.0,
+         "interest_expense": NEW_INTEREST, "interest_income": NEW_INTEREST_INCOME,
+         "selling_expenses": 42.0},
+        {"stock_code": CODE, "report_date": "2025-12-31", "revenue": 100.0,
+         "interest_expense": 100.0, "interest_income": 100.0, "selling_expenses": 42.0},
+        {"stock_code": CODE, "report_date": "2024-12-31", "revenue": 100.0,
+         "interest_expense": 555.0, "interest_income": 100.0, "selling_expenses": 42.0},
+        {"stock_code": CODE, "report_date": "2019-12-31", "revenue": 1.0,
+         "interest_expense": 888.0, "interest_income": 777.0, "selling_expenses": 66.0},
+        {"stock_code": CODE, "report_date": "2018-12-31", "revenue": 9.0,
+         "interest_expense": 999.0, "interest_income": 888.0, "selling_expenses": 1.0},
+    ]
+    other = [
+        {"stock_code": CODE, "report_date": "2026-09-30",
+         "total_assets": 100.0, "total_liabilities": 20.0, "total_equity": 80.0},
+        {"stock_code": CODE, "report_date": "2025-12-31",
+         "total_assets": 100.0, "total_liabilities": 20.0, "total_equity": 80.0},
+        {"stock_code": CODE, "report_date": "2019-12-31",
+         "total_assets": 5.0, "total_liabilities": 1.0, "total_equity": 4.0},
+    ]
     return {
-        "balance_sheet": [
-            {"stock_code": CODE, "report_date": "2026-09-30",
-             "total_assets": 100.0, "total_liabilities": 20.0, "total_equity": 80.0},
-            {"stock_code": CODE, "report_date": "2025-12-31",
-             "total_assets": 100.0, "total_liabilities": 20.0, "total_equity": 80.0},
-        ],
-        "income_statement": [
-            {"stock_code": CODE, "report_date": "2026-09-30",
-             "revenue": 100.0, "interest_expense": NEW_INTEREST, "selling_expenses": 42.0},
-            {"stock_code": CODE, "report_date": "2025-12-31",
-             "revenue": 100.0, "interest_expense": 100.0, "selling_expenses": 42.0},
-        ],
+        "balance_sheet": other,
+        "income_statement": income,
         "cash_flow": [
-            {"stock_code": CODE, "report_date": "2026-09-30",
-             "cf_from_operating": 10.0},
-            {"stock_code": CODE, "report_date": "2025-12-31",
-             "cf_from_operating": 10.0},
+            {"stock_code": CODE, "report_date": "2026-09-30", "cf_from_operating": 10.0},
+            {"stock_code": CODE, "report_date": "2025-12-31", "cf_from_operating": 10.0},
         ],
     }
 
@@ -140,7 +178,36 @@ def _flow_mocks(updater: IncrementalUpdater, pending: dict[str, Any]) -> None:
     updater._refresh_universe_metadata = lambda: {"status": "skipped", "steps": {}}
 
 
-# ── 1) 纯函数：识别 + 只留变化行/列 ─────────────────────────────────────
+# ── 1) 报告期解析 + 公告识别 ────────────────────────────────────────────
+
+
+def test_parse_announcement_report_period_from_title_and_category() -> None:
+    assert parse_announcement_report_period("2026年第三季度报告（更正后）") == (
+        date(2026, 9, 30), False,
+    )
+    assert parse_announcement_report_period("2026年半年度报告（修订版）") == (
+        date(2026, 6, 30), False,
+    )
+    assert parse_announcement_report_period("2026年第一季度报告（更正后）") == (
+        date(2026, 3, 31), False,
+    )
+    assert parse_announcement_report_period("2025年年度报告（更正公告）") == (
+        date(2025, 12, 31), False,
+    )
+    assert parse_announcement_report_period("2026年半年度报告摘要（更正后）") == (
+        date(2026, 6, 30), False,
+    )
+    # 多个不同期间 → 保守标 ambiguous，不猜。
+    assert parse_announcement_report_period("2024年年度报告及2025年第一季度报告（更正后）") == (
+        None, True,
+    )
+    # 只有"前期差错更正"没有期间：无标题结果，不猜。
+    assert parse_announcement_report_period("关于前期会计差错更正的公告") == (None, False)
+    # 标题无期间时，类别 + 公告日可推出（q3 在当年 12 月 → 当年 09-30）。
+    assert parse_announcement_report_period(
+        "关于定期报告的更正公告", announcement_date=date(2026, 12, 4),
+        announcement_category="q3",
+    ) == (date(2026, 9, 30), False)
 
 
 def test_is_restatement_announcement_only_matches_periodic_report_corrections() -> None:
@@ -158,66 +225,85 @@ def test_is_restatement_announcement_only_matches_periodic_report_corrections() 
         "关于签订重大合同的补充公告",
     ):
         assert is_restatement_announcement({"title": title}) is False, title
-    # pending 重试项没有原标题时，靠持久化的 restatement 标记恢复类型。
     assert is_restatement_announcement({
         "title": "pending financial announcement", "restatement": True,
     }) is True
-    # 财务类别接口命中（标题写法不含标准关键词）时也认。
     assert is_restatement_announcement({
         "title": "关于2026年第三季度报告的更正公告", "_announcement_category": "q3",
     }) is True
 
 
-def test_restatement_rows_to_write_keeps_only_changed_rows_and_columns() -> None:
+# ── 2) 纯函数：只留目标期/真实变化字段 ─────────────────────────────────
+
+
+def test_restatement_rows_to_write_target_only_and_true_old_values() -> None:
     local = {
         "2026-09-30": {
             "stock_code": CODE, "report_date": "2026-09-30",
-            "interest_expense": OLD_INTEREST, "revenue": 100.0,
-            "selling_expenses": 42.0, "report_type": None,
+            "interest_expense": OLD_INTEREST, "interest_income": OLD_INTEREST_INCOME,
+            "revenue": 100.0, "selling_expenses": 42.0, "report_type": None,
         },
-        "2025-12-31": {
-            "stock_code": CODE, "report_date": "2025-12-31",
-            "interest_expense": 100.0, "revenue": 100.0,
-            "selling_expenses": 42.0, "report_type": None,
+        "2024-12-31": {
+            "stock_code": CODE, "report_date": "2024-12-31",
+            "interest_expense": 100.0, "interest_income": 100.0, "revenue": 100.0,
+        },
+        "2019-12-31": {
+            "stock_code": CODE, "report_date": "2019-12-31",
+            "interest_expense": None, "interest_income": None, "revenue": 1.0,
         },
     }
     rows = [
-        # 只有 interest_expense 与本地不同；selling_expenses 源未给（None）不算变化。
         {"stock_code": CODE, "report_date": "2026-09-30",
-         "interest_expense": NEW_INTEREST, "revenue": 100.0, "selling_expenses": None},
-        # 与本地完全相同 → 整行丢弃。
-        {"stock_code": CODE, "report_date": "2025-12-31",
-         "interest_expense": 100.0, "revenue": 100.0, "selling_expenses": 42.0},
-        # 本地没有的旧期 → 整行补入（不算"变化列"）。
+         "interest_expense": NEW_INTEREST, "interest_income": NEW_INTEREST_INCOME,
+         "revenue": 100.0, "selling_expenses": None},
         {"stock_code": CODE, "report_date": "2024-12-31",
-         "interest_expense": 77.0, "revenue": 88.0},
+         "interest_expense": 555.0, "interest_income": 100.0, "revenue": 100.0},
+        {"stock_code": CODE, "report_date": "2019-12-31",
+         "interest_expense": 888.0, "interest_income": 777.0, "revenue": 1.0},
+        {"stock_code": CODE, "report_date": "2018-12-31",
+         "interest_expense": 999.0, "interest_income": 888.0, "revenue": 9.0},
     ]
 
     changed_rows, changed_fields = financial_history.restatement_rows_to_write(
-        rows, local, stock_code=CODE,
+        rows, local, stock_code=CODE, target_report_date=TARGET_PERIOD,
     )
 
     assert changed_fields == {
-        "2026-09-30": ["interest_expense"],
-        "2024-12-31": ["interest_expense", "revenue"],
+        "2026-09-30": ["interest_expense", "interest_income"],
     }
-    by_date = {row["report_date"]: row for row in changed_rows}
-    assert set(by_date) == {"2026-09-30", "2024-12-31"}
-    slim = by_date["2026-09-30"]
+    assert len(changed_rows) == 1
+    slim = changed_rows[0]
+    assert slim["report_date"] == "2026-09-30"
     assert slim["interest_expense"] == NEW_INTEREST
+    assert slim["interest_income"] == NEW_INTEREST_INCOME
     assert "revenue" not in slim and "selling_expenses" not in slim
+    # 真实旧值（不是 NULL/其他期），原始行完整保留。
+    assert slim[financial_history.RESTATEMENT_OLD_KEY] == {
+        "interest_expense": OLD_INTEREST, "interest_income": OLD_INTEREST_INCOME,
+    }
     assert slim[financial_history.RESTATEMENT_RAW_KEY]["revenue"] == 100.0
-    assert by_date["2024-12-31"]["interest_expense"] == 77.0
-    # 无任何变化时返回空，后续判 no_diff（不得 succeeded）。
+    # 非目标期即使本地有差异也不进入本次更正。
+    assert all(row["report_date"] == "2026-09-30" for row in changed_rows)
+
+    # 无目标期（如"关于前期会计差错更正的公告"）：保守模式 → 只比本地
+    # 非 NULL 的既有行；2019 的 NULL 与 2018 的缺行都不扩散。
+    conservative, conservative_fields = financial_history.restatement_rows_to_write(
+        rows, local, stock_code=CODE,
+    )
+    assert set(conservative_fields) == {"2026-09-30", "2024-12-31"}
+    assert "2019-12-31" not in conservative_fields
+    assert "2018-12-31" not in conservative_fields
+    # 多个期间/歧义 → 整批保守跳过。
     assert financial_history.restatement_rows_to_write(
-        [rows[1]], local, stock_code=CODE,
-    )[0] == []
+        rows, local, stock_code=CODE, target_report_date=TARGET_PERIOD,
+        ambiguous_period=True,
+    ) == ([], {})
 
 
-# ── 2) 取数：restatement 要全量历史，只返回变化行 ───────────────────────
+# ── 3) 取数：全量历史，仅目标期变化行 ───────────────────────────────────
 
 
-def test_fetch_trio_restatement_requests_full_history_and_returns_only_diff(
+def test_fetch_trio_restatement_requests_full_history_and_returns_only_target_diff(
     duckdb_store: DuckDBStore,
 ) -> None:
     _prepare(duckdb_store)
@@ -226,12 +312,14 @@ def test_fetch_trio_restatement_requests_full_history_and_returns_only_diff(
     updater.duck = duckdb_store
     updater.adapter_mgr = adapter
 
-    outcomes, fetched = updater._fetch_financial_trio(CODE, restatement=True)
+    outcomes, fetched = updater._fetch_financial_trio(
+        CODE, restatement=True, target_report_date=TARGET_PERIOD,
+    )
 
-    # 历史已足够（15 期）也必须取全量：更正可能改往年旧期。
+    # 历史已足够（15+ 期）也必须取全量：更正可能改往年旧期。
     assert adapter.nums == {data_type: "1000" for data_type in TRIO}
     assert [outcome["status"] for outcome in outcomes] == ["success"] * 3
-    # 只有 income_statement 有变化行，balance/cash_flow 全同 → skipped 且不落库。
+    # 只有 income_statement 有目标期变化；balance/cash 全同 → skipped。
     assert set(fetched) == {"income_statement"}
     assert [o["data_type"] for o in outcomes if o.get("skipped")] == [
         "balance_sheet", "cash_flow",
@@ -240,10 +328,32 @@ def test_fetch_trio_restatement_requests_full_history_and_returns_only_diff(
     assert len(income_rows) == 1
     assert income_rows[0]["report_date"] == "2026-09-30"
     assert income_rows[0]["interest_expense"] == NEW_INTEREST
+    assert income_rows[0]["interest_income"] == NEW_INTEREST_INCOME
+    assert income_rows[0][financial_history.RESTATEMENT_OLD_KEY] == {
+        "interest_expense": OLD_INTEREST, "interest_income": OLD_INTEREST_INCOME,
+    }
     assert "revenue" not in income_rows[0]
-    assert income_rows[0][financial_history.RESTATEMENT_RAW_KEY]["revenue"] == 100.0
     income_outcome = next(o for o in outcomes if o["data_type"] == "income_statement")
-    assert income_outcome["changed_fields"] == {"2026-09-30": ["interest_expense"]}
+    assert income_outcome["changed_fields"] == {
+        "2026-09-30": ["interest_expense", "interest_income"],
+    }
+
+
+def test_fetch_trio_restatement_ambiguous_period_skips_everything(
+    duckdb_store: DuckDBStore,
+) -> None:
+    _prepare(duckdb_store)
+    adapter = _AdapterManager(_source_rows())
+    updater = IncrementalUpdater.__new__(IncrementalUpdater)
+    updater.duck = duckdb_store
+    updater.adapter_mgr = adapter
+
+    outcomes, fetched = updater._fetch_financial_trio(
+        CODE, restatement=True, period_ambiguous=True,
+    )
+
+    assert fetched == {}
+    assert all(o.get("skipped") for o in outcomes)
 
 
 def test_fetch_trio_normal_mode_still_skips_same_period(
@@ -258,11 +368,9 @@ def test_fetch_trio_normal_mode_still_skips_same_period(
 
     outcomes, fetched = updater._fetch_financial_trio(CODE)
 
-    # 15 期 >= 10 → num=1；源仍给了 2026-09-30（=latest_local）与旧期 → 全被过滤。
     assert adapter.nums == {data_type: "1" for data_type in TRIO}
     assert fetched == {}
     assert all(o.get("skipped") for o in outcomes)
-    # 旧值保持不动。
     rows = duckdb_store.read_query(
         "SELECT interest_expense FROM income_statement "
         "WHERE stock_code = ? AND report_date = '2026-09-30'", [CODE],
@@ -270,75 +378,100 @@ def test_fetch_trio_normal_mode_still_skips_same_period(
     assert rows[0]["interest_expense"] == OLD_INTEREST
 
 
-# ── 3) 落库：只写变化列、保留完整 raw_data、产生 fetch_batch/audit ──────
+# ── 4) 落库：两字段都写；只写变化列；保持 raw_data；幂等 ────────────────
 
 
-def test_refresh_financials_restatement_persists_change_and_is_idempotent(
+def test_refresh_financials_restatement_persists_two_fields_and_is_idempotent(
     duckdb_store: DuckDBStore, sqlite_store: Any,
 ) -> None:
     _prepare(duckdb_store)
     adapter = _AdapterManager(_source_rows())
     updater = IncrementalUpdater(duck=duckdb_store, sqlite=sqlite_store, adapter_mgr=adapter)
+    kwargs = {
+        "restatement_codes": {CODE},
+        "restatement_announcements": {CODE: _meta()},
+        "restatement_trading_dates": TRADING_DATES,
+    }
 
-    result = updater._refresh_financials([CODE], restatement_codes={CODE})
+    result = updater._refresh_financials([CODE], **kwargs)
 
     assert result["succeeded_codes"] == [CODE]
     assert result["changed_codes"] == [CODE]
     assert result["restatement_results"] == {CODE: "changed"}
     assert result["failed_codes"] == []
-    # 主表：interest_expense 已更新；未变化列（selling_expenses）保留；raw_data 是完整源行。
     rows = duckdb_store.read_query(
-        "SELECT interest_expense, selling_expenses, raw_data FROM income_statement "
-        "WHERE stock_code = ? AND report_date = '2026-09-30'", [CODE],
+        "SELECT interest_expense, interest_income, selling_expenses, raw_data "
+        "FROM income_statement WHERE stock_code = ? AND report_date = '2026-09-30'", [CODE],
     )
     assert rows[0]["interest_expense"] == NEW_INTEREST
+    assert rows[0]["interest_income"] == NEW_INTEREST_INCOME
     assert rows[0]["selling_expenses"] == 42.0
     raw = json.loads(rows[0]["raw_data"])
-    assert raw["interest_expense"] == NEW_INTEREST
-    assert raw["revenue"] == 100.0
+    assert raw["interest_expense"] == NEW_INTEREST and raw["revenue"] == 100.0
     assert financial_history.RESTATEMENT_RAW_KEY not in raw
-    # 只为 income_statement 建了一个批，row_count=1（变化行数，不是历史总行数）。
+    # 非目标期/本地 NULL 期/缺失期保持原样（不被本次更正污染）。
+    assert duckdb_store.read_query(
+        "SELECT interest_expense FROM income_statement "
+        "WHERE stock_code = ? AND report_date = '2024-12-31'", [CODE],
+    )[0]["interest_expense"] == 100.0
+    assert duckdb_store.read_query(
+        "SELECT interest_expense, interest_income FROM income_statement "
+        "WHERE stock_code = ? AND report_date = '2019-12-31'", [CODE],
+    )[0] == {"interest_expense": None, "interest_income": None}
+    assert duckdb_store.read_query(
+        "SELECT COUNT(*) AS c FROM income_statement "
+        "WHERE stock_code = ? AND report_date = '2018-12-31'", [CODE],
+    )[0]["c"] == 0
+    # fetch_batch 只为 income_statement 建 1 批，row_count=1；source_audit 两字段。
     batches = duckdb_store.read_query(
         "SELECT data_type, row_count, source FROM fetch_batch ORDER BY data_type"
     )
     assert batches == [{"data_type": "income_statement", "row_count": 1, "source": "sina"}]
-    # source_audit 只记变化列（不是把不变列也写一遍新版本）。
     audits = duckdb_store.read_query(
-        "SELECT field_name, value, source FROM source_audit "
+        "SELECT field_name, value FROM source_audit "
         "WHERE stock_code = ? AND report_date = '2026-09-30' ORDER BY field_name", [CODE],
     )
-    assert audits == [{"field_name": "interest_expense", "value": NEW_INTEREST, "source": "sina"}]
-    # 审计与 fetch_batch 已通过 batch_id 关联。
-    linked = duckdb_store.read_query(
-        "SELECT COUNT(*) AS c FROM source_audit a "
-        "JOIN fetch_batch b ON b.batch_id = a.fetch_batch_id "
-        "WHERE a.stock_code = ? AND a.field_name = 'interest_expense'", [CODE],
-    )
-    assert linked[0]["c"] == 1
+    assert audits == [
+        {"field_name": "interest_expense", "value": NEW_INTEREST},
+        {"field_name": "interest_income", "value": NEW_INTEREST_INCOME},
+    ]
 
-    # 第二次抓同一份源数据：与本地已无差异 → no_diff、不 succeeded、不产生新批次。
+    # 第二次抓同一份源数据：本地已无差异 → no_diff、不 succeeded、不新增批次/版本。
+    versions_before = duckdb_store.read_query(
+        "SELECT COUNT(*) AS c FROM financial_statement_version"
+    )[0]["c"]
+    events_before = duckdb_store.read_query(
+        "SELECT COUNT(*) AS c FROM financial_revision_event"
+    )[0]["c"]
     batches_before = duckdb_store.read_query("SELECT COUNT(*) AS c FROM fetch_batch")[0]["c"]
-    audits_before = duckdb_store.read_query("SELECT COUNT(*) AS c FROM source_audit")[0]["c"]
-    rerun = updater._refresh_financials([CODE], restatement_codes={CODE})
+    rerun = updater._refresh_financials([CODE], **kwargs)
     assert rerun["succeeded_codes"] == []
-    assert rerun["changed_codes"] == []
     assert rerun["restatement_results"] == {CODE: "no_diff"}
     assert rerun["pending_codes"] == [CODE]
     assert duckdb_store.read_query("SELECT COUNT(*) AS c FROM fetch_batch")[0]["c"] == batches_before
-    assert duckdb_store.read_query("SELECT COUNT(*) AS c FROM source_audit")[0]["c"] == audits_before
+    assert duckdb_store.read_query(
+        "SELECT COUNT(*) AS c FROM financial_statement_version"
+    )[0]["c"] == versions_before
+    assert duckdb_store.read_query(
+        "SELECT COUNT(*) AS c FROM financial_revision_event"
+    )[0]["c"] == events_before
 
 
 def test_refresh_financials_restatement_partial_failure_writes_nothing(
     duckdb_store: DuckDBStore, sqlite_store: Any,
 ) -> None:
-    """三表任一失败 → 本轮一行不落、failed；避免"只修一半后下轮无差异"被误判。"""
+    """三表任一失败 → 本轮一行不落、无版本、failed。"""
     _prepare(duckdb_store)
     rows = _source_rows()
-    rows["cash_flow"] = []  # 让 cash_flow 失败
+    rows["cash_flow"] = []
     adapter = _AdapterManager(rows)
     updater = IncrementalUpdater(duck=duckdb_store, sqlite=sqlite_store, adapter_mgr=adapter)
 
-    result = updater._refresh_financials([CODE], restatement_codes={CODE})
+    result = updater._refresh_financials(
+        [CODE], restatement_codes={CODE},
+        restatement_announcements={CODE: _meta()},
+        restatement_trading_dates=TRADING_DATES,
+    )
 
     assert result["succeeded_codes"] == []
     assert result["restatement_results"] == {CODE: "failed"}
@@ -348,23 +481,24 @@ def test_refresh_financials_restatement_partial_failure_writes_nothing(
         "WHERE stock_code = ? AND report_date = '2026-09-30'", [CODE],
     )[0]["interest_expense"] == OLD_INTEREST
     assert duckdb_store.read_query("SELECT COUNT(*) AS c FROM fetch_batch")[0]["c"] == 0
+    assert duckdb_store.read_query(
+        "SELECT COUNT(*) AS c FROM financial_statement_version"
+    )[0]["c"] == 0
+    assert duckdb_store.read_query(
+        "SELECT COUNT(*) AS c FROM financial_revision_event"
+    )[0]["c"] == 0
 
 
-# ── 4) flow：无差异 → pending 不标 seen；到点转有限终态 ──────────────────
+# ── 5) flow：无差异 → pending 不标 seen；到点转有限终态 ──────────────────
 
 
-def _pending_payload(duckdb_store: DuckDBStore, sqlite_store: Any) -> dict[str, Any]:
-    import sqlite3  # noqa: F401 - 只是确保 sqlite_store 可用
-
+def _pending_payload(sqlite_store: Any) -> dict[str, Any]:
     rows = sqlite_store.query(
         "SELECT data_type, retry_count, max_retries, extra_json FROM retry_list "
         "WHERE stock_code = ? AND data_type = 'announcements'", [CODE],
     )
     assert len(rows) == 1
-    return {
-        "row": rows[0],
-        "payload": json.loads(rows[0]["extra_json"]),
-    }
+    return {"row": rows[0], "payload": json.loads(rows[0]["extra_json"])}
 
 
 def _correction_pending() -> dict[str, Any]:
@@ -396,11 +530,13 @@ def test_restatement_no_diff_flow_keeps_pending_and_does_not_mark_seen(
     updater.run_incremental_update()
 
     assert sqlite_store.query("SELECT * FROM announcement_registry") == []
-    state = _pending_payload(duckdb_store, sqlite_store)
+    state = _pending_payload(sqlite_store)
     assert state["payload"]["restatement"] is True
     assert state["payload"]["attempts"] == 1
     assert not state["payload"].get("restatement_terminal")
     assert state["payload"]["announcement_ids"] == [CORRECTION_ID]
+    assert state["payload"]["announcement_date"] == "2026-12-04"
+    assert state["payload"]["target_report_date"] == "2026-09-30"
     assert state["row"]["retry_count"] == 0
 
 
@@ -428,9 +564,8 @@ def test_restatement_no_diff_flow_reaches_finite_terminal_without_marking_seen(
 
     updater.run_incremental_update()
 
-    # 终态：不标 seen、不再作为 pending 消费、不占重试任务。
     assert sqlite_store.query("SELECT * FROM announcement_registry") == []
-    state = _pending_payload(duckdb_store, sqlite_store)
+    state = _pending_payload(sqlite_store)
     assert state["payload"]["restatement_terminal"] is True
     assert state["payload"]["attempts"] == RESTATEMENT_MAX_VERIFY_ATTEMPTS
     assert state["row"]["retry_count"] == RESTATEMENT_MAX_VERIFY_ATTEMPTS
@@ -440,7 +575,7 @@ def test_restatement_no_diff_flow_reaches_finite_terminal_without_marking_seen(
 def test_terminal_restatement_announcement_is_not_rediscovered(
     duckdb_store: DuckDBStore, sqlite_store: Any,
 ) -> None:
-    """终态公告仍在 45 天公告窗口内：公告发现必须把它当已处理，否则又循环重试。"""
+    """终态公告仍在 45 天窗口内：公告发现必须把它当已处理，否则又循环重试。"""
     SeedSqlite(sqlite_store).retry(
         CODE, "announcements", adapter="cninfo", error="closed", retry_count=5, max_retries=5,
         last_attempt=sql_now(),
@@ -471,7 +606,6 @@ def test_terminal_restatement_announcement_is_not_rediscovered(
 def test_restatement_changed_flow_marks_announcement_seen(
     duckdb_store: DuckDBStore, sqlite_store: Any,
 ) -> None:
-    """实际写入变化的更正：succeeded → flow 才允许标 seen 并清掉 pending。"""
     _prepare(duckdb_store)
     updater = IncrementalUpdater(duck=duckdb_store, sqlite=sqlite_store)
     _flow_mocks(updater, _correction_pending())
@@ -500,6 +634,9 @@ def test_pending_announcement_items_carry_restatement_flags_and_skip_terminal(
         CODE, "announcements", adapter="cninfo", error="pending", last_attempt=sql_now(),
         extra_json=json.dumps({
             "announcement_ids": ["a-live"], "restatement": True, "attempts": 2,
+            "announcement_date": "2026-12-04",
+            "announcement_title": "2026年第三季度报告（更正后）",
+            "target_report_date": "2026-09-30",
         }),
     )
     seed.retry(
@@ -516,4 +653,6 @@ def test_pending_announcement_items_carry_restatement_flags_and_skip_terminal(
     ]
     assert items[0]["restatement"] is True
     assert items[0]["attempts"] == 2
+    assert items[0]["announcement_date"] == "2026-12-04"
+    assert items[0]["target_report_date"] == "2026-09-30"
     assert announcement.terminal_announcement_ids(sqlite_store) == {"a-dead"}

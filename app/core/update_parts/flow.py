@@ -62,6 +62,7 @@ from datetime import UTC, datetime
 from typing import Any
 
 from app.core.financial_period import cn_today
+from app.core.financial_versions.ingest import select_restatement_announcement
 from app.core.job_status import aggregate_job_status
 from app.core.update_parts import calendar
 from app.core.update_parts.announcement import (
@@ -444,6 +445,12 @@ def run_incremental_update_flow(
         )
     )
     restatement_attempts: dict[str, int] = {}
+    restatement_announcements = {
+        code: select_restatement_announcement(
+            announcement_check.get("affected_announcements", {}).get(code, []),
+        )
+        for code in restatement_codes
+    }
     for item in pending_items:
         code = str(item["stock_code"])
         if item.get("restatement"):
@@ -454,6 +461,7 @@ def run_incremental_update_flow(
         financials = owner._refresh_financials(
             announcement_codes, detail_cb=detail_cb,
             restatement_codes=restatement_codes,
+            restatement_announcements=restatement_announcements,
         )
         report_step("financials", financials)
         # 只有同一批公告里出现“权益分派实施”等分红除权公告时，才刷新
@@ -496,6 +504,15 @@ def run_incremental_update_flow(
                     "restatement": True,
                     "attempts": attempts,
                 }
+                meta = restatement_announcements.get(code) or {}
+                if meta.get("announcement_date") is not None:
+                    payload["announcement_date"] = meta["announcement_date"].isoformat()
+                if meta.get("title"):
+                    payload["announcement_title"] = meta["title"]
+                if meta.get("target_report_date") is not None:
+                    payload["target_report_date"] = meta["target_report_date"].isoformat()
+                if meta.get("period_ambiguous"):
+                    payload["period_ambiguous"] = True
                 if state == "no_diff":
                     payload["attempts"] = attempts + 1
                     if payload["attempts"] >= RESTATEMENT_MAX_VERIFY_ATTEMPTS:
