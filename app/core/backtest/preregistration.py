@@ -7,10 +7,13 @@
 - ``freeze_hash = sha256(canonical_json(文档去掉 freeze_hash))``，引擎重算必须与文件及定义一致；
 - 每个 candidate 与选中规则的 ``rule_hash`` 由引擎重新 normalize + hash 计算，必须与文档及运行规则一致；
 - ``selected_on <= train_end``（预注册必须在训练窗结束前；不是仅 <= test_start）；
-- ``source_commit``：若为 git 提交 hash，引擎用 ``git show <commit>:<path>`` 比对冻结文件原始字节；
-  若为 ``"uncommitted"``，内容校验可通过但会打 ``RULE_SELECTION_UNCOMMITTED_EVIDENCE`` 警告，
-  并明确 ``source_commit_verified=False``。本地未提交冻结文件理论上仍可被事后重写并重算哈希；
-  真正防伪造须把冻结文件先提交，并在定义中填写该提交 hash（或外部只追加台账/时间戳）。
+- ``source_commit``：若为 git 提交 hash，引擎用 ``git show <commit>:<path>`` 比对冻结文件原始字节。
+  文件内 ``source_commit`` 若为具体 hash 会自引用（commit hash 依赖文件字节），因此推荐**两段式**：
+  冻结文件内先写占位 ``"uncommitted"`` 并提交；运行定义/``rule_selection`` 的 ``source_commit``
+  再指向该提交 hash。验证器对“文件占位 + 定义 hash”的提交逐字节比对，通过则
+  ``source_commit_verified=True`` 且不再标 ``RULE_SELECTION_UNCOMMITTED_EVIDENCE``。
+  文件和定义都写 ``"uncommitted"`` 时内容校验可通过但明确未钉住 commit。
+  提交仍不能证明提交者在测试窗之前作出选择（需外部只追加台账/时间戳）；历史的回溯冻结须如实披露。
 """
 from __future__ import annotations
 
@@ -305,11 +308,27 @@ def verify_rule_selection_evidence(
     report["source_commit"] = source_commit or None
     if not source_commit:
         reasons.append("source_commit_missing")
+    elif source_commit == _ALLOWED_SOURCE:
+        # Two-step committed evidence: the file carries the "uncommitted"
+        # placeholder (avoiding the self-referential commit hash), and the
+        # run definition pins the actual commit hash that contains these exact
+        # placeholder bytes.  Verify the committed bytes against the file.
+        if rs_commit and GIT_HASH_RE.match(rs_commit):
+            ok, check = _verify_git_source(path, rs_commit, raw)
+            report["file_source_commit"] = source_commit
+            report["source_commit"] = rs_commit
+            report["source_commit_check"] = check
+            report["source_commit_verified"] = bool(ok)
+            report["pinned_commit_placeholder"] = True
+            if not ok:
+                reasons.append("source_commit_unverifiable")
+        elif rs_commit and rs_commit != _ALLOWED_SOURCE:
+            reasons.append("definition_source_commit_invalid")
+        else:
+            report["uncommitted_evidence"] = True
+            report["source_commit_check"] = "uncommitted_local_freeze"
     elif rs_commit and rs_commit != source_commit:
         reasons.append("definition_source_commit_mismatch")
-    elif source_commit == _ALLOWED_SOURCE:
-        report["uncommitted_evidence"] = True
-        report["source_commit_check"] = "uncommitted_local_freeze"
     elif GIT_HASH_RE.match(source_commit):
         ok, check = _verify_git_source(path, source_commit, raw)
         report["source_commit_check"] = check

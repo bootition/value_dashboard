@@ -554,3 +554,64 @@ def test_include_st_include_suspended_true_cannot_bypass_unknown_status():
     assert run["verdict"] != "CERTIFIED"
     assert "st_status_unavailable" in run["reason_codes"]
     assert run["payload"]["oos_summary"]["claimable"] is False
+
+
+def test_two_step_committed_freeze_placeholder_verifies_against_git(tmp_path):
+    """Committed evidence: file holds 'uncommitted' placeholder, definition pins
+    the commit hash containing those exact bytes (avoids self-referential sha)."""
+    import json
+    import subprocess
+
+    from app.core.backtest.preregistration import (
+        build_freeze_document,
+        verify_rule_selection_evidence,
+    )
+
+    repo = tmp_path / "repo"
+    repo.mkdir()
+    subprocess.run(["git", "init", "-q"], cwd=repo, check=True)
+    subprocess.run(["git", "config", "user.email", "test@example.invalid"], cwd=repo, check=True)
+    subprocess.run(["git", "config", "user.name", "test"], cwd=repo, check=True)
+    subprocess.run(["git", "config", "core.autocrlf", "false"], cwd=repo, check=True)
+    frozen = repo / "frozen" / "test_rule_v1.json"
+    frozen.parent.mkdir()
+    rule = _rule()
+    candidates = [
+        {"variant_id": "test_rule_v1", "rule": rule},
+        {"variant_id": "comparable_roe_only",
+         "rule": {"name": "comparable_roe_only", "match": "all",
+                  "conditions": [rule["conditions"][0]],
+                  "eligible": {"include_st": False, "include_suspended": False, "min_listing_years": 1}}},
+    ]
+    doc = build_freeze_document(
+        variant_id="test_rule_v1", selected_on="2020-12-31", rule=rule,
+        candidates=candidates, source_commit="uncommitted",
+    )
+    raw = json.dumps(doc, ensure_ascii=False, indent=2).encode("utf-8")
+    frozen.write_bytes(raw)
+    subprocess.run(["git", "add", "frozen/test_rule_v1.json"], cwd=repo, check=True)
+    subprocess.run(["git", "commit", "-q", "-m", "freeze"], cwd=repo, check=True)
+    commit = subprocess.run(
+        ["git", "rev-parse", "HEAD"], cwd=repo, check=True, capture_output=True, text=True
+    ).stdout.strip()
+    rs = {
+        "selected_on": "2020-12-31",
+        "rule_hash": rule_hash(rule),
+        "freeze_hash": doc["freeze_hash"],
+        "evidence_ref": str(frozen),
+        "variant_id": "test_rule_v1",
+        "source_commit": commit,
+    }
+    report = verify_rule_selection_evidence(rs, current_rule=rule, walk_forward=WALK_FORWARD)
+    assert report["verified"] is True, report["reasons"]
+    assert report["source_commit_verified"] is True
+    assert report["uncommitted_evidence"] is False
+    assert report["pinned_commit_placeholder"] is True
+    assert report["source_commit"] == commit
+    assert report["file_source_commit"] == "uncommitted"
+
+    wrong = {**rs, "source_commit": "deadbeefdeadbeef"}
+    bad = verify_rule_selection_evidence(wrong, current_rule=rule, walk_forward=WALK_FORWARD)
+    assert bad["verified"] is False
+    assert "source_commit_unverifiable" in bad["reasons"]
+    assert bad["source_commit_verified"] is False
