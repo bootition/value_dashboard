@@ -85,6 +85,8 @@ def test_general_truncation_is_warning_only_not_partial(
         duck=duckdb_store, sqlite=sqlite_store,
         adapter_mgr=_CategoryAwareAdapter({None}),
     )
+    # 当前默认配置关闭 general 全文；本用例验证 general 截断警告口径，需显式打开。
+    updater.announcement_general_enabled = True
 
     result = updater._check_new_announcements(persist=False)
 
@@ -104,6 +106,8 @@ def test_financial_category_truncation_still_partial(duckdb_store, sqlite_store)
         duck=duckdb_store, sqlite=sqlite_store,
         adapter_mgr=_CategoryAwareAdapter({"annual", None}),
     )
+    # 当前默认配置关闭 general 全文；本用例验证 general 警告与财务 partial 并存。
+    updater.announcement_general_enabled = True
 
     result = updater._check_new_announcements(persist=False)
 

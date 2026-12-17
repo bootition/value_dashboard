@@ -151,6 +151,9 @@ def test_incremental_snapshot_keeps_old_row_for_failed_stock(
     sqlite_store: SQLiteStore,
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
+    # 2026-11-23 起，零财报新股的计算异常记 not_ready 而非 failed；本用例要验证
+    # 真正失败股（有财报）时旧快照保留且整批 partial，故先播种财务与价格来源。
+    _insert_snapshot_sources(duckdb_store)
     seed = Seed(duckdb_store)
     seed.snapshot("000001", REPORT_DATE, latest_close=10)
     seed.snapshot("000002", REPORT_DATE, latest_close=20)

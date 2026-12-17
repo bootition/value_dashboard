@@ -233,6 +233,9 @@ _ALLOWED_CREATE_INDEX_SITES: dict[str, frozenset[str]] = {
     }),
     # 本文件自己：对照组必须能把 30 个索引**建回来**才能做「有索引 vs 无索引」对比。
     "tests/regression/test_schema_secondary_index_removal.py": frozenset(_ORIGINAL_DDL),
+    # test_sql_source_readonly 的分类器输入字符串（不是可执行 DDL；只在
+    # test_task149_ddl_targets_skip_if_exists_token_phase 的 cases 里作为待解析文本）。
+    "tests/regression/test_sql_source_readonly.py": frozenset({"idx"}),
 }
 
 

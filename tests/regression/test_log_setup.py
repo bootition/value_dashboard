@@ -236,7 +236,10 @@ def test_silence_known_noise_never_imports_pandas(monkeypatch: pytest.MonkeyPatc
         assert log_setup._has_noise_filter(_PANDAS_COPY_MESSAGE, Warning, "")
     finally:
         if real_pandas is not None:
-            monkeypatch.setitem(sys.modules, "pandas", real_pandas)
+            # 不能用 monkeypatch.setitem：它记录的是 pop 之后的“缺失”，teardown
+            # 会把真实 pandas 再从 sys.modules 删掉，后续重新 import 会拿到半初始化
+            # 模块（akshare/_pandas_datetime_CAPI 缺失）。直接恢复原对象。
+            sys.modules["pandas"] = real_pandas
 
 
 # ─────────────────────────────────────────────────────────────────────────────
