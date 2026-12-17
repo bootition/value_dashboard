@@ -626,7 +626,18 @@ def _sentinel_only_quoted(marked_sql: str) -> bool:
 
 
 def _tainted_sql_call_ids(tree: ast.Module) -> set[int]:
-    """Return call ids reachable from external input (sys.argv/env/input)."""
+    """task-274: external-input taint with aliases, containers, closures, returns."""
+    imported_modules: dict[str, str] = {}
+    imported_names: dict[str, tuple[str, str]] = {}
+    for node in ast.walk(tree):
+        if isinstance(node, ast.Import):
+            for item in node.names:
+                local = item.asname or item.name.split(".")[0]
+                imported_modules[local] = item.name.split(".")[0]
+        elif isinstance(node, ast.ImportFrom) and node.module:
+            for item in node.names:
+                imported_names[item.asname or item.name] = (node.module.split(".")[0], item.name)
+
     functions = [
         node for node in ast.walk(tree)
         if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef))
@@ -635,50 +646,132 @@ def _tainted_sql_call_ids(tree: ast.Module) -> set[int]:
     for function in functions:
         by_name.setdefault(function.name, []).append(function)
 
-    def enclosing(node: ast.AST) -> ast.FunctionDef | ast.AsyncFunctionDef | None:
-        best = None
-        best_span = None
+    def enclosing_chain(node: ast.AST) -> list[ast.FunctionDef | ast.AsyncFunctionDef]:
         line = getattr(node, "lineno", 0)
+        found = []
         for function in functions:
-            end = getattr(function, "end_lineno", None) or function.lineno
-            if function.lineno <= line <= end:
-                span = end - function.lineno
-                if best is None or span < best_span:
-                    best = function
-                    best_span = span
-        return best
+            end_line = getattr(function, "end_lineno", None) or function.lineno
+            if function.lineno <= line <= end_line:
+                found.append(function)
+        found.sort(key=lambda item: item.lineno)
+        return found
 
     def is_external(node: ast.AST) -> bool:
         for item in ast.walk(node):
-            if isinstance(item, ast.Attribute) and item.attr in {"argv", "environ"}:
+            if isinstance(item, ast.Attribute) and item.attr == "argv":
                 base = item.value
-                if isinstance(base, ast.Name) and base.id in {"sys", "os"}:
+                if isinstance(base, ast.Name) and imported_modules.get(base.id) == "sys":
+                    return True
+            if isinstance(item, ast.Attribute) and item.attr == "environ":
+                base = item.value
+                if isinstance(base, ast.Name) and imported_modules.get(base.id) == "os":
+                    return True
+            if isinstance(item, ast.Name) and item.id in imported_names:
+                module, name = imported_names[item.id]
+                if (module == "sys" and name == "argv") or (module == "os" and name == "environ"):
                     return True
             if isinstance(item, ast.Call):
                 func = item.func
                 if isinstance(func, ast.Name) and func.id == "input":
                     return True
+                if isinstance(func, ast.Name) and func.id in imported_names:
+                    module, name = imported_names[func.id]
+                    if module == "os" and name == "getenv":
+                        return True
                 if isinstance(func, ast.Attribute) and func.attr == "getenv":
                     return True
         return False
 
+    module_tainted: set[str] = set()
+    function_tainted: dict[int, set[str]] = {id(function): set() for function in functions}
+    globals_in_function: dict[int, set[str]] = {}
+    nonlocals_in_function: dict[int, set[str]] = {}
+    for function in functions:
+        for item in ast.walk(function):
+            if isinstance(item, ast.Global):
+                globals_in_function.setdefault(id(function), set()).update(item.names)
+            if isinstance(item, ast.Nonlocal):
+                nonlocals_in_function.setdefault(id(function), set()).update(item.names)
+    returns_tainted: set[int] = set()
+
+    def context_tainted(chain: list[ast.FunctionDef | ast.AsyncFunctionDef]) -> set[str]:
+        result = set(module_tainted)
+        for function in chain:
+            result |= function_tainted[id(function)]
+        return result
+
     def expr_tainted(node: ast.AST, tainted: set[str]) -> bool:
         if is_external(node):
             return True
-        return any(isinstance(item, ast.Name) and item.id in tainted for item in ast.walk(node))
+        for item in ast.walk(node):
+            if isinstance(item, ast.Name) and item.id in tainted:
+                return True
+            if (
+                isinstance(item, ast.Call) and isinstance(item.func, ast.Name)
+                and item.func.id in by_name
+                and any(id(f) in returns_tainted for f in by_name[item.func.id])
+            ):
+                return True
+        return False
 
-    def add_target(target: ast.AST, tainted: set[str]) -> bool:
+    def add_names(target: ast.AST, destination: set[str]) -> bool:
         changed = False
         for item in ast.walk(target):
-            if isinstance(item, ast.Name) and isinstance(item.ctx, ast.Store) and item.id not in tainted:
-                tainted.add(item.id)
+            if isinstance(item, ast.Name) and item.id not in destination:
+                destination.add(item.id)
                 changed = True
         return changed
 
-    module_tainted: set[str] = set()
-    function_tainted: dict[int, set[str]] = {id(function): set() for function in functions}
-    for _ in range(16):
+    for _ in range(24):
         changed = False
+        # default argument values are external when they read argv/env/files/etc.
+        for function in functions:
+            args = function.args
+            defaults = list(args.defaults)
+            positional = list(args.posonlyargs) + list(args.args)
+            for parameter, default in zip(positional[-len(defaults):] if defaults else [], defaults, strict=True):
+                if (
+                    expr_tainted(default, module_tainted)
+                    and parameter.arg not in function_tainted[id(function)]
+                ):
+                    function_tainted[id(function)].add(parameter.arg)
+                    changed = True
+            for parameter, default in zip(args.kwonlyargs, args.kw_defaults, strict=True):
+                if (
+                    default is not None and expr_tainted(default, module_tainted)
+                    and parameter.arg not in function_tainted[id(function)]
+                ):
+                    function_tainted[id(function)].add(parameter.arg)
+                    changed = True
+        # return-value propagation: only direct external values (argv/env/input)
+        # propagate out of a function; object constructors carrying env config
+        # (e.g. duckdb.connect(config={"memory_limit": os.environ...})) are not
+        # themselves an external string source.
+        for function in functions:
+            for item in ast.walk(function):
+                if not (
+                    isinstance(item, ast.Return) and item.value is not None
+                    and enclosing_chain(item)[-1:] == [function]
+                    and id(function) not in returns_tainted
+                ):
+                    continue
+                value = item.value
+                direct_external = False
+                if isinstance(value, ast.Call):
+                    func = value.func
+                    if isinstance(func, ast.Name):
+                        if func.id == "input" or (
+                            func.id in imported_names
+                            and imported_names[func.id] == ("os", "getenv")
+                        ):
+                            direct_external = True
+                    elif isinstance(func, ast.Attribute) and func.attr == "getenv":
+                        direct_external = True
+                else:
+                    direct_external = is_external(value)
+                if direct_external:
+                    returns_tainted.add(id(function))
+                    changed = True
         for node in ast.walk(tree):
             if isinstance(node, ast.Assign):
                 targets = node.targets
@@ -693,54 +786,95 @@ def _tainted_sql_call_ids(tree: ast.Module) -> set[int]:
                 continue
             if value is None:
                 continue
-            owner = enclosing(node)
-            context = module_tainted if owner is None else (function_tainted[id(owner)] | module_tainted)
-            if expr_tainted(value, context):
+            chain = enclosing_chain(node)
+            context = context_tainted(chain)
+            if not expr_tainted(value, context):
+                continue
+            owner = chain[-1] if chain else None
+            for target in targets:
+                target_names = {item.id for item in ast.walk(target) if isinstance(item, ast.Name)}
+                if owner is not None and target_names & globals_in_function.get(id(owner), set()):
+                    changed = add_names(target, module_tainted) or changed
+                elif owner is not None and target_names & nonlocals_in_function.get(id(owner), set()):
+                    for outer in chain:
+                        changed = add_names(target, function_tainted[id(outer)]) or changed
                 destination = module_tainted if owner is None else function_tainted[id(owner)]
-                for target in targets:
-                    changed = add_target(target, destination) or changed
+                changed = add_names(target, destination) or changed
         for node in ast.walk(tree):
-            if not isinstance(node, ast.Call) or not isinstance(node.func, ast.Name):
+            if not isinstance(node, ast.Call):
                 continue
-            candidates = by_name.get(node.func.id)
-            if not candidates:
-                continue
-            caller = enclosing(node)
-            context = module_tainted if caller is None else (function_tainted[id(caller)] | module_tainted)
-            for callee in candidates:
-                params = [
-                    arg.arg for arg in (
-                        list(callee.args.posonlyargs) + list(callee.args.args)
-                        + list(callee.args.kwonlyargs)
-                    )
-                ]
-                destination = function_tainted[id(callee)]
-                for index, argument in enumerate(node.args):
-                    if (
-                        index < len(params) and expr_tainted(argument, context)
-                        and params[index] not in destination
-                    ):
-                        destination.add(params[index])
-                        changed = True
-                for keyword in node.keywords:
-                    if (
-                        keyword.arg and keyword.arg in params
-                        and expr_tainted(keyword.value, context)
-                        and keyword.arg not in destination
-                    ):
-                        destination.add(keyword.arg)
-                        changed = True
+            chain = enclosing_chain(node)
+            context = context_tainted(chain)
+            owner = chain[-1] if chain else None
+            # container/attribute mutations
+            if (
+                isinstance(node.func, ast.Attribute)
+                and node.func.attr in {
+                    "append", "extend", "insert", "update", "setdefault", "add",
+                    "discard", "remove", "pop", "clear", "setattr",
+                }
+                and (
+                    any(expr_tainted(argument, context) for argument in node.args)
+                    or any(expr_tainted(keyword.value, context) for keyword in node.keywords)
+                )
+            ):
+                destination = module_tainted if owner is None else function_tainted[id(owner)]
+                changed = add_names(node.func.value, destination) or changed
+            # direct function calls: propagate arguments to parameters
+            if isinstance(node.func, ast.Name) and node.func.id in by_name:
+                for callee in by_name[node.func.id]:
+                    params = [
+                        arg.arg for arg in (
+                            list(callee.args.posonlyargs) + list(callee.args.args)
+                            + list(callee.args.kwonlyargs)
+                        )
+                    ]
+                    destination = function_tainted[id(callee)]
+                    kwarg_name = callee.args.kwarg.arg if callee.args.kwarg is not None else None
+                    for index, argument in enumerate(node.args):
+                        is_starred = isinstance(argument, ast.Starred)
+                        if (is_starred or (index < len(params) and params[index] not in destination)) and expr_tainted(argument, context):
+                            if is_starred:
+                                for name in params:
+                                    if name not in destination:
+                                        destination.add(name)
+                                    changed = True
+                            elif params[index] not in destination:
+                                destination.add(params[index])
+                                changed = True
+                    for keyword in node.keywords:
+                        if not expr_tainted(keyword.value, context):
+                            continue
+                        if keyword.arg is None:
+                            for name in params:
+                                if name not in destination:
+                                    destination.add(name)
+                                    changed = True
+                            if kwarg_name and kwarg_name not in destination:
+                                destination.add(kwarg_name)
+                                changed = True
+                        elif keyword.arg in params:
+                            if keyword.arg not in destination:
+                                destination.add(keyword.arg)
+                                changed = True
+                        elif kwarg_name and kwarg_name not in destination:
+                            destination.add(kwarg_name)
+                            changed = True
         if not changed:
             break
     tainted_calls: set[int] = set()
     for node in ast.walk(tree):
         if not isinstance(node, ast.Call):
             continue
-        caller = enclosing(node)
-        context = module_tainted if caller is None else (function_tainted[id(caller)] | module_tainted)
-        if any(expr_tainted(argument, context) for argument in node.args) or any(
-            expr_tainted(keyword.value, context) for keyword in node.keywords
-        ):
+        context = context_tainted(enclosing_chain(node))
+        if node.args:
+            sql_argument = node.args[0]
+        else:
+            sql_argument = next(
+                (keyword.value for keyword in node.keywords if keyword.arg in {"sql", "query", "statement", "script"}),
+                None,
+            )
+        if sql_argument is not None and expr_tainted(sql_argument, context):
             tainted_calls.add(id(node))
     return tainted_calls
 
@@ -2173,6 +2307,39 @@ def _sys_path_bases(tree: ast.Module, path: Path) -> tuple[list[Path], list[str]
     return bases, problems
 
 
+def _unsafe_dynamic_helper_import(tree: ast.Module) -> str:
+    """task-274: helper-importing scripts may not manipulate import machinery."""
+    for node in ast.walk(tree):
+        if isinstance(node, ast.Attribute) and node.attr == "modules":
+            base = node.value
+            if isinstance(base, ast.Name) and base.id == "sys":
+                return f"sys.modules reference at line {getattr(node, 'lineno', 0)}"
+        if isinstance(node, ast.Import):
+            for item in node.names:
+                if item.name == "importlib" or item.name.startswith("importlib."):
+                    return f"importlib import at line {node.lineno}"
+        if isinstance(node, ast.ImportFrom):
+            if node.module == "importlib" or (node.module or "").startswith("importlib."):
+                return f"importlib import at line {node.lineno}"
+            if any(item.name == "importlib" for item in node.names):
+                return f"importlib import at line {node.lineno}"
+        if isinstance(node, ast.Call):
+            func = node.func
+            if isinstance(func, ast.Name) and func.id == "__import__":
+                return f"__import__ call at line {node.lineno}"
+            if isinstance(func, ast.Name) and func.id in {
+                "import_module", "spec_from_file_location", "module_from_spec",
+                "exec_module", "load_module", "find_spec", "SourceFileLoader",
+            }:
+                return f"dynamic import call {func.id} at line {node.lineno}"
+            if isinstance(func, ast.Attribute) and func.attr in {
+                "import_module", "spec_from_file_location", "module_from_spec",
+                "exec_module", "load_module", "find_spec", "SourceFileLoader",
+            }:
+                return f"dynamic import call {func.attr} at line {node.lineno}"
+    return ""
+
+
 def _helper_identity_status(path: Path, root: Path, tree: ast.Module) -> tuple[bool, str]:
     """Return (trusted, note) for the complete runtime-importable helper set."""
     helper_like = _helper_like_tree(tree, path)
@@ -2181,7 +2348,7 @@ def _helper_identity_status(path: Path, root: Path, tree: ast.Module) -> tuple[b
     local_project = (root.parent if root.name == "scripts" else root).resolve()
     helper_importing = _helper_importing_tree(tree)
     extra_bases, path_problems = _sys_path_bases(tree, path)
-    allowed_roots = [root, local_project, PROJECT_ROOT.resolve()]
+    allowed_roots = [root, local_project, PROJECT_ROOT.resolve(), *list(path.parents)[:3]]
     def _within_allowed(base: Path) -> bool:
         for allowed in allowed_roots:
             try:
@@ -2190,7 +2357,15 @@ def _helper_identity_status(path: Path, root: Path, tree: ast.Module) -> tuple[b
             except ValueError:
                 continue
         return False
-    extra_bases = [base for base in extra_bases if _within_allowed(base)]
+    if helper_importing:
+        outside = [str(base) for base in extra_bases if not _within_allowed(base)]
+        if outside:
+            path_problems.append("sys.path target outside canonical project: " + ", ".join(outside))
+        dynamic_import = _unsafe_dynamic_helper_import(tree)
+        if dynamic_import:
+            path_problems.append(dynamic_import)
+    else:
+        extra_bases = [base for base in extra_bases if _within_allowed(base)]
     if helper_importing and path_problems:
         return False, (
             "helper import ancestry unresolved: " + "; ".join(path_problems)
@@ -2380,6 +2555,83 @@ def _imported_guard_functions(tree: ast.Module) -> frozenset[str]:
     ):
         return frozenset()
     return frozenset(local_names)
+
+
+def _quoted_wrapper_helpers(tree: ast.Module) -> dict[str, str]:
+    """task-274: verify pure SQL quoting helpers; return name -> kind."""
+    functions = {
+        node.name: node for node in tree.body if isinstance(node, ast.FunctionDef)
+    }
+
+    def flatten(node: ast.expr) -> list[ast.expr]:
+        if isinstance(node, ast.BinOp) and isinstance(node.op, ast.Add):
+            return flatten(node.left) + flatten(node.right)
+        return [node]
+
+    def replaces(node: ast.AST, quote: str) -> bool:
+        if not (isinstance(node, ast.Call) and isinstance(node.func, ast.Attribute)):
+            return False
+        if node.func.attr != "replace" or len(node.args) < 2:
+            return False
+        first, second = node.args[0], node.args[1]
+        return (
+            isinstance(first, ast.Constant) and first.value == quote
+            and isinstance(second, ast.Constant) and second.value == quote * 2
+        )
+
+    def kind(node: ast.expr, stack: frozenset[str]) -> str | None:
+        if isinstance(node, ast.Call) and isinstance(node.func, ast.Name):
+            name = node.func.id
+            if name in functions and name not in stack and len(node.args) == 1:
+                return function_kind(functions[name], stack | {name})
+        terms = flatten(node)
+        if len(terms) >= 3:
+            for quote, label in (('"', "identifier"), ("'", "literal")):
+                if (
+                    isinstance(terms[0], ast.Constant) and terms[0].value == quote
+                    and isinstance(terms[-1], ast.Constant) and terms[-1].value == quote
+                    and any(replaces(term, quote) for term in terms[1:-1])
+                ):
+                    return label
+        return None
+
+    def function_kind(function: ast.FunctionDef, stack: frozenset[str]) -> str | None:
+        returns = [
+            item.value for item in ast.walk(function)
+            if isinstance(item, ast.Return) and item.value is not None
+        ]
+        if not returns:
+            return None
+        kinds = {kind(value, stack) for value in returns}
+        if len(kinds) == 1:
+            return next(iter(kinds))
+        return None
+
+    result: dict[str, str] = {}
+    for name, function in functions.items():
+        found = function_kind(function, frozenset({name}))
+        if found in {"identifier", "literal"}:
+            result[name] = found
+    return result
+
+
+def _finite_literal_functions(tree: ast.Module) -> dict[str, list[str]]:
+    """Functions whose every return is a string literal -> finite expansion."""
+    result: dict[str, list[str]] = {}
+    for function in tree.body:
+        if not isinstance(function, ast.FunctionDef):
+            continue
+        returns = [
+            item.value for item in ast.walk(function)
+            if isinstance(item, ast.Return) and item.value is not None
+        ]
+        if not returns:
+            continue
+        if all(isinstance(value, ast.Constant) and isinstance(value.value, str) for value in returns):
+            values = sorted({value.value for value in returns})
+            if values:
+                result[function.name] = values
+    return result
 
 
 def _quoted_identifier_helpers(tree: ast.Module) -> frozenset[str]:
@@ -6949,6 +7201,13 @@ class _DeleteCallVisitor(ast.NodeVisitor):
     def _quoted_identifier_value(self, node: ast.expr) -> str | None:
         if not (isinstance(node, ast.Call) and isinstance(node.func, ast.Name) and len(node.args) == 1):
             return None
+        wrappers = getattr(self, "quoted_wrappers", {})
+        if node.func.id in wrappers:
+            if self._current_sql_call is not None:
+                self.sql_identifier_proofs[self._current_sql_call] = {
+                    "helper": node.func.id, "suffix": wrappers[node.func.id],
+                }
+            return _DERIVED_PREFIX
         if node.func.id not in self.quoted_helpers:
             return None
         argument_parts = self._sql_values(node.args[0])
@@ -7029,6 +7288,44 @@ class _DeleteCallVisitor(ast.NodeVisitor):
         """Rendered SQL with unresolved dynamic interpolation distinct from a literal `?`."""
         if isinstance(node, ast.Constant):
             return [node.value] if isinstance(node.value, str) else ["?"]
+        if isinstance(node, ast.Call) and isinstance(node.func, ast.Name):
+            wrappers = getattr(self, "quoted_wrappers", {})
+            if node.func.id in wrappers:
+                if self._current_sql_call is not None:
+                    self.sql_identifier_proofs[self._current_sql_call] = {
+                        "helper": node.func.id, "suffix": wrappers[node.func.id],
+                    }
+                return [_DERIVED_PREFIX]
+            finite = getattr(self, "finite_literal_functions", {})
+            if node.func.id in finite:
+                return list(finite[node.func.id])
+            if node.func.id in {"int", "float", "len", "abs", "round"} and node.args:
+                return ["?"]
+        if isinstance(node, ast.Call) and isinstance(node.func, ast.Attribute) and node.func.attr == "join":
+            separator = node.func.value
+            if (
+                isinstance(separator, ast.Constant) and isinstance(separator.value, str)
+                and set(separator.value) <= {",", " "} and node.args
+            ):
+                target = node.args[0]
+                element = None
+                if isinstance(target, (ast.GeneratorExp, ast.ListComp)):
+                    element = target.elt
+                elif isinstance(target, ast.BinOp) and isinstance(target.op, ast.Mult):
+                    for side in (target.left, target.right):
+                        if isinstance(side, ast.List) and len(side.elts) == 1:
+                            element = side.elts[0]
+                if isinstance(element, ast.Constant) and element.value == "?":
+                    return ["?"]
+        if (
+            isinstance(node, ast.BinOp)
+            and isinstance(node.op, (ast.Add, ast.Sub, ast.Mult, ast.Div, ast.FloorDiv, ast.Mod, ast.Pow))
+            and any(
+                isinstance(item, ast.Constant) and isinstance(item.value, (int, float))
+                for item in ast.walk(node)
+            )
+        ):
+            return ["?"]
         if isinstance(node, ast.JoinedStr):
             parts: list[list[str]] = []
             for value in node.values:
@@ -7074,6 +7371,17 @@ class _DeleteCallVisitor(ast.NodeVisitor):
             and node.func.attr == "strip" and not node.args and not node.keywords
         ):
             return self._sql_values_marked(node.func.value, seen)
+        if isinstance(node, ast.Call) and isinstance(node.func, ast.Name):
+            wrappers = getattr(self, "quoted_wrappers", {})
+            if node.func.id in wrappers:
+                if self._current_sql_call is not None:
+                    self.sql_identifier_proofs[self._current_sql_call] = {
+                        "helper": node.func.id, "suffix": wrappers[node.func.id],
+                    }
+                return [_DERIVED_PREFIX]
+            finite = getattr(self, "finite_literal_functions", {})
+            if node.func.id in finite:
+                return list(finite[node.func.id])
         provenance = getattr(self, "literal_provenance", None)
         if provenance is not None:
             values = provenance.sql_values(node, self._function_stack[-1] if self._function_stack else None)
@@ -14163,6 +14471,8 @@ def scan_script(path: Path, *, root: Path) -> list[DeleteFinding]:
     visitor = _DeleteCallVisitor(aliases, consts, quoted_helpers, dispatch_targets)
     provenance = _LiteralSqlProvenance(tree, consts, aliases)
     visitor.literal_provenance = provenance
+    visitor.quoted_wrappers = _quoted_wrapper_helpers(tree)
+    visitor.finite_literal_functions = _finite_literal_functions(tree)
     visitor.readonly_sql_parameters = provenance.readonly_parameters()
     if helper_trusted:
         for function_id, parameters in _coverage_helper_readonly_parameters(tree, consts).items():
@@ -14197,6 +14507,7 @@ def scan_script(path: Path, *, root: Path) -> list[DeleteFinding]:
     direct: list[
         tuple[ast.Call, ast.FunctionDef | None, str, bool, str, str, str, str]
     ] = []
+    dynamic_function_names: set[str] = set()
     for call, function, sql_values in visitor.calls:
         readonly_kind = visitor.readonly_execute_calls.get(id(call), "")
         if id(call) in visitor._unknown_sql:
@@ -14217,12 +14528,18 @@ def scan_script(path: Path, *, root: Path) -> list[DeleteFinding]:
                 and _DYNAMIC_FRAGMENT_SENTINEL.lower() in marked.lower()
             ):
                 tainted = id(call) in tainted_call_ids
-                module_level = function is None or getattr(function, "name", "") == "<entrypoint>"
-                if module_level:
-                    if tainted or not _sentinel_only_quoted(marked):
-                        operations = [("<dynamic>", "", False, "execute")]
-                elif _dynamic_cte_prefix_unsafe(marked) or tainted:
+                function_name = getattr(function, "name", "")
+                if function is None:
+                    # True module-level / import-time dynamic SQL: unconditional violation.
                     operations = [("<dynamic>", "", False, "execute")]
+                elif function_name == "<entrypoint>":
+                    # if __name__ block: same taint rule as inside a function.
+                    if tainted or _dynamic_cte_prefix_unsafe(marked):
+                        operations = [("<dynamic>", "", False, "execute")]
+                else:
+                    dynamic_function_names.add(function_name)
+                    if tainted or _dynamic_cte_prefix_unsafe(marked):
+                        operations = [("<dynamic>", "", False, "execute")]
             for table, schema, has_where, operation in operations:
                 effective_readonly = readonly_kind
                 if effective_readonly.startswith("sqlite") and not (
@@ -14234,6 +14551,26 @@ def scan_script(path: Path, *, root: Path) -> list[DeleteFinding]:
                 direct.append(
                     (call, function, sql, has_where, operation, table, schema, effective_readonly)
                 )
+
+    if dynamic_function_names:
+        callees_by_caller: dict[str, set[str]] = {}
+        for _call, caller, callee in visitor.all_calls:
+            callees_by_caller.setdefault(caller, set()).add(callee.rsplit(".", 1)[-1])
+        reachable = set(dynamic_function_names)
+        changed_graph = True
+        while changed_graph:
+            changed_graph = False
+            for caller, callees in callees_by_caller.items():
+                if caller in {"<module>", "<entrypoint>"}:
+                    continue
+                if callees & reachable and caller not in reachable:
+                    reachable.add(caller)
+                    changed_graph = True
+        for call, caller, callee in visitor.all_calls:
+            if caller != "<module>":
+                continue
+            if callee.rsplit(".", 1)[-1] in reachable:
+                direct.append((call, None, "?", False, "execute", "<dynamic>", "", ""))
 
     public_functions = {node.name for node in tree.body if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef))}
     unsafe: set[str] = set()

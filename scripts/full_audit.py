@@ -2,6 +2,10 @@
 import duckdb, sys
 from pathlib import Path
 
+
+def _quote_ident(value: object) -> str:
+    return '"' + str(value).replace('"', '""') + '"'
+
 PROJECT = Path('D:/Mr.Q/掌控经济/value-dashboard')
 sys.path.insert(0, str(PROJECT))
 
@@ -18,7 +22,7 @@ c = duckdb.connect(str(PROJECT / 'data' / 'valuedashboard.duckdb'), read_only=Tr
 tables = c.execute("SELECT table_name FROM information_schema.tables WHERE table_schema='main'").fetchall()
 for t in tables:
     name = t[0]
-    cnt = c.execute(f"SELECT COUNT(*) FROM \"{name}\"").fetchone()[0]
+    cnt = c.execute(f"SELECT COUNT(*) FROM {_quote_ident(name)}").fetchone()[0]
     print(f"  {name:25s} {cnt:>10,}")
 
 # 检查每个表的数据范围
@@ -73,7 +77,7 @@ if sqlite_path.exists():
     tables = sc.execute("SELECT name FROM sqlite_master WHERE type='table'").fetchall()
     print(f"\n  SQLite: {len(tables)} 张表")
     for t in tables:
-        cnt = sc.execute(f"SELECT COUNT(*) FROM \"{t[0]}\"").fetchone()[0]
+        cnt = sc.execute(f"SELECT COUNT(*) FROM {_quote_ident(t[0])}").fetchone()[0]
         print(f"    {t[0]:30s} {cnt:>8,}")
     sc.close()
 else:

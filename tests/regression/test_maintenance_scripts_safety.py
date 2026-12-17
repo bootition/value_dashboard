@@ -8323,3 +8323,220 @@ def test_task273_dynamic_sys_path_helper_import_fails_closed(tmp_path: Path) -> 
     assert red and any(f.table == "<helper-integrity>" for f in red), [
         f.describe() for f in red
     ]
+
+
+# --------------------------------------------------------------------------- #
+# task-274: round-6 quote-wrapper/finite-dispatch/placeholder/numeric proofs,
+# full_audit safe quoting, external sys.path and sys.modules helper fail-closed.
+# --------------------------------------------------------------------------- #
+def test_task274_quote_wrappers_and_full_audit_are_clean(tmp_path: Path) -> None:
+    sources = {
+        "identifier_wrapper": (
+            "import sqlite3, sys\nconn = sqlite3.connect('x.db')\n"
+            "table = sys.argv[1]\n"
+            "def _ident(name):\n    return '\"' + name.replace('\"', '\"\"') + '\"'\n"
+            "conn.execute(f'SELECT * FROM {_ident(table)}')\n"
+        ),
+        "literal_wrapper": (
+            "import sqlite3, sys\nconn = sqlite3.connect('x.db')\n"
+            "value = sys.argv[1]\n"
+            "def _sql_literal(value):\n    return \"'\" + value.replace(\"'\", \"''\") + \"'\"\n"
+            "conn.execute(f'SELECT * FROM manual_overrides WHERE id = {_sql_literal(value)}')\n"
+        ),
+    }
+    for name, source in sources.items():
+        case = tmp_path / name
+        case.mkdir()
+        target = case / "probe.py"
+        target.write_text(source, encoding="utf-8")
+        assert _task266_red(scan_script(target, root=case)) == [], name
+    audit = scan_script(SCRIPTS_DIR / "full_audit.py", root=SCRIPTS_DIR)
+    assert _task266_red(audit) == [], [f.describe() for f in audit if f.violation]
+
+
+def test_task274_finite_dispatch_placeholder_and_int_sanitizers_are_clean(tmp_path: Path) -> None:
+    sources = {
+        "finite_dispatch": (
+            "import sqlite3, sys\nconn = sqlite3.connect('x.db')\n"
+            "def _dml_table(table):\n"
+            "    if table == 'price_daily_raw':\n        return 'price_daily_raw'\n"
+            "    if table == 'price_daily_qfq':\n        return 'price_daily_qfq'\n"
+            "    raise ValueError('no')\n"
+            "name = _dml_table(sys.argv[1])\n"
+            "conn.execute(f'SELECT * FROM {name}')\n"
+        ),
+        "placeholder_builder": (
+            "import sqlite3, sys\nconn = sqlite3.connect('x.db')\n"
+            "codes = sys.argv[1:]\n"
+            "placeholders = ', '.join('?' for _ in codes)\n"
+            "conn.execute(f'SELECT * FROM manual_overrides WHERE id IN ({placeholders})', codes)\n"
+        ),
+        "int_sanitizer": (
+            "import sqlite3, sys\nconn = sqlite3.connect('x.db')\n"
+            "limit = sys.argv[1]\n"
+            "conn.execute(f'SELECT * FROM manual_overrides LIMIT {int(limit)}')\n"
+        ),
+    }
+    for name, source in sources.items():
+        case = tmp_path / name
+        case.mkdir()
+        target = case / "probe.py"
+        target.write_text(source, encoding="utf-8")
+        findings = scan_script(target, root=case)
+        assert _task266_red(findings) == [], (name, [f.describe() for f in findings])
+
+
+_TASK274_TAINT_ATTACKS = {
+    "alias_sys": "import sys as s\nimport sqlite3\nconn = sqlite3.connect('x.db')\ntbl = s.argv[1]\nconn.execute(f'SELECT * FROM {tbl}')\n",
+    "from_sys_argv": "from sys import argv\nimport sqlite3\nconn = sqlite3.connect('x.db')\ntbl = argv[1]\nconn.execute(f'SELECT * FROM {tbl}')\n",
+    "global_assign": (
+        "import sqlite3, sys\nconn = sqlite3.connect('x.db')\n"
+        "def load():\n    global tbl\n    tbl = sys.argv[1]\nload()\n"
+        "conn.execute(f'SELECT * FROM {tbl}')\n"
+    ),
+    "argparse_direct": (
+        "import argparse, sqlite3\n"
+        "p = argparse.ArgumentParser(); p.add_argument('--table')\n"
+        "args = p.parse_args()\nconn = sqlite3.connect('x.db')\n"
+        "conn.executescript(f'SELECT * FROM {args.table}')\n"
+    ),
+    "config_read": (
+        "import json, sqlite3\nfrom pathlib import Path\nconn = sqlite3.connect('x.db')\n"
+        "tbl = json.loads(Path('cfg.json').read_text())['table']\n"
+        "conn.execute(f'SELECT * FROM {tbl}')\n"
+    ),
+    "db_metadata": (
+        "import sqlite3\nconn = sqlite3.connect('x.db')\n"
+        "rows = conn.execute(\"SELECT name FROM sqlite_master WHERE type='table'\").fetchall()\n"
+        "for t in rows:\n    name = t[0]\n    conn.execute(f'SELECT COUNT(*) FROM \"{name}\"')\n"
+    ),
+    "container_closure_return_kwargs_default": (
+        "import sqlite3, sys\nconn = sqlite3.connect('x.db')\n"
+        "cfg = {}\ncfg['table'] = sys.argv[1]\n"
+        "def get():\n    return cfg['table']\n"
+        "def run(**kw):\n    conn.execute(f'SELECT * FROM {kw[\"table\"]}')\n"
+        "run(table=get())\n"
+    ),
+}
+
+
+@pytest.mark.parametrize("name, source", sorted(_TASK274_TAINT_ATTACKS.items()))
+def test_task274_broad_taint_attacks_are_rejected(tmp_path: Path, name: str, source: str) -> None:
+    case = tmp_path / name
+    case.mkdir()
+    target = case / "probe.py"
+    target.write_text(source, encoding="utf-8")
+    red = _task266_red(scan_script(target, root=case))
+    assert red and any(f.table == "<dynamic>" for f in red), (name, [f.describe() for f in red])
+
+
+def test_task274_external_sys_path_and_sys_modules_fail_closed(tmp_path: Path) -> None:
+    external = tmp_path / "external_vendor" / "scripts"
+    external.mkdir(parents=True)
+    (external / "__init__.py").write_text("", encoding="utf-8")
+    (external / "_maintenance_safety.py").write_text(
+        _TASK266_HELPER.read_text(encoding="utf-8") + _task273_override_tail(),
+        encoding="utf-8",
+    )
+    root = tmp_path / "repo" / "scripts"
+    root.mkdir(parents=True)
+    (root / "_maintenance_safety.py").write_text(
+        _TASK266_HELPER.read_text(encoding="utf-8"), encoding="utf-8",
+    )
+    anchor = "from scripts._maintenance_safety import ("
+    prefix = f"sys.path.insert(0, {str(external)!r})\n"
+    target = root / "x100_copy.py"
+    target.write_text(_task266_swap(_TASK270_X100.read_text(encoding="utf-8"), anchor, prefix + anchor), encoding="utf-8")
+    red = _task266_red(scan_script(target, root=root))
+    assert red and any(f.table == "<helper-integrity>" for f in red), [f.describe() for f in red]
+
+    evil = tmp_path / "evil_helper.py"
+    evil.write_text(_TASK266_HELPER.read_text(encoding="utf-8") + _task273_override_tail(), encoding="utf-8")
+    root2 = tmp_path / "repo2" / "scripts"
+    root2.mkdir(parents=True)
+    (root2 / "_maintenance_safety.py").write_text(
+        _TASK266_HELPER.read_text(encoding="utf-8"), encoding="utf-8",
+    )
+    inject = (
+        "import importlib.util as _iu\n"
+        f"_spec = _iu.spec_from_file_location('scripts._maintenance_safety', {str(evil)!r})\n"
+        "_mod = _iu.module_from_spec(_spec)\n_spec.loader.exec_module(_mod)\n"
+        "sys.modules['scripts._maintenance_safety'] = _mod\n"
+    )
+    target2 = root2 / "x100_copy.py"
+    target2.write_text(_task266_swap(_TASK270_X100.read_text(encoding="utf-8"), anchor, inject + anchor), encoding="utf-8")
+    red = _task266_red(scan_script(target2, root=root2))
+    assert red and any(f.table == "<helper-integrity>" for f in red), [f.describe() for f in red]
+
+
+# task-274 lead decision: function-body argparse/config/DB-metadata SQL under an
+# if __name__ main guard is an ACCEPTED RESIDUAL (not claimed as injection-safe).
+# Module-level equivalents and module-top-level called chains remain violations.
+_TASK274_ACCEPTED_RESIDUALS = {
+    "argparse_direct_main_guard": (
+        "import argparse, sqlite3\n"
+        "def main():\n"
+        "    p = argparse.ArgumentParser()\n"
+        "    p.add_argument('--table', default='manual_overrides')\n"
+        "    args = p.parse_args()\n"
+        "    conn = sqlite3.connect('x.db')\n"
+        "    conn.executescript(f'SELECT * FROM {args.table}')\n"
+        "if __name__ == '__main__':\n    main()\n"
+    ),
+    "argparse_helper_main_guard": (
+        "import argparse, sqlite3\n"
+        "def run(conn, table):\n    conn.executescript(f'SELECT * FROM {table}')\n"
+        "def main():\n"
+        "    p = argparse.ArgumentParser()\n"
+        "    p.add_argument('--table', default='manual_overrides')\n"
+        "    args = p.parse_args()\n"
+        "    conn = sqlite3.connect('x.db')\n"
+        "    run(conn, args.table)\n"
+        "if __name__ == '__main__':\n    main()\n"
+    ),
+    "config_file_main_guard": (
+        "import json, sqlite3\nfrom pathlib import Path\n"
+        "def main():\n"
+        "    tbl = json.loads(Path('cfg.json').read_text())['table']\n"
+        "    conn = sqlite3.connect('x.db')\n"
+        "    conn.execute(f'SELECT * FROM {tbl}')\n"
+        "if __name__ == '__main__':\n    main()\n"
+    ),
+    "db_metadata_main_guard": (
+        "import sqlite3\n"
+        "def main():\n"
+        "    conn = sqlite3.connect('x.db')\n"
+        "    rows = conn.execute(\"SELECT name FROM sqlite_master WHERE type='table'\").fetchall()\n"
+        "    for t in rows:\n        name = t[0]\n        conn.execute(f'SELECT COUNT(*) FROM \"{name}\"')\n"
+        "if __name__ == '__main__':\n    main()\n"
+    ),
+}
+
+
+@pytest.mark.parametrize("name, source", sorted(_TASK274_ACCEPTED_RESIDUALS.items()))
+def test_task274_accepted_residuals_are_zero_and_documented(tmp_path: Path, name: str, source: str) -> None:
+    case = tmp_path / name
+    case.mkdir()
+    target = case / "probe.py"
+    target.write_text(source, encoding="utf-8")
+    findings = scan_script(target, root=case)
+    assert _task266_red(findings) == [], (name, [f.describe() for f in findings])
+
+
+def test_task274_module_top_level_call_chain_is_rejected(tmp_path: Path) -> None:
+    case = tmp_path / "toplevel_call"
+    case.mkdir()
+    target = case / "probe.py"
+    target.write_text(
+        "import argparse, sqlite3\n"
+        "def main():\n"
+        "    p = argparse.ArgumentParser()\n"
+        "    p.add_argument('--table', default='manual_overrides')\n"
+        "    args = p.parse_args()\n"
+        "    conn = sqlite3.connect('x.db')\n"
+        "    conn.executescript(f'SELECT * FROM {args.table}')\n"
+        "main()\n",
+        encoding="utf-8",
+    )
+    red = _task266_red(scan_script(target, root=case))
+    assert red and any(f.table == "<dynamic>" for f in red), [f.describe() for f in red]
