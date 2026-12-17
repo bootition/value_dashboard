@@ -620,6 +620,10 @@ class StagingData(SyntheticBacktestData):
                     "original_confirmed", "first_observed_later_comparative",
                     "first_observed_earlier_than_frd", "not_applicable_later_version",
                     "unknown_frd_missing",
+                    # task-51 CNINFO-corrected first-disclosure semantics:
+                    "later_revision", "same_day_quarterly_prior_year",
+                    "quarterly_prior_year_comparison", "later_quarterly_prior_year",
+                    "cninfo_unverified",
                 ):
                     excl_reasons.append("first_disclosure_quarantined_or_unknown")
                 if kind not in ("annual_report", "quarterly_report", "interim_report"):
