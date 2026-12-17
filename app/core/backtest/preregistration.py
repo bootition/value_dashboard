@@ -108,13 +108,17 @@ def _resolve_evidence_path(evidence_ref: str) -> Path | None:
 def _verify_git_source(path: Path, source_commit: str, raw: bytes) -> tuple[bool, str]:
     """若 source_commit 为 git hash，验证冻结文件在该提交中的字节一致。"""
     try:
+        # Decode bytes explicitly as UTF-8: git emits UTF-8 paths, while
+        # ``text=True`` on Windows would decode with the locale code page and
+        # corrupt non-ASCII repo paths (e.g. Chinese directory names) so that
+        # relative_to() fails and evidence is wrongly marked unverifiable.
         root_proc = subprocess.run(
             ["git", "-C", str(path.parent), "rev-parse", "--show-toplevel"],
-            capture_output=True, text=True, timeout=10, check=False,
+            capture_output=True, timeout=10, check=False,
         )
         if root_proc.returncode != 0:
             return False, "not_in_git_repo"
-        git_root = Path(root_proc.stdout.strip())
+        git_root = Path(root_proc.stdout.decode("utf-8", errors="replace").strip())
         rel = path.resolve().relative_to(git_root.resolve()).as_posix()
         show = subprocess.run(
             ["git", "-C", str(git_root), "show", f"{source_commit}:{rel}"],

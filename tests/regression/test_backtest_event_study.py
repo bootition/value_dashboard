@@ -567,7 +567,9 @@ def test_two_step_committed_freeze_placeholder_verifies_against_git(tmp_path):
         verify_rule_selection_evidence,
     )
 
-    repo = tmp_path / "repo"
+    # Non-ASCII repo path: git rev-parse emits UTF-8; Windows locale decoding
+    # would corrupt it and wrongly mark committed evidence unverifiable.
+    repo = tmp_path / "仓库 repo"
     repo.mkdir()
     subprocess.run(["git", "init", "-q"], cwd=repo, check=True)
     subprocess.run(["git", "config", "user.email", "test@example.invalid"], cwd=repo, check=True)
