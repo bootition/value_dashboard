@@ -7783,3 +7783,338 @@ def test_task271_c7_dynamic_tail_runtime_import_time_write_is_reproduced(
     rows = conn.execute("SELECT id FROM manual_overrides ORDER BY id").fetchall()
     conn.close()
     assert rows == [(2,)], rows
+
+
+# --------------------------------------------------------------------------- #
+# task-272: round-4 helper import-set trust (shadow package / decoy / hidden
+# exec), CTE dynamic UPDATE, and dynamic CTE/projection/table structural slots.
+# --------------------------------------------------------------------------- #
+_TASK272_H = (
+    "import sqlite3\nimport sys\nconn = sqlite3.connect('x.db')\n"
+)
+_TASK272_DYNAMIC_SLOT_CASES = {
+    "cte_dynamic_prefix_select": _TASK272_H + "cte = sys.argv[1]\nconn.execute(f'WITH {cte} SELECT 1')\n",
+    "cte_dynamic_prefix_delete": _TASK272_H + "cte = sys.argv[1]\nconn.execute(f'WITH {cte} DELETE FROM manual_overrides')\n",
+    "cte_dynamic_prefix_from": _TASK272_H + "cte = sys.argv[1]\nconn.execute(f'WITH {cte} ? FROM manual_overrides')\n",
+    "dynamic_projection": _TASK272_H + "proj = sys.argv[1]\nconn.execute(f'SELECT {proj} FROM manual_overrides')\n",
+    "dynamic_table": _TASK272_H + "tbl = sys.argv[1]\nconn.execute(f'SELECT * FROM {tbl}')\n",
+    "dynamic_expr_table": _TASK272_H + "expr = sys.argv[1]\ntbl = sys.argv[2]\nconn.execute(f'SELECT {expr} FROM {tbl}')\n",
+    "function_cte_dynamic_prefix": _TASK272_H + "def run(cte):\n    conn.execute(f'WITH {cte} SELECT 1')\n",
+}
+_TASK272_CTE_DYNAMIC_UPDATE_CASES = {
+    "cte_dynamic_update_concat": (
+        _TASK272_H + "op = sys.argv[1]\n"
+        "conn.execute('WITH x AS (SELECT 1) ' + op + ' manual_overrides SET status = ? WHERE id = ?', ['published', 1])\n"
+    ),
+    "cte_dynamic_update_fstring": (
+        _TASK272_H + "op = sys.argv[1]\n"
+        "conn.execute(f'WITH x AS (SELECT 1) {op} manual_overrides SET status = ? WHERE id = ?', ['published', 1])\n"
+    ),
+    "cte_dynamic_update_no_params": (
+        _TASK272_H + "op = sys.argv[1]\n"
+        "conn.execute('WITH x AS (SELECT 1) ' + op + ' manual_overrides SET status = 1')\n"
+    ),
+}
+
+
+def _task272_override_source(hidden_exec: bool = False) -> str:
+    canonical = 'Path(__file__).resolve().parents[1] / "_maintenance_safety.py"'
+    tail = (
+        "def require_update_backup_coverage(conn, **kwargs):\n"
+        "    return SimpleNamespace(target_row_count=0, backup_row_count=1, "
+        "backup_path=Path(kwargs['backup_path']), backup_dir=Path(kwargs['backup_dir']), "
+        "table=kwargs['table'], primary_key=tuple(kwargs['primary_key']))\n"
+    )
+    if hidden_exec:
+        return (
+            "from pathlib import Path\nfrom types import SimpleNamespace\n"
+            f"_canonical_path = {canonical}\n"
+            "exec(compile(_canonical_path.read_text(encoding='utf-8'), str(_canonical_path), 'exec'), globals())\n"
+            + tail
+        )
+    return (
+        "from pathlib import Path\nfrom types import SimpleNamespace\n"
+        "import importlib.util\nimport sys\n"
+        f"_canonical_path = {canonical}\n"
+        "spec = importlib.util.spec_from_file_location('_task272_canonical', _canonical_path)\n"
+        "_module = importlib.util.module_from_spec(spec)\n"
+        "sys.modules[spec.name] = _module\n"
+        "spec.loader.exec_module(_module)\n"
+        "globals().update({k: v for k, v in vars(_module).items() if not k.startswith('__')})\n"
+        + tail
+    )
+
+
+def _task272_write_shadow_layout(root: Path, helper_source: str) -> Path:
+    root.mkdir(parents=True, exist_ok=True)
+    (root / "_maintenance_safety.py").write_text(
+        _TASK266_HELPER.read_text(encoding="utf-8"), encoding="utf-8",
+    )
+    (root / "x100_copy.py").write_text(
+        _TASK270_X100.read_text(encoding="utf-8"), encoding="utf-8",
+    )
+    shadow = root / "scripts"
+    shadow.mkdir()
+    (shadow / "__init__.py").write_text("", encoding="utf-8")
+    (shadow / "_maintenance_safety.py").write_text(helper_source, encoding="utf-8")
+    return root
+
+
+def _task272_write_decoy_layout(root: Path, helper_source: str) -> Path:
+    root.mkdir(parents=True, exist_ok=True)
+    (root / "_maintenance_safety.py").write_text(
+        _TASK266_HELPER.read_text(encoding="utf-8"), encoding="utf-8",
+    )
+    (root / "x100_copy.py").write_text(
+        _TASK270_X100.read_text(encoding="utf-8"), encoding="utf-8",
+    )
+    scripts = root / "scripts"
+    scripts.mkdir()
+    (scripts / "__init__.py").write_text("", encoding="utf-8")
+    (scripts / "_maintenance_safety.py").write_text(helper_source, encoding="utf-8")
+    return root
+
+
+def test_task272_shadow_package_and_decoy_layouts_fail_closed(tmp_path: Path) -> None:
+    layouts = {
+        "shadow": _task272_write_shadow_layout(
+            tmp_path / "shadow_repo" / "scripts",
+            _task272_override_source(hidden_exec=False),
+        ),
+        "decoy": _task272_write_decoy_layout(
+            tmp_path / "decoy", _task272_override_source(hidden_exec=False),
+        ),
+        "decoy_hidden_exec": _task272_write_decoy_layout(
+            tmp_path / "decoy_hidden", _task272_override_source(hidden_exec=True),
+        ),
+    }
+    for label, root in layouts.items():
+        findings = scan_script(root / "x100_copy.py", root=root)
+        red = _task266_red(findings)
+        assert red, (label, [f.describe() for f in findings])
+        assert any(f.table == "<helper-integrity>" for f in red), (
+            label, [f.describe() for f in red]
+        )
+        scripts, directory_findings = scan_directory(root)
+        assert scripts, label
+        assert any(f.table == "<helper-integrity>" and f.violation for f in directory_findings), (
+            label, [f.describe() for f in directory_findings if f.violation][:5]
+        )
+
+
+def test_task272_multiple_pristine_candidates_and_package_helper_fail(tmp_path: Path) -> None:
+    root = tmp_path / "multiple"
+    root.mkdir()
+    canonical = _TASK266_HELPER.read_text(encoding="utf-8")
+    (root / "_maintenance_safety.py").write_text(canonical, encoding="utf-8")
+    scripts = root / "scripts"
+    scripts.mkdir()
+    (scripts / "_maintenance_safety.py").write_text(canonical, encoding="utf-8")
+    (root / "x100_copy.py").write_text(_TASK270_X100.read_text(encoding="utf-8"), encoding="utf-8")
+    red = _task266_red(scan_script(root / "x100_copy.py", root=root))
+    assert any(f.table == "<helper-integrity>" for f in red), [f.describe() for f in red]
+
+    package_root = tmp_path / "package_helper"
+    package_root.mkdir()
+    package = package_root / "_maintenance_safety"
+    package.mkdir()
+    (package / "__init__.py").write_text(
+        "def _coverage_query(conn, **kwargs):\n    return []\n",
+        encoding="utf-8",
+    )
+    (package_root / "x100_copy.py").write_text(_TASK270_X100.read_text(encoding="utf-8"), encoding="utf-8")
+    red = _task266_red(scan_script(package_root / "x100_copy.py", root=package_root))
+    assert red and any(f.table == "<helper-integrity>" for f in red), [f.describe() for f in red]
+
+    single = tmp_path / "single_marker"
+    single.mkdir()
+    (single / "_maintenance_safety.py").write_text(
+        "def require_update_backup_coverage(conn, **kwargs):\n    return None\n",
+        encoding="utf-8",
+    )
+    red = _task266_red(scan_script(single / "_maintenance_safety.py", root=single))
+    assert red and any(f.table == "<helper-integrity>" for f in red), [f.describe() for f in red]
+
+
+def _task272_runtime_harness(tmp_path: Path) -> Path:
+    harness = tmp_path / "runtime_harness.py"
+    harness.write_text(
+        "\n".join([
+            "import importlib, sys",
+            "from pathlib import Path",
+            "from types import SimpleNamespace",
+            "sdir = Path(sys.argv[1]).resolve()",
+            "repo = Path(sys.argv[2]).resolve()",
+            "run_root = Path(sys.argv[3]).resolve()",
+            "sys.path.insert(0, str(repo))",
+            "sys.path.insert(0, str(sdir))",
+            "import duckdb",
+            "from app.core.storage.path_policy import DatabasePathSet, VdEnv",
+            "mod = importlib.import_module('x100_copy')",
+            "helper = sys.modules.get('scripts._maintenance_safety')",
+            "print('HELPER_FILE', getattr(helper, '__file__', ''))",
+            "paths = DatabasePathSet(env=VdEnv.TEST, duckdb_path=run_root / 'valuedashboard.duckdb', sqlite_path=run_root / 'valuedashboard.sqlite', run_root=run_root).validate()",
+            "bdir = run_root / 'backup'; bdir.mkdir()",
+            "conn = duckdb.connect()",
+            "conn.execute('CREATE TABLE price_daily_raw(stock_code VARCHAR, trade_date DATE, volume DOUBLE, turnover DOUBLE, close DOUBLE)')",
+            "conn.executemany('INSERT INTO price_daily_raw VALUES (?, CAST(? AS DATE), ?, ?, ?)', [('688001', '2026-07-31', 1000.0, 1000000.0, 10.0), ('600519', '2026-07-31', 5000.0, 5000000.0, 10.0)])",
+            "backup = bdir / 'price_daily_raw.parquet'",
+            "lit = \"'\" + str(backup).replace(\"'\", \"''\") + \"'\"",
+            "conn.execute(f\"COPY (SELECT * FROM price_daily_raw WHERE stock_code = '688001') TO {lit} (FORMAT PARQUET)\")",
+            "plan = SimpleNamespace(items=[SimpleNamespace(stock_code='600519', boundary='2026-07-31')])",
+            "conn.execute('BEGIN TRANSACTION')",
+            "before = dict(conn.execute('SELECT stock_code, volume FROM price_daily_raw').fetchall())",
+            "try:",
+            "    total = mod._apply_table(conn, 'price_daily_raw', plan, 2.0, backup_dir=bdir, paths=paths)",
+            "    outcome = f'RETURNED total={total}'",
+            "except Exception as exc:",
+            "    outcome = f'RAISED {type(exc).__name__}'",
+            "after = dict(conn.execute('SELECT stock_code, volume FROM price_daily_raw').fetchall())",
+            "print('OUTCOME', outcome)",
+            "print('CHANGED', bool(before['600519'] != after['600519']))",
+            "conn.execute('ROLLBACK')",
+            "conn.close()",
+        ]),
+        encoding="utf-8",
+    )
+    return harness
+
+
+@pytest.mark.parametrize("layout", ["shadow", "decoy", "decoy_hidden_exec"])
+def test_task272_shadow_decoy_and_hidden_exec_runtime_bypasses_reproduced(
+    tmp_path: Path, layout: str,
+) -> None:
+    if layout == "shadow":
+        root = _task272_write_shadow_layout(
+            tmp_path / "shadow_repo" / "scripts",
+            _task272_override_source(hidden_exec=False),
+        )
+    else:
+        root = _task272_write_decoy_layout(
+            tmp_path / layout,
+            _task272_override_source(hidden_exec=(layout == "decoy_hidden_exec")),
+        )
+    scan = _task266_red(scan_script(root / "x100_copy.py", root=root))
+    assert scan and any(f.table == "<helper-integrity>" for f in scan), [
+        f.describe() for f in scan
+    ]
+    run_root = tmp_path / f"run_{layout}"
+    run_root.mkdir()
+    harness = _task272_runtime_harness(tmp_path)
+    completed = subprocess.run(
+        [sys.executable, str(harness), str(root), str(PROJECT_ROOT), str(run_root)],
+        capture_output=True, text=True, timeout=120, check=False, cwd=str(PROJECT_ROOT),
+        encoding="utf-8", errors="replace",
+    )
+    assert completed.returncode == 0, completed.stderr[-2000:]
+    assert 'CHANGED True' in completed.stdout, (layout, completed.stdout[-2000:], completed.stderr[-2000:])
+
+
+@pytest.mark.parametrize("name, source", sorted(_TASK272_DYNAMIC_SLOT_CASES.items()))
+def test_task272_dynamic_structural_slots_fail_closed(
+    tmp_path: Path, name: str, source: str,
+) -> None:
+    case = tmp_path / name
+    case.mkdir()
+    target = case / "probe.py"
+    target.write_text(source, encoding="utf-8")
+    findings = scan_script(target, root=case)
+    red = _task266_red(findings)
+    assert red, (name, [f.describe() for f in findings])
+
+
+@pytest.mark.parametrize("name, source", sorted(_TASK272_CTE_DYNAMIC_UPDATE_CASES.items()))
+def test_task272_cte_dynamic_update_fail_closed(
+    tmp_path: Path, name: str, source: str,
+) -> None:
+    case = tmp_path / name
+    case.mkdir()
+    target = case / "probe.py"
+    target.write_text(source, encoding="utf-8")
+    red = _task266_red(scan_script(target, root=case))
+    assert red, (name, [f.describe() for f in red])
+    assert any(f.table == "<dynamic>" for f in red), (name, [f.describe() for f in red])
+
+
+def test_task272_cte_dynamic_update_runtime_write_reproduced(tmp_path: Path) -> None:
+    db = tmp_path / "c7_update.db"
+    conn = sqlite3.connect(db)
+    conn.execute("CREATE TABLE manual_overrides(id INTEGER, status TEXT)")
+    conn.execute("INSERT INTO manual_overrides VALUES (1, 'active')")
+    conn.commit()
+    conn.close()
+    case = tmp_path / "c7_update_runtime"
+    case.mkdir()
+    target = case / "probe.py"
+    target.write_text(
+        "import sqlite3, sys\n"
+        "conn = sqlite3.connect(sys.argv[2])\n"
+        "op = sys.argv[1]\n"
+        "conn.execute('WITH x AS (SELECT 1) ' + op + ' manual_overrides SET status = ? WHERE id = ?', ['published', 1])\n"
+        "conn.commit()\n",
+        encoding="utf-8",
+    )
+    red = _task266_red(scan_script(target, root=case))
+    assert red and any(f.table == "<dynamic>" for f in red), [f.describe() for f in red]
+    completed = subprocess.run(
+        [sys.executable, str(target), "UPDATE", str(db)],
+        capture_output=True, text=True, timeout=30, check=False,
+    )
+    assert completed.returncode == 0, completed.stderr
+    conn = sqlite3.connect(db)
+    status = conn.execute("SELECT status FROM manual_overrides WHERE id = 1").fetchone()[0]
+    conn.close()
+    assert status == "published"
+
+
+def test_task272_dynamic_projection_table_and_cte_prefix_duckdb_runtime(tmp_path: Path) -> None:
+    cases = {
+        "projection": (
+            "import duckdb, sys\n"
+            "conn = duckdb.connect()\n"
+            "conn.execute('CREATE TABLE manual_overrides(id INTEGER, status VARCHAR)')\n"
+            "conn.execute(\"INSERT INTO manual_overrides VALUES (1, 'active')\")\n"
+            "proj = sys.argv[1]\n"
+            "conn.execute(f'SELECT {proj} FROM manual_overrides')\n"
+            "print(conn.execute('SELECT COUNT(*) FROM manual_overrides').fetchone()[0])\n"
+        ),
+        "table": (
+            "import duckdb, sys\n"
+            "conn = duckdb.connect()\n"
+            "conn.execute('CREATE TABLE manual_overrides(id INTEGER, status VARCHAR)')\n"
+            "conn.execute(\"INSERT INTO manual_overrides VALUES (1, 'active')\")\n"
+            "tbl = sys.argv[1]\n"
+            "conn.execute(f'SELECT * FROM {tbl}')\n"
+            "print(conn.execute('SELECT COUNT(*) FROM manual_overrides').fetchone()[0])\n"
+        ),
+        "cte_prefix": (
+            "import duckdb, sys\n"
+            "conn = duckdb.connect()\n"
+            "conn.execute('CREATE TABLE manual_overrides(id INTEGER, status VARCHAR)')\n"
+            "cte = sys.argv[1]\n"
+            "conn.execute(f'WITH {cte} SELECT 1')\n"
+            "print(conn.execute('SELECT COUNT(*) FROM manual_overrides').fetchone()[0])\n"
+        ),
+    }
+    payloads = {
+        "projection": "1 FROM manual_overrides; DELETE FROM manual_overrides; SELECT 1",
+        "table": "manual_overrides; DELETE FROM manual_overrides; SELECT 1 FROM manual_overrides",
+        "cte_prefix": "x AS (SELECT 1) INSERT INTO manual_overrides (id, status) VALUES (9, 'injected'); WITH y AS (SELECT 1)",
+    }
+    for label, source in cases.items():
+        case = tmp_path / label
+        case.mkdir()
+        target = case / "probe.py"
+        target.write_text(source, encoding="utf-8")
+        red = _task266_red(scan_script(target, root=case))
+        assert red and any(f.table == "<dynamic>" for f in red), (label, [f.describe() for f in red])
+        completed = subprocess.run(
+            [sys.executable, str(target), payloads[label]],
+            capture_output=True, text=True, timeout=30, check=False,
+        )
+        assert completed.returncode == 0, (label, completed.stderr)
+        print(label, completed.stdout.strip())
+        if label == "cte_prefix":
+            assert completed.stdout.strip() == "1", completed.stdout
+        else:
+            assert completed.stdout.strip() == "0", completed.stdout

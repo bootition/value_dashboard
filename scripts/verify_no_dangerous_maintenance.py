@@ -91,6 +91,7 @@ _CSMAR_CALLER_SCRIPTS = (
 )
 _CSMAR_RUNTIME_RELATIVE = Path("app/core/storage/csmar_atomic.py")
 _DERIVED_PREFIX = "__derived_identifier__"
+_DYNAMIC_FRAGMENT_SENTINEL = "__DYNAMIC_FRAGMENT_SLOT__"
 _UNKNOWN = object()
 _DangerousOp = tuple[str, str, bool, str]
 #: Deterministic work budget for the bounded legacy provenance resolver.
@@ -574,8 +575,115 @@ def _select_dynamic_tail_unsafe(tokens: list[_SqlToken]) -> bool:
                 )
             ):
                 return True
+            # CTE + dynamic operation + table name + SET (task-32 round-3:
+            # WITH x AS (SELECT 1) <op> manual_overrides SET ...).  The dynamic
+            # token follows the CTE ")" and is followed by the target and SET.
+            if (
+                following.kind in {"word", "name"}
+                and not (previous.kind == "symbol" and previous.value in _DYNAMIC_SELECT_SAFE_PREV_SYMBOLS)
+                and not (previous.kind == "word" and previous.value in _DYNAMIC_SELECT_SAFE_PREV_WORDS)
+            ):
+                window = tokens[index + 1:index + 8]
+                if any(item.kind == "word" and item.value == "set" for item in window):
+                    return True
     return False
 
+
+def _dynamic_cte_prefix_unsafe(marked_sql: str) -> bool:
+    """task-272: dynamic CTE prefix is fail-closed at any call depth."""
+    sentinel = _DYNAMIC_FRAGMENT_SENTINEL.lower()
+    tokens = _sqlite_tokens(marked_sql)
+    if not tokens:
+        return False
+    depth = 0
+    depths: list[int] = []
+    for token in tokens:
+        if token.kind == "symbol" and token.value == ")":
+            depth = max(0, depth - 1)
+        depths.append(depth)
+        if token.kind == "symbol" and token.value == "(":
+            depth += 1
+    words = [(i, tok.value) for i, tok in enumerate(tokens) if depths[i] == 0 and tok.kind == "word"]
+    if not words or words[0][1] != "with":
+        return False
+    main_index = next((i for i, value in words if value in {"select", "insert", "replace", "update", "delete"}), None)
+    if main_index is None:
+        return True
+    return any(
+        depths[i] == 0 and tok.kind == "word" and tok.value == sentinel and i < main_index
+        for i, tok in enumerate(tokens)
+    )
+
+def _dynamic_structural_operation(marked_sql: str) -> tuple[str, str] | None:
+    """task-272: fail closed on unresolved dynamic SQL *structure*.
+
+    ``marked_sql`` keeps literal ``?`` bindings as '?' and unresolved f-string /
+    concatenation / unknown-name fragments as a sentinel.  A dynamic operation,
+    CTE prefix, projection, or target-table slot is never treated as a read-only
+    value slot.  Returns (table, operation) when a structural slot is dynamic.
+    """
+    sentinel = _DYNAMIC_FRAGMENT_SENTINEL.lower()
+    tokens = _sqlite_tokens(marked_sql)
+    if not tokens:
+        return None
+    depth = 0
+    depths: list[int] = []
+    for token in tokens:
+        if token.kind == "symbol" and token.value == ")":
+            depth = max(0, depth - 1)
+        depths.append(depth)
+        if token.kind == "symbol" and token.value == "(":
+            depth += 1
+    def is_sentinel(index: int) -> bool:
+        token = tokens[index]
+        return depths[index] == 0 and token.kind == "word" and token.value == sentinel
+    sentinel_indices = [index for index in range(len(tokens)) if is_sentinel(index)]
+    if not sentinel_indices:
+        return None
+    def depth_zero_words() -> list[tuple[int, str]]:
+        return [
+            (index, token.value) for index, token in enumerate(tokens)
+            if depths[index] == 0 and token.kind == "word"
+        ]
+    words = depth_zero_words()
+    first_word = words[0][1] if words else ""
+    main_verbs = {"select", "insert", "replace", "update", "delete"}
+    if first_word == "with":
+        main_index = next((index for index, value in words if value in main_verbs), None)
+        if main_index is None or any(index < main_index for index in sentinel_indices):
+            # A dynamic CTE prefix (WITH {cte} SELECT 1) or dynamic CTE operator.
+            return ("<dynamic>", "execute")
+    select_index = next((index for index, value in words if value == "select"), None)
+    if select_index is not None:
+        boundary = next(
+            (
+                index for index, value in words
+                if index > select_index and value in {
+                    "from", "where", "group", "order", "limit", "having", "union",
+                    "intersect", "except", "returning",
+                }
+            ),
+            len(tokens),
+        )
+        if any(select_index < index < boundary for index in sentinel_indices):
+            return ("<dynamic>", "execute")
+    table_words = {"from", "join", "into", "update", "delete", "table", "using"}
+    clause_end = {"where", "group", "order", "limit", "having", "union", "set", "values", "on", "returning"}
+    index = 0
+    while index < len(words):
+        if words[index][1] in table_words:
+            end = index + 1
+            while end < len(words) and words[end][1] not in clause_end:
+                end += 1
+            start_pos = words[index][0]
+            end_pos = words[end][0] if end < len(words) else len(tokens)
+            if any(start_pos < item < end_pos for item in sentinel_indices):
+                return ("<dynamic>", "execute")
+            index = end
+            continue
+        index += 1
+    # Any remaining depth-0 dynamic token is an unresolved structural operator.
+    return ("<dynamic>", "execute")
 
 def _partial_dynamic_statement(tokens: list[_SqlToken]) -> bool:
     """task-270 C7: partially dynamic DML aimed at a covered table fails closed."""
@@ -1761,37 +1869,101 @@ def _helper_content_digest(data: bytes) -> str:
     return hashlib.sha256(normalized).hexdigest().upper()
 
 
-def _helper_like_tree(tree: ast.Module) -> bool:
+def _helper_like_tree(tree: ast.Module, path: Path | None = None) -> bool:
     names = {
         node.name for node in tree.body
         if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef))
     }
-    return len(names & _HELPER_MARKER_FUNCTIONS) >= 2
+    return bool(names & _HELPER_MARKER_FUNCTIONS) or (
+        path is not None
+        and (
+            path.name == "_maintenance_safety.py"
+            or (path.name == "__init__.py" and path.parent.name == "_maintenance_safety")
+        )
+    )
+
+
+# Every file name that Python could import as ``_maintenance_safety`` or
+# ``scripts._maintenance_safety`` from the scanned root/import ancestry.
+_HELPER_RELATIVE_CANDIDATES = (
+    ("_maintenance_safety.py",),
+    ("_maintenance_safety", "__init__.py"),
+    ("scripts", "_maintenance_safety.py"),
+    ("scripts", "_maintenance_safety", "__init__.py"),
+    ("scripts", "scripts", "_maintenance_safety.py"),
+    ("scripts", "scripts", "_maintenance_safety", "__init__.py"),
+)
+# A nested ``scripts/scripts`` package makes ``scripts`` resolve to that package
+# instead of the reviewed namespace helper siblings (round-4 shadow package).
+_HELPER_SHADOW_PACKAGE_MARKERS = (
+    ("scripts", "scripts", "__init__.py"),
+)
 
 
 def _helper_identity_status(path: Path, root: Path, tree: ast.Module) -> tuple[bool, str]:
-    """Return (trusted, note) for the coverage helper code this scan relies on."""
-    candidates = (
-        [path] if _helper_like_tree(tree) else [
-            root / "_maintenance_safety.py",
-            root / "scripts" / "_maintenance_safety.py",
-            PROJECT_ROOT / "scripts" / "_maintenance_safety.py",
-        ]
-    )
-    for candidate in candidates:
-        if not candidate.is_file():
-            continue
-        digest = _helper_content_digest(candidate.read_bytes())
-        if digest == _TRUSTED_HELPER_SHA256:
-            return True, f"reviewed helper identity sha256={digest[:16]}…"
+    """Return (trusted, note) for the complete runtime-importable helper set.
+
+    Round-4 hardening: pin *every* candidate file Python could import as
+    ``_maintenance_safety`` from this scan's import ancestry (root, scripts, the
+    shadow scripts/scripts path, package __init__, and the owning project), not
+    just the first candidate.  Multiple candidates, a shadow package, or any
+    byte/structure deviation fail closed with a <helper-integrity> violation.
+    """
+    helper_like = _helper_like_tree(tree, path)
+    local_project = root.parent if root.name == "scripts" else root
+    bases: list[Path] = []
+    for base in ([path.parent] if helper_like else []) + [root, local_project]:
+        if all(base.resolve() != known.resolve() for known in bases):
+            bases.append(base)
+    found: dict[Path, Path] = {}
+    for base in bases:
+        for parts in _HELPER_RELATIVE_CANDIDATES:
+            candidate = base.joinpath(*parts)
+            if candidate.is_file():
+                found.setdefault(candidate.resolve(), candidate)
+    if helper_like and path.is_file():
+        found.setdefault(path.resolve(), path)
+    ambiguity: list[str] = []
+    for base in bases:
+        for parts in _HELPER_SHADOW_PACKAGE_MARKERS:
+            candidate = base.joinpath(*parts)
+            if candidate.is_file():
+                ambiguity.append(str(candidate))
+    if not found and not helper_like:
+        # Standalone fixture roots with no helper: keep the reviewed project helper
+        # as the single fallback, but validate its full candidate set too.
+        for parts in _HELPER_RELATIVE_CANDIDATES:
+            candidate = PROJECT_ROOT.joinpath(*parts)
+            if candidate.is_file():
+                found.setdefault(candidate.resolve(), candidate)
+        for parts in _HELPER_SHADOW_PACKAGE_MARKERS:
+            candidate = PROJECT_ROOT.joinpath(*parts)
+            if candidate.is_file():
+                ambiguity.append(str(candidate))
+    if ambiguity:
         return False, (
-            "helper integrity mismatch: canonical _maintenance_safety.py must match the "
-            f"reviewed sha256 {_TRUSTED_HELPER_SHA256}; actual {digest} at "
-            f"{candidate}; coverage guard/backup/lock proofs fail closed"
+            "helper import ambiguity: shadow package layout at "
+            f"{', '.join(sorted(ambiguity))}; coverage guard/backup/lock proofs fail closed"
         )
+    if len(found) > 1:
+        return False, (
+            f"helper import ambiguity: {len(found)} runtime-importable helper candidates "
+            f"{', '.join(str(item) for item in sorted(found.values()))}; "
+            "multiple candidates fail closed"
+        )
+    if not found:
+        return False, (
+            "helper integrity unavailable: canonical _maintenance_safety.py not found at "
+            f"{root} or project scripts/; coverage guard/backup/lock proofs fail closed"
+        )
+    candidate = next(iter(found.values()))
+    digest = _helper_content_digest(candidate.read_bytes())
+    if digest == _TRUSTED_HELPER_SHA256:
+        return True, f"reviewed helper identity sha256={digest[:16]}… candidates={len(found)}"
     return False, (
-        "helper integrity unavailable: canonical _maintenance_safety.py not found at "
-        f"{root} or project scripts/; coverage guard/backup/lock proofs fail closed"
+        "helper integrity mismatch: canonical _maintenance_safety.py must match the "
+        f"reviewed sha256 {_TRUSTED_HELPER_SHA256}; actual {digest} at "
+        f"{candidate}; coverage guard/backup/lock proofs fail closed"
     )
 
 
@@ -6312,6 +6484,7 @@ class _DeleteCallVisitor(ast.NodeVisitor):
         self.entrypoint: ast.FunctionDef | None = None
         self._bounds: list[dict[str, frozenset[str]]] = [{}]
         self.sql_identifier_proofs: dict[int, dict[str, str]] = {}
+        self.dynamic_sql_values: dict[int, list[str]] = {}
         self._current_sql_call: int | None = None
         self.archive_sources: set[int] = set()
         self._manifest_vars: list[set[str]] = [set()]
@@ -6373,6 +6546,11 @@ class _DeleteCallVisitor(ast.NodeVisitor):
         value is unknown stays '?' and any unknown element fails closed.
         """
         iterator = node.iter
+        if (
+            isinstance(iterator, (ast.List, ast.Tuple, ast.Set))
+            and isinstance(node.target, ast.Name)
+        ):
+            return {node.target.id: list(iterator.elts)}
         if (
             isinstance(iterator, ast.Call) and isinstance(iterator.func, ast.Attribute)
             and isinstance(iterator.func.value, ast.Dict)
@@ -6557,6 +6735,72 @@ class _DeleteCallVisitor(ast.NodeVisitor):
                 return [rendered]
         return ["?"]
 
+    def _sql_values_marked(self, node: ast.expr, seen: frozenset[str] = frozenset()) -> list[str]:
+        """Rendered SQL with unresolved dynamic interpolation distinct from a literal `?`."""
+        if isinstance(node, ast.Constant):
+            return [node.value] if isinstance(node.value, str) else ["?"]
+        if isinstance(node, ast.JoinedStr):
+            parts: list[list[str]] = []
+            for value in node.values:
+                if isinstance(value, ast.Constant) and isinstance(value.value, str):
+                    parts.append([value.value])
+                elif isinstance(value, ast.FormattedValue):
+                    rendered = self._quoted_identifier_value(value.value)
+                    if rendered:
+                        parts.append([rendered])
+                    else:
+                        marked = self._sql_values_marked(value.value, seen)
+                        parts.append(marked if marked != ["?"] else ["?"])
+                else:
+                    parts.append([_DYNAMIC_FRAGMENT_SENTINEL])
+            return self._join_sql_parts(parts)
+        if isinstance(node, ast.BinOp) and isinstance(node.op, ast.Add):
+            return self._join_sql_parts([
+                self._sql_values_marked(node.left, seen),
+                self._sql_values_marked(node.right, seen),
+            ])
+        if isinstance(node, ast.Name):
+            if node.id in seen:
+                return [_DYNAMIC_FRAGMENT_SENTINEL]
+            for scope in reversed(self._bounds):
+                if node.id in scope:
+                    return sorted(scope[node.id])
+            for scope in reversed(self._sql_scopes):
+                assignments = scope.get(node.id)
+                if assignments is None:
+                    continue
+                nested_seen = seen | {node.id}
+                return [value for assignment in assignments for value in self._sql_values_marked(assignment, nested_seen)]
+            if isinstance(self.consts.get(node.id), str):
+                return [self.consts[node.id]]
+            provenance = getattr(self, "literal_provenance", None)
+            if provenance is not None:
+                values = provenance.sql_values(node, self._function_stack[-1] if self._function_stack else None)
+                if values is not None:
+                    return values
+            return [_DYNAMIC_FRAGMENT_SENTINEL]
+        if (
+            isinstance(node, ast.Call) and isinstance(node.func, ast.Attribute)
+            and node.func.attr == "strip" and not node.args and not node.keywords
+        ):
+            return self._sql_values_marked(node.func.value, seen)
+        provenance = getattr(self, "literal_provenance", None)
+        if provenance is not None:
+            values = provenance.sql_values(node, self._function_stack[-1] if self._function_stack else None)
+            if values is not None:
+                return values
+        resolved = _const_value(node, self.consts)
+        if isinstance(resolved, str):
+            return [resolved]
+        if (
+            isinstance(node, ast.Call) and isinstance(node.func, ast.Name)
+            and self.tree is not None
+        ):
+            rendered = _symbolic_call_sql(self.tree, node, self.consts)
+            if rendered is not None:
+                return [rendered]
+        return [_DYNAMIC_FRAGMENT_SENTINEL]
+
     def _record_assignment(self, name: str, value: ast.expr) -> None:
         for scope in self._bounds:
             scope.pop(name, None)
@@ -6658,6 +6902,8 @@ class _DeleteCallVisitor(ast.NodeVisitor):
             and argument.id in getattr(self, "readonly_sql_parameters", {}).get(id(function), set())
         )
         sql_values = self._sql_values(argument) if argument is not None else []
+        if argument is not None and sql_values:
+            self.dynamic_sql_values[id(node)] = self._sql_values_marked(argument)
         readonly_kind = ""
         sqlite_readonly_receiver = False
         if supported and function is not None and self.readonly_connections is not None:
@@ -13664,8 +13910,25 @@ def scan_script(path: Path, *, root: Path) -> list[DeleteFinding]:
             # dropping an unknown statement.
             direct.append((call, function, "?", False, "delete", "<dynamic>", "", readonly_kind))
             continue
-        for sql in sql_values:
-            for table, schema, has_where, operation in _dangerous_operations(sql):
+        marked_values = visitor.dynamic_sql_values.get(id(call), sql_values)
+        for sql_index, sql in enumerate(sql_values):
+            operations = _dangerous_operations(sql)
+            if not operations and (
+                function is None or getattr(function, "name", "") == "<entrypoint>"
+            ):
+                marked = marked_values[sql_index] if sql_index < len(marked_values) else sql
+                dynamic_structure = _dynamic_structural_operation(marked)
+                if dynamic_structure is not None:
+                    operations = [
+                        (dynamic_structure[0], "", False, dynamic_structure[1])
+                    ]
+            if not operations and function is not None and (
+                getattr(function, "name", "") != "<entrypoint>"
+            ):
+                marked = marked_values[sql_index] if sql_index < len(marked_values) else sql
+                if _dynamic_cte_prefix_unsafe(marked):
+                    operations = [("<dynamic>", "", False, "execute")]
+            for table, schema, has_where, operation in operations:
                 effective_readonly = readonly_kind
                 if effective_readonly.startswith("sqlite") and not (
                     schema in {"", "main"} and table != "<dynamic>"
