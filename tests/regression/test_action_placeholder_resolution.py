@@ -123,9 +123,10 @@ def test_multi_candidate_stays_quarantined():
     assert ph["resolution_candidate_count"] == 2 and ph["resolution_amount_match_count"] == 2
     assert len(res["pairs"]) == 0
     assert res["summary"]["placeholder_resolution"]["unresolved_reasons"]["unresolved_multi_candidate"] == 1
-    # 两个 alpha_only 目标均未被合并（无 resolved_placeholder）；它们各自按 Alpha 真实 date+announce 独立升级 complete
+    # 严格默认：两个 alpha_only 目标均未被合并、也不升级，保持 provisional；无 resolved flag
     assert int(df["flags"].astype(str).str.contains(FLAG_RESOLVED_PLACEHOLDER).sum()) == 0
-    assert set(df.loc[df["status"] == "complete", "flags"]) == {FLAG_RESOLVED_ALPHA_ONLY}
+    assert int((df["status"] == "complete").sum()) == 0
+    assert set(df.loc[df["status"] == "provisional", "flags"]) == {"alpha_only;alpha_cash_added"}
 
 
 def test_amount_mismatch_stays_quarantined():
@@ -138,9 +139,11 @@ def test_amount_mismatch_stays_quarantined():
     assert ph["resolution_candidate_count"] == 1 and ph["resolution_amount_match_count"] == 0
     assert ph["resolution_best_amount_diff"] == pytest.approx(0.006)
     assert str(ph["event_date"]) == "2016-12-31"  # 不猜日期
-    # alpha_only 目标未被 placeholder 合并（无 resolved_placeholder flag）；按自身 Alpha date+announce 独立升级
+    # 严格默认：alpha_only 目标未被 placeholder 合并、也不升级，保持 provisional
     tgt = df[df["stock_code"] == "600068"].iloc[-1]
-    assert tgt["status"] == "complete" and FLAG_RESOLVED_PLACEHOLDER not in str(tgt["flags"])
+    assert tgt["status"] == "provisional" and FLAG_RESOLVED_PLACEHOLDER not in str(tgt["flags"])
+    assert tgt["flags"] == "alpha_only;alpha_cash_added"
+    assert int((df["status"] == "complete").sum()) == 0
     assert int(df["flags"].astype(str).str.contains(FLAG_RESOLVED_PLACEHOLDER).sum()) == 0
 
 
@@ -175,9 +178,9 @@ def test_shared_candidate_two_placeholders_ambiguous():
     q = df[df["status"] == "quarantined"]
     assert len(res["pairs"]) == 0 and len(q) == 2
     assert set(q["resolution_status"]) == {"unresolved_shared_candidate_ambiguous"}
-    # 目标 alpha_only 未被 placeholder 合并；无 resolved_placeholder；按自身证据独立升级 complete
+    # 严格默认：目标 alpha_only 未被合并、也不升级，保持 provisional
     assert int(df["flags"].astype(str).str.contains(FLAG_RESOLVED_PLACEHOLDER).sum()) == 0
-    assert df[df["status"] == "complete"].iloc[0]["flags"] == FLAG_RESOLVED_ALPHA_ONLY
+    assert df[df["status"] == "provisional"].iloc[0]["flags"] == "alpha_only;alpha_cash_added"
 
 
 # ── 3. 跨年 / 2015 前 ──────────────────────────────────────────────
@@ -193,12 +196,16 @@ def test_cross_year_and_pre2015_policy():
     assert len(q) == 2 and set(q["resolution_status"]) == {"unresolved_pre_2015_no_alpha_dividend"}
     assert len(res["pairs"]) == 0
     assert res["summary"]["placeholder_resolution"]["potential_2014_pairs_if_enabled"] == 1
-    # alpha_only 2015-06-26 未被 placeholder 合并；按自身 Alpha date+announce 独立升级 complete
-    assert res["resolved"][res["resolved"]["status"] == "complete"].iloc[0]["flags"] == FLAG_RESOLVED_ALPHA_ONLY
+    # 严格默认：alpha_only 2015-06-26 未被合并、也不升级，保持 provisional
+    ao = res["resolved"][res["resolved"]["status"] == "provisional"].iloc[0]
+    assert ao["flags"] == "alpha_only;alpha_cash_added" and int((res["resolved"]["status"] == "complete").sum()) == 0
     # 显式启用 2014：2014-12-31 → 2015-06-26 唯一精确匹配；2013 仍留 quarantine
     res2 = resolve_ledger(ov, al, min_placeholder_year=2014)
     assert len(res2["pairs"]) == 1 and str(res2["pairs"].iloc[0]["placeholder_event_date"]) == "2014-12-31"
     assert str(res2["pairs"].iloc[0]["match_date"]) == "2015-06-26"
+    # 2014 placeholder 在 2015 有唯一 Alpha 匹配 → 两源互证 complete（不受 2015 事件闸门影响：真实除权日 2015）
+    tgt = res2["resolved"][res2["resolved"]["stock_code"] == "600068"].iloc[-1]
+    assert tgt["status"] == "complete" and tgt["flags"] == FLAG_RESOLVED_PLACEHOLDER
     assert str(res2["resolved"][res2["resolved"]["status"] == "quarantined"].iloc[0]["event_date"]) == "2013-12-31"
     assert res2["summary"]["placeholder_resolution"]["resolved_pairs"] == 1
 
@@ -235,8 +242,10 @@ def test_alpha_only_cash_upgrade_evidence_and_guards():
         _ao("002772", "2017-02-20", 0.10, ann="2017-03-23", ann_id="A2"),  # announce > ex → 不升级
         _ao("000024", "2015-05-22", 0.32, bonus=0.0, transfer=0.1, ann="2015-05-15", ann_id="A3"),  # 含拆股 → 不升级
         _ao("300001", "2016-06-30", 0.20, bonus=0.2, transfer=0.0, ann="2016-06-23", ann_id="A4"),  # 含送股 → 不升级
+        _ao("600705", "2014-12-26", 0.20, ann="2014-12-19", ann_id="A5"),  # 2014 → 2015 闸门拦截
     ])
-    res = resolve_ledger(ov, _alpha_rows([]))
+    # 宽松研究模式（显式允许单源升级）：只有 2015 的 000023 升级；2014 600705 仍被 2015 闸门拦住
+    res = resolve_ledger(ov, _alpha_rows([]), upgrade_alpha_only_cash=True)
     df = res["resolved"]
     complete = df[df["status"] == "complete"]
     assert len(complete) == 1 and complete.iloc[0]["stock_code"] == "000023"
@@ -244,40 +253,61 @@ def test_alpha_only_cash_upgrade_evidence_and_guards():
     assert complete.iloc[0]["resolution_rule"] == "alpha_dividend_real_date_and_announcement"
     assert complete.iloc[0]["resolution_status"] == "resolved_alpha_only_cash_from_alpha_dividend"
     prov = df[df["status"] == "provisional"]
-    assert len(prov) == 3
+    assert len(prov) == 4
     assert prov[prov["stock_code"] == "002772"].iloc[0]["resolution_status"] == "unresolved_alpha_only_cash_announcement_evidence_invalid"
+    assert prov[prov["stock_code"] == "600705"].iloc[0]["resolution_status"] == "unresolved_alpha_only_cash_before_2015_gate"
     assert set(prov[prov["stock_code"].isin(["000024", "300001"])]["resolution_status"]) == {"unresolved_alpha_only_share_unverified"}
     ev = res["alpha_only_evaluation"]
-    assert len(ev) == 4
+    assert len(ev) == 5
     assert int((ev["resolution_status"] == "unresolved_alpha_only_cash_announcement_evidence_invalid").sum()) == 1
     s = res["summary"]["alpha_only_resolution"]
     assert s["standalone_cash_upgraded_complete"] == 1
-    assert s["standalone_cash_unresolved_provisional"] == 1
+    assert s["standalone_cash_unresolved_provisional"] == 2  # 002772 晚公告 + 600705 2015闸门（000023 已升级）
+    assert s["standalone_cash_before_2015_gate"] == 1
+    assert s["pre_2015_cash_only_alpha_only_rows"] == 1
     assert s["with_share_provisional"] == 2
     assert s["late_announcement_events"][0]["stock_code"] == "002772"
-    # 关闭升级：000023 保持 provisional
-    res2 = resolve_ledger(ov, _alpha_rows([]), upgrade_alpha_only_cash=False)
-    assert int((res2["resolved"]["status"] == "complete").sum()) == 0
+    # 严格默认（不传 upgrade）：全部不升级；000023/002772/600705 都留 provisional、无 resolved_alpha_only flag
+    res2 = resolve_ledger(ov, _alpha_rows([]))
+    assert res2["summary"]["parameters"]["policy"] == "strict_two_source_only"
     assert res2["summary"]["alpha_only_resolution"]["standalone_cash_upgraded_complete"] == 0
+    assert int((res2["resolved"]["status"] == "complete").sum()) == 0
+    assert res2["summary"]["alpha_only_resolution"]["standalone_cash_unresolved_provisional"] == 3
+    assert res2["resolved"]["flags"].astype(str).str.contains(FLAG_RESOLVED_ALPHA_ONLY).sum() == 0
 
 
 # ── 6. 真实 staging 契约（若产物存在）────────────────────────────
 def test_resolved_staging_contract_if_present():
-    path = Path(DEFAULT_OUT) / "actions_ledger_resolved.parquet"
+    path = Path(DEFAULT_OUT) / "actions_ledger_resolved_strict.parquet"
     if not path.exists():
-        pytest.skip("resolved staging not built yet")
+        pytest.skip("strict resolved staging not built yet")
     df = pd.read_parquet(path)
     assert len(df) == 65178
-    assert df["status"].value_counts().to_dict() == {"complete": 59905, "quarantined": 3544, "provisional": 1707, "unresolved": 22}
+    assert df["status"].value_counts().to_dict() == {"complete": 59663, "quarantined": 3544, "provisional": 1949, "unresolved": 22}
     ph = df[df["flags"].fillna("").str.contains(FLAG_PLACEHOLDER)]
     assert len(ph) == 3544 and int((ph["status"] == "quarantined").sum()) == 3544
     assert int(df["flags"].fillna("").str.contains(FLAG_RESOLVED_PLACEHOLDER).sum()) == 541
-    assert int(df["flags"].fillna("").str.contains(FLAG_RESOLVED_ALPHA_ONLY).sum()) == 242
-    # 600068：2014 placeholder 留 quarantine；2016-06-30/2017-06-26 由 2015/2016 placeholder 合并 complete；2015-06-26 alpha_only 现金独立升级
+    # 严格：无 resolved_alpha_only 单源升级；resolved flag 不含 alpha_only 子串；alpha_only 仅原 token 428（naive substring 同为 428，无陷阱）
+    assert int(df["flags"].fillna("").str.contains(FLAG_RESOLVED_ALPHA_ONLY).sum()) == 0
+    flags = df["flags"].fillna("").astype(str)
+    assert int(flags.apply(lambda s: any(t.startswith("resolved_") and "alpha_only" in t for t in s.split(";"))).sum()) == 0
+    assert int(flags.str.contains("alpha_only").sum()) == 428
+    assert sum(s.split(";").count("alpha_only") for s in flags) == 428
+    # 600068：2014 placeholder 留 quarantine；2016-06-30/2017-06-26 仍合并 complete；2015-06-26 alpha_only 现金留 provisional（strict 不升级）
     s = df[df["stock_code"] == "600068"]
     by_date = {str(r["event_date"]): r for _, r in s.iterrows()}
     assert str(by_date["2016-06-30"]["status"]) == "complete" and by_date["2016-06-30"]["flags"] == FLAG_RESOLVED_PLACEHOLDER
     assert str(by_date["2017-06-26"]["status"]) == "complete" and by_date["2017-06-26"]["cash_per_share"] == pytest.approx(0.206)
-    assert str(by_date["2015-06-26"]["status"]) == "complete" and by_date["2015-06-26"]["flags"] == FLAG_RESOLVED_ALPHA_ONLY
+    assert str(by_date["2015-06-26"]["status"]) == "provisional" and by_date["2015-06-26"]["flags"] == "alpha_only;alpha_cash_added"
     assert str(by_date["2014-12-31"]["status"]) == "quarantined" and by_date["2014-12-31"]["flags"] == FLAG_PLACEHOLDER
     assert "2015-12-31" not in by_date and "2016-12-31" not in by_date  # 已合并移除
+    # 600705 2014-12-26：2015 闸门 → provisional；不升级
+    r705 = df[(df["stock_code"] == "600705") & (df["event_date"].astype(str) == "2014-12-26")]
+    assert len(r705) == 1
+    assert str(r705.iloc[0]["status"]) == "provisional" and r705.iloc[0]["flags"] == "alpha_only;alpha_cash_added"
+    assert r705.iloc[0]["resolution_status"] == "unresolved_alpha_only_cash_before_2015_gate"
+    # 严格：alpha_only 现金-only 未合并 244 行全部 provisional（含 600705 2014 + 2 晚公告）
+    aonly = df[df["flags"].fillna("").str.contains("alpha_only")]
+    cash_only = aonly[(aonly["bonus_per_share"] + aonly["transfer_per_share"]) == 0]
+    assert len(cash_only) == 244 and int((cash_only["status"] == "provisional").sum()) == 244
+    assert int((cash_only["flags"] == "alpha_only;alpha_cash_added").sum()) == 244

@@ -79,6 +79,9 @@ CASH_MATCH_TOL = 1e-6
 YEAR_WINDOW = 1
 DEFAULT_MIN_PLACEHOLDER_YEAR = 2015
 ANNOUNCE_MAX_GAP_DAYS = 30
+DEFAULT_MIN_EVENT_YEAR = 2015
+DEFAULT_LEDGER_NAME = "actions_ledger_resolved_strict.parquet"
+LENIENT_LEDGER_NAME = "actions_ledger_resolved.parquet"
 FLAG_PLACEHOLDER = "placeholder_ex_date"
 FLAG_RESOLVED_PLACEHOLDER = "resolved_placeholder_from_alpha_dividend"
 FLAG_RESOLVED_ALPHA_ONLY = "resolved_alpha_only_cash_from_alpha_dividend"
@@ -174,10 +177,11 @@ def resolve_ledger(
     alpha_dividends: pd.DataFrame,
     *,
     min_placeholder_year: int = DEFAULT_MIN_PLACEHOLDER_YEAR,
+    min_event_year: int = DEFAULT_MIN_EVENT_YEAR,
     cash_match_tol: float = CASH_MATCH_TOL,
     year_window: int = YEAR_WINDOW,
     announce_max_gap_days: int = ANNOUNCE_MAX_GAP_DAYS,
-    upgrade_alpha_only_cash: bool = True,
+    upgrade_alpha_only_cash: bool = False,
 ) -> dict[str, Any]:
     """核心纯函数：匹配/合并/升级，返回 resolved + 审计表 + summary。"""
     c = _norm_overlay(overlay)
@@ -255,7 +259,9 @@ def resolve_ledger(
         else:
             ar = avail[0]
             key = (code, ar.ex_date)
-            if key not in ao_index:
+            if key[1].year < min_event_year:
+                reason = "unresolved_match_before_2015_gate"
+            elif key not in ao_index:
                 reason = "unresolved_target_not_alpha_only"
             else:
                 target_key = key
@@ -447,12 +453,13 @@ def resolve_ledger(
         cash = snap["cash"] or 0.0
         aD = snap["alpha_D"]
         ann_id = snap["alpha_announcement"]
-        eligible = (
+        evidence_ok = (
             cash > 0 and aD is not None and abs(aD - cash) <= cash_match_tol
             and ad is not None and ann_id not in {"", "nan", "None"}
             and gap is not None and 0 <= gap <= announce_max_gap_days
         )
-        if eligible and upgrade_alpha_only_cash:
+        in_event_gate = ex is not None and ex.year >= min_event_year
+        if upgrade_alpha_only_cash and in_event_gate and evidence_ok:
             new_flags = [f for f in flags_before if f not in {"alpha_only", "alpha_cash_added"}]
             if FLAG_RESOLVED_ALPHA_ONLY not in new_flags:
                 new_flags.append(FLAG_RESOLVED_ALPHA_ONLY)
@@ -485,23 +492,29 @@ def resolve_ledger(
                 "note": "Alpha 单源：真实 ex-date + 实施公告日/ID；announce<=ex 且 gap<=30d",
             })
         else:
-            reason = "unresolved_alpha_only_cash_announcement_evidence_invalid"
-            if upgrade_alpha_only_cash is False:
-                reason = "unresolved_alpha_only_cash_upgrade_disabled"
+            if not in_event_gate:
+                reason = "unresolved_alpha_only_cash_before_2015_gate"
+            elif not upgrade_alpha_only_cash:
+                reason = "unresolved_alpha_only_cash_single_source_not_upgraded"
+            else:
+                reason = "unresolved_alpha_only_cash_announcement_evidence_invalid"
             c.at[idx, "resolution_rule"] = "alpha_only_cash_not_upgraded"
             c.at[idx, "resolution_status"] = reason
             c.at[idx, "resolution_after_status"] = "provisional"
             c.at[idx, "resolution_before_status"] = status_before
             c.at[idx, "resolution_before_event_date"] = ex
             c.at[idx, "resolution_source"] = ALPHA_SOURCE
-            c.at[idx, "resolution_note"] = f"保持 provisional；announce_gap={gap} announcement={ann_id or None} amount_diff={abs((aD or 0.0) - cash):.9g}"
+            c.at[idx, "resolution_note"] = (
+                f"保持 provisional（{reason}）；announce_gap={gap} announcement={ann_id or None} "
+                f"amount_diff={abs((aD or 0.0) - cash):.9g}；event_year={ex.year if ex else None}"
+            )
             alpha_eval.append({
                 "stock_code": code, "event_date": ex, "cash_per_share": cash, "alpha_D": aD,
                 "alpha_announce_date": ad, "alpha_announcement": ann_id, "announce_gap_days": gap,
                 "has_share": False, "status_before": status_before, "status_after": "provisional",
                 "flags_before": ";".join(flags_before), "flags_after": str(row["flags"]),
                 "resolution_status": reason, "resolution_rule": "alpha_only_cash_not_upgraded",
-                "note": "公告日晚于除权日/证据不足或关闭升级 → 保持 provisional（避免 lookahead/不猜）",
+                "note": "严格默认不升级单源；2014 事件受 2015 闸门排除；公告晚于除权日/证据不足亦保持 provisional",
             })
 
     # ── 4) 移除已合并的 placeholder 行，落地审计列 ──────────────────
@@ -623,9 +636,11 @@ def resolve_ledger(
         "inputs": {"overlay": str(DEFAULT_OVERLAY), "alpha_dividends": str(DEFAULT_ALPHA)},
         "parameters": {
             "cash_match_tol": cash_match_tol, "year_window": year_window,
-            "min_placeholder_year": min_placeholder_year, "announce_max_gap_days": announce_max_gap_days,
+            "min_placeholder_year": min_placeholder_year, "min_event_year": min_event_year,
+            "announce_max_gap_days": announce_max_gap_days,
             "alpha_only_cash_upgrade": bool(upgrade_alpha_only_cash),
-            "rule": "unique 1:1 candidate; alpha date >= placeholder date; same stock; amount equal; candidate unused by real DB event; target alpha_only; share target stays provisional",
+            "policy": "lenient_research_single_source_upgrade" if upgrade_alpha_only_cash else "strict_two_source_only",
+            "rule": "unique 1:1 candidate; alpha date >= placeholder date; same stock; amount equal; candidate unused by real DB event; target alpha_only; share target stays provisional; default strict: standalone alpha_only cash never upgraded; alpha-only branch requires event_date.year >= min_event_year",
         },
         "before": {
             "rows": int(original_n), "status": {k: int(v) for k, v in original_status_counts.items()},
@@ -660,7 +675,11 @@ def resolve_ledger(
             "standalone_evaluated": int(len(ae) - paired_ao),
             "standalone_cash_only": int(((~ae["has_share"]) & (~ae["resolution_status"].str.startswith("resolved_placeholder"))).sum()) if len(ae) else 0,
             "standalone_cash_upgraded_complete": _ae_count("resolution_status", "resolved_alpha_only_cash_from_alpha_dividend"),
-            "standalone_cash_unresolved_provisional": _ae_count("resolution_status", "unresolved_alpha_only_cash_announcement_evidence_invalid") + _ae_count("resolution_status", "unresolved_alpha_only_cash_upgrade_disabled"),
+            "standalone_cash_unresolved_provisional": _ae_count("resolution_status", "unresolved_alpha_only_cash_announcement_evidence_invalid") + _ae_count("resolution_status", "unresolved_alpha_only_cash_upgrade_disabled") + _ae_count("resolution_status", "unresolved_alpha_only_cash_single_source_not_upgraded") + _ae_count("resolution_status", "unresolved_alpha_only_cash_before_2015_gate"),
+            "standalone_cash_single_source_not_upgraded": _ae_count("resolution_status", "unresolved_alpha_only_cash_single_source_not_upgraded"),
+            "standalone_cash_before_2015_gate": _ae_count("resolution_status", "unresolved_alpha_only_cash_before_2015_gate"),
+            "pre_2015_cash_only_alpha_only_rows": int(((~ae["has_share"]) & (ae["event_date"].map(lambda d: _date(d).year if _date(d) else 0) < 2015)).sum()) if len(ae) else 0,
+            "single_source_policy": "STRICT: 242/244 cash-only alpha_only stay provisional; no resolved_alpha_only flag; enable only with --allow-alpha-only-cash-upgrade (research, not for formal backtest)",
             "with_share_total": int(ae["has_share"].sum()) if len(ae) else 0,
             "with_share_provisional": int((ae["has_share"] & (ae["status_after"] == "provisional")).sum()) if len(ae) else 0,
             "announce_gap_days": {
@@ -670,7 +689,7 @@ def resolve_ledger(
                 "median": float(ae["announce_gap_days"].median()) if len(ae) and ae["announce_gap_days"].notna().any() else None,
             },
             "late_announcement_events": ae[ae["announce_gap_days"] < 0][["stock_code", "event_date", "cash_per_share", "alpha_announce_date", "alpha_announcement", "resolution_status", "status_after"]].to_dict("records") if len(ae) else [],
-            "note": "complete=两源互证(placeholder合并现金-only)或Alpha单源证据(真实date+announce<=ex,gap<=30d)；含拆股保持provisional；公告晚于除权日保持provisional",
+            "note": "严格默认：complete 仅来自 placeholder 合并的两源互证(445 现金-only)；96 含拆股、244 未合并现金-only、88 含拆股均保持 provisional。宽松研究模式(upgrade=True)才允许 Alpha 单源升级，且 2014 事件被 2015 闸门拦截（600705 2014 不升级）",
         },
         "after": {
             "rows": int(len(resolved)), "removed_merged_placeholder_rows": int(removed_placeholder_rows),
@@ -680,6 +699,9 @@ def resolve_ledger(
                 FLAG_RESOLVED_PLACEHOLDER: int(flag_counter.get(FLAG_RESOLVED_PLACEHOLDER, 0)),
                 FLAG_RESOLVED_ALPHA_ONLY: int(flag_counter.get(FLAG_RESOLVED_ALPHA_ONLY, 0)),
             },
+            "resolved_flags_with_alpha_only_substring": int(sum(1 for fs in resolved["flags"].fillna("").astype(str) for tk in fs.split(";") if tk.startswith("resolved_") and "alpha_only" in tk)),
+            "alpha_only_token_count": int(flag_counter.get("alpha_only", 0)),
+            "alpha_only_naive_substring_count": int(resolved["flags"].fillna("").astype(str).str.contains("alpha_only").sum()),
             "placeholder_ex_date_remaining": int(flag_counter.get(FLAG_PLACEHOLDER, 0)),
             "alpha_only_remaining": int(flag_counter.get("alpha_only", 0)),
             "alpha_cash_added_remaining": int(flag_counter.get("alpha_cash_added", 0)),
@@ -691,8 +713,9 @@ def resolve_ledger(
         "notes": [
             "placeholder 4,085: default min_placeholder_year=2015 → 2,238 行 (<2015) 全部留 quarantine；其中 2014-12-31 有 116 个 ±1 窗口唯一匹配（2015 Alpha），可用 --min-placeholder-year 2014 启用；≤2013 无 Alpha 覆盖。",
             "541 对 = 445 现金-only complete + 96 目标含 Alpha-only 拆股（现金日期合并但拆股未核实，保持 provisional）→ 不能把 96 标 complete。",
-            "alpha_only 873 = 541 合并（445 complete + 96 provisional）+ 332 未合并（244 现金-only: 242 按 Alpha date+announce 升级 complete、2 公告晚于除权日留 provisional；88 含送转留 provisional）。",
-            "alpha_only 现金-only 的 242 升级为 Alpha 单源证据（real date+announce_date/ID），无 DB/第二源；root 若只接受两源互证，可用 --no-alpha-only-upgrade 重跑或按 flag resolved_alpha_only_cash_from_alpha_dividend 回退 provisional。",
+            "【严格默认】alpha_only 873 = 541 合并（445 complete + 96 provisional）+ 332 未合并（244 现金-only 全部保持 provisional/single-source、88 含送转 provisional）；未合并现金-only 不升级、不写 resolved_alpha_only flag；resolved flag 仅 resolved_placeholder_from_alpha_dividend（不含 alpha_only 子串）。",
+            "【2015 闸门】alpha-only 升级分支要求 event_date.year >= 2015；600705 2014-12-26 0.20 即使 --allow-alpha-only-cash-upgrade 也留 provisional（unresolved_alpha_only_cash_before_2015_gate）；placeholder 匹配同样要求 Alpha 真实除权日 >= 2015。",
+            "【宽松研究】仅 --allow-alpha-only-cash-upgrade / upgrade_alpha_only_cash=True 时，244 现金-only 中 241 可升级（600705 2014 被闸门拦、2 公告晚于除权日被证据拦），输出放 resolved_lenient_research/ 仅研究，不得用于正式回测。",
             "未猜/未动：alpha_cash_missing、share_reform_suspected、restructuring_suspected、其它 provisional/unresolved（781 provisional none 等）；冲突行保持原状。",
         ],
     }
@@ -851,19 +874,21 @@ def build(
     ab_result_path: str | Path = DEFAULT_AB_RESULT,
     *,
     min_placeholder_year: int = DEFAULT_MIN_PLACEHOLDER_YEAR,
-    upgrade_alpha_only_cash: bool = True,
+    min_event_year: int = DEFAULT_MIN_EVENT_YEAR,
+    upgrade_alpha_only_cash: bool = False,
+    ledger_name: str = DEFAULT_LEDGER_NAME,
     write: bool = True,
 ) -> dict[str, Any]:
     out = Path(out_dir)
     out.mkdir(parents=True, exist_ok=True)
     overlay = pd.read_parquet(overlay_path)
     alpha = pd.read_parquet(alpha_path)
-    result = resolve_ledger(overlay, alpha, min_placeholder_year=min_placeholder_year, upgrade_alpha_only_cash=upgrade_alpha_only_cash)
+    result = resolve_ledger(overlay, alpha, min_placeholder_year=min_placeholder_year, min_event_year=min_event_year, upgrade_alpha_only_cash=upgrade_alpha_only_cash)
     resolved = result["resolved"]
     ab_impact = estimate_ab_impact(ab_result_path, overlay, resolved)
     summary = result["summary"]
     summary["outputs"] = {
-        "resolved_ledger": str(out / "actions_ledger_resolved.parquet"),
+        "resolved_ledger": str(out / ledger_name),
         "placeholder_resolution": str(out / "placeholder_resolution.parquet"),
         "pairs": str(out / "resolution_pairs.parquet"),
         "unresolved_placeholders": str(out / "placeholder_unresolved.parquet"),
@@ -873,7 +898,7 @@ def build(
     }
     summary["ab_subset_impact_estimate"] = ab_impact
     if write:
-        resolved.to_parquet(out / "actions_ledger_resolved.parquet", index=False)
+        resolved.to_parquet(out / ledger_name, index=False)
         result["placeholder_resolution"].to_parquet(out / "placeholder_resolution.parquet", index=False)
         result["pairs"].to_parquet(out / "resolution_pairs.parquet", index=False)
         result["unresolved_placeholders"].to_parquet(out / "placeholder_unresolved.parquet", index=False)
@@ -881,6 +906,8 @@ def build(
         result["yearly_event_counts"].to_parquet(out / "yearly_event_counts.parquet", index=False)
         (out / "ab_subset_impact_estimate.json").write_text(json.dumps(ab_impact, ensure_ascii=False, indent=1, default=str), encoding="utf-8")
         (out / "resolution_summary.json").write_text(json.dumps(summary, ensure_ascii=False, indent=1, default=str), encoding="utf-8")
+        if ledger_name == DEFAULT_LEDGER_NAME:
+            (out / "resolution_strict_summary.json").write_text(json.dumps(summary, ensure_ascii=False, indent=1, default=str), encoding="utf-8")
         (out / "sample_600068.json").write_text(json.dumps(summary["sample_600068"], ensure_ascii=False, indent=1, default=str), encoding="utf-8")
     return {"summary": summary, "resolved": resolved, "ab_impact": ab_impact}
 
@@ -892,11 +919,15 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--alpha", default=str(DEFAULT_ALPHA))
     parser.add_argument("--ab-result", default=str(DEFAULT_AB_RESULT))
     parser.add_argument("--min-placeholder-year", type=int, default=DEFAULT_MIN_PLACEHOLDER_YEAR, help="default 2015: pre-2015 placeholders stay quarantine; 2014 enables 2014-12-31 ±1 matches")
-    parser.add_argument("--no-alpha-only-upgrade", action="store_true", help="do not upgrade standalone cash-only alpha_only from Alpha single-source evidence")
+    parser.add_argument("--min-event-year", type=int, default=DEFAULT_MIN_EVENT_YEAR, help="alpha-only upgrade / match event-date year gate; default 2015 (600705 2014 blocked)")
+    parser.add_argument("--allow-alpha-only-cash-upgrade", action="store_true", help="RESEARCH ONLY: enable Alpha single-source upgrade for standalone cash-only alpha_only (with 2015 gate)")
+    parser.add_argument("--no-alpha-only-upgrade", action="store_true", help="compat no-op: strict is already the default")
+    parser.add_argument("--ledger-name", default=DEFAULT_LEDGER_NAME, help="output ledger filename; strict default actions_ledger_resolved_strict.parquet")
     parser.add_argument("--no-write", action="store_true")
     args = parser.parse_args(argv)
     try:
-        out = build(args.out_dir, args.overlay, args.alpha, args.ab_result, min_placeholder_year=args.min_placeholder_year, upgrade_alpha_only_cash=not args.no_alpha_only_upgrade, write=not args.no_write)
+        allow_single_source = bool(args.allow_alpha_only_cash_upgrade) and not bool(args.no_alpha_only_upgrade)
+        out = build(args.out_dir, args.overlay, args.alpha, args.ab_result, min_placeholder_year=args.min_placeholder_year, min_event_year=args.min_event_year, upgrade_alpha_only_cash=allow_single_source, ledger_name=args.ledger_name, write=not args.no_write)
     except Exception as exc:
         print(f"ERROR {type(exc).__name__}: {exc}", file=sys.stderr)
         return 1
@@ -904,10 +935,10 @@ def main(argv: list[str] | None = None) -> int:
     print(json.dumps({
         "before": s["before"]["rows"], "before_status": s["before"]["status"],
         "placeholder": {k: s["placeholder_resolution"][k] for k in ("total", "resolved_pairs", "resolved_complete_cash_only", "resolved_but_share_unverified_provisional", "still_quarantined", "unresolved_reasons", "potential_2014_pairs_if_enabled")},
-        "alpha_only": {k: s["alpha_only_resolution"][k] for k in ("total", "paired_with_placeholder", "paired_complete", "paired_share_unverified_provisional", "standalone_cash_upgraded_complete", "standalone_cash_unresolved_provisional", "with_share_provisional")},
-        "after": {k: s["after"][k] for k in ("rows", "removed_merged_placeholder_rows", "status", "flags_new", "placeholder_ex_date_remaining", "alpha_only_remaining")},
+        "alpha_only": {k: s["alpha_only_resolution"][k] for k in ("total", "paired_with_placeholder", "paired_complete", "paired_share_unverified_provisional", "standalone_cash_upgraded_complete", "standalone_cash_unresolved_provisional", "standalone_cash_single_source_not_upgraded", "standalone_cash_before_2015_gate", "pre_2015_cash_only_alpha_only_rows", "with_share_provisional")},
+        "after": {k: s["after"][k] for k in ("rows", "removed_merged_placeholder_rows", "status", "flags_new", "resolved_flags_with_alpha_only_substring", "alpha_only_token_count", "alpha_only_naive_substring_count", "placeholder_ex_date_remaining", "alpha_only_remaining")},
         "ab_estimate": out["ab_impact"].get("totals"),
-        "out": str(args.out_dir), "wrote": not args.no_write,
+        "policy": s["parameters"]["policy"], "out": str(args.out_dir), "wrote": not args.no_write,
     }, ensure_ascii=False, indent=1))
     return 0
 
