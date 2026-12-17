@@ -876,6 +876,34 @@ QUARANTINE_RATIO_HIGH = 20.0
 QUARANTINE_RATIO_LOW = 0.05
 QUARANTINE_REL_DIFF = 0.15
 
+CNINFO_EXTRA_COLUMNS: tuple[str, ...] = (
+    "cninfo_matched", "cninfo_time_verified", "cninfo_announcement_date",
+    "cninfo_announcement_at", "cninfo_title_kind", "cninfo_period_type",
+    "cninfo_inferred_report_date", "cninfo_report_period_mismatch",
+    "cninfo_revision_flag", "cninfo_report_kind", "cninfo_same_day_annual",
+    "cninfo_earlier_annual", "cninfo_original_annual_exists",
+    "cninfo_revision_only", "cninfo_announcement_date_mismatch",
+    "report_context",
+)
+
+#: task-51 first_disclosure_status 允许值（root StagingData 白名单需同步）。
+FIRST_DISCLOSURE_STATUS_VALUES: tuple[str, ...] = (
+    "original_confirmed",
+    "same_day_quarterly_prior_year",
+    "later_quarterly_prior_year",
+    "quarterly_prior_year_comparison",
+    "first_observed_later_comparative",
+    "first_observed_earlier_than_frd",
+    "later_revision",
+    "not_applicable_later_version",
+    "cninfo_unverified",
+    "ambiguous_same_day",
+    "unknown_frd_missing",
+)
+REVISION_KIND_VALUES: tuple[str, ...] = (
+    "first_observed", "later_observed", "restatement", "ambiguous_same_day",
+)
+
 REWORK_EXTRA_COLUMNS: tuple[str, ...] = (
     "ambiguous_same_day",
     "version_order_authoritative",
@@ -891,6 +919,7 @@ REWORK_EXTRA_COLUMNS: tuple[str, ...] = (
     "quarantine_group",
     "usable_pit_candidate",
     "review_status",
+    *CNINFO_EXTRA_COLUMNS,
 )
 
 
@@ -1291,6 +1320,357 @@ def apply_review_rework(
         },
     })
     return df, stats
+
+
+def apply_cninfo_semantics(
+    revised: pd.DataFrame,
+    cninfo: pd.DataFrame | None,
+) -> tuple[pd.DataFrame, dict[str, Any]]:
+    """task-51：用 v55 ``announcement_timeline`` 重算报告期/首次披露/修订语义。
+
+    输入 ``revised`` 为 ``apply_review_rework`` 的 task-39 输出（内容型年/季报/快报/预告分类）；
+    ``cninfo`` 为 v55 时间轴投影（至少含 announcement_id, stock_code, announce_date,
+    announcement_at, title_kind, period_type, inferred_report_date, title）。
+    只加 CNINFO 审计列与重标语义；不改 value / quarantine / available_at / usable 的保守性。
+    """
+    df = revised.copy().reset_index(drop=True)
+    df = df.drop(columns=[c for c in CNINFO_EXTRA_COLUMNS if c in df.columns], errors="ignore")
+    n = len(df)
+    alpha = df["observation_kind"].astype(str).to_numpy()
+    old_status = df["first_disclosure_status"].fillna("").astype(str).to_numpy()
+    old_rev = df["revision_kind"].fillna("").astype(str).to_numpy()
+    ambiguous = df["ambiguous_same_day"].fillna(False).to_numpy(dtype=bool)
+    vorder = df["version_order"].to_numpy()
+    first_v = vorder == 1
+    period_end = pd.to_datetime(df["period_end"]).dt.normalize()
+    ann_date = pd.to_datetime(df["announcement_date"]).dt.normalize()
+
+    if cninfo is None or len(cninfo) == 0:
+        cn = pd.DataFrame(columns=[
+            "announcement_id", "stock_code", "announce_date", "announcement_at",
+            "title_kind", "period_type", "inferred_report_date", "title",
+        ])
+    else:
+        cn = cninfo.copy()
+        cn["announcement_id"] = cn["announcement_id"].astype(str)
+        cn["stock_code"] = cn["stock_code"].astype(str)
+        for c in ("announce_date", "inferred_report_date"):
+            cn[c] = pd.to_datetime(cn[c], errors="coerce").dt.normalize()
+        cn["title_kind"] = cn.get("title_kind", pd.Series("", index=cn.index)).fillna("").astype(str)
+        cn["period_type"] = cn.get("period_type", pd.Series("", index=cn.index)).fillna("").astype(str)
+        cn["title"] = cn.get("title", pd.Series("", index=cn.index)).fillna("").astype(str)
+        cn["announcement_at"] = pd.to_datetime(cn["announcement_at"], errors="coerce")
+        cn = cn.drop_duplicates("announcement_id", keep="first")
+
+    # ---- 年报表存在性证据（只认真正年报；不含 period_excluded 修订版）--------
+    ev = cn.loc[
+        cn["period_type"].eq("annual")
+        & cn["title_kind"].isin(["period_report", "other", "period_report_no_year"])
+    ].copy()
+    if len(ev):
+        year = ev["title"].str.extract(r"(20\d{2})")[0]
+        fallback = pd.to_datetime(year + "-12-31", errors="coerce")
+        ev["report_date"] = ev["inferred_report_date"].where(ev["inferred_report_date"].notna(), fallback)
+        ev = ev.loc[ev["report_date"].notna(), ["stock_code", "report_date", "announce_date"]]
+        ev["report_date"] = pd.to_datetime(ev["report_date"]).dt.normalize()
+        ev["announce_date"] = pd.to_datetime(ev["announce_date"]).dt.normalize()
+        ev = ev.drop_duplicates()
+        same_idx = pd.MultiIndex.from_frame(ev).get_indexer(
+            pd.MultiIndex.from_arrays([df["stock_code"].astype(str), period_end, ann_date])
+        )
+        same_day = same_idx >= 0
+        ev_min = ev.groupby(["stock_code", "report_date"])["announce_date"].min()
+        min_idx = ev_min.index.get_indexer(
+            pd.MultiIndex.from_arrays([df["stock_code"].astype(str), period_end])
+        )
+        min_dates = pd.Series(pd.NaT, index=df.index, dtype="datetime64[ns]")
+        valid = min_idx >= 0
+        if valid.any():
+            min_dates.loc[valid] = ev_min.to_numpy()[min_idx[valid]]
+        earlier = valid & (min_dates.to_numpy() < ann_date.to_numpy())
+    else:
+        same_day = np.zeros(n, dtype=bool)
+        earlier = np.zeros(n, dtype=bool)
+
+    # ---- JOIN v55 时间轴 -------------------------------------------------
+    cv = cn[[
+        "announcement_id", "stock_code", "announce_date", "announcement_at",
+        "title_kind", "period_type", "inferred_report_date",
+    ]].rename(columns={
+        "stock_code": "_cn_stock", "announce_date": "cninfo_announcement_date",
+        "announcement_at": "cninfo_announcement_at", "title_kind": "cninfo_title_kind",
+        "period_type": "cninfo_period_type", "inferred_report_date": "cninfo_inferred_report_date",
+    })
+    df = df.merge(cv, on="announcement_id", how="left", indicator="_cn_merge")
+    matched = df["_cn_merge"].eq("both").to_numpy(dtype=bool)
+    stock_mismatch = matched & (df["_cn_stock"].fillna("").astype(str).to_numpy() != df["stock_code"].astype(str).to_numpy())
+    df = df.drop(columns=["_cn_merge", "_cn_stock"], errors="ignore")
+    df["cninfo_matched"] = matched
+    df["cninfo_time_verified"] = matched
+    df["cninfo_announcement_date"] = pd.to_datetime(df["cninfo_announcement_date"]).dt.normalize()
+    df["cninfo_inferred_report_date"] = pd.to_datetime(df["cninfo_inferred_report_date"]).dt.normalize()
+    df["cninfo_title_kind"] = df["cninfo_title_kind"].fillna("")
+    df["cninfo_period_type"] = df["cninfo_period_type"].fillna("")
+    at = pd.to_datetime(df["cninfo_announcement_at"], errors="coerce")
+    try:
+        if getattr(at.dt, "tz", None) is not None:
+            at = at.dt.tz_convert("Asia/Shanghai")
+        elif at.notna().any():
+            at = at.dt.tz_localize("Asia/Shanghai", ambiguous="NaT", nonexistent="NaT")
+    except Exception:
+        at = pd.to_datetime(df["cninfo_announcement_at"], errors="coerce")
+    df["cninfo_announcement_at"] = at
+    df["cninfo_same_day_annual"] = same_day
+    df["cninfo_earlier_annual"] = earlier
+    df["cninfo_original_annual_exists"] = same_day | earlier
+    inf = df["cninfo_inferred_report_date"]
+    mismatch = matched & inf.notna().to_numpy() & (inf.to_numpy() != period_end.to_numpy())
+    df["cninfo_report_period_mismatch"] = mismatch
+    date_mismatch = matched & df["cninfo_announcement_date"].notna().to_numpy() & (
+        df["cninfo_announcement_date"].to_numpy() != ann_date.to_numpy()
+    )
+    df["cninfo_announcement_date_mismatch"] = date_mismatch
+    # 公告时间是否晚于 available_at（北京时间 naive 比较）；理论应为 0。
+    at_naive = at.dt.tz_localize(None) if getattr(at.dt, "tz", None) is not None else at
+    avail = pd.to_datetime(df["available_at"])
+    after_avail = matched & at_naive.notna().to_numpy() & (at_naive.to_numpy() > avail.to_numpy())
+
+    title_kind = df["cninfo_title_kind"].astype(str).to_numpy()
+    ptype = df["cninfo_period_type"].astype(str).to_numpy()
+    is_expr = alpha == "express_report"
+    is_fc = alpha == "forecast"
+    is_ann = alpha == "annual_report"
+    is_qtr = alpha == "quarterly_report"
+    is_pe = matched & (title_kind == "period_excluded")
+    is_qsq = np.isin(ptype, ["q1", "semi_annual", "q3"])
+    is_annpt = ptype == "annual"
+
+    new_kind = alpha.copy()
+    new_status = old_status.copy()
+    new_rev = old_rev.copy()
+    report_context = np.full(n, "unmatched", dtype=object)
+    cninfo_kind = np.full(n, "unmatched", dtype=object)
+    report_context[is_expr] = "express_report"
+    report_context[is_fc] = "forecast"
+    cninfo_kind[is_expr] = "express_report"
+    cninfo_kind[is_fc] = "forecast"
+
+    m_ann = matched & is_ann
+    m_qtr = matched & is_qtr
+    # 正常 annual（排除修订版 / 季报比较数 / 年报报告期错配）
+    m_norm_ann = m_ann & ~is_pe & ~is_qsq & ~(is_annpt & mismatch)
+    report_context[m_norm_ann] = "annual_report"
+    cninfo_kind[m_norm_ann] = "annual_report"
+    for tk, ctx in (
+        ("other", "annual_report_title_other"),
+        ("period_report_no_year", "annual_report_no_year"),
+        ("correction_related", "correction_related_other"),
+    ):
+        mm = m_norm_ann & (title_kind == tk)
+        report_context[mm] = ctx
+        cninfo_kind[mm] = ctx
+    # 正常 quarterly（含季报的 period_report / other / no_year；period_excluded 另处理）
+    m_norm_qtr = m_qtr & ~is_pe
+    report_context[m_norm_qtr] = "quarterly_report"
+    cninfo_kind[m_norm_qtr] = "quarterly_report"
+    for tk, ctx in (
+        ("other", "quarterly_report_title_other"),
+        ("period_report_no_year", "quarterly_report_no_year"),
+        ("correction_related", "correction_related_other"),
+    ):
+        mm = m_norm_qtr & (title_kind == tk)
+        report_context[mm] = ctx
+        cninfo_kind[mm] = ctx
+
+    # 正常年度报告（CNINFO 验证为 period_report/other全文/no_year 的年度报告，且非修订/
+    # 非季报比较数/报告期一致）：无论 Alpha version_order 是否因前置快报而为 2，年报本身
+    # 就是 original（例：000001 2019 快报 order1 + 年报 order2；300962 等）。
+    normal_ann_verified = (
+        m_norm_ann & ~ambiguous
+        & np.isin(title_kind, ["period_report", "other", "period_report_no_year"])
+    )
+    new_status[normal_ann_verified] = "original_confirmed"
+
+    # ---- A. period_excluded：修订版/更新后/更正版本 → 后续修订，不是首次 ----
+    pe_ann = is_pe & is_ann
+    pe_qtr = is_pe & is_qtr
+    m_pe = pe_ann | pe_qtr
+    new_status[m_pe] = "later_revision"
+    new_rev[m_pe] = "restatement"
+    # period_excluded 且 CNINFO 报告期是 q1/semi/q3 → 季报（上年比较数）修订
+    new_kind[pe_ann & is_qsq] = "quarterly_report"
+    report_context[pe_ann & is_qsq] = "comparison_in_quarterly"
+    cninfo_kind[pe_ann & is_qsq] = "quarterly_prior_year_revision"
+    report_context[pe_ann & ~is_qsq] = "annual_revision"
+    cninfo_kind[pe_ann & ~is_qsq] = "annual_revision"
+    report_context[pe_qtr] = "quarterly_revision"
+    cninfo_kind[pe_qtr] = "quarterly_revision"
+
+    # ---- B. Alpha annual_report × CNINFO q1/semi/q3：季报中的上年比较数 ------
+    m_comp = m_ann & is_qsq & ~is_pe
+    new_kind[m_comp] = "quarterly_report"
+    report_context[m_comp] = "comparison_in_quarterly"
+    cninfo_kind[m_comp] = "quarterly_prior_year"
+    comp_status = np.where(
+        same_day, "same_day_quarterly_prior_year",
+        np.where(earlier, "later_quarterly_prior_year", "quarterly_prior_year_comparison"),
+    )
+    mm = m_comp & ~ambiguous & first_v
+    new_status[mm] = comp_status[mm]
+    mm2 = m_comp & ~ambiguous & ~first_v
+    new_status[mm2] = "not_applicable_later_version"
+
+    # ---- C. period_type=annual 但 inferred_report_date != period_end --------
+    m_mm = m_ann & is_annpt & mismatch & ~is_pe
+    report_context[m_mm] = "annual_period_mismatch"
+    cninfo_kind[m_mm] = "annual_period_mismatch"
+    new_status[m_mm & ~ambiguous & first_v] = "first_observed_later_comparative"
+    new_status[m_mm & ~ambiguous & ~first_v] = "not_applicable_later_version"
+    new_rev[m_mm & ~ambiguous & first_v] = "later_observed"
+    new_rev[m_mm & ~ambiguous & ~first_v] = "restatement"
+    new_rev[m_mm & ambiguous] = "ambiguous_same_day"
+
+    # ---- 通用守卫：original_confirmed 仅留给 CNINFO 验证为正常年/季报的行 ----
+    allowed_orig = (
+        matched & ~is_pe & ~mismatch
+        & np.isin(title_kind, ["period_report", "other", "period_report_no_year"])
+        & ((is_ann & ~is_qsq) | is_qtr)
+    )
+    bad_orig = matched & (new_status == "original_confirmed") & ~allowed_orig
+    new_status[bad_orig] = "first_observed_later_comparative"
+    bad_rev = bad_orig & ~ambiguous
+    new_rev[bad_rev] = np.where(vorder[bad_rev] > 1, "restatement", "later_observed")
+
+    # ---- D. unmatched：不再凭 FRD 相等授 original_confirmed -----------------
+    is_periodic = is_ann | is_qtr
+    m_un = (~matched) & is_periodic
+    report_context[m_un] = "unmatched"
+    cninfo_kind[m_un] = "unmatched"
+    m_un_over = m_un & ~ambiguous & (new_status != "not_applicable_later_version")
+    new_status[m_un_over] = "cninfo_unverified"
+    # 快报/预告未匹配：不改变其报告类型/时点语义，但同样不能凭 FRD 相等保留 original_confirmed。
+    m_fc_orig = (~matched) & (is_expr | is_fc) & (new_status == "original_confirmed")
+    new_status[m_fc_orig] = "cninfo_unverified"
+
+    df["observation_kind"] = new_kind
+    df["period_report_flag"] = new_kind
+    df["first_disclosure_status"] = new_status
+    df["revision_kind"] = new_rev
+    df["report_context"] = report_context
+    df["cninfo_report_kind"] = cninfo_kind
+    df["cninfo_revision_flag"] = is_pe
+    df["cninfo_revision_only"] = is_pe & is_ann & ~(same_day | earlier)
+
+    # ---- 审计（只读统计，不改值/不改 available_at/quarantine）---------------
+    def _counts(arr: np.ndarray, mask: np.ndarray | None = None) -> dict[str, int]:
+        s = pd.Series(arr) if mask is None else pd.Series(arr[mask])
+        return {str(k): int(v) for k, v in s.value_counts().items()}
+
+    old_orig = old_status == "original_confirmed"
+    pe_ann_rows = matched & is_ann & is_pe
+    pe_qtr_rows = matched & is_qtr & is_pe
+    comp_rows = matched & is_ann & is_qsq
+    comp_pr_rows = comp_rows & (title_kind == "period_report")
+    mm_rows = m_mm
+    un_ann = (~matched) & is_ann
+    un_qtr = (~matched) & is_qtr
+    floor_bool = df["period_end_floor_applied"].fillna(False).to_numpy(dtype=bool)
+    audit: dict[str, Any] = {
+        "matched_rows": int(matched.sum()),
+        "unmatched_rows": int((~matched).sum()),
+        "matched_announcement_ids": int(df.loc[matched, "announcement_id"].nunique()),
+        "matched_stocks": int(df.loc[matched, "stock_code"].nunique()),
+        "unmatched_by_kind": _counts(alpha, ~matched),
+        "matched_by_kind_before": _counts(alpha, matched),
+        "announcement_date_mismatch_rows": int(date_mismatch.sum()),
+        "announcement_after_available_rows": int(after_avail.sum()),
+        "cninfo_stock_code_mismatch_rows": int(stock_mismatch.sum()),
+        "report_period_mismatch_rows": int(mismatch.sum()),
+        "annual_report_period_mismatch_rows": int((mismatch & is_ann).sum()),
+        "annual_report_total_before": int(is_ann.sum()),
+        "annual_report_total_after": int((new_kind == "annual_report").sum()),
+        "annual_moved_to_quarterly_rows": int((is_ann & (new_kind == "quarterly_report")).sum()),
+        "original_confirmed_before": int(old_orig.sum()),
+        "original_confirmed_after": int((new_status == "original_confirmed").sum()),
+        "original_confirmed_removed": int(old_orig.sum() - (new_status == "original_confirmed").sum()),
+        "observation_kind_counts_after": _counts(new_kind),
+        "first_disclosure_status_counts_after": _counts(new_status),
+        "revision_kind_counts_after": _counts(new_rev),
+        "report_context_counts": _counts(report_context),
+        "cninfo_report_kind_counts": _counts(cninfo_kind),
+        "period_excluded": {
+            "annual_rows": int(pe_ann_rows.sum()),
+            "annual_ids": int(df.loc[pe_ann_rows, "announcement_id"].nunique()),
+            "annual_stocks": int(df.loc[pe_ann_rows, "stock_code"].nunique()),
+            "annual_original_confirmed_before": int((pe_ann_rows & old_orig).sum()),
+            "annual_status_after": _counts(new_status, pe_ann_rows),
+            "annual_revision_kind_after": _counts(new_rev, pe_ann_rows),
+            "annual_revision_only_rows": int((pe_ann_rows & df["cninfo_revision_only"].to_numpy(dtype=bool)).sum()),
+            "quarterly_rows": int(pe_qtr_rows.sum()),
+            "quarterly_original_confirmed_before": int((pe_qtr_rows & old_orig).sum()),
+            "quarterly_status_after": _counts(new_status, pe_qtr_rows),
+            "all_rows": int(m_pe.sum()),
+            "all_original_confirmed_before": int((m_pe & old_orig).sum()),
+        },
+        "quarterly_prior_year": {
+            "alpha_annual_rows_all_titlekinds": int(comp_rows.sum()),
+            "alpha_annual_rows_period_report_only": int(comp_pr_rows.sum()),
+            "original_confirmed_before": int((comp_rows & old_orig).sum()),
+            "original_confirmed_before_period_report_only": int((comp_pr_rows & old_orig).sum()),
+            "status_after": _counts(new_status, comp_rows),
+            "status_after_period_report_only": _counts(new_status, comp_pr_rows),
+            "revision_kind_after": _counts(new_rev, comp_rows),
+            "same_day_annual_rows": int((comp_rows & same_day).sum()),
+            "earlier_annual_rows": int((comp_rows & earlier & ~same_day).sum()),
+            "no_annual_rows": int((comp_rows & ~same_day & ~earlier).sum()),
+            "stocks": int(df.loc[comp_rows, "stock_code"].nunique()),
+        },
+        "annual_period_mismatch": {
+            "rows": int(mm_rows.sum()),
+            "ids": int(df.loc[mm_rows, "announcement_id"].nunique()),
+            "stocks": int(df.loc[mm_rows, "stock_code"].nunique()),
+            "original_confirmed_before": int((mm_rows & old_orig).sum()),
+            "status_after": _counts(new_status, mm_rows),
+            "revision_kind_after": _counts(new_rev, mm_rows),
+        },
+        "quarterly_period_mismatch": {
+            "rows": int((matched & is_qtr & ~is_pe & mismatch).sum()),
+            "original_confirmed_before": int((matched & is_qtr & ~is_pe & mismatch & old_orig).sum()),
+            "status_after": _counts(new_status, matched & is_qtr & ~is_pe & mismatch),
+        },
+        "other_annual_fulltext": {
+            "rows": int((m_ann & (title_kind == "other")).sum()),
+            "status_after": _counts(new_status, m_ann & (title_kind == "other")),
+            "no_year_rows": int((m_ann & (title_kind == "period_report_no_year")).sum()),
+            "no_year_status_after": _counts(new_status, m_ann & (title_kind == "period_report_no_year")),
+        },
+        "normal_annual": {
+            "rows": int(m_norm_ann.sum()),
+            "original_confirmed_after": int((m_norm_ann & (new_status == "original_confirmed")).sum()),
+            "restored_original_rows": int((normal_ann_verified & ~old_orig).sum()),
+            "status_after": _counts(new_status, m_norm_ann),
+        },
+        "unmatched_periodic": {
+            "annual_rows": int(un_ann.sum()),
+            "annual_ids": int(df.loc[un_ann, "announcement_id"].nunique()),
+            "annual_status_after": _counts(new_status, un_ann),
+            "quarterly_rows": int(un_qtr.sum()),
+            "quarterly_ids": int(df.loc[un_qtr, "announcement_id"].nunique()),
+            "quarterly_status_after": _counts(new_status, un_qtr),
+        },
+        "unmatched_express_forecast_original_cleared": int(m_fc_orig.sum()),
+        "floor": {
+            "rows": int(floor_bool.sum()),
+            "matched_rows": int((floor_bool & matched).sum()),
+            "unmatched_rows": int((floor_bool & ~matched).sum()),
+            "quarantined_rows": int((floor_bool & df["quarantine"].to_numpy(dtype=bool)).sum()),
+            "kind_after": _counts(new_kind, floor_bool),
+            "status_after": _counts(new_status, floor_bool),
+        },
+        "status_violations": int((~np.isin(new_status, list(FIRST_DISCLOSURE_STATUS_VALUES))).sum()),
+        "revision_violations": int((~np.isin(new_rev, list(REVISION_KIND_VALUES))).sum()),
+    }
+    return df, audit
 
 
 DERIVED_EQUITY_COLUMNS: tuple[str, ...] = (

@@ -398,7 +398,11 @@ def test_generated_staging_artifact_when_present() -> None:
         "mapped_candidate", "quarantine", "quarantine_reason", "usable_pit_candidate",
         "ambiguous_same_day", "first_disclosure_status", "available_at_basis",
         "frd_announce_date", "review_status", "period_report_flag",
-        "period_report_basis",
+        "period_report_basis", "cninfo_time_verified", "cninfo_title_kind",
+        "cninfo_period_type", "cninfo_announcement_at", "cninfo_inferred_report_date",
+        "cninfo_report_period_mismatch", "cninfo_revision_flag", "cninfo_report_kind",
+        "cninfo_same_day_annual", "cninfo_earlier_annual", "cninfo_revision_only",
+        "report_context",
     } <= names
     assert "certified" not in names  # 撤回认证：不得再出现 certified 列
     summary = json.loads((staging / "summary.json").read_text(encoding="utf-8"))
@@ -407,7 +411,8 @@ def test_generated_staging_artifact_when_present() -> None:
     assert summary["versioning"]["correction_rows"] == 0
     assert "original_rows" not in summary["versioning"]
     assert summary["versioning"]["revision_kinds"] == {
-        "first_observed": 4_966_665, "later_observed": 307_048, "ambiguous_same_day": 5_797,
+        "first_observed": 4_750_897, "later_observed": 362_177,
+        "restatement": 162_228, "ambiguous_same_day": 4_208,
     }
     assert all(item["all_match"] for item in summary["known_sample_checks"].values())
     assert summary["timing"]["available_precision"] == "date_only_conservative"
@@ -465,15 +470,22 @@ def test_generated_staging_artifact_when_present() -> None:
         [str(parquet)],
     ).fetchall()
     assert eq == [("express_report", True), ("annual_report", True)], eq
-    # task-39：FRD 缺失的 2025 年报（8 项资产负债表型）保留为 annual_report 候选。
+    # task-51：CNINFO 证实 301660/301686/301718 的 2026-10 公告实际是 2026Q3 报告
+    # （inferred 2026-09-30），Alpha 挂到 2025-12-31 的是季报中的上年期末比较数
+    # → 降级 quarterly_report/comparison，不再 annual_report；行仍保留、非 quarantine。
     for code in ("301660", "301686", "301718"):
         rows = con.execute(
-            "SELECT period_report_flag, usable_pit_candidate, quarantine "
+            "SELECT period_report_flag, usable_pit_candidate, quarantine, report_context, "
+            "first_disclosure_status "
             "FROM read_parquet(?) WHERE stock_code=? AND period_end=DATE '2025-12-31'",
             [str(parquet), code],
         ).fetchall()
         assert len(rows) == 8, (code, rows)
-        assert all(r[0] == "annual_report" and not bool(r[2]) for r in rows), (code, rows)
+        assert all(
+            r[0] == "quarterly_report" and r[3] == "comparison_in_quarterly"
+            and r[4] == "quarterly_prior_year_comparison" and not bool(r[2])
+            for r in rows
+        ), (code, rows)
         assert sum(bool(r[1]) for r in rows) == 7, (code, rows)  # debt 是未映射项，不走 usable
     # 600281 早公告（7 项摘要）是 express_report，随后 22 项年报是 annual_report；均保留可见。
     flags_600281 = con.execute(
@@ -488,6 +500,146 @@ def test_generated_staging_artifact_when_present() -> None:
         [str(parquet)],
     ).fetchall()
     assert ("annual_report", True) in annual_600281, annual_600281
+
+    # ---- task-51：CNINFO 语义重算（review-cninfo-pit）---------------------
+    cninfo = summary["review_cninfo_task51"]
+    ca = cninfo["audit"]
+    assert ca["matched_rows"] == 5_038_543
+    assert ca["matched_announcement_ids"] == 231_687
+    assert ca["unmatched_rows"] == 240_967
+    assert ca["announcement_date_mismatch_rows"] == 0
+    assert ca["announcement_after_available_rows"] == 0
+    assert ca["annual_report_period_mismatch_rows"] == 280_364
+    assert ca["observation_kind_counts_after"] == {
+        "quarterly_report": 3_838_634, "annual_report": 1_200_252,
+        "forecast": 121_005, "express_report": 119_619,
+    }
+    assert ca["annual_report_total_before"] == 1_319_899
+    assert ca["annual_report_total_after"] == 1_200_252
+    assert ca["annual_moved_to_quarterly_rows"] == 119_647
+    assert ca["original_confirmed_before"] == 4_377_306
+    assert ca["original_confirmed_after"] == 4_348_036
+    assert ca["original_confirmed_removed"] == 29_270
+    pe = ca["period_excluded"]
+    assert (pe["annual_rows"], pe["annual_ids"], pe["annual_stocks"]) == (47_158, 3_103, 1_606)
+    assert pe["annual_original_confirmed_before"] == 1_401
+    assert pe["annual_status_after"] == {"later_revision": 47_158}
+    assert pe["annual_revision_kind_after"] == {"restatement": 47_158}
+    assert pe["annual_revision_only_rows"] == 36_765
+    assert pe["quarterly_rows"] == 54_985
+    assert pe["quarterly_original_confirmed_before"] == 6_274
+    qpy = ca["quarterly_prior_year"]
+    assert qpy["alpha_annual_rows_period_report_only"] == 117_276
+    assert qpy["alpha_annual_rows_all_titlekinds"] == 119_647
+    assert qpy["original_confirmed_before"] == 66_046
+    assert qpy["original_confirmed_before_period_report_only"] == 65_917
+    assert qpy["status_after"].get("original_confirmed", 0) == 0
+    assert qpy["status_after"]["same_day_quarterly_prior_year"] == 62_072
+    assert qpy["status_after"]["later_quarterly_prior_year"] == 5_400
+    assert qpy["status_after"]["quarterly_prior_year_comparison"] == 23_485
+    assert qpy["status_after"]["later_revision"] == 2_291
+    mm = ca["annual_period_mismatch"]
+    assert mm["rows"] == 151_272
+    assert mm["original_confirmed_before"] == 283
+    assert mm["status_after"] == {
+        "first_observed_later_comparative": 90_905,
+        "not_applicable_later_version": 60_085, "ambiguous_same_day": 282,
+    }
+    assert mm["revision_kind_after"] == {
+        "later_observed": 90_905, "restatement": 60_085, "ambiguous_same_day": 282,
+    }
+    other = ca["other_annual_fulltext"]
+    assert other["rows"] == 1_545
+    assert other["status_after"] == {"original_confirmed": 1_526, "ambiguous_same_day": 19}
+    assert other["no_year_rows"] == 230
+    assert other["no_year_status_after"]["original_confirmed"] == 149
+    assert ca["floor"]["rows"] == 95
+    assert ca["floor"]["matched_rows"] == 88 and ca["floor"]["unmatched_rows"] == 7
+    assert ca["floor"]["quarantined_rows"] == 95
+    un = ca["unmatched_periodic"]
+    assert (un["annual_rows"], un["annual_ids"], un["quarterly_rows"], un["quarterly_ids"]) == (26, 6, 403, 51)
+    assert "original_confirmed" not in un["annual_status_after"]
+    assert "original_confirmed" not in un["quarterly_status_after"]
+    assert ca["status_violations"] == 0 and ca["revision_violations"] == 0
+    assert set(cninfo["allowed_first_disclosure_status"]) >= {
+        "original_confirmed", "later_revision", "same_day_quarterly_prior_year",
+        "later_quarterly_prior_year", "quarterly_prior_year_comparison",
+        "cninfo_unverified", "ambiguous_same_day",
+    }
+    assert set(cninfo["allowed_revision_kind"]) == {
+        "first_observed", "later_observed", "restatement", "ambiguous_same_day",
+    }
+
+    # 600518 2018：1206168292 首报仍 original；1207936073（CNINFO=2019年报）为 2018 重述，
+    # 不得 original_confirmed；值不变。
+    c600518 = con.execute(
+        "SELECT announcement_id, value, version_order, observation_kind, first_disclosure_status, "
+        "revision_kind, cninfo_time_verified, cninfo_period_type, cninfo_inferred_report_date, "
+        "report_context FROM read_parquet(?) WHERE stock_code='600518' AND period_end=DATE '2018-12-31' "
+        "AND field_name='operating_profit' ORDER BY version_order",
+        [str(parquet)],
+    ).fetchall()
+    assert c600518[0][0] == "1206168292" and c600518[0][2] == 1
+    assert c600518[0][3:7] == ("annual_report", "original_confirmed", "first_observed", True)
+    assert c600518[1][0] == "1207936073" and c600518[1][2] == 2
+    assert c600518[1][3] == "annual_report" and c600518[1][5] == "restatement"
+    assert c600518[1][4] != "original_confirmed" and c600518[1][9] == "annual_period_mismatch"
+    assert [r[1] for r in c600518] == [1358770601.52, 686920707.07]
+    # 000333：1213264815（CNINFO=2021年报）挂到 2020-12-31 的行被标 annual_period_mismatch；
+    # 2021-12-31 的同一 id 是正常年报 original。
+    e0 = con.execute(
+        "SELECT first_disclosure_status, revision_kind, report_context FROM read_parquet(?) "
+        "WHERE stock_code='000333' AND period_end=DATE '2020-12-31' AND announcement_id='1213264815' LIMIT 1",
+        [str(parquet)],
+    ).fetchone()
+    assert e0 == ("not_applicable_later_version", "restatement", "annual_period_mismatch"), e0
+    e1 = con.execute(
+        "SELECT first_disclosure_status, revision_kind, report_context FROM read_parquet(?) "
+        "WHERE stock_code='000333' AND period_end=DATE '2021-12-31' AND announcement_id='1213264815' LIMIT 1",
+        [str(parquet)],
+    ).fetchone()
+    assert e1 == ("original_confirmed", "first_observed", "annual_report"), e1
+    # 000001 2019：快报仍 express/未核验；年报（order2）CNINFO 验证为 original_confirmed。
+    e000001 = con.execute(
+        "SELECT announcement_id, period_report_flag, first_disclosure_status, cninfo_time_verified "
+        "FROM read_parquet(?) WHERE stock_code='000001' AND period_end=DATE '2019-12-31' "
+        "AND item='stockholders_equity' ORDER BY version_order",
+        [str(parquet)],
+    ).fetchall()
+    assert e000001 == [
+        ("1207246377", "express_report", "first_observed_earlier_than_frd", False),
+        ("1207305488", "annual_report", "original_confirmed", True),
+    ], e000001
+    # 603810 2017：1206095486（CNINFO=2018年报）降级；601113 2023 错配不得 original。
+    b603810 = con.execute(
+        "SELECT first_disclosure_status, revision_kind, report_context FROM read_parquet(?) "
+        "WHERE stock_code='603810' AND period_end=DATE '2017-12-31' AND announcement_id='1206095486' LIMIT 1",
+        [str(parquet)],
+    ).fetchone()
+    assert b603810 == ("first_observed_later_comparative", "later_observed", "annual_period_mismatch"), b603810
+    b601113 = con.execute(
+        "SELECT count(*), count(*) FILTER (WHERE first_disclosure_status='original_confirmed'), "
+        "count(*) FILTER (WHERE report_context='annual_period_mismatch') FROM read_parquet(?) "
+        "WHERE stock_code='601113' AND period_end=DATE '2023-12-31' AND announcement_id='1219833901'",
+        [str(parquet)],
+    ).fetchone()
+    assert b601113[0] > 0 and b601113[1] == 0 and b601113[2] > 0, b601113
+    # unmatched 定期报告不得 original；other 年报全文保留 original；floor 95 仍全 quarantine。
+    assert con.execute(
+        "SELECT count(*) FROM read_parquet(?) WHERE observation_kind IN ('annual_report','quarterly_report') "
+        "AND NOT cninfo_time_verified AND first_disclosure_status='original_confirmed'",
+        [str(parquet)],
+    ).fetchone()[0] == 0
+    assert con.execute(
+        "SELECT count(*) FROM read_parquet(?) WHERE observation_kind='annual_report' "
+        "AND cninfo_title_kind='other'",
+        [str(parquet)],
+    ).fetchone()[0] == 1_545
+    assert con.execute(
+        "SELECT count(*) FILTER (WHERE quarantine), count(*) FILTER (WHERE cninfo_time_verified) "
+        "FROM read_parquet(?) WHERE period_end_floor_applied",
+        [str(parquet)],
+    ).fetchone() == (95, 88)
 
 
 # ---------------------------------------------------------------------------

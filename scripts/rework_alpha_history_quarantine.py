@@ -31,6 +31,10 @@ if str(PROJECT_ROOT) not in sys.path:
     sys.path.insert(0, str(PROJECT_ROOT))
 
 from app.core.alpha_financial_history import (  # noqa: E402
+    CNINFO_EXTRA_COLUMNS,
+    FIRST_DISCLOSURE_STATUS_VALUES,
+    REVISION_KIND_VALUES,
+    apply_cninfo_semantics,
     apply_review_rework,
     build_trading_calendar,
     check_known_samples,
@@ -88,6 +92,14 @@ def load_main(main_db: Path) -> dict[str, Any]:
         frd["stock_code"] = frd["stock_code"].astype(str)
         frd["report_date"] = pd.to_datetime(frd["report_date"]).dt.normalize()
         frd["announce_date"] = pd.to_datetime(frd["announce_date"]).dt.normalize()
+        cninfo = con.execute(
+            "SELECT announcement_id, stock_code, announce_date, announcement_at, title_kind, "
+            "period_type, inferred_report_date, title FROM announcement_timeline"
+        ).df()
+        cninfo["announcement_id"] = cninfo["announcement_id"].astype(str)
+        cninfo["stock_code"] = cninfo["stock_code"].astype(str)
+        cninfo["announce_date"] = pd.to_datetime(cninfo["announce_date"]).dt.normalize()
+        cninfo["inferred_report_date"] = pd.to_datetime(cninfo["inferred_report_date"]).dt.normalize()
         price_dates = [row[0] for row in con.execute("SELECT DISTINCT trade_date FROM price_daily_raw").fetchall()]
         total_equity = frames["balance_sheet"][["stock_code", "report_date", "total_equity", "total_equity_parent"]].copy()
     finally:
@@ -106,6 +118,7 @@ def load_main(main_db: Path) -> dict[str, Any]:
     return {
         "frames": frames,
         "frd": frd,
+        "cninfo": cninfo,
         "main_long": main_long,
         "price_dates": price_dates,
         "total_equity": total_equity,
@@ -349,12 +362,19 @@ def main(argv: list[str] | None = None) -> int:
     if not backup.exists():
         shutil.copy2(norm_path, backup)
         print(f"[backup] {backup}", flush=True)
+    cninfo_backup = staging / "normalized" / "financial_observations.pre-cninfo.parquet"
+    if not cninfo_backup.exists():
+        shutil.copy2(norm_path, cninfo_backup)
+        print(f"[backup] {cninfo_backup}", flush=True)
     revised, audit = apply_review_rework(
         norm, frd=main["frd"], main_long=main["main_long"], trading_dates=calendar,
     )
+    revised, cninfo_audit = apply_cninfo_semantics(revised, main["cninfo"])
+    audit["cninfo"] = cninfo_audit
     print(f"[rework] rows={len(revised)} mapped_candidate={audit['mapped_candidate_rows']} "
           f"usable={audit['usable_pit_candidate_rows']} quarantine={audit['quarantine_rows']} "
-          f"ambiguous={audit['ambiguous_same_day_rows']} floor={audit['floor_rows']}", flush=True)
+          f"ambiguous={audit['ambiguous_same_day_rows']} floor={audit['floor_rows']} "
+          f"matched={cninfo_audit['matched_rows']}", flush=True)
 
     derived = derive_total_equity(revised)
     revised.to_parquet(norm_path, index=False, compression="zstd")
@@ -403,9 +423,18 @@ def main(argv: list[str] | None = None) -> int:
         "重述值挂在 2019 年报 1207936073 下）。revision_kind 不输出 correction。",
         f"没有 certified 列；全部可导入行只是 mapped_candidate（{audit['mapped_candidate_rows']:,}）或 "
         f"usable_pit_candidate（{audit['usable_pit_candidate_rows']:,}）候选，不等于公告级 PIT 认证；pit_certified 恒 False。",
-        "revision_kind = first_observed 4,966,665 / later_observed 307,048 / ambiguous_same_day 5,797；"
-        "不再叫 original/restatement。first_disclosure_status 只表达首个观测与 FRD 公告日的对齐："
-        "original_confirmed 仅=首个观测公告日==FRD announce_date，不是独立原始版认证。",
+        "【task-51】revision_kind 允许值：" + " / ".join(REVISION_KIND_VALUES) +
+        "；CNINFO period_excluded 修订版 → restatement（first_disclosure_status=later_revision）；"
+        "年报报告期错配 → later_observed/restatement。first_disclosure_status 允许值见 "
+        "summary.review_cninfo_task51.allowed_first_disclosure_status；不再凭 FRD 相等给 original_confirmed，"
+        "只有 CNINFO 匹配并验证为正常年/季报才保留 original_confirmed。",
+        "【task-51】按 announcement_id JOIN v55 announcement_timeline（5,038,543 行/231,687 ids 匹配；"
+        "announcement_date 0 不一致；公告晚于 available_at 0）。annual_report × title_kind=period_excluded → "
+        "later_revision + restatement（不 original）；annual_report × CNINFO period_type q1/semi/q3 → "
+        "quarterly_report + comparison_in_quarterly（不 annual）；period_type=annual 但 inferred_report_date≠period_end → "
+        "first_observed_later_comparative/later_observed/restatement。other 的 年报/年度报告全文 1,545 行保留 annual_report；"
+        "unmatched 定期报告（annual 26 行/quarterly 403 行）→ cninfo_unverified/not_applicable；"
+        "express/forecast 保持（绝大多数未匹配，cninfo_time_verified=False）。available_at 与 floor/quarantine 不变。",
         "值异常规则（v2）：|value|>1e15、非负科目为负、|value/main|>20或<0.05（任一版本）→ 按 (stock, period_end) 连带 "
         "quarantine；relative_diff_vs_main>15% 只判最新版本 vs 当前主表，且只隔离该行本身、不传播 group。"
         "旧版本与主表差异是历史重述本质（600518 2018 原值/重述两版均 usable/可审）。quarantine 是保守线索（含合法大额重述），"
@@ -441,6 +470,8 @@ def main(argv: list[str] | None = None) -> int:
         "normalized_columns": list(revised.columns),
         "pre_review_backup": str(backup),
         "pre_review_sha256": _sha256_file(backup),
+        "pre_cninfo_backup": str(cninfo_backup),
+        "pre_cninfo_sha256": _sha256_file(cninfo_backup),
         "quarantine_rows_parquet": str(staging / "quarantine_rows.parquet"),
         "quarantine_stock_fields_csv": str(staging / "quarantine_stock_fields.csv"),
         "quarantine_summary_json": str(staging / "quarantine_summary.json"),
@@ -461,7 +492,7 @@ def main(argv: list[str] | None = None) -> int:
             "period_report_basis": "forecast_item / sparse_summary_before_frd / sparse_summary_frd_missing / frd_match / later_than_frd / frd_missing_period_end / rich_content_before_frd / period_end_month",
             "quarantine": "值/单位异常或时点泄漏；quarantine_reason 可复算",
             "ambiguous_same_day": "同组同日多个不同值；不定序、不进 usable",
-            "first_disclosure_status": "首个观测与 FRD 公告日的对齐状态；非认证",
+            "first_disclosure_status": "CNINFO 语义：original_confirmed / later_revision / same_day_quarterly_prior_year / later_quarterly_prior_year / quarterly_prior_year_comparison / cninfo_unverified / first_observed_later_comparative / first_observed_earlier_than_frd / not_applicable_later_version / ambiguous_same_day / unknown_frd_missing；非认证",
             "certified": "已撤回：修订 normalized 无 certified 列；root 不得再以年窗口自行推导 certified",
         },
         "quarantine": {
@@ -477,6 +508,16 @@ def main(argv: list[str] | None = None) -> int:
                 "601988_2024": int(q_rows[(q_rows["stock_code"] == "601988") & (q_rows["period_end"] == pd.Timestamp("2024-12-31"))]["observation_key"].nunique()),
             },
         },
+    }
+    new_summary["review_cninfo_task51"] = {
+        "audit": cninfo_audit,
+        "allowed_first_disclosure_status": list(FIRST_DISCLOSURE_STATUS_VALUES),
+        "allowed_revision_kind": list(REVISION_KIND_VALUES),
+        "cninfo_columns": list(CNINFO_EXTRA_COLUMNS),
+        "note": "task-51：v55 CNINFO 按 announcement_id 重算；不认证、不改 value/available_at/quarantine。"
+                "root StagingData first_disclosure 白名单需新增 later_revision / same_day_quarterly_prior_year / "
+                "later_quarterly_prior_year / quarterly_prior_year_comparison / cninfo_unverified；"
+                "revision_kind 新增 restatement；period_report_flag 仍为 annual_report/quarterly_report/express_report/forecast。",
     }
     new_summary["import_guidance"] = {
         **(old_summary.get("import_guidance", {})),
@@ -496,6 +537,11 @@ def main(argv: list[str] | None = None) -> int:
         "task39_equity": "不要将 stockholders_equity 别名成 total_equity；用 normalized/derived_total_equity.parquet "
                          "（total_assets-total_liabilities 同公告版本；field_name=total_equity；usable_pit_candidate 与源行联动；"
                          "observation_kind/period_report_flag 现为 annual_report/quarterly_report）。",
+        "task51_cninfo": "normalized 现带 cninfo_* 审计列与 report_context；annual_report 已剔除季报比较数，"
+                         "original_confirmed 仅 CNINFO 验证的正常年/季报；period_excluded 修订版 first_disclosure_status=later_revision、"
+                         "revision_kind=restatement。StagingData 白名单需加 first_disclosure: later_revision, "
+                         "same_day_quarterly_prior_year, later_quarterly_prior_year, quarterly_prior_year_comparison, "
+                         "cninfo_unverified；revision_kind: restatement。",
         "task28_equity": "不要将 stockholders_equity 别名成 total_equity；用 normalized/derived_total_equity.parquet "
                          "（total_assets-total_liabilities 同公告版本；field_name=total_equity；usable_pit_candidate 与源行联动）。",
     }
