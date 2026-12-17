@@ -179,6 +179,39 @@ def load_alpha_targets(db_path: str | Path) -> list[StatusTarget]:
     ]
 
 
+def load_meta_targets(db_path: str | Path) -> list[StatusTarget]:
+    """Read all SSE/SZSE A-share securities from stock_meta, including delisted.
+
+    Used for pre-2015 status backfill: Alpha's price history only covers its
+    current target universe, so old delisted codes (e.g. 600001) are absent
+    there.  stock_meta still carries their SSE/SZSE identity.  This only
+    selects public Baostock targets; it does not invent any status.
+    """
+    import duckdb
+
+    path = Path(db_path)
+    if not path.exists():
+        raise FileNotFoundError(f"formal duckdb not found: {path}")
+    conn = duckdb.connect(str(path), read_only=True)
+    try:
+        rows = conn.execute(
+            "SELECT stock_code, exchange, name, is_listed "
+            "FROM stock_meta WHERE exchange IN ('SSE','SZSE') "
+            "ORDER BY exchange, stock_code"
+        ).fetchall()
+    finally:
+        conn.close()
+    return [
+        StatusTarget(
+            stock_code=str(code),
+            exchange=str(exchange),
+            name=str(name or ""),
+            is_listed=bool(is_listed) if is_listed is not None else None,
+        )
+        for code, exchange, name, is_listed in rows
+    ]
+
+
 def normalize_status_rows(
     response: QueryResponse,
     expected_bs_code: str,
@@ -675,6 +708,10 @@ def build_parser() -> argparse.ArgumentParser:
     parser.add_argument("--db-path", default=_default_db_path(), help="正式 DuckDB 路径（只读）")
     parser.add_argument("--staging-dir", default=str(DEFAULT_STAGING_DIR))
     parser.add_argument("--codes", default=None, help="只处理这些代码（灰测），逗号分隔")
+    parser.add_argument(
+        "--targets-from-meta", action="store_true",
+        help="从 stock_meta 的 SSE/SZSE 全量证券（含退市老股）构建目标；用于 pre-2015 状态补采",
+    )
     parser.add_argument("--limit", type=int, default=None, help="本次最多新处理 N 只（不含跳过）")
     parser.add_argument("--resume", action="store_true", default=True, help="默认续跑跳过已完成")
     parser.add_argument("--no-resume", dest="resume", action="store_false", help="忽略 completed 重新抓")
@@ -704,20 +741,26 @@ def main(argv: list[str] | None = None) -> int:
         print(json.dumps(result, ensure_ascii=False, indent=2))
         return 0
     try:
-        targets = load_alpha_targets(args.db_path)
+        targets = (
+            load_meta_targets(args.db_path)
+            if args.targets_from_meta else load_alpha_targets(args.db_path)
+        )
     except FileNotFoundError as exc:
         print(f"ERROR: {exc}", file=sys.stderr)
         return 2
     selected, unknown = _select_targets(targets, args.codes)
     if unknown:
-        print(f"ERROR: codes not in Alpha SH/SZ target set: {unknown}", file=sys.stderr)
+        print(f"ERROR: codes not in target set: {unknown}", file=sys.stderr)
         return 2
     if args.dry_run:
         print(
             json.dumps(
                 {
                     "db_path": args.db_path,
-                    "target_set": "alpha_security_price_history_SH/SZ",
+                    "target_set": (
+                        "stock_meta_SH/SZ_ALL" if args.targets_from_meta
+                        else "alpha_security_price_history_SH/SZ"
+                    ),
                     "alpha_targets": len(targets),
                     "selected": len(selected),
                     "requested_codes": sorted({t.stock_code for t in selected})[:20],
