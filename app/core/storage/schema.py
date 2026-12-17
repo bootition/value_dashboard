@@ -23,7 +23,7 @@ logger = logging.getLogger(__name__)
 
 # 当前 schema 版本（依据 S3 方案 C 快速启动依据）：
 # 任何迁移新增后必须递增对应常量，否则 skip_if_current 会错误跳过待应用迁移。
-DUCKDB_SCHEMA_VERSION = 51
+DUCKDB_SCHEMA_VERSION = 53
 SQLITE_SCHEMA_VERSION = 23
 
 # ─── v50：被判「没用」的二级索引全清单（唯一来源）─────────────────────────
@@ -1425,6 +1425,210 @@ CREATE TABLE IF NOT EXISTS financial_revision_event (
     recorded_at           TIMESTAMP NOT NULL
 );
 
+-- ─── 历史回测数据层（schema v52，2026-12-17）─────────────────────────────
+-- 只增不改：旧三表、indicator_snapshot、现有页面查询完全不动。
+-- 以下表提供退市/非上市证券的历史生命周期、原始价+交易状态、行业观测、
+-- 基准指数/成分、公司行动事件与退市终局缺口。数据由 staging 审核后按
+-- 维护脚本写入，不混入当前 latest 投影。
+
+-- 非上市/退市证券生命周期（Baostock query_stock_basic）：身份与最后记录日。
+CREATE TABLE IF NOT EXISTS security_lifecycle (
+    stock_code            VARCHAR NOT NULL,
+    exchange              VARCHAR,
+    bs_code               VARCHAR,
+    name                  VARCHAR,
+    ipo_date              DATE,
+    out_date              DATE,
+    bs_type               VARCHAR,
+    bs_status             VARCHAR,
+    name_match            BOOLEAN,
+    history_rows          BIGINT,
+    first_date            DATE,
+    last_date             DATE,
+    is_st_days            BIGINT,
+    suspended_days        BIGINT,
+    fetched_at            TIMESTAMP,
+    basic_response_hash   VARCHAR,
+    history_response_hash VARCHAR,
+    source                VARCHAR NOT NULL,
+    PRIMARY KEY (stock_code, source)
+);
+
+-- 退市/非上市股原始日线（未复权）+ 每日交易状态；用于补齐 699 只无行情缺口，
+-- 并给回测提供可成交性（tradestatus=1 才可交易）与历史 ST 标记。
+CREATE TABLE IF NOT EXISTS security_price_history (
+    stock_code   VARCHAR NOT NULL,
+    trade_date   DATE NOT NULL,
+    open         DOUBLE,
+    high         DOUBLE,
+    low          DOUBLE,
+    close        DOUBLE,
+    preclose     DOUBLE,
+    volume       DOUBLE,
+    amount       DOUBLE,
+    turnover     DOUBLE,
+    pct_chg      DOUBLE,
+    tradestatus  INTEGER,
+    is_st        INTEGER,
+    adjustflag   VARCHAR,
+    source       VARCHAR NOT NULL,
+    PRIMARY KEY (stock_code, trade_date, source)
+);
+
+-- 行业分类时间轴（新轴，独立于旧 industry_history）：协会口径 Indcd1 全史 +
+-- baostock continuation 快照。available_at 是保守可知时间，仍是观测口径，
+-- 不等于真实业务生效日；两轴不得混拼。
+CREATE TABLE IF NOT EXISTS industry_observation (
+    stock_code       VARCHAR NOT NULL,
+    report_date      DATE    NOT NULL,
+    taxonomy         VARCHAR NOT NULL,
+    taxonomy_version VARCHAR NOT NULL,
+    level1_code      VARCHAR,
+    level1_name      VARCHAR,
+    level2_code      VARCHAR,
+    level2_name      VARCHAR,
+    legacy_indcd     VARCHAR,
+    legacy_indcd_name VARCHAR,
+    legacy_same_code BOOLEAN,
+    disclosure_source VARCHAR,
+    available_at     DATE,
+    availability_basis VARCHAR,
+    in_new_scope     BOOLEAN,
+    source           VARCHAR,
+    PRIMARY KEY (stock_code, report_date, taxonomy)
+);
+
+-- 基准指数日线（价格指数，非全收益）：baostock 2004/2005 起 5 个指数。
+CREATE TABLE IF NOT EXISTS benchmark_price_daily (
+    index_code   VARCHAR NOT NULL,
+    trade_date   DATE NOT NULL,
+    open         DOUBLE,
+    high         DOUBLE,
+    low          DOUBLE,
+    close        DOUBLE,
+    volume       DOUBLE,
+    amount       DOUBLE,
+    pct_chg      DOUBLE,
+    baostock_code VARCHAR,
+    source       VARCHAR NOT NULL,
+    PRIMARY KEY (index_code, trade_date, source)
+);
+
+-- 指数成分区间：in_date / out_date 是观察快照边界，不是官方换样生效日；
+-- out_date NULL 表示截至末次快照仍在池。多段进出各一行。
+CREATE TABLE IF NOT EXISTS index_membership (
+    index_code       VARCHAR NOT NULL,
+    stock_code       VARCHAR NOT NULL,
+    in_date          DATE NOT NULL,
+    out_date         DATE,
+    in_basis         VARCHAR,
+    out_basis        VARCHAR,
+    first_seen_as_of DATE,
+    last_seen_as_of  DATE,
+    snapshots_seen   INTEGER,
+    source           VARCHAR NOT NULL,
+    PRIMARY KEY (index_code, stock_code, in_date, source)
+);
+
+-- 公司行动归一事件账本：四个源并集、冲突保留 flags，不篡改源值。
+CREATE TABLE IF NOT EXISTS corporate_action_event (
+    stock_code          VARCHAR NOT NULL,
+    event_date          DATE NOT NULL,
+    cash_per_share      DOUBLE,
+    bonus_per_share     DOUBLE,
+    transfer_per_share  DOUBLE,
+    rights_ratio        DOUBLE,
+    rights_price        DOUBLE,
+    announcement_date   TIMESTAMP,
+    dividend_source     VARCHAR,
+    share_source        VARCHAR,
+    rights_source       VARCHAR,
+    rights_price_source VARCHAR,
+    xdxr_fenhong        DOUBLE,
+    xdxr_songzhuangu    DOUBLE,
+    xdxr_peigu          DOUBLE,
+    xdxr_peigujia       DOUBLE,
+    div_dividend_per_share DOUBLE,
+    div_stock_dividend  DOUBLE,
+    div_transfer_share  DOUBLE,
+    funding_issue_price DOUBLE,
+    funding_issue_shares DOUBLE,
+    funding_raise_funds DOUBLE,
+    funding_announce_date TIMESTAMP,
+    funding_list_date   TIMESTAMP,
+    quarantine_reason   VARCHAR,
+    share_event_class   VARCHAR,
+    status              VARCHAR,
+    flags               VARCHAR,
+    sources             VARCHAR,
+    event_source        VARCHAR,
+    alpha_match         VARCHAR,
+    overlay_action      VARCHAR,
+    alpha_D             DOUBLE,
+    alpha_share         DOUBLE,
+    alpha_numerator     DOUBLE,
+    alpha_denominator   DOUBLE,
+    alpha_announce_date TIMESTAMP,
+    alpha_pay_date      TIMESTAMP,
+    alpha_announcement  VARCHAR,
+    PRIMARY KEY (stock_code, event_date)
+);
+
+-- 退市/换股终局缺口标记：免费源拿不到现金选择权/换股比例时不得默认末行兑现。
+CREATE TABLE IF NOT EXISTS security_terminal_status (
+    stock_code        VARCHAR PRIMARY KEY,
+    name              VARCHAR,
+    listing_date      DATE,
+    is_listed         BOOLEAN,
+    market_group      VARCHAR,
+    price_rows        BIGINT,
+    first_price_date  DATE,
+    last_price_date   DATE,
+    xdxr_rows         BIGINT,
+    dividend_rows     BIGINT,
+    settlement_status VARCHAR,
+    flags             VARCHAR
+);
+
+-- AlphaPilot 免费 opendata `financials/cn`（2014–2026 按公告年）字段级观测：
+-- 5,279,510 行；original 4,968,494 / restatement 311,016（都是“该值所在定期报告
+-- 的公告日”口径，不是更正公告生效日；中间更正公告需另由 CNINFO 时间轴校准）。
+-- pit_certified 全部 FALSE：本表是外部厂商重建的原始披露/比较数，不能冒充已认证。
+CREATE TABLE IF NOT EXISTS financial_history_observation (
+    observation_key      VARCHAR PRIMARY KEY,
+    stock_code           VARCHAR NOT NULL,
+    source_symbol        VARCHAR,
+    statement            VARCHAR,
+    item                 VARCHAR NOT NULL,
+    field_name           VARCHAR,
+    mapping_kind         VARCHAR,
+    observation_kind     VARCHAR,
+    period_start         DATE,
+    period_end           DATE NOT NULL,
+    value                DOUBLE,
+    unit                 VARCHAR,
+    announcement_id      VARCHAR,
+    announcement_date    DATE,
+    available_at         TIMESTAMP NOT NULL,
+    available_precision  VARCHAR,
+    version_group_key    VARCHAR,
+    version_order        BIGINT,
+    version_count        BIGINT,
+    previous_observation_key VARCHAR,
+    revision_kind        VARCHAR,
+    value_changed_from_previous BOOLEAN,
+    is_same_value_repeat BOOLEAN,
+    is_latest_version    BOOLEAN,
+    timing_flag          VARCHAR,
+    period_end_floor_applied BOOLEAN,
+    same_announced_multiple_announcements BOOLEAN,
+    pit_certified        BOOLEAN NOT NULL DEFAULT FALSE,
+    source               VARCHAR,
+    source_file          VARCHAR,
+    source_sha256        VARCHAR,
+    source_row_no        BIGINT
+);
+
 
 """
 
@@ -2640,7 +2844,9 @@ def init_duckdb_schema(store: DuckDBStore) -> None:
     # 放在事务外的第二个理由：索引清理失败不能回滚/阻塞主 schema 迁移。
     result = drop_useless_secondary_indexes(store)
     v50_recorded = _record_v50_drop_migration(store, result)
-    _record_financial_versions_migration(store, v50_recorded=v50_recorded)
+    v51_recorded = _record_financial_versions_migration(store, v50_recorded=v50_recorded)
+    v52_recorded = _record_history_layer_migration(store, v51_recorded=v51_recorded)
+    _record_market_history_migration(store, v52_recorded=v52_recorded)
     logger.info("DuckDB schema 初始化完成")
 
 
@@ -2678,6 +2884,8 @@ def _record_v50_drop_migration(store: DuckDBStore, result: dict[str, Any]) -> bo
             # v51（财务版本仓）依赖 v50 的清理证书：50 被撤销时 51 也必须撤销，
             # 否则 MAX(version) 会停在 51 把 v50 的「失败即重试」锁死。
             connection.execute("DELETE FROM schema_migrations WHERE version = 51")
+            connection.execute("DELETE FROM schema_migrations WHERE version = 52")
+            connection.execute("DELETE FROM schema_migrations WHERE version = 53")
         else:
             connection.execute(
                 """
@@ -2745,6 +2953,76 @@ def _record_financial_versions_migration(
             ON CONFLICT (version) DO NOTHING
             """,
             [V51_FINANCIAL_VERSIONS_DESCRIPTION],
+        )
+    return True
+
+
+V52_HISTORY_LAYER_DESCRIPTION = (
+    "历史回测数据层: security_lifecycle / security_price_history / industry_observation / "
+    "benchmark_price_daily / index_membership / corporate_action_event / security_terminal_status"
+)
+
+
+def _record_history_layer_migration(store: DuckDBStore, *, v51_recorded: bool) -> bool:
+    """v52 条件记账：只有 v51 已记账且存在时才写 52；否则撤销 52 让下次重跑。
+
+    新表都在 ``DUCKDB_SCHEMA_V1`` 中幂等建出；记账只控制 ``MAX(version)`` 和
+    ``skip_if_current`` 快速启动。沿用 v51 的清理链：v50 未清干净或 v51 未记账，
+    就删除 52，防止 MAX(version) 提前停在 52 把重试锁死。
+    """
+    with store.transaction() as connection:
+        v51_row = connection.execute(
+            "SELECT 1 FROM schema_migrations WHERE version = 51"
+        ).fetchone()
+        if not v51_recorded or v51_row is None:
+            connection.execute("DELETE FROM schema_migrations WHERE version = 52")
+            logger.warning("v52: v51 未记账 → 不写 v52，MAX(version) 保持 < 52，下次启动重试")
+            return False
+        connection.execute(
+            """
+            INSERT INTO schema_migrations (version, description)
+            VALUES (52, ?)
+            ON CONFLICT (version) DO NOTHING
+            """,
+            [V52_HISTORY_LAYER_DESCRIPTION],
+        )
+    return True
+
+
+V53_MARKET_HISTORY_DESCRIPTION = (
+    "历史市场数据补充: financial_history_observation(AlphaPilot 2014–2026字段观测) + "
+    "corporate_action_event combined overlay columns"
+)
+
+
+def _record_market_history_migration(store: DuckDBStore, *, v52_recorded: bool) -> bool:
+    """v53 条件记账：只有 v52 已记账才写 53；否则撤销 53，防 MAX 提前锁死。"""
+    with store.transaction() as connection:
+        # 正式库 v52 已建表时补 overlay 的 10 列（新库在 DDL 里已含，IF NOT EXISTS 幂等）。
+        for column, kind in (
+            ("event_source", "VARCHAR"), ("alpha_match", "VARCHAR"),
+            ("overlay_action", "VARCHAR"), ("alpha_D", "DOUBLE"),
+            ("alpha_share", "DOUBLE"), ("alpha_numerator", "DOUBLE"),
+            ("alpha_denominator", "DOUBLE"), ("alpha_announce_date", "TIMESTAMP"),
+            ("alpha_pay_date", "TIMESTAMP"), ("alpha_announcement", "VARCHAR"),
+        ):
+            connection.execute(
+                f"ALTER TABLE corporate_action_event ADD COLUMN IF NOT EXISTS {column} {kind}"
+            )
+        v52_row = connection.execute(
+            "SELECT 1 FROM schema_migrations WHERE version = 52"
+        ).fetchone()
+        if not v52_recorded or v52_row is None:
+            connection.execute("DELETE FROM schema_migrations WHERE version = 53")
+            logger.warning("v53: v52 未记账 → 不写 v53，MAX(version) 保持 < 53，下次启动重试")
+            return False
+        connection.execute(
+            """
+            INSERT INTO schema_migrations (version, description)
+            VALUES (53, ?)
+            ON CONFLICT (version) DO NOTHING
+            """,
+            [V53_MARKET_HISTORY_DESCRIPTION],
         )
     return True
 

@@ -43,7 +43,7 @@ _MATERIALIZING_RUNS: list[str] = []
 _MIN_EXPECTED_TABLES = 40
 #: schema_migrations 的终态（最大版本 51）。v50 是**条件记账**：只有二级索引真清干净了
 #: 才写 50，否则不写并让下次启动重试；v51 版本仓只在 v50 已记账时才落库。
-_EXPECTED_MAX_MIGRATION_VERSION = 51
+_EXPECTED_MAX_MIGRATION_VERSION = 53
 
 #: 上一条隔离性用例留下的痕迹（见 ``test_previous_test_writes_are_invisible_here``）。
 _PREVIOUS_WRITES: dict[str, object] = {}

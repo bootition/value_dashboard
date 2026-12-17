@@ -99,14 +99,16 @@ def test_v51_upgrade_keeps_existing_projection_rows_and_is_idempotent(
     )
     assert 51 in _migration_versions(duck)
 
-    # 模拟 v50 终态：新表与新记账号都还不存在。
+    # 模拟 v50 终态（仅针对 v51 版本仓；v52 记账一并撤掉，否则 MAX 不会回到 50）。
     duck.write_query(f"DROP TABLE {EVENT_TABLE}")
     duck.write_query(f"DROP TABLE {VERSION_TABLE}")
     duck.write_query("DELETE FROM schema_migrations WHERE version = 51")
+    duck.write_query("DELETE FROM schema_migrations WHERE version = 52")
+    duck.write_query("DELETE FROM schema_migrations WHERE version = 53")
     assert max(_migration_versions(duck)) == 50
     assert VERSION_TABLE not in _tables(duck)
 
-    # MAX(version)=50 != DUCKDB_SCHEMA_VERSION(51)：快速启动必须回落完整 init。
+    # MAX(version)=50 != DUCKDB_SCHEMA_VERSION：快速启动必须回落完整 init。
     init_all_schema(duckdb_store=duck, sqlite_store=sqlite, skip_if_current=True)
 
     assert {VERSION_TABLE, EVENT_TABLE} <= _tables(duck)
