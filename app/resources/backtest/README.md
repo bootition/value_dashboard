@@ -96,7 +96,33 @@ max 5.93% (1/30 >5%) from Baostock `MBRevenue` vs total operating revenue.
 Residual U is 54, all in the 2020 cohort and all genuinely late annual
 reports (pubDate May–June 2020 after cutoff); 2016–19 and 2021–24 have U=0. Do not cite supplemented runs as raw-data
 completion, certified financial statements, alpha or OOS evidence; independent
-review (`review10`/`review11`) is required and still overall PARTIAL.
+review (`review10`/`review11`/`review13`) is required and still overall PARTIAL.
+
+### Opt-in CNINFO official dividend action overlay
+
+A second opt-in staging `backtest-staging-supplemented-baostock-actions/`
+adds official CNINFO dividend-implementation records (via AkShare
+`stock_dividend_cninfo`; 3,353 rows for 232 of 318 action-unprovable codes;
+86 empty -> fail-closed) as an **action overlay** on the strict staging
+actions. Rules: sum official rows at the same ex-date; require implementation
+announcement <= ex-date; skip events with `rights_ratio`; skip holder-sensitive
+descriptions (限售/流通/无限售/大股东/中小股东/差异化); require nonzero official
+values. 99 events overridden (88 value-identical + 11 official overrides; 5
+holder-sensitive skipped); actions sha `17e2d738…`, manifest sha `cabce442…`;
+audit exposes source/sha/counts and warning `OFFICIAL_CNINFO_DIVIDEND_ACTION_OVERLAY`.
+The old `actions-return-staging/corporate_action_ledger.parquet` is a **stale
+lenient ledger** and must not be used to resolve conflicts; strict
+`backtest-staging/actions.parquet` is the current version.
+
+With supplement + action overlay, the 200d walk-forward gives: overall PARTIAL
+with only unprovable-ratio; 2023 OOS becomes CERTIFIED so **OOS 3/3 are
+cohort-level CERTIFIED (2022, 2023, 2024)**; in-sample only 2021 CERTIFIED
+(2016–2020 remain PARTIAL on group unprovable); `oos_claimable=false` because
+not all 9 cohorts are certified. OOS aggregate remains reversed: lift 0.829,
+A density 41.98% vs B 50.38%, median A −5.31% vs B +9.93%, A better in only
+1/3. Residual unprovable is mostly complete events on suspended/no-price-bar
+ex-dates (150), no-official/rights/placeholder events (149), price tails,
+delist settlement, limit-up, missing bars: no alpha/OOS evidence.
 
 Certified/long-term claims require: all history/status/terminal coverage gates,
 total-return benchmark, clean action/return evidence, frozen pre-registration
