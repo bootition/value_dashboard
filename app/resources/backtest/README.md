@@ -403,7 +403,7 @@ variable holding period (exit deferral up to 431 trading days) and entry
 deferral to first tradable bar; not alpha/prospective OOS/live; 16 true
 delistings unresolved within tolerance.
 
-### Conservative holder-class dividends (restriction-based only) + resumption-window Sina v4b — current run (unprov 44)
+### Conservative holder-class dividends (restriction-based only) + resumption-window Sina v4b — earlier run (unprov 44; holder policy still current)
 
 Current staging `backtest-staging-supplemented-baostock-actions-sina3b-terminals/`
 (hardlinks of sina2-terminals; updated actions + actions manifest; terminals and
@@ -458,6 +458,80 @@ terminal 8 settled/16 missing unchanged; max exit defer 231/effective holding
 only, historical backfill, opt-ins (entry susp90, exit deferral to 431 trading
 days, bridge), restriction-based tranche only / identity-based holder dividends
 fail-closed, 16 true delistings unsettled within tolerance.
+
+### Placeholder/provisional dedup + suspended-day complete-event bridge — current run (unprov 26)
+
+Current staging `backtest-staging-supplemented-baostock-actions-sina4-terminals/`
+(hardlinks of sina3b-terminals; updated actions + manifest; terminals unchanged;
+actions sha `734557d0…`, manifest sha `f7d59b92…`, hash_verified) makes two
+changes:
+
+1. **Drop 20 stale duplicate rows** (17 `placeholder_ex_date` + 3 stale
+   `alpha_only` provisional) whose cash is fully accounted for by actual
+   complete/provisional events already in the non-target ledger: priority
+   exact single (≤1e-5, nearest) > exact sum of two actual dividends (≤1e-5,
+   nearest pair) > rounded-to-cent single (≤0.005, same cent, nearest). No new
+   date or amount is invented and no actual event is modified. Actions rows
+   65,178 → 65,158; `placeholder_dedup` in manifest/audit lists all 20 removed
+   rows + matched actual event(s)/dates/days. Examples: 600175 .015 = .005
+   (2016-10-31, in window) + .01 (2017-06-09, after exit); 600705 2017 .07 =
+   .015 (2017-11-20) + .055 (2018-07-26, after exit); 2018 .039 = 2018-12-28;
+   2019 .036 = 2019-12-18; 2020 .217 = .105 (2020-10-23) + .112 (2021-08-05,
+   after exit); 000418 two 4.0 placeholders = 2019-04-23 4.0 (after exit);
+   000627 .03×2 = 2018-10-12; 2019 .03 = 2019-09-26; .13 = .03 + .10
+   (2020-05-20, after exit); 600090 .2 = 2018-12-26; 600837 .53 = .28
+   (2020-11-27) + .25 (2021-07-29, after exit); 601028 .099 = .064
+   (2022-11-11) + .035 (2023-06-30, after exit); 601059 .037 = 2024-10-25;
+   601198 .054 = 2024-10-15; 002147 .5 = 2017-09-18 (cash .5 + transfer .3);
+   002129 .10 stale provisional = 2023-06-16 (.10 + transfer .25); 300042 .05
+   = 2023-06-16; 600157 .00555 ≈ 2024-11-15 .00556. Full rows:
+   `placeholder_dedup_evidence.json`. Overlay counts unchanged (overrides 248 /
+   same 101 / override 147; holder 3 with identity 3 fail-closed; Sina 146;
+   terminal 8/16).
+2. **Opt-in suspended-day complete-event bridge** (`bridge_suspended_day_events:
+   true` in the new execution definition `…_exec_bridge_exitdefer_entrysusp_dedup_suspbridge.json`):
+   a complete, rights-0 event whose ex-date falls on a **suspended bar**
+   (bar exists, tradestatus=0) is bridged to the next tradable bar with the
+   same fail-closed checks as the missing-bar bridge (unique target, no target
+   event, target after ex-date; default false and legacy bridge policy alone
+   do NOT bridge it). Only 3 such events exist in 2015+ staging (000016
+   2015-07-20; 600122 2016-05-20/2018-06-25); currently only 600122 2018
+   matters. `bridged_from` records missing_bar vs suspended_bar; audit
+   `suspended_day_bridged_total=1`, bridge total **207** (206+1), warning
+   `SUSPENDED_DAY_COMPLETE_EVENTS_BRIDGED`. 600122 (entry 2018-05-03, event
+   2018-06-25 on suspended bar, next tradable 2018-11-02 at 6.66, prior 7.40)
+   becomes PROVABLE with gross **−48.516%** (bridge 1, suspended 1). 000916
+   still fails closed: its two complete events map to the same target
+   2017-06-28 (multi-event uniqueness rule), so its tail stays UNPROVABLE.
+   Also fixed `is_ignorable_decline_rights_price`: empty flags with partial=True
+   are no longer treated as ignorable; only exactly `{"rights_price_missing"}`
+   may be ignored (synthetic suspended fixture exposed the old PROVABLE bug;
+   tests added).
+
+Run `…-sina4-terminals-entrysusp90-suspbridge-exitdefer-delistfix.json` (run
+`bt-2f93c3ef…`, snapshot `b448653b…`, result `2f93c3ef…`): still **9/9
+CERTIFIED**, overall CERTIFIED, reason_codes=[], `oos_claimable=true`. **Unprov
+falls 44→26**; residual 26 = **16 delist settlements (16 no-compensation missing; the 8
+settled fixed-deal entries are PROVABLE) + 8 price tails (000029, 000916,
+002075, 300028, 002013, 002002, 600225, 600837) + 1 missing bar (002071) + 1
+action_partial (600989 2024A identity-based holder dividend fail-closed)**. Cohort counts:
+2016 B4/2229=.179%; 2017 B0; 2018 B2/2733=.073%; 2019 B0; 2020 B2/3101=.064%
+(U54); 2021 B2/3295=.061%; 2022 B6/3734=.161%; 2023 B2/4189=.048%; 2024
+A_u=1/224=.446% + B_u=7/4520=.155% (cohort total 8). **18 entries become newly
+PROVABLE** (only changes vs v4b): 600175 −2.044%; 600705 2017 −11.337%, 2018
++13.731%, 2019 −18.718%, 2020 +5.259%; 002147 tail +20.457% (exit 2018-11-01,
+defer168); 000418 −16.666%; 000627 2018 −7.428%, 2019 −7.199%; 600090 −28.518%;
+600122 −48.516% (bridge); 600837 −4.793%; 601028 −31.803%; 002129 −58.828%;
+300042 +18.31%; 600157 +11.428%; 601059 +3.168%; 601198 +34.421%. exit
+deferred total **404** (403+1; 002147), max defer 231/effective holding 431;
+bridge 207. OOS: lift **0.834290**<1, A density 41.98% vs B50.37%, median A
+−5.3098% vs B+9.925%, A better 1/3; IS lift1.407676, A37.85 vs B29.47, 5/6,
+median4/6; overall lift1.281119, A40.87 vs B35.04, 6/9, median5/9. Still
+reversed, no alpha. Claim boundary unchanged: data/sample gate only; historical
+backfill; opt-in entry susp90 / exit deferral (to 431 trading days) / bridges;
+holder restriction-only with identity fail-closed; 16 true delistings unsettled
+within 1% tolerance; 20 Sina unmatched; subscribe rights not modelled; derived
+annual supplement approximation; not live/prospective strategy evidence.
 
 Certified/long-term claims require: all history/status/terminal coverage gates,
 total-return benchmark, clean action/return evidence, frozen pre-registration
