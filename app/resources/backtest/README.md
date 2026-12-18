@@ -1037,10 +1037,11 @@ first 160 SSE/SZSE A codes: **143 succeeded / 17 failed**, 391 attempts,
   the 2025-05 cutoff. **NOT PIT-certified.**
 - 2024 vs Alpha: debt-excl-lease **eq137 / neq1 / missing5**; the 137 eq consist
   of **101 annual_report + 36 quarterly_report** staging observations (annual-
-  only eq101/neq1); **neq = 000513 丽珠集团: EM short+long+bond+due
-  3,968,780,198.36 vs Alpha interest_bearing_debt 5,905,625.23 — a major
-  discrepancy requiring official-report reconciliation; do not trust either
-  blindly**; missing5 = 000001 bank (EM bond695.2bn+lease5.41bn, Alpha debt
+  only eq101/neq1); **neq = 000513 丽珠集团: EM short+long+due 3,969,477,198.36 vs Alpha
+  latest interest_bearing_debt 5,905,625.23 — a major discrepancy (Alpha
+  ORIGINAL 2025-03-28 = 3,969,477,198.36 = EM/DB; Alpha latest 2026-03-26 is
+  anomalous) requiring official-report reconciliation; do not assert either
+  side correct**; missing5 = 000001 bank (EM bond695.2bn+lease5.41bn, Alpha debt
   missing), 000410/000528/000539 (EM components present, Alpha missing), 000563
   (both missing; EM only lease). Capex: **eq135 / neq2 / missing6**; neq =
   **000090 天健 EM145,396,995.68 vs Alpha1,302,507.26** and **000513 丽珠
@@ -1051,6 +1052,27 @@ first 160 SSE/SZSE A codes: **143 succeeded / 17 failed**, 391 attempts,
   workers), add delisted source, original-version/external reconciliation,
   mapping audit, then independent certification. P industry panel remains
   blocked.
+
+**Precision/review32 notes for shard1 (no data rerun):** the 2024 Alpha comparison uses the
+**latest available_at version per (code, field)** at 2024-12-31 (staging has
+annual/quarterly rows; using first/original rows would give 129eq/9neq —
+e.g. 000058/000423/000422/000425/000498/000523/000552/000561 latest 2026-updated
+Alpha equals EM while older first rows differ). With the latest-version rule:
+debt eq137+neq1+missing5 (annual 101eq+1neq + quarterly 36eq); capex
+eq135+neq2+missing6. The corrected 000513 EM debt-excl value is
+**3,969,477,198.36** (short2.455bn+long1.465735112bn+due48.742m); Alpha ORIGINAL
+(2025-03-28) and DB components also equal 3,969,477,198.36/capex570,155,693.35,
+whereas Alpha LATEST (2026-03-26) shows 5,905,625.23/94,945,905.22; for 000090,
+EM/DB capex 145,396,995.68 vs Alpha latest 1,302,507.26 (Alpha only one capex
+row). These are **unresolved Alpha-latest anomalies requiring official annual
+report reconciliation**; do not call EM wrong or Alpha correct. Collector P2
+(non-blocking, before full scale): a single-table success with the other table
+failing currently makes the whole code a failure (current 17 failures had both
+tables fail, no loss; add balance_ok/cashflow_ok + partial ledger/retry-failed-
+only-table); retry_failed todo order remains code order/limit may pick
+unattempted first; failure-file rewrite before retry is non-atomic; workers<=1
+serial branch lacks worker-exception catch; attempts_sum includes both tables
+(391=289 success attempts +17×6 fail attempts).
 
 Certified/long-term claims require: all history/status/terminal coverage gates,
 total-return benchmark, clean action/return evidence, frozen pre-registration
