@@ -775,7 +775,9 @@ capco_association L1, as_of 2025-05-06, lookback 5, hurdle .08 after-tax) and
   rows, interest_bearing_debt has 3,795 rows /3,753 codes and **0 usable** (all
   nonusable-with-value), while capex has 5,290 rows/5,159 codes and **0
   usable** (all not_mapped). The staging loader excludes such not-usable rows
-  from the PIT ledger, so annual_obs has no debt/capex → invested_capital
+  from the PIT ledger (in a 3-code diagnostic, 367 rows excluded = 367
+  not-usable = 267 not_mapped + 100 quarantined; the 100 quarantined are a
+  subset of the 367, not additional), so annual_obs has no debt/capex → invested_capital
   (`total_equity + debt`) is None → ROIC fails with `missing_prior_capital`;
   capex_to_ocf/fcf_to_net_profit are null for the same reason. There are no
   alternative short-term/long-term/bond fields in staging (only
@@ -783,7 +785,11 @@ capco_association L1, as_of 2025-05-06, lookback 5, hurdle .08 after-tax) and
   (correcting an earlier narrow-subset false all-empty caused by omitting that
   argument): 600519 and 000002 have usable operating_profit/total_profit/
   income_tax/total_equity but debt=None and invested_capital_end/avg=None →
-  ROIC None (missing_prior_capital); 000001 (bank) additionally lacks
+  roic_operating=None (`missing_prior_capital`) for both; for 000002, 2024
+  roic_nopat is additionally None for `nonpositive_pretax_profit` (total_profit
+  −47.19bn; effective tax None), while its 2023 roic_nopat was
+  missing_prior_capital; 600519's tax rate/ROE compute normally. 000001 (bank)
+  additionally lacks
   operating_profit/tax (separate structural missing). This is NOT a formula bug.
   **Repair options (NOT implemented this round):** (1) preferred for PIT/trust:
   map/collect official statement line items (short-term borrowings, long-term
@@ -807,7 +813,7 @@ industry screen/backtest entry remain open big-picture gaps (goal active).
 
 Independent flash review27 passed this industry-panel gap stage: P run FAIL with 0 rows/5146 unknown, L run PARTIAL with 19 rows/5146/backtest_eligible=false/pit_only=false/latest_restated_used=true; ROIC four metrics all 19/19 null and capex_to_ocf/fcf_to_net_profit also 19/19 null; universe/coverage/audit/hashes consistent; ROIC root cause remains undiagnosed/unfixed; no trusted PIT industry panel / no usable industry-ROIC screen or backtest; do not present the L descriptive statistics as certified industry conclusions or alpha. Primary 9/9/22 and extended 10/10 structural-post-selection unchanged.
 
-Independent flash review28 passed the ROIC root-cause diagnosis stage: all 2024 annual interest_bearing_debt (3,795 rows) and capex (5,290 rows) are not_mapped/unusable; staging excludes them; sample 600519/000002 have debt=None/invested capital=None → ROIC missing_prior_capital; no alternative debt fields; root cause diagnosed but NOT fixed; industry PIT/ROIC panel still unavailable; repair options and prohibitions recorded.
+Independent flash review28 passed the ROIC root-cause diagnosis stage: all 2024 annual interest_bearing_debt (3,795 rows) and capex (5,290 rows) are not_mapped/unusable; staging excludes them; sample 600519/000002 have debt=None/invested capital=None → roic_operating missing_prior_capital (000002 2024 roic_nopat additionally nonpositive_pretax_profit; 2023 missing_prior_capital); excluded367=not_usable367=not_mapped267+quarantined100 (100 quarantined a subset); no alternative debt fields; root cause diagnosed but NOT fixed; industry PIT/ROIC panel still unavailable; repair options and prohibitions recorded.
 
 Certified/long-term claims require: all history/status/terminal coverage gates,
 total-return benchmark, clean action/return evidence, frozen pre-registration
