@@ -124,6 +124,33 @@ A density 41.98% vs B 50.38%, median A −5.31% vs B +9.93%, A better in only
 ex-dates (150), no-official/rights/placeholder events (149), price tails,
 delist settlement, limit-up, missing bars: no alpha/OOS evidence.
 
+### Opt-in suspension corporate-action bridge + entry deferral
+
+`execution.suspension_action_policy` defaults to `fail_closed`. The opt-in
+`bridge_to_next_tradable_bar` maps ONLY a `complete` event whose ex-date has no
+price bar (typically suspended over ex-date) onto the next tradable bar in the
+window, applying the same event factor to prior bar close -> resumption close:
+`(close*(1+transfer+bonus)+cash)/prev_close` (hand test: 9*1.1+0.5 over 10 =
+1.04). Fail-closed when no next tradable bar exists, multiple events map to one
+bar, or the target bar already has an event. Late announcements are still
+checked at original ex-date; provisional/quarantined/unresolved events are NEVER
+bridged. Audit records per-entry bridge count, total, policy and warning
+`SUSPENSION_ACTION_BRIDGED_EVENTS`. `entry_defer_days=5` in the exec variant
+only defers buys blocked at T+1 (e.g. limit-up sealed); normal entries are
+unchanged, and exits/roles are unchanged.
+
+`exploratory_quality_compounder_stock_walkforward_2022_2024_exec_bridge.json`
+(same rule/thresholds/freeze evidence; exec-only variant) + supplement +
+official action overlay + bridge yields: bridge total 150 (matches
+complete-no-bar); **6/9 cohort CERTIFIED** (in-sample 2019, 2020, 2021;
+OOS 2022, 2023, 2024); 2016–2018 remain PARTIAL on group unprovable
+(A_u 6.09/4.32/1.79%, B_u 8.57/9.44/1.17%); overall PARTIAL with only
+unprovable-ratio; `oos_claimable=false`; OOS lift 0.832, A density 41.98% vs
+B 50.31%, median A −5.31% vs B +9.86%, A better 1/3; in-sample lift 1.417,
+density A 36.86% vs B 29.52%, density 5/6, median 4/6. No alpha/OOS evidence.
+The earlier exec-bridge run with bridge_total 166 (before enforcing
+complete-only bridging) is superseded; v2 is the only valid run.
+
 Certified/long-term claims require: all history/status/terminal coverage gates,
 total-return benchmark, clean action/return evidence, frozen pre-registration
 evidence with committed `source_commit`, walk-forward/OOS roles, and
