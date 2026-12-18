@@ -311,6 +311,56 @@ successor swap price vs market close on settlement date) and 000666 an
 explicit valid-exercise assumption; integration is for a later reviewed stage,
 so the 24 true delistings remain the dominant residual now.
 
+### Terminal settlement overlay: 8/24 true delistings settled, 16 remain unsettled (current run)
+
+New opt-in staging `backtest-staging-supplemented-baostock-actions-sina2-terminals/`
+(hardlinks of sina2 + updated `terminals.parquet` + `terminal_settlements_manifest.json`;
+terminals sha `ebc255f4…`, manifest sha `4d8eb68b…`) settles **8 of the 24 true
+delistings** from public final announcements (`delist-settlement-research-flash.md`,
+`delist-settlement-candidates.json`, PDFs in `agent-1-raw/`):
+
+- **7 swap mergers at FIXED ANNOUNCED consideration**: `successor_price` = the
+  successor's announced swap/issue price (000748 13.04, 600005 4.60, 600270
+  5.24, 000418 40.74, 600317 1.69, 600068 1.96, 600723 33.39) with the announced
+  target->successor ratios (1.8437, 0.56, 3.8225, 1.15144821, 1.503, 4.4337,
+  0.3058); per-old-share value = ratio*successor_price (24.041848, 2.576,
+  20.0299, 46.91, 2.54007, 8.690052, 10.210662), matching the announced target
+  swap prices (rounding); `cash_per_old_share=0`, dissenters' cash option not
+  added. Market-close sensitivity at the first tradable successor date after
+  out_date is disclosed separately (`terminal_settlement_sensitivity.json`;
+  e.g. 000418 60.00 vs fixed 46.91, 600068 12.19 vs fixed 8.69, 000748 19.03
+  vs fixed 24.04) but is NOT used by the engine.
+- **1 cash offer**: 000666 经纬纺机 9.24 yuan/share under the explicit
+  assumption of valid exercise in 2023-10-13..19 (non-automatic; 279,188,175
+  valid exercises; non-exercising holders get no cash).
+- **16 no-cash-compensation delistings remain `delist_settlement_missing`**
+  (never filled with 0 or last price; no public cash settlement price): 600656,
+  000979, 300090, 600074, 002450, 000585, 000835, 002260, 603157, 603996,
+  300330, 000861, 000982, 002505, 600297, 600321.
+
+Run `…-sina2-terminals-exitdefer-delistfix.json` (run `bt-4f0ba835…`, snapshot
+`939a1afd…`, result `4f0ba835…`): still **9/9 CERTIFIED**, overall CERTIFIED,
+reason_codes=[], `oos_claimable=true` at the data/sample gate. **Unresolved
+falls 67→59** (2016 B 7/2229=0.314%; 2017 B 3/2404=0.125%; 2018 13=.476%;
+2019 5=.159%; 2020 4=.129%; 2021 3=.091%; 2022 8=.198%; 2023 4=.095%; 2024
+12=.253%); residual 59 = **16 delist settlements + 12 price tails + 12 missing
+bars + 13 action_unresolved + 5 action_partial + 1 late announcement**. The 8
+settled entries become PROVABLE with gross returns 000748 +19.499%, 600005
+−22.175%, 600270 +9.319%, 000418 −13.673%, 600317 +20.829%, 600068 +21.931%,
+600723 +23.168%, 000666 −1.24% (including holding-period distributions).
+exit_deferred_total 399 / bridge 206 / overlay 242 unchanged. Audit now carries
+`terminal_settlements` (policy, shas, counts, per-code settled list with source
+URLs/dates/assumptions), `delisted_entries=24`,
+`delist_settlement_unresolved_entries=16`,
+`delisted_settlements_settled_entries=8`, warnings
+`TERMINAL_SETTLEMENT_OVERLAY` and `DELIST_SETTLEMENT_UNRESOLVED_ENTRIES`.
+OOS aggregate remains reversed and unchanged (lift 0.832679<1, A 41.98% vs B
+50.37%, median A −5.31% vs B +9.93%, A better 1/3); IS lift 1.40776, density
+A 37.85% vs B 29.48%, density 5/6, median 4/6. Claim boundary unchanged: not
+strategy alpha/prospective OOS/live evidence; fixed merger consideration is
+contractual value, not bank cash; 000666 is assumption-based; 16 true
+delistings remain unresolved and within the 1% allowance.
+
 Certified/long-term claims require: all history/status/terminal coverage gates,
 total-return benchmark, clean action/return evidence, frozen pre-registration
 evidence with committed `source_commit`, walk-forward/OOS roles, and
