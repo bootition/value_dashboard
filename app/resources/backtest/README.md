@@ -403,6 +403,58 @@ variable holding period (exit deferral up to 431 trading days) and entry
 deferral to first tradable bar; not alpha/prospective OOS/live; 16 true
 delistings unresolved within tolerance.
 
+### Holder-class public-tranche dividends (600989) + resumption-window Sina v4 — current run
+
+Current staging `backtest-staging-supplemented-baostock-actions-sina3-terminals/`
+(hardlinks of sina2-terminals; updated actions + actions manifest; terminals and
+terminal manifest unchanged) adds two things:
+
+1. **Holder-class public tranche for 600989 (6 official CNINFO events).** CNINFO
+   implementation records give different cash rates by holder class. The
+   backtest buys open-market non-restricted A shares, so the **public-holder
+   tranche** is used: 流通股/无限售股/中小股东 rates; 限售股/大股东 rates are
+   excluded and the weighted `派息比例` column is NOT used. Announcement dates
+   are the official implementation announcement dates (all ≤ ex-date):
+   2020-06-04 .32091 (ann 05-29); 2022-05-12 .321 (05-05); 2022-12-27 .1841
+   (12-21); 2024-07-24 .3158 (07-18); 2025-05-13 .4598 (05-07); 2026-04-28
+   .4921 (04-22). Five provisional events become complete; the previously
+   complete 2020-06-04 .28 is overridden to .32091. This is an explicit
+   **holder-identity policy assumption** (small public investor), not a
+   single-rate all-holder official dividend; a conservative alternative is to
+   leave holder-differentiated events fail-closed. Audit exposes
+   `holder_class_dividends` (provider_kind `official_cninfo_holder_class`,
+   events/descriptions/policy/announcement dates).
+2. **Sina v4 target extension (3 resumption-window rights events).** The three
+   new-window provisional actions that blocked exit deferral are resolved:
+   002017 2019-02-28 配股3.0@4.04 (ann 2019-02-15), 600459 2019-03-01
+   3.0@10.38 (ann 2019-02-18), 000901 2020-03-06 2.1@6.97 (ann 2020-02-24);
+   old mis-added bonus fields become 0 and rights ratio/price stay official.
+   Codes 129 / target keys 166; **146 resolved** (13 same +133 override, 20
+   unmatched); raw dividends/rights 2,255/92; total overlay **251** (CNINFO 99
+   + Sina 146 + holder 6; same 101, override 150, holder_skips 5); actions sha
+   `b35ffb33…`, manifest sha `f3137571…` (hash_verified=True; terminal
+   706/8/698 hash+counts verified).
+
+Latest run `…-sina3-terminals-entrysusp90-exitdefer-delistfix.json` (run
+`bt-6526a443…`, snapshot `fdd507a3…`, result `6526a443…`): still **9/9
+CERTIFIED**, overall CERTIFIED, reason_codes=[], `oos_claimable=true` at the
+data/sample gate. **Unresolved falls 48→43, and A-group unresolved is zero in
+all cohorts**: 2016 B5/2229=.224%; 2017 B2/2404=.083%; 2018 B7/2733=.256%;
+2019 B2/3148=.064%; 2020 B4=.129% (U54); 2021 B2=.061%; 2022 A0/B7=.187%;
+2023 B4=.095%; 2024 A0/B10=.221%; residual 43 = **16 delist settlements + 9
+price tails + 1 missing bar (002071) + 13 action_unresolved + 3
+action_partial + 1 late announcement**. Five entries change: 002017 tail→
+PROVABLE (+61.649%, exit 2019-02-28 defer2); 600459 (+6.016%, exit 2019-03-01
+defer3); 000901 (+2.518%, exit 2020-03-06 defer5); 600989 2022A (+15.96%) and
+2024A (+1.987%) via public tranche. exit_deferred_total **403** (400+3), bridge
+206, terminal 8 settled/16 missing unchanged; exit max defer 231/effective
+holding 431. OOS aggregate slightly changes but remains reversed: lift
+**0.834084**<1, A density 41.98% vs B 50.35%, median A −5.29% vs B +9.90%,
+A better 1/3; IS lift 1.40702, A37.85 vs B29.49, 5/6, median 4/6. No alpha.
+Claim boundary unchanged: engine data/sample gate only, historical backfill,
+opt-ins (entry susp90, exit deferral to 431 trading days, bridge), holder
+tranche assumption, 16 true delistings unsettled within tolerance.
+
 Certified/long-term claims require: all history/status/terminal coverage gates,
 total-return benchmark, clean action/return evidence, frozen pre-registration
 evidence with committed `source_commit`, walk-forward/OOS roles, and
