@@ -48,8 +48,13 @@ REQUIRED_METRICS = [
 ]
 
 
+def _norm_lf(raw: bytes) -> bytes:
+    """Line-ending-normalized bytes so CRLF worktrees and LF clones hash identically."""
+    return raw.replace(b"\r\n", b"\n")
+
+
 def _sha(raw: bytes) -> str:
-    return hashlib.sha256(raw).hexdigest()
+    return hashlib.sha256(_norm_lf(raw)).hexdigest()
 
 
 def _parse_dt(value: Any) -> dt.datetime | None:
@@ -82,7 +87,8 @@ def _git_file_check(root: Path, rel: str, raw: bytes) -> dict[str, Any]:
             out["reasons"].append("not_in_HEAD")
             return out
         out["tracked_in_head"] = True
-        out["bytes_match_head"] = _sha(show) == _sha(raw)
+        out["bytes_match_head"] = _norm_lf(show) == _norm_lf(raw)
+        out["hash_basis"] = "sha256 of LF-normalized bytes (CRLF/LF portable)"
         if not out["bytes_match_head"]:
             out["reasons"].append("bytes_differ_from_HEAD")
         rc2, st = _git(root, ["status", "--porcelain", "--", rel])

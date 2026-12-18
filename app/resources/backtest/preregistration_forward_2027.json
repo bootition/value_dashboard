@@ -5,7 +5,7 @@
   "registration_status": "pre_registered_before_first_outcome",
   "prospective": true,
   "definition_file": "app/resources/backtest/preregistered_forward_2027_quality_compounder_rule_frozen.json",
-  "definition_sha256": "5eb4ed432a1248950bf7c00ce949b743916f7be53c6b6e65eebe7e2a557ec7f4",
+  "definition_sha256": "5dcb2dbc1a004b2a4b3deb652b801f89967b0255ff9c38f61d31f94023517146",
   "definition_config_hash": "f1492a82289a78c442e56d306f0b5efe8888efcf8631d79a0000930688cd73de",
   "rule_identity": {
     "same_as_primary_rule": true,
