@@ -153,7 +153,10 @@ unprovable-ratio; `oos_claimable=false`; OOS lift 0.832, A density 41.98% vs
 B 50.31%, median A −5.31% vs B +9.86%, A better 1/3; in-sample lift 1.417,
 density A 36.86% vs B 29.52%, density 5/6, median 4/6. No alpha/OOS evidence.
 The earlier exec-bridge run with bridge_total 166 (before enforcing
-complete-only bridging) is superseded; v2 is the only valid run.
+complete-only bridging; 5 provisional+11 quarantined extra) is superseded.
+v2 (complete-only) and v3 (post rights_ratio restriction; independent rerun)
+have identical run_id/snapshot/result and identical payload (only generated_at
+differs), with 150 confirmed-halt bridge events; results below are v2/v3.
 
 Certified/long-term claims require: all history/status/terminal coverage gates,
 total-return benchmark, clean action/return evidence, frozen pre-registration
