@@ -759,17 +759,25 @@ capco_association L1, as_of 2025-05-06, lookback 5, hurdle .08 after-tax) and
   false`; audit pit_only=false, latest_restated_used=true, backtest_eligible=
   false; 5,146 listed, unknown0, **19 industry rows summing to 5,146 stocks**
   (C制造业3462, I419, F191, D142, J123, G111, M106, E103 …); annual-report /
-  annual-period-eligible / price-and-shares coverage mostly 1.0; CR3/CR5/HHI,
-  PE/PB, profit-loss-year-count and most valuation/concentration metrics are
-  computable (e.g. hhi 19/19, cr3 18/19, pe_median 18/19). **But all ROIC
+  annual-period-eligible / price-and-shares coverage generally high (e.g.
+  C .9957/.9942, not all 1.0); CR3/CR5/HHI, PE/PB, profit-loss-year-count and
+  valuation/concentration metrics are partly computable (e.g. hhi 19/19,
+  cr3 18/19, pe_median 18/19, profit_growth_volatility 13/19). **But all ROIC
   metrics are null in all 19 industries**: roic_nopat_median 19/19
   `no_effective_roic_nopat` (n_effective 0); roic_nopat_median_5y and
   roic_operating_median_5y 19/19 `missing_periods:2020,2021,2022,2023,2024`;
-  roic_hurdle_share 19/19 `no_effective_roic`. Financial staging has 2024/2023
-  values for operating_profit, total_profit, income_tax, total_equity,
-  interest_bearing_debt etc (~5,100 stocks each); **the cause of all-RoIC-null
-  in the L panel is not yet diagnosed/fixed** — this is a next-stage repair,
-  not a solved item.
+  roic_hurdle_share 19/19 `no_effective_roic`. **capex_to_ocf is also 0 ok/19
+  null** (`missing_ocf_or_capex` 19) and **fcf_to_net_profit 0 ok/19 null**
+  (`missing_fcf_or_net_profit` 19), so these are not computable either.
+  Financial staging has 2024/2023 values for operating_profit, total_profit,
+  income_tax, total_equity, interest_bearing_debt etc (~5,100 stocks each);
+  **the cause of all-ROIC-null in the L panel is not yet diagnosed/fixed** —
+  this is a next-stage repair, not a solved item. Debug lead (not a conclusion):
+  sample full-data `build_stock_metrics` years/null_reasons/annual_obs for
+  2024/2023 and inspect whether ROIC inputs (operating_profit, total_profit,
+  income_tax, interest_bearing_debt, total_equity, prior invested capital) are
+  being selected by annual_period_eligible / field alignment / _pick_annual_field;
+  narrow-subset or raw-field presence does NOT mean ROIC is fixed.
 - Evidence: `industry_panel_real_runs_evidence.json`,
   `industry-panel-real-run-report.md`, and the two run JSONs.
 
@@ -781,6 +789,8 @@ labels remain uncertified. Do not present this as a certified industry panel,
 industry ROIC screening, or industry-quant backtest. Industry label
 certification, ROIC repair/coverage, PIT historical industry panel and a usable
 industry screen/backtest entry remain open big-picture gaps (goal active).
+
+Independent flash review27 passed this industry-panel gap stage: P run FAIL with 0 rows/5146 unknown, L run PARTIAL with 19 rows/5146/backtest_eligible=false/pit_only=false/latest_restated_used=true; ROIC four metrics all 19/19 null and capex_to_ocf/fcf_to_net_profit also 19/19 null; universe/coverage/audit/hashes consistent; ROIC root cause remains undiagnosed/unfixed; no trusted PIT industry panel / no usable industry-ROIC screen or backtest; do not present the L descriptive statistics as certified industry conclusions or alpha. Primary 9/9/22 and extended 10/10 structural-post-selection unchanged.
 
 Certified/long-term claims require: all history/status/terminal coverage gates,
 total-return benchmark, clean action/return evidence, frozen pre-registration
