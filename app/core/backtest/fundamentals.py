@@ -678,9 +678,20 @@ def interval_total_return(
     last_bar = bars[-1]
     delisting_date = sec.delisting_date if sec is not None else None
     terminal = data.terminal(code)
+    # delisted DURING the holding period only if the actual delisting date is
+    # at/before exit.  A terminal record for a stock that is delisted YEARS
+    # after exit (e.g. 000046 out_date 2024-02-07, exit 2018-02-23) must not
+    # turn a suspension at exit into a delist settlement: that is a missing
+    # exit price (price_tail_missing), eligible for the opt-in exit deferral.
+    # If the delisting date is unknown but a terminal exists and the tail is
+    # missing, stay conservative and treat it as delisted (fail-closed).
     delisted_during = bool(
         (delisting_date is not None and delisting_date <= exit_date)
-        or (last_bar.trade_date < exit_date and terminal is not None)
+        or (
+            last_bar.trade_date < exit_date
+            and terminal is not None
+            and delisting_date is None
+        )
     )
     tail_missing = last_bar.trade_date < exit_date
     if tail_missing and not delisted_during:
