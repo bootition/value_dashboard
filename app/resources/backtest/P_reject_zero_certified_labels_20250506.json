@@ -1,0 +1,70 @@
+{
+  "market": {
+    "taxonomy": "csrc_2012",
+    "level": "L1",
+    "lookback_years": 5,
+    "hurdle": 0.08,
+    "hurdle_basis": "after_tax"
+  },
+  "benchmark_id": "000300",
+  "good_outcome": {
+    "kind": "beat_benchmark"
+  },
+  "thresholds": {
+    "min_A": 20,
+    "min_B": 50,
+    "max_u_ratio": 0.05,
+    "max_unprovable_ratio": 0.01
+  },
+  "execution": {
+    "rights_policy": "decline",
+    "entry_defer_days": 5,
+    "require_limit_data": true,
+    "suspension_action_policy": "bridge_to_next_tradable_bar",
+    "exit_policy": "next_tradable_on_suspension",
+    "exit_defer_max_days": 500,
+    "entry_suspension_defer_days": 90,
+    "bridge_suspended_day_events": true,
+    "settle_suspended_through_delisting": true
+  },
+  "research": {
+    "run_ablation": false,
+    "panel_purpose": "real-staging full-market industry panel; P uses certified_only labels (expect zero rows because all industry labels certified=False); L is latest-restated descriptive research only, not PIT and not backtest eligible; no certification/alpha claim"
+  },
+  "mode": "industry_panel",
+  "name": "industry_panel_capco_association_2025-05-06_P",
+  "rule": {
+    "name": "industry_panel_no_stock_condition",
+    "match": "all",
+    "conditions": [],
+    "eligible": {
+      "include_st": false,
+      "include_suspended": false,
+      "min_listing_years": 1
+    }
+  },
+  "formation": {
+    "frequency": "annual",
+    "start": "2019-01-01",
+    "end": "2023-12-31",
+    "holding_days": 250
+  },
+  "panel": {
+    "mode": "P",
+    "as_of": "2025-05-06",
+    "taxonomy": "capco_association",
+    "level": "L1",
+    "lookback_years": 5,
+    "hurdle": 0.08,
+    "hurdle_basis": "after_tax"
+  },
+  "walk_forward": {
+    "train_start": "2019-01-01",
+    "train_end": "2020-12-31",
+    "test_start": "2021-01-01",
+    "test_end": "2022-12-31"
+  },
+  "rule_selected_on": null,
+  "rule_selection": null,
+  "panel_note": ""
+}

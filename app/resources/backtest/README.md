@@ -741,6 +741,47 @@ unresolved 2025 entries (600989/601989/603056) are disclosed.
 
 P2 notes from review26 (no data/rerun change): (a) the free-text `rule` field in the v6 manifest still carries legacy Sina v3 163/127 wording, while the structured v6 fields (185 targets/148 codes/164 resolved) are authoritative and match audit/raw; edit only in a future manifest version since changing the manifest changes its hash; (b) audit/result do not carry an explicit exploratory flag: verdict CERTIFIED and oos_claimable=true are structural for the 10/10 extended data/sample gate, and the post-selection/non-prospective caveat lives in definition.research + this documentation. Do not read extended CERTIFIED/oos_claimable as prospective OOS or strategy/alpha certification; primary remains 9/9/22.
 
+### Real industry panel runs (as_of 2025-05-06, capco L1): P FAIL (0 rows / all unknown); L descriptive PARTIAL; ROIC all null — industry quant panel not yet usable/trusted
+
+Two real-staging `industry_panel` definitions were added (no engine code
+change): `P_reject_zero_certified_labels_20250506.json` (panel mode **P**,
+capco_association L1, as_of 2025-05-06, lookback 5, hurdle .08 after-tax) and
+`L_latest_restated_descriptive_only_20250506.json` (same, panel mode **L**).
+
+- **P (PIT / certified_only)**: run `bt-0ab19714d150692c`, verdict **FAIL**,
+  reason `no_industry_panel_rows`; audit pit_only=true, latest_restated_used=
+  false; 5,146 listed as-of, **5,146 industry_unknown, 0 rows**, warning
+  `industry_unknown:5146`. All industry-v2 labels are `certified=False`, so the
+  P panel has no certified labels; FAIL is the correct honest result, not
+  fabricated.
+- **L (latest restored descriptive)**: run `bt-df33438ccf98bdca`, verdict
+  **PARTIAL**, reasons `latest_restated_descriptive_only`, `backtest_eligible=
+  false`; audit pit_only=false, latest_restated_used=true, backtest_eligible=
+  false; 5,146 listed, unknown0, **19 industry rows summing to 5,146 stocks**
+  (C制造业3462, I419, F191, D142, J123, G111, M106, E103 …); annual-report /
+  annual-period-eligible / price-and-shares coverage mostly 1.0; CR3/CR5/HHI,
+  PE/PB, profit-loss-year-count and most valuation/concentration metrics are
+  computable (e.g. hhi 19/19, cr3 18/19, pe_median 18/19). **But all ROIC
+  metrics are null in all 19 industries**: roic_nopat_median 19/19
+  `no_effective_roic_nopat` (n_effective 0); roic_nopat_median_5y and
+  roic_operating_median_5y 19/19 `missing_periods:2020,2021,2022,2023,2024`;
+  roic_hurdle_share 19/19 `no_effective_roic`. Financial staging has 2024/2023
+  values for operating_profit, total_profit, income_tax, total_equity,
+  interest_bearing_debt etc (~5,100 stocks each); **the cause of all-RoIC-null
+  in the L panel is not yet diagnosed/fixed** — this is a next-stage repair,
+  not a solved item.
+- Evidence: `industry_panel_real_runs_evidence.json`,
+  `industry-panel-real-run-report.md`, and the two run JSONs.
+
+**Honest status of the industry panel / industry quant screening**: **there is
+currently NO trusted PIT industry panel and NO usable industry-ROIC panel**.
+The L panel is descriptive latest-restated research only (not PIT, not
+backtest eligible), and its ROIC dimension is entirely missing; industry
+labels remain uncertified. Do not present this as a certified industry panel,
+industry ROIC screening, or industry-quant backtest. Industry label
+certification, ROIC repair/coverage, PIT historical industry panel and a usable
+industry screen/backtest entry remain open big-picture gaps (goal active).
+
 Certified/long-term claims require: all history/status/terminal coverage gates,
 total-return benchmark, clean action/return evidence, frozen pre-registration
 evidence with committed `source_commit`, walk-forward/OOS roles, and
