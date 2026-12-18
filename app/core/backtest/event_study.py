@@ -82,6 +82,36 @@ def sell_block_reason(bar: Any, *, require_limit_data: bool = True) -> str | Non
     return None
 
 
+def find_deferred_exit(
+    data: BacktestData,
+    stock_code: str,
+    exit_day: dt.date,
+    calendar: Any,
+    *, max_defer_days: int = 250, max_exit_date: dt.date | None = None,
+) -> tuple[dt.date | None, int]:
+    """Opt-in exit deferral: first TRADABLE bar strictly after exit_day within bound.
+
+    Only called when the fixed exit already returned price_tail_missing; a
+    candidate must be <= max_exit_date (the walk-forward role boundary) so the
+    cohort's role cannot change.  No candidate -> (None, 0): fail-closed.
+    """
+    try:
+        idx = calendar.index(exit_day)
+    except BacktestError:
+        return None, 0
+    for offset in range(1, max(0, int(max_defer_days)) + 1):
+        j = idx + offset
+        if j >= len(calendar.dates):
+            break
+        cand = calendar.dates[j]
+        if max_exit_date is not None and cand > max_exit_date:
+            break
+        bar = data.price_bar(stock_code, cand)
+        if bar is not None and bar.tradable:
+            return cand, offset
+    return None, 0
+
+
 def find_entry(
     data: BacktestData,
     stock_code: str,
@@ -425,6 +455,8 @@ def run_event_study(
     entry_defer_days: int = 0,
     require_limit_data: bool = True,
     suspension_action_policy: str = "fail_closed",
+    exit_policy: str = "fixed",
+    exit_defer_max_days: int = 250,
     min_A: int = 20,
     min_B: int = 50,
     max_u_ratio: float = 0.05,
@@ -442,6 +474,10 @@ def run_event_study(
         raise BacktestError(
             f"unknown suspension_action_policy: {suspension_action_policy!r}"
         )
+    if exit_policy not in ("fixed", "next_tradable_on_suspension"):
+        raise BacktestError(f"unknown exit_policy: {exit_policy!r}")
+    if not (0 <= int(exit_defer_max_days) <= 500):
+        raise BacktestError("exit_defer_max_days must be within 0..500")
     norm = normalize_rule(rule)
     supp_manifest = data.annual_metric_supplement_manifest()
     supp_present = bool(supp_manifest.get("present"))
@@ -536,6 +572,17 @@ def run_event_study(
             return "unassigned", ["formation_between_train_and_test"]
         return "unassigned", ["formation_outside_walk_forward_windows"]
 
+    def exit_role_bound(day: dt.date) -> dt.date | None:
+        """Latest allowed deferred exit date that keeps the same WF role."""
+        if wf is None:
+            return None
+        ts, te, tre = wf["test_start"], wf.get("test_end"), wf.get("train_end")
+        if day >= ts:
+            return te
+        if tre is not None and day <= tre:
+            return ts - dt.timedelta(days=1)
+        return None
+
     cohorts: list[dict[str, Any]] = []
     for T in dates:
         cls = classify_universe(
@@ -590,6 +637,8 @@ def run_event_study(
                     "entry_date": entry_day.isoformat() if entry_day else None,
                     "entry_delay_days": delay,
                     "exit_date": None,
+                    "exit_date_original": None,
+                    "exit_defer_days": 0,
                     "entry_price": None,
                     "gross_return": None,
                     "benchmark_return": None,
@@ -614,6 +663,30 @@ def run_event_study(
                             data, code, entry_day, exit_day, rights_policy=rights_policy,
                             suspension_action_policy=suspension_action_policy,
                         )
+                        if (
+                            exit_policy == "next_tradable_on_suspension"
+                            and tr.get("status") == "UNPROVABLE"
+                            and tr.get("reason") == "price_tail_missing"
+                        ):
+                            deferred, offset = find_deferred_exit(
+                                data, code, exit_day, calendar,
+                                max_defer_days=exit_defer_max_days,
+                                max_exit_date=exit_role_bound(T),
+                            )
+                            if deferred is not None:
+                                tr2 = interval_total_return(
+                                    data, code, entry_day, deferred,
+                                    rights_policy=rights_policy,
+                                    suspension_action_policy=suspension_action_policy,
+                                )
+                                # Accept only a fully provable deferred return; else
+                                # keep the original fail-closed price_tail_missing.
+                                if tr2.get("status") == "PROVABLE" and tr2.get("gross_return") is not None:
+                                    rec["exit_date_original"] = exit_day.isoformat()
+                                    exit_day = deferred
+                                    rec["exit_date"] = exit_day.isoformat()
+                                    rec["exit_defer_days"] = offset
+                                    tr = tr2
                         rec["corporate_action_bridge_count"] = len(
                             tr.get("corporate_action_bridges") or []
                         )
@@ -632,8 +705,14 @@ def run_event_study(
                             if good_spec["kind"] == "beat_benchmark" and bm.get("basis") != "total_return_index":
                                 rec["benchmark_not_total_return_for_good_outcome"] = True
                             else:
+                                effective_holding_days = (
+                                    calendar.index(exit_day) - calendar.index(entry_day) + 1
+                                    if rec.get("exit_defer_days")
+                                    else holding_days
+                                )
                                 rec["good_outcome"] = _is_good(
-                                    rec["gross_return"], rec["benchmark_return"], holding_days, good_spec
+                                    rec["gross_return"], rec["benchmark_return"],
+                                    effective_holding_days, good_spec,
                                 )
                         else:
                             rec["return_status"] = "UNPROVABLE"
@@ -928,6 +1007,12 @@ def run_event_study(
     )
     if corporate_action_bridge_total > 0:
         warnings.append("SUSPENSION_ACTION_BRIDGED_EVENTS")
+    exit_deferred_total = sum(
+        1 for c in cohorts for e in c.get("entries", [])
+        if int(e.get("exit_defer_days") or 0) > 0
+    )
+    if exit_deferred_total > 0:
+        warnings.append("EXIT_DEFERRED_ON_SUSPENSION")
     if any(c["metrics"]["return_unprovable_ratio_AB"] > 0 for c in cohorts):
         warnings.append("SOME_RETURNS_UNPROVABLE")
     if supp_present:
@@ -1007,7 +1092,19 @@ def run_event_study(
             **({"actions_official_overlay": action_overlay} if action_overlay else {}),
             "asof_cutoff": "formation_date 15:00 close",
             "entry_policy": f"next_tradable_open_within_{entry_defer_days + 1}_day(s)",
-            "exit_policy": f"close_of_trading_day_{holding_days}_after_entry",
+            "exit_policy": (
+                f"close_of_trading_day_{holding_days}_after_entry"
+                if exit_policy == "fixed"
+                else (
+                    f"close_of_trading_day_{holding_days}_after_entry; "
+                    f"if price_tail_missing -> next_tradable_bar within "
+                    f"{exit_defer_max_days} trading days and role boundary; "
+                    f"accept only if PROVABLE"
+                )
+            ),
+            "exit_policy_mode": exit_policy,
+            "exit_defer_max_days": int(exit_defer_max_days),
+            "exit_deferred_total": exit_deferred_total,
             "suspension_action_policy": suspension_action_policy,
             "corporate_action_bridge_total": corporate_action_bridge_total,
             "rights_policy": rights_policy,
