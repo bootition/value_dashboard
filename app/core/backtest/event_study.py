@@ -424,6 +424,7 @@ def run_event_study(
     rights_policy: str = "decline",
     entry_defer_days: int = 0,
     require_limit_data: bool = True,
+    suspension_action_policy: str = "fail_closed",
     min_A: int = 20,
     min_B: int = 50,
     max_u_ratio: float = 0.05,
@@ -437,6 +438,10 @@ def run_event_study(
     """运行 A/B/U/E 事件研究（一个或多个形成日）；返回可 JSON 序列化的 payload。"""
     if rights_policy not in ("decline", "subscribe"):
         raise BacktestError(f"unknown rights_policy: {rights_policy!r}")
+    if suspension_action_policy not in ("fail_closed", "bridge_to_next_tradable_bar"):
+        raise BacktestError(
+            f"unknown suspension_action_policy: {suspension_action_policy!r}"
+        )
     norm = normalize_rule(rule)
     supp_manifest = data.annual_metric_supplement_manifest()
     supp_present = bool(supp_manifest.get("present"))
@@ -591,6 +596,7 @@ def run_event_study(
                     "good_outcome": None,
                     "return_status": "UNPROVABLE",
                     "return_reason": block or "entry_not_tradable",
+                    "corporate_action_bridge_count": 0,
                     "delisted_during_hold": False,
                     "settled": None,
                     "rights_policy": rights_policy,
@@ -605,7 +611,11 @@ def run_event_study(
                     else:
                         rec["exit_date"] = exit_day.isoformat()
                         tr = interval_total_return(
-                            data, code, entry_day, exit_day, rights_policy=rights_policy
+                            data, code, entry_day, exit_day, rights_policy=rights_policy,
+                            suspension_action_policy=suspension_action_policy,
+                        )
+                        rec["corporate_action_bridge_count"] = len(
+                            tr.get("corporate_action_bridges") or []
                         )
                         rec["entry_price"] = tr.get("entry_price")
                         rec["delisted_during_hold"] = bool(tr.get("delisted_during_hold"))
@@ -912,6 +922,12 @@ def run_event_study(
         warnings.append("RULE_SELECTION_UNCOMMITTED_EVIDENCE")
     if entry_defer_days > 0:
         warnings.append(f"ENTRY_DEFERRED_UP_TO_{entry_defer_days}_DAYS")
+    corporate_action_bridge_total = sum(
+        int(e.get("corporate_action_bridge_count") or 0)
+        for c in cohorts for e in c.get("entries", [])
+    )
+    if corporate_action_bridge_total > 0:
+        warnings.append("SUSPENSION_ACTION_BRIDGED_EVENTS")
     if any(c["metrics"]["return_unprovable_ratio_AB"] > 0 for c in cohorts):
         warnings.append("SOME_RETURNS_UNPROVABLE")
     if supp_present:
@@ -992,6 +1008,8 @@ def run_event_study(
             "asof_cutoff": "formation_date 15:00 close",
             "entry_policy": f"next_tradable_open_within_{entry_defer_days + 1}_day(s)",
             "exit_policy": f"close_of_trading_day_{holding_days}_after_entry",
+            "suspension_action_policy": suspension_action_policy,
+            "corporate_action_bridge_total": corporate_action_bridge_total,
             "rights_policy": rights_policy,
             "good_outcome_frozen": True,
             "require_limit_data": bool(require_limit_data),

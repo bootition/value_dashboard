@@ -638,6 +638,7 @@ def interval_total_return(
     share_event_policy: str = "verified_only",
     conflict_policy: str = "prefer_dividends",
     unresolved_policy: str = "stop",
+    suspension_action_policy: str = "fail_closed",
 ) -> dict[str, Any]:
     """从 entry_date 开盘到 exit_date 收盘的区间总回报（含公司行动、退市结算）。
 
@@ -651,6 +652,10 @@ def interval_total_return(
     """
     if rights_policy not in ("decline", "subscribe"):
         raise BacktestError(f"unknown rights_policy: {rights_policy!r}")
+    if suspension_action_policy not in ("fail_closed", "bridge_to_next_tradable_bar"):
+        raise BacktestError(
+            f"unknown suspension_action_policy: {suspension_action_policy!r}"
+        )
     subscription = "lapse" if rights_policy == "decline" else "exercise"
     code = str(stock_code)
     sec = data.security(code)
@@ -711,7 +716,52 @@ def interval_total_return(
             ],
             "formula_version": RETURN_FORMULA_VERSION,
         }
-    ledger = [ev.ledger_row() for ev in events]
+    # Optional opt-in bridge: a COMPLETE event whose ex-date has no price bar
+    # (typically suspended over the ex-date) is applied on the next TRADABLE
+    # bar, using the prior bar close and that resumption close with the same
+    # event factor.  This is fail-closed: no next tradable bar in the window,
+    # multiple events mapping to one bar, or an existing event on the target
+    # bar all leave the original events unresolved; announcements/late checks
+    # use the original ex-date.
+    bridge_enabled = suspension_action_policy == "bridge_to_next_tradable_bar"
+    bridged_events: list[dict[str, Any]] = []
+    bridge_targets: dict[int, dt.date] = {}
+    bridged_orig_dates: set[dt.date] = set()
+    if bridge_enabled:
+        bar_dates = {b.trade_date for b in bars}
+        original_event_dates = {ev.event_date for ev in events}
+        pending = [ev for ev in events if ev.event_date not in bar_dates]
+        target_map: dict[dt.date, list[Any]] = {}
+        for ev in pending:
+            target = next(
+                (b.trade_date for b in bars if b.trade_date > ev.event_date and b.tradable),
+                None,
+            )
+            if target is None:
+                continue
+            target_map.setdefault(target, []).append(ev)
+        for target, group in target_map.items():
+            if len(group) != 1 or target in original_event_dates:
+                continue
+            ev = group[0]
+            bridged_orig_dates.add(ev.event_date)
+            bridge_targets[id(ev)] = target
+            bridged_events.append({
+                "original_event_date": ev.event_date.isoformat(),
+                "applied_on_bar_date": target.isoformat(),
+                "cash_per_share": ev.cash_per_share,
+                "bonus_per_share": ev.bonus_per_share,
+                "transfer_per_share": ev.transfer_per_share,
+                "share_event_class": ev.share_event_class,
+                "status": ev.status,
+                "reason": "complete_event_ex_date_without_price_bar_bridged_to_next_tradable_bar",
+            })
+    ledger: list[dict[str, Any]] = []
+    for ev in events:
+        row = ev.ledger_row()
+        if id(ev) in bridge_targets:
+            row["event_date"] = bridge_targets[id(ev)]
+        ledger.append(row)
     raw_prices = [b.raw_return_row() for b in bars]
     total_res = compute_total_return_series(
         raw_prices,
@@ -739,6 +789,8 @@ def interval_total_return(
         "partial": bool(total_res.partial),
         "flags": list(total_res.flags),
         "rights_policy": rights_policy,
+        "suspension_action_policy": suspension_action_policy,
+        "corporate_action_bridges": bridged_events,
         "formula_version": RETURN_FORMULA_VERSION,
     }
     if total_res.unresolved_events or total_res.skipped_events:

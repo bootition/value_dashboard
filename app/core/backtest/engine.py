@@ -213,6 +213,9 @@ def run_backtest(definition: Mapping[str, Any], data: BacktestData) -> dict[str,
             rights_policy=str(execution["rights_policy"]),
             entry_defer_days=int(execution.get("entry_defer_days", 0)),
             require_limit_data=bool(execution.get("require_limit_data", True)),
+            suspension_action_policy=str(
+                execution.get("suspension_action_policy", "fail_closed")
+            ),
             min_A=int(thresholds.get("min_A", 20)),
             min_B=int(thresholds.get("min_B", 50)),
             max_u_ratio=float(thresholds.get("max_u_ratio", 0.05)),
