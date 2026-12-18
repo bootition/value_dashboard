@@ -1,0 +1,97 @@
+{
+  "mode": "research_ab",
+  "rule": {
+    "name": "exploratory_quality_compounder_stock",
+    "match": "all",
+    "conditions": [
+      {
+        "field": "stock.roe",
+        "op": ">=",
+        "value": 0.15
+      },
+      {
+        "field": "stock.ocf_to_net_profit",
+        "op": ">=",
+        "value": 0.8
+      },
+      {
+        "field": "stock.debt_ratio",
+        "op": "<=",
+        "value": 0.6
+      },
+      {
+        "field": "stock.net_margin",
+        "op": ">=",
+        "value": 0.1
+      }
+    ],
+    "eligible": {
+      "include_st": false,
+      "include_suspended": false,
+      "min_listing_years": 1
+    }
+  },
+  "market": {
+    "taxonomy": "csrc_2012",
+    "level": "L1",
+    "lookback_years": 5,
+    "hurdle": 0.08,
+    "hurdle_basis": "after_tax"
+  },
+  "benchmark_id": "000300",
+  "good_outcome": {
+    "kind": "beat_benchmark"
+  },
+  "thresholds": {
+    "min_A": 20,
+    "min_B": 50,
+    "max_u_ratio": 0.05,
+    "max_unprovable_ratio": 0.01
+  },
+  "execution": {
+    "rights_policy": "decline",
+    "entry_defer_days": 5,
+    "require_limit_data": true,
+    "suspension_action_policy": "bridge_to_next_tradable_bar",
+    "exit_policy": "next_tradable_on_suspension",
+    "exit_defer_max_days": 500,
+    "entry_suspension_defer_days": 90,
+    "bridge_suspended_day_events": true,
+    "settle_suspended_through_delisting": true
+  },
+  "rule_selection": {
+    "selected_on": "2021-12-31",
+    "rule_hash": "62bcd4e4b5ae44a3b06cc5b7429737ffb1372b9200fee2c4b7ceb95a8cb0eee4",
+    "freeze_hash": "18d518a676c7f03209cea4d31538f7abc32958bd22a1991fdcf77c6c0bb9f65d",
+    "evidence_ref": "app/core/backtest/frozen/exploratory_quality_compounder_stock_v1.json",
+    "variant_id": "exploratory_quality_compounder_stock_v1",
+    "source_commit": "b296b6565d577838ef6f8988cb99d1e70ba751bc"
+  },
+  "name": "preregistered_forward_2027_quality_compounder_rule_frozen_20261218",
+  "formation": {
+    "frequency": "annual",
+    "dates": [
+      "2027-05-06"
+    ],
+    "holding_days": 200
+  },
+  "walk_forward": {
+    "train_start": "2016-01-01",
+    "train_end": "2021-12-31",
+    "test_start": "2027-01-01",
+    "test_end": "2028-06-30"
+  },
+  "rule_selected_on": "2021-12-31",
+  "research": {
+    "run_ablation": false,
+    "forward_preregistration": {
+      "registration_id": "forward_2027_quality_compounder_v1",
+      "registered_at": "2026-12-18T18:41:00+08:00",
+      "prospective": true,
+      "registration_before_first_cohort": true,
+      "primary_formation_date": "2027-05-06",
+      "protocol_file": "app/resources/backtest/preregistration_forward_2027.json",
+      "note": "Registered before the first outcome; single primary 2027-05-06 cohort; no rule/threshold/execution changes after first outcome; outcomes unavailable until data through 2028-06-30 is collected and the run is executed; this is a protocol, NOT a result/alpha claim."
+    }
+  }
+}

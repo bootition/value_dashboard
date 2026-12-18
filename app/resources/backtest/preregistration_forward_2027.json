@@ -1,0 +1,70 @@
+{
+  "registration_id": "forward_2027_quality_compounder_v1",
+  "schema_version": 1,
+  "registered_at": "2026-12-18T18:41:00+08:00",
+  "registration_status": "pre_registered_before_first_outcome",
+  "prospective": true,
+  "definition_file": "app/resources/backtest/preregistered_forward_2027_quality_compounder_rule_frozen.json",
+  "definition_sha256": "5eb4ed432a1248950bf7c00ce949b743916f7be53c6b6e65eebe7e2a557ec7f4",
+  "definition_config_hash": "f1492a82289a78c442e56d306f0b5efe8888efcf8631d79a0000930688cd73de",
+  "rule_identity": {
+    "same_as_primary_rule": true,
+    "rule_hash": "62bcd4e4b5ae44a3b06cc5b7429737ffb1372b9200fee2c4b7ceb95a8cb0eee4",
+    "freeze_hash": "18d518a676c7f03209cea4d31538f7abc32958bd22a1991fdcf77c6c0bb9f65d",
+    "source_commit": "b296b6565d577838ef6f8988cb99d1e70ba751bc",
+    "evidence_ref": "app/core/backtest/frozen/exploratory_quality_compounder_stock_v1.json",
+    "note": "Existing frozen rule selection (2021-12-31) reused unchanged; not re-selected on 2022-2026 outcomes."
+  },
+  "primary_cohort": {
+    "formation_date": "2027-05-06",
+    "holding_days": 200,
+    "test_start": "2027-01-01",
+    "test_end": "2028-06-30",
+    "entry_rule": "same engine execution: cutoff 2027-05-06 15:00; entry next trading day(s) with entry_defer_days=5/entry_suspension_defer_days=90; holding200 trading days with exit deferral/settlement assumptions identical to primary execution block",
+    "exit_evaluation_requires": "data through test_end 2028-06-30 (all cohort exits must be inside test window)",
+    "evaluation_status_now": "NOT_EVALUABLE_YET; data ends 2026-12; no outcomes observed or claimed",
+    "outcome_reporting_deadline": "with the first run after 2028-06-30 data are available; report the full cohort result and all pre-specified metrics, regardless of sign"
+  },
+  "hypotheses_preregistered": [
+    {
+      "id": "H1_forward_quality_compounder_2027",
+      "statement": "Evaluate the frozen quality-compounder rule once on the 2027-05-06 formation cohort as a true prospective OOS test. Report data/sample verdict separately from strategy evidence. A positive alpha advantage is declared only if OOS lift>1 AND density_A>density_B AND median_return_A>median_return_B; otherwise report no alpha advantage for this prospective cohort (not a claim of significance)."
+    }
+  ],
+  "metrics_pre_specified": [
+    "cohort verdict/reason_codes/unprovable ratios/data gates",
+    "lift_median (median A density / median B density; B density denominator)",
+    "density_A_median and density_B_median",
+    "median_return_A_median and median_return_B_median",
+    "windows_A_density_better and windows_A_median_better (single cohort: 0/1 indicators)",
+    "gross/benchmark returns computed by the same fixed-basis total-return engine with identical execution assumptions",
+    "official CSI total-return benchmark 000300"
+  ],
+  "decision_rules": {
+    "data_gate_separate": "CERTIFIED/PARTIAL/FAIL of cohort is a data/sample gate only, NOT strategy/alpha certification",
+    "positive_requires_all": [
+      "lift_median > 1",
+      "density_A_median > density_B_median",
+      "median_return_A_median > median_return_B_median"
+    ],
+    "negative_if_any_missing": "report no prospective alpha advantage; do not cherry-pick other metrics/dates/definitions",
+    "single_primary_cohort": "2027-05-06 only; other dates or rule variants are exploratory post-hoc and cannot replace H1"
+  },
+  "no_cherry_picking": "No alternate formation dates, variant rules or metric substitutions may replace H1; report all pre-specified metrics and any missing/null coverage. Diagnostic checks do not alter H1.",
+  "amendments": "None allowed after first outcome; any amendment after first outcome must be recorded as post-hoc in a separate version and cannot retroactively change H1.",
+  "required_data": [
+    "prices/raw+status (ST, suspension) through 2028-06-30",
+    "corporate actions through exits and verified terminals for delisted entries",
+    "financial observations with available_at<=2027-05-06 15:00 (same frozen PIT staging policy)",
+    "official total-return benchmark 000300 through test_end",
+    "permanent security identities and industry labels as required for any reported subgroup; if unavailable, do not claim certified industry conclusions"
+  ],
+  "non_claims": [
+    "No outcomes yet: not evaluated, no prospective result, no alpha/OOS claim possible now.",
+    "This artifact is a pre-registration protocol; it does not certify any rule or strategy.",
+    "If the 2027 cohort ends PARTIAL/FAIL due to data gates, it is reported as such; no fallback to other dates or existing 2016-2025 cohorts.",
+    "Past 2016-2025 primary/extended results are not part of H1 prospective evidence."
+  ],
+  "registered_commit": "filled by scripts/verify_forward_preregistration.py after commit; timestamp is git commit author/committer date",
+  "registration_before_first_cohort": true
+}

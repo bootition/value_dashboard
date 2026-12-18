@@ -870,6 +870,66 @@ Independent flash review28 passed the ROIC root-cause diagnosis stage: all 2024 
 
 Independent flash review29 passed the L-only descriptive repair stage: separate non-PIT latest-only ledger verified, PIT reads/snapshot unchanged, P recheck byte-identical; L v2 ROIC18/19 ok (n_eff1,956), 5y nopat17/19, operating5y18/19, capex_to_ocf18/19, fcf_to_net_profit16/19 with explicit NON_PIT warnings; n_eff ok-only vs all-row precision and ledger 97,828 = 97,830 − 000562 two out-of-pool rows recorded; L still NOT PIT/not backtest eligible, no trusted PIT industry panel/usable ROIC screen or backtest; PIT official mapping remains required; primary9/9/22 and extended10/10 structural-post-selection unchanged.
 
+### True-prospective forward pre-registration 2027 (protocol ONLY; no outcomes yet; not a result/alpha)
+
+To move beyond post-selection backtests honestly, a **timestamped forward
+pre-registration** was added (no backtest outcomes exist; data ends 2026-12):
+
+- Definition `preregistered_forward_2027_quality_compounder_rule_frozen.json`:
+  same frozen rule/thresholds/execution/market/benchmark/rule_selection as the
+  primary quality-compounder definition (selected 2021-12-31; freeze evidence
+  verifier verified=True, source_commit b296b656…); formation is **only
+  `2027-05-06`** (holding 200), `walk_forward` test_start **2027-01-01**, test_end
+  **2028-06-30** (forward window covers all cohort exits); `research.
+  forward_preregistration` records `registered_at 2026-12-18T18:41:00+08:00`,
+  prospective=true, registration_before_first_cohort=true.
+- Protocol `preregistration_forward_2027.json`: one primary hypothesis
+  H1_forward_quality_compounder_2027; pre-specified metrics (lift_median, A/B
+  density, median returns, benchmark/execution, data gates); positive alpha
+  requires **lift_median>1 AND density_A>density_B AND median_A>median_B**
+  (otherwise report no alpha advantage); data/sample verdict kept separate from
+  strategy/alpha; no alternate dates/rules/metrics may replace H1; no changes
+  after first outcome (amendments logged post-hoc only); required data through
+  2028-06-30; explicit non-claims that there are **no outcomes yet**.
+- Verifier `scripts/verify_forward_preregistration.py` recomputes definition
+  sha256 + normalized config hash `f1492a82…`, compares rule/thresholds/
+  execution/rule_selection to primary, runs freeze-evidence verification,
+  checks registration strictly before 2027-05-06, exact forward window and
+  pre-specified protocol fields; with `--require-git-commit` it also verifies
+  files are tracked/identical to HEAD and git commit timestamps precede the
+  formation. Tests `tests/regression/test_forward_preregistration.py` cover the
+  valid protocol and 10 mutation negatives (late registration, changed rule,
+  early test_end, tampered sha, missing metrics/decision/hypothesis/non-claims,
+  etc) — 11 passed.
+- **This is a pre-registration protocol, NOT evidence of alpha or a prospective
+  result.** It cannot be evaluated until future data through 2028-06-30 are
+  collected and the run is executed; no outcomes have been observed. Past
+  2016-2025 primary/extended runs are not part of H1. Registration timestamp is
+  the file's declared time plus git commit time; both are auditable now and
+  precede the 2027 cohort.
+
+### PIT debt/capex official-source feasibility (trusted P industry panel still blocked)
+
+Read-only formal-DB probes (`debt_capex_pit_source_feasibility.json`,
+`debt-capex-pit-source-feasibility.md`): **no existing source provides both
+official historical statement line items and announcement available_at/version
+for debt components or capex**. Alpha `financial_history_observation` has 19
+fields with no short/long borrowings, bonds, lease, due-1y or capex
+(pit_certified=0); CNINFO `financial_statement_version` sample has 60 fields for
+only 3–4 stocks and none of these; `balance_sheet`/`csmar_balance_items`/
+`csmar_cashflow_items` hold historical values (e.g. short_term_loans/long-term/
+bonds/lease and CSMAR capex C002006000) but **no announcement_id/available_at/
+version** (only source/fetch_time); `balance_sheet_ext` covers only 2025–2026
+with fetch_time; `cash_flow_activity.capex`/`indicator_ext.capex` are untimed
+or derived. Hence PIT-certified ROIC/capex/fcf cannot be produced from current
+data; the L-only descriptive repair (review29) is the maximum honest use now.
+Next required step: collect official annual-report line items (short-term
+borrowings, long-term borrowings, bonds payable, non-current liabilities due
+within 1y, lease liabilities; capex cash-flow items) with announcement timing,
+version/revision provenance and raw evidence, validate against existing
+snapshots, independently certify mapping, then rerun P industry panel; industry
+label certification remains a separate blocker.
+
 Certified/long-term claims require: all history/status/terminal coverage gates,
 total-return benchmark, clean action/return evidence, frozen pre-registration
 evidence with committed `source_commit`, walk-forward/OOS roles, and
