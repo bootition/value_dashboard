@@ -826,11 +826,24 @@ null); `roic_nopat_median_5y` 17/19 ok, n_eff8,958;
 `roic_operating_median_5y` 18/19 ok, n_eff11,951; `roic_hurdle_share` 18/19
 ok, n_eff1,956; `capex_to_ocf` **18/19 ok**, n_eff5,083 (O
 INVALID_DENOMINATOR); `fcf_to_net_profit` **16/19 ok**, n_eff4,973 (K/O/P
-INVALID_DENOMINATOR); other metrics unchanged. This is a **descriptive
-partial recovery only**: ROIC target coverage is limited (~1,956/5,146
-stocks ≈38%), inputs are not_mapped derived fields (not official
-statement-line mapping), L stays NOT PIT / NOT backtest eligible and cannot
-support certified industry conclusions, ROIC screening or industry backtests.
+INVALID_DENOMINATOR); other metrics unchanged. This is a **descriptive partial recovery only**: ROIC target coverage is
+limited (~1,956/5,146 stocks ≈38%), inputs are not_mapped derived fields (not
+official statement-line mapping), L stays NOT PIT / NOT backtest eligible and
+cannot support certified industry conclusions, ROIC screening or industry
+backtests. Precision (review29): `n_effective_sum` figures are **OK-industry-only**
+sums; all-row sums including uncomputable-industry partial counts can be larger
+— 5y roic_nopat ok-only 8,958 / all-row 8,966 (H n_eff8); roic_operating 5y
+ok-only 11,951 / all 11,952 (O n_eff1); capex_to_ocf ok-only 5,083 / all 5,084
+(O n_eff1); fcf_to_net_profit ok-only 4,973 / all 5,078 (K92+O1+P12=105
+uncomputable-sector partial counts). Ledger 97,828 rows = raw all-table 97,830
+by loader conditions minus **000562** two debt rows (2012-12-31 0.0,
+2013-12-31 5,630,400; no price bars / not in the loaded stock_codes pool, so
+the loader code filter excludes them) — explained, not missing accounting.
+L v1 is superseded as a historical baseline (ROIC/capex/fcf all null); v2 is
+current. P recheck being byte-identical to old P (FAIL 0 rows/5,146 unknown)
+does NOT mean P is usable or fixed: P still has no certified PIT industry
+labels. Do not feed these descriptive industry metrics into backtests,
+certification or alpha claims.
 **P recheck is byte-identical to old P**: run bt-0ab19714d150692c, result
 0ab19714…, FAIL 0 rows/5,146 unknown; P never reads latest-only. New tests
 `test_backtest_latest_only_derived_inputs.py` (2 cases; with existing PIT/
@@ -854,6 +867,8 @@ remain open big-picture gaps (goal active).
 Independent flash review27 passed this industry-panel gap stage: P run FAIL with 0 rows/5146 unknown, L run PARTIAL with 19 rows/5146/backtest_eligible=false/pit_only=false/latest_restated_used=true; ROIC four metrics all 19/19 null and capex_to_ocf/fcf_to_net_profit also 19/19 null; universe/coverage/audit/hashes consistent; ROIC root cause remains undiagnosed/unfixed; no trusted PIT industry panel / no usable industry-ROIC screen or backtest; do not present the L descriptive statistics as certified industry conclusions or alpha. Primary 9/9/22 and extended 10/10 structural-post-selection unchanged.
 
 Independent flash review28 passed the ROIC root-cause diagnosis stage: all 2024 annual interest_bearing_debt (3,795 rows) and capex (5,290 rows) are not_mapped/unusable; staging excludes them; sample 600519/000002 have debt=None/invested capital=None → roic_operating missing_prior_capital (000002 2024 roic_nopat additionally nonpositive_pretax_profit; 2023 missing_prior_capital); excluded367=not_usable367=not_mapped267+quarantined100 (100 quarantined a subset); no alternative debt fields; root cause diagnosed but NOT fixed; industry PIT/ROIC panel still unavailable; repair options and prohibitions recorded.
+
+Independent flash review29 passed the L-only descriptive repair stage: separate non-PIT latest-only ledger verified, PIT reads/snapshot unchanged, P recheck byte-identical; L v2 ROIC18/19 ok (n_eff1,956), 5y nopat17/19, operating5y18/19, capex_to_ocf18/19, fcf_to_net_profit16/19 with explicit NON_PIT warnings; n_eff ok-only vs all-row precision and ledger 97,828 = 97,830 − 000562 two out-of-pool rows recorded; L still NOT PIT/not backtest eligible, no trusted PIT industry panel/usable ROIC screen or backtest; PIT official mapping remains required; primary9/9/22 and extended10/10 structural-post-selection unchanged.
 
 Certified/long-term claims require: all history/status/terminal coverage gates,
 total-return benchmark, clean action/return evidence, frozen pre-registration
