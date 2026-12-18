@@ -16,6 +16,7 @@ from scripts.collect_em_debt_capex import (
     CASHFLOW_FIELDS,
     code_to_symbol,
     collect_codes,
+    fetch_code_ak,
     select_records,
 )
 
@@ -167,3 +168,53 @@ def test_serial_worker_exception_recorded_not_aborting_batch(tmp_path):
     assert [r["stock_code"] for r in _lines(out / "records.jsonl")] == ["600002"]
     fails = _lines(out / "failures.jsonl")
     assert fails[0]["stock_code"] == "600001" and fails[0]["errors"][0]["type"] == "worker"
+
+
+def _fake_ak_df(fields):
+    return pd.DataFrame([
+        {"SECURITY_CODE": "000004", "REPORT_DATE": "2024-12-31", "NOTICE_DATE": "2025-04-30",
+         "UPDATE_DATE": "2026-04-30", "SHORT_LOAN": 12.5, "CONSTRUCT_LONG_ASSET": 3.25},
+    ])
+
+
+def test_fetch_falls_back_to_delisted_endpoint_when_listed_endpoint_fails():
+    class FakeAk:
+        def stock_balance_sheet_by_report_em(self, symbol):
+            raise KeyError("data")
+
+        def stock_cash_flow_sheet_by_report_em(self, symbol):
+            raise KeyError("data")
+
+        def stock_balance_sheet_by_report_delisted_em(self, symbol):
+            assert symbol == "SZ000004"
+            return pd.DataFrame([{"SECURITY_CODE": "000004", "REPORT_DATE": "2024-12-31",
+                                  "NOTICE_DATE": "2025-04-30", "UPDATE_DATE": "2026-04-30",
+                                  "SHORT_LONG": 1.0, "SHORT_LOAN": 12.5}])
+
+        def stock_cash_flow_sheet_by_report_delisted_em(self, symbol):
+            assert symbol == "SZ000004"
+            return pd.DataFrame([{"SECURITY_CODE": "000004", "REPORT_DATE": "2024-12-31",
+                                  "NOTICE_DATE": "2025-04-30", "UPDATE_DATE": "2026-04-30",
+                                  "CONSTRUCT_LONG_ASSET": 3.25}])
+
+    out = fetch_code_ak("000004", attempts=2, retry_sleep=0.0, ak_module=FakeAk())
+    assert out["ok"] is True and out["delisted_endpoint_used"] is True
+    assert out["balance_endpoint"] == "delisted_em" and out["cashflow_endpoint"] == "delisted_em"
+    assert out["balance"]["records"][0]["SHORT_LOAN"] == 12.5
+    assert out["cashflow"]["records"][0]["CONSTRUCT_LONG_ASSET"] == 3.25
+    assert out["attempts"] == 6  # (2 listed attempts + 1 delisted) x 2 statements
+    assert {e["endpoint"] for e in out["errors"]} == {"listed_em"}
+    assert len(out["errors"]) == 2
+
+
+def test_fetch_records_both_endpoint_failures():
+    class BadAk:
+        def __getattr__(self, name):
+            def _raise(symbol):
+                raise KeyError("data")
+            return _raise
+
+    out = fetch_code_ak("000004", attempts=2, retry_sleep=0.0, ak_module=BadAk())
+    assert out["ok"] is False and out["balance"] is None and out["cashflow"] is None
+    assert out["attempts"] == 8  # 2 endpoints x 2 attempts x 2 statements
+    assert len(out["errors"]) == 4 and {e["endpoint"] for e in out["errors"]} == {"listed_em", "delisted_em"}

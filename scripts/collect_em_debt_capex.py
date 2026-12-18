@@ -58,6 +58,21 @@ CASHFLOW_FIELDS = [
 SOURCE_FUNCTIONS = {
     "balance": "akshare.stock_balance_sheet_by_report_em",
     "cashflow": "akshare.stock_cash_flow_sheet_by_report_em",
+    "balance_fallback": "akshare.stock_balance_sheet_by_report_delisted_em",
+    "cashflow_fallback": "akshare.stock_cash_flow_sheet_by_report_delisted_em",
+}
+#: Per-statement source chain: primary listed-company endpoint, then the
+#: delisted-company endpoint as fallback (same Eastmoney F10 report-period
+#: shape/semantics; recent-listed API returns KeyError:'data' for delisted codes).
+SOURCE_CHAINS: dict[str, tuple[tuple[str, str], ...]] = {
+    "balance": (
+        ("stock_balance_sheet_by_report_em", "listed_em"),
+        ("stock_balance_sheet_by_report_delisted_em", "delisted_em"),
+    ),
+    "cashflow": (
+        ("stock_cash_flow_sheet_by_report_em", "listed_em"),
+        ("stock_cash_flow_sheet_by_report_delisted_em", "delisted_em"),
+    ),
 }
 
 
@@ -134,44 +149,60 @@ def _now_iso() -> str:
     return dt.datetime.now(dt.timezone(dt.timedelta(hours=8))).isoformat(timespec="seconds")
 
 
-def fetch_code_ak(code: str, *, attempts: int = 3, retry_sleep: float = 1.0) -> dict[str, Any]:
-    """Fetch both statements for one code with retries. Never raises; errors recorded."""
-    import akshare as ak  # imported lazily so tests do not need network/dependency
+def fetch_code_ak(
+    code: str, *, attempts: int = 3, retry_sleep: float = 1.0, ak_module: Any | None = None
+) -> dict[str, Any]:
+    """Fetch both statements with retries, falling back to delisted endpoints.
 
-    fns = {
-        "balance": ("stock_balance_sheet_by_report_em", BALANCE_FIELDS),
-        "cashflow": ("stock_cash_flow_sheet_by_report_em", CASHFLOW_FIELDS),
-    }
+    Never raises; per-statement errors and the endpoint actually used are
+    recorded. Values remain latest-updated report-period rows (NOTICE_DATE /
+    UPDATE_DATE), so this is candidate data only, not PIT-certified.
+    """
+    if ak_module is None:
+        import akshare as ak_module  # imported lazily; tests may inject a fake module
+    ak = ak_module
+    fields_by_type = {"balance": BALANCE_FIELDS, "cashflow": CASHFLOW_FIELDS}
     symbol = code_to_symbol(code)
     out: dict[str, Any] = {
         "stock_code": code, "symbol": symbol, "ok": False, "attempts": 0,
         "balance_ok": False, "cashflow_ok": False,
+        "balance_endpoint": None, "cashflow_endpoint": None,
+        "delisted_endpoint_used": False,
         "errors": [], "balance": None, "cashflow": None, "fetched_at": _now_iso(),
     }
     all_ok = True
-    for typ, (fname, fields) in fns.items():
-        last_err = None
+    for typ, chain in SOURCE_CHAINS.items():
+        fields = fields_by_type[typ]
         df = None
-        for attempt in range(1, attempts + 1):
-            out["attempts"] += 1
-            try:
-                df = getattr(ak, fname)(symbol=symbol)
-                if df is None or not hasattr(df, "columns"):
-                    raise ValueError("empty/non-DataFrame response")
-                last_err = None
+        used_endpoint = None
+        for fname, endpoint in chain:
+            last_err = None
+            for attempt in range(1, attempts + 1):
+                out["attempts"] += 1
+                try:
+                    df = getattr(ak, fname)(symbol=symbol)
+                    if df is None or not hasattr(df, "columns"):
+                        raise ValueError("empty/non-DataFrame response")
+                    last_err = None
+                    used_endpoint = endpoint
+                    break
+                except Exception as exc:  # noqa: BLE001
+                    last_err = f"{type(exc).__name__}:{str(exc)[:160]}"
+                    if attempt < attempts:
+                        time.sleep(retry_sleep)
+            if last_err is None and df is not None:
                 break
-            except Exception as exc:  # noqa: BLE001
-                last_err = f"{type(exc).__name__}:{str(exc)[:160]}"
-                if attempt < attempts:
-                    time.sleep(retry_sleep)
-        if last_err is not None or df is None:
-            out["errors"].append({"type": typ, "error": last_err or "no_response"})
+            out["errors"].append({"type": typ, "endpoint": endpoint, "error": last_err or "no_response"})
+        if used_endpoint is None or df is None:
             out[f"{typ}_error"] = last_err
             all_ok = False
             continue
         records, present, stats = select_records(df, fields)
         out[typ] = {"records": records, "stats": stats}
         out[f"{typ}_ok"] = True
+        out[f"{typ}_endpoint"] = used_endpoint
+        if used_endpoint == "delisted_em":
+            out["delisted_endpoint_used"] = True
     out["ok"] = all_ok
     return out
 
