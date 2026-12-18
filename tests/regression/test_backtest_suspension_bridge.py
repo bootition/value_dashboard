@@ -17,7 +17,7 @@ from app.core.backtest.fundamentals import interval_total_return
 from app.core.backtest.synthetic import business_days, make_bar
 
 
-def _bridge_fixture(*, announcement=dt.date(2020, 1, 20)):
+def _bridge_fixture(*, announcement=dt.date(2020, 1, 20), status="complete"):
     calendar = business_days(dt.date(2020, 1, 2), dt.date(2020, 2, 21))
     gap = dt.date(2020, 2, 3)
     bars = []
@@ -31,7 +31,7 @@ def _bridge_fixture(*, announcement=dt.date(2020, 1, 20)):
         ))
     event = CorporateActionEvent(
         stock_code="G1", event_date=gap, cash_per_share=0.5, transfer_per_share=0.1,
-        share_event_class="distribution", status="complete",
+        share_event_class="distribution", status=status,
         announcement_date=announcement, evidence_id="bridge-test",
     )
     return SyntheticBacktestData(
@@ -97,3 +97,14 @@ def test_unknown_suspension_action_policy_is_rejected():
             data, "G1", dt.date(2020, 1, 3), dt.date(2020, 1, 31),
             suspension_action_policy="guess",
         )
+
+
+def test_provisional_or_unverified_no_bar_event_is_never_bridged():
+    for status in ("provisional", "quarantined", "unresolved"):
+        data = _bridge_fixture(status=status)
+        r = interval_total_return(
+            data, "G1", dt.date(2020, 1, 3), dt.date(2020, 2, 4),
+            suspension_action_policy="bridge_to_next_tradable_bar",
+        )
+        assert r["status"] == "UNPROVABLE", status
+        assert r["corporate_action_bridges"] == [], status
