@@ -585,7 +585,7 @@ formation day as last trading day (cannot be bought); 000029 is long suspension
 
 Independent flash review23 passed this stage: only 002075 and 300028 changed (all other 31,304 entries unchanged); gross/benchmark independently recomputed diff=0; 6 tails stay fail-closed; exit406/max defer421/effective holding621/bridge208; OOS identical to v4c, IS slightly changed. P2 note: a dedicated warning for exit deferral beyond 250 days is recommended for a future version (audit fields already state the 500-day bound; no data/rerun needed).
 
-### Suspended-through-delisting terminal settlement (002013/600837) — current run (unprov 22)
+### Suspended-through-delisting terminal settlement (002013/600837) — primary current run (unprov 22)
 
 New narrow opt-in execution flag `settle_suspended_through_delisting: true` in
 `…_exec_bridge_exitdefer_entrysusp_dedup_suspbridge_exitdefer500_settlethroughdelisting.json`
@@ -660,6 +660,58 @@ unmatched; subscribe rights not modelled; derived annual supplement approximate;
 not live/prospective strategy evidence.
 
 Independent flash review24 passed this stage: helper conditions and 17 targeted tests; only 002013/600837 changed (other 31,304 entries unchanged); gross/benchmark independently recomputed diff=0; bridge209 adds only the 002013 2022-06-09 event; audit delisted26 vs fixed_exit24 and extension2 confirmed; unprov22/OOS-IS/claim boundary confirmed. P2 notes (not blocking): helper allows cash_per_old_share=None (both real entries explicitly 0.0; future tighten/test); 600837 fixed-basis good_outcome=False would flip under market sensitivity (fixed announced consideration remains the primary policy; OOS aggregates are fixed-basis and NOT market-realized returns).
+
+### Extended holdout 2016–2025 (post-selection, exploratory; 10th cohort PARTIAL)
+
+Separate exploratory definition `…_extendedholdout2025_exec_bridge_exitdefer_entrysusp_dedup_suspbridge_exitdefer500_settlethroughdelisting.json`
+(same rule/thresholds/rule_selection/source_commit/freeze as the primary):
+`formation.end` 2024-12-31 → **2025-12-31** (adds the 2025-05-06 formation
+only), `walk_forward.test_end` 2025-12-31 → **2026-12-31** (so the 2025 cohort
+and its ~2026-03/04 exits are inside the OOS window). The freeze verifier only
+uses `selected_on <= train_end/test_start`, so the original pinned evidence
+still verifies (train_end 2021-12-31/test_start 2022-05-05 unchanged;
+freeze/source_commit/rule_hash verified=True). **This is a post-selection
+extension, NOT a pre-registered prospective OOS**: test_end was moved after
+rule selection/backfill; it is exploratory/sensitivity only and does not
+replace the primary 2016-2024 9-cohort definition. `research.design_note` and
+`extended_holdout_2025` record this caveat.
+
+Run `…-2025holdout-…-settlethroughdelist-delistfix.json` (run `bt-9229b91f…`,
+snapshot `2cf789b1…`, result `9229b91f…`): **overall PARTIAL**, reason_codes=
+`["return_unprovable_ratio_above_threshold"]`, **`oos_claimable=false`**; roles
+2016–2021 in_sample6 / 2022–2025 oos4, no straddling. **2016–2024 nine cohorts
+are identical to the primary: 31,306 entries, 0 changed**; all nine remain
+CERTIFIED. New **2025-05-06 OOS cohort**: A174 / B4614 / U58 / E300; entries
+2025-05-07..05-12, exits 2026-03-03..04-27 (data through 2026-12; horizon
+complete); **PARTIAL** solely due to `return_unprovable_ratio_above_threshold`:
+19 unprovable AB entries (.397% overall), **A_u = 3/174 = 1.724% > 1% gate**,
+B_u = 16/4614=.347%. Breakdown: **18 `action_events_partial` + 1
+`price_tail_missing` (603056 B)**; A-only action_partial: 600873, 600989,
+688208; B action_partial 15: 000623, 002706, 003001, 300695, 300708, 300953,
+301012, 301160, 301353, 301379, 601799, 601989, 603150, 688592, 688625.
+U58 reasons: roe missing57 / net_margin51 / ocf50 / debt28 (mostly delayed or
+missing 2024 annual data at 2025-05-06 cutoff); E300 (listing_age85 /
+no_price25 / st190). **Root cause of the 2025 PARTIAL**: the action overlay
+v5 target set (166 old-window events) does not include the new 2025-window
+provisional/alpha_only dividend events; this is a coverage gap to extend in a
+separate stage (overlay v6), not a claim that 2025 is already resolved. The
+600989 2025-05-13 identity-based holder event stays fail-closed; even so, if
+the other A events and B action events resolve, A_u could drop to 1/174=.575%
+≤1% and the 2025 cohort could become CERTIFIED (not yet done/not claimed).
+
+10-window audit totals: delisted_entries **27** (fixed_exit_delisted 25 =
+8 settled +16 unresolved +1 new fixed-exit delist in 2025; extensions 2;
+settled 10; unresolved 16); exit_deferred_total **414** (406+8 in 2025);
+max exit defer 421 / max effective holding 621 / max terminal extension
+holding 213; bridge **212** (209+3 in 2025); terminal 10 settled/696 missing
+unchanged. Aggregates (fixed-basis): OOS 4 windows lift **0.820467**<1,
+A density 39.41% vs B48.18%, median A **+3.89%** vs B **+15.11%**, A better in
+only 1/4; IS identical to primary (lift1.407899, A37.85 vs B29.470, 5/6,
+median4/6); overall 10 windows lift1.172682, A38.86 vs B36.66, median A
+−0.43% vs B+3.67%, A better density 6/10, median 5/10. **Extended 2025 does
+not reverse the conclusion: OOS still shows no A advantage; no alpha; overall
+PARTIAL and oos_claimable=false. Retain primary 9-cohort 9/9/22 claim; this
+extension is exploratory only.**
 
 Certified/long-term claims require: all history/status/terminal coverage gates,
 total-return benchmark, clean action/return evidence, frozen pre-registration
