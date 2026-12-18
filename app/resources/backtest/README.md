@@ -459,7 +459,7 @@ only, historical backfill, opt-ins (entry susp90, exit deferral to 431 trading
 days, bridge), restriction-based tranche only / identity-based holder dividends
 fail-closed, 16 true delistings unsettled within tolerance.
 
-### Placeholder/provisional dedup + suspended-day complete-event bridge — current run (unprov 26)
+### Placeholder/provisional dedup + suspended-day complete-event bridge — earlier run (unprov 26; dedup/suspended bridge still current)
 
 Current staging `backtest-staging-supplemented-baostock-actions-sina4-terminals/`
 (hardlinks of sina3b-terminals; updated actions + manifest; terminals unchanged;
@@ -536,6 +536,52 @@ within 1% tolerance; 20 Sina unmatched; subscribe rights not modelled; derived
 annual supplement approximation; not live/prospective strategy evidence.
 
 Independent flash review22 passed this stage: dedup 20/20 rows independently verified as stale duplicates (14 exact single + 6 exact sum of two actual events; all matched actual events still present; no actual modified); 18/18 new gross returns independently recomputed diff=0; 600122/002147/000916 outcomes and the empty-flags partial bug fix confirmed; no other entries changed.
+
+### Extended exit deferral (500 trading days) — current run (unprov 24)
+
+New execution definition `…_exec_bridge_exitdefer_entrysusp_dedup_suspbridge_exitdefer500.json`
+changes only `exit_defer_max_days: 250 → 500` (entrysusp90 + suspended-day
+bridge + dedup v4c unchanged; no code change; validation already allows
+0..500). Rationale: two remaining long-suspension tails resumed within 500
+trading days of the fixed exit; one 899-day suspension (000029) remains outside
+the bound and its two complete events map to the same target anyway; 000916
+still fails multi-event uniqueness; four merger/no-resumption tails are not
+covered by exit deferral (see tail research, not yet integrated).
+
+Run `…-sina4-terminals-entrysusp90-suspbridge-exitdefer500-delistfix.json` (run
+`bt-199356ee…`, snapshot `b448653b…` same data, result `199356ee…`): still
+**9/9 CERTIFIED**, overall CERTIFIED, reason_codes=[], `oos_claimable=true`.
+**Unprov falls 26→24**, residual 24 = **16 no-compensation delist settlements
++ 6 price tails (000029, 000916, 002013, 002002, 600225, 600837) + 1 missing bar
+(002071) + 1 action_partial (600989 2024A identity fail-closed)**. Only **two
+entries change**: 002075 (2016B) tail→PROVABLE gross **+41.838%**, benchmark
++8.38%, exit 2018-11-16 (orig 2017-02-28), defer **421**, bridge1, good true;
+300028 (2018B) tail→PROVABLE gross **−83.413%**, benchmark +13.38%, exit
+2020-06-18 (orig 2019-02-26), defer **320**, good false. Cohort counts: 2016
+B3/2229=.135%; 2017 B0; 2018 B1/2733=.037%; 2019 B0; 2020 B2=.064% (U54); 2021
+B2=.061%; 2022 B6=.161%; 2023 B2=.048%; 2024 A_u=1=.446% + B_u=7=.155% (total
+8); A/B/U counts unchanged. exit_deferred_total **406** (404+2), max observed
+defer **421**, max effective holding **621** trading days (200+421; opt-in
+variable-holding assumption), bridge **208** (207+1 from 002075's bridged
+2018-09-10 event), suspended-day bridge1, terminal 8/16, overlay248, dedup20
+unchanged. Warning set unchanged (EXIT_DEFERRED_ON_SUSPENSION; audit field
+`exit_defer_max_days=500` and exit_policy state the 500-day bound).
+OOS aggregate identical to v4c: lift **0.834290**<1, A41.98% vs B50.37%, median
+A −5.3098% vs B+9.925%, A better 1/3; IS lift1.407899, A37.85 vs B29.470, 5/6,
+median4/6; overall lift1.281119, A40.87 vs B35.038, 6/9, median5/9. Still
+reversed, no alpha. Claim boundary unchanged: data/sample gate only, historical
+backfill, opt-in execution (entry susp90, exit deferral up to 500 trading days /
+effective holding up to 621 days, bridges), holder restriction-only with
+identity fail-closed; 16 true delistings unsettled within 1% tolerance; 20 Sina
+unmatched; subscribe rights not modelled; derived annual supplement
+approximation; not live/prospective strategy evidence. Parallel public-announcement
+research found 002013 (中航机电→600372 换股 ratio .6647 successor 18.94) and
+600837 (海通证券→601211 ratio .62 successor 13.83) are merger tails with fully
+public fixed consideration; they are NOT yet integrated (next stage requires a
+new suspended-through-delisting terminal policy); 002002/600225 are
+no-compensation forced delistings; 002071 was delisted 2021-05-07 with
+formation day as last trading day (cannot be bought); 000029 is long suspension
+2016-09-14..2020-11-08 (offset899).
 
 Certified/long-term claims require: all history/status/terminal coverage gates,
 total-return benchmark, clean action/return evidence, frozen pre-registration
