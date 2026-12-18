@@ -610,8 +610,8 @@ Eastmoney notice mirror + PDFs; 14 source URLs each; see
   0.6605), successor swap price **18.94** (adjusted from 19.06; target 12.59),
   per-old **12.589418**; cash option 10.33 dissenters-only, **0 exercised**,
   not added; out_date **2023-03-17**; fixed exit 2023-02-28; last bar 2023-02-07
-  close 10.78; no bars exit..out; exit extended +13 calendar days / extension
-  holding **213** trading days.
+  close 10.78; no bars exit..out; exit extended +13 trading days (+17 calendar days) /
+  extension holding **213** trading days.
 - **600837 海通证券 → 601211 国泰君安**: ratio **0.62**, successor **13.83**
   (adjusted from 13.98; target 8.57), per-old **8.5746**; A-share cash option
   9.28 dissenters-only, **0 exercised**, not added; out_date **2025-03-04**;
@@ -620,9 +620,13 @@ Eastmoney notice mirror + PDFs; 14 source URLs each; see
 - Market sensitivity (not engine; `terminal_settlement_sensitivity_v5.json`):
   successor first close on/after out_date 600372 17.93 → per-old 11.918 vs fixed
   12.589; 601211 18.34 → per-old 11.371 vs fixed 8.575 (600837 fixed
-  consideration is materially below immediate successor market value; same
-  fixed-announced-consideration policy as the earlier 7 swap settlements,
-  disclosed here; 16 no-cash delistings remain missing, never 0/last price).
+  consideration is materially below immediate successor market value (per-old
+  8.5746 vs 11.3708, about 24.6% lower; fixed-basis gross +3.75% versus roughly
+  +37% under the market sensitivity; fixed-basis good_outcome=False would flip
+  to True on a market basis); same fixed-announced-consideration policy as the
+  earlier 7 swap settlements, disclosed here. All OOS aggregates are fixed-basis,
+  not market-realized returns; 16 no-cash delistings remain missing, never
+  0/last price).
 
 Run `…-sina5-terminals-entrysusp90-suspbridge-exitdefer500-settlethroughdelist-delistfix.json`
 (run `bt-0d4a1b28…`, snapshot `3d3edc27…`, result `0d4a1b28…`): still **9/9
@@ -654,6 +658,8 @@ disclosed); holder restriction-only/identity fail-closed; 16 no-compensation
 delistings unresolved within 1% tolerance; 4 tails/1 missing/1 partial; 20 Sina
 unmatched; subscribe rights not modelled; derived annual supplement approximate;
 not live/prospective strategy evidence.
+
+Independent flash review24 passed this stage: helper conditions and 17 targeted tests; only 002013/600837 changed (other 31,304 entries unchanged); gross/benchmark independently recomputed diff=0; bridge209 adds only the 002013 2022-06-09 event; audit delisted26 vs fixed_exit24 and extension2 confirmed; unprov22/OOS-IS/claim boundary confirmed. P2 notes (not blocking): helper allows cash_per_old_share=None (both real entries explicitly 0.0; future tighten/test); 600837 fixed-basis good_outcome=False would flip under market sensitivity (fixed announced consideration remains the primary policy; OOS aggregates are fixed-basis and NOT market-realized returns).
 
 Certified/long-term claims require: all history/status/terminal coverage gates,
 total-return benchmark, clean action/return evidence, frozen pre-registration
