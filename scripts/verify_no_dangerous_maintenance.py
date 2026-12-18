@@ -4454,6 +4454,14 @@ def _cli_parser_permissions(tree: ast.Module) -> dict[str, frozenset[str]]:
 
 
 # --------------------------------------------------------------------------- #
+_NAMESPACE_MUTATOR_METHODS = frozenset({
+    "update", "setdefault", "pop", "popitem", "clear", "append", "extend",
+    "insert", "remove", "discard", "add", "sort", "reverse",
+    "difference_update", "intersection_update", "symmetric_difference_update",
+    "appendleft", "extendleft",
+})
+
+
 class _GuardAnalyzer(ast.NodeVisitor):
     """Conservative intraprocedural path analysis for covered authorization idioms."""
 
@@ -4487,6 +4495,14 @@ class _GuardAnalyzer(ast.NodeVisitor):
         self.imported_guards = imported_guards
         self.cli_namespaces: dict[str, frozenset[str]] = {}
         self._function_parameters: frozenset[str] = frozenset()
+        self.namespace_bases: set[str] = set()
+        self._namespace_param_candidates: frozenset[str] = frozenset()
+        self.alias_roots: dict[str, set[str]] = {}
+        self.path_alias_roots: dict[str, set[str]] = {}
+        self.blocked_namespaces: set[str] = set()
+        self.blocked_scalar_params: set[str] = set()
+        self.var_guard_deps: dict[str, set[str]] = {}
+        self._invalidation_serial = 0
 
     def _authorize(self, paths: list[frozenset[str]], token: str) -> list[frozenset[str]]:
         return [path | {token} for path in paths]
@@ -4509,15 +4525,268 @@ class _GuardAnalyzer(ast.NodeVisitor):
             if isinstance(statement, (ast.Return, ast.Raise)):
                 self.paths = []
 
+    def _path_key(self, node: ast.AST) -> str | None:
+        if isinstance(node, ast.Name):
+            return node.id
+        if isinstance(node, ast.Attribute):
+            base = self._path_key(node.value)
+            return f"{base}.{node.attr}" if base is not None else None
+        if isinstance(node, ast.Subscript):
+            base = self._path_key(node.value)
+            if base is None:
+                return None
+            try:
+                index = ast.unparse(node.slice)
+            except Exception:
+                index = "*"
+            return f"{base}[{index}]"
+        if isinstance(node, ast.Call):
+            function = node.func
+            if (
+                isinstance(function, ast.Name)
+                and function.id == "vars"
+                and len(node.args) == 1
+                and not node.keywords
+            ):
+                base = self._path_key(node.args[0])
+                return f"{base}.__dict__" if base is not None else None
+            if (
+                isinstance(function, ast.Name)
+                and function.id == "getattr"
+                and len(node.args) == 2
+                and not node.keywords
+                and isinstance(node.args[1], ast.Constant)
+                and isinstance(node.args[1].value, str)
+            ):
+                base = self._path_key(node.args[0])
+                return f"{base}.{node.args[1].value}" if base is not None else None
+            if (
+                isinstance(function, ast.Attribute)
+                and function.attr in {"__getattribute__", "__getattr__"}
+                and len(node.args) == 2
+                and isinstance(node.args[1], ast.Constant)
+                and isinstance(node.args[1].value, str)
+            ):
+                base = self._path_key(node.args[0])
+                return f"{base}.{node.args[1].value}" if base is not None else None
+            return None
+        if isinstance(node, ast.NamedExpr):
+            return self._path_key(node.value)
+        return None
+
+    def _namespace_roots(self, node: ast.AST | None) -> set[str]:
+        if node is None:
+            return set()
+        key = self._path_key(node)
+        if key is not None and key in self.path_alias_roots:
+            return set(self.path_alias_roots[key])
+        if isinstance(node, ast.Name):
+            roots = set(self.alias_roots.get(node.id, set()))
+            if node.id in self.namespace_bases:
+                roots.add(node.id)
+            return roots
+        if isinstance(node, ast.Attribute):
+            return self._namespace_roots(node.value)
+        if isinstance(node, ast.Subscript):
+            return self._namespace_roots(node.value)
+        if isinstance(node, ast.Call):
+            roots: set[str] = set()
+            for argument in node.args:
+                roots |= self._namespace_roots(argument)
+            for keyword in node.keywords:
+                roots |= self._namespace_roots(keyword.value)
+            return roots
+        if isinstance(node, ast.UnaryOp):
+            return self._namespace_roots(node.operand)
+        if isinstance(node, ast.BoolOp):
+            roots = set()
+            for value in node.values:
+                roots |= self._namespace_roots(value)
+            return roots
+        if isinstance(node, ast.Compare):
+            roots = self._namespace_roots(node.left)
+            for comparator in node.comparators:
+                roots |= self._namespace_roots(comparator)
+            return roots
+        if isinstance(node, ast.IfExp):
+            return self._namespace_roots(node.body) | self._namespace_roots(node.orelse)
+        if isinstance(node, ast.NamedExpr):
+            return self._namespace_roots(node.value)
+        if isinstance(node, ast.Starred):
+            return self._namespace_roots(node.value)
+        return set()
+
+    def _clear_alias_prefix(self, key: str) -> None:
+        for existing in list(self.path_alias_roots):
+            if existing == key or existing.startswith(key + ".") or existing.startswith(key + "["):
+                del self.path_alias_roots[existing]
+
+    def _invalidate_paths(self) -> None:
+        self._invalidation_serial += 1
+        self.paths = [frozenset(path & {"writer_lock"}) for path in self.paths]
+
+    def _invalidate_namespaces(self, roots: set[str]) -> None:
+        if not roots:
+            return
+        self.blocked_namespaces.update(roots)
+        for name, dependencies in list(self.var_guard_deps.items()):
+            if dependencies & roots:
+                self.var_guards.pop(name, None)
+                self.var_guard_deps.pop(name, None)
+        self._invalidate_paths()
+
+    def _producer_flags(self, value: ast.expr | None) -> frozenset[str] | None:
+        if not isinstance(value, ast.Call):
+            return None
+        function = value.func
+        if (
+            isinstance(function, ast.Attribute)
+            and function.attr == "parse_args"
+            and isinstance(function.value, ast.Name)
+        ):
+            return self.cli_parsers.get(function.value.id, frozenset())
+        if isinstance(function, ast.Name) and function.id in self.helper_flags:
+            return self.helper_flags[function.id]
+        return None
+
+    def _block_namespace_variable(self, name: str, is_param: bool) -> None:
+        self.cli_namespaces.pop(name, None)
+        if is_param or name in self._namespace_param_candidates:
+            self.blocked_namespaces.add(name)
+        else:
+            self.namespace_bases.discard(name)
+        self._invalidate_paths()
+
+    def _apply_name_target(self, name: str, value: ast.expr | None) -> None:
+        self.var_guards.pop(name, None)
+        self.var_guard_deps.pop(name, None)
+        self.none_aliases.discard(name)
+        self._clear_alias_prefix(name)
+        self.alias_roots.pop(name, None)
+        was_namespace = (
+            name in self.namespace_bases
+            or name in self.cli_namespaces
+            or name in self._namespace_param_candidates
+        )
+        is_param = name in self._function_parameters
+        is_guard_param = is_param and name.lower() in _GUARD_NAMES
+        producer = self._producer_flags(value)
+        if producer is not None:
+            self.cli_namespaces[name] = producer
+            self.namespace_bases.add(name)
+            self.blocked_namespaces.discard(name)
+            self.blocked_scalar_params.discard(name)
+            return
+        guard = self._guard_name(value) if value is not None else None
+        value_roots = self._namespace_roots(value)
+        if guard is not None:
+            self.var_guards[name] = guard
+            self.var_guard_deps[name] = value_roots
+            self.blocked_scalar_params.discard(name)
+            if was_namespace:
+                self._block_namespace_variable(name, is_param)
+            return
+        if isinstance(value, ast.Call):
+            callee = _call_name(value, self.aliases).rsplit(".", 1)[-1]
+            if callee in self.guard_helpers:
+                self.var_guards[name] = "helper:" + callee
+                self.var_guard_deps[name] = value_roots
+                self.blocked_scalar_params.discard(name)
+                if was_namespace:
+                    self._block_namespace_variable(name, is_param)
+                return
+            if callee in self.none_rejecting:
+                self.none_aliases.add(name)
+                if was_namespace:
+                    self._block_namespace_variable(name, is_param)
+                return
+        if value_roots:
+            self.alias_roots[name] = set(value_roots)
+            if is_guard_param:
+                self.blocked_scalar_params.add(name)
+                self._invalidate_paths()
+            if was_namespace:
+                self._block_namespace_variable(name, is_param)
+            return
+        if was_namespace:
+            self._block_namespace_variable(name, is_param)
+        if is_guard_param:
+            self.blocked_scalar_params.add(name)
+            self._invalidate_paths()
+
+    def _apply_target(self, target: ast.AST, value: ast.expr | None) -> None:
+        if isinstance(target, (ast.Tuple, ast.List)):
+            for element in target.elts:
+                self._apply_target(element, None)
+            return
+        if isinstance(target, ast.Starred):
+            self._apply_target(target.value, None)
+            return
+        if isinstance(target, ast.Name):
+            self._apply_name_target(target.id, value)
+            return
+        if isinstance(target, (ast.Attribute, ast.Subscript)):
+            key = self._path_key(target)
+            if key is not None:
+                self._clear_alias_prefix(key)
+            roots = self._namespace_roots(target.value)
+            if roots:
+                self._invalidate_namespaces(roots)
+            if value is not None:
+                value_roots = self._namespace_roots(value)
+                if value_roots and key is not None:
+                    self.path_alias_roots[key] = set(value_roots)
+
+    def _mutator_roots(self, node: ast.Call) -> set[str]:
+        canonical = _call_name(node, self.aliases)
+        last = canonical.rsplit(".", 1)[-1]
+        roots: set[str] = set()
+        if last in {"setattr", "delattr", "setitem", "delitem"}:
+            if node.args:
+                roots |= self._namespace_roots(node.args[0])
+            return roots
+        if last in {
+            "__setattr__", "__delattr__", "__setitem__", "__delitem__",
+            "__iadd__", "__imul__",
+        }:
+            if node.args:
+                roots |= self._namespace_roots(node.args[0])
+            if isinstance(node.func, ast.Attribute):
+                roots |= self._namespace_roots(node.func.value)
+            elif "." in canonical:
+                roots |= self._roots_from_path_key(canonical.rsplit(".", 1)[0])
+            return roots
+        if last in _NAMESPACE_MUTATOR_METHODS:
+            if isinstance(node.func, ast.Attribute):
+                roots |= self._namespace_roots(node.func.value)
+            elif "." in canonical:
+                roots |= self._roots_from_path_key(canonical.rsplit(".", 1)[0])
+        return roots
+
+    def _roots_from_path_key(self, key: str) -> set[str]:
+        if key in self.path_alias_roots:
+            return set(self.path_alias_roots[key])
+        root = re.split(r"[.\[]", key, maxsplit=1)[0]
+        if root in self.alias_roots:
+            return set(self.alias_roots[root])
+        if root in self.namespace_bases:
+            return {root}
+        return set()
+
     def _guard_name(self, node: ast.AST) -> str | None:
         if isinstance(node, ast.Name):
             if node.id in self.var_guards:
                 return self.var_guards[node.id]
-            if node.id in self._function_parameters and node.id.lower() in _GUARD_NAMES:
+            if (
+                node.id in self._function_parameters
+                and node.id.lower() in _GUARD_NAMES
+                and node.id not in self.blocked_scalar_params
+            ):
                 return node.id.lower()
         if (
             isinstance(node, ast.Attribute)
             and isinstance(node.value, ast.Name)
+            and node.value.id not in self.blocked_namespaces
             and (
                 node.value.id in self._function_parameters
                 or node.value.id in self.cli_namespaces
@@ -4665,6 +4934,9 @@ class _GuardAnalyzer(ast.NodeVisitor):
         return frozenset()
 
     def visit_Call(self, node: ast.Call) -> None:  # noqa: N802
+        mutated = self._mutator_roots(node)
+        if mutated:
+            self._invalidate_namespaces(mutated)
         if not self.paths:
             common: set[str] = set()
         else:
@@ -4677,16 +4949,8 @@ class _GuardAnalyzer(ast.NodeVisitor):
         self.generic_visit(node)
 
     def visit_AnnAssign(self, node: ast.AnnAssign) -> None:  # noqa: N802
-        if isinstance(node.target, ast.Name) and node.value is not None:
-            guard = self._guard_name(node.value)
-            if guard is not None:
-                self.var_guards[node.target.id] = guard
-            elif isinstance(node.value, ast.Call):
-                callee = _call_name(node.value, self.aliases).rsplit(".", 1)[-1]
-                if callee in self.guard_helpers:
-                    self.var_guards[node.target.id] = "helper:" + callee
-                elif callee in self.none_rejecting:
-                    self.none_aliases.add(node.target.id)
+        if node.value is not None:
+            self._apply_target(node.target, node.value)
         self.generic_visit(node)
 
     def visit_FunctionDef(self, node: ast.FunctionDef) -> None:  # noqa: N802
@@ -4726,13 +4990,20 @@ class _GuardAnalyzer(ast.NodeVisitor):
     def visit_With(self, node: ast.With) -> None:  # noqa: N802
         incoming = self.paths
         current = incoming
+        serial = self._invalidation_serial
         for item in node.items:
             self.paths = current
             self.visit(item.context_expr)
+            current = self.paths
             if id(item) in self.lock_items:
                 current = self._authorize(current, "writer_lock")
+            if item.optional_vars is not None:
+                self._apply_target(item.optional_vars, None)
+                current = self.paths
         self.paths = current
         self._visit_statements(node.body)
+        if self._invalidation_serial != serial:
+            incoming = [frozenset(path & {"writer_lock"}) for path in incoming]
         self.paths = incoming
 
     visit_AsyncWith = visit_With
@@ -4742,11 +5013,14 @@ class _GuardAnalyzer(ast.NodeVisitor):
         self._visit_statements(statements)
 
     def visit_For(self, node: ast.For) -> None:  # noqa: N802
-        self.visit(node.target)
+        self._apply_target(node.target, None)
         self.visit(node.iter)
         incoming = self.paths
+        serial = self._invalidation_serial
         self._non_dominating(node.body, incoming)
         self._non_dominating(node.orelse, incoming)
+        if self._invalidation_serial != serial:
+            incoming = [frozenset(path & {"writer_lock"}) for path in incoming]
         self.paths = incoming
 
     visit_AsyncFor = visit_For
@@ -4754,55 +5028,68 @@ class _GuardAnalyzer(ast.NodeVisitor):
     def visit_While(self, node: ast.While) -> None:  # noqa: N802
         self.visit(node.test)
         incoming = self.paths
+        serial = self._invalidation_serial
         self._non_dominating(node.body, incoming)
         self._non_dominating(node.orelse, incoming)
+        if self._invalidation_serial != serial:
+            incoming = [frozenset(path & {"writer_lock"}) for path in incoming]
         self.paths = incoming
 
     def visit_Try(self, node: ast.Try) -> None:  # noqa: N802
         incoming = self.paths
+        serial = self._invalidation_serial
         for statements in [node.body, node.orelse, node.finalbody]:
             self._non_dominating(statements, incoming)
         for handler in node.handlers:
             self._non_dominating(handler.body, incoming)
+        if self._invalidation_serial != serial:
+            incoming = [frozenset(path & {"writer_lock"}) for path in incoming]
         self.paths = incoming
 
     visit_TryStar = visit_Try
 
     def visit_Assign(self, node: ast.Assign) -> None:  # noqa: N802
-        if len(node.targets) == 1 and isinstance(node.targets[0], ast.Name):
-            self.var_guards.pop(node.targets[0].id, None)
-            self.none_aliases.discard(node.targets[0].id)
-            self.cli_namespaces.pop(node.targets[0].id, None)
-        if len(node.targets) == 1 and isinstance(node.targets[0], ast.Name):
-            guard = self._guard_name(node.value)
-            if guard is not None:
-                self.var_guards[node.targets[0].id] = guard
-            elif isinstance(node.value, ast.Call):
-                callee = _call_name(node.value, self.aliases).rsplit(".", 1)[-1]
-                if callee in self.guard_helpers:
-                    self.var_guards[node.targets[0].id] = "helper:" + callee
-                elif callee in self.none_rejecting:
-                    self.none_aliases.add(node.targets[0].id)
-                elif (
-                    isinstance(node.value.func, ast.Attribute)
-                    and node.value.func.attr == "parse_args"
-                    and isinstance(node.value.func.value, ast.Name)
-                ):
-                    self.cli_namespaces[node.targets[0].id] = self.cli_parsers.get(
-                        node.value.func.value.id, frozenset(),
-                    )
-                elif (
-                    isinstance(node.value.func, ast.Name)
-                    and node.value.func.id in self.helper_flags
-                ):
-                    self.cli_namespaces[node.targets[0].id] = self.helper_flags[node.value.func.id]
+        for target in node.targets:
+            self._apply_target(target, node.value)
         self.generic_visit(node)
+
+    def visit_AugAssign(self, node: ast.AugAssign) -> None:  # noqa: N802
+        self._apply_target(node.target, None)
+        self.generic_visit(node)
+
+    def visit_Delete(self, node: ast.Delete) -> None:  # noqa: N802
+        for target in node.targets:
+            self._apply_target(target, None)
+        self.generic_visit(node)
+
+    def visit_NamedExpr(self, node: ast.NamedExpr) -> None:  # noqa: N802
+        self._apply_target(node.target, node.value)
+        self.visit(node.value)
+
+    def _collect_guard_param_bases(self, function: ast.FunctionDef | ast.AsyncFunctionDef) -> set[str]:
+        bases: set[str] = set()
+        stack: list[ast.AST] = list(function.body)
+        while stack:
+            node = stack.pop()
+            if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef, ast.Lambda, ast.ClassDef)):
+                continue
+            if (
+                isinstance(node, ast.Attribute)
+                and isinstance(node.value, ast.Name)
+                and node.value.id in self._function_parameters
+                and node.attr.lower() in _GUARD_NAMES
+            ):
+                bases.add(node.value.id)
+            stack.extend(ast.iter_child_nodes(node))
+        return bases
 
     def run(self, function: ast.FunctionDef | ast.AsyncFunctionDef) -> _GuardFacts:
         self._function_parameters = frozenset(
             argument.arg
             for argument in [*function.args.posonlyargs, *function.args.args, *function.args.kwonlyargs]
         )
+        self._namespace_param_candidates = frozenset(self._collect_guard_param_bases(function))
+        self.namespace_bases = set(self._namespace_param_candidates)
         self._visit_statements(function.body)
         return _GuardFacts(
             call_guards=self.call_guards,

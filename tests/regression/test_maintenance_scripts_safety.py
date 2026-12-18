@@ -9800,3 +9800,438 @@ def test_task279_returned_container_callbacks_are_declared_residuals(
     target = case / "probe.py"
     target.write_text(source, encoding="utf-8")
     assert _task266_red(scan_script(target, root=case)) == []
+
+
+# --------------------------------------------------------------------------- #
+# task-280: D4 CLI namespace guard mutation fail-closed (task-78 REJECT)
+# --------------------------------------------------------------------------- #
+_TASK280_DELETE = 'conn.execute("DELETE FROM manual_overrides WHERE id = ?")'
+
+
+def _task280_run(*body: str) -> str:
+    return "def run(conn, args):\n" + "".join(f"    {line}\n" for line in body)
+
+
+def _task280_argparse_mutated() -> str:
+    return (
+        "import argparse\n"
+        "def main(argv=None):\n"
+        "    parser = argparse.ArgumentParser()\n"
+        "    parser.add_argument('--yes', action='store_true', default=False)\n"
+        "    args = parser.parse_args(argv)\n"
+        "    args.yes = True\n"
+        "    if not args.yes:\n"
+        "        return 2\n"
+        f"    {_TASK280_DELETE}\n"
+        "    return 0\n"
+    )
+
+
+_TASK280_RED_CASES = {
+    "args_yes_true": _task280_run("args.yes = True", "if not args.yes:", "    return", _TASK280_DELETE),
+    "args_yes_one": _task280_run("args.yes = 1", "if not args.yes:", "    return", _TASK280_DELETE),
+    "args_dry_run_false": _task280_run(
+        "args.dry_run = False", "if args.dry_run:", "    return", _TASK280_DELETE,
+    ),
+    "setattr_yes_true": _task280_run(
+        "setattr(args, 'yes', True)", "if not args.yes:", "    return", _TASK280_DELETE,
+    ),
+    "setattr_dry_run_false": _task280_run(
+        "setattr(args, 'dry_run', False)", "if args.dry_run:", "    return", _TASK280_DELETE,
+    ),
+    "setattr_dynamic_name": _task280_run(
+        "setattr(args, name, True)", "if not args.yes:", "    return", _TASK280_DELETE,
+    ),
+    "setattr_alias": _task280_run(
+        "f = setattr", "f(args, 'yes', True)", "if not args.yes:", "    return", _TASK280_DELETE,
+    ),
+    "setattr_import_alias": "from builtins import setattr as mutate\n" + _task280_run(
+        "mutate(args, 'yes', True)", "if not args.yes:", "    return", _TASK280_DELETE,
+    ),
+    "setattr_bound_method": _task280_run(
+        "args.__setattr__('yes', True)", "if not args.yes:", "    return", _TASK280_DELETE,
+    ),
+    "object_setattr": _task280_run(
+        "object.__setattr__(args, 'yes', True)", "if not args.yes:", "    return", _TASK280_DELETE,
+    ),
+    "setattr_alias_bound": _task280_run(
+        "f = args.__setattr__", "f('yes', True)", "if not args.yes:", "    return", _TASK280_DELETE,
+    ),
+    "delattr_yes": _task280_run(
+        "delattr(args, 'yes')", "if not args.yes:", "    return", _TASK280_DELETE,
+    ),
+    "del_attr_yes": _task280_run("del args.yes", "if not args.yes:", "    return", _TASK280_DELETE),
+    "del_dict_key": _task280_run(
+        "del args.__dict__['yes']", "if not args.yes:", "    return", _TASK280_DELETE,
+    ),
+    "alias_attr_mutation": _task280_run(
+        "a = args", "a.yes = True", "if not args.yes:", "    return", _TASK280_DELETE,
+    ),
+    "alias_same_guard": _task280_run(
+        "a = args", "a.yes = True", "if not a.yes:", "    return", _TASK280_DELETE,
+    ),
+    "alias_chain_mutation": _task280_run(
+        "a = args", "b = a", "b.yes = True", "if not args.yes:", "    return", _TASK280_DELETE,
+    ),
+    "alias_augassign": _task280_run(
+        "a = args", "a.yes |= True", "if not args.yes:", "    return", _TASK280_DELETE,
+    ),
+    "alias_setattr": _task280_run(
+        "a = args", "setattr(a, 'yes', True)", "if not args.yes:", "    return", _TASK280_DELETE,
+    ),
+    "alias_dict_subscript": _task280_run(
+        "d = vars(args)", "d['yes'] = True", "if not args.yes:", "    return", _TASK280_DELETE,
+    ),
+    "alias_dict_update": _task280_run(
+        "d = args.__dict__", "d.update({'yes': True})", "if not args.yes:", "    return",
+        _TASK280_DELETE,
+    ),
+    "dict_view_subscript": _task280_run(
+        "args.__dict__['yes'] = True", "if not args.yes:", "    return", _TASK280_DELETE,
+    ),
+    "vars_subscript": _task280_run(
+        "vars(args)['yes'] = True", "if not args.yes:", "    return", _TASK280_DELETE,
+    ),
+    "dict_update_method": _task280_run(
+        "args.__dict__.update(yes=True)", "if not args.yes:", "    return", _TASK280_DELETE,
+    ),
+    "vars_update": _task280_run(
+        "vars(args).update({'yes': True})", "if not args.yes:", "    return", _TASK280_DELETE,
+    ),
+    "dict_setitem": _task280_run(
+        "args.__dict__.__setitem__('yes', True)", "if not args.yes:", "    return", _TASK280_DELETE,
+    ),
+    "dict_setdefault": _task280_run(
+        "args.__dict__.setdefault('yes', True)", "if not args.yes:", "    return", _TASK280_DELETE,
+    ),
+    "augassign_attr": _task280_run(
+        "args.yes |= True", "if not args.yes:", "    return", _TASK280_DELETE,
+    ),
+    "augassign_attr_add": _task280_run(
+        "args.yes += 1", "if not args.yes:", "    return", _TASK280_DELETE,
+    ),
+    "destructure_tuple": _task280_run(
+        "args.yes, args.dry_run = True, False", "if not args.yes:", "    return", _TASK280_DELETE,
+    ),
+    "destructure_list": _task280_run(
+        "[args.yes] = [True]", "if not args.yes:", "    return", _TASK280_DELETE,
+    ),
+    "chained_assign": _task280_run(
+        "args.yes = args.dry_run = True", "if not args.yes:", "    return", _TASK280_DELETE,
+    ),
+    "mutation_after_guard": _task280_run(
+        "if not args.yes:", "    return", "args.yes = True", _TASK280_DELETE,
+    ),
+    "mutation_after_guard_dry_run": (
+        "def run(conn, args):\n"
+        "    if args.dry_run:\n        return\n"
+        f"    args.dry_run = False\n    {_TASK280_DELETE}\n"
+    ),
+    "mutation_between_guards": _task280_run(
+        "if not args.yes:", "    return", "args.yes = True", "if not args.yes:", "    return",
+        _TASK280_DELETE,
+    ),
+    "mutation_in_branch": (
+        "def run(conn, args, flag):\n"
+        "    if flag:\n        args.yes = True\n"
+        "    if not args.yes:\n        return\n"
+        f"    {_TASK280_DELETE}\n"
+    ),
+    "other_attr_mutation_before_guard": _task280_run(
+        "args.verbose = True", "if not args.yes:", "    return", _TASK280_DELETE,
+    ),
+    "chain_attr_write": _task280_run(
+        "args.sub.yes = True", "if not args.yes:", "    return", _TASK280_DELETE,
+    ),
+    "path_alias_holder": _task280_run(
+        "holder = lambda: None", "holder.args = args", "holder.args.yes = True",
+        "if not args.yes:", "    return", _TASK280_DELETE,
+    ),
+    "path_alias_subscript": _task280_run(
+        "holder = {}", "holder['args'] = args", "holder['args'].yes = True",
+        "if not args.yes:", "    return", _TASK280_DELETE,
+    ),
+    "rebound_namespace": (
+        "import argparse\n"
+        "def run(conn, args):\n"
+        "    args = argparse.Namespace(yes=True)\n"
+        "    if not args.yes:\n        return\n"
+        f"    {_TASK280_DELETE}\n"
+    ),
+    "rebound_param_scalar": (
+        "def run(conn, yes):\n"
+        "    yes = True\n"
+        "    if not yes:\n        return\n"
+        f"    {_TASK280_DELETE}\n"
+    ),
+    "list_append_attr": _task280_run(
+        "if not args.yes:", "    return", "args.codes.append(1)", _TASK280_DELETE,
+    ),
+    "method_alias_update": _task280_run(
+        "u = args.__dict__.update", "u({'yes': True})", "if not args.yes:", "    return",
+        _TASK280_DELETE,
+    ),
+    "main_parseargs_mutated": _task280_argparse_mutated(),
+    "walrus_alias_attr": _task280_run(
+        "(a := args)", "a.yes = True", "if not args.yes:", "    return", _TASK280_DELETE,
+    ),
+    "walrus_alias_setattr": _task280_run(
+        "(a := args)", "setattr(a, 'yes', True)", "if not args.yes:", "    return", _TASK280_DELETE,
+    ),
+    "for_target_attr": _task280_run(
+        "for args.yes in [True]:", "    pass", "if not args.yes:", "    return", _TASK280_DELETE,
+    ),
+    "subscript_args_write": _task280_run(
+        "args['yes'] = True", "if not args.yes:", "    return", _TASK280_DELETE,
+    ),
+    "augassign_dict_or": _task280_run(
+        "args.__dict__ |= {'yes': True}", "if not args.yes:", "    return", _TASK280_DELETE,
+    ),
+    "setattr_on_vars": _task280_run(
+        "setattr(vars(args), 'yes', True)", "if not args.yes:", "    return", _TASK280_DELETE,
+    ),
+    "getattr_dict_subscript": _task280_run(
+        "getattr(args, '__dict__')['yes'] = True", "if not args.yes:", "    return", _TASK280_DELETE,
+    ),
+    "alias_attr_dry_run": _task280_run(
+        "a = args", "a.dry_run = False", "if args.dry_run:", "    return", _TASK280_DELETE,
+    ),
+    "for_after_guard": (
+        "def run(conn, args):\n"
+        "    if not args.yes:\n        return\n"
+        "    for _ in [1]:\n        args.yes = True\n"
+        f"    {_TASK280_DELETE}\n"
+    ),
+    "while_after_guard": (
+        "def run(conn, args, flag):\n"
+        "    if not args.yes:\n        return\n"
+        "    while flag:\n        args.yes = True\n        break\n"
+        f"    {_TASK280_DELETE}\n"
+    ),
+    "try_after_guard": (
+        "def run(conn, args):\n"
+        "    if not args.yes:\n        return\n"
+        "    try:\n        args.yes = True\n    finally:\n        pass\n"
+        f"    {_TASK280_DELETE}\n"
+    ),
+    "with_after_guard": (
+        "def run(conn, args):\n"
+        "    if not args.yes:\n        return\n"
+        "    with lock:\n        args.yes = True\n"
+        f"    {_TASK280_DELETE}\n"
+    ),
+    "for_before_guard": (
+        "def run(conn, args):\n"
+        "    for _ in [1]:\n        args.yes = True\n"
+        "    if not args.yes:\n        return\n"
+        f"    {_TASK280_DELETE}\n"
+    ),
+    "while_before_guard": (
+        "def run(conn, args, flag):\n"
+        "    while flag:\n        args.yes = True\n        break\n"
+        "    if not args.yes:\n        return\n"
+        f"    {_TASK280_DELETE}\n"
+    ),
+    "try_before_guard": (
+        "def run(conn, args):\n"
+        "    try:\n        args.yes = True\n    except Exception:\n        pass\n"
+        "    if not args.yes:\n        return\n"
+        f"    {_TASK280_DELETE}\n"
+    ),
+    "with_before_guard": (
+        "def run(conn, args):\n"
+        "    with lock:\n        args.yes = True\n"
+        "    if not args.yes:\n        return\n"
+        f"    {_TASK280_DELETE}\n"
+    ),
+}
+
+
+_TASK280_CLEAN_CASES = {
+    "normal_yes_guard": _task280_run("if not args.yes:", "    return", _TASK280_DELETE),
+    "normal_dry_run_guard": (
+        "def run(conn, args):\n    if args.dry_run:\n        return\n"
+        f"    {_TASK280_DELETE}\n"
+    ),
+    "reads_before_guard": _task280_run(
+        "mode = args.verbose", "if not args.yes:", "    return", _TASK280_DELETE,
+    ),
+    "ordinary_local_attr_before": _task280_run(
+        "other = object()", "other.flag = True", "if not args.yes:", "    return", _TASK280_DELETE,
+    ),
+    "ordinary_local_attr_after": _task280_run(
+        "if not args.yes:", "    return", "other = object()", "other.flag = True", _TASK280_DELETE,
+    ),
+    "ordinary_param_attr_before": (
+        "def run(conn, args, settings):\n"
+        "    settings.flag = True\n"
+        "    if not args.yes:\n        return\n"
+        f"    {_TASK280_DELETE}\n"
+    ),
+    "ordinary_param_attr_after": (
+        "def run(conn, args, settings):\n"
+        "    if not args.yes:\n        return\n"
+        "    settings.flag = True\n"
+        f"    {_TASK280_DELETE}\n"
+    ),
+    "ordinary_local_subscript": _task280_run(
+        "if not args.yes:", "    return", "report = {}", "report['x'] = 1", _TASK280_DELETE,
+    ),
+    "ordinary_setattr": _task280_run(
+        "if not args.yes:", "    return", "other = object()", "setattr(other, 'yes', True)",
+        _TASK280_DELETE,
+    ),
+    "ordinary_param_setattr": (
+        "def run(conn, args, settings):\n"
+        "    if not args.yes:\n        return\n"
+        "    setattr(settings, 'flag', True)\n"
+        f"    {_TASK280_DELETE}\n"
+    ),
+    "read_guard_after_unrelated_field": _task280_run(
+        "if not args.yes:", "    return", "tmp = args.tables or []", "if tmp:", "    pass",
+        _TASK280_DELETE,
+    ),
+    "local_yes_snapshot": _task280_run("yes = args.yes", "if not yes:", "    return", _TASK280_DELETE),
+    "bool_snapshot": _task280_run(
+        "write = bool(args.yes)", "if not write:", "    return", _TASK280_DELETE,
+    ),
+    "decision_helper": (
+        "def _decision(args):\n    if not args.yes:\n        return 1\n    return 0\n"
+        "def run(conn, args):\n    guarded = _decision(args)\n"
+        "    if guarded != 0:\n        return\n"
+        f"    {_TASK280_DELETE}\n"
+    ),
+    "mutation_after_write": _task280_run(
+        "if not args.yes:", "    return", _TASK280_DELETE, "args.yes = True",
+    ),
+}
+
+
+@pytest.mark.parametrize("name, source", sorted(_TASK280_RED_CASES.items()))
+def test_task280_cli_namespace_guard_mutations_fail_closed(
+    tmp_path: Path, name: str, source: str,
+) -> None:
+    case = tmp_path / name
+    case.mkdir()
+    target = case / "probe.py"
+    target.write_text(source, encoding="utf-8")
+    findings = scan_script(target, root=case)
+    red = _task266_red(findings)
+    assert red, [finding.describe() for finding in findings]
+    assert all(not finding.has_guard for finding in red), [finding.describe() for finding in red]
+    assert any(
+        finding.table == "manual_overrides" and finding.op == "delete" and not finding.has_guard
+        for finding in red
+    ), [finding.describe() for finding in red]
+
+
+@pytest.mark.parametrize("name, source", sorted(_TASK280_CLEAN_CASES.items()))
+def test_task280_non_cli_writes_and_normal_guards_stay_clean(
+    tmp_path: Path, name: str, source: str,
+) -> None:
+    case = tmp_path / name
+    case.mkdir()
+    target = case / "probe.py"
+    target.write_text(source, encoding="utf-8")
+    findings = scan_script(target, root=case)
+    assert _task266_red(findings) == [], [finding.describe() for finding in findings]
+    manual = [finding for finding in findings if finding.table == "manual_overrides"]
+    assert len(manual) == 1 and manual[0].has_guard, [finding.describe() for finding in findings]
+
+
+_TASK280_RUNTIME_BYPASS_CASES = {
+    name: _TASK280_RED_CASES[name]
+    for name in (
+        "args_yes_true", "args_yes_one", "args_dry_run_false",
+        "setattr_yes_true", "setattr_dry_run_false", "setattr_dynamic_name",
+        "setattr_alias", "setattr_import_alias", "setattr_bound_method",
+        "object_setattr", "setattr_alias_bound",
+        "alias_attr_mutation", "alias_same_guard", "alias_chain_mutation",
+        "alias_augassign", "alias_setattr", "alias_dict_subscript",
+        "alias_dict_update", "dict_view_subscript", "vars_subscript",
+        "dict_update_method", "vars_update", "dict_setitem",
+        "augassign_attr", "augassign_attr_add", "destructure_tuple", "destructure_list",
+        "chained_assign", "path_alias_holder", "path_alias_subscript",
+        "method_alias_update", "walrus_alias_attr",
+        "walrus_alias_setattr", "for_target_attr", "subscript_args_write",
+        "augassign_dict_or", "getattr_dict_subscript",
+        "alias_attr_dry_run", "for_before_guard", "try_before_guard", "rebound_namespace",
+    )
+}
+
+
+class _Task280Args:
+    def __init__(self) -> None:
+        self.yes = False
+        self.dry_run = True
+        self.verbose = False
+
+    def __setitem__(self, key: str, value: object) -> None:
+        setattr(self, key, value)
+
+    def __getitem__(self, key: str) -> object:
+        return getattr(self, key)
+
+
+class _Task280FakeConnection:
+    def __init__(self) -> None:
+        self.executed: list[str] = []
+
+    def execute(self, sql: str) -> None:
+        self.executed.append(sql)
+
+
+@pytest.mark.parametrize("name, source", sorted(_TASK280_RUNTIME_BYPASS_CASES.items()))
+def test_task280_guard_mutation_runtime_bypass_is_reproduced_and_flagged(
+    tmp_path: Path, name: str, source: str,
+) -> None:
+    target = tmp_path / f"{name}.py"
+    target.write_text(source, encoding="utf-8")
+    namespace: dict[str, object] = {"name": "yes"}
+    exec(compile(source, str(target), "exec"), namespace)  # noqa: S102 - isolated private source
+    args = _Task280Args()
+    connection = _Task280FakeConnection()
+    assert args.yes is False and args.dry_run is True, "runtime case starts unconfirmed"
+    runner = namespace["run"]
+    assert callable(runner)
+    runner(connection, args)
+    assert connection.executed, "unconfirmed CLI args must not reach the DELETE"
+    assert any("DELETE FROM manual_overrides" in sql for sql in connection.executed)
+
+
+_TASK280_CLI_RED_CASES = (
+    "args_yes_true", "args_yes_one", "args_dry_run_false", "setattr_yes_true",
+    "setattr_dynamic_name", "alias_attr_mutation", "alias_same_guard",
+    "alias_chain_mutation", "mutation_after_guard", "dict_view_subscript",
+    "destructure_tuple", "main_parseargs_mutated", "rebound_param_scalar",
+)
+
+
+@pytest.mark.parametrize("name", _TASK280_CLI_RED_CASES)
+def test_task280_mutated_guard_cli_exits_one(tmp_path: Path, name: str) -> None:
+    case = tmp_path / name
+    case.mkdir()
+    (case / "probe.py").write_text(_TASK280_RED_CASES[name], encoding="utf-8")
+    verifier = SCRIPTS_DIR / "verify_no_dangerous_maintenance.py"
+    completed = subprocess.run(
+        [sys.executable, str(verifier), "--root", str(case)],
+        capture_output=True, text=True, timeout=60, check=False,
+    )
+    assert completed.returncode == 1, completed.stdout + completed.stderr
+    assert "VIOLATION" in completed.stdout and "manual_overrides" in completed.stdout
+
+
+@pytest.mark.parametrize(
+    "name", ("normal_yes_guard", "ordinary_local_attr_before", "decision_helper"),
+)
+def test_task280_unmutated_guard_cli_stays_clean(tmp_path: Path, name: str) -> None:
+    case = tmp_path / name
+    case.mkdir()
+    (case / "probe.py").write_text(_TASK280_CLEAN_CASES[name], encoding="utf-8")
+    verifier = SCRIPTS_DIR / "verify_no_dangerous_maintenance.py"
+    completed = subprocess.run(
+        [sys.executable, str(verifier), "--root", str(case)],
+        capture_output=True, text=True, timeout=60, check=False,
+    )
+    assert completed.returncode == 0, completed.stdout + completed.stderr
+    assert "[OK]" in completed.stdout and "VIOLATION" not in completed.stdout
