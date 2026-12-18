@@ -130,3 +130,32 @@ def test_supplement_never_fills_lookback_year_metrics():
     # 2019 raw metrics are still evaluated; ROE fails only because prior-year
     # parent equity is missing (the 2018 supplement row must not be used).
     assert sm["metrics"]["roe"] is None
+
+
+def test_action_overlay_manifest_is_exposed_in_audit_and_warnings():
+    base = make_fixture()
+    overlay = {
+        "source": "CNINFO权益分派实施公告 via AkShare",
+        "actions_sha256": "abc", "overrides": 2, "same": 1, "override": 1,
+    }
+    base.staging_sources = {"actions_official_overlay": overlay}
+    rule = {
+        "name": "overlay_test", "match": "all",
+        "conditions": [{"field": "stock.roe", "op": ">=", "value": 0.10}],
+        "eligible": {"include_st": False, "include_suspended": False, "min_listing_years": 1},
+    }
+    defn = {
+        "mode": "research_ab", "rule": rule, "benchmark_id": "BM",
+        "good_outcome": {"kind": "beat_benchmark"},
+        "formation": {"frequency": "annual", "start": "2020-01-01", "end": "2020-12-31", "holding_days": 40},
+        "thresholds": {"min_A": 1, "min_B": 1, "max_u_ratio": 0.05, "max_unprovable_ratio": 0.05},
+        "research": {"run_ablation": False},
+    }
+    run = run_backtest(defn, base)
+    payload = run["payload"]
+    assert "OFFICIAL_CNINFO_DIVIDEND_ACTION_OVERLAY" in payload["warnings"]
+    assert payload["audit"]["actions_official_overlay"]["overrides"] == 2
+    # Without overlay the audit key/warning must not appear.
+    clean = run_backtest(defn, make_fixture())
+    assert "OFFICIAL_CNINFO_DIVIDEND_ACTION_OVERLAY" not in clean["payload"]["warnings"]
+    assert "actions_official_overlay" not in clean["payload"]["audit"]

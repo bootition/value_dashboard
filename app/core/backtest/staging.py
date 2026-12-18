@@ -55,6 +55,7 @@ from __future__ import annotations
 
 import datetime as dt
 import hashlib
+import json
 from collections import Counter
 from collections.abc import Iterable
 from pathlib import Path
@@ -828,6 +829,26 @@ def from_backtest_staging(
             "path": str(Path(annual_supplement_path).name),
             "sha256": hashlib.sha256(Path(annual_supplement_path).read_bytes()).hexdigest(),
         }
+    overlay_manifest = r / "actions_official_overlay_manifest.json"
+    if overlay_manifest.is_file():
+        try:
+            om = json.loads(overlay_manifest.read_text(encoding="utf-8"))
+            source_manifest["actions_official_overlay"] = {
+                "file": overlay_manifest.name,
+                "manifest_sha256": hashlib.sha256(overlay_manifest.read_bytes()).hexdigest(),
+                "actions_sha256": om.get("staging_actions_sha256"),
+                "source": om.get("source"),
+                "rule": om.get("rule"),
+                "overrides": om.get("overrides"),
+                "same": om.get("same"),
+                "override": om.get("override"),
+                "official_sha256": om.get("official_sha256"),
+                "fetched_codes": om.get("fetched_codes"),
+                "official_rows": om.get("official_rows"),
+                "holder_skips": om.get("holder_skips"),
+            }
+        except (OSError, json.JSONDecodeError, AttributeError):
+            pass
     return StagingData(
         prices_path=r / "prices.parquet",
         securities_path=r / "securities.parquet",

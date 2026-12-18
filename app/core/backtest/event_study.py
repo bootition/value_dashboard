@@ -916,6 +916,9 @@ def run_event_study(
         warnings.append("SOME_RETURNS_UNPROVABLE")
     if supp_present:
         warnings.append("ANNUAL_METRIC_SUPPLEMENT_DERIVED_BAOSTOCK")
+    action_overlay = (getattr(data, "staging_sources", {}) or {}).get("actions_official_overlay")
+    if action_overlay:
+        warnings.append("OFFICIAL_CNINFO_DIVIDEND_ACTION_OVERLAY")
 
     # Per-run provenance totals (aggregated from the per-stock entry sources).
     annual_source_totals: dict[str, int] = {}
@@ -985,6 +988,7 @@ def run_event_study(
             "annual_metric_value_policy": annual_policy,
             "annual_metric_value_source_totals": annual_source_totals,
             **({"annual_metric_supplement": supp_manifest} if supp_present else {}),
+            **({"actions_official_overlay": action_overlay} if action_overlay else {}),
             "asof_cutoff": "formation_date 15:00 close",
             "entry_policy": f"next_tradable_open_within_{entry_defer_days + 1}_day(s)",
             "exit_policy": f"close_of_trading_day_{holding_days}_after_entry",
