@@ -361,6 +361,8 @@ strategy alpha/prospective OOS/live evidence; fixed merger consideration is
 contractual value, not bank cash; 000666 is assumption-based; 16 true
 delistings remain unresolved and within the 1% allowance.
 
+Independent flash review18 passed this terminal-settlement stage (all 8 gross returns recalculated from raw prices and in-window distributions with diff=0; 16 no-compensation rows remain NULL/unsettled). P2 residual: staging currently copies the manifest's terminals sha/counts into audit without recomputing the actual parquet hash/counts; the values were independently verified consistent, but a future hardened loader should recompute/fail-closed (rerun if written to JSON).
+
 Certified/long-term claims require: all history/status/terminal coverage gates,
 total-return benchmark, clean action/return evidence, frozen pre-registration
 evidence with committed `source_commit`, walk-forward/OOS roles, and
