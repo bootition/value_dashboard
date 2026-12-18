@@ -10235,3 +10235,396 @@ def test_task280_unmutated_guard_cli_stays_clean(tmp_path: Path, name: str) -> N
     )
     assert completed.returncode == 0, completed.stdout + completed.stderr
     assert "[OK]" in completed.stdout and "VIOLATION" not in completed.stdout
+
+
+# --------------------------------------------------------------------------- #
+# task-281: D4 round2 - literal containers / unpack / for / with alias closure
+# --------------------------------------------------------------------------- #
+def _task281_run(*body: str) -> str:
+    return "def run(conn, args):\n" + "".join(f"    {line}\n" for line in body)
+
+
+_TASK281_RED_CASES = {
+    # Reviewer V4.1 recheck 7 blocking forms (single function, no external helper).
+    "list_literal_alias": _task281_run(
+        "holder = [args]", "holder[0].yes = True", "if not args.yes:", "    return", _TASK280_DELETE,
+    ),
+    "dict_literal_alias": _task281_run(
+        "holder = {'a': args}", "holder['a'].yes = True", "if not args.yes:", "    return", _TASK280_DELETE,
+    ),
+    "tuple_literal_alias": _task281_run(
+        "holder = (args,)", "holder[0].yes = True", "if not args.yes:", "    return", _TASK280_DELETE,
+    ),
+    "list_index_expression_alias": _task281_run(
+        "a = [args][0]", "a.yes = True", "if not args.yes:", "    return", _TASK280_DELETE,
+    ),
+    "tuple_unpack_alias": _task281_run(
+        "(a, b) = (args, None)", "a.yes = True", "if not args.yes:", "    return", _TASK280_DELETE,
+    ),
+    "for_over_list_alias": _task281_run(
+        "for a in [args]:", "    a.yes = True", "if not args.yes:", "    return", _TASK280_DELETE,
+    ),
+    "with_nullcontext_alias": "import contextlib\n" + _task281_run(
+        "with contextlib.nullcontext(args) as a:", "    a.yes = True",
+        "if not args.yes:", "    return", _TASK280_DELETE,
+    ),
+    # Nested literals / index / unpack / starred / dynamic container population.
+    "nested_list": _task281_run(
+        "holder = [[args]]", "holder[0][0].yes = True", "if not args.yes:", "    return", _TASK280_DELETE,
+    ),
+    "nested_dict": _task281_run(
+        "holder = {'a': {'b': args}}", "holder['a']['b'].yes = True",
+        "if not args.yes:", "    return", _TASK280_DELETE,
+    ),
+    "nested_tuple": _task281_run(
+        "holder = ([args],)", "holder[0][0].yes = True", "if not args.yes:", "    return", _TASK280_DELETE,
+    ),
+    "dict_literal_index_alias": _task281_run(
+        "a = {'a': args}['a']", "a.yes = True", "if not args.yes:", "    return", _TASK280_DELETE,
+    ),
+    "nested_index_expr_alias": _task281_run(
+        "a = ([args],)[0][0]", "a.yes = True", "if not args.yes:", "    return", _TASK280_DELETE,
+    ),
+    "dict_unpack_literal": _task281_run(
+        "holder = {**{'a': args}}", "holder['a'].yes = True", "if not args.yes:", "    return", _TASK280_DELETE,
+    ),
+    "list_pop_alias": _task281_run(
+        "a = [args].pop()", "a.yes = True", "if not args.yes:", "    return", _TASK280_DELETE,
+    ),
+    "dict_pop_alias": _task281_run(
+        "holder = {'a': args}", "a = holder.pop('a')", "a.yes = True",
+        "if not args.yes:", "    return", _TASK280_DELETE,
+    ),
+    "dict_get_alias": _task281_run(
+        "holder = {'a': args}", "a = holder.get('a')", "a.yes = True",
+        "if not args.yes:", "    return", _TASK280_DELETE,
+    ),
+    "holder_copy_alias": _task281_run(
+        "holder = [args]", "a = holder.copy()[0]", "a.yes = True", "if not args.yes:", "    return", _TASK280_DELETE,
+    ),
+    "next_iter_alias": _task281_run(
+        "a = next(iter([args]))", "a.yes = True", "if not args.yes:", "    return", _TASK280_DELETE,
+    ),
+    "tuple_build_index": _task281_run(
+        "a = tuple([args])[0]", "a.yes = True", "if not args.yes:", "    return", _TASK280_DELETE,
+    ),
+    "list_build_index": _task281_run(
+        "a = list((args,))[0]", "a.yes = True", "if not args.yes:", "    return", _TASK280_DELETE,
+    ),
+    "slice_index_alias": _task281_run(
+        "a = [args][0:1][0]", "a.yes = True", "if not args.yes:", "    return", _TASK280_DELETE,
+    ),
+    "nested_unpack": _task281_run(
+        "a, (b, c) = (None, ([args][0], None))", "b.yes = True",
+        "if not args.yes:", "    return", _TASK280_DELETE,
+    ),
+    "list_unpack": _task281_run(
+        "[a, b] = [None, args]", "b.yes = True", "if not args.yes:", "    return", _TASK280_DELETE,
+    ),
+    "starred_first": _task281_run(
+        "a, *rest = (args, None)", "a.yes = True", "if not args.yes:", "    return", _TASK280_DELETE,
+    ),
+    "starred_rest": _task281_run(
+        "a, *rest = (None, args)", "rest[0].yes = True", "if not args.yes:", "    return", _TASK280_DELETE,
+    ),
+    "starred_before_last": _task281_run(
+        "*rest, a = (None, args)", "a.yes = True", "if not args.yes:", "    return", _TASK280_DELETE,
+    ),
+    "unpack_from_alias": _task281_run(
+        "holder = [args]", "a, b = holder", "a.yes = True", "if not args.yes:", "    return", _TASK280_DELETE,
+    ),
+    "for_tuple_target": _task281_run(
+        "for a, b in [(args, None)]:", "    a.yes = True", "if not args.yes:", "    return", _TASK280_DELETE,
+    ),
+    "for_starred_target": _task281_run(
+        "for a, *rest in [(args, None)]:", "    a.yes = True",
+        "if not args.yes:", "    return", _TASK280_DELETE,
+    ),
+    "for_generator": _task281_run(
+        "for a in (x for x in [args]):", "    a.yes = True", "if not args.yes:", "    return", _TASK280_DELETE,
+    ),
+    "for_listcomp": _task281_run(
+        "for a in [x for x in [args]]:", "    a.yes = True",
+        "if not args.yes:", "    return", _TASK280_DELETE,
+    ),
+    "for_dict_items": _task281_run(
+        "for k, v in {'a': args}.items():", "    v.yes = True",
+        "if not args.yes:", "    return", _TASK280_DELETE,
+    ),
+    "for_direct_alias": _task281_run(
+        "for a in args:", "    a.yes = True", "if not args.yes:", "    return", _TASK280_DELETE,
+    ),
+    "for_attr_target": _task281_run(
+        "holder = lambda: None", "for holder.attr in [args]:", "    pass",
+        "holder.attr.yes = True", "if not args.yes:", "    return", _TASK280_DELETE,
+    ),
+    "with_nested": "import contextlib\n" + _task281_run(
+        "with contextlib.nullcontext([args]) as holder:", "    holder[0].yes = True",
+        "if not args.yes:", "    return", _TASK280_DELETE,
+    ),
+    "with_unpack": "import contextlib\n" + _task281_run(
+        "with contextlib.nullcontext((args, None)) as (a, b):", "    a.yes = True",
+        "if not args.yes:", "    return", _TASK280_DELETE,
+    ),
+    "with_multiple": "import contextlib\n" + _task281_run(
+        "with contextlib.nullcontext(args) as a, contextlib.nullcontext(None) as b:", "    a.yes = True",
+        "if not args.yes:", "    return", _TASK280_DELETE,
+    ),
+    "with_holder_alias": "import contextlib\n" + _task281_run(
+        "holder = {'r': args}", "with contextlib.nullcontext(holder['r']) as a:", "    a.yes = True",
+        "if not args.yes:", "    return", _TASK280_DELETE,
+    ),
+    "comprehension_mutation": _task281_run(
+        "[setattr(x, 'yes', True) for x in [args]]", "if not args.yes:", "    return", _TASK280_DELETE,
+    ),
+    "comprehension_assign": _task281_run(
+        "holder = [x for x in [args]]", "holder[0].yes = True",
+        "if not args.yes:", "    return", _TASK280_DELETE,
+    ),
+    "listcomp_index_alias": _task281_run(
+        "a = [x for x in [args]][0]", "a.yes = True", "if not args.yes:", "    return", _TASK280_DELETE,
+    ),
+    "generator_assign": _task281_run(
+        "a = next(x for x in [args])", "a.yes = True", "if not args.yes:", "    return", _TASK280_DELETE,
+    ),
+    "dictcomp_assign": _task281_run(
+        "holder = {k: v for k, v in [('a', args)]}", "holder['a'].yes = True",
+        "if not args.yes:", "    return", _TASK280_DELETE,
+    ),
+    "unpack_subscript_target": _task281_run(
+        "holder = [None]", "(holder[0], x) = (args, None)", "holder[0].yes = True",
+        "if not args.yes:", "    return", _TASK280_DELETE,
+    ),
+    "dynamic_append": _task281_run(
+        "holder = []", "holder.append(args)", "holder[0].yes = True",
+        "if not args.yes:", "    return", _TASK280_DELETE,
+    ),
+    "dynamic_extend": _task281_run(
+        "holder = []", "holder.extend((args,))", "holder[0].yes = True",
+        "if not args.yes:", "    return", _TASK280_DELETE,
+    ),
+    "dynamic_update": _task281_run(
+        "holder = {}", "holder.update({'a': args})", "holder['a'].yes = True",
+        "if not args.yes:", "    return", _TASK280_DELETE,
+    ),
+    "dynamic_augassign_list": _task281_run(
+        "holder = []", "holder += [args]", "holder[0].yes = True",
+        "if not args.yes:", "    return", _TASK280_DELETE,
+    ),
+    "dynamic_slice_assign": _task281_run(
+        "holder = []", "holder[0:0] = [args]", "holder[0].yes = True",
+        "if not args.yes:", "    return", _TASK280_DELETE,
+    ),
+    "alias_dict_augassign": _task281_run(
+        "d = args.__dict__", "d |= {'yes': True}", "if not args.yes:", "    return", _TASK280_DELETE,
+    ),
+    "alias_container_augassign": _task281_run(
+        "holder = [args]", "holder += [None]", "if not args.yes:", "    return", _TASK280_DELETE,
+    ),
+    "setdefault_holder": _task281_run(
+        "holder = {'a': args}", "a = holder.setdefault('a', None)", "a.yes = True",
+        "if not args.yes:", "    return", _TASK280_DELETE,
+    ),
+    "list_append_unbound": _task281_run(
+        "holder = []", "list.append(holder, args)", "holder[0].yes = True",
+        "if not args.yes:", "    return", _TASK280_DELETE,
+    ),
+    "list_extend_unbound": _task281_run(
+        "holder = []", "list.extend(holder, (args,))", "holder[0].yes = True",
+        "if not args.yes:", "    return", _TASK280_DELETE,
+    ),
+    "list_insert_unbound": _task281_run(
+        "holder = []", "list.insert(holder, 0, args)", "holder[0].yes = True",
+        "if not args.yes:", "    return", _TASK280_DELETE,
+    ),
+    "list_setitem_unbound": _task281_run(
+        "holder = [None]", "list.__setitem__(holder, 0, args)", "holder[0].yes = True",
+        "if not args.yes:", "    return", _TASK280_DELETE,
+    ),
+    "dict_update_unbound": _task281_run(
+        "holder = {}", "dict.update(holder, {'a': args})", "holder['a'].yes = True",
+        "if not args.yes:", "    return", _TASK280_DELETE,
+    ),
+    "dict_setdefault_unbound": _task281_run(
+        "holder = {}", "dict.setdefault(holder, 'a', args)", "holder['a'].yes = True",
+        "if not args.yes:", "    return", _TASK280_DELETE,
+    ),
+    "dict_setitem_unbound": _task281_run(
+        "holder = {}", "dict.__setitem__(holder, 'a', args)", "holder['a'].yes = True",
+        "if not args.yes:", "    return", _TASK280_DELETE,
+    ),
+    "dict_update_args_dict": _task281_run(
+        "dict.update(args.__dict__, {'yes': True})", "if not args.yes:", "    return", _TASK280_DELETE,
+    ),
+    "dict_setdefault_args_dict": _task281_run(
+        "dict.setdefault(args.__dict__, 'yes', True)", "if not args.yes:", "    return", _TASK280_DELETE,
+    ),
+    "dict_or_update_args_dict": _task281_run(
+        "args.__dict__ |= {'yes': True}", "if not args.yes:", "    return", _TASK280_DELETE,
+    ),
+}
+
+
+_TASK281_CLEAN_CASES = {
+    "ordinary_nested_container": _task281_run(
+        "other = object()", "holder = [[other]]", "holder[0][0].flag = True",
+        "if not args.yes:", "    return", _TASK280_DELETE,
+    ),
+    "ordinary_local_container_loop": _task281_run(
+        "other = object()", "for x in [other]:", "    x.flag = True",
+        "if not args.yes:", "    return", _TASK280_DELETE,
+    ),
+    "ordinary_container_with": "import contextlib\n" + _task281_run(
+        "other = object()", "with contextlib.nullcontext(other) as o:", "    o.flag = True",
+        "if not args.yes:", "    return", _TASK280_DELETE,
+    ),
+    "args_codes_read": _task281_run("codes = args.codes", "if not args.yes:", "    return", _TASK280_DELETE),
+    "args_tables_read": _task281_run(
+        "tables = list(args.tables)", "if not args.yes:", "    return", _TASK280_DELETE,
+    ),
+    "normal_guard_control": _task281_run("if not args.yes:", "    return", _TASK280_DELETE),
+    "ordinary_local_container_write": _task281_run(
+        "report = {}", "report['x'] = 1", "report.update({'k': 2})",
+        "if not args.yes:", "    return", _TASK280_DELETE,
+    ),
+    "ordinary_loop_attr_write": _task281_run(
+        "other = object()", "for x in [other]:", "    x.flag = True", "other.flag = True",
+        "if not args.yes:", "    return", _TASK280_DELETE,
+    ),
+    "write_then_mutate": _task281_run(
+        "if not args.yes:", "    return", _TASK280_DELETE, "args.yes = True",
+    ),
+    "ordinary_unbound_list": _task281_run(
+        "other = object()", "holder = []", "list.append(holder, other)", "holder[0].flag = True",
+        "if not args.yes:", "    return", _TASK280_DELETE,
+    ),
+    "ordinary_unbound_dict": _task281_run(
+        "other = object()", "holder = {}", "dict.update(holder, {'a': other})",
+        "holder['a'].flag = True", "if not args.yes:", "    return", _TASK280_DELETE,
+    ),
+}
+
+
+@pytest.mark.parametrize("name, source", sorted(_TASK281_RED_CASES.items()))
+def test_task281_container_unpack_loop_with_aliases_fail_closed(
+    tmp_path: Path, name: str, source: str,
+) -> None:
+    case = tmp_path / name
+    case.mkdir()
+    target = case / "probe.py"
+    target.write_text(source, encoding="utf-8")
+    findings = scan_script(target, root=case)
+    red = _task266_red(findings)
+    assert red, [finding.describe() for finding in findings]
+    assert all(not finding.has_guard for finding in red), [finding.describe() for finding in red]
+    assert any(
+        finding.table == "manual_overrides" and finding.op == "delete" and not finding.has_guard
+        for finding in red
+    ), [finding.describe() for finding in red]
+
+
+@pytest.mark.parametrize("name, source", sorted(_TASK281_CLEAN_CASES.items()))
+def test_task281_non_cli_container_and_nested_controls_stay_clean(
+    tmp_path: Path, name: str, source: str,
+) -> None:
+    case = tmp_path / name
+    case.mkdir()
+    target = case / "probe.py"
+    target.write_text(source, encoding="utf-8")
+    findings = scan_script(target, root=case)
+    assert _task266_red(findings) == [], [finding.describe() for finding in findings]
+    manual = [finding for finding in findings if finding.table == "manual_overrides"]
+    assert len(manual) == 1 and manual[0].has_guard, [finding.describe() for finding in findings]
+
+
+def test_task281_branch_return_mutation_is_known_conservative_overred(tmp_path: Path) -> None:
+    """Known conservative over-red (NOT a clean control; do not cite as clean)."""
+    source = _task281_run(
+        "if args.verbose:", "    args.yes = True", "    return",
+        "if not args.yes:", "    return", _TASK280_DELETE,
+    )
+    target = tmp_path / "branch_return_overred.py"
+    target.write_text(source, encoding="utf-8")
+    findings = scan_script(target, root=tmp_path)
+    red = _task266_red(findings)
+    assert red and all(not finding.has_guard for finding in red), [f.describe() for f in findings]
+
+
+_TASK281_RUNTIME_BYPASS_CASES = {
+    name: _TASK281_RED_CASES[name]
+    for name in (
+        "list_literal_alias", "dict_literal_alias", "tuple_literal_alias",
+        "list_index_expression_alias", "tuple_unpack_alias", "for_over_list_alias",
+        "with_nullcontext_alias", "nested_list", "nested_dict", "nested_tuple",
+        "dict_literal_index_alias", "nested_index_expr_alias", "dict_unpack_literal",
+        "list_pop_alias", "dict_pop_alias", "dict_get_alias", "holder_copy_alias",
+        "next_iter_alias", "tuple_build_index", "list_build_index", "slice_index_alias",
+        "nested_unpack", "list_unpack", "starred_first", "starred_rest",
+        "starred_before_last", "for_tuple_target", "for_starred_target",
+        "for_generator", "for_listcomp", "for_dict_items", "for_attr_target",
+        "with_nested", "with_unpack", "with_multiple", "with_holder_alias",
+        "comprehension_mutation", "comprehension_assign", "listcomp_index_alias",
+        "generator_assign", "dictcomp_assign", "unpack_subscript_target",
+        "dynamic_append", "dynamic_extend", "dynamic_update", "dynamic_augassign_list",
+        "dynamic_slice_assign", "alias_dict_augassign", "setdefault_holder",
+        "list_append_unbound", "list_extend_unbound", "list_insert_unbound",
+        "list_setitem_unbound", "dict_update_unbound", "dict_setdefault_unbound",
+        "dict_setitem_unbound", "dict_update_args_dict", "dict_or_update_args_dict",
+    )
+}
+
+
+@pytest.mark.parametrize("name, source", sorted(_TASK281_RUNTIME_BYPASS_CASES.items()))
+def test_task281_container_alias_runtime_bypass_reproduced_and_flagged(
+    tmp_path: Path, name: str, source: str,
+) -> None:
+    target = tmp_path / f"{name}.py"
+    target.write_text(source, encoding="utf-8")
+    namespace: dict[str, object] = {}
+    exec(compile(source, str(target), "exec"), namespace)  # noqa: S102 - isolated private source
+    args = _Task280Args()
+    connection = _Task280FakeConnection()
+    assert args.yes is False and args.dry_run is True, "runtime case starts unconfirmed"
+    runner = namespace["run"]
+    assert callable(runner)
+    runner(connection, args)
+    assert connection.executed, "unconfirmed CLI args must not reach the DELETE"
+    assert any("DELETE FROM manual_overrides" in sql for sql in connection.executed)
+
+
+_TASK281_CLI_RED_CASES = (
+    "list_literal_alias", "dict_literal_alias", "tuple_literal_alias",
+    "list_index_expression_alias", "tuple_unpack_alias", "for_over_list_alias",
+    "with_nullcontext_alias", "nested_list", "nested_dict", "list_pop_alias",
+    "for_generator", "with_multiple", "starred_rest", "dynamic_append",
+    "alias_dict_augassign", "comprehension_assign",
+    "dict_update_args_dict", "dict_setdefault_args_dict", "list_append_unbound",
+)
+
+
+@pytest.mark.parametrize("name", _TASK281_CLI_RED_CASES)
+def test_task281_container_alias_cli_exits_one(tmp_path: Path, name: str) -> None:
+    case = tmp_path / name
+    case.mkdir()
+    (case / "probe.py").write_text(_TASK281_RED_CASES[name], encoding="utf-8")
+    verifier = SCRIPTS_DIR / "verify_no_dangerous_maintenance.py"
+    completed = subprocess.run(
+        [sys.executable, str(verifier), "--root", str(case)],
+        capture_output=True, text=True, timeout=60, check=False,
+    )
+    assert completed.returncode == 1, completed.stdout + completed.stderr
+    assert "VIOLATION" in completed.stdout and "manual_overrides" in completed.stdout
+
+
+@pytest.mark.parametrize("name", ("ordinary_nested_container", "args_codes_read", "normal_guard_control"))
+def test_task281_container_controls_cli_stay_clean(tmp_path: Path, name: str) -> None:
+    case = tmp_path / name
+    case.mkdir()
+    (case / "probe.py").write_text(_TASK281_CLEAN_CASES[name], encoding="utf-8")
+    verifier = SCRIPTS_DIR / "verify_no_dangerous_maintenance.py"
+    completed = subprocess.run(
+        [sys.executable, str(verifier), "--root", str(case)],
+        capture_output=True, text=True, timeout=60, check=False,
+    )
+    assert completed.returncode == 0, completed.stdout + completed.stderr
+    assert "[OK]" in completed.stdout and "VIOLATION" not in completed.stdout

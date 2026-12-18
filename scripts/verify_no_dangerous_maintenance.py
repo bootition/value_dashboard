@@ -4460,6 +4460,11 @@ _NAMESPACE_MUTATOR_METHODS = frozenset({
     "difference_update", "intersection_update", "symmetric_difference_update",
     "appendleft", "extendleft",
 })
+_CONTAINER_POPULATING_METHODS = frozenset({
+    "update", "setdefault", "append", "extend", "insert", "add",
+    "appendleft", "extendleft", "__setitem__", "__iadd__",
+})
+_BUILTIN_CONTAINER_METHOD_BASES = frozenset({"list", "dict", "set", "deque", "collections.deque"})
 
 
 class _GuardAnalyzer(ast.NodeVisitor):
@@ -4540,6 +4545,11 @@ class _GuardAnalyzer(ast.NodeVisitor):
             except Exception:
                 index = "*"
             return f"{base}[{index}]"
+        if isinstance(node, (ast.List, ast.Tuple, ast.Set, ast.Dict)):
+            try:
+                return ast.unparse(node)
+            except Exception:
+                return None
         if isinstance(node, ast.Call):
             function = node.func
             if (
@@ -4591,6 +4601,8 @@ class _GuardAnalyzer(ast.NodeVisitor):
             return self._namespace_roots(node.value)
         if isinstance(node, ast.Call):
             roots: set[str] = set()
+            if isinstance(node.func, ast.Attribute):
+                roots |= self._namespace_roots(node.func.value)
             for argument in node.args:
                 roots |= self._namespace_roots(argument)
             for keyword in node.keywords:
@@ -4614,6 +4626,105 @@ class _GuardAnalyzer(ast.NodeVisitor):
             return self._namespace_roots(node.value)
         if isinstance(node, ast.Starred):
             return self._namespace_roots(node.value)
+        if isinstance(node, (ast.List, ast.Tuple, ast.Set)):
+            roots: set[str] = set()
+            for element in node.elts:
+                roots |= self._namespace_roots(element)
+            return roots
+        if isinstance(node, ast.Dict):
+            roots = set()
+            for key in node.keys:
+                if key is not None:
+                    roots |= self._namespace_roots(key)
+            for value in node.values:
+                roots |= self._namespace_roots(value)
+            return roots
+        if isinstance(node, (ast.ListComp, ast.SetComp, ast.GeneratorExp)):
+            roots = self._namespace_roots(node.elt)
+            for generator in node.generators:
+                roots |= self._namespace_roots(generator.iter)
+                for condition in generator.ifs:
+                    roots |= self._namespace_roots(condition)
+            return roots
+        if isinstance(node, ast.DictComp):
+            roots = self._namespace_roots(node.key) | self._namespace_roots(node.value)
+            for generator in node.generators:
+                roots |= self._namespace_roots(generator.iter)
+                for condition in generator.ifs:
+                    roots |= self._namespace_roots(condition)
+            return roots
+        return set()
+
+    def _alias_roots(self, node: ast.AST | None) -> set[str]:
+        """Roots of namespace *objects* carried/aliased, not arbitrary values derived from fields."""
+        if node is None:
+            return set()
+        key = self._path_key(node)
+        if key is not None and key in self.path_alias_roots:
+            return set(self.path_alias_roots[key])
+        if isinstance(node, ast.Name):
+            roots = set(self.alias_roots.get(node.id, set()))
+            if node.id in self.namespace_bases:
+                roots.add(node.id)
+            return roots
+        if isinstance(node, ast.Attribute):
+            if node.attr == "__dict__":
+                return self._alias_roots(node.value)
+            return set()
+        if isinstance(node, ast.Subscript):
+            return self._alias_roots(node.value)
+        if isinstance(node, ast.Call):
+            function = node.func
+            if isinstance(function, ast.Name) and function.id in {"vars", "getattr", "locals"} and node.args:
+                return self._alias_roots(node.args[0])
+            roots: set[str] = set()
+            if isinstance(function, ast.Attribute):
+                roots |= self._alias_roots(function.value)
+            for argument in node.args:
+                roots |= self._alias_roots(argument)
+            for keyword in node.keywords:
+                roots |= self._alias_roots(keyword.value)
+            return roots
+        if isinstance(node, (ast.List, ast.Tuple, ast.Set)):
+            roots = set()
+            for element in node.elts:
+                roots |= self._alias_roots(element)
+            return roots
+        if isinstance(node, ast.Dict):
+            roots = set()
+            for key_node in node.keys:
+                if key_node is not None:
+                    roots |= self._alias_roots(key_node)
+            for value in node.values:
+                roots |= self._alias_roots(value)
+            return roots
+        if isinstance(node, (ast.ListComp, ast.SetComp, ast.GeneratorExp)):
+            roots = self._alias_roots(node.elt)
+            for generator in node.generators:
+                roots |= self._alias_roots(generator.iter)
+                for condition in generator.ifs:
+                    roots |= self._alias_roots(condition)
+            return roots
+        if isinstance(node, ast.DictComp):
+            roots = self._alias_roots(node.key) | self._alias_roots(node.value)
+            for generator in node.generators:
+                roots |= self._alias_roots(generator.iter)
+                for condition in generator.ifs:
+                    roots |= self._alias_roots(condition)
+            return roots
+        if isinstance(node, ast.IfExp):
+            return self._alias_roots(node.body) | self._alias_roots(node.orelse)
+        if isinstance(node, ast.BoolOp):
+            roots = set()
+            for value in node.values:
+                roots |= self._alias_roots(value)
+            return roots
+        if isinstance(node, ast.UnaryOp):
+            return self._alias_roots(node.operand)
+        if isinstance(node, ast.NamedExpr):
+            return self._alias_roots(node.value)
+        if isinstance(node, ast.Starred):
+            return self._alias_roots(node.value)
         return set()
 
     def _clear_alias_prefix(self, key: str) -> None:
@@ -4678,10 +4789,11 @@ class _GuardAnalyzer(ast.NodeVisitor):
             self.blocked_scalar_params.discard(name)
             return
         guard = self._guard_name(value) if value is not None else None
-        value_roots = self._namespace_roots(value)
+        dependency_roots = self._namespace_roots(value)
+        value_roots = self._alias_roots(value)
         if guard is not None:
             self.var_guards[name] = guard
-            self.var_guard_deps[name] = value_roots
+            self.var_guard_deps[name] = dependency_roots
             self.blocked_scalar_params.discard(name)
             if was_namespace:
                 self._block_namespace_variable(name, is_param)
@@ -4690,7 +4802,7 @@ class _GuardAnalyzer(ast.NodeVisitor):
             callee = _call_name(value, self.aliases).rsplit(".", 1)[-1]
             if callee in self.guard_helpers:
                 self.var_guards[name] = "helper:" + callee
-                self.var_guard_deps[name] = value_roots
+                self.var_guard_deps[name] = dependency_roots
                 self.blocked_scalar_params.discard(name)
                 if was_namespace:
                     self._block_namespace_variable(name, is_param)
@@ -4714,13 +4826,52 @@ class _GuardAnalyzer(ast.NodeVisitor):
             self.blocked_scalar_params.add(name)
             self._invalidate_paths()
 
-    def _apply_target(self, target: ast.AST, value: ast.expr | None) -> None:
+    def _bind_target_roots(self, target: ast.AST, roots: set[str]) -> None:
         if isinstance(target, (ast.Tuple, ast.List)):
             for element in target.elts:
-                self._apply_target(element, None)
+                self._bind_target_roots(element, roots)
             return
         if isinstance(target, ast.Starred):
-            self._apply_target(target.value, None)
+            self._bind_target_roots(target.value, roots)
+            return
+        if isinstance(target, ast.Name):
+            self._apply_name_target(target.id, None)
+            if roots:
+                self.alias_roots[target.id] = set(roots)
+            return
+        if isinstance(target, (ast.Attribute, ast.Subscript)):
+            key = self._path_key(target)
+            if key is not None:
+                self._clear_alias_prefix(key)
+            target_roots = self._namespace_roots(target.value)
+            if target_roots:
+                self._invalidate_namespaces(target_roots)
+            if roots and key is not None:
+                self.path_alias_roots[key] = set(roots)
+            return
+        self._apply_target(target, None)
+
+    def _apply_target(self, target: ast.AST, value: ast.expr | None) -> None:
+        if isinstance(target, (ast.Tuple, ast.List)):
+            if isinstance(value, (ast.Tuple, ast.List)):
+                values = value.elts
+                for index, element in enumerate(target.elts):
+                    if isinstance(element, ast.Starred):
+                        remaining = ast.List(elts=list(values[index:]), ctx=ast.Load())
+                        self._apply_target(element, remaining)
+                    else:
+                        element_value = values[index] if index < len(values) else None
+                        self._apply_target(element, element_value)
+                return
+            roots = self._namespace_roots(value) if value is not None else set()
+            if roots:
+                self._bind_target_roots(target, roots)
+            else:
+                for element in target.elts:
+                    self._apply_target(element, None)
+            return
+        if isinstance(target, ast.Starred):
+            self._apply_target(target.value, value)
             return
         if isinstance(target, ast.Name):
             self._apply_name_target(target.id, value)
@@ -4733,9 +4884,17 @@ class _GuardAnalyzer(ast.NodeVisitor):
             if roots:
                 self._invalidate_namespaces(roots)
             if value is not None:
-                value_roots = self._namespace_roots(value)
+                value_roots = self._alias_roots(value)
                 if value_roots and key is not None:
                     self.path_alias_roots[key] = set(value_roots)
+                    if isinstance(target, ast.Subscript):
+                        base_key = self._path_key(target.value)
+                        if isinstance(target.value, ast.Name):
+                            prior = set(self.alias_roots.get(target.value.id, set()))
+                            self.alias_roots[target.value.id] = prior | value_roots
+                        elif base_key is not None:
+                            prior = set(self.path_alias_roots.get(base_key, set()))
+                            self.path_alias_roots[base_key] = prior | value_roots
 
     def _mutator_roots(self, node: ast.Call) -> set[str]:
         canonical = _call_name(node, self.aliases)
@@ -4754,13 +4913,22 @@ class _GuardAnalyzer(ast.NodeVisitor):
             if isinstance(node.func, ast.Attribute):
                 roots |= self._namespace_roots(node.func.value)
             elif "." in canonical:
-                roots |= self._roots_from_path_key(canonical.rsplit(".", 1)[0])
+                base = canonical.rsplit(".", 1)[0]
+                roots |= self._roots_from_path_key(base)
+                if base in _BUILTIN_CONTAINER_METHOD_BASES and node.args:
+                    roots |= self._namespace_roots(node.args[0])
             return roots
         if last in _NAMESPACE_MUTATOR_METHODS:
             if isinstance(node.func, ast.Attribute):
                 roots |= self._namespace_roots(node.func.value)
+                base = canonical.rsplit(".", 1)[0]
+                if base in _BUILTIN_CONTAINER_METHOD_BASES and node.args:
+                    roots |= self._namespace_roots(node.args[0])
             elif "." in canonical:
-                roots |= self._roots_from_path_key(canonical.rsplit(".", 1)[0])
+                base = canonical.rsplit(".", 1)[0]
+                roots |= self._roots_from_path_key(base)
+                if base in _BUILTIN_CONTAINER_METHOD_BASES and node.args:
+                    roots |= self._namespace_roots(node.args[0])
         return roots
 
     def _roots_from_path_key(self, key: str) -> set[str]:
@@ -4937,6 +5105,30 @@ class _GuardAnalyzer(ast.NodeVisitor):
         mutated = self._mutator_roots(node)
         if mutated:
             self._invalidate_namespaces(mutated)
+        canonical = _call_name(node, self.aliases)
+        last = canonical.rsplit(".", 1)[-1]
+        if last in _CONTAINER_POPULATING_METHODS:
+            base = canonical.rsplit(".", 1)[0] if "." in canonical else ""
+            receiver: ast.expr | None = None
+            if base in _BUILTIN_CONTAINER_METHOD_BASES and node.args:
+                receiver = node.args[0]
+            elif isinstance(node.func, ast.Attribute):
+                receiver = node.func.value
+            if receiver is not None:
+                argument_roots: set[str] = set()
+                for argument in node.args:
+                    argument_roots |= self._alias_roots(argument)
+                for keyword in node.keywords:
+                    argument_roots |= self._alias_roots(keyword.value)
+                if argument_roots:
+                    if isinstance(receiver, ast.Name):
+                        prior = set(self.alias_roots.get(receiver.id, set()))
+                        self.alias_roots[receiver.id] = prior | argument_roots
+                    else:
+                        key = self._path_key(receiver)
+                        if key is not None:
+                            prior = set(self.path_alias_roots.get(key, set()))
+                            self.path_alias_roots[key] = prior | argument_roots
         if not self.paths:
             common: set[str] = set()
         else:
@@ -4994,11 +5186,15 @@ class _GuardAnalyzer(ast.NodeVisitor):
         for item in node.items:
             self.paths = current
             self.visit(item.context_expr)
+            context_roots = self._alias_roots(item.context_expr)
             current = self.paths
             if id(item) in self.lock_items:
                 current = self._authorize(current, "writer_lock")
             if item.optional_vars is not None:
-                self._apply_target(item.optional_vars, None)
+                if context_roots:
+                    self._bind_target_roots(item.optional_vars, context_roots)
+                else:
+                    self._apply_target(item.optional_vars, None)
                 current = self.paths
         self.paths = current
         self._visit_statements(node.body)
@@ -5013,8 +5209,12 @@ class _GuardAnalyzer(ast.NodeVisitor):
         self._visit_statements(statements)
 
     def visit_For(self, node: ast.For) -> None:  # noqa: N802
-        self._apply_target(node.target, None)
         self.visit(node.iter)
+        iter_roots = self._alias_roots(node.iter)
+        if iter_roots:
+            self._bind_target_roots(node.target, iter_roots)
+        else:
+            self._apply_target(node.target, None)
         incoming = self.paths
         serial = self._invalidation_serial
         self._non_dominating(node.body, incoming)
@@ -5054,7 +5254,17 @@ class _GuardAnalyzer(ast.NodeVisitor):
         self.generic_visit(node)
 
     def visit_AugAssign(self, node: ast.AugAssign) -> None:  # noqa: N802
-        self._apply_target(node.target, None)
+        if isinstance(node.target, ast.Name):
+            old_roots = self._namespace_roots(node.target)
+            value_roots = self._alias_roots(node.value)
+            self._apply_target(node.target, None)
+            if old_roots:
+                self._invalidate_namespaces(old_roots)
+            combined = old_roots | value_roots
+            if combined:
+                self.alias_roots[node.target.id] = combined
+        else:
+            self._apply_target(node.target, node.value)
         self.generic_visit(node)
 
     def visit_Delete(self, node: ast.Delete) -> None:  # noqa: N802
@@ -5065,6 +5275,29 @@ class _GuardAnalyzer(ast.NodeVisitor):
     def visit_NamedExpr(self, node: ast.NamedExpr) -> None:  # noqa: N802
         self._apply_target(node.target, node.value)
         self.visit(node.value)
+
+    def _visit_comprehension(self, node: ast.AST, elements: list[ast.expr]) -> None:
+        generators = getattr(node, "generators", [])
+        for generator in generators:
+            self.visit(generator.iter)
+            roots = self._alias_roots(generator.iter)
+            if roots:
+                self._bind_target_roots(generator.target, roots)
+            else:
+                self._apply_target(generator.target, None)
+            for condition in generator.ifs:
+                self.visit(condition)
+        for element in elements:
+            self.visit(element)
+
+    def visit_ListComp(self, node: ast.ListComp) -> None:  # noqa: N802
+        self._visit_comprehension(node, [node.elt])
+
+    visit_SetComp = visit_ListComp
+    visit_GeneratorExp = visit_ListComp
+
+    def visit_DictComp(self, node: ast.DictComp) -> None:  # noqa: N802
+        self._visit_comprehension(node, [node.key, node.value])
 
     def _collect_guard_param_bases(self, function: ast.FunctionDef | ast.AsyncFunctionDef) -> set[str]:
         bases: set[str] = set()
