@@ -1074,7 +1074,43 @@ unattempted first; failure-file rewrite before retry is non-atomic; workers<=1
 serial branch lacks worker-exception catch; attempts_sum includes both tables
 (391=289 success attempts +17×6 fail attempts).
 
-Certified/long-term claims require: all history/status/terminal coverage gates,
+**Collector P2 hardening + shard2 (cumulative 427 completed / 53 failed / 5,001 remaining; NOT PIT):**
+commit **5f0edba** hardened `scripts/collect_em_debt_capex.py` before scaling
+(5 mock tests passed): one-statement success goes to append-only
+`partial.jsonl` with `balance_ok/cashflow_ok` flags and is **not** counted
+complete; failures/partial journals are append-only history (no pre-retry
+rewrite; completed wins in remaining counts); `retry_failed` prioritises
+failed/partial codes before new ones under `--limit`; serial workers<=1 catches
+worker exceptions; meta distinguishes completed/failed_remaining/journal code
+counts. Batch2 requested 320 new codes at workers8: **284 succeeded / 36
+failed**, 784 attempts, 19:22:19→19:30:52 (8.55 min, **~37.4 codes/min**, ~1.76x
+vs workers4's 21.3), partial0. Cumulative (first 480 unique codes in order):
+**427 completed (7.79%), 53 failed remaining, 0 partial, 5,001 not yet
+attempted**.
+- **Coverage rule confirmed across 480 codes**: the 427 successes are
+  **427/427 `is_listed=True`**, the 53 failures are **53/53 `is_listed=False`**
+  (listed failures 0; delisted successes 0). EM report-period data covers the
+  currently-listed sample fully and delisted history not at all; a separate
+  delisted source is required.
+- Coverage: balance 46,330 rows/annual 13,286; cashflow 42,705/annual 11,524;
+  2024 annual rows for 427 codes; 2024 non-null SHORT365/LONG327/BOND108/
+  DUE404/LEASE385; **2024 UPDATE>NOTICE 427/427**; balance annual 6,819/13,286,
+  cashflow annual 6,286/11,524 → latest-updated, NOT PIT.
+- 2024 vs Alpha (latest-available_at version): debt-excl **eq407 / neq2 /
+  missing18**; eq+neq = annual_report 324 (322eq+2neq) + quarterly_report 85eq;
+  **neq: 000513 丽珠 (EM3,969,477,198.36 vs Alpha latest5,905,625.23; Alpha
+  original/DB=EM) and NEW 000987 越秀资本 (EM97,858,494,684.19 vs Alpha latest
+  137,916,067,016.71 — Alpha larger by ~40bn; source/scope/unit/restatement
+  unknown)**; missing18 (banks etc, no zero-fill). Capex **eq411 / neq2 /
+  missing14**; neq = 000090 天健 (EM145,396,995.68 vs Alpha latest1,302,507.26)
+  and 000513 (EM570,155,693.35 vs Alpha latest94,945,905.22). These are
+  unresolved discrepancies requiring official annual-report original-version
+  reconciliation; do not assume Alpha or EM correct. Remaining 5,001 not yet
+  attempted; next trials workers12/16 possible; delisted source + original
+  versions + mapping audit required before any PIT certification. P industry
+  panel remains blocked.
+
+Certified/long-term claims require:Certified/long-term claims require: all history/status/terminal coverage gates,
 total-return benchmark, clean action/return evidence, frozen pre-registration
 evidence with committed `source_commit`, walk-forward/OOS roles, and
 independent review. See `docs/STATUS.md` for current blockers.
