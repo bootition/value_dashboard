@@ -1162,7 +1162,7 @@ NOTICE/UPDATE semantics (still NOT PIT).
 - 2024 vs Alpha (latest-available): debt **eq821 / neq3 / missing74**;
   eq+neq824=annual648(eq645+neq3)+quarterly176eq; **neq: 000513 丽珠,
   000987 越秀, and NEW 001227 兰州银行 (EM23,469,341,341.24 vs Alpha latest
-  38,557,010,298.88; Alpha larger ~15.088bn; bank; EM/original/DB all agree; Alpha 2026 latest differs in debt, capex AND total_liabilities (+38.449bn) / total_equity (−0.448bn? — equity −0.774bn), so this is NOT merely a missing due1y; more consistent with an Alpha 2026 restatement/scope difference; official annual report needed; do not call either side correct)**; missing74 no zero-fill. Capex
+  38,557,010,298.88; Alpha larger ~15.088bn; bank; EM/original/DB all agree; Alpha 2026 latest differs in debt, capex AND total_liabilities (+38.449bn) / total_equity (−0.774bn), so this is NOT merely a missing due1y; more consistent with an Alpha 2026 restatement/scope difference; official annual report needed; do not call either side correct)**; missing74 no zero-fill. Capex
   **eq834 / neq3 / missing61**; neq = 000090, 000513, **001227 (EM115,139,129.07
   vs Alpha166,158,137.16)**. All are unresolved discrepancies requiring
   official annual-report reconciliation; do not assume either side correct.
