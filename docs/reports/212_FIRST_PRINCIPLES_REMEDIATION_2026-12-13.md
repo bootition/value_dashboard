@@ -42,8 +42,8 @@ supersedes: reports/211_REWORK_COGNITIVE_AND_ARCHITECTURE_AUDIT_2026-12-13.md
 | 成交量修复 | `00e92b3`；三表同目标集、锁内候选、备份回读、提交前终检与回滚 | task-224/226/228/237/243/222 等独立验收（见最终证据 JSON 的 `independent_acceptances`） |
 | watchlist 迁移测试 | `ab1ffc6`；不硬编码版本、合成库迁移与幂等验证 | 独立合成库验证（交付记录） |
 | 清理脚本与 C7 扫描 | `_clean_overrides.py` 系列提交；最终 C7 复核对象 `61551b3` + 最终 SQL 证明器 `59b61f2` | task-32 C7 最终 ACCEPT（`.task32-cleanup-review/REVIEW_recheck_c7_7.md`）；task-261 最终 ACCEPT（`.task261-sql-recheck-review/SUMMARY_recheck12.md`） |
-| SQL 主扫描器收口 | `f6f3571`、`914a284`、`446c8e8`，此后多轮收口至最终提交（见 §3） | task-261 十二轮独立复审最终 ACCEPT；task-204 最终写路径/别名验收；task-78 额外全局终审因 DeepSeek provider QUOTA 402 未产生 verdict（仅 PLAN 落盘，不计入 accepted_reviews） |
-| S1 首跑暴露的过时测试/守卫 | `a0cade1`（5 个测试/守卫最小修正；不改产品逻辑）；首跑失败日志保留在 §4 | lead 定向复验原失败用例全转绿，第二次 S1 重跑；task-78 额外终审因 QUOTA 未执行（仅 PLAN 落盘） |
+| SQL 主扫描器收口 | `f6f3571`、`914a284`、`446c8e8`，此后多轮收口至最终提交（见 §3） | task-261 十二轮独立复审最终 ACCEPT；task-204 最终写路径/别名验收；task-78 由 `global-final-v41-deepseek`（DeepSeek V4.1 Flash）独立终审：先 REJECT（D4 守卫属性写 fail-open；D7 外部 Query 边界待裁定），task-280 回修 `19cf08d` 后待独立 recheck（详 §3/§10） |
+| S1 首跑暴露的过时测试/守卫 | `a0cade1`（5 个测试/守卫最小修正；不改产品逻辑）；首跑失败日志保留在 §4 | lead 定向复验原失败用例全转绿，第二次 S1 重跑；task-78 V4.1 独立终审覆盖 S1/证据一致性（先 REJECT D4，回修后 recheck） |
 
 前端真实本地 Node 命令（lint/类型检查/单元与组件测试/生产构建）及 `frontend/dist` 与 tracked `index.html` 的 manifest 由 `review-ui-state198` 归档；这只是 jsdom/编译与静态交付一致，不是真实浏览器、线上服务或部署验收。
 
@@ -58,6 +58,7 @@ supersedes: reports/211_REWORK_COGNITIVE_AND_ARCHITECTURE_AUDIT_2026-12-13.md
 - SQL 主证明器（task-261）：从第 5 轮起公开并修复了 helper 外部绝对 `sys.path`/`sys.modules`/importlib、import 别名/from-import/global、argparse/config/DB 元数据/容器/闭包/返回/**args/**kwargs/默认参数、模块级 quoted dynamic、顶层调用链、`*args` 与 concat、模块顶层回调、helper sys 别名/切片/下标/`__dict__`/runpy/builtins 反射、with/文件二级污点、match 捕获、lambda 默认参数、dict/list 下标赋值/直调/get/slice/unpack、helper 条件/or/walrus 与 tuple/dict path 别名等反例。每一轮 reviewer 有真实 probe 与隔离子进程运行时证据（只使用私有临时 DuckDB/SQLite，不访问正式库内容），作者按完整族修复后 lead 复验、提交、重新冻结、重送独立复审。
 - 关键收敛决策：当“所有 argparse/config/manifest/DB 元数据/内部变量动态 SQL 都要求证明”会使数十个合法自然函数站点（清单见 `.task274-sql-repair6/remaining_after_exp3.txt`；涉及 x100/rebuild/cold_archive/backfill 等）全部判红并迫使大规模改写既有脚本时，lead 明确定义威胁模型：守卫对象是维护脚本误写/危险结构，不是恶意运维操作者的完整安全边界；Tier 1/2 强制边界之外列为 accepted residual，并在 212 和证据中逐项披露。该决策不是把已知强制边界反例放过：每一轮新发现的 Tier 1/2 漏检都继续回修，直到第 12 轮 reviewer 对 59b61f2 明确 ACCEPT。
 - 最终 task-261 第 12 轮独立复审：重跑 natural、full safety、定向、ruff 及第 7–12 轮全部反例矩阵与运行时；确认 R7–R11 阻断全闭、R12 条件族收口，无违反已声明 Tier 1/2 的新 fail-open，才给 ACCEPT（附残余清单）。
+- **task-78 V4.1 全局独立终审与 D4 回修（2026-12-18）**：deepseek-flash 候选审者连续 QUOTA 402 后，用户允许切换 DeepSeek 来源；`global-final-v41-deepseek`（llmgw/deepseek-v4.1-flash）在 HEAD `46fa6a9` 独立复跑 natural 101/61/0、full safety 576 passed、boundaries 14、cold_ddl_authorization 52 及 D1–D9 自写 probes，给 **REJECT**：D4 —— `_GuardAnalyzer` 在 `args.yes=True`/`args.yes=1`/`args.dry_run=False`/`setattr` 等 CLI namespace 属性写后仍以 mutate 前 guard 支配写（scan 0 violations/CLI exit0；隔离内存运行时 args.yes=False 仍 DELETE）；D7 —— 纯外部 `Query`/callable DML 为 0/0（既有测试明确 external boundary），待裁定。lead 裁定 D7 为明确残余。`sql-d4-implementer-v41` 由 task-280 对 guard 可观测的属性/别名/属性链/容器/解构/AugAssign/setattr/控制流内 mutation 全族 fail-closed 修复（`19cf08d`）；修后原 blocker 1 violation/CLI1，natural 101/61/0，full safety 709 passed，boundaries 14，task280 定向 133 passed，ruff clean；D7 与跨函数/闭包 helper 改写残余不宣称闭合。冻结后由同一 V4.1 审者 recheck（见 §10）。REJECT 报告 `.task78-final-review/REVIEW_task78.md` 保留，不隐藏。
 
 ### 3.2 威胁模型：Tier 1、Tier 2 与 accepted residual
 
@@ -71,6 +72,8 @@ supersedes: reports/211_REWORK_COGNITIVE_AND_ARCHITECTURE_AUDIT_2026-12-13.md
 3. 其它未枚举 C1 getattr 反射/深层反射/动态 import 通道（`globals()["run"]()`、动态 `getattr` 名、`object.__getattribute__`、descriptor、`helper object.__getattribute__` 取 path/modules 等）。
 4. 类属性动态构建（非 class body 静态字面属性）、更复杂动态函数引用构造与函数返回容器/跨函数容器（例如 `def get(): return {"cb": run}; get()["cb"]`、更深嵌套返回容器、`lambda`/`def` 返回 `sys.path` 后的别名 mutation）。
 5. 既有 C1/C4/C5/C7 边界：例如 C1 getattr，C4 外部 helper/方法/list.sort/random.shuffle/立即 lambda，C5 容器 tuple/importlib/exec，C7 main/extra INSERT、main DROP、restore_boundary；helper 合法改动须同步 `_TRUSTED_HELPER_SHA256` 重审。
+6. **纯外部 `Query`/callable 适配器边界**：如 `def runner(query: Query): return query("DELETE FROM income_statement WHERE 1 = 1", [])` 或 `runner(query, user_sql)`，外部传入 callable 的实现不可见；既有测试把它固定为 explicit external boundary，扫描器保持 0 findings/0 violations，不伪造本地证明。本地可见 factory/调用链仍按本地 callable 规则判红（有本地 factory 时红）。该外部 adapter 内部 DML **不被本证明器覆盖**，是明确残余。
+7. **跨函数/闭包/高阶 helper 改写 CLI namespace 不在 intraprocedural `_GuardAnalyzer` 可观测范围**：如 `force(args)` 内 `a.yes=True`、闭包 `force()` 内写 `args.yes=True`、`getattr(builtins,"setattr")(args,"yes",True)` 动态分派，实测仍 0/0；属既有 C1/C4 同族。D4 只保证函数内可观测的 CLI namespace/别名属性、容器/解构/setattr/AugAssign/控制流内 mutation 使 guard 失效，不宣称闭合跨函数/反射族。
 
 这些残余与自然扫描的 0 violations 一致：自然 61 findings 中没有 violations，不代表所有残余被防住；残余类在独立探针下仍有 0/0 并能在隔离运行时注入，证据与清单保留。对外不得引用本报告称“SQL 证明器可防任意动态 SQL 注入”。
 
@@ -90,7 +93,7 @@ supersedes: reports/211_REWORK_COGNITIVE_AND_ARCHITECTURE_AUDIT_2026-12-13.md
 - **S1 全量回归**：仅由 lead 按 `scripts/s1-pytest.ps1 tests/regression` 包装器执行（在其他会话测试/服务空闲窗口启动），共两次真实运行；两次实际日志、计数、哈希、temp root 处理与失败历史写入最终证据 JSON（`s1` 与 `s1.first_failed_run`）。不得把过去的 focused、scanner 自测或 Reviewer 的 full safety 称作全量 S1。
 - **S1 首跑未通过且保留**：首跑日志与 formal delta 原件在 `docs/evidence/evidence-s1/5e55054732ce4bdaa910842b6a0bec2f/`、`.task212-evidence/s1-final-wrapper.log` 与 `.task212-evidence/s1-first-run-app-fallback.log`。首跑暴露：1) `test_log_setup` 的 monkeypatch teardown 把已加载的 `pandas` 从 `sys.modules` 删除，后续 akshare/analyst_forecast 出现 `_pandas_datetime_CAPI` 缺失（全量顺序独有的跨文件污染）；2) `test_indicator_incremental_scope` 0.7 时间比值在小样本/共享主机下误报；3) snapshot_atomicity 与 source_result_contract 的测试前提停留于旧配置/零财报语义；4) 基线后新增 `test_sql_source_readonly.py` 的分类器 fixture 字面串被旧 schema 守卫误当可执行 `CREATE INDEX`；5) 首跑内测试相对 cwd 写出 `data/logs/app-fallback.log`，导致整棵 `data/` 指纹 FATAL，且运行根中的测试 junction 让 wrapper 清理安全拒绝。相关 5 个测试/守卫已最小修正（`a0cade1`）；临时根拆掉全部 junction/hardlink 后清理；第二次 S1 通过 `VD_LOG_DIR` 把测试日志引至 TEMP。首跑不是通过证据，也不以最终通过抹去它的失败细节。
 - **S1 第二轮（pytest 全绿，wrapper 退出 97；如实保留）**：pytest 实际 exit 0；`pytest-summary.json` 记录 5369 passed / 3 skipped / 0 failed，`hash-evidence.json` 记录 `delta_detected=false`（`data/` 树前后一致），但 `s1-pytest.ps1` 退出 97：wrapper 的机器级 before/after Python PID 差集捕获到其他会话在 2026-12-18 04:15 新启的两枚 `app.cli.main backtest run ...` 进程（worktree `.agents/worktrees/audit-backtest-data-readiness`，非本 S1 测试子进程），并以 `S1 execution error: Process(es) survived into After capture: 267676,340196` 记录；测试内 junction 再次使 wrapper 清理安全拒绝（lead 核实链接目标均在根内后清理 junction/硬链接，日志保留在 `.task212-evidence/s1-final2-applogs/`）。最终证据 JSON 同时记录 `pytest_exit_code=0`、`wrapper_exit_code=97`、`formal_delta_detected=false`、`wrapper_errors` 与外部进程证据；因此可引用“S1 pytest 全绿、正式数据树未变化”，**不得**引用为“S1 wrapper 全绿/零退出”。造成 wrapper 非零的并发进程来自另一活跃会话，未伪改 wrapper 以取得绿灯。
-- **SQL 独立复审**：task-261 第 12 轮在最终提交上复跑 natural、full safety 与定向测试，并重跑 R7–R12 的独立 probes 与隔离运行时；实际命令/计数见最终证据 JSON；见 `.task261-sql-recheck-review/SUMMARY_recheck12.md`。task-204 对写路径/备份/锁/别名边界的最终验收见 `.task204-final-sql-review/REVIEW_task204.md`；task-78 额外全局终审**未完成**：三位候选审者（global-final-review-deepseek、sql-recheck-deepseek、cleanup-script-review-deepseek）在阶段2前后连续遇 QUOTA 402、无 verdict；仅 `.task78-final-review/PLAN.md` 阶段1计划落盘，未计入 accepted_reviews。
+- **SQL 独立复审**：task-261 第 12 轮在最终提交上复跑 natural、full safety 与定向测试，并重跑 R7–R12 的独立 probes 与隔离运行时；实际命令/计数见最终证据 JSON；见 `.task261-sql-recheck-review/SUMMARY_recheck12.md`。task-204 对写路径/备份/锁/别名边界的最终验收见 `.task204-final-sql-review/REVIEW_task204.md`；task-78 先由 deepseek-flash 候选审者因 QUOTA 402 未出 verdict；用户允许切换来源后由 `global-final-v41-deepseek`（deepseek-v4.1-flash）在 HEAD `46fa6a9` 独立终审并 **REJECT**（D4；D7 待裁定；报告 `.task78-final-review/REVIEW_task78.md`）；task-280 回修 `19cf08d` 后待同一 V4.1 审者 recheck；task-78 仅在 recheck ACCEPT 后追加到 accepted_reviews。
 - **C7 独立复核**：task-32 第 7 轮复跑 fixtures_c7_5/6/7/8 与旧轮、`_clean_overrides` 干净对照、boundary 与 focused；`REVIEW_recheck_c7_7.md` 记录 ACCEPT 与残余。
 - **readonly 独立审查与当前纯 AST 复核**：历史全量 readonly 证据保存在 `.task177-review/full_readonly.log`；当前审计基于 current-readonly-facts（stable）和源码 AST，关键依赖仅在与候选同指纹时才能复用。最终证据标明 `not_a_current_s1_run` 与依赖变更清单。
 - **前端**：真实本地 module 命令运行 lint、test 类型检查、Node 单元测试、组件测试与生产构建；static 与 `frontend/dist` 完整 manifest 及 bundle 内容由 `review-ui-state198` 归档。只证明 jsdom/编译与静态交付一致，不是真实浏览器、线上服务或部署验收。
@@ -101,7 +104,7 @@ supersedes: reports/211_REWORK_COGNITIVE_AND_ARCHITECTURE_AUDIT_2026-12-13.md
 
 - 最终提交在 `fix-first-principles-remediation` 分支 worktree 内；所有 lead 提交按显式路径，不泛 add/commit-a，不 restore 他人改动；提交前 `git diff --cached --check`，通过 RG1–RG10 pre-commit 与按变更集 ruff。
 - 独立 reviewers 只写自己的私有证据目录；最终 review 前的冻结期间实现者不修改 tracked 文件，前后 hash 一致。一轮中 reviewer 曾观察到评审期间工作树被 lead 派生下一轮回修并发修改，该轮报告明确记为不可据此 ACCEPT；之后改为冻结→复审→裁定后再修，避免重叠。
-- 不将实现者绿色自测当最终验收；关键域的最终意见来自未参与实现的 DeepSeek 独立 reviewer（task-261/task-32/task-204；task-78 因 QUOTA 未完成）。
+- 不将实现者绿色自测当最终验收；关键域的最终意见来自未参与实现的 DeepSeek 独立 reviewer（task-261/task-32/task-204；task-78 由 V4.1 Flash 独立终审 REJECT 后回修待 recheck）。
 - `git fetch` 后确认远程无冲突，再 `git push -u origin fix-first-principles-remediation`，并以 `git ls-remote origin` 校验远端提交；推送失败会如实报告而不冒充已推送。
 
 ## 6. 过程误差必须保留
@@ -135,12 +138,15 @@ supersedes: reports/211_REWORK_COGNITIVE_AND_ARCHITECTURE_AUDIT_2026-12-13.md
 - 最终机器证据：`docs/evidence/evidence-first-principles-remediation-2026-12-13.json`（首次失败保留旧文件，不覆盖；由 `.task212-evidence/build_final_evidence.py --s1-log ... --output ...` 生成；输入缺失或哈希不一致即失败关闭）。
 - 磁盘卫生证据：`docs/evidence/evidence-disk-hygiene-2026-12-16.json`。
 - 独立验收索引：最终证据 JSON `independent_acceptances`（每项含 `task_id`、`scope`、`verdict`、`report_path`、`source_commit`、`report_sha256`）。
-- 最终独立 SQL 复审：`.task261-sql-recheck-review/SUMMARY_recheck12.md`；C7：`.task32-cleanup-review/REVIEW_recheck_c7_7.md`；task-204：`.task204-final-sql-review/REVIEW_task204.md`；task-78：**未完成**，仅 `.task78-final-review/PLAN.md` 阶段1计划（两轮终审者与 C7 复审者均 QUOTA 402，无 REVIEW/verdict）。
+- 最终独立 SQL 复审：`.task261-sql-recheck-review/SUMMARY_recheck12.md`；C7：`.task32-cleanup-review/REVIEW_recheck_c7_7.md`；task-204：`.task204-final-sql-review/REVIEW_task204.md`；task-78：V4.1 Flash 独立 REJECT 报告 `.task78-final-review/REVIEW_task78.md`（D4；D7 待裁定）与 PLAN `.task78-final-review/PLAN.md`；task-280 回修 `19cf08d`；recheck 报告待写。
 - 私有原始证据目录（不随 Git 发布，供本机追溯）：`.task177-review/`、`.task179-review/`、`.task182-cli/`、`.task261-sql-recheck-review/`、`.task32-cleanup-review/`、`.task262-disk-audit/`、`.task274-*` 至 `.task279-*` 等。
 
-## 10. 未完成门槛（必须保留）
+## 10. 独立终审与回修历史（task-78 / D4 / D7）
 
-- **额外 task-78 全局反证与集成终审未完成**：阶段 1 只读 PLAN/哈希基线已落盘在 `.task78-final-review/PLAN.md` 与 `hashes-before.json`；三名独立候选审者（`global-final-review-deepseek`、`sql-recheck-deepseek`、`cleanup-script-review-deepseek`）先后遇 provider **QUOTA HTTP 402**，无 closing message/verdict，未产生 `REVIEW_task78.md`；task-78 保持未完成，最终证据 JSON 的 `failed_final_review_attempts` 记录该事实。
-- 因此：**211 §6 六个责任域各自的实现、独立 ACCEPT、回修复审、文档与 Git 交付已达成**；额外“全局集成终审 ACCEPT”门槛尚未达成。配额恢复后应原样续跑该终审、写 `REVIEW_task78.md`、把它追加到 `accepted_reviews.json` 并重生成最终证据，再复核后才可称最终集成终审通过。本报告不伪造该 verdict。
+- **QUOTA 402 阶段**：阶段 1 只读 PLAN/哈希由 `global-final-review-deepseek` 落盘在 `.task78-final-review/PLAN.md` 与 `hashes-before.json`；三名候选审者（`global-final-review-deepseek`、`sql-recheck-deepseek`、`cleanup-script-review-deepseek`）在 2026-12-18 04:20–04:36 连续遇 deepseek-flash **QUOTA HTTP 402**，无 verdict/REVIEW。用户允许切换 DeepSeek 来源后终审继续。
+- **V4.1 独立 REJECT（12:13–12:36）**：`global-final-v41-deepseek`（llmgw/deepseek-v4.1-flash）在 HEAD `46fa6a9` 独立复跑 natural 101/61/0、full safety 576 passed、boundaries 14、cold_ddl_authorization 52 及 D1–D9 自写 probes，给 **REJECT**：D4（CLI namespace 属性写后旧 guard 仍支配写；原 blocker 0 violations/CLI0）与 D7（纯外部 Query/callable DML 边界 0/0，待裁定）。报告与结构化证据保留：`.task78-final-review/REVIEW_task78.md`、`evidence_task78.json`。
+- **回修（task-280，提交 `19cf08d`）**：`sql-d4-implementer-v41`（V4.1 Flash）修复 `_GuardAnalyzer`：CLI namespace 基/别名/属性链/容器视图跟踪；任何可观测的 CLI namespace 属性写、AugAssign、下标/解构/链式写、setattr/delattr/del、vars/__dict__/容器 mutator、for/while/try/with 内 mutation 及 namespace/标量 guard 参数重绑，均使当前路径守卫失效（fail-closed）；普通非 CLI 对象写与无 mutation 正常守卫不误红。原 blocker 由 1 finding/0 violations/has_guard=True/CLI0 → 1 findings/1 violations/guard=False/CLI1；natural 101/61/0；full safety **709 passed**（旧 576+新 133）；boundaries 14；task280 定向 133 passed；ruff clean。证据见 `.task280-sql-repair12/SUMMARY.md` 与 `final_hashes.txt`。
+- **D7 明确残余**：lead 裁定保持既有外部 Query/callable 边界语义（非本地可见 factory 不伪造证明），不宣称防其 DML；并新增跨函数/闭包/高阶 helper 改写 CLI namespace、`getattr(builtins,"setattr")` 动态分派残余披露（§3.2 第 6–7 项）；不宣称闭合。
+- **重审门槛**：回修对象已提交为 `19cf08d`；由同一 V4.1 独立审者 recheck 后写 `REVIEW_task78_recheck.md`、给出 verdict 并追加到 `accepted_reviews.json`，重生成最终证据后才可称最终集成终审通过。截至本段提交时 recheck 待执行；未获 ACCEPT 前不冒称通过。
 
-**结论**：在明确威胁模型和已披露残余下，211 §6 的全部责任域完成了实现、独立复审/验收、文档回写与 Git 交付；本报告不将残余或同理可证的未知形态包装成已证明安全。最终 S1 测试全绿且 formal data tree 无变化，但 wrapper 因另一活跃会话并发新启 Python 进程以 97 结束；该事实与首跑失败、全部 reviewer 拒收史一并保留，不称为 wrapper 全绿。额外 task-78 全局集成终审因 provider QUOTA 402 未完成，本报告不以任何方式冒称其通过。
+**结论**：在明确威胁模型和已披露残余下，211 §6 的全部责任域完成了实现、独立复审/验收、文档回写与 Git 交付；本报告不将残余或同理可证的未知形态包装成已证明安全。最终 S1 测试全绿且 formal data tree 无变化，但 wrapper 因另一活跃会话并发新启 Python 进程以 97 结束；该事实与首跑失败、全部 reviewer 拒收史一并保留，不称为 wrapper 全绿。额外 task-78 由 V4.1 独立终审首轮 **REJECT** 发现 D4 非残余 fail-open；task-280 已全族回修并经 natural/full safety 709/task280 133/ruff 验证，D7 与跨函数/闭包残余已明确披露；最终接受状态以 recheck 报告与最终证据为准，不冒称未达成的 verdict。
