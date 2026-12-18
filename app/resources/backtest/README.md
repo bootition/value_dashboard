@@ -799,17 +799,57 @@ capco_association L1, as_of 2025-05-06, lookback 5, hurdle .08 after-tax) and
   latest-restated L panel with an explicit non-PIT warning (requires loader/code
   changes, tests and review); (3) keep null + reason; do NOT proxy with total
   liabilities/assets and do NOT fill zero debt/capex.
-- Evidence: `industry_panel_real_runs_evidence.json`,
-  `industry-panel-real-run-report.md`, and the two run JSONs.
+- Evidence: `industry_panel_real_runs_evidence.json`, `industry_panel_latest_only_fix_evidence.json`, `industry-panel-real-run-report.md`, `industry-panel-latest-only-fix-report.md`, and the run JSONs.
+
+**L-only descriptive repair v2 (current L; NOT PIT; commits 82e976c / 0a735a4 / bf97ebd; review29):**
+The staging loader now keeps annual `review_status='not_mapped'` derived
+`interest_bearing_debt`/`capex` rows in a **separate L-only ledger outside the
+PIT `_financial` ledger and outside `snapshot_payload`/`snapshot_hash`**
+(exclusion counts/warnings unchanged; PIT snapshot hash stays 00dc158e…).
+Only `annual_period_financial_at(allow_latest=True)` (L) merges it;
+`data.financial_at(allow_latest=True)`, P reads and `build_stock_metrics`
+without allow_latest still exclude it. L panel now computes descriptive
+ROIC/capex/fcf with an explicit warning
+`latest_restated_uses_not_mapped_derived_inputs:capex,interest_bearing_debt;NON_PIT;NOT_backtest_eligible`,
+`non_pit_latest_only_derived_inputs` (fields_stock_year_counts,
+n_stocks, ledger n_rows/sha256/policy) and panel notes. Current L v2 run
+`real-industry-panel-L-capco-20250506-nonpitfix.json`: run
+`bt-07f3d908ae9002f4`, snapshot/config same as old L, result `07f3d908…`;
+**PARTIAL** reasons still `latest_restated_descriptive_only`,
+`backtest_eligible=false`, oos null; audit pit_only=false,
+latest_restated_used=true. Ledger **97,828 rows** (capex57,611/debt40,217;
+all not_mapped); L used stock-year counts capex28,457 / debt19,192, n_stocks
+**5,139**; ledger sha256 `8fb36218…`. Metrics across 19 industries:
+`roic_nopat_median` **18/19 ok**, n_effective sum **1,956** (C1305/I97/J57/
+A12/D85/F85/G66/P2…; banks/missing-op-tax/no-debt remain null, O is the one
+null); `roic_nopat_median_5y` 17/19 ok, n_eff8,958;
+`roic_operating_median_5y` 18/19 ok, n_eff11,951; `roic_hurdle_share` 18/19
+ok, n_eff1,956; `capex_to_ocf` **18/19 ok**, n_eff5,083 (O
+INVALID_DENOMINATOR); `fcf_to_net_profit` **16/19 ok**, n_eff4,973 (K/O/P
+INVALID_DENOMINATOR); other metrics unchanged. This is a **descriptive
+partial recovery only**: ROIC target coverage is limited (~1,956/5,146
+stocks ≈38%), inputs are not_mapped derived fields (not official
+statement-line mapping), L stays NOT PIT / NOT backtest eligible and cannot
+support certified industry conclusions, ROIC screening or industry backtests.
+**P recheck is byte-identical to old P**: run bt-0ab19714d150692c, result
+0ab19714…, FAIL 0 rows/5,146 unknown; P never reads latest-only. New tests
+`test_backtest_latest_only_derived_inputs.py` (2 cases; with existing PIT/
+annual tests 26 passed) verify PIT isolation/snapshot equality/L computation/
+warnings. Evidence: `industry_panel_latest_only_fix_evidence.json`,
+`industry-panel-latest-only-fix-report.md`.
 
 **Honest status of the industry panel / industry quant screening**: **there is
-currently NO trusted PIT industry panel and NO usable industry-ROIC panel**.
-The L panel is descriptive latest-restated research only (not PIT, not
-backtest eligible), and its ROIC dimension is entirely missing; industry
-labels remain uncertified. Do not present this as a certified industry panel,
-industry ROIC screening, or industry-quant backtest. Industry label
-certification, ROIC repair/coverage, PIT historical industry panel and a usable
-industry screen/backtest entry remain open big-picture gaps (goal active).
+currently NO trusted PIT industry panel and NO usable industry-ROIC panel /
+screen / backtest**. The old L v1 had ROIC/capex/fcf all null; L-only repair v2
+restores **descriptive partial** ROIC/capex/fcf (limited coverage, non-PIT
+not_mapped derived inputs, explicit warnings), but L remains latest-restated
+descriptive research only (not PIT, not backtest eligible) and cannot be used
+for certified industry conclusions, ROIC screening or industry backtests.
+P still FAILs with 0 rows because industry labels are uncertified. Do not
+present this as a certified industry panel or industry-quant capability.
+Industry label certification, official PIT debt/capex mapping/collection,
+PIT historical industry panel and a usable industry screen/backtest entry
+remain open big-picture gaps (goal active).
 
 Independent flash review27 passed this industry-panel gap stage: P run FAIL with 0 rows/5146 unknown, L run PARTIAL with 19 rows/5146/backtest_eligible=false/pit_only=false/latest_restated_used=true; ROIC four metrics all 19/19 null and capex_to_ocf/fcf_to_net_profit also 19/19 null; universe/coverage/audit/hashes consistent; ROIC root cause remains undiagnosed/unfixed; no trusted PIT industry panel / no usable industry-ROIC screen or backtest; do not present the L descriptive statistics as certified industry conclusions or alpha. Primary 9/9/22 and extended 10/10 structural-post-selection unchanged.
 
