@@ -716,7 +716,9 @@ price_tail_missing**. Relative to the prior extended run **17 entries change**:
 (True), 301012 +52.764% (True), 301160 −11.306% (False), 301353 +24.14%
 (True), 301379 +21.462% (False), 601799 +9.898% (False), 603150 +85.955%
 (True), 688592 +46.924% (True), 688625 +94.344% (True); benchmark +23.75% for
-all 2025 entries; plus 601989's reason-only change (still UNPROVABLE).
+the 16 newly PROVABLE entries (all exit 2026-03-03); other 2025 exits
+2026-03-04..04-27 have benchmark +22.68%..+26.93% (e.g. 600735 exit 2026-04-27
+benchmark +26.93%); plus 601989's reason-only change (still UNPROVABLE).
 Audit (10 windows): delisted_entries **27**; **delist_settlement_unresolved
 17** (16 prior+601989); settled10; fixed_exit_delisted **25 = 8 settled +17
 unresolved**; extensions2; 27=25+2ext=10 settled+17 unresolved; exit_deferred
@@ -737,7 +739,9 @@ cohort is only a data/sample gate; mandatory opt-in execution assumptions
 600837 below-market sensitivity, holder identity fail-closed) remain, and
 unresolved 2025 entries (600989/601989/603056) are disclosed.
 
-Certified/long-term claims require:Certified/long-term claims require: all history/status/terminal coverage gates,
+P2 notes from review26 (no data/rerun change): (a) the free-text `rule` field in the v6 manifest still carries legacy Sina v3 163/127 wording, while the structured v6 fields (185 targets/148 codes/164 resolved) are authoritative and match audit/raw; edit only in a future manifest version since changing the manifest changes its hash; (b) audit/result do not carry an explicit exploratory flag: verdict CERTIFIED and oos_claimable=true are structural for the 10/10 extended data/sample gate, and the post-selection/non-prospective caveat lives in definition.research + this documentation. Do not read extended CERTIFIED/oos_claimable as prospective OOS or strategy/alpha certification; primary remains 9/9/22.
+
+Certified/long-term claims require: all history/status/terminal coverage gates,
 total-return benchmark, clean action/return evidence, frozen pre-registration
 evidence with committed `source_commit`, walk-forward/OOS roles, and
 independent review. See `docs/STATUS.md` for current blockers.
