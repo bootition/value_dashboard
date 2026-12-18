@@ -210,7 +210,7 @@ holding span up to **431 trading days** = 200 + 231 (e.g. 600733), roles remain
 assumption (variable holding period, not the fixed-200d study), not default
 truth/execution proof.
 
-**Delisting classification fix (commit `460afaa`) and final 9/9 run.** The
+**Delisting classification fix (commit `460afaa`) and first 9/9 run.** The
 previous run (`bt-6a34b78e…`, 7/9) misclassified **65** future-delisting stocks
 (61 with a next tradable bar within 600 calendar days, 4 without) suspended at
 exit as `delist_settlement_missing`: old `delisted_during` was
@@ -261,6 +261,53 @@ exit deferral to next tradable) remain non-default execution assumptions;
 24 true delisting settlements are still unresolved (within allowed residual),
 plus 20 Sina unmatched, holder-sensitive 600989, subscribe-rights and derived
 supplement approximation.
+
+### Current run (Sina overlay v3 + delist audit fields; supersedes 70/203/396 numbers above)
+
+The Sina public-disclosure pass was extended from 160 to **163** target keys
+(**127 codes**) by adding the three new-window events that blocked
+future-delisting exit deferrals: 002464 2017-05-25 (ann 2017-05-18, 转增6 ->
+transfer .6), 000540 2018-05-17 (ann 2018-05-10, 转增5派.5 -> cash .05/transfer
+.5) and 300038 2018-04-27 (ann 2018-04-20, 转增18派1.5 -> cash .15/transfer
+1.8); 000540/300038 were freshly fetched (37 dividend rows +1 rights row added,
+now 2,207 dividends / 88 rights / 127 codes). **143/160→163 resolved**
+(13 same +130 override; 20 unmatched remain), total overlay 242 (CNINFO 99 +
+Sina 143); new staging `backtest-staging-supplemented-baostock-actions-sina2/`
+actions sha `d677136c…`, manifest sha `bb6e7b16…`, raw hashes
+`0ec9b5de…`/`41bd349f…`; flags `sina_public_disclosure_verified`.
+
+Latest run `…-sina2-exitdefer-delistfix.json` (run `bt-d321569cb0d5b9e7`,
+snapshot `d779c65d…`, result `d321569c…`): still **9/9 cohort CERTIFIED**,
+overall CERTIFIED, reason_codes=[], `oos_claimable=true` at the engine
+data/sample gate (claim boundary below unchanged). The three target events now
+become PROVABLE via exit deferral (002464 defer 101, 000540 defer 210, 300038
+defer 52); **unresolved falls 70→67** (2016 B 9/2229=0.404%, 2017 B
+3/2404=0.125%, other cohorts unchanged; A/B/U counts unchanged). Residual 67 =
+**24 true delist settlements + 12 price tails + 12 missing bars + 13
+action_unresolved + 5 action_partial + 1 late announcement**. exit_deferred
+total **399** (399/399 original exit per-code halt=0/no bar and new exit
+tradable=1, `exit_deferral_sina2_evidence.json`); bridge total **206**
+(204 entries/206 events, all complete/no-bar/rights=None/halt=0, new sidecar
+`suspension_bridge_evidence_sina2_delistfix.json`; adds the same three events
+to the prior 203, all 203 retained). Audit now explicitly carries
+`delist_classification_policy`, `delisted_entries=24`,
+`delist_settlement_unresolved_entries=24` and warning
+`DELIST_SETTLEMENT_UNRESOLVED_ENTRIES`. OOS/IS aggregate unchanged (OOS lift
+0.83268<1, A density 41.98% vs B 50.37%, median A −5.31% vs B +9.93%, A better
+1/3; IS lift 1.408, density A37.85 vs B29.47, density 5/6, median 4/6).
+
+**Delisting settlement research (public announcements, not yet integrated):**
+of the 24 true delistings, 7 are absorption mergers with final announcement
+terms (000748 1.8437→000066; 600005 0.56→600019; 600270 3.8225→601598;
+000418 1.15144821→000333; 600317 1.503→601880; 600068 4.4337→601868;
+600723 0.3058→600859), 1 is active-delisting cash option (000666 9.24 yuan,
+conditional on valid exercise), and **16 have no cash compensation** (face/
+financial/major-violation delistings moving to the NEEQ delisting board; no
+public cash settlement price — do not fill 0 or last price; still UNPROVABLE).
+The 7 merger terms still require a successor_price policy (announced
+successor swap price vs market close on settlement date) and 000666 an
+explicit valid-exercise assumption; integration is for a later reviewed stage,
+so the 24 true delistings remain the dominant residual now.
 
 Certified/long-term claims require: all history/status/terminal coverage gates,
 total-return benchmark, clean action/return evidence, frozen pre-registration
