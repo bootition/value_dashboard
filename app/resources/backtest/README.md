@@ -769,15 +769,30 @@ capco_association L1, as_of 2025-05-06, lookback 5, hurdle .08 after-tax) and
   roic_hurdle_share 19/19 `no_effective_roic`. **capex_to_ocf is also 0 ok/19
   null** (`missing_ocf_or_capex` 19) and **fcf_to_net_profit 0 ok/19 null**
   (`missing_fcf_or_net_profit` 19), so these are not computable either.
-  Financial staging has 2024/2023 values for operating_profit, total_profit,
-  income_tax, total_equity, interest_bearing_debt etc (~5,100 stocks each);
-  **the cause of all-ROIC-null in the L panel is not yet diagnosed/fixed** —
-  this is a next-stage repair, not a solved item. Debug lead (not a conclusion):
-  sample full-data `build_stock_metrics` years/null_reasons/annual_obs for
-  2024/2023 and inspect whether ROIC inputs (operating_profit, total_profit,
-  income_tax, interest_bearing_debt, total_equity, prior invested capital) are
-  being selected by annual_period_eligible / field alignment / _pick_annual_field;
-  narrow-subset or raw-field presence does NOT mean ROIC is fixed.
+  **ROOT CAUSE now diagnosed (NOT fixed):** CNINFO semantic mapping leaves the
+  derived fields `interest_bearing_debt` and `capex` with
+  `review_status='not_mapped'`, `usable_pit_candidate=False`: in 2024 annual
+  rows, interest_bearing_debt has 3,795 rows /3,753 codes and **0 usable** (all
+  nonusable-with-value), while capex has 5,290 rows/5,159 codes and **0
+  usable** (all not_mapped). The staging loader excludes such not-usable rows
+  from the PIT ledger, so annual_obs has no debt/capex → invested_capital
+  (`total_equity + debt`) is None → ROIC fails with `missing_prior_capital`;
+  capex_to_ocf/fcf_to_net_profit are null for the same reason. There are no
+  alternative short-term/long-term/bond fields in staging (only
+  interest_bearing_debt). A diagnostic sample with financial_path loaded
+  (correcting an earlier narrow-subset false all-empty caused by omitting that
+  argument): 600519 and 000002 have usable operating_profit/total_profit/
+  income_tax/total_equity but debt=None and invested_capital_end/avg=None →
+  ROIC None (missing_prior_capital); 000001 (bank) additionally lacks
+  operating_profit/tax (separate structural missing). This is NOT a formula bug.
+  **Repair options (NOT implemented this round):** (1) preferred for PIT/trust:
+  map/collect official statement line items (short-term borrowings, long-term
+  borrowings, bonds payable, current portion, capex cash-flow items), compute
+  interest_bearing_debt/capex with official mapping, certify usable candidates;
+  (2) L-only descriptive: retain not_mapped derived fields only for the
+  latest-restated L panel with an explicit non-PIT warning (requires loader/code
+  changes, tests and review); (3) keep null + reason; do NOT proxy with total
+  liabilities/assets and do NOT fill zero debt/capex.
 - Evidence: `industry_panel_real_runs_evidence.json`,
   `industry-panel-real-run-report.md`, and the two run JSONs.
 
@@ -791,6 +806,8 @@ certification, ROIC repair/coverage, PIT historical industry panel and a usable
 industry screen/backtest entry remain open big-picture gaps (goal active).
 
 Independent flash review27 passed this industry-panel gap stage: P run FAIL with 0 rows/5146 unknown, L run PARTIAL with 19 rows/5146/backtest_eligible=false/pit_only=false/latest_restated_used=true; ROIC four metrics all 19/19 null and capex_to_ocf/fcf_to_net_profit also 19/19 null; universe/coverage/audit/hashes consistent; ROIC root cause remains undiagnosed/unfixed; no trusted PIT industry panel / no usable industry-ROIC screen or backtest; do not present the L descriptive statistics as certified industry conclusions or alpha. Primary 9/9/22 and extended 10/10 structural-post-selection unchanged.
+
+Independent flash review28 passed the ROIC root-cause diagnosis stage: all 2024 annual interest_bearing_debt (3,795 rows) and capex (5,290 rows) are not_mapped/unusable; staging excludes them; sample 600519/000002 have debt=None/invested capital=None → ROIC missing_prior_capital; no alternative debt fields; root cause diagnosed but NOT fixed; industry PIT/ROIC panel still unavailable; repair options and prohibitions recorded.
 
 Certified/long-term claims require: all history/status/terminal coverage gates,
 total-return benchmark, clean action/return evidence, frozen pre-registration
