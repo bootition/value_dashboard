@@ -568,7 +568,9 @@ def build_stock_metrics(
 # ── 公司行动统一政策（total_return 同源；组合/事件研究共用）────────────
 def is_ignorable_decline_rights_price(flags: Any, rights_policy: str) -> bool:
     """decline（不认购）不依赖配股价：仅 rights_price_missing 不改变收益，可忽略。"""
-    return rights_policy == "decline" and set(flags or ()) <= {"rights_price_missing"}
+    # Must be exactly the known ignorable flag; empty flags with partial=True
+    # (e.g. event applied on a suspended bar) must never be treated as ignorable.
+    return rights_policy == "decline" and set(flags or ()) == {"rights_price_missing"}
 
 
 def corporate_action_policy(
@@ -639,6 +641,7 @@ def interval_total_return(
     conflict_policy: str = "prefer_dividends",
     unresolved_policy: str = "stop",
     suspension_action_policy: str = "fail_closed",
+    bridge_suspended_day_events: bool = False,
 ) -> dict[str, Any]:
     """从 entry_date 开盘到 exit_date 收盘的区间总回报（含公司行动、退市结算）。
 
@@ -740,6 +743,7 @@ def interval_total_return(
     bridged_orig_dates: set[dt.date] = set()
     if bridge_enabled:
         bar_dates = {b.trade_date for b in bars}
+        bar_by_date = {b.trade_date: b for b in bars}
         original_event_dates = {ev.event_date for ev in events}
         # Contract: ONLY fully verified ("complete") cash/bonus/transfer events
         # (no rights issue) may be bridged.  Provisional/quarantined/unresolved
@@ -748,7 +752,14 @@ def interval_total_return(
         # real run were confirmed halt dates and had rights_ratio=None.)
         pending = [
             ev for ev in events
-            if ev.event_date not in bar_dates
+            if (
+                ev.event_date not in bar_dates
+                or (
+                    bridge_suspended_day_events
+                    and ev.event_date in bar_by_date
+                    and not bar_by_date[ev.event_date].tradable
+                )
+            )
             and str(ev.status or "").strip().lower() == "complete"
             and (ev.rights_ratio is None or float(ev.rights_ratio) == 0.0)
         ]
@@ -775,6 +786,11 @@ def interval_total_return(
                 "transfer_per_share": ev.transfer_per_share,
                 "share_event_class": ev.share_event_class,
                 "status": ev.status,
+                "bridged_from": (
+                    "suspended_bar"
+                    if ev.event_date in bar_by_date and not bar_by_date[ev.event_date].tradable
+                    else "missing_bar"
+                ),
                 "reason": "complete_event_ex_date_without_price_bar_bridged_to_next_tradable_bar",
             })
     ledger: list[dict[str, Any]] = []
@@ -811,6 +827,7 @@ def interval_total_return(
         "flags": list(total_res.flags),
         "rights_policy": rights_policy,
         "suspension_action_policy": suspension_action_policy,
+        "bridge_suspended_day_events": bool(bridge_suspended_day_events),
         "corporate_action_bridges": bridged_events,
         "formula_version": RETURN_FORMULA_VERSION,
     }

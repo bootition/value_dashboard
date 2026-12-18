@@ -475,6 +475,7 @@ def run_event_study(
     exit_policy: str = "fixed",
     exit_defer_max_days: int = 250,
     entry_suspension_defer_days: int = 0,
+    bridge_suspended_day_events: bool = False,
     min_A: int = 20,
     min_B: int = 50,
     max_u_ratio: float = 0.05,
@@ -498,6 +499,8 @@ def run_event_study(
         raise BacktestError("exit_defer_max_days must be within 0..500")
     if not (0 <= int(entry_suspension_defer_days) <= 500):
         raise BacktestError("entry_suspension_defer_days must be within 0..500")
+    if not isinstance(bridge_suspended_day_events, bool):
+        raise BacktestError("bridge_suspended_day_events must be boolean")
     norm = normalize_rule(rule)
     supp_manifest = data.annual_metric_supplement_manifest()
     supp_present = bool(supp_manifest.get("present"))
@@ -709,6 +712,7 @@ def run_event_study(
                         tr = interval_total_return(
                             data, code, entry_day, exit_day, rights_policy=rights_policy,
                             suspension_action_policy=suspension_action_policy,
+                            bridge_suspended_day_events=bridge_suspended_day_events,
                         )
                         if (
                             exit_policy == "next_tradable_on_suspension"
@@ -725,6 +729,7 @@ def run_event_study(
                                     data, code, entry_day, deferred,
                                     rights_policy=rights_policy,
                                     suspension_action_policy=suspension_action_policy,
+                                    bridge_suspended_day_events=bridge_suspended_day_events,
                                 )
                                 # Accept only a fully provable deferred return; else
                                 # keep the original fail-closed price_tail_missing.
@@ -736,6 +741,10 @@ def run_event_study(
                                     tr = tr2
                         rec["corporate_action_bridge_count"] = len(
                             tr.get("corporate_action_bridges") or []
+                        )
+                        rec["suspended_day_bridge_count"] = sum(
+                            1 for b in (tr.get("corporate_action_bridges") or [])
+                            if b.get("bridged_from") == "suspended_bar"
                         )
                         rec["entry_price"] = tr.get("entry_price")
                         rec["delisted_during_hold"] = bool(tr.get("delisted_during_hold"))
@@ -1058,6 +1067,12 @@ def run_event_study(
     )
     if corporate_action_bridge_total > 0:
         warnings.append("SUSPENSION_ACTION_BRIDGED_EVENTS")
+    suspended_day_bridged_total = sum(
+        int(e.get("suspended_day_bridge_count") or 0)
+        for c in cohorts for e in c.get("entries", [])
+    )
+    if suspended_day_bridged_total > 0:
+        warnings.append("SUSPENDED_DAY_COMPLETE_EVENTS_BRIDGED")
     exit_deferred_total = sum(
         1 for c in cohorts for e in c.get("entries", [])
         if int(e.get("exit_defer_days") or 0) > 0
@@ -1198,7 +1213,9 @@ def run_event_study(
             "delisted_settlements_settled_entries": delisted_settled_entries,
             **({"terminal_settlements": terminal_overlay} if terminal_overlay else {}),
             "suspension_action_policy": suspension_action_policy,
+            "bridge_suspended_day_events": bool(bridge_suspended_day_events),
             "corporate_action_bridge_total": corporate_action_bridge_total,
+            "suspended_day_bridged_total": suspended_day_bridged_total,
             "rights_policy": rights_policy,
             "good_outcome_frozen": True,
             "require_limit_data": bool(require_limit_data),

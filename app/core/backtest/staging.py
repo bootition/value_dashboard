@@ -865,6 +865,7 @@ def from_backtest_staging(
                 "cninfo": om.get("cninfo"),
                 "sina": om.get("sina"),
                 "holder_class_dividends": om.get("holder_class_dividends"),
+                "placeholder_dedup": om.get("placeholder_dedup"),
             }
         except (OSError, json.JSONDecodeError, AttributeError):
             pass
