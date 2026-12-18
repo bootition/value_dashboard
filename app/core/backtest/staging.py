@@ -833,10 +833,23 @@ def from_backtest_staging(
     if overlay_manifest.is_file():
         try:
             om = json.loads(overlay_manifest.read_text(encoding="utf-8"))
+            actual_actions = r / "actions.parquet"
+            if not actual_actions.is_file():
+                raise DataContractError(
+                    "actions overlay manifest present but actions.parquet is missing"
+                )
+            actual_actions_sha = hashlib.sha256(actual_actions.read_bytes()).hexdigest()
+            claimed_actions_sha = om.get("staging_actions_sha256")
+            if not claimed_actions_sha or claimed_actions_sha != actual_actions_sha:
+                raise DataContractError(
+                    "actions overlay hash mismatch: manifest says "
+                    f"{claimed_actions_sha!r}, actual actions.parquet is {actual_actions_sha}"
+                )
             source_manifest["actions_official_overlay"] = {
                 "file": overlay_manifest.name,
                 "manifest_sha256": hashlib.sha256(overlay_manifest.read_bytes()).hexdigest(),
-                "actions_sha256": om.get("staging_actions_sha256"),
+                "actions_sha256": actual_actions_sha,
+                "hash_verified": True,
                 "source": om.get("source"),
                 "rule": om.get("rule"),
                 "overrides": om.get("overrides"),
@@ -859,16 +872,73 @@ def from_backtest_staging(
         try:
             tm = json.loads(terminal_manifest.read_text(encoding="utf-8"))
             if tm.get("present"):
+                actual_terminals = r / "terminals.parquet"
+                if not actual_terminals.is_file():
+                    raise DataContractError(
+                        "terminal settlement manifest present but terminals.parquet is missing"
+                    )
+                actual_term_sha = hashlib.sha256(actual_terminals.read_bytes()).hexdigest()
+                actual_term = pd.read_parquet(actual_terminals)
+                if "settlement_status" not in actual_term.columns:
+                    raise DataContractError("terminals.parquet lacks settlement_status")
+                status = actual_term["settlement_status"].astype(str)
+                n_total = int(len(actual_term))
+                n_settled_actual = int((status == "settled").sum())
+                type_col = (
+                    actual_term["settlement_type"].astype(str)
+                    if "settlement_type" in actual_term.columns else pd.Series([""] * n_total)
+                )
+                n_swap_actual = int(((status == "settled") & (type_col == "swap_merger")).sum())
+                n_cash_actual = int(((status == "settled") & (type_col == "cash_offer")).sum())
+                n_left_actual = int((status != "settled").sum())
+                settled_codes_actual = sorted(
+                    actual_term.loc[status == "settled", "stock_code"].astype(str).tolist()
+                )
+                settled_codes_manifest = sorted(
+                    str(x.get("stock_code")) for x in (tm.get("settled") or [])
+                )
+                mismatches: list[str] = []
+                if actual_term_sha != tm.get("terminals_sha256"):
+                    mismatches.append(
+                        f"terminals sha manifest={tm.get('terminals_sha256')!r} actual={actual_term_sha}"
+                    )
+                if n_total != int(tm.get("n_total", -1)):
+                    mismatches.append(f"n_total manifest={tm.get('n_total')} actual={n_total}")
+                if n_settled_actual != int(tm.get("n_settled_override", -1)):
+                    mismatches.append(
+                        f"n_settled manifest={tm.get('n_settled_override')} actual={n_settled_actual}"
+                    )
+                if n_swap_actual != int(tm.get("n_swap", -1)):
+                    mismatches.append(f"n_swap manifest={tm.get('n_swap')} actual={n_swap_actual}")
+                if n_cash_actual != int(tm.get("n_cash_offer", -1)):
+                    mismatches.append(
+                        f"n_cash_offer manifest={tm.get('n_cash_offer')} actual={n_cash_actual}"
+                    )
+                if n_left_actual != int(tm.get("n_left_missing", -1)):
+                    mismatches.append(
+                        f"n_left_missing manifest={tm.get('n_left_missing')} actual={n_left_actual}"
+                    )
+                if settled_codes_manifest != settled_codes_actual:
+                    mismatches.append(
+                        f"settled codes manifest={settled_codes_manifest} actual={settled_codes_actual}"
+                    )
+                if mismatches:
+                    raise DataContractError(
+                        "terminal settlement manifest does not match actual terminals.parquet: "
+                        + "; ".join(mismatches)
+                    )
                 source_manifest["terminal_settlements"] = {
                     "file": terminal_manifest.name,
                     "manifest_sha256": hashlib.sha256(terminal_manifest.read_bytes()).hexdigest(),
-                    "terminals_sha256": tm.get("terminals_sha256"),
+                    "terminals_sha256": actual_term_sha,
+                    "hash_verified": True,
+                    "counts_verified": True,
                     "policy": tm.get("policy"),
-                    "n_total": tm.get("n_total"),
-                    "n_settled_override": tm.get("n_settled_override"),
-                    "n_swap": tm.get("n_swap"),
-                    "n_cash_offer": tm.get("n_cash_offer"),
-                    "n_left_missing": tm.get("n_left_missing"),
+                    "n_total": n_total,
+                    "n_settled_override": n_settled_actual,
+                    "n_swap": n_swap_actual,
+                    "n_cash_offer": n_cash_actual,
+                    "n_left_missing": n_left_actual,
                     "settled": tm.get("settled"),
                     "sources": tm.get("sources"),
                 }

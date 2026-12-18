@@ -120,15 +120,23 @@ def find_entry(
     *,
     max_defer_days: int = 0,
     require_limit_data: bool = True,
+    suspension_defer_days: int = 0,
 ) -> tuple[dt.date | None, int | None, str | None]:
-    """从 T 的下一交易日起找第一个可买的开盘日；返回 (entry_date, delay, block_reason)。"""
+    """从 T 的下一交易日起找第一个可买的开盘日；返回 (entry_date, delay, block_reason)。
+
+    ``max_defer_days`` 控制涨停/涨跌停数据缺失的延期；``suspension_defer_days``
+    (opt-in, default 0) 额外允许越过 T+1 的停牌/缺bar等待下一可买日。默认
+    (0) 保持历史语义：offset 0 缺bar仍会看 offset 1..max_defer_days，但
+    offset>0 缺bar即停。
+    """
     try:
         first = calendar.strictly_after(formation_date)
     except BacktestError:
         return None, None, "no_trading_day_after_formation"
     idx = calendar.index(first)
     last_reason: str | None = None
-    for offset in range(max(0, int(max_defer_days)) + 1):
+    max_scan = max(int(max_defer_days), int(suspension_defer_days))
+    for offset in range(max(0, max_scan) + 1):
         if idx + offset >= len(calendar.dates):
             break
         day = calendar.dates[idx + offset]
@@ -137,8 +145,17 @@ def find_entry(
         if reason is None:
             return day, offset, None
         last_reason = reason
-        if bar is None and offset > 0:
-            break
+        if reason in ("missing_bar", "suspended"):
+            if suspension_defer_days <= 0:
+                # legacy default: T+1 missing may still look at later bars
+                # (until a later missing bar); do not change old behaviour.
+                if bar is None and offset > 0:
+                    break
+            elif offset >= int(suspension_defer_days):
+                break
+        else:
+            if offset >= int(max_defer_days):
+                break
     return None, None, last_reason or "entry_not_found"
 
 
@@ -457,6 +474,7 @@ def run_event_study(
     suspension_action_policy: str = "fail_closed",
     exit_policy: str = "fixed",
     exit_defer_max_days: int = 250,
+    entry_suspension_defer_days: int = 0,
     min_A: int = 20,
     min_B: int = 50,
     max_u_ratio: float = 0.05,
@@ -478,6 +496,8 @@ def run_event_study(
         raise BacktestError(f"unknown exit_policy: {exit_policy!r}")
     if not (0 <= int(exit_defer_max_days) <= 500):
         raise BacktestError("exit_defer_max_days must be within 0..500")
+    if not (0 <= int(entry_suspension_defer_days) <= 500):
+        raise BacktestError("entry_suspension_defer_days must be within 0..500")
     norm = normalize_rule(rule)
     supp_manifest = data.annual_metric_supplement_manifest()
     supp_present = bool(supp_manifest.get("present"))
@@ -583,6 +603,18 @@ def run_event_study(
             return ts - dt.timedelta(days=1)
         return None
 
+    def within_role_bound(day: dt.date, exit_day: dt.date | None) -> bool:
+        if wf is None:
+            return True
+        if exit_day is None:
+            return False
+        bound = exit_role_bound(day)
+        if day >= wf["test_start"]:
+            return bound is not None and exit_day <= bound
+        if wf.get("train_end") is not None and day <= wf["train_end"]:
+            return exit_day < wf["test_start"]
+        return True
+
     cohorts: list[dict[str, Any]] = []
     for T in dates:
         cls = classify_universe(
@@ -625,7 +657,22 @@ def run_event_study(
                 entry_day, delay, block = find_entry(
                     data, code, T, calendar,
                     max_defer_days=entry_defer_days, require_limit_data=require_limit_data,
+                    suspension_defer_days=entry_suspension_defer_days,
                 )
+                if (
+                    entry_suspension_defer_days > 0
+                    and entry_day is not None
+                    and delay
+                    and not within_role_bound(T, calendar.shift(entry_day, holding_days - 1))
+                ):
+                    # Deferral would move exit across the frozen WF boundary
+                    # (would change role); fall back to strict no-deferral.
+                    _, _, base_block = find_entry(
+                        data, code, T, calendar,
+                        max_defer_days=0, require_limit_data=require_limit_data,
+                        suspension_defer_days=0,
+                    )
+                    entry_day, delay, block = None, None, base_block or "entry_not_tradable"
                 rec: dict[str, Any] = {
                     "stock_code": code,
                     "group": group_name,
@@ -1001,6 +1048,10 @@ def run_event_study(
         warnings.append("RULE_SELECTION_UNCOMMITTED_EVIDENCE")
     if entry_defer_days > 0:
         warnings.append(f"ENTRY_DEFERRED_UP_TO_{entry_defer_days}_DAYS")
+    if entry_suspension_defer_days > 0:
+        warnings.append(
+            f"ENTRY_SUSPENSION_DEFERRED_UP_TO_{entry_suspension_defer_days}_DAYS"
+        )
     corporate_action_bridge_total = sum(
         int(e.get("corporate_action_bridge_count") or 0)
         for c in cohorts for e in c.get("entries", [])
@@ -1113,7 +1164,14 @@ def run_event_study(
             **({"annual_metric_supplement": supp_manifest} if supp_present else {}),
             **({"actions_official_overlay": action_overlay} if action_overlay else {}),
             "asof_cutoff": "formation_date 15:00 close",
-            "entry_policy": f"next_tradable_open_within_{entry_defer_days + 1}_day(s)",
+            "entry_policy": (
+                f"next_tradable_open_within_{entry_defer_days + 1}_day(s); "
+                f"if T+1 suspended/missing -> next tradable open within "
+                f"{entry_suspension_defer_days} trading days, capped by WF role boundary"
+                if entry_suspension_defer_days > 0
+                else f"next_tradable_open_within_{entry_defer_days + 1}_day(s)"
+            ),
+            "entry_suspension_defer_days": int(entry_suspension_defer_days),
             "exit_policy": (
                 f"close_of_trading_day_{holding_days}_after_entry"
                 if exit_policy == "fixed"

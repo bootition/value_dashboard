@@ -5,7 +5,7 @@ from __future__ import annotations
 import datetime as dt
 
 from app.core.backtest import SecurityInfo, SyntheticBacktestData
-from app.core.backtest.event_study import find_deferred_exit
+from app.core.backtest.event_study import find_deferred_exit, find_entry
 from app.core.backtest.synthetic import business_days, make_bar
 
 
@@ -52,3 +52,27 @@ def test_deferred_exit_is_bounded_by_days_and_role_boundary():
     assert find_deferred_exit(
         data, "G1", gap, calendar, max_defer_days=5, max_exit_date=dt.date(2020, 2, 5),
     ) == (dt.date(2020, 2, 5), 2)
+
+
+def test_entry_suspension_deferral_waits_for_next_tradable_and_preserves_legacy_default():
+    data = _fixture()
+    cal = data.calendar()
+    formation = dt.date(2020, 1, 31)  # T+1 = 2/3 missing; 2/4 suspended; 2/5 tradable
+    # opt-in: scan missing/suspended days up to the suspension deferral budget
+    assert find_entry(
+        data, "G1", formation, cal, max_defer_days=0,
+        require_limit_data=False, suspension_defer_days=5,
+    ) == (dt.date(2020, 2, 5), 2, None)
+    # insufficient budget stops at the suspended bar
+    assert find_entry(
+        data, "G1", formation, cal, max_defer_days=0,
+        require_limit_data=False, suspension_defer_days=1,
+    ) == (None, None, "suspended")
+    # default (suspension_defer_days=0) keeps legacy behavior: max_defer 0 -> missing_bar
+    assert find_entry(
+        data, "G1", formation, cal, max_defer_days=0, require_limit_data=False,
+    ) == (None, None, "missing_bar")
+    # legacy max_defer_days=5 could already look past the T+1 missing bar to a later tradable bar
+    assert find_entry(
+        data, "G1", formation, cal, max_defer_days=5, require_limit_data=False,
+    ) == (dt.date(2020, 2, 5), 2, None)
