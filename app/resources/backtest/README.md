@@ -158,11 +158,13 @@ v2 (complete-only) and v3 (post rights_ratio restriction; independent rerun)
 have identical run_id/snapshot/result and identical payload (only generated_at
 differs), with 150 confirmed-halt bridge events; results below are v2/v3.
 
-### Opt-in Eastmoney public-disclosure second overlay (dividends + rights)
+### Opt-in Sina Finance public-disclosure second overlay (dividends + rights; source corrected by review15)
 
-The strict staging is further supplemented (opt-in) with Eastmoney
-`stock_history_dividend_detail` 分红/配股 public disclosure records (via
-AkShare; works for delisted codes where CNINFO is empty; 125 target codes,
+The strict staging is further supplemented (opt-in) with Sina Finance
+`vISSUE_ShareBonus` HTML public disclosure records via AkShare
+`stock_history_dividend_detail` 分红/配股 (initially mislabeled as Eastmoney;
+corrected by review15: AkShare's historical function name reads Sina Finance
+HTML, not Eastmoney RPT; works for delisted codes where CNINFO is empty; 125 target codes,
 2,170 dividend rows + 87 rights rows, 0 errors), applied ONLY to the 160 unique
 noncomplete action-event keys inside v3 unprovable-entry windows (600989
 holder-sensitive excluded). Rules: `进度=实施`, exact ex-date, announcement ≤
@@ -173,11 +175,18 @@ no-official skipped). Examples: 300630 2018-05-22 official 转增5/派1.6 ->
 cash .16, transfer .5, bonus 0 (staging had recorded transfer as bonus);
 600380 2018-10-16 rights 2.4@4.70, bonus 0; 002466 2017-12-26 rights
 1.5@11.06; 300121 2018-02-12 rights 3.0@6.96; 600837 cash .45 overriding
-.405. New staging `backtest-staging-supplemented-baostock-actions-eastmoney/`:
-actions sha `ab24b66c…`, merged manifest sha `48f2ca35…` (CNINFO 99 + Eastmoney
-140 = 239 overrides; sources/raw hashes in manifest). Eastmoney is a free
-public disclosure mirror, not the CNINFO official endpoint; see planning
-`eastmoney-disclosure/README.md`.
+.405. New staging `backtest-staging-supplemented-baostock-actions-sina/`:
+actions sha `c86b6ba6…`, merged manifest sha `da5ffd44…` (CNINFO 99 + Sina Finance
+140 = 239 overrides; flags `sina_public_disclosure_verified`; manifest carries
+provider_kind/endpoint/function/akshare version/raw hashes and a
+`source_correction` note; audit exposes `sources`, `cninfo`, `sina` groups).
+Sina Finance is a free public disclosure mirror, not the CNINFO official
+endpoint; see planning `sina-disclosure/README.md`. The source was initially
+mislabeled Eastmoney and corrected by independent review15 (AkShare's
+`stock_history_dividend_detail` reads Sina's `vISSUE_ShareBonus` HTML). Audit
+now carries `sources` with per-provider `provider_kind`, endpoint, function,
+akshare version, rows/codes/events/hashes and a source-correction record;
+report `bt-6a34b78e…` is the source-corrected run (economic results identical).
 
 ### Opt-in exit deferral on suspension
 
@@ -190,14 +199,16 @@ test_end), and adopts it ONLY if the extended interval is PROVABLE (else keeps
 the original fail-closed tail). Benchmark window follows the deferred exit;
 annualization uses actual holding days; entries record `exit_date_original` /
 `exit_defer_days`; audit records policy/total; warning
-`EXIT_DEFERRED_ON_SUSPENSION`. In the v4 run 339 entries were deferred (max 231
-trading days), roles remain 6 in-sample / 3 OOS with zero straddling; this is
-an explicit opt-in execution assumption (holding period can exceed 200 days),
-not default truth/execution proof.
+`EXIT_DEFERRED_ON_SUSPENSION`, plus `max_exit_defer_days_observed` and
+`max_effective_holding_days_observed`. In the v4 run 339 entries were deferred
+(max 231 trading days deferred; total holding span up to **431 trading days**
+= 200 + 231, e.g. 600733), roles remain 6 in-sample / 3 OOS with zero
+straddling; this is an explicit opt-in execution assumption (variable holding
+period, not the fixed-200d study), not default truth/execution proof.
 
-With supplement + CNINFO/Eastmoney overlay + complete-only bridge + entry
-defer 5 + exit deferral (`…_exec_bridge_exitdefer.json`, run `bt-e0f2a87c…`,
-snapshot `c8fc5f9a…`): **7/9 cohort CERTIFIED** — in-sample 2018, 2019, 2020,
+With supplement + CNINFO/Sina Finance overlay + complete-only bridge + entry
+defer 5 + exit deferral (`…_exec_bridge_exitdefer.json`; source-corrected run
+`bt-6a34b78e4de16059`, snapshot `57781174808b9…`): **7/9 cohort CERTIFIED** — in-sample 2018, 2019, 2020,
 2021; OOS 2022, 2023, 2024. 2016/2017 remain PARTIAL: A group passes (2016
 A_u 0.87% = 1 delist, 2017 A_u 0), but B_u 1.39% (31) and 1.54% (37) exceed
 the 1% gate; **delist_settlement_missing alone is 25 (2016) and 34 (2017),
