@@ -970,12 +970,23 @@ non-null counts among 27: SHORT_LOAN20 / LONG_LOAN15 / BOND_PAYABLE10 /
 NONCURRENT_LIAB_1YEAR23 / LEASE_LIAB24; banks/insurers differ and lack
 operating_profit/tax so ROIC stays null.
 - **Agreement**: Alpha `interest_bearing_debt` (excl. lease) equals EM
-  short+long+bond+due-1y **27/27**; Alpha `capex` equals EM CONSTRUCT_LONG_ASSET
-  **27/27**. DB balance_sheet 2024 components equal where present (short20 /
+  short+long+bond+due-1y **27/27**, but **3 of those 27 — 301012, 301353,
+  000651 — are staging `observation_kind=quarterly_report` at 2024-12-31, not
+  annual_report** (values 327,266,967.81 / 35,134,636.55 / 72,816,524,481.24
+  match EM annual line items); annual-report-only agreement is **24/27**; do
+  not describe all 27 as annual-report provenance. Alpha `capex` equals EM
+  CONSTRUCT_LONG_ASSET **27/27**. **2024 non-null counts include legitimate
+  zeros** (002706 LONG_LOAN=0.0, BOND_PAYABLE=0.0; non-null ≠ positive). DB balance_sheet 2024 components equal where present (short20 /
   long15 / bond9 / lease24; 0 neq) but DB is missing many values (short7 /
   long12 / bond18 / lease3) → EM fills gaps. DB `cash_flow_activity.capex`
   agrees 26/27; the one difference is 603288 海天味业 (EM/Alpha 1,576,229,554.19
   vs DB 1,575,700,218.89, ~0.03% — reconcile before certification).
+- **Timing counts**: balance annual UPDATE>NOTICE 371/535; **cashflow annual
+  326/506**; 2024/2025 annual each 27/27. The 603288 海天 capex difference was
+  not individually reconciled this round; EM latest-updated rows **cannot** be
+  used as PIT source (NOTICE would leak later restatements; conservative UPDATE
+  is 2026 and misses the 2025-05-06 cutoff) — candidate only, at most explicit
+  non-PIT descriptive.
 - **Candidate formula (NOT certified yet)**: `debt_incl_lease = SHORT_LOAN +
   LONG_LOAN + BOND_PAYABLE + NONCURRENT_LIAB_1YEAR + LEASE_LIAB` (non-null sum,
   require ≥1 component, never fill zero). Alpha debt excludes lease;
@@ -996,6 +1007,8 @@ operating_profit/tax so ROIC stays null.
   collection with retries/raw hashes, original-version extraction and mapping
   audit (lease double-count, 603288 capex, 600837-type missing), then independent
   certification. P trusted industry panel remains blocked; do not call PIT fixed.
+
+Independent flash review31 passed the EM report-period debt/capex pilot as a feasible candidate public source (not PIT-certified; no DB/code writes; no overclaim): 28/30 fetched with failures recorded, Alpha debt 27/27 (3 quarterly_report provenance disclosed; annual-only 24/27) and capex 27/27 agree, DB components no-neq/missing documented, NOTICE vs UPDATE latest-updated risk blocks any direct PIT use, lease double-count and 603288 capex need audit, 600837-type missing recorded; P industry panel/ROIC/trusted industry quant remain blocked; primary9/9/22 and extended10/10 structural-post-selection unchanged.
 
 Certified/long-term claims require: all history/status/terminal coverage gates,
 total-return benchmark, clean action/return evidence, frozen pre-registration
