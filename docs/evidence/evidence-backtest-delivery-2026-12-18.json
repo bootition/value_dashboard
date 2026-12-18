@@ -1,0 +1,4614 @@
+{
+  "generated_at": "2026-12-18T23:17:37.730472+08:00",
+  "generator": ".planning/2026-12-18-backtest-delivery/tools/build_delivery_evidence.py",
+  "scope": "2026-12-18 backtest delivery: staging -> formal DuckDB backtest schema -> --source db reruns (guard) -> 5y longhold -> industry history screening; research approximate, not certified PIT and not alpha.",
+  "facts": {
+    "backtest_db_import": {
+      "db_path": "D:\\Mr.Q\\掌控经济\\value-dashboard\\data\\valuedashboard.duckdb",
+      "schema": "backtest",
+      "schema_version": "backtest-schema-v1",
+      "imported_at": "2026-12-18T13:45:09.887091+00:00",
+      "source_staging": "D:\\Mr.Q\\掌控经济\\value-dashboard\\.agents\\worktrees\\audit-backtest-data-readiness\\.planning\\2026-12-17-backtest-completion\\backtest-staging-supplemented-baostock-actions-sina6-terminals",
+      "row_counts": {
+        "actions": 65158,
+        "annual_metric_supplement": 1524,
+        "benchmark": 18651,
+        "benchmark_price": 22677,
+        "benchmark_proxy": 3647,
+        "financial": 4936061,
+        "industry": 302936,
+        "prices": 17701062,
+        "securities": 6289,
+        "shares": 245483,
+        "terminals": 706
+      },
+      "total_rows": 23304194,
+      "source_table_sha256": {
+        "actions": "97d2da72deb847621ac6a6618ac7eba751e9a395037feede86db17e43a038b94",
+        "annual_metric_supplement": "b65b629e860ebd2cff727706a7879366878f7fccc3d34f51ca223377211efe1f",
+        "benchmark": "d068e86af1cedab31c4f93333b4aea3e6eaa8d6d167e88d903835e7c99d55427",
+        "benchmark_price": "05c0c761efd2b2c820e8608295bc97f375f34ce5d99a7e29123f1217efb105a6",
+        "benchmark_proxy": "e8161f233552059bfc73731e319fa705deada74492be11ade3477460f4c04a2e",
+        "financial": "2b91df5cdb01a5308bf1b465c8f0b887184765e4006341a913dea83e53334531",
+        "industry": "966169759a6d554c1c412388a69f0a59c18482733daeeac2ae876da0aa27f6bf",
+        "prices": "b15c20c528cf923fcf6467834941f518f5cdf401ddfd7b97bf43c25efa24bc9f",
+        "securities": "b75860f0a9a2c74d7a7edb4469b6b6a2573033b86363b021b7857468da777ed3",
+        "shares": "a4fda1dc59ef340228232b4438b84bba4a66230b6bc13db347d875b2aa2e4028",
+        "terminals": "a1fe17b9b27077dc092d78776f5f6e372018817c9b61097f82b9221d9dd2d13f"
+      },
+      "backup": {
+        "path": "D:\\Mr.Q\\掌控经济\\value-dashboard\\data\\backup_accept\\valuedashboard.PRE-BACKTEST-20261218.duckdb",
+        "size_bytes": 30917275648,
+        "sha256": "69411e0a577aa369c46dacd69901ed91f87851bee36997cb4e28f0dcb764f3af",
+        "hash_match": true,
+        "copy_seconds": 79.32
+      },
+      "old_main_objects": {
+        "before_sha256": "e83b41fd21e5df2917ba60e3ec0ccb6925286da40c9eb7075326c381d9262ecf",
+        "after_sha256": "e83b41fd21e5df2917ba60e3ec0ccb6925286da40c9eb7075326c381d9262ecf",
+        "equal": true
+      },
+      "verify_status": "PASS",
+      "content_crosscheck_all_match": true,
+      "db_size_before": 30917275648,
+      "db_size_after": 31592820736,
+      "db_growth_bytes": 675545088,
+      "import_seconds": 94.15,
+      "import_timings": {
+        "existing_state_seconds": 0.57,
+        "old_tables_fingerprint_before_seconds": 0.44,
+        "write_transaction_seconds": 19.82,
+        "ctas_seconds": {
+          "prices": 3.708,
+          "securities": 0.018,
+          "actions": 0.037,
+          "terminals": 0.005,
+          "financial": 11.065,
+          "industry": 0.898,
+          "shares": 0.078,
+          "benchmark": 0.017,
+          "benchmark_price": 0.008,
+          "benchmark_proxy": 0.005,
+          "annual_metric_supplement": 0.005
+        },
+        "checkpoint_seconds": 1.586,
+        "post_verify_seconds": 1.11,
+        "total_seconds": 94.15
+      },
+      "evidence_files": {
+        "summary": ".planning/2026-12-18-backtest-delivery/db-import/evidence-summary.json",
+        "verify": ".planning/2026-12-18-backtest-delivery/db-import/verify-result.json",
+        "backup": ".planning/2026-12-18-backtest-delivery/db-import/backup-info.json",
+        "notes": ".planning/2026-12-18-backtest-delivery/db-import/NOTES.md"
+      },
+      "verify_check_count": 16
+    },
+    "primary_final_guard": {
+      "file": ".planning/2026-12-18-backtest-delivery/runs/primary-guard-db.json",
+      "sha256": "e84e0ebb2b45217d3b5dc9e16a7297d95fe734867eb9bd27245211e7c0921943",
+      "run_id": "bt-a6d230f50db6e4e8",
+      "generated_at": "2026-12-18T22:32:27.338025+08:00",
+      "verdict": "CERTIFIED",
+      "reason_codes": [],
+      "overall_verdict": "CERTIFIED",
+      "overall_reason_codes": [],
+      "snapshot_hash": "f5b99d5b692f6348c6db40cd926ae9b738344e8f7c1cb157214676fcb571050c",
+      "result_hash": "a6d230f50db6e4e8ea5cc310b94cfa5b322a282fb366b2b35fa3d47016dd6328",
+      "definition_name": "exploratory_quality_compounder_stock_walkforward_2022_2024_exec_bridge_exitdefer_entrysusp_dedup_suspbridge_exitdefer500_settlethroughdelisting",
+      "holding_days": 200,
+      "benchmark_id": "000300",
+      "walk_forward": true,
+      "selection_verified": true,
+      "aggregate": {
+        "n_cohorts": 9,
+        "verdict_counts": {
+          "CERTIFIED": 9
+        },
+        "lift_median": 1.2811189331448605,
+        "ab_density_ratio_median": 1.306827207328368,
+        "density_A_median": 0.41739130434782606,
+        "density_B_median": 0.35049253257070223,
+        "median_return_A_median": -0.05309783802763457,
+        "median_return_B_median": 0.01939955799049553,
+        "windows_A_density_better": 6,
+        "windows_A_density_comparable": 9,
+        "windows_A_median_better": 5,
+        "windows_A_median_comparable": 9,
+        "cohort_overlap_warning": "cohorts may overlap when holding_days spans multiple formation dates; do not treat as iid",
+        "verdicts": [
+          "CERTIFIED",
+          "CERTIFIED",
+          "CERTIFIED",
+          "CERTIFIED",
+          "CERTIFIED",
+          "CERTIFIED",
+          "CERTIFIED",
+          "CERTIFIED",
+          "CERTIFIED"
+        ],
+        "scope": "all_cohorts_exploratory_including_in_sample_and_straddling"
+      },
+      "in_sample_summary": {
+        "available": true,
+        "n_cohorts": 6,
+        "aggregate": {
+          "n_cohorts": 6,
+          "verdict_counts": {
+            "CERTIFIED": 6
+          },
+          "lift_median": 1.4004954008465762,
+          "ab_density_ratio_median": 1.4380206913697533,
+          "density_A_median": 0.3820289855072464,
+          "density_B_median": 0.29484333588242073,
+          "median_return_A_median": -0.002516378134868269,
+          "median_return_B_median": -0.005214239191481174,
+          "windows_A_density_better": 5,
+          "windows_A_density_comparable": 6,
+          "windows_A_median_better": 4,
+          "windows_A_median_comparable": 6,
+          "cohort_overlap_warning": "cohorts may overlap when holding_days spans multiple formation dates; do not treat as iid",
+          "verdicts": [
+            "CERTIFIED",
+            "CERTIFIED",
+            "CERTIFIED",
+            "CERTIFIED",
+            "CERTIFIED",
+            "CERTIFIED"
+          ]
+        }
+      },
+      "oos_summary": {
+        "available": true,
+        "has_oos_cohorts": true,
+        "claimable": true,
+        "n_cohorts": 3,
+        "aggregate": {
+          "n_cohorts": 3,
+          "verdict_counts": {
+            "CERTIFIED": 3
+          },
+          "lift_median": 0.8326791171754183,
+          "ab_density_ratio_median": 0.8211041793909781,
+          "density_A_median": 0.4197952218430034,
+          "density_B_median": 0.5036561045867494,
+          "median_return_A_median": -0.05309783802763457,
+          "median_return_B_median": 0.09925187032418803,
+          "windows_A_density_better": 1,
+          "windows_A_density_comparable": 3,
+          "windows_A_median_better": 1,
+          "windows_A_median_comparable": 3,
+          "cohort_overlap_warning": "cohorts may overlap when holding_days spans multiple formation dates; do not treat as iid",
+          "verdicts": [
+            "CERTIFIED",
+            "CERTIFIED",
+            "CERTIFIED"
+          ]
+        },
+        "in_sample_n_cohorts": 6,
+        "straddling_n_cohorts": 0,
+        "unassigned_n_cohorts": 0
+      },
+      "warnings": [
+        "ENTRY_DEFERRED_UP_TO_5_DAYS",
+        "ENTRY_SUSPENSION_DEFERRED_UP_TO_90_DAYS",
+        "SUSPENSION_ACTION_BRIDGED_EVENTS",
+        "SUSPENDED_DAY_COMPLETE_EVENTS_BRIDGED",
+        "EXIT_DEFERRED_ON_SUSPENSION",
+        "DELIST_SETTLEMENT_UNRESOLVED_ENTRIES",
+        "SOME_RETURNS_UNPROVABLE",
+        "ANNUAL_METRIC_SUPPLEMENT_DERIVED_BAOSTOCK",
+        "OFFICIAL_CNINFO_DIVIDEND_ACTION_OVERLAY",
+        "TERMINAL_SETTLEMENT_OVERLAY",
+        "SUSPENDED_THROUGH_DELISTING_TERMINAL_SETTLEMENT"
+      ],
+      "cohorts": [
+        {
+          "formation_date": "2016-05-03",
+          "cutoff": "2016-05-03T15:00:00",
+          "sample_role": "in_sample",
+          "verdict": "CERTIFIED",
+          "reason_codes": [],
+          "counts": {
+            "universe_listed_asof": 2844,
+            "eligible": 2344,
+            "A": 115,
+            "B": 2227,
+            "U": 2,
+            "E": 500
+          },
+          "epoch": {
+            "A": {
+              "n": 115,
+              "return_valid_n": 115,
+              "return_unprovable_n": 0,
+              "good_evaluable_n": 115,
+              "good_true_n": 48,
+              "delisted_n": 0,
+              "delisted_settled_n": 0
+            },
+            "B": {
+              "n": 2227,
+              "return_valid_n": 2224,
+              "return_unprovable_n": 3,
+              "good_evaluable_n": 2224,
+              "good_true_n": 851,
+              "delisted_n": 3,
+              "delisted_settled_n": 2
+            }
+          },
+          "metrics": {
+            "density_A": 0.417391,
+            "density_B": 0.382644,
+            "base_density_A_plus_B": 0.384352,
+            "lift_A_vs_base": 1.08596,
+            "ab_density_ratio": 1.090809,
+            "median_return_A": 0.051598,
+            "median_return_B": 0.054084,
+            "mean_return_A": 0.071705,
+            "mean_return_B": 0.073297,
+            "positive_ratio_A": 0.608696,
+            "positive_ratio_B": 0.611061,
+            "halved_ratio_A": 0.0,
+            "halved_ratio_B": 0.000899,
+            "delisted_ratio_A": 0.0,
+            "delisted_ratio_B": 0.001347,
+            "return_valid_coverage_A": 1.0,
+            "return_valid_coverage_B": 0.998653,
+            "u_ratio": 0.000853,
+            "return_unprovable_ratio_AB": 0.001281
+          },
+          "u_ratio": 0.000853,
+          "unprovable_ratio_A": 0.0,
+          "unprovable_ratio_B": 0.001347,
+          "unprovable_ratio_max_group": 0.001347,
+          "sample_ok": true
+        },
+        {
+          "formation_date": "2017-05-02",
+          "cutoff": "2017-05-02T15:00:00",
+          "sample_role": "in_sample",
+          "verdict": "CERTIFIED",
+          "reason_codes": [],
+          "counts": {
+            "universe_listed_asof": 3206,
+            "eligible": 2543,
+            "A": 138,
+            "B": 2403,
+            "U": 2,
+            "E": 663
+          },
+          "epoch": {
+            "A": {
+              "n": 138,
+              "return_valid_n": 138,
+              "return_unprovable_n": 0,
+              "good_evaluable_n": 138,
+              "good_true_n": 36,
+              "delisted_n": 0,
+              "delisted_settled_n": 0
+            },
+            "B": {
+              "n": 2403,
+              "return_valid_n": 2403,
+              "return_unprovable_n": 0,
+              "good_evaluable_n": 2403,
+              "good_true_n": 213,
+              "delisted_n": 0,
+              "delisted_settled_n": 0
+            }
+          },
+          "metrics": {
+            "density_A": 0.26087,
+            "density_B": 0.088639,
+            "base_density_A_plus_B": 0.097993,
+            "lift_A_vs_base": 2.662127,
+            "ab_density_ratio": 2.94305,
+            "median_return_A": -0.056631,
+            "median_return_B": -0.21585,
+            "mean_return_A": 0.001197,
+            "mean_return_B": -0.155447,
+            "positive_ratio_A": 0.449275,
+            "positive_ratio_B": 0.19767,
+            "halved_ratio_A": 0.036232,
+            "halved_ratio_B": 0.028714,
+            "delisted_ratio_A": 0.0,
+            "delisted_ratio_B": 0.0,
+            "return_valid_coverage_A": 1.0,
+            "return_valid_coverage_B": 1.0,
+            "u_ratio": 0.000786,
+            "return_unprovable_ratio_AB": 0.0
+          },
+          "u_ratio": 0.000786,
+          "unprovable_ratio_A": 0.0,
+          "unprovable_ratio_B": 0.0,
+          "unprovable_ratio_max_group": 0.0,
+          "sample_ok": true
+        },
+        {
+          "formation_date": "2018-05-02",
+          "cutoff": "2018-05-02T15:00:00",
+          "sample_role": "in_sample",
+          "verdict": "CERTIFIED",
+          "reason_codes": [],
+          "counts": {
+            "universe_listed_asof": 3513,
+            "eligible": 2901,
+            "A": 166,
+            "B": 2731,
+            "U": 4,
+            "E": 612
+          },
+          "epoch": {
+            "A": {
+              "n": 166,
+              "return_valid_n": 166,
+              "return_unprovable_n": 0,
+              "good_evaluable_n": 166,
+              "good_true_n": 52,
+              "delisted_n": 0,
+              "delisted_settled_n": 0
+            },
+            "B": {
+              "n": 2731,
+              "return_valid_n": 2730,
+              "return_unprovable_n": 1,
+              "good_evaluable_n": 2730,
+              "good_true_n": 653,
+              "delisted_n": 2,
+              "delisted_settled_n": 1
+            }
+          },
+          "metrics": {
+            "density_A": 0.313253,
+            "density_B": 0.239194,
+            "base_density_A_plus_B": 0.243439,
+            "lift_A_vs_base": 1.286781,
+            "ab_density_ratio": 1.309618,
+            "median_return_A": -0.087352,
+            "median_return_B": -0.121404,
+            "mean_return_A": -0.070726,
+            "mean_return_B": -0.103196,
+            "positive_ratio_A": 0.319277,
+            "positive_ratio_B": 0.243223,
+            "halved_ratio_A": 0.012048,
+            "halved_ratio_B": 0.023443,
+            "delisted_ratio_A": 0.0,
+            "delisted_ratio_B": 0.000732,
+            "return_valid_coverage_A": 1.0,
+            "return_valid_coverage_B": 0.999634,
+            "u_ratio": 0.001379,
+            "return_unprovable_ratio_AB": 0.000345
+          },
+          "u_ratio": 0.001379,
+          "unprovable_ratio_A": 0.0,
+          "unprovable_ratio_B": 0.000366,
+          "unprovable_ratio_max_group": 0.000366,
+          "sample_ok": true
+        },
+        {
+          "formation_date": "2019-05-06",
+          "cutoff": "2019-05-06T15:00:00",
+          "sample_role": "in_sample",
+          "verdict": "CERTIFIED",
+          "reason_codes": [],
+          "counts": {
+            "universe_listed_asof": 3610,
+            "eligible": 3353,
+            "A": 204,
+            "B": 3147,
+            "U": 2,
+            "E": 257
+          },
+          "epoch": {
+            "A": {
+              "n": 204,
+              "return_valid_n": 204,
+              "return_unprovable_n": 0,
+              "good_evaluable_n": 204,
+              "good_true_n": 112,
+              "delisted_n": 0,
+              "delisted_settled_n": 0
+            },
+            "B": {
+              "n": 3147,
+              "return_valid_n": 3147,
+              "return_unprovable_n": 0,
+              "good_evaluable_n": 3147,
+              "good_true_n": 1103,
+              "delisted_n": 1,
+              "delisted_settled_n": 1
+            }
+          },
+          "metrics": {
+            "density_A": 0.54902,
+            "density_B": 0.350493,
+            "base_density_A_plus_B": 0.362578,
+            "lift_A_vs_base": 1.51421,
+            "ab_density_ratio": 1.566423,
+            "median_return_A": 0.14593,
+            "median_return_B": -0.029828,
+            "mean_return_A": 0.232187,
+            "mean_return_B": 0.093925,
+            "positive_ratio_A": 0.642157,
+            "positive_ratio_B": 0.457261,
+            "halved_ratio_A": 0.004902,
+            "halved_ratio_B": 0.006355,
+            "delisted_ratio_A": 0.0,
+            "delisted_ratio_B": 0.000318,
+            "return_valid_coverage_A": 1.0,
+            "return_valid_coverage_B": 1.0,
+            "u_ratio": 0.000596,
+            "return_unprovable_ratio_AB": 0.0
+          },
+          "u_ratio": 0.000596,
+          "unprovable_ratio_A": 0.0,
+          "unprovable_ratio_B": 0.0,
+          "unprovable_ratio_max_group": 0.0,
+          "sample_ok": true
+        },
+        {
+          "formation_date": "2020-05-06",
+          "cutoff": "2020-05-06T15:00:00",
+          "sample_role": "in_sample",
+          "verdict": "CERTIFIED",
+          "reason_codes": [],
+          "counts": {
+            "universe_listed_asof": 3834,
+            "eligible": 3379,
+            "A": 225,
+            "B": 3098,
+            "U": 56,
+            "E": 455
+          },
+          "epoch": {
+            "A": {
+              "n": 225,
+              "return_valid_n": 225,
+              "return_unprovable_n": 0,
+              "good_evaluable_n": 225,
+              "good_true_n": 78,
+              "delisted_n": 0,
+              "delisted_settled_n": 0
+            },
+            "B": {
+              "n": 3098,
+              "return_valid_n": 3096,
+              "return_unprovable_n": 2,
+              "good_evaluable_n": 3096,
+              "good_true_n": 596,
+              "delisted_n": 3,
+              "delisted_settled_n": 1
+            }
+          },
+          "metrics": {
+            "density_A": 0.346667,
+            "density_B": 0.192506,
+            "base_density_A_plus_B": 0.202951,
+            "lift_A_vs_base": 1.708131,
+            "ab_density_ratio": 1.800805,
+            "median_return_A": 0.143608,
+            "median_return_B": 0.0194,
+            "mean_return_A": 0.298186,
+            "mean_return_B": 0.149348,
+            "positive_ratio_A": 0.64,
+            "positive_ratio_B": 0.530039,
+            "halved_ratio_A": 0.004444,
+            "halved_ratio_B": 0.008075,
+            "delisted_ratio_A": 0.0,
+            "delisted_ratio_B": 0.000968,
+            "return_valid_coverage_A": 1.0,
+            "return_valid_coverage_B": 0.999354,
+            "u_ratio": 0.016573,
+            "return_unprovable_ratio_AB": 0.000602
+          },
+          "u_ratio": 0.016573,
+          "unprovable_ratio_A": 0.0,
+          "unprovable_ratio_B": 0.000646,
+          "unprovable_ratio_max_group": 0.000646,
+          "sample_ok": true
+        },
+        {
+          "formation_date": "2021-05-06",
+          "cutoff": "2021-05-06T15:00:00",
+          "sample_role": "in_sample",
+          "verdict": "CERTIFIED",
+          "reason_codes": [],
+          "counts": {
+            "universe_listed_asof": 4290,
+            "eligible": 3565,
+            "A": 268,
+            "B": 3293,
+            "U": 4,
+            "E": 725
+          },
+          "epoch": {
+            "A": {
+              "n": 268,
+              "return_valid_n": 268,
+              "return_unprovable_n": 0,
+              "good_evaluable_n": 268,
+              "good_true_n": 126,
+              "delisted_n": 0,
+              "delisted_settled_n": 0
+            },
+            "B": {
+              "n": 3293,
+              "return_valid_n": 3291,
+              "return_unprovable_n": 2,
+              "good_evaluable_n": 3291,
+              "good_true_n": 2687,
+              "delisted_n": 3,
+              "delisted_settled_n": 2
+            }
+          },
+          "metrics": {
+            "density_A": 0.470149,
+            "density_B": 0.816469,
+            "base_density_A_plus_B": 0.790391,
+            "lift_A_vs_base": 0.594832,
+            "ab_density_ratio": 0.575832,
+            "median_return_A": -0.092512,
+            "median_return_B": 0.137471,
+            "mean_return_A": -0.009483,
+            "mean_return_B": 0.230037,
+            "positive_ratio_A": 0.373134,
+            "positive_ratio_B": 0.707688,
+            "halved_ratio_A": 0.022388,
+            "halved_ratio_B": 0.004558,
+            "delisted_ratio_A": 0.0,
+            "delisted_ratio_B": 0.000911,
+            "return_valid_coverage_A": 1.0,
+            "return_valid_coverage_B": 0.999393,
+            "u_ratio": 0.001122,
+            "return_unprovable_ratio_AB": 0.000562
+          },
+          "u_ratio": 0.001122,
+          "unprovable_ratio_A": 0.0,
+          "unprovable_ratio_B": 0.000607,
+          "unprovable_ratio_max_group": 0.000607,
+          "sample_ok": true
+        },
+        {
+          "formation_date": "2022-05-05",
+          "cutoff": "2022-05-05T15:00:00",
+          "sample_role": "oos",
+          "verdict": "CERTIFIED",
+          "reason_codes": [],
+          "counts": {
+            "universe_listed_asof": 4714,
+            "eligible": 4049,
+            "A": 314,
+            "B": 3732,
+            "U": 3,
+            "E": 665
+          },
+          "epoch": {
+            "A": {
+              "n": 314,
+              "return_valid_n": 314,
+              "return_unprovable_n": 0,
+              "good_evaluable_n": 314,
+              "good_true_n": 202,
+              "delisted_n": 0,
+              "delisted_settled_n": 0
+            },
+            "B": {
+              "n": 3732,
+              "return_valid_n": 3727,
+              "return_unprovable_n": 5,
+              "good_evaluable_n": 3727,
+              "good_true_n": 2920,
+              "delisted_n": 6,
+              "delisted_settled_n": 1
+            }
+          },
+          "metrics": {
+            "density_A": 0.643312,
+            "density_B": 0.783472,
+            "base_density_A_plus_B": 0.772581,
+            "lift_A_vs_base": 0.832679,
+            "ab_density_ratio": 0.821104,
+            "median_return_A": 0.157957,
+            "median_return_B": 0.224908,
+            "mean_return_A": 0.205561,
+            "mean_return_B": 0.298483,
+            "positive_ratio_A": 0.732484,
+            "positive_ratio_B": 0.861819,
+            "halved_ratio_A": 0.0,
+            "halved_ratio_B": 0.000805,
+            "delisted_ratio_A": 0.0,
+            "delisted_ratio_B": 0.001608,
+            "return_valid_coverage_A": 1.0,
+            "return_valid_coverage_B": 0.99866,
+            "u_ratio": 0.000741,
+            "return_unprovable_ratio_AB": 0.001236
+          },
+          "u_ratio": 0.000741,
+          "unprovable_ratio_A": 0.0,
+          "unprovable_ratio_B": 0.00134,
+          "unprovable_ratio_max_group": 0.00134,
+          "sample_ok": true
+        },
+        {
+          "formation_date": "2023-05-04",
+          "cutoff": "2023-05-04T15:00:00",
+          "sample_role": "oos",
+          "verdict": "CERTIFIED",
+          "reason_codes": [],
+          "counts": {
+            "universe_listed_asof": 4973,
+            "eligible": 4482,
+            "A": 293,
+            "B": 4189,
+            "U": 0,
+            "E": 491
+          },
+          "epoch": {
+            "A": {
+              "n": 293,
+              "return_valid_n": 293,
+              "return_unprovable_n": 0,
+              "good_evaluable_n": 293,
+              "good_true_n": 123,
+              "delisted_n": 0,
+              "delisted_settled_n": 0
+            },
+            "B": {
+              "n": 4189,
+              "return_valid_n": 4187,
+              "return_unprovable_n": 2,
+              "good_evaluable_n": 4187,
+              "good_true_n": 1345,
+              "delisted_n": 2,
+              "delisted_settled_n": 1
+            }
+          },
+          "metrics": {
+            "density_A": 0.419795,
+            "density_B": 0.321232,
+            "base_density_A_plus_B": 0.327679,
+            "lift_A_vs_base": 1.281119,
+            "ab_density_ratio": 1.306827,
+            "median_return_A": -0.14647,
+            "median_return_B": -0.186078,
+            "mean_return_A": -0.108834,
+            "mean_return_B": -0.146616,
+            "positive_ratio_A": 0.266212,
+            "positive_ratio_B": 0.174588,
+            "halved_ratio_A": 0.013652,
+            "halved_ratio_B": 0.018629,
+            "delisted_ratio_A": 0.0,
+            "delisted_ratio_B": 0.000477,
+            "return_valid_coverage_A": 1.0,
+            "return_valid_coverage_B": 0.999523,
+            "u_ratio": 0.0,
+            "return_unprovable_ratio_AB": 0.000446
+          },
+          "u_ratio": 0.0,
+          "unprovable_ratio_A": 0.0,
+          "unprovable_ratio_B": 0.000477,
+          "unprovable_ratio_max_group": 0.000477,
+          "sample_ok": true
+        },
+        {
+          "formation_date": "2024-05-06",
+          "cutoff": "2024-05-06T15:00:00",
+          "sample_role": "oos",
+          "verdict": "CERTIFIED",
+          "reason_codes": [],
+          "counts": {
+            "universe_listed_asof": 5113,
+            "eligible": 4744,
+            "A": 224,
+            "B": 4519,
+            "U": 1,
+            "E": 369
+          },
+          "epoch": {
+            "A": {
+              "n": 224,
+              "return_valid_n": 223,
+              "return_unprovable_n": 1,
+              "good_evaluable_n": 223,
+              "good_true_n": 53,
+              "delisted_n": 0,
+              "delisted_settled_n": 0
+            },
+            "B": {
+              "n": 4519,
+              "return_valid_n": 4513,
+              "return_unprovable_n": 6,
+              "good_evaluable_n": 4513,
+              "good_true_n": 2273,
+              "delisted_n": 6,
+              "delisted_settled_n": 1
+            }
+          },
+          "metrics": {
+            "density_A": 0.237668,
+            "density_B": 0.503656,
+            "base_density_A_plus_B": 0.491132,
+            "lift_A_vs_base": 0.483919,
+            "ab_density_ratio": 0.471886,
+            "median_return_A": -0.053098,
+            "median_return_B": 0.099252,
+            "mean_return_A": 0.029873,
+            "mean_return_B": 0.191862,
+            "positive_ratio_A": 0.394619,
+            "positive_ratio_B": 0.67782,
+            "halved_ratio_A": 0.0,
+            "halved_ratio_B": 0.001329,
+            "delisted_ratio_A": 0.0,
+            "delisted_ratio_B": 0.001328,
+            "return_valid_coverage_A": 0.995536,
+            "return_valid_coverage_B": 0.998672,
+            "u_ratio": 0.000211,
+            "return_unprovable_ratio_AB": 0.001476
+          },
+          "u_ratio": 0.000211,
+          "unprovable_ratio_A": 0.004464,
+          "unprovable_ratio_B": 0.001328,
+          "unprovable_ratio_max_group": 0.004464,
+          "sample_ok": true
+        }
+      ],
+      "audit": {
+        "annual_metric_value_policy": "asof_revision_then_original_annual_then_later_comparative; +baostock_original_derived_fill_missing_target_year_only",
+        "annual_metric_value_source_totals": {
+          "original_annual": 267114,
+          "revision": 3615,
+          "later_comparative": 28349,
+          "baostock_original_derived": 4447
+        },
+        "lookahead_guard": true,
+        "pit_only": true,
+        "latest_restated_used": false,
+        "entry_policy": "next_tradable_open_within_6_day(s); if T+1 suspended/missing -> next tradable open within 90 trading days, capped by WF role boundary",
+        "exit_policy": "close_of_trading_day_200_after_entry; if price_tail_missing -> next_tradable_bar within 500 trading days and role boundary; accept only if PROVABLE",
+        "exit_defer_max_days": 500,
+        "exit_deferred_total": 405,
+        "max_effective_holding_days_observed": 621,
+        "delisted_entries": 26,
+        "delist_settlement_unresolved_entries": 16,
+        "delisted_settlements_settled_entries": 10,
+        "fixed_exit_delisted_entries": 24,
+        "suspended_through_delisting_settled_entries": 2,
+        "corporate_action_bridge_total": 209,
+        "suspended_day_bridged_total": 1,
+        "require_limit_data": true,
+        "good_outcome_frozen": true,
+        "rule_selection_verified": true,
+        "oos_claimable": true
+      }
+    },
+    "extended_final_guard": {
+      "file": ".planning/2026-12-18-backtest-delivery/runs/extended-guard-db.json",
+      "sha256": "3a33c30ecdde3d1172be28873f681562e507517e1298cd66dc62e857617fc286",
+      "run_id": "bt-76a83db3c2c8f1e0",
+      "generated_at": "2026-12-18T22:51:56.828267+08:00",
+      "verdict": "CERTIFIED",
+      "reason_codes": [],
+      "overall_verdict": "CERTIFIED",
+      "overall_reason_codes": [],
+      "snapshot_hash": "21e65fa5b4334c909f7c1a3a2df7a9642e53823adc13ffa2afdef3fafe011fd9",
+      "result_hash": "76a83db3c2c8f1e0345f2743232d9ddbc9d1c2c9f8d370ff7388ccadff199d2e",
+      "definition_name": "exploratory_quality_compounder_stock_extendedholdout2025_exec_bridge_exitdefer_entrysusp_dedup_suspbridge_exitdefer500_settlethroughdelisting",
+      "holding_days": 200,
+      "benchmark_id": "000300",
+      "walk_forward": true,
+      "selection_verified": true,
+      "aggregate": {
+        "n_cohorts": 10,
+        "verdict_counts": {
+          "CERTIFIED": 10
+        },
+        "lift_median": 1.183539589414235,
+        "ab_density_ratio_median": 1.1988179872538227,
+        "density_A_median": 0.3907765770294044,
+        "density_B_median": 0.3665682087313943,
+        "median_return_A_median": -0.0007498123826459313,
+        "median_return_B_median": 0.03674195370584743,
+        "windows_A_density_better": 6,
+        "windows_A_density_comparable": 10,
+        "windows_A_median_better": 5,
+        "windows_A_median_comparable": 10,
+        "cohort_overlap_warning": "cohorts may overlap when holding_days spans multiple formation dates; do not treat as iid",
+        "verdicts": [
+          "CERTIFIED",
+          "CERTIFIED",
+          "CERTIFIED",
+          "CERTIFIED",
+          "CERTIFIED",
+          "CERTIFIED",
+          "CERTIFIED",
+          "CERTIFIED",
+          "CERTIFIED",
+          "CERTIFIED"
+        ],
+        "scope": "all_cohorts_exploratory_including_in_sample_and_straddling"
+      },
+      "in_sample_summary": {
+        "available": true,
+        "n_cohorts": 6,
+        "aggregate": {
+          "n_cohorts": 6,
+          "verdict_counts": {
+            "CERTIFIED": 6
+          },
+          "lift_median": 1.4004954008465762,
+          "ab_density_ratio_median": 1.4380206913697533,
+          "density_A_median": 0.3820289855072464,
+          "density_B_median": 0.29484333588242073,
+          "median_return_A_median": -0.002516378134868269,
+          "median_return_B_median": -0.005214239191481174,
+          "windows_A_density_better": 5,
+          "windows_A_density_comparable": 6,
+          "windows_A_median_better": 4,
+          "windows_A_median_comparable": 6,
+          "cohort_overlap_warning": "cohorts may overlap when holding_days spans multiple formation dates; do not treat as iid",
+          "verdicts": [
+            "CERTIFIED",
+            "CERTIFIED",
+            "CERTIFIED",
+            "CERTIFIED",
+            "CERTIFIED",
+            "CERTIFIED"
+          ]
+        }
+      },
+      "oos_summary": {
+        "available": true,
+        "has_oos_cohorts": true,
+        "claimable": true,
+        "n_cohorts": 4,
+        "aggregate": {
+          "n_cohorts": 4,
+          "verdict_counts": {
+            "CERTIFIED": 4
+          },
+          "lift_median": 0.814719634231754,
+          "ab_density_ratio_median": 0.8059180150408403,
+          "density_A_median": 0.39197853577699304,
+          "density_B_median": 0.48209691612685257,
+          "median_return_A_median": 0.038895607577868696,
+          "median_return_B_median": 0.1517674736718594,
+          "windows_A_density_better": 1,
+          "windows_A_density_comparable": 4,
+          "windows_A_median_better": 1,
+          "windows_A_median_comparable": 4,
+          "cohort_overlap_warning": "cohorts may overlap when holding_days spans multiple formation dates; do not treat as iid",
+          "verdicts": [
+            "CERTIFIED",
+            "CERTIFIED",
+            "CERTIFIED",
+            "CERTIFIED"
+          ]
+        },
+        "in_sample_n_cohorts": 6,
+        "straddling_n_cohorts": 0,
+        "unassigned_n_cohorts": 0
+      },
+      "warnings": [
+        "ENTRY_DEFERRED_UP_TO_5_DAYS",
+        "ENTRY_SUSPENSION_DEFERRED_UP_TO_90_DAYS",
+        "SUSPENSION_ACTION_BRIDGED_EVENTS",
+        "SUSPENDED_DAY_COMPLETE_EVENTS_BRIDGED",
+        "EXIT_DEFERRED_ON_SUSPENSION",
+        "DELIST_SETTLEMENT_UNRESOLVED_ENTRIES",
+        "SOME_RETURNS_UNPROVABLE",
+        "ANNUAL_METRIC_SUPPLEMENT_DERIVED_BAOSTOCK",
+        "OFFICIAL_CNINFO_DIVIDEND_ACTION_OVERLAY",
+        "TERMINAL_SETTLEMENT_OVERLAY",
+        "SUSPENDED_THROUGH_DELISTING_TERMINAL_SETTLEMENT"
+      ],
+      "cohorts": [
+        {
+          "formation_date": "2016-05-03",
+          "cutoff": "2016-05-03T15:00:00",
+          "sample_role": "in_sample",
+          "verdict": "CERTIFIED",
+          "reason_codes": [],
+          "counts": {
+            "universe_listed_asof": 2844,
+            "eligible": 2344,
+            "A": 115,
+            "B": 2227,
+            "U": 2,
+            "E": 500
+          },
+          "epoch": {
+            "A": {
+              "n": 115,
+              "return_valid_n": 115,
+              "return_unprovable_n": 0,
+              "good_evaluable_n": 115,
+              "good_true_n": 48,
+              "delisted_n": 0,
+              "delisted_settled_n": 0
+            },
+            "B": {
+              "n": 2227,
+              "return_valid_n": 2224,
+              "return_unprovable_n": 3,
+              "good_evaluable_n": 2224,
+              "good_true_n": 851,
+              "delisted_n": 3,
+              "delisted_settled_n": 2
+            }
+          },
+          "metrics": {
+            "density_A": 0.417391,
+            "density_B": 0.382644,
+            "base_density_A_plus_B": 0.384352,
+            "lift_A_vs_base": 1.08596,
+            "ab_density_ratio": 1.090809,
+            "median_return_A": 0.051598,
+            "median_return_B": 0.054084,
+            "mean_return_A": 0.071705,
+            "mean_return_B": 0.073297,
+            "positive_ratio_A": 0.608696,
+            "positive_ratio_B": 0.611061,
+            "halved_ratio_A": 0.0,
+            "halved_ratio_B": 0.000899,
+            "delisted_ratio_A": 0.0,
+            "delisted_ratio_B": 0.001347,
+            "return_valid_coverage_A": 1.0,
+            "return_valid_coverage_B": 0.998653,
+            "u_ratio": 0.000853,
+            "return_unprovable_ratio_AB": 0.001281
+          },
+          "u_ratio": 0.000853,
+          "unprovable_ratio_A": 0.0,
+          "unprovable_ratio_B": 0.001347,
+          "unprovable_ratio_max_group": 0.001347,
+          "sample_ok": true
+        },
+        {
+          "formation_date": "2017-05-02",
+          "cutoff": "2017-05-02T15:00:00",
+          "sample_role": "in_sample",
+          "verdict": "CERTIFIED",
+          "reason_codes": [],
+          "counts": {
+            "universe_listed_asof": 3206,
+            "eligible": 2543,
+            "A": 138,
+            "B": 2403,
+            "U": 2,
+            "E": 663
+          },
+          "epoch": {
+            "A": {
+              "n": 138,
+              "return_valid_n": 138,
+              "return_unprovable_n": 0,
+              "good_evaluable_n": 138,
+              "good_true_n": 36,
+              "delisted_n": 0,
+              "delisted_settled_n": 0
+            },
+            "B": {
+              "n": 2403,
+              "return_valid_n": 2403,
+              "return_unprovable_n": 0,
+              "good_evaluable_n": 2403,
+              "good_true_n": 213,
+              "delisted_n": 0,
+              "delisted_settled_n": 0
+            }
+          },
+          "metrics": {
+            "density_A": 0.26087,
+            "density_B": 0.088639,
+            "base_density_A_plus_B": 0.097993,
+            "lift_A_vs_base": 2.662127,
+            "ab_density_ratio": 2.94305,
+            "median_return_A": -0.056631,
+            "median_return_B": -0.21585,
+            "mean_return_A": 0.001197,
+            "mean_return_B": -0.155447,
+            "positive_ratio_A": 0.449275,
+            "positive_ratio_B": 0.19767,
+            "halved_ratio_A": 0.036232,
+            "halved_ratio_B": 0.028714,
+            "delisted_ratio_A": 0.0,
+            "delisted_ratio_B": 0.0,
+            "return_valid_coverage_A": 1.0,
+            "return_valid_coverage_B": 1.0,
+            "u_ratio": 0.000786,
+            "return_unprovable_ratio_AB": 0.0
+          },
+          "u_ratio": 0.000786,
+          "unprovable_ratio_A": 0.0,
+          "unprovable_ratio_B": 0.0,
+          "unprovable_ratio_max_group": 0.0,
+          "sample_ok": true
+        },
+        {
+          "formation_date": "2018-05-02",
+          "cutoff": "2018-05-02T15:00:00",
+          "sample_role": "in_sample",
+          "verdict": "CERTIFIED",
+          "reason_codes": [],
+          "counts": {
+            "universe_listed_asof": 3513,
+            "eligible": 2901,
+            "A": 166,
+            "B": 2731,
+            "U": 4,
+            "E": 612
+          },
+          "epoch": {
+            "A": {
+              "n": 166,
+              "return_valid_n": 166,
+              "return_unprovable_n": 0,
+              "good_evaluable_n": 166,
+              "good_true_n": 52,
+              "delisted_n": 0,
+              "delisted_settled_n": 0
+            },
+            "B": {
+              "n": 2731,
+              "return_valid_n": 2730,
+              "return_unprovable_n": 1,
+              "good_evaluable_n": 2730,
+              "good_true_n": 653,
+              "delisted_n": 2,
+              "delisted_settled_n": 1
+            }
+          },
+          "metrics": {
+            "density_A": 0.313253,
+            "density_B": 0.239194,
+            "base_density_A_plus_B": 0.243439,
+            "lift_A_vs_base": 1.286781,
+            "ab_density_ratio": 1.309618,
+            "median_return_A": -0.087352,
+            "median_return_B": -0.121404,
+            "mean_return_A": -0.070726,
+            "mean_return_B": -0.103196,
+            "positive_ratio_A": 0.319277,
+            "positive_ratio_B": 0.243223,
+            "halved_ratio_A": 0.012048,
+            "halved_ratio_B": 0.023443,
+            "delisted_ratio_A": 0.0,
+            "delisted_ratio_B": 0.000732,
+            "return_valid_coverage_A": 1.0,
+            "return_valid_coverage_B": 0.999634,
+            "u_ratio": 0.001379,
+            "return_unprovable_ratio_AB": 0.000345
+          },
+          "u_ratio": 0.001379,
+          "unprovable_ratio_A": 0.0,
+          "unprovable_ratio_B": 0.000366,
+          "unprovable_ratio_max_group": 0.000366,
+          "sample_ok": true
+        },
+        {
+          "formation_date": "2019-05-06",
+          "cutoff": "2019-05-06T15:00:00",
+          "sample_role": "in_sample",
+          "verdict": "CERTIFIED",
+          "reason_codes": [],
+          "counts": {
+            "universe_listed_asof": 3610,
+            "eligible": 3353,
+            "A": 204,
+            "B": 3147,
+            "U": 2,
+            "E": 257
+          },
+          "epoch": {
+            "A": {
+              "n": 204,
+              "return_valid_n": 204,
+              "return_unprovable_n": 0,
+              "good_evaluable_n": 204,
+              "good_true_n": 112,
+              "delisted_n": 0,
+              "delisted_settled_n": 0
+            },
+            "B": {
+              "n": 3147,
+              "return_valid_n": 3147,
+              "return_unprovable_n": 0,
+              "good_evaluable_n": 3147,
+              "good_true_n": 1103,
+              "delisted_n": 1,
+              "delisted_settled_n": 1
+            }
+          },
+          "metrics": {
+            "density_A": 0.54902,
+            "density_B": 0.350493,
+            "base_density_A_plus_B": 0.362578,
+            "lift_A_vs_base": 1.51421,
+            "ab_density_ratio": 1.566423,
+            "median_return_A": 0.14593,
+            "median_return_B": -0.029828,
+            "mean_return_A": 0.232187,
+            "mean_return_B": 0.093925,
+            "positive_ratio_A": 0.642157,
+            "positive_ratio_B": 0.457261,
+            "halved_ratio_A": 0.004902,
+            "halved_ratio_B": 0.006355,
+            "delisted_ratio_A": 0.0,
+            "delisted_ratio_B": 0.000318,
+            "return_valid_coverage_A": 1.0,
+            "return_valid_coverage_B": 1.0,
+            "u_ratio": 0.000596,
+            "return_unprovable_ratio_AB": 0.0
+          },
+          "u_ratio": 0.000596,
+          "unprovable_ratio_A": 0.0,
+          "unprovable_ratio_B": 0.0,
+          "unprovable_ratio_max_group": 0.0,
+          "sample_ok": true
+        },
+        {
+          "formation_date": "2020-05-06",
+          "cutoff": "2020-05-06T15:00:00",
+          "sample_role": "in_sample",
+          "verdict": "CERTIFIED",
+          "reason_codes": [],
+          "counts": {
+            "universe_listed_asof": 3834,
+            "eligible": 3379,
+            "A": 225,
+            "B": 3098,
+            "U": 56,
+            "E": 455
+          },
+          "epoch": {
+            "A": {
+              "n": 225,
+              "return_valid_n": 225,
+              "return_unprovable_n": 0,
+              "good_evaluable_n": 225,
+              "good_true_n": 78,
+              "delisted_n": 0,
+              "delisted_settled_n": 0
+            },
+            "B": {
+              "n": 3098,
+              "return_valid_n": 3096,
+              "return_unprovable_n": 2,
+              "good_evaluable_n": 3096,
+              "good_true_n": 596,
+              "delisted_n": 3,
+              "delisted_settled_n": 1
+            }
+          },
+          "metrics": {
+            "density_A": 0.346667,
+            "density_B": 0.192506,
+            "base_density_A_plus_B": 0.202951,
+            "lift_A_vs_base": 1.708131,
+            "ab_density_ratio": 1.800805,
+            "median_return_A": 0.143608,
+            "median_return_B": 0.0194,
+            "mean_return_A": 0.298186,
+            "mean_return_B": 0.149348,
+            "positive_ratio_A": 0.64,
+            "positive_ratio_B": 0.530039,
+            "halved_ratio_A": 0.004444,
+            "halved_ratio_B": 0.008075,
+            "delisted_ratio_A": 0.0,
+            "delisted_ratio_B": 0.000968,
+            "return_valid_coverage_A": 1.0,
+            "return_valid_coverage_B": 0.999354,
+            "u_ratio": 0.016573,
+            "return_unprovable_ratio_AB": 0.000602
+          },
+          "u_ratio": 0.016573,
+          "unprovable_ratio_A": 0.0,
+          "unprovable_ratio_B": 0.000646,
+          "unprovable_ratio_max_group": 0.000646,
+          "sample_ok": true
+        },
+        {
+          "formation_date": "2021-05-06",
+          "cutoff": "2021-05-06T15:00:00",
+          "sample_role": "in_sample",
+          "verdict": "CERTIFIED",
+          "reason_codes": [],
+          "counts": {
+            "universe_listed_asof": 4290,
+            "eligible": 3565,
+            "A": 268,
+            "B": 3293,
+            "U": 4,
+            "E": 725
+          },
+          "epoch": {
+            "A": {
+              "n": 268,
+              "return_valid_n": 268,
+              "return_unprovable_n": 0,
+              "good_evaluable_n": 268,
+              "good_true_n": 126,
+              "delisted_n": 0,
+              "delisted_settled_n": 0
+            },
+            "B": {
+              "n": 3293,
+              "return_valid_n": 3291,
+              "return_unprovable_n": 2,
+              "good_evaluable_n": 3291,
+              "good_true_n": 2687,
+              "delisted_n": 3,
+              "delisted_settled_n": 2
+            }
+          },
+          "metrics": {
+            "density_A": 0.470149,
+            "density_B": 0.816469,
+            "base_density_A_plus_B": 0.790391,
+            "lift_A_vs_base": 0.594832,
+            "ab_density_ratio": 0.575832,
+            "median_return_A": -0.092512,
+            "median_return_B": 0.137471,
+            "mean_return_A": -0.009483,
+            "mean_return_B": 0.230037,
+            "positive_ratio_A": 0.373134,
+            "positive_ratio_B": 0.707688,
+            "halved_ratio_A": 0.022388,
+            "halved_ratio_B": 0.004558,
+            "delisted_ratio_A": 0.0,
+            "delisted_ratio_B": 0.000911,
+            "return_valid_coverage_A": 1.0,
+            "return_valid_coverage_B": 0.999393,
+            "u_ratio": 0.001122,
+            "return_unprovable_ratio_AB": 0.000562
+          },
+          "u_ratio": 0.001122,
+          "unprovable_ratio_A": 0.0,
+          "unprovable_ratio_B": 0.000607,
+          "unprovable_ratio_max_group": 0.000607,
+          "sample_ok": true
+        },
+        {
+          "formation_date": "2022-05-05",
+          "cutoff": "2022-05-05T15:00:00",
+          "sample_role": "oos",
+          "verdict": "CERTIFIED",
+          "reason_codes": [],
+          "counts": {
+            "universe_listed_asof": 4714,
+            "eligible": 4049,
+            "A": 314,
+            "B": 3732,
+            "U": 3,
+            "E": 665
+          },
+          "epoch": {
+            "A": {
+              "n": 314,
+              "return_valid_n": 314,
+              "return_unprovable_n": 0,
+              "good_evaluable_n": 314,
+              "good_true_n": 202,
+              "delisted_n": 0,
+              "delisted_settled_n": 0
+            },
+            "B": {
+              "n": 3732,
+              "return_valid_n": 3727,
+              "return_unprovable_n": 5,
+              "good_evaluable_n": 3727,
+              "good_true_n": 2920,
+              "delisted_n": 6,
+              "delisted_settled_n": 1
+            }
+          },
+          "metrics": {
+            "density_A": 0.643312,
+            "density_B": 0.783472,
+            "base_density_A_plus_B": 0.772581,
+            "lift_A_vs_base": 0.832679,
+            "ab_density_ratio": 0.821104,
+            "median_return_A": 0.157957,
+            "median_return_B": 0.224908,
+            "mean_return_A": 0.205561,
+            "mean_return_B": 0.298483,
+            "positive_ratio_A": 0.732484,
+            "positive_ratio_B": 0.861819,
+            "halved_ratio_A": 0.0,
+            "halved_ratio_B": 0.000805,
+            "delisted_ratio_A": 0.0,
+            "delisted_ratio_B": 0.001608,
+            "return_valid_coverage_A": 1.0,
+            "return_valid_coverage_B": 0.99866,
+            "u_ratio": 0.000741,
+            "return_unprovable_ratio_AB": 0.001236
+          },
+          "u_ratio": 0.000741,
+          "unprovable_ratio_A": 0.0,
+          "unprovable_ratio_B": 0.00134,
+          "unprovable_ratio_max_group": 0.00134,
+          "sample_ok": true
+        },
+        {
+          "formation_date": "2023-05-04",
+          "cutoff": "2023-05-04T15:00:00",
+          "sample_role": "oos",
+          "verdict": "CERTIFIED",
+          "reason_codes": [],
+          "counts": {
+            "universe_listed_asof": 4973,
+            "eligible": 4482,
+            "A": 293,
+            "B": 4189,
+            "U": 0,
+            "E": 491
+          },
+          "epoch": {
+            "A": {
+              "n": 293,
+              "return_valid_n": 293,
+              "return_unprovable_n": 0,
+              "good_evaluable_n": 293,
+              "good_true_n": 123,
+              "delisted_n": 0,
+              "delisted_settled_n": 0
+            },
+            "B": {
+              "n": 4189,
+              "return_valid_n": 4187,
+              "return_unprovable_n": 2,
+              "good_evaluable_n": 4187,
+              "good_true_n": 1345,
+              "delisted_n": 2,
+              "delisted_settled_n": 1
+            }
+          },
+          "metrics": {
+            "density_A": 0.419795,
+            "density_B": 0.321232,
+            "base_density_A_plus_B": 0.327679,
+            "lift_A_vs_base": 1.281119,
+            "ab_density_ratio": 1.306827,
+            "median_return_A": -0.14647,
+            "median_return_B": -0.186078,
+            "mean_return_A": -0.108834,
+            "mean_return_B": -0.146616,
+            "positive_ratio_A": 0.266212,
+            "positive_ratio_B": 0.174588,
+            "halved_ratio_A": 0.013652,
+            "halved_ratio_B": 0.018629,
+            "delisted_ratio_A": 0.0,
+            "delisted_ratio_B": 0.000477,
+            "return_valid_coverage_A": 1.0,
+            "return_valid_coverage_B": 0.999523,
+            "u_ratio": 0.0,
+            "return_unprovable_ratio_AB": 0.000446
+          },
+          "u_ratio": 0.0,
+          "unprovable_ratio_A": 0.0,
+          "unprovable_ratio_B": 0.000477,
+          "unprovable_ratio_max_group": 0.000477,
+          "sample_ok": true
+        },
+        {
+          "formation_date": "2024-05-06",
+          "cutoff": "2024-05-06T15:00:00",
+          "sample_role": "oos",
+          "verdict": "CERTIFIED",
+          "reason_codes": [],
+          "counts": {
+            "universe_listed_asof": 5113,
+            "eligible": 4744,
+            "A": 224,
+            "B": 4519,
+            "U": 1,
+            "E": 369
+          },
+          "epoch": {
+            "A": {
+              "n": 224,
+              "return_valid_n": 223,
+              "return_unprovable_n": 1,
+              "good_evaluable_n": 223,
+              "good_true_n": 53,
+              "delisted_n": 0,
+              "delisted_settled_n": 0
+            },
+            "B": {
+              "n": 4519,
+              "return_valid_n": 4513,
+              "return_unprovable_n": 6,
+              "good_evaluable_n": 4513,
+              "good_true_n": 2273,
+              "delisted_n": 6,
+              "delisted_settled_n": 1
+            }
+          },
+          "metrics": {
+            "density_A": 0.237668,
+            "density_B": 0.503656,
+            "base_density_A_plus_B": 0.491132,
+            "lift_A_vs_base": 0.483919,
+            "ab_density_ratio": 0.471886,
+            "median_return_A": -0.053098,
+            "median_return_B": 0.099252,
+            "mean_return_A": 0.029873,
+            "mean_return_B": 0.191862,
+            "positive_ratio_A": 0.394619,
+            "positive_ratio_B": 0.67782,
+            "halved_ratio_A": 0.0,
+            "halved_ratio_B": 0.001329,
+            "delisted_ratio_A": 0.0,
+            "delisted_ratio_B": 0.001328,
+            "return_valid_coverage_A": 0.995536,
+            "return_valid_coverage_B": 0.998672,
+            "u_ratio": 0.000211,
+            "return_unprovable_ratio_AB": 0.001476
+          },
+          "u_ratio": 0.000211,
+          "unprovable_ratio_A": 0.004464,
+          "unprovable_ratio_B": 0.001328,
+          "unprovable_ratio_max_group": 0.004464,
+          "sample_ok": true
+        },
+        {
+          "formation_date": "2025-05-06",
+          "cutoff": "2025-05-06T15:00:00",
+          "sample_role": "oos",
+          "verdict": "CERTIFIED",
+          "reason_codes": [],
+          "counts": {
+            "universe_listed_asof": 5146,
+            "eligible": 4846,
+            "A": 174,
+            "B": 4614,
+            "U": 58,
+            "E": 300
+          },
+          "epoch": {
+            "A": {
+              "n": 174,
+              "return_valid_n": 173,
+              "return_unprovable_n": 1,
+              "good_evaluable_n": 173,
+              "good_true_n": 63,
+              "delisted_n": 0,
+              "delisted_settled_n": 0
+            },
+            "B": {
+              "n": 4614,
+              "return_valid_n": 4612,
+              "return_unprovable_n": 2,
+              "good_evaluable_n": 4612,
+              "good_true_n": 2124,
+              "delisted_n": 1,
+              "delisted_settled_n": 0
+            }
+          },
+          "metrics": {
+            "density_A": 0.364162,
+            "density_B": 0.460538,
+            "base_density_A_plus_B": 0.457053,
+            "lift_A_vs_base": 0.79676,
+            "ab_density_ratio": 0.790732,
+            "median_return_A": 0.130889,
+            "median_return_B": 0.204283,
+            "mean_return_A": 0.321693,
+            "mean_return_B": 0.382111,
+            "positive_ratio_A": 0.66474,
+            "positive_ratio_B": 0.799003,
+            "halved_ratio_A": 0.0,
+            "halved_ratio_B": 0.000217,
+            "delisted_ratio_A": 0.0,
+            "delisted_ratio_B": 0.000217,
+            "return_valid_coverage_A": 0.994253,
+            "return_valid_coverage_B": 0.999567,
+            "u_ratio": 0.011969,
+            "return_unprovable_ratio_AB": 0.000627
+          },
+          "u_ratio": 0.011969,
+          "unprovable_ratio_A": 0.005747,
+          "unprovable_ratio_B": 0.000433,
+          "unprovable_ratio_max_group": 0.005747,
+          "sample_ok": true
+        }
+      ],
+      "audit": {
+        "annual_metric_value_policy": "asof_revision_then_original_annual_then_later_comparative; +baostock_original_derived_fill_missing_target_year_only",
+        "annual_metric_value_source_totals": {
+          "original_annual": 310028,
+          "revision": 3615,
+          "later_comparative": 33193,
+          "baostock_original_derived": 4447
+        },
+        "lookahead_guard": true,
+        "pit_only": true,
+        "latest_restated_used": false,
+        "entry_policy": "next_tradable_open_within_6_day(s); if T+1 suspended/missing -> next tradable open within 90 trading days, capped by WF role boundary",
+        "exit_policy": "close_of_trading_day_200_after_entry; if price_tail_missing -> next_tradable_bar within 500 trading days and role boundary; accept only if PROVABLE",
+        "exit_defer_max_days": 500,
+        "exit_deferred_total": 413,
+        "max_effective_holding_days_observed": 621,
+        "delisted_entries": 27,
+        "delist_settlement_unresolved_entries": 17,
+        "delisted_settlements_settled_entries": 10,
+        "fixed_exit_delisted_entries": 25,
+        "suspended_through_delisting_settled_entries": 2,
+        "corporate_action_bridge_total": 212,
+        "suspended_day_bridged_total": 1,
+        "require_limit_data": true,
+        "good_outcome_frozen": true,
+        "rule_selection_verified": true,
+        "oos_claimable": true
+      }
+    },
+    "primary_baseline_pre_later_revision_patch": {
+      "file": ".planning/2026-12-18-backtest-delivery/runs/primary-guard-baseline-staging.json",
+      "sha256": "6de58005d954981b60a0bf43c838fc7fa844501810476864d29aa98b333b5625",
+      "run_id": "bt-4439d724e2418fd9",
+      "generated_at": "2026-12-18T21:56:39.425458+08:00",
+      "verdict": "CERTIFIED",
+      "reason_codes": [],
+      "overall_verdict": "CERTIFIED",
+      "overall_reason_codes": [],
+      "snapshot_hash": "44fc3da9f72374991caf086bb65f4f9f22e155d4d4d04cc084ef372e216b9684",
+      "result_hash": "4439d724e2418fd9450858e0afb518213a2073f64eb1d24f02cc41bb2022683f",
+      "definition_name": "exploratory_quality_compounder_stock_walkforward_2022_2024_exec_bridge_exitdefer_entrysusp_dedup_suspbridge_exitdefer500_settlethroughdelisting",
+      "holding_days": 200,
+      "benchmark_id": "000300",
+      "walk_forward": true,
+      "selection_verified": true,
+      "aggregate": {
+        "n_cohorts": 9,
+        "verdict_counts": {
+          "CERTIFIED": 9
+        },
+        "lift_median": 1.2799592304752199,
+        "ab_density_ratio_median": 1.302253074249663,
+        "density_A_median": 0.41379310344827586,
+        "density_B_median": 0.35038119440914867,
+        "median_return_A_median": -0.05309783802763457,
+        "median_return_B_median": 0.01939955799049553,
+        "windows_A_density_better": 6,
+        "windows_A_density_comparable": 9,
+        "windows_A_median_better": 5,
+        "windows_A_median_comparable": 9,
+        "cohort_overlap_warning": "cohorts may overlap when holding_days spans multiple formation dates; do not treat as iid",
+        "verdicts": [
+          "CERTIFIED",
+          "CERTIFIED",
+          "CERTIFIED",
+          "CERTIFIED",
+          "CERTIFIED",
+          "CERTIFIED",
+          "CERTIFIED",
+          "CERTIFIED",
+          "CERTIFIED"
+        ],
+        "scope": "all_cohorts_exploratory_including_in_sample_and_straddling"
+      },
+      "in_sample_summary": {
+        "available": true,
+        "n_cohorts": 6,
+        "aggregate": {
+          "n_cohorts": 6,
+          "verdict_counts": {
+            "CERTIFIED": 6
+          },
+          "lift_median": 1.3999463193454404,
+          "ab_density_ratio_median": 1.4377262761956584,
+          "density_A_median": 0.38022988505747124,
+          "density_B_median": 0.2947438743924176,
+          "median_return_A_median": -0.005627397485167274,
+          "median_return_B_median": -0.005203502145731592,
+          "windows_A_density_better": 5,
+          "windows_A_density_comparable": 6,
+          "windows_A_median_better": 4,
+          "windows_A_median_comparable": 6,
+          "cohort_overlap_warning": "cohorts may overlap when holding_days spans multiple formation dates; do not treat as iid",
+          "verdicts": [
+            "CERTIFIED",
+            "CERTIFIED",
+            "CERTIFIED",
+            "CERTIFIED",
+            "CERTIFIED",
+            "CERTIFIED"
+          ]
+        }
+      },
+      "oos_summary": {
+        "available": true,
+        "has_oos_cohorts": true,
+        "claimable": true,
+        "n_cohorts": 3,
+        "aggregate": {
+          "n_cohorts": 3,
+          "verdict_counts": {
+            "CERTIFIED": 3
+          },
+          "lift_median": 0.8340233319106559,
+          "ab_density_ratio_median": 0.8224884932861654,
+          "density_A_median": 0.4197952218430034,
+          "density_B_median": 0.5036561045867494,
+          "median_return_A_median": -0.05309783802763457,
+          "median_return_B_median": 0.09925187032418803,
+          "windows_A_density_better": 1,
+          "windows_A_density_comparable": 3,
+          "windows_A_median_better": 1,
+          "windows_A_median_comparable": 3,
+          "cohort_overlap_warning": "cohorts may overlap when holding_days spans multiple formation dates; do not treat as iid",
+          "verdicts": [
+            "CERTIFIED",
+            "CERTIFIED",
+            "CERTIFIED"
+          ]
+        },
+        "in_sample_n_cohorts": 6,
+        "straddling_n_cohorts": 0,
+        "unassigned_n_cohorts": 0
+      },
+      "warnings": [
+        "ENTRY_DEFERRED_UP_TO_5_DAYS",
+        "ENTRY_SUSPENSION_DEFERRED_UP_TO_90_DAYS",
+        "SUSPENSION_ACTION_BRIDGED_EVENTS",
+        "SUSPENDED_DAY_COMPLETE_EVENTS_BRIDGED",
+        "EXIT_DEFERRED_ON_SUSPENSION",
+        "DELIST_SETTLEMENT_UNRESOLVED_ENTRIES",
+        "SOME_RETURNS_UNPROVABLE",
+        "ANNUAL_METRIC_SUPPLEMENT_DERIVED_BAOSTOCK",
+        "OFFICIAL_CNINFO_DIVIDEND_ACTION_OVERLAY",
+        "TERMINAL_SETTLEMENT_OVERLAY",
+        "SUSPENDED_THROUGH_DELISTING_TERMINAL_SETTLEMENT"
+      ],
+      "cohorts": [
+        {
+          "formation_date": "2016-05-03",
+          "cutoff": "2016-05-03T15:00:00",
+          "sample_role": "in_sample",
+          "verdict": "CERTIFIED",
+          "reason_codes": [],
+          "counts": {
+            "universe_listed_asof": 2844,
+            "eligible": 2344,
+            "A": 116,
+            "B": 2228,
+            "U": 0,
+            "E": 500
+          },
+          "epoch": {
+            "A": {
+              "n": 116,
+              "return_valid_n": 116,
+              "return_unprovable_n": 0,
+              "good_evaluable_n": 116,
+              "good_true_n": 48,
+              "delisted_n": 0,
+              "delisted_settled_n": 0
+            },
+            "B": {
+              "n": 2228,
+              "return_valid_n": 2225,
+              "return_unprovable_n": 3,
+              "good_evaluable_n": 2225,
+              "good_true_n": 851,
+              "delisted_n": 3,
+              "delisted_settled_n": 2
+            }
+          },
+          "metrics": {
+            "density_A": 0.413793,
+            "density_B": 0.382472,
+            "base_density_A_plus_B": 0.384024,
+            "lift_A_vs_base": 1.077519,
+            "ab_density_ratio": 1.081891,
+            "median_return_A": 0.048073,
+            "median_return_B": 0.054005,
+            "mean_return_A": 0.069581,
+            "mean_return_B": 0.073247,
+            "positive_ratio_A": 0.603448,
+            "positive_ratio_B": 0.610787,
+            "halved_ratio_A": 0.0,
+            "halved_ratio_B": 0.000899,
+            "delisted_ratio_A": 0.0,
+            "delisted_ratio_B": 0.001346,
+            "return_valid_coverage_A": 1.0,
+            "return_valid_coverage_B": 0.998654,
+            "u_ratio": 0.0,
+            "return_unprovable_ratio_AB": 0.00128
+          },
+          "u_ratio": 0.0,
+          "unprovable_ratio_A": 0.0,
+          "unprovable_ratio_B": 0.001346,
+          "unprovable_ratio_max_group": 0.001346,
+          "sample_ok": true
+        },
+        {
+          "formation_date": "2017-05-02",
+          "cutoff": "2017-05-02T15:00:00",
+          "sample_role": "in_sample",
+          "verdict": "CERTIFIED",
+          "reason_codes": [],
+          "counts": {
+            "universe_listed_asof": 3206,
+            "eligible": 2543,
+            "A": 139,
+            "B": 2403,
+            "U": 1,
+            "E": 663
+          },
+          "epoch": {
+            "A": {
+              "n": 139,
+              "return_valid_n": 139,
+              "return_unprovable_n": 0,
+              "good_evaluable_n": 139,
+              "good_true_n": 36,
+              "delisted_n": 0,
+              "delisted_settled_n": 0
+            },
+            "B": {
+              "n": 2403,
+              "return_valid_n": 2403,
+              "return_unprovable_n": 0,
+              "good_evaluable_n": 2403,
+              "good_true_n": 213,
+              "delisted_n": 0,
+              "delisted_settled_n": 0
+            }
+          },
+          "metrics": {
+            "density_A": 0.258993,
+            "density_B": 0.088639,
+            "base_density_A_plus_B": 0.097954,
+            "lift_A_vs_base": 2.644015,
+            "ab_density_ratio": 2.921877,
+            "median_return_A": -0.059328,
+            "median_return_B": -0.21585,
+            "mean_return_A": 0.000235,
+            "mean_return_B": -0.155447,
+            "positive_ratio_A": 0.446043,
+            "positive_ratio_B": 0.19767,
+            "halved_ratio_A": 0.035971,
+            "halved_ratio_B": 0.028714,
+            "delisted_ratio_A": 0.0,
+            "delisted_ratio_B": 0.0,
+            "return_valid_coverage_A": 1.0,
+            "return_valid_coverage_B": 1.0,
+            "u_ratio": 0.000393,
+            "return_unprovable_ratio_AB": 0.0
+          },
+          "u_ratio": 0.000393,
+          "unprovable_ratio_A": 0.0,
+          "unprovable_ratio_B": 0.0,
+          "unprovable_ratio_max_group": 0.0,
+          "sample_ok": true
+        },
+        {
+          "formation_date": "2018-05-02",
+          "cutoff": "2018-05-02T15:00:00",
+          "sample_role": "in_sample",
+          "verdict": "CERTIFIED",
+          "reason_codes": [],
+          "counts": {
+            "universe_listed_asof": 3513,
+            "eligible": 2901,
+            "A": 167,
+            "B": 2732,
+            "U": 2,
+            "E": 612
+          },
+          "epoch": {
+            "A": {
+              "n": 167,
+              "return_valid_n": 167,
+              "return_unprovable_n": 0,
+              "good_evaluable_n": 167,
+              "good_true_n": 52,
+              "delisted_n": 0,
+              "delisted_settled_n": 0
+            },
+            "B": {
+              "n": 2732,
+              "return_valid_n": 2731,
+              "return_unprovable_n": 1,
+              "good_evaluable_n": 2731,
+              "good_true_n": 653,
+              "delisted_n": 2,
+              "delisted_settled_n": 1
+            }
+          },
+          "metrics": {
+            "density_A": 0.311377,
+            "density_B": 0.239107,
+            "base_density_A_plus_B": 0.243271,
+            "lift_A_vs_base": 1.279959,
+            "ab_density_ratio": 1.302253,
+            "median_return_A": -0.088728,
+            "median_return_B": -0.121681,
+            "mean_return_A": -0.070865,
+            "mean_return_B": -0.103254,
+            "positive_ratio_A": 0.317365,
+            "positive_ratio_B": 0.243134,
+            "halved_ratio_A": 0.011976,
+            "halved_ratio_B": 0.023435,
+            "delisted_ratio_A": 0.0,
+            "delisted_ratio_B": 0.000732,
+            "return_valid_coverage_A": 1.0,
+            "return_valid_coverage_B": 0.999634,
+            "u_ratio": 0.000689,
+            "return_unprovable_ratio_AB": 0.000345
+          },
+          "u_ratio": 0.000689,
+          "unprovable_ratio_A": 0.0,
+          "unprovable_ratio_B": 0.000366,
+          "unprovable_ratio_max_group": 0.000366,
+          "sample_ok": true
+        },
+        {
+          "formation_date": "2019-05-06",
+          "cutoff": "2019-05-06T15:00:00",
+          "sample_role": "in_sample",
+          "verdict": "CERTIFIED",
+          "reason_codes": [],
+          "counts": {
+            "universe_listed_asof": 3610,
+            "eligible": 3353,
+            "A": 205,
+            "B": 3148,
+            "U": 0,
+            "E": 257
+          },
+          "epoch": {
+            "A": {
+              "n": 205,
+              "return_valid_n": 205,
+              "return_unprovable_n": 0,
+              "good_evaluable_n": 205,
+              "good_true_n": 113,
+              "delisted_n": 0,
+              "delisted_settled_n": 0
+            },
+            "B": {
+              "n": 3148,
+              "return_valid_n": 3148,
+              "return_unprovable_n": 0,
+              "good_evaluable_n": 3148,
+              "good_true_n": 1103,
+              "delisted_n": 1,
+              "delisted_settled_n": 1
+            }
+          },
+          "metrics": {
+            "density_A": 0.55122,
+            "density_B": 0.350381,
+            "base_density_A_plus_B": 0.36266,
+            "lift_A_vs_base": 1.519933,
+            "ab_density_ratio": 1.573199,
+            "median_return_A": 0.146331,
+            "median_return_B": -0.029807,
+            "mean_return_A": 0.231934,
+            "mean_return_B": 0.093887,
+            "positive_ratio_A": 0.643902,
+            "positive_ratio_B": 0.457116,
+            "halved_ratio_A": 0.004878,
+            "halved_ratio_B": 0.006353,
+            "delisted_ratio_A": 0.0,
+            "delisted_ratio_B": 0.000318,
+            "return_valid_coverage_A": 1.0,
+            "return_valid_coverage_B": 1.0,
+            "u_ratio": 0.0,
+            "return_unprovable_ratio_AB": 0.0
+          },
+          "u_ratio": 0.0,
+          "unprovable_ratio_A": 0.0,
+          "unprovable_ratio_B": 0.0,
+          "unprovable_ratio_max_group": 0.0,
+          "sample_ok": true
+        },
+        {
+          "formation_date": "2020-05-06",
+          "cutoff": "2020-05-06T15:00:00",
+          "sample_role": "in_sample",
+          "verdict": "CERTIFIED",
+          "reason_codes": [],
+          "counts": {
+            "universe_listed_asof": 3834,
+            "eligible": 3379,
+            "A": 225,
+            "B": 3100,
+            "U": 54,
+            "E": 455
+          },
+          "epoch": {
+            "A": {
+              "n": 225,
+              "return_valid_n": 225,
+              "return_unprovable_n": 0,
+              "good_evaluable_n": 225,
+              "good_true_n": 78,
+              "delisted_n": 0,
+              "delisted_settled_n": 0
+            },
+            "B": {
+              "n": 3100,
+              "return_valid_n": 3098,
+              "return_unprovable_n": 2,
+              "good_evaluable_n": 3098,
+              "good_true_n": 596,
+              "delisted_n": 3,
+              "delisted_settled_n": 1
+            }
+          },
+          "metrics": {
+            "density_A": 0.346667,
+            "density_B": 0.192382,
+            "base_density_A_plus_B": 0.202829,
+            "lift_A_vs_base": 1.709159,
+            "ab_density_ratio": 1.801969,
+            "median_return_A": 0.143608,
+            "median_return_B": 0.0194,
+            "mean_return_A": 0.298186,
+            "mean_return_B": 0.14932,
+            "positive_ratio_A": 0.64,
+            "positive_ratio_B": 0.530019,
+            "halved_ratio_A": 0.004444,
+            "halved_ratio_B": 0.00807,
+            "delisted_ratio_A": 0.0,
+            "delisted_ratio_B": 0.000968,
+            "return_valid_coverage_A": 1.0,
+            "return_valid_coverage_B": 0.999355,
+            "u_ratio": 0.015981,
+            "return_unprovable_ratio_AB": 0.000602
+          },
+          "u_ratio": 0.015981,
+          "unprovable_ratio_A": 0.0,
+          "unprovable_ratio_B": 0.000645,
+          "unprovable_ratio_max_group": 0.000645,
+          "sample_ok": true
+        },
+        {
+          "formation_date": "2021-05-06",
+          "cutoff": "2021-05-06T15:00:00",
+          "sample_role": "in_sample",
+          "verdict": "CERTIFIED",
+          "reason_codes": [],
+          "counts": {
+            "universe_listed_asof": 4290,
+            "eligible": 3565,
+            "A": 269,
+            "B": 3296,
+            "U": 0,
+            "E": 725
+          },
+          "epoch": {
+            "A": {
+              "n": 269,
+              "return_valid_n": 269,
+              "return_unprovable_n": 0,
+              "good_evaluable_n": 269,
+              "good_true_n": 126,
+              "delisted_n": 0,
+              "delisted_settled_n": 0
+            },
+            "B": {
+              "n": 3296,
+              "return_valid_n": 3294,
+              "return_unprovable_n": 2,
+              "good_evaluable_n": 3294,
+              "good_true_n": 2689,
+              "delisted_n": 3,
+              "delisted_settled_n": 2
+            }
+          },
+          "metrics": {
+            "density_A": 0.468401,
+            "density_B": 0.816333,
+            "base_density_A_plus_B": 0.790065,
+            "lift_A_vs_base": 0.592865,
+            "ab_density_ratio": 0.573787,
+            "median_return_A": -0.092512,
+            "median_return_B": 0.137446,
+            "mean_return_A": -0.010061,
+            "mean_return_B": 0.229867,
+            "positive_ratio_A": 0.371747,
+            "positive_ratio_B": 0.70765,
+            "halved_ratio_A": 0.022305,
+            "halved_ratio_B": 0.004554,
+            "delisted_ratio_A": 0.0,
+            "delisted_ratio_B": 0.00091,
+            "return_valid_coverage_A": 1.0,
+            "return_valid_coverage_B": 0.999393,
+            "u_ratio": 0.0,
+            "return_unprovable_ratio_AB": 0.000561
+          },
+          "u_ratio": 0.0,
+          "unprovable_ratio_A": 0.0,
+          "unprovable_ratio_B": 0.000607,
+          "unprovable_ratio_max_group": 0.000607,
+          "sample_ok": true
+        },
+        {
+          "formation_date": "2022-05-05",
+          "cutoff": "2022-05-05T15:00:00",
+          "sample_role": "oos",
+          "verdict": "CERTIFIED",
+          "reason_codes": [],
+          "counts": {
+            "universe_listed_asof": 4714,
+            "eligible": 4049,
+            "A": 315,
+            "B": 3733,
+            "U": 1,
+            "E": 665
+          },
+          "epoch": {
+            "A": {
+              "n": 315,
+              "return_valid_n": 315,
+              "return_unprovable_n": 0,
+              "good_evaluable_n": 315,
+              "good_true_n": 203,
+              "delisted_n": 0,
+              "delisted_settled_n": 0
+            },
+            "B": {
+              "n": 3733,
+              "return_valid_n": 3728,
+              "return_unprovable_n": 5,
+              "good_evaluable_n": 3728,
+              "good_true_n": 2921,
+              "delisted_n": 6,
+              "delisted_settled_n": 1
+            }
+          },
+          "metrics": {
+            "density_A": 0.644444,
+            "density_B": 0.78353,
+            "base_density_A_plus_B": 0.772694,
+            "lift_A_vs_base": 0.834023,
+            "ab_density_ratio": 0.822488,
+            "median_return_A": 0.159596,
+            "median_return_B": 0.224869,
+            "mean_return_A": 0.208909,
+            "mean_return_B": 0.298462,
+            "positive_ratio_A": 0.733333,
+            "positive_ratio_B": 0.861856,
+            "halved_ratio_A": 0.0,
+            "halved_ratio_B": 0.000805,
+            "delisted_ratio_A": 0.0,
+            "delisted_ratio_B": 0.001607,
+            "return_valid_coverage_A": 1.0,
+            "return_valid_coverage_B": 0.998661,
+            "u_ratio": 0.000247,
+            "return_unprovable_ratio_AB": 0.001235
+          },
+          "u_ratio": 0.000247,
+          "unprovable_ratio_A": 0.0,
+          "unprovable_ratio_B": 0.001339,
+          "unprovable_ratio_max_group": 0.001339,
+          "sample_ok": true
+        },
+        {
+          "formation_date": "2023-05-04",
+          "cutoff": "2023-05-04T15:00:00",
+          "sample_role": "oos",
+          "verdict": "CERTIFIED",
+          "reason_codes": [],
+          "counts": {
+            "universe_listed_asof": 4973,
+            "eligible": 4482,
+            "A": 293,
+            "B": 4189,
+            "U": 0,
+            "E": 491
+          },
+          "epoch": {
+            "A": {
+              "n": 293,
+              "return_valid_n": 293,
+              "return_unprovable_n": 0,
+              "good_evaluable_n": 293,
+              "good_true_n": 123,
+              "delisted_n": 0,
+              "delisted_settled_n": 0
+            },
+            "B": {
+              "n": 4189,
+              "return_valid_n": 4187,
+              "return_unprovable_n": 2,
+              "good_evaluable_n": 4187,
+              "good_true_n": 1345,
+              "delisted_n": 2,
+              "delisted_settled_n": 1
+            }
+          },
+          "metrics": {
+            "density_A": 0.419795,
+            "density_B": 0.321232,
+            "base_density_A_plus_B": 0.327679,
+            "lift_A_vs_base": 1.281119,
+            "ab_density_ratio": 1.306827,
+            "median_return_A": -0.14647,
+            "median_return_B": -0.186078,
+            "mean_return_A": -0.108834,
+            "mean_return_B": -0.146616,
+            "positive_ratio_A": 0.266212,
+            "positive_ratio_B": 0.174588,
+            "halved_ratio_A": 0.013652,
+            "halved_ratio_B": 0.018629,
+            "delisted_ratio_A": 0.0,
+            "delisted_ratio_B": 0.000477,
+            "return_valid_coverage_A": 1.0,
+            "return_valid_coverage_B": 0.999523,
+            "u_ratio": 0.0,
+            "return_unprovable_ratio_AB": 0.000446
+          },
+          "u_ratio": 0.0,
+          "unprovable_ratio_A": 0.0,
+          "unprovable_ratio_B": 0.000477,
+          "unprovable_ratio_max_group": 0.000477,
+          "sample_ok": true
+        },
+        {
+          "formation_date": "2024-05-06",
+          "cutoff": "2024-05-06T15:00:00",
+          "sample_role": "oos",
+          "verdict": "CERTIFIED",
+          "reason_codes": [],
+          "counts": {
+            "universe_listed_asof": 5113,
+            "eligible": 4744,
+            "A": 224,
+            "B": 4519,
+            "U": 1,
+            "E": 369
+          },
+          "epoch": {
+            "A": {
+              "n": 224,
+              "return_valid_n": 223,
+              "return_unprovable_n": 1,
+              "good_evaluable_n": 223,
+              "good_true_n": 53,
+              "delisted_n": 0,
+              "delisted_settled_n": 0
+            },
+            "B": {
+              "n": 4519,
+              "return_valid_n": 4513,
+              "return_unprovable_n": 6,
+              "good_evaluable_n": 4513,
+              "good_true_n": 2273,
+              "delisted_n": 6,
+              "delisted_settled_n": 1
+            }
+          },
+          "metrics": {
+            "density_A": 0.237668,
+            "density_B": 0.503656,
+            "base_density_A_plus_B": 0.491132,
+            "lift_A_vs_base": 0.483919,
+            "ab_density_ratio": 0.471886,
+            "median_return_A": -0.053098,
+            "median_return_B": 0.099252,
+            "mean_return_A": 0.029873,
+            "mean_return_B": 0.191862,
+            "positive_ratio_A": 0.394619,
+            "positive_ratio_B": 0.67782,
+            "halved_ratio_A": 0.0,
+            "halved_ratio_B": 0.001329,
+            "delisted_ratio_A": 0.0,
+            "delisted_ratio_B": 0.001328,
+            "return_valid_coverage_A": 0.995536,
+            "return_valid_coverage_B": 0.998672,
+            "u_ratio": 0.000211,
+            "return_unprovable_ratio_AB": 0.001476
+          },
+          "u_ratio": 0.000211,
+          "unprovable_ratio_A": 0.004464,
+          "unprovable_ratio_B": 0.001328,
+          "unprovable_ratio_max_group": 0.004464,
+          "sample_ok": true
+        }
+      ],
+      "audit": {
+        "annual_metric_value_policy": "asof_revision_then_original_annual_then_later_comparative; +baostock_original_derived_fill_missing_target_year_only",
+        "annual_metric_value_source_totals": {
+          "original_annual": 267111,
+          "revision": 4030,
+          "later_comparative": 28346,
+          "baostock_original_derived": 4436
+        },
+        "lookahead_guard": true,
+        "pit_only": true,
+        "latest_restated_used": false,
+        "entry_policy": "next_tradable_open_within_6_day(s); if T+1 suspended/missing -> next tradable open within 90 trading days, capped by WF role boundary",
+        "exit_policy": "close_of_trading_day_200_after_entry; if price_tail_missing -> next_tradable_bar within 500 trading days and role boundary; accept only if PROVABLE",
+        "exit_defer_max_days": 500,
+        "exit_deferred_total": 406,
+        "max_effective_holding_days_observed": 621,
+        "delisted_entries": 26,
+        "delist_settlement_unresolved_entries": 16,
+        "delisted_settlements_settled_entries": 10,
+        "fixed_exit_delisted_entries": 24,
+        "suspended_through_delisting_settled_entries": 2,
+        "corporate_action_bridge_total": 209,
+        "suspended_day_bridged_total": 1,
+        "require_limit_data": true,
+        "good_outcome_frozen": true,
+        "rule_selection_verified": true,
+        "oos_claimable": true
+      }
+    },
+    "longhold_5y_exploratory": {
+      "file": ".planning/2026-12-18-backtest-delivery/longhold/longhold-5y-run.json",
+      "sha256": "906416540cce0ab4a149f074363bde1d8d10b5e70148219751ec935899752673",
+      "run_id": "bt-fae446f0d17ac5a8",
+      "generated_at": "2026-12-18T23:12:44.777163+08:00",
+      "verdict": "PARTIAL",
+      "reason_codes": [
+        "no_walk_forward_split",
+        "return_unprovable_ratio_above_threshold"
+      ],
+      "overall_verdict": "PARTIAL",
+      "overall_reason_codes": [
+        "no_walk_forward_split",
+        "return_unprovable_ratio_above_threshold"
+      ],
+      "snapshot_hash": "21e65fa5b4334c909f7c1a3a2df7a9642e53823adc13ffa2afdef3fafe011fd9",
+      "result_hash": "fae446f0d17ac5a8b6128f93237d62e7e7357b1c67e28ee2a71d72e7c3c7210d",
+      "definition_name": "exploratory_quality_compounder_stock_longhold_5y",
+      "holding_days": 1250,
+      "benchmark_id": "000300",
+      "walk_forward": false,
+      "selection_verified": false,
+      "aggregate": {
+        "n_cohorts": 5,
+        "verdict_counts": {
+          "PARTIAL": 5
+        },
+        "lift_median": 1.2037009423833949,
+        "ab_density_ratio_median": 1.22028896700745,
+        "density_A_median": 0.4107142857142857,
+        "density_B_median": 0.4056821935910142,
+        "median_return_A_median": 0.042638049811920986,
+        "median_return_B_median": -0.06495002538495709,
+        "windows_A_density_better": 4,
+        "windows_A_density_comparable": 5,
+        "windows_A_median_better": 4,
+        "windows_A_median_comparable": 5,
+        "cohort_overlap_warning": "cohorts may overlap when holding_days spans multiple formation dates; do not treat as iid",
+        "verdicts": [
+          "PARTIAL",
+          "PARTIAL",
+          "PARTIAL",
+          "PARTIAL",
+          "PARTIAL"
+        ],
+        "scope": "all_cohorts_exploratory_including_in_sample_and_straddling"
+      },
+      "in_sample_summary": {
+        "available": false,
+        "n_cohorts": 0,
+        "aggregate": null
+      },
+      "oos_summary": {
+        "available": false,
+        "has_oos_cohorts": false,
+        "claimable": false,
+        "n_cohorts": 0,
+        "aggregate": null,
+        "in_sample_n_cohorts": 0,
+        "straddling_n_cohorts": 0,
+        "unassigned_n_cohorts": 0
+      },
+      "warnings": [
+        "NO_WALK_FORWARD_SPLIT",
+        "ENTRY_DEFERRED_UP_TO_5_DAYS",
+        "ENTRY_SUSPENSION_DEFERRED_UP_TO_90_DAYS",
+        "SUSPENSION_ACTION_BRIDGED_EVENTS",
+        "SUSPENDED_DAY_COMPLETE_EVENTS_BRIDGED",
+        "EXIT_DEFERRED_ON_SUSPENSION",
+        "DELIST_SETTLEMENT_UNRESOLVED_ENTRIES",
+        "SOME_RETURNS_UNPROVABLE",
+        "ANNUAL_METRIC_SUPPLEMENT_DERIVED_BAOSTOCK",
+        "OFFICIAL_CNINFO_DIVIDEND_ACTION_OVERLAY",
+        "TERMINAL_SETTLEMENT_OVERLAY"
+      ],
+      "cohorts": [
+        {
+          "formation_date": "2016-05-03",
+          "cutoff": "2016-05-03T15:00:00",
+          "sample_role": "not_split",
+          "verdict": "PARTIAL",
+          "reason_codes": [
+            "return_unprovable_ratio_above_threshold",
+            "no_walk_forward_split"
+          ],
+          "counts": {
+            "universe_listed_asof": 2844,
+            "eligible": 2344,
+            "A": 115,
+            "B": 2227,
+            "U": 2,
+            "E": 500
+          },
+          "epoch": {
+            "A": {
+              "n": 115,
+              "return_valid_n": 115,
+              "return_unprovable_n": 0,
+              "good_evaluable_n": 115,
+              "good_true_n": 32,
+              "delisted_n": 0,
+              "delisted_settled_n": 0
+            },
+            "B": {
+              "n": 2227,
+              "return_valid_n": 2171,
+              "return_unprovable_n": 56,
+              "good_evaluable_n": 2171,
+              "good_true_n": 234,
+              "delisted_n": 39,
+              "delisted_settled_n": 4
+            }
+          },
+          "metrics": {
+            "density_A": 0.278261,
+            "density_B": 0.107784,
+            "base_density_A_plus_B": 0.11636,
+            "lift_A_vs_base": 2.39137,
+            "ab_density_ratio": 2.581643,
+            "median_return_A": 0.074973,
+            "median_return_B": -0.289885,
+            "mean_return_A": 0.989591,
+            "mean_return_B": 0.036947,
+            "positive_ratio_A": 0.521739,
+            "positive_ratio_B": 0.286965,
+            "halved_ratio_A": 0.147826,
+            "halved_ratio_B": 0.270382,
+            "delisted_ratio_A": 0.0,
+            "delisted_ratio_B": 0.017512,
+            "return_valid_coverage_A": 1.0,
+            "return_valid_coverage_B": 0.974854,
+            "u_ratio": 0.000853,
+            "return_unprovable_ratio_AB": 0.023911
+          },
+          "u_ratio": 0.000853,
+          "unprovable_ratio_A": 0.0,
+          "unprovable_ratio_B": 0.025146,
+          "unprovable_ratio_max_group": 0.025146,
+          "sample_ok": true
+        },
+        {
+          "formation_date": "2017-05-02",
+          "cutoff": "2017-05-02T15:00:00",
+          "sample_role": "not_split",
+          "verdict": "PARTIAL",
+          "reason_codes": [
+            "return_unprovable_ratio_above_threshold",
+            "no_walk_forward_split"
+          ],
+          "counts": {
+            "universe_listed_asof": 3206,
+            "eligible": 2543,
+            "A": 138,
+            "B": 2403,
+            "U": 2,
+            "E": 663
+          },
+          "epoch": {
+            "A": {
+              "n": 138,
+              "return_valid_n": 137,
+              "return_unprovable_n": 1,
+              "good_evaluable_n": 137,
+              "good_true_n": 45,
+              "delisted_n": 1,
+              "delisted_settled_n": 0
+            },
+            "B": {
+              "n": 2403,
+              "return_valid_n": 2341,
+              "return_unprovable_n": 62,
+              "good_evaluable_n": 2341,
+              "good_true_n": 398,
+              "delisted_n": 45,
+              "delisted_settled_n": 4
+            }
+          },
+          "metrics": {
+            "density_A": 0.328467,
+            "density_B": 0.170013,
+            "base_density_A_plus_B": 0.178773,
+            "lift_A_vs_base": 1.83734,
+            "ab_density_ratio": 1.932014,
+            "median_return_A": -0.002454,
+            "median_return_B": -0.252764,
+            "mean_return_A": 0.441453,
+            "mean_return_B": 0.048399,
+            "positive_ratio_A": 0.49635,
+            "positive_ratio_B": 0.319522,
+            "halved_ratio_A": 0.20438,
+            "halved_ratio_B": 0.21273,
+            "delisted_ratio_A": 0.007246,
+            "delisted_ratio_B": 0.018727,
+            "return_valid_coverage_A": 0.992754,
+            "return_valid_coverage_B": 0.974199,
+            "u_ratio": 0.000786,
+            "return_unprovable_ratio_AB": 0.024793
+          },
+          "u_ratio": 0.000786,
+          "unprovable_ratio_A": 0.007246,
+          "unprovable_ratio_B": 0.025801,
+          "unprovable_ratio_max_group": 0.025801,
+          "sample_ok": true
+        },
+        {
+          "formation_date": "2018-05-02",
+          "cutoff": "2018-05-02T15:00:00",
+          "sample_role": "not_split",
+          "verdict": "PARTIAL",
+          "reason_codes": [
+            "return_unprovable_ratio_above_threshold",
+            "no_walk_forward_split"
+          ],
+          "counts": {
+            "universe_listed_asof": 3513,
+            "eligible": 2901,
+            "A": 166,
+            "B": 2731,
+            "U": 4,
+            "E": 612
+          },
+          "epoch": {
+            "A": {
+              "n": 166,
+              "return_valid_n": 165,
+              "return_unprovable_n": 1,
+              "good_evaluable_n": 165,
+              "good_true_n": 81,
+              "delisted_n": 1,
+              "delisted_settled_n": 0
+            },
+            "B": {
+              "n": 2731,
+              "return_valid_n": 2648,
+              "return_unprovable_n": 83,
+              "good_evaluable_n": 2648,
+              "good_true_n": 1083,
+              "delisted_n": 61,
+              "delisted_settled_n": 5
+            }
+          },
+          "metrics": {
+            "density_A": 0.490909,
+            "density_B": 0.408988,
+            "base_density_A_plus_B": 0.413793,
+            "lift_A_vs_base": 1.186364,
+            "ab_density_ratio": 1.200302,
+            "median_return_A": 0.141566,
+            "median_return_B": 0.025522,
+            "mean_return_A": 0.42609,
+            "mean_return_B": 0.245963,
+            "positive_ratio_A": 0.606061,
+            "positive_ratio_B": 0.517372,
+            "halved_ratio_A": 0.060606,
+            "halved_ratio_B": 0.08648,
+            "delisted_ratio_A": 0.006024,
+            "delisted_ratio_B": 0.022336,
+            "return_valid_coverage_A": 0.993976,
+            "return_valid_coverage_B": 0.969608,
+            "u_ratio": 0.001379,
+            "return_unprovable_ratio_AB": 0.028996
+          },
+          "u_ratio": 0.001379,
+          "unprovable_ratio_A": 0.006024,
+          "unprovable_ratio_B": 0.030392,
+          "unprovable_ratio_max_group": 0.030392,
+          "sample_ok": true
+        },
+        {
+          "formation_date": "2019-05-06",
+          "cutoff": "2019-05-06T15:00:00",
+          "sample_role": "not_split",
+          "verdict": "PARTIAL",
+          "reason_codes": [
+            "return_unprovable_ratio_above_threshold",
+            "no_walk_forward_split"
+          ],
+          "counts": {
+            "universe_listed_asof": 3610,
+            "eligible": 3353,
+            "A": 204,
+            "B": 3147,
+            "U": 2,
+            "E": 257
+          },
+          "epoch": {
+            "A": {
+              "n": 204,
+              "return_valid_n": 202,
+              "return_unprovable_n": 2,
+              "good_evaluable_n": 202,
+              "good_true_n": 100,
+              "delisted_n": 1,
+              "delisted_settled_n": 0
+            },
+            "B": {
+              "n": 3147,
+              "return_valid_n": 3027,
+              "return_unprovable_n": 120,
+              "good_evaluable_n": 3027,
+              "good_true_n": 1228,
+              "delisted_n": 97,
+              "delisted_settled_n": 6
+            }
+          },
+          "metrics": {
+            "density_A": 0.49505,
+            "density_B": 0.405682,
+            "base_density_A_plus_B": 0.411273,
+            "lift_A_vs_base": 1.203701,
+            "ab_density_ratio": 1.220289,
+            "median_return_A": 0.042638,
+            "median_return_B": -0.06495,
+            "mean_return_A": 0.247544,
+            "mean_return_B": 0.140775,
+            "positive_ratio_A": 0.534653,
+            "positive_ratio_B": 0.442022,
+            "halved_ratio_A": 0.09901,
+            "halved_ratio_B": 0.129171,
+            "delisted_ratio_A": 0.004902,
+            "delisted_ratio_B": 0.030823,
+            "return_valid_coverage_A": 0.990196,
+            "return_valid_coverage_B": 0.961868,
+            "u_ratio": 0.000596,
+            "return_unprovable_ratio_AB": 0.036407
+          },
+          "u_ratio": 0.000596,
+          "unprovable_ratio_A": 0.009804,
+          "unprovable_ratio_B": 0.038132,
+          "unprovable_ratio_max_group": 0.038132,
+          "sample_ok": true
+        },
+        {
+          "formation_date": "2020-05-06",
+          "cutoff": "2020-05-06T15:00:00",
+          "sample_role": "not_split",
+          "verdict": "PARTIAL",
+          "reason_codes": [
+            "return_unprovable_ratio_above_threshold",
+            "no_walk_forward_split"
+          ],
+          "counts": {
+            "universe_listed_asof": 3834,
+            "eligible": 3379,
+            "A": 225,
+            "B": 3098,
+            "U": 56,
+            "E": 455
+          },
+          "epoch": {
+            "A": {
+              "n": 225,
+              "return_valid_n": 224,
+              "return_unprovable_n": 1,
+              "good_evaluable_n": 224,
+              "good_true_n": 92,
+              "delisted_n": 0,
+              "delisted_settled_n": 0
+            },
+            "B": {
+              "n": 3098,
+              "return_valid_n": 2985,
+              "return_unprovable_n": 113,
+              "good_evaluable_n": 2985,
+              "good_true_n": 1801,
+              "delisted_n": 107,
+              "delisted_settled_n": 6
+            }
+          },
+          "metrics": {
+            "density_A": 0.410714,
+            "density_B": 0.60335,
+            "base_density_A_plus_B": 0.589903,
+            "lift_A_vs_base": 0.69624,
+            "ab_density_ratio": 0.680723,
+            "median_return_A": -0.009189,
+            "median_return_B": 0.280116,
+            "mean_return_A": 0.161129,
+            "mean_return_B": 0.497597,
+            "positive_ratio_A": 0.486607,
+            "positive_ratio_B": 0.705193,
+            "halved_ratio_A": 0.142857,
+            "halved_ratio_B": 0.043551,
+            "delisted_ratio_A": 0.0,
+            "delisted_ratio_B": 0.034538,
+            "return_valid_coverage_A": 0.995556,
+            "return_valid_coverage_B": 0.963525,
+            "u_ratio": 0.016573,
+            "return_unprovable_ratio_AB": 0.034306
+          },
+          "u_ratio": 0.016573,
+          "unprovable_ratio_A": 0.004444,
+          "unprovable_ratio_B": 0.036475,
+          "unprovable_ratio_max_group": 0.036475,
+          "sample_ok": true
+        }
+      ],
+      "audit": {
+        "annual_metric_value_policy": "asof_revision_then_original_annual_then_later_comparative; +baostock_original_derived_fill_missing_target_year_only",
+        "annual_metric_value_source_totals": {
+          "original_annual": 121360,
+          "revision": 2703,
+          "later_comparative": 11627,
+          "baostock_original_derived": 3077
+        },
+        "lookahead_guard": true,
+        "pit_only": true,
+        "latest_restated_used": false,
+        "entry_policy": "next_tradable_open_within_6_day(s); if T+1 suspended/missing -> next tradable open within 90 trading days, capped by WF role boundary",
+        "exit_policy": "close_of_trading_day_1250_after_entry; if price_tail_missing -> next_tradable_bar within 500 trading days and role boundary; accept only if PROVABLE",
+        "exit_defer_max_days": 500,
+        "exit_deferred_total": 46,
+        "max_effective_holding_days_observed": 1459,
+        "delisted_entries": 352,
+        "delist_settlement_unresolved_entries": 317,
+        "delisted_settlements_settled_entries": 25,
+        "fixed_exit_delisted_entries": 352,
+        "suspended_through_delisting_settled_entries": 0,
+        "corporate_action_bridge_total": 487,
+        "suspended_day_bridged_total": 2,
+        "require_limit_data": true,
+        "good_outcome_frozen": true,
+        "rule_selection_verified": false,
+        "oos_claimable": false
+      }
+    },
+    "guard_provenance": {
+      "file": ".planning/2026-12-18-backtest-delivery/diff/guard_provenance.json",
+      "repo_head": "22b9944543bc88e1eea79077dd828d95b6b7be1d",
+      "guard_patch_diff_sha256": "dde5d2eec663143c2f6abc18fcfe22249443194d47a05c884b75d8f1f2f8920d",
+      "file_sha256": {
+        "app/core/backtest/contracts.py": "c4fac91e62a0bc505b71b3f046ba20b74211a7c79fb9ed4e5cc4a07ef8435d3c",
+        "app/core/backtest/staging.py": "6363e0c6bddb080bf87e480f24755ccf3e0523d5db67c9e97fd43874ca18c680",
+        "app/core/backtest/fundamentals.py": "04a8c077f900a0e4c2d38b226678e5560e1056d154f8770f794a895116f71aec",
+        "tests/regression/test_backtest_pit_financial_guard.py": "1e96274c7bdd37e38060b6ace7a7d3a10294ad4446e3f5fdd7274721efa5687a",
+        "app/core/backtest/engine.py": "87cabbe592af452025fce957e706aa56f46b6c686a340789ab330c975224f66b",
+        "app/core/backtest/event_study.py": "33e13a0d8910dd2f1394cd78d3cba2b97d4ba20b086bba48ee091c2488be41a4",
+        "app/core/backtest/db_source.py": "dc5e4352462d87e0df8ecc6fd65570f6950e35c88d591d6028075e7c0917905b",
+        "app/core/backtest/runner.py": "ba930b03c762e6b8dcc188f2bcf8681665186098999523ab906094de3a98088f",
+        "app/cli/backtest.py": "cb4f49616884b14a576b0a27f62d3b9aa0117b6869856a229c1eee28effe7e26"
+      },
+      "tests": {
+        "command": "uv run --locked python scripts/scoped_pytest.py tests/regression/test_backtest_pit_financial_guard.py -q",
+        "result": "24 passed",
+        "ruff": "All checks passed (contracts.py/staging.py/fundamentals.py/test file)"
+      },
+      "snapshot_hash_chain": {
+        "old_primary": "3d3edc27eee2177091b78e6998a95fb589b10e4d9054e7ff620d2c4b5f77bc10 (pre-guard, sina5 actions sha 734557d0...)",
+        "baseline": "44fc3da9f72374991caf086bb65f4f9f22e155d4d4d04cc084ef372e216b9684 (first guard, sina6 actions sha 97d2da72..., no mismatch field)",
+        "final_primary": "f5b99d5b692f6348c6db40cd926ae9b738344e8f7c1cb157214676fcb571050c (patched guard, source db; + mismatch field)",
+        "old_extended": "a546215817d331b6612ab8ad2f49fb8dd29441edb2504c84bceee9414d99aecd",
+        "final_extended": "21e65fa5b4334c909f7c1a3a2df7a9642e53823adc13ffa2afdef3fafe011fd9 (patched guard, source db; + mismatch field; same counts as old extended; old a5462158… differs only by new field)",
+        "longhold_final": "21e65fa5b4334c909f7c1a3a2df7a9642e53823adc13ffa2afdef3fafe011fd9 (same as final extended because both load the same 5,481 codes and the full available price window past data end 2026-12-17; not a duplicate run)"
+      },
+      "patch_timeline": {
+        "later_revision_quarantine_patch": "~21:43 (any observation_kind predicate; tests 24 passed; ruff passed)",
+        "L_mf2a_patch": "~21:49 (annual_l_latest_allowed later_revision iff mismatch is False)",
+        "guard_provenance_captured": "2026-12-18T22:01:39+08:00"
+      }
+    },
+    "diffs": {
+      "diff_primary_old_vs_final": {
+        "file": ".planning/2026-12-18-backtest-delivery/diff/diff_primary_old_vs_final.json",
+        "label": "primary old(pre-guard,sina5 actions) vs final(patched guard 2026-12-18,sina6 actions,DB)",
+        "caveats": [
+          "old primary run (pre-guard 22b9944; sina5 actions) is a frozen historical certificate, NOT current effective. final = guard 22b9944 + later_revision period-mismatch quarantine (any year-end kind, mismatch True/None) + L MF-2(a), run from formal DuckDB backtest schema (source db, imported from current sina6 staging).",
+          "old vs final snapshot hash: old 3d3edc27… (sina5 actions sha 734557d0…, no mismatch field) vs final f5b99d5b… (sina6 actions sha 97d2da72…, + cninfo_report_period_mismatch in FinancialObservation canonicalize). All 10 non-actions staging tables have identical sha256 across sina5/sina6; snapshot snapshot counts are IDENTICAL (2721/5481/10702667/34917/256/4465398/282230/228969/2720/1524; snapshot_counts_diff={}).. So hash difference is data-version actions content + new observation field, NOT data drift.",
+          "old primary was run before guard; final also includes first-guard isolation of mismatch-restatement/later-comparative later versions; combined diff is not purely the later_revision patch. baseline-vs-final diff isolates the residual patch."
+        ],
+        "run_identity": {
+          "old": {
+            "run_id": "bt-0d4a1b2871fa0398",
+            "engine_version": "backtest_core_v1",
+            "generated_at": "2026-12-18T16:23:48.340971+08:00",
+            "verdict": "CERTIFIED",
+            "reason_codes": [],
+            "config_hash": "e2d7b7084947b294548b3c5b55d9890a3eac6a4bacdf9a35e1aaa4095d36b3b9",
+            "snapshot_hash": "3d3edc27eee2177091b78e6998a95fb589b10e4d9054e7ff620d2c4b5f77bc10",
+            "result_hash": "0d4a1b2871fa03989230f8d0a2b42b59a812c72b18690e9dba061423127a0329"
+          },
+          "new": {
+            "run_id": "bt-a6d230f50db6e4e8",
+            "engine_version": "backtest_core_v1",
+            "generated_at": "2026-12-18T22:32:27.338025+08:00",
+            "verdict": "CERTIFIED",
+            "reason_codes": [],
+            "config_hash": "e2d7b7084947b294548b3c5b55d9890a3eac6a4bacdf9a35e1aaa4095d36b3b9",
+            "snapshot_hash": "f5b99d5b692f6348c6db40cd926ae9b738344e8f7c1cb157214676fcb571050c",
+            "result_hash": "a6d230f50db6e4e8ea5cc310b94cfa5b322a282fb366b2b35fa3d47016dd6328"
+          },
+          "definition_name_old": "exploratory_quality_compounder_stock_walkforward_2022_2024_exec_bridge_exitdefer_entrysusp_dedup_suspbridge_exitdefer500_settlethroughdelisting",
+          "definition_name_new": "exploratory_quality_compounder_stock_walkforward_2022_2024_exec_bridge_exitdefer_entrysusp_dedup_suspbridge_exitdefer500_settlethroughdelisting",
+          "config_hash_same": true,
+          "snapshot_hash_same": false,
+          "result_hash_same": false
+        },
+        "overall": {
+          "old": {
+            "verdict": "CERTIFIED",
+            "reason_codes": [],
+            "overall_verdict": "CERTIFIED",
+            "payload_reason_codes": [],
+            "warnings": [
+              "ENTRY_DEFERRED_UP_TO_5_DAYS",
+              "ENTRY_SUSPENSION_DEFERRED_UP_TO_90_DAYS",
+              "SUSPENSION_ACTION_BRIDGED_EVENTS",
+              "SUSPENDED_DAY_COMPLETE_EVENTS_BRIDGED",
+              "EXIT_DEFERRED_ON_SUSPENSION",
+              "DELIST_SETTLEMENT_UNRESOLVED_ENTRIES",
+              "SOME_RETURNS_UNPROVABLE",
+              "ANNUAL_METRIC_SUPPLEMENT_DERIVED_BAOSTOCK",
+              "OFFICIAL_CNINFO_DIVIDEND_ACTION_OVERLAY",
+              "TERMINAL_SETTLEMENT_OVERLAY",
+              "SUSPENDED_THROUGH_DELISTING_TERMINAL_SETTLEMENT"
+            ]
+          },
+          "new": {
+            "verdict": "CERTIFIED",
+            "reason_codes": [],
+            "overall_verdict": "CERTIFIED",
+            "payload_reason_codes": [],
+            "warnings": [
+              "ENTRY_DEFERRED_UP_TO_5_DAYS",
+              "ENTRY_SUSPENSION_DEFERRED_UP_TO_90_DAYS",
+              "SUSPENSION_ACTION_BRIDGED_EVENTS",
+              "SUSPENDED_DAY_COMPLETE_EVENTS_BRIDGED",
+              "EXIT_DEFERRED_ON_SUSPENSION",
+              "DELIST_SETTLEMENT_UNRESOLVED_ENTRIES",
+              "SOME_RETURNS_UNPROVABLE",
+              "ANNUAL_METRIC_SUPPLEMENT_DERIVED_BAOSTOCK",
+              "OFFICIAL_CNINFO_DIVIDEND_ACTION_OVERLAY",
+              "TERMINAL_SETTLEMENT_OVERLAY",
+              "SUSPENDED_THROUGH_DELISTING_TERMINAL_SETTLEMENT"
+            ]
+          },
+          "warnings_added": [],
+          "warnings_removed": [],
+          "aggregate_diff": {
+            "density_A_median": {
+              "old": 0.40869565217391307,
+              "new": 0.41739130434782606,
+              "delta": 0.008695652173912993
+            },
+            "density_B_median": {
+              "old": 0.35038119440914867,
+              "new": 0.35049253257070223,
+              "delta": 0.00011133816155356469
+            },
+            "median_return_B_median": {
+              "old": 0.019381640252835508,
+              "new": 0.01939955799049553,
+              "delta": 1.791773766002258e-05
+            }
+          },
+          "walk_forward_diff": {},
+          "old_summary": {
+            "in_sample": {
+              "available": true,
+              "n_cohorts": 6,
+              "aggregate": {
+                "n_cohorts": 6,
+                "verdict_counts": {
+                  "CERTIFIED": 6
+                },
+                "lift_median": 1.4078993899300347,
+                "ab_density_ratio_median": 1.4465392125631333,
+                "density_A_median": 0.37845496894409936,
+                "density_B_median": 0.29470011404205604,
+                "median_return_A_median": -0.004692506822355724,
+                "median_return_B_median": -0.0052124610145616035,
+                "windows_A_density_better": 5,
+                "windows_A_density_comparable": 6,
+                "windows_A_median_better": 4,
+                "windows_A_median_comparable": 6,
+                "cohort_overlap_warning": "cohorts may overlap when holding_days spans multiple formation dates; do not treat as iid",
+                "verdicts": [
+                  "CERTIFIED",
+                  "CERTIFIED",
+                  "CERTIFIED",
+                  "CERTIFIED",
+                  "CERTIFIED",
+                  "CERTIFIED"
+                ]
+              }
+            },
+            "oos": {
+              "available": true,
+              "has_oos_cohorts": true,
+              "claimable": true,
+              "n_cohorts": 3,
+              "aggregate": {
+                "n_cohorts": 3,
+                "verdict_counts": {
+                  "CERTIFIED": 3
+                },
+                "lift_median": 0.8342296201451131,
+                "ab_density_ratio_median": 0.8227091178820038,
+                "density_A_median": 0.4197952218430034,
+                "density_B_median": 0.5035445281346921,
+                "median_return_A_median": -0.05309783802763457,
+                "median_return_B_median": 0.09898939942208884,
+                "windows_A_density_better": 1,
+                "windows_A_density_comparable": 3,
+                "windows_A_median_better": 1,
+                "windows_A_median_comparable": 3,
+                "cohort_overlap_warning": "cohorts may overlap when holding_days spans multiple formation dates; do not treat as iid",
+                "verdicts": [
+                  "CERTIFIED",
+                  "CERTIFIED",
+                  "CERTIFIED"
+                ]
+              },
+              "in_sample_n_cohorts": 6,
+              "straddling_n_cohorts": 0,
+              "unassigned_n_cohorts": 0
+            }
+          },
+          "new_summary": {
+            "in_sample": {
+              "available": true,
+              "n_cohorts": 6,
+              "aggregate": {
+                "n_cohorts": 6,
+                "verdict_counts": {
+                  "CERTIFIED": 6
+                },
+                "lift_median": 1.4004954008465762,
+                "ab_density_ratio_median": 1.4380206913697533,
+                "density_A_median": 0.3820289855072464,
+                "density_B_median": 0.29484333588242073,
+                "median_return_A_median": -0.002516378134868269,
+                "median_return_B_median": -0.005214239191481174,
+                "windows_A_density_better": 5,
+                "windows_A_density_comparable": 6,
+                "windows_A_median_better": 4,
+                "windows_A_median_comparable": 6,
+                "cohort_overlap_warning": "cohorts may overlap when holding_days spans multiple formation dates; do not treat as iid",
+                "verdicts": [
+                  "CERTIFIED",
+                  "CERTIFIED",
+                  "CERTIFIED",
+                  "CERTIFIED",
+                  "CERTIFIED",
+                  "CERTIFIED"
+                ]
+              }
+            },
+            "oos": {
+              "available": true,
+              "has_oos_cohorts": true,
+              "claimable": true,
+              "n_cohorts": 3,
+              "aggregate": {
+                "n_cohorts": 3,
+                "verdict_counts": {
+                  "CERTIFIED": 3
+                },
+                "lift_median": 0.8326791171754183,
+                "ab_density_ratio_median": 0.8211041793909781,
+                "density_A_median": 0.4197952218430034,
+                "density_B_median": 0.5036561045867494,
+                "median_return_A_median": -0.05309783802763457,
+                "median_return_B_median": 0.09925187032418803,
+                "windows_A_density_better": 1,
+                "windows_A_density_comparable": 3,
+                "windows_A_median_better": 1,
+                "windows_A_median_comparable": 3,
+                "cohort_overlap_warning": "cohorts may overlap when holding_days spans multiple formation dates; do not treat as iid",
+                "verdicts": [
+                  "CERTIFIED",
+                  "CERTIFIED",
+                  "CERTIFIED"
+                ]
+              },
+              "in_sample_n_cohorts": 6,
+              "straddling_n_cohorts": 0,
+              "unassigned_n_cohorts": 0
+            }
+          }
+        },
+        "annual_metric_value_source": {
+          "old_totals": {
+            "original_annual": 200475,
+            "later_comparative": 94980,
+            "revision": 4032,
+            "baostock_original_derived": 4436
+          },
+          "new_totals": {
+            "original_annual": 267114,
+            "revision": 3615,
+            "later_comparative": 28349,
+            "baostock_original_derived": 4447
+          },
+          "totals_diff": {
+            "baostock_original_derived": {
+              "old": 4436,
+              "new": 4447,
+              "delta": 11
+            },
+            "later_comparative": {
+              "old": 94980,
+              "new": 28349,
+              "delta": -66631
+            },
+            "original_annual": {
+              "old": 200475,
+              "new": 267114,
+              "delta": 66639
+            },
+            "revision": {
+              "old": 4032,
+              "new": 3615,
+              "delta": -417
+            }
+          },
+          "per_cohort_totals_diff": {
+            "2016-05-03": {
+              "old": {
+                "original_annual": 13402,
+                "later_comparative": 7965,
+                "revision": 838,
+                "baostock_original_derived": 411
+              },
+              "new": {
+                "original_annual": 20001,
+                "revision": 755,
+                "later_comparative": 1369,
+                "baostock_original_derived": 411
+              }
+            },
+            "2017-05-02": {
+              "old": {
+                "original_annual": 14427,
+                "later_comparative": 8890,
+                "revision": 634,
+                "baostock_original_derived": 525
+              },
+              "new": {
+                "original_annual": 21692,
+                "later_comparative": 1625,
+                "revision": 571,
+                "baostock_original_derived": 526
+              }
+            },
+            "2018-05-02": {
+              "old": {
+                "original_annual": 15333,
+                "revision": 581,
+                "later_comparative": 10933,
+                "baostock_original_derived": 845
+              },
+              "new": {
+                "original_annual": 23943,
+                "revision": 514,
+                "later_comparative": 2323,
+                "baostock_original_derived": 848
+              }
+            },
+            "2019-05-06": {
+              "old": {
+                "original_annual": 18449,
+                "later_comparative": 12593,
+                "revision": 524,
+                "baostock_original_derived": 665
+              },
+              "new": {
+                "original_annual": 28584,
+                "later_comparative": 2459,
+                "revision": 469,
+                "baostock_original_derived": 667
+              }
+            },
+            "2020-05-06": {
+              "old": {
+                "original_annual": 17544,
+                "later_comparative": 13447,
+                "revision": 442,
+                "baostock_original_derived": 624
+              },
+              "new": {
+                "original_annual": 27140,
+                "revision": 394,
+                "later_comparative": 3851,
+                "baostock_original_derived": 625
+              }
+            },
+            "2021-05-06": {
+              "old": {
+                "original_annual": 22624,
+                "later_comparative": 10687,
+                "revision": 589,
+                "baostock_original_derived": 552
+              },
+              "new": {
+                "original_annual": 29687,
+                "later_comparative": 3626,
+                "revision": 524,
+                "baostock_original_derived": 556
+              }
+            },
+            "2022-05-05": {
+              "old": {
+                "original_annual": 28405,
+                "revision": 406,
+                "later_comparative": 10516,
+                "baostock_original_derived": 330
+              },
+              "new": {
+                "original_annual": 34814,
+                "later_comparative": 4108,
+                "revision": 372,
+                "baostock_original_derived": 330
+              }
+            },
+            "2023-05-04": {
+              "old": {
+                "original_annual": 33785,
+                "later_comparative": 9816,
+                "revision": 11,
+                "baostock_original_derived": 267
+              },
+              "new": {
+                "original_annual": 39404,
+                "later_comparative": 4198,
+                "revision": 9,
+                "baostock_original_derived": 267
+              }
+            },
+            "2024-05-06": {
+              "old": {
+                "original_annual": 36506,
+                "later_comparative": 10133,
+                "revision": 7,
+                "baostock_original_derived": 217
+              },
+              "new": {
+                "original_annual": 41849,
+                "revision": 7,
+                "later_comparative": 4790,
+                "baostock_original_derived": 217
+              }
+            }
+          }
+        },
+        "totals": {
+          "group_transition_counts": {
+            "A->B": 1,
+            "A->U": 8,
+            "B->A": 3,
+            "B->U": 12
+          },
+          "entries_with_group_change": 24,
+          "field_changed_counts": {
+            "matched_conditions": 3497,
+            "benchmark_basis": 20,
+            "benchmark_return": 20,
+            "benchmark_status": 20,
+            "corporate_action_bridge_count": 20,
+            "delisted_during_hold": 20,
+            "entry_date": 20,
+            "entry_delay_days": 20,
+            "entry_price": 20,
+            "exit_date": 20,
+            "exit_defer_days": 20,
+            "exit_terminal_settlement": 20,
+            "good_outcome": 20,
+            "gross_return": 20,
+            "return_status": 20,
+            "rights_policy": 20,
+            "settled": 20,
+            "suspended_day_bridge_count": 20,
+            "exit_date_original": 1
+          },
+          "annual_source_transition_counts": {
+            "later_comparative->original_annual": 66577,
+            "revision->later_comparative": 3,
+            "revision->original_annual": 5
+          },
+          "annual_source_field_changed_counts": {
+            "parent_net_profit": 10498,
+            "total_profit": 10485,
+            "operating_profit": 10474,
+            "total_operating_revenue": 10193,
+            "total_equity": 8266,
+            "total_assets": 8264,
+            "total_equity_parent": 8128,
+            "revenue": 271,
+            "cf_from_operating": 2,
+            "income_tax": 2,
+            "total_liabilities": 2
+          },
+          "return_status_transitions": {
+            "PROVABLE->None": 20
+          },
+          "distinct_stocks_with_group_change_sample_only": 24,
+          "distinct_stocks_with_source_change_sample_only": 84,
+          "note": "distinct-stock counts here are lower bounds derived from the stored samples; per-cohort changed_entry_count is exact for the union of tracked fields"
+        }
+      },
+      "diff_extended_old_vs_final": {
+        "file": ".planning/2026-12-18-backtest-delivery/diff/diff_extended_old_vs_final.json",
+        "label": "extended old(pre-guard,sina6 actions) vs final(patched guard 2026-12-18,sina6 actions,DB)",
+        "caveats": [
+          "old extended run (pre-guard 22b9944; generated 2026-12-18T16:23) is a frozen historical certificate (10/10), NOT current effective. final = guard 22b9944 + later_revision period-mismatch quarantine (any year-end kind, mismatch True/None) + L MF-2(a), run from formal DuckDB backtest schema (source db, imported from current sina6 staging).",
+          "old extended used the SAME sina6 actions staging as final (actions sha 97d2da72…), same definition (config hash same) and same snapshot counts; old snapshot a5462158… vs final 21e65fa5… differs only because FinancialObservation gained cninfo_report_period_mismatch and snapshot canonicalize includes it. So old-vs-final extended diff is a pure guard-version effect (no data-version change, unlike primary whose old run was sina5 actions).",
+          "first-guard isolation (mismatch-restatement / unverified later-comparative annual versions) and the later_revision period-mismatch patch are combined in old-vs-final; final primary baseline-vs-final diff isolates the residual patch (no extended baseline run exists)."
+        ],
+        "run_identity": {
+          "old": {
+            "run_id": "bt-cd9c40e0f6927f87",
+            "engine_version": "backtest_core_v1",
+            "generated_at": "2026-12-18T17:25:15.050357+08:00",
+            "verdict": "CERTIFIED",
+            "reason_codes": [],
+            "config_hash": "3ef5159ed401f64ab195655186d1a4835b889fa83e1ae58a80166bdd1daf0d5d",
+            "snapshot_hash": "a546215817d331b6612ab8ad2f49fb8dd29441edb2504c84bceee9414d99aecd",
+            "result_hash": "cd9c40e0f6927f8763dfa53b419100b9f1f5bafa173b7477ebc9cad6560bafef"
+          },
+          "new": {
+            "run_id": "bt-76a83db3c2c8f1e0",
+            "engine_version": "backtest_core_v1",
+            "generated_at": "2026-12-18T22:51:56.828267+08:00",
+            "verdict": "CERTIFIED",
+            "reason_codes": [],
+            "config_hash": "3ef5159ed401f64ab195655186d1a4835b889fa83e1ae58a80166bdd1daf0d5d",
+            "snapshot_hash": "21e65fa5b4334c909f7c1a3a2df7a9642e53823adc13ffa2afdef3fafe011fd9",
+            "result_hash": "76a83db3c2c8f1e0345f2743232d9ddbc9d1c2c9f8d370ff7388ccadff199d2e"
+          },
+          "definition_name_old": "exploratory_quality_compounder_stock_extendedholdout2025_exec_bridge_exitdefer_entrysusp_dedup_suspbridge_exitdefer500_settlethroughdelisting",
+          "definition_name_new": "exploratory_quality_compounder_stock_extendedholdout2025_exec_bridge_exitdefer_entrysusp_dedup_suspbridge_exitdefer500_settlethroughdelisting",
+          "config_hash_same": true,
+          "snapshot_hash_same": false,
+          "result_hash_same": false
+        },
+        "overall": {
+          "old": {
+            "verdict": "CERTIFIED",
+            "reason_codes": [],
+            "overall_verdict": "CERTIFIED",
+            "payload_reason_codes": [],
+            "warnings": [
+              "ENTRY_DEFERRED_UP_TO_5_DAYS",
+              "ENTRY_SUSPENSION_DEFERRED_UP_TO_90_DAYS",
+              "SUSPENSION_ACTION_BRIDGED_EVENTS",
+              "SUSPENDED_DAY_COMPLETE_EVENTS_BRIDGED",
+              "EXIT_DEFERRED_ON_SUSPENSION",
+              "DELIST_SETTLEMENT_UNRESOLVED_ENTRIES",
+              "SOME_RETURNS_UNPROVABLE",
+              "ANNUAL_METRIC_SUPPLEMENT_DERIVED_BAOSTOCK",
+              "OFFICIAL_CNINFO_DIVIDEND_ACTION_OVERLAY",
+              "TERMINAL_SETTLEMENT_OVERLAY",
+              "SUSPENDED_THROUGH_DELISTING_TERMINAL_SETTLEMENT"
+            ]
+          },
+          "new": {
+            "verdict": "CERTIFIED",
+            "reason_codes": [],
+            "overall_verdict": "CERTIFIED",
+            "payload_reason_codes": [],
+            "warnings": [
+              "ENTRY_DEFERRED_UP_TO_5_DAYS",
+              "ENTRY_SUSPENSION_DEFERRED_UP_TO_90_DAYS",
+              "SUSPENSION_ACTION_BRIDGED_EVENTS",
+              "SUSPENDED_DAY_COMPLETE_EVENTS_BRIDGED",
+              "EXIT_DEFERRED_ON_SUSPENSION",
+              "DELIST_SETTLEMENT_UNRESOLVED_ENTRIES",
+              "SOME_RETURNS_UNPROVABLE",
+              "ANNUAL_METRIC_SUPPLEMENT_DERIVED_BAOSTOCK",
+              "OFFICIAL_CNINFO_DIVIDEND_ACTION_OVERLAY",
+              "TERMINAL_SETTLEMENT_OVERLAY",
+              "SUSPENDED_THROUGH_DELISTING_TERMINAL_SETTLEMENT"
+            ]
+          },
+          "warnings_added": [],
+          "warnings_removed": [],
+          "aggregate_diff": {
+            "ab_density_ratio_median": {
+              "old": 1.187308276046303,
+              "new": 1.1988179872538227,
+              "delta": 0.011509711207519757
+            },
+            "density_A_median": {
+              "old": 0.3864287509424479,
+              "new": 0.3907765770294044,
+              "delta": 0.004347826086956497
+            },
+            "density_B_median": {
+              "old": 0.3665652602773506,
+              "new": 0.3665682087313943,
+              "delta": 2.9484540436941487e-06
+            },
+            "lift_median": {
+              "old": 1.172682114925673,
+              "new": 1.183539589414235,
+              "delta": 0.010857474488562113
+            },
+            "median_return_A_median": {
+              "old": -0.004274577741170238,
+              "new": -0.0007498123826459313,
+              "delta": 0.0035247653585243066
+            },
+            "median_return_B_median": {
+              "old": 0.03673299483701742,
+              "new": 0.03674195370584743,
+              "delta": 8.95886883001129e-06
+            }
+          },
+          "walk_forward_diff": {},
+          "old_summary": {
+            "in_sample": {
+              "available": true,
+              "n_cohorts": 6,
+              "aggregate": {
+                "n_cohorts": 6,
+                "verdict_counts": {
+                  "CERTIFIED": 6
+                },
+                "lift_median": 1.4078993899300347,
+                "ab_density_ratio_median": 1.4465392125631333,
+                "density_A_median": 0.37845496894409936,
+                "density_B_median": 0.29470011404205604,
+                "median_return_A_median": -0.004692506822355724,
+                "median_return_B_median": -0.0052124610145616035,
+                "windows_A_density_better": 5,
+                "windows_A_density_comparable": 6,
+                "windows_A_median_better": 4,
+                "windows_A_median_comparable": 6,
+                "cohort_overlap_warning": "cohorts may overlap when holding_days spans multiple formation dates; do not treat as iid",
+                "verdicts": [
+                  "CERTIFIED",
+                  "CERTIFIED",
+                  "CERTIFIED",
+                  "CERTIFIED",
+                  "CERTIFIED",
+                  "CERTIFIED"
+                ]
+              }
+            },
+            "oos": {
+              "available": true,
+              "has_oos_cohorts": true,
+              "claimable": true,
+              "n_cohorts": 4,
+              "aggregate": {
+                "n_cohorts": 4,
+                "verdict_counts": {
+                  "CERTIFIED": 4
+                },
+                "lift_median": 0.8154948857166013,
+                "ab_density_ratio_median": 0.8067204842863531,
+                "density_A_median": 0.39197853577699304,
+                "density_B_median": 0.48204112790082393,
+                "median_return_A_median": 0.038895607577868696,
+                "median_return_B_median": 0.1516362382208098,
+                "windows_A_density_better": 1,
+                "windows_A_density_comparable": 4,
+                "windows_A_median_better": 1,
+                "windows_A_median_comparable": 4,
+                "cohort_overlap_warning": "cohorts may overlap when holding_days spans multiple formation dates; do not treat as iid",
+                "verdicts": [
+                  "CERTIFIED",
+                  "CERTIFIED",
+                  "CERTIFIED",
+                  "CERTIFIED"
+                ]
+              },
+              "in_sample_n_cohorts": 6,
+              "straddling_n_cohorts": 0,
+              "unassigned_n_cohorts": 0
+            }
+          },
+          "new_summary": {
+            "in_sample": {
+              "available": true,
+              "n_cohorts": 6,
+              "aggregate": {
+                "n_cohorts": 6,
+                "verdict_counts": {
+                  "CERTIFIED": 6
+                },
+                "lift_median": 1.4004954008465762,
+                "ab_density_ratio_median": 1.4380206913697533,
+                "density_A_median": 0.3820289855072464,
+                "density_B_median": 0.29484333588242073,
+                "median_return_A_median": -0.002516378134868269,
+                "median_return_B_median": -0.005214239191481174,
+                "windows_A_density_better": 5,
+                "windows_A_density_comparable": 6,
+                "windows_A_median_better": 4,
+                "windows_A_median_comparable": 6,
+                "cohort_overlap_warning": "cohorts may overlap when holding_days spans multiple formation dates; do not treat as iid",
+                "verdicts": [
+                  "CERTIFIED",
+                  "CERTIFIED",
+                  "CERTIFIED",
+                  "CERTIFIED",
+                  "CERTIFIED",
+                  "CERTIFIED"
+                ]
+              }
+            },
+            "oos": {
+              "available": true,
+              "has_oos_cohorts": true,
+              "claimable": true,
+              "n_cohorts": 4,
+              "aggregate": {
+                "n_cohorts": 4,
+                "verdict_counts": {
+                  "CERTIFIED": 4
+                },
+                "lift_median": 0.814719634231754,
+                "ab_density_ratio_median": 0.8059180150408403,
+                "density_A_median": 0.39197853577699304,
+                "density_B_median": 0.48209691612685257,
+                "median_return_A_median": 0.038895607577868696,
+                "median_return_B_median": 0.1517674736718594,
+                "windows_A_density_better": 1,
+                "windows_A_density_comparable": 4,
+                "windows_A_median_better": 1,
+                "windows_A_median_comparable": 4,
+                "cohort_overlap_warning": "cohorts may overlap when holding_days spans multiple formation dates; do not treat as iid",
+                "verdicts": [
+                  "CERTIFIED",
+                  "CERTIFIED",
+                  "CERTIFIED",
+                  "CERTIFIED"
+                ]
+              },
+              "in_sample_n_cohorts": 6,
+              "straddling_n_cohorts": 0,
+              "unassigned_n_cohorts": 0
+            }
+          }
+        },
+        "annual_metric_value_source": {
+          "old_totals": {
+            "original_annual": 238255,
+            "later_comparative": 104958,
+            "revision": 4032,
+            "baostock_original_derived": 4436
+          },
+          "new_totals": {
+            "original_annual": 310028,
+            "revision": 3615,
+            "later_comparative": 33193,
+            "baostock_original_derived": 4447
+          },
+          "totals_diff": {
+            "baostock_original_derived": {
+              "old": 4436,
+              "new": 4447,
+              "delta": 11
+            },
+            "later_comparative": {
+              "old": 104958,
+              "new": 33193,
+              "delta": -71765
+            },
+            "original_annual": {
+              "old": 238255,
+              "new": 310028,
+              "delta": 71773
+            },
+            "revision": {
+              "old": 4032,
+              "new": 3615,
+              "delta": -417
+            }
+          },
+          "per_cohort_totals_diff": {
+            "2016-05-03": {
+              "old": {
+                "original_annual": 13402,
+                "later_comparative": 7965,
+                "revision": 838,
+                "baostock_original_derived": 411
+              },
+              "new": {
+                "original_annual": 20001,
+                "revision": 755,
+                "later_comparative": 1369,
+                "baostock_original_derived": 411
+              }
+            },
+            "2017-05-02": {
+              "old": {
+                "original_annual": 14427,
+                "later_comparative": 8890,
+                "revision": 634,
+                "baostock_original_derived": 525
+              },
+              "new": {
+                "original_annual": 21692,
+                "later_comparative": 1625,
+                "revision": 571,
+                "baostock_original_derived": 526
+              }
+            },
+            "2018-05-02": {
+              "old": {
+                "original_annual": 15333,
+                "revision": 581,
+                "later_comparative": 10933,
+                "baostock_original_derived": 845
+              },
+              "new": {
+                "original_annual": 23943,
+                "revision": 514,
+                "later_comparative": 2323,
+                "baostock_original_derived": 848
+              }
+            },
+            "2019-05-06": {
+              "old": {
+                "original_annual": 18449,
+                "later_comparative": 12593,
+                "revision": 524,
+                "baostock_original_derived": 665
+              },
+              "new": {
+                "original_annual": 28584,
+                "later_comparative": 2459,
+                "revision": 469,
+                "baostock_original_derived": 667
+              }
+            },
+            "2020-05-06": {
+              "old": {
+                "original_annual": 17544,
+                "later_comparative": 13447,
+                "revision": 442,
+                "baostock_original_derived": 624
+              },
+              "new": {
+                "original_annual": 27140,
+                "revision": 394,
+                "later_comparative": 3851,
+                "baostock_original_derived": 625
+              }
+            },
+            "2021-05-06": {
+              "old": {
+                "original_annual": 22624,
+                "later_comparative": 10687,
+                "revision": 589,
+                "baostock_original_derived": 552
+              },
+              "new": {
+                "original_annual": 29687,
+                "later_comparative": 3626,
+                "revision": 524,
+                "baostock_original_derived": 556
+              }
+            },
+            "2022-05-05": {
+              "old": {
+                "original_annual": 28405,
+                "revision": 406,
+                "later_comparative": 10516,
+                "baostock_original_derived": 330
+              },
+              "new": {
+                "original_annual": 34814,
+                "later_comparative": 4108,
+                "revision": 372,
+                "baostock_original_derived": 330
+              }
+            },
+            "2023-05-04": {
+              "old": {
+                "original_annual": 33785,
+                "later_comparative": 9816,
+                "revision": 11,
+                "baostock_original_derived": 267
+              },
+              "new": {
+                "original_annual": 39404,
+                "later_comparative": 4198,
+                "revision": 9,
+                "baostock_original_derived": 267
+              }
+            },
+            "2024-05-06": {
+              "old": {
+                "original_annual": 36506,
+                "later_comparative": 10133,
+                "revision": 7,
+                "baostock_original_derived": 217
+              },
+              "new": {
+                "original_annual": 41849,
+                "revision": 7,
+                "later_comparative": 4790,
+                "baostock_original_derived": 217
+              }
+            },
+            "2025-05-06": {
+              "old": {
+                "original_annual": 37780,
+                "later_comparative": 9978
+              },
+              "new": {
+                "original_annual": 42914,
+                "later_comparative": 4844
+              }
+            }
+          }
+        },
+        "totals": {
+          "group_transition_counts": {
+            "A->B": 1,
+            "A->U": 8,
+            "B->A": 3,
+            "B->U": 12
+          },
+          "entries_with_group_change": 24,
+          "field_changed_counts": {
+            "matched_conditions": 3651,
+            "benchmark_basis": 20,
+            "benchmark_return": 20,
+            "benchmark_status": 20,
+            "corporate_action_bridge_count": 20,
+            "delisted_during_hold": 20,
+            "entry_date": 20,
+            "entry_delay_days": 20,
+            "entry_price": 20,
+            "exit_date": 20,
+            "exit_defer_days": 20,
+            "exit_terminal_settlement": 20,
+            "good_outcome": 20,
+            "gross_return": 20,
+            "return_status": 20,
+            "rights_policy": 20,
+            "settled": 20,
+            "suspended_day_bridge_count": 20,
+            "exit_date_original": 1
+          },
+          "annual_source_transition_counts": {
+            "later_comparative->original_annual": 71696,
+            "revision->later_comparative": 3,
+            "revision->original_annual": 5
+          },
+          "annual_source_field_changed_counts": {
+            "parent_net_profit": 11327,
+            "total_profit": 11314,
+            "operating_profit": 11302,
+            "total_operating_revenue": 10991,
+            "total_equity": 8873,
+            "total_assets": 8871,
+            "total_equity_parent": 8718,
+            "revenue": 299,
+            "cf_from_operating": 3,
+            "income_tax": 3,
+            "total_liabilities": 3
+          },
+          "return_status_transitions": {
+            "PROVABLE->None": 20
+          },
+          "distinct_stocks_with_group_change_sample_only": 24,
+          "distinct_stocks_with_source_change_sample_only": 92,
+          "note": "distinct-stock counts here are lower bounds derived from the stored samples; per-cohort changed_entry_count is exact for the union of tracked fields"
+        }
+      },
+      "diff_primary_old_vs_baseline": {
+        "file": ".planning/2026-12-18-backtest-delivery/diff/diff_primary_old_vs_baseline.json",
+        "label": "primary old(pre-guard,sina5) vs baseline(first-guard,pre-later-revision-patch,sina6)",
+        "caveats": [
+          "old primary run used staging actions-sina5-terminals; baseline uses current actions-sina6-terminals staging (financial.parquet sha identical across both). Differences mix first-guard effect and sina5/sina6 data-version change.",
+          "baseline was run with the first guard (22b9944) BEFORE the later_revision period-mismatch patch and L MF-2(a); it is not the final result."
+        ],
+        "run_identity": {
+          "old": {
+            "run_id": "bt-0d4a1b2871fa0398",
+            "engine_version": "backtest_core_v1",
+            "generated_at": "2026-12-18T16:23:48.340971+08:00",
+            "verdict": "CERTIFIED",
+            "reason_codes": [],
+            "config_hash": "e2d7b7084947b294548b3c5b55d9890a3eac6a4bacdf9a35e1aaa4095d36b3b9",
+            "snapshot_hash": "3d3edc27eee2177091b78e6998a95fb589b10e4d9054e7ff620d2c4b5f77bc10",
+            "result_hash": "0d4a1b2871fa03989230f8d0a2b42b59a812c72b18690e9dba061423127a0329"
+          },
+          "new": {
+            "run_id": "bt-4439d724e2418fd9",
+            "engine_version": "backtest_core_v1",
+            "generated_at": "2026-12-18T21:56:39.425458+08:00",
+            "verdict": "CERTIFIED",
+            "reason_codes": [],
+            "config_hash": "e2d7b7084947b294548b3c5b55d9890a3eac6a4bacdf9a35e1aaa4095d36b3b9",
+            "snapshot_hash": "44fc3da9f72374991caf086bb65f4f9f22e155d4d4d04cc084ef372e216b9684",
+            "result_hash": "4439d724e2418fd9450858e0afb518213a2073f64eb1d24f02cc41bb2022683f"
+          },
+          "definition_name_old": "exploratory_quality_compounder_stock_walkforward_2022_2024_exec_bridge_exitdefer_entrysusp_dedup_suspbridge_exitdefer500_settlethroughdelisting",
+          "definition_name_new": "exploratory_quality_compounder_stock_walkforward_2022_2024_exec_bridge_exitdefer_entrysusp_dedup_suspbridge_exitdefer500_settlethroughdelisting",
+          "config_hash_same": true,
+          "snapshot_hash_same": false,
+          "result_hash_same": false
+        },
+        "overall": {
+          "old": {
+            "verdict": "CERTIFIED",
+            "reason_codes": [],
+            "overall_verdict": "CERTIFIED",
+            "payload_reason_codes": [],
+            "warnings": [
+              "ENTRY_DEFERRED_UP_TO_5_DAYS",
+              "ENTRY_SUSPENSION_DEFERRED_UP_TO_90_DAYS",
+              "SUSPENSION_ACTION_BRIDGED_EVENTS",
+              "SUSPENDED_DAY_COMPLETE_EVENTS_BRIDGED",
+              "EXIT_DEFERRED_ON_SUSPENSION",
+              "DELIST_SETTLEMENT_UNRESOLVED_ENTRIES",
+              "SOME_RETURNS_UNPROVABLE",
+              "ANNUAL_METRIC_SUPPLEMENT_DERIVED_BAOSTOCK",
+              "OFFICIAL_CNINFO_DIVIDEND_ACTION_OVERLAY",
+              "TERMINAL_SETTLEMENT_OVERLAY",
+              "SUSPENDED_THROUGH_DELISTING_TERMINAL_SETTLEMENT"
+            ]
+          },
+          "new": {
+            "verdict": "CERTIFIED",
+            "reason_codes": [],
+            "overall_verdict": "CERTIFIED",
+            "payload_reason_codes": [],
+            "warnings": [
+              "ENTRY_DEFERRED_UP_TO_5_DAYS",
+              "ENTRY_SUSPENSION_DEFERRED_UP_TO_90_DAYS",
+              "SUSPENSION_ACTION_BRIDGED_EVENTS",
+              "SUSPENDED_DAY_COMPLETE_EVENTS_BRIDGED",
+              "EXIT_DEFERRED_ON_SUSPENSION",
+              "DELIST_SETTLEMENT_UNRESOLVED_ENTRIES",
+              "SOME_RETURNS_UNPROVABLE",
+              "ANNUAL_METRIC_SUPPLEMENT_DERIVED_BAOSTOCK",
+              "OFFICIAL_CNINFO_DIVIDEND_ACTION_OVERLAY",
+              "TERMINAL_SETTLEMENT_OVERLAY",
+              "SUSPENDED_THROUGH_DELISTING_TERMINAL_SETTLEMENT"
+            ]
+          },
+          "warnings_added": [],
+          "warnings_removed": [],
+          "aggregate_diff": {
+            "ab_density_ratio_median": {
+              "old": 1.306827207328368,
+              "new": 1.302253074249663,
+              "delta": -0.004574133078705023
+            },
+            "density_A_median": {
+              "old": 0.40869565217391307,
+              "new": 0.41379310344827586,
+              "delta": 0.005097451274362785
+            },
+            "lift_median": {
+              "old": 1.2811189331448605,
+              "new": 1.2799592304752199,
+              "delta": -0.0011597026696406054
+            },
+            "median_return_B_median": {
+              "old": 0.019381640252835508,
+              "new": 0.01939955799049553,
+              "delta": 1.791773766002258e-05
+            }
+          },
+          "walk_forward_diff": {},
+          "old_summary": {
+            "in_sample": {
+              "available": true,
+              "n_cohorts": 6,
+              "aggregate": {
+                "n_cohorts": 6,
+                "verdict_counts": {
+                  "CERTIFIED": 6
+                },
+                "lift_median": 1.4078993899300347,
+                "ab_density_ratio_median": 1.4465392125631333,
+                "density_A_median": 0.37845496894409936,
+                "density_B_median": 0.29470011404205604,
+                "median_return_A_median": -0.004692506822355724,
+                "median_return_B_median": -0.0052124610145616035,
+                "windows_A_density_better": 5,
+                "windows_A_density_comparable": 6,
+                "windows_A_median_better": 4,
+                "windows_A_median_comparable": 6,
+                "cohort_overlap_warning": "cohorts may overlap when holding_days spans multiple formation dates; do not treat as iid",
+                "verdicts": [
+                  "CERTIFIED",
+                  "CERTIFIED",
+                  "CERTIFIED",
+                  "CERTIFIED",
+                  "CERTIFIED",
+                  "CERTIFIED"
+                ]
+              }
+            },
+            "oos": {
+              "available": true,
+              "has_oos_cohorts": true,
+              "claimable": true,
+              "n_cohorts": 3,
+              "aggregate": {
+                "n_cohorts": 3,
+                "verdict_counts": {
+                  "CERTIFIED": 3
+                },
+                "lift_median": 0.8342296201451131,
+                "ab_density_ratio_median": 0.8227091178820038,
+                "density_A_median": 0.4197952218430034,
+                "density_B_median": 0.5035445281346921,
+                "median_return_A_median": -0.05309783802763457,
+                "median_return_B_median": 0.09898939942208884,
+                "windows_A_density_better": 1,
+                "windows_A_density_comparable": 3,
+                "windows_A_median_better": 1,
+                "windows_A_median_comparable": 3,
+                "cohort_overlap_warning": "cohorts may overlap when holding_days spans multiple formation dates; do not treat as iid",
+                "verdicts": [
+                  "CERTIFIED",
+                  "CERTIFIED",
+                  "CERTIFIED"
+                ]
+              },
+              "in_sample_n_cohorts": 6,
+              "straddling_n_cohorts": 0,
+              "unassigned_n_cohorts": 0
+            }
+          },
+          "new_summary": {
+            "in_sample": {
+              "available": true,
+              "n_cohorts": 6,
+              "aggregate": {
+                "n_cohorts": 6,
+                "verdict_counts": {
+                  "CERTIFIED": 6
+                },
+                "lift_median": 1.3999463193454404,
+                "ab_density_ratio_median": 1.4377262761956584,
+                "density_A_median": 0.38022988505747124,
+                "density_B_median": 0.2947438743924176,
+                "median_return_A_median": -0.005627397485167274,
+                "median_return_B_median": -0.005203502145731592,
+                "windows_A_density_better": 5,
+                "windows_A_density_comparable": 6,
+                "windows_A_median_better": 4,
+                "windows_A_median_comparable": 6,
+                "cohort_overlap_warning": "cohorts may overlap when holding_days spans multiple formation dates; do not treat as iid",
+                "verdicts": [
+                  "CERTIFIED",
+                  "CERTIFIED",
+                  "CERTIFIED",
+                  "CERTIFIED",
+                  "CERTIFIED",
+                  "CERTIFIED"
+                ]
+              }
+            },
+            "oos": {
+              "available": true,
+              "has_oos_cohorts": true,
+              "claimable": true,
+              "n_cohorts": 3,
+              "aggregate": {
+                "n_cohorts": 3,
+                "verdict_counts": {
+                  "CERTIFIED": 3
+                },
+                "lift_median": 0.8340233319106559,
+                "ab_density_ratio_median": 0.8224884932861654,
+                "density_A_median": 0.4197952218430034,
+                "density_B_median": 0.5036561045867494,
+                "median_return_A_median": -0.05309783802763457,
+                "median_return_B_median": 0.09925187032418803,
+                "windows_A_density_better": 1,
+                "windows_A_density_comparable": 3,
+                "windows_A_median_better": 1,
+                "windows_A_median_comparable": 3,
+                "cohort_overlap_warning": "cohorts may overlap when holding_days spans multiple formation dates; do not treat as iid",
+                "verdicts": [
+                  "CERTIFIED",
+                  "CERTIFIED",
+                  "CERTIFIED"
+                ]
+              },
+              "in_sample_n_cohorts": 6,
+              "straddling_n_cohorts": 0,
+              "unassigned_n_cohorts": 0
+            }
+          }
+        },
+        "annual_metric_value_source": {
+          "old_totals": {
+            "original_annual": 200475,
+            "later_comparative": 94980,
+            "revision": 4032,
+            "baostock_original_derived": 4436
+          },
+          "new_totals": {
+            "original_annual": 267111,
+            "revision": 4030,
+            "later_comparative": 28346,
+            "baostock_original_derived": 4436
+          },
+          "totals_diff": {
+            "later_comparative": {
+              "old": 94980,
+              "new": 28346,
+              "delta": -66634
+            },
+            "original_annual": {
+              "old": 200475,
+              "new": 267111,
+              "delta": 66636
+            },
+            "revision": {
+              "old": 4032,
+              "new": 4030,
+              "delta": -2
+            }
+          },
+          "per_cohort_totals_diff": {
+            "2016-05-03": {
+              "old": {
+                "original_annual": 13402,
+                "later_comparative": 7965,
+                "revision": 838,
+                "baostock_original_derived": 411
+              },
+              "new": {
+                "original_annual": 20000,
+                "revision": 836,
+                "later_comparative": 1369,
+                "baostock_original_derived": 411
+              }
+            },
+            "2017-05-02": {
+              "old": {
+                "original_annual": 14427,
+                "later_comparative": 8890,
+                "revision": 634,
+                "baostock_original_derived": 525
+              },
+              "new": {
+                "original_annual": 21692,
+                "later_comparative": 1625,
+                "revision": 634,
+                "baostock_original_derived": 525
+              }
+            },
+            "2018-05-02": {
+              "old": {
+                "original_annual": 15333,
+                "revision": 581,
+                "later_comparative": 10933,
+                "baostock_original_derived": 845
+              },
+              "new": {
+                "original_annual": 23943,
+                "revision": 581,
+                "later_comparative": 2323,
+                "baostock_original_derived": 845
+              }
+            },
+            "2019-05-06": {
+              "old": {
+                "original_annual": 18449,
+                "later_comparative": 12593,
+                "revision": 524,
+                "baostock_original_derived": 665
+              },
+              "new": {
+                "original_annual": 28583,
+                "later_comparative": 2459,
+                "revision": 524,
+                "baostock_original_derived": 665
+              }
+            },
+            "2020-05-06": {
+              "old": {
+                "original_annual": 17544,
+                "later_comparative": 13447,
+                "revision": 442,
+                "baostock_original_derived": 624
+              },
+              "new": {
+                "original_annual": 27140,
+                "later_comparative": 3851,
+                "revision": 442,
+                "baostock_original_derived": 624
+              }
+            },
+            "2021-05-06": {
+              "old": {
+                "original_annual": 22624,
+                "later_comparative": 10687,
+                "revision": 589,
+                "baostock_original_derived": 552
+              },
+              "new": {
+                "original_annual": 29687,
+                "later_comparative": 3624,
+                "revision": 589,
+                "baostock_original_derived": 552
+              }
+            },
+            "2022-05-05": {
+              "old": {
+                "original_annual": 28405,
+                "revision": 406,
+                "later_comparative": 10516,
+                "baostock_original_derived": 330
+              },
+              "new": {
+                "original_annual": 34814,
+                "revision": 406,
+                "later_comparative": 4107,
+                "baostock_original_derived": 330
+              }
+            },
+            "2023-05-04": {
+              "old": {
+                "original_annual": 33785,
+                "later_comparative": 9816,
+                "revision": 11,
+                "baostock_original_derived": 267
+              },
+              "new": {
+                "original_annual": 39403,
+                "later_comparative": 4198,
+                "revision": 11,
+                "baostock_original_derived": 267
+              }
+            },
+            "2024-05-06": {
+              "old": {
+                "original_annual": 36506,
+                "later_comparative": 10133,
+                "revision": 7,
+                "baostock_original_derived": 217
+              },
+              "new": {
+                "original_annual": 41849,
+                "later_comparative": 4790,
+                "revision": 7,
+                "baostock_original_derived": 217
+              }
+            }
+          }
+        },
+        "totals": {
+          "group_transition_counts": {
+            "A->B": 1,
+            "A->U": 2,
+            "B->A": 3,
+            "B->U": 3
+          },
+          "entries_with_group_change": 9,
+          "field_changed_counts": {
+            "matched_conditions": 3394,
+            "benchmark_basis": 5,
+            "benchmark_return": 5,
+            "benchmark_status": 5,
+            "corporate_action_bridge_count": 5,
+            "delisted_during_hold": 5,
+            "entry_date": 5,
+            "entry_delay_days": 5,
+            "entry_price": 5,
+            "exit_date": 5,
+            "exit_defer_days": 5,
+            "exit_terminal_settlement": 5,
+            "good_outcome": 5,
+            "gross_return": 5,
+            "return_status": 5,
+            "rights_policy": 5,
+            "settled": 5,
+            "suspended_day_bridge_count": 5
+          },
+          "annual_source_transition_counts": {
+            "later_comparative->original_annual": 66634,
+            "revision->original_annual": 2
+          },
+          "annual_source_field_changed_counts": {
+            "parent_net_profit": 10507,
+            "total_profit": 10494,
+            "operating_profit": 10483,
+            "total_operating_revenue": 10202,
+            "total_assets": 8271,
+            "total_equity": 8267,
+            "total_equity_parent": 8135,
+            "revenue": 271,
+            "cf_from_operating": 2,
+            "income_tax": 2,
+            "total_liabilities": 2
+          },
+          "return_status_transitions": {
+            "PROVABLE->None": 5
+          },
+          "distinct_stocks_with_group_change_sample_only": 9,
+          "distinct_stocks_with_source_change_sample_only": 81,
+          "note": "distinct-stock counts here are lower bounds derived from the stored samples; per-cohort changed_entry_count is exact for the union of tracked fields"
+        }
+      }
+    },
+    "industry_history": {
+      "artifact": ".planning/2026-12-18-backtest-delivery/industry/industry_history.json",
+      "csv": ".planning/2026-12-18-backtest-delivery/industry/industry_history.csv",
+      "sha256": "f9485f41454690477c2aef8c9d635622e5b3e295a9f8b1b987217286b238ae96",
+      "schema_version": "industry_history_v1",
+      "trust": {
+        "level": "research_approximate",
+        "banner": "研究用近似 · 非官方认证 PIT：行业分类按法定披露日/年报可见代理（未逐份官方认证），财务按原报原值优先清洗；仅行业层面研究/筛选，不构成 alpha 或投资建议",
+        "official_certified": false,
+        "pit_claimed": false,
+        "backtest_eligible": false,
+        "alpha_claimed": false,
+        "investment_advice": false
+      },
+      "coverage": {
+        "target_years": [
+          2018,
+          2019,
+          2020,
+          2021,
+          2022,
+          2023,
+          2024
+        ],
+        "n_year_industries": 133,
+        "n_cells": 2128,
+        "cells_ok": 1958,
+        "cells_null": 170,
+        "cells_ok_rate": 0.9201,
+        "by_metric": {
+          "roic_nopat_median": {
+            "cells": 133,
+            "ok": 122,
+            "null": 11,
+            "ok_rate": 0.9173,
+            "null_reasons": {
+              "no_effective_roic_nopat": 11
+            }
+          },
+          "roic_nopat_median_5y": {
+            "cells": 133,
+            "ok": 114,
+            "null": 19,
+            "ok_rate": 0.8571,
+            "null_reasons": {
+              "missing_periods:2014,2015,2016,2017,2018": 1,
+              "missing_periods:2015,2016,2017,2018,2019": 1,
+              "missing_periods:2016,2017,2018,2019,2020": 1,
+              "missing_periods:2017,2018,2019,2020,2021": 1,
+              "missing_periods:2018,2019,2020,2021,2022": 1,
+              "missing_periods:2019,2020,2021,2022,2023": 1,
+              "missing_periods:2020": 5,
+              "missing_periods:2020,2021": 4,
+              "missing_periods:2020,2021,2022,2023,2024": 1,
+              "missing_periods:2022": 3
+            }
+          },
+          "roic_operating_median_5y": {
+            "cells": 133,
+            "ok": 122,
+            "null": 11,
+            "ok_rate": 0.9173,
+            "null_reasons": {
+              "missing_periods:2014,2015,2016,2017,2018": 1,
+              "missing_periods:2015,2016,2017,2018,2019": 1,
+              "missing_periods:2016,2017,2018,2019,2020": 1,
+              "missing_periods:2017,2018,2019,2020,2021": 1,
+              "missing_periods:2018,2019,2020,2021,2022": 1,
+              "missing_periods:2019,2020,2021,2022": 1,
+              "missing_periods:2020": 4,
+              "missing_periods:2020,2021,2022,2024": 1
+            }
+          },
+          "roic_hurdle_share": {
+            "cells": 133,
+            "ok": 122,
+            "null": 11,
+            "ok_rate": 0.9173,
+            "null_reasons": {
+              "no_effective_roic": 11
+            }
+          },
+          "profit_growth_volatility": {
+            "cells": 133,
+            "ok": 91,
+            "null": 42,
+            "ok_rate": 0.6842,
+            "null_reasons": {
+              "missing_profit_years": 2,
+              "nonpositive_profit_base": 40
+            }
+          },
+          "profit_loss_year_count": {
+            "cells": 133,
+            "ok": 133,
+            "null": 0,
+            "ok_rate": 1.0,
+            "null_reasons": {}
+          },
+          "cr3": {
+            "cells": 133,
+            "ok": 126,
+            "null": 7,
+            "ok_rate": 0.9474,
+            "null_reasons": {
+              "fewer_than_3_revenue_observations": 7
+            }
+          },
+          "cr5": {
+            "cells": 133,
+            "ok": 124,
+            "null": 9,
+            "ok_rate": 0.9323,
+            "null_reasons": {
+              "fewer_than_5_revenue_observations": 9
+            }
+          },
+          "hhi": {
+            "cells": 133,
+            "ok": 132,
+            "null": 1,
+            "ok_rate": 0.9925,
+            "null_reasons": {
+              "no_positive_revenue": 1
+            }
+          },
+          "leader_top3_stability": {
+            "cells": 133,
+            "ok": 126,
+            "null": 7,
+            "ok_rate": 0.9474,
+            "null_reasons": {
+              "fewer_than_3_current_leader_revenue": 7
+            }
+          },
+          "capex_to_ocf": {
+            "cells": 133,
+            "ok": 126,
+            "null": 7,
+            "ok_rate": 0.9474,
+            "null_reasons": {
+              "INVALID_DENOMINATOR": 6,
+              "missing_ocf_or_capex": 1
+            }
+          },
+          "fcf_to_net_profit": {
+            "cells": 133,
+            "ok": 108,
+            "null": 25,
+            "ok_rate": 0.812,
+            "null_reasons": {
+              "INVALID_DENOMINATOR": 24,
+              "missing_fcf_or_net_profit": 1
+            }
+          },
+          "pe_median": {
+            "cells": 133,
+            "ok": 127,
+            "null": 6,
+            "ok_rate": 0.9549,
+            "null_reasons": {
+              "no_positive_earnings_or_price": 6
+            }
+          },
+          "pb_median": {
+            "cells": 133,
+            "ok": 131,
+            "null": 2,
+            "ok_rate": 0.985,
+            "null_reasons": {
+              "no_positive_equity_or_price": 2
+            }
+          },
+          "pe_percentile": {
+            "cells": 133,
+            "ok": 126,
+            "null": 7,
+            "ok_rate": 0.9474,
+            "null_reasons": {
+              "insufficient_valuation_history": 7
+            }
+          },
+          "pb_percentile": {
+            "cells": 133,
+            "ok": 128,
+            "null": 5,
+            "ok_rate": 0.9624,
+            "null_reasons": {
+              "insufficient_valuation_history": 5
+            }
+          }
+        },
+        "by_year": {
+          "2018": {
+            "n_industries": 19,
+            "cells": 304,
+            "ok": 288,
+            "null": 16,
+            "ok_rate": 0.9474
+          },
+          "2019": {
+            "n_industries": 19,
+            "cells": 304,
+            "ok": 285,
+            "null": 19,
+            "ok_rate": 0.9375
+          },
+          "2020": {
+            "n_industries": 19,
+            "cells": 304,
+            "ok": 276,
+            "null": 28,
+            "ok_rate": 0.9079
+          },
+          "2021": {
+            "n_industries": 19,
+            "cells": 304,
+            "ok": 277,
+            "null": 27,
+            "ok_rate": 0.9112
+          },
+          "2022": {
+            "n_industries": 19,
+            "cells": 304,
+            "ok": 273,
+            "null": 31,
+            "ok_rate": 0.898
+          },
+          "2023": {
+            "n_industries": 19,
+            "cells": 304,
+            "ok": 279,
+            "null": 25,
+            "ok_rate": 0.9178
+          },
+          "2024": {
+            "n_industries": 19,
+            "cells": 304,
+            "ok": 280,
+            "null": 24,
+            "ok_rate": 0.9211
+          }
+        }
+      },
+      "provenance": {
+        "source": "backtest-db",
+        "db_layout": "backtest-duckdb",
+        "db_imported_at": "2026-12-18T13:45:09.887091+00:00",
+        "data_snapshot_hash": "48ab64bf7e91bcd23edd79acc08e63530c7f07bfe490ed434cc9468d798c92ac",
+        "build_seconds": 986.8,
+        "load_seconds": 678.9,
+        "taxonomy_basis": {
+          "by_target_year": {
+            "2018": "csrc_2012",
+            "2019": "csrc_2012",
+            "2020": "csrc_2012",
+            "2021": "csrc_2012",
+            "2022": "csrc_2012",
+            "2023": "csrc_2012",
+            "2024": "capco_association"
+          },
+          "as_of_by_target_year": {
+            "2018": "2019-05-06",
+            "2019": "2020-05-06",
+            "2020": "2021-05-06",
+            "2021": "2022-05-06",
+            "2022": "2023-05-06",
+            "2023": "2024-05-06",
+            "2024": "2025-05-06"
+          },
+          "rule": "as_of year <= 2024 → csrc_2012 (L1); as_of year >= 2025 → capco_association (L1)",
+          "certified": false,
+          "note": "all labels certified=False; available_at from statutory deadline / annual-report visible proxy; L selects latest label per taxonomy (latest-restated), NOT as-of historical membership"
+        }
+      },
+      "years": {
+        "2018": {
+          "target_year": 2018,
+          "as_of": "2019-05-06",
+          "taxonomy": "csrc_2012",
+          "n_industries": 19,
+          "n_universe_listed_asof": 3626,
+          "n_industry_unknown": 0,
+          "n_stocks_mapped": 3626,
+          "coverage": {
+            "n_industries": 19,
+            "n_stocks_sum": 3626,
+            "n_financial_valid_sum": 1849,
+            "n_price_valid_sum": 3363,
+            "n_universe_listed_asof": 3626,
+            "n_industry_unknown": 0,
+            "annual_report_coverage_weighted": 0.5099,
+            "price_and_shares_coverage_weighted": 0.9275,
+            "cells": 304,
+            "ok_cells": 288,
+            "ok_rate": 0.9474,
+            "annual_metric_value_source_counts_total": {
+              "later_comparative": 685,
+              "original_annual": 17787,
+              "revision": 2028
+            }
+          },
+          "verdict": "PARTIAL",
+          "reason_codes": [
+            "latest_restated_descriptive_only",
+            "backtest_eligible=false"
+          ],
+          "run_id": "bt-851e45ae82f02858",
+          "snapshot_hash": "48ab64bf7e91bcd23edd79acc08e63530c7f07bfe490ed434cc9468d798c92ac"
+        },
+        "2019": {
+          "target_year": 2019,
+          "as_of": "2020-05-06",
+          "taxonomy": "csrc_2012",
+          "n_industries": 19,
+          "n_universe_listed_asof": 3848,
+          "n_industry_unknown": 0,
+          "n_stocks_mapped": 3848,
+          "coverage": {
+            "n_industries": 19,
+            "n_stocks_sum": 3848,
+            "n_financial_valid_sum": 1922,
+            "n_price_valid_sum": 3599,
+            "n_universe_listed_asof": 3848,
+            "n_industry_unknown": 0,
+            "annual_report_coverage_weighted": 0.4995,
+            "price_and_shares_coverage_weighted": 0.9353,
+            "cells": 304,
+            "ok_cells": 285,
+            "ok_rate": 0.9375,
+            "annual_metric_value_source_counts_total": {
+              "later_comparative": 1303,
+              "original_annual": 17723,
+              "revision": 1920
+            }
+          },
+          "verdict": "PARTIAL",
+          "reason_codes": [
+            "latest_restated_descriptive_only",
+            "backtest_eligible=false"
+          ],
+          "run_id": "bt-2437a65a88745331",
+          "snapshot_hash": "48ab64bf7e91bcd23edd79acc08e63530c7f07bfe490ed434cc9468d798c92ac"
+        },
+        "2020": {
+          "target_year": 2020,
+          "as_of": "2021-05-06",
+          "taxonomy": "csrc_2012",
+          "n_industries": 19,
+          "n_universe_listed_asof": 4349,
+          "n_industry_unknown": 42,
+          "n_stocks_mapped": 4307,
+          "coverage": {
+            "n_industries": 19,
+            "n_stocks_sum": 4307,
+            "n_financial_valid_sum": 2788,
+            "n_price_valid_sum": 4079,
+            "n_universe_listed_asof": 4349,
+            "n_industry_unknown": 42,
+            "annual_report_coverage_weighted": 0.6473,
+            "price_and_shares_coverage_weighted": 0.9471,
+            "cells": 304,
+            "ok_cells": 276,
+            "ok_rate": 0.9079,
+            "annual_metric_value_source_counts_total": {
+              "later_comparative": 1950,
+              "original_annual": 27060,
+              "revision": 2072
+            }
+          },
+          "verdict": "PARTIAL",
+          "reason_codes": [
+            "latest_restated_descriptive_only",
+            "backtest_eligible=false"
+          ],
+          "run_id": "bt-de6ab7a6b03fb821",
+          "snapshot_hash": "48ab64bf7e91bcd23edd79acc08e63530c7f07bfe490ed434cc9468d798c92ac"
+        },
+        "2021": {
+          "target_year": 2021,
+          "as_of": "2022-05-06",
+          "taxonomy": "csrc_2012",
+          "n_industries": 19,
+          "n_universe_listed_asof": 4810,
+          "n_industry_unknown": 80,
+          "n_stocks_mapped": 4730,
+          "coverage": {
+            "n_industries": 19,
+            "n_stocks_sum": 4730,
+            "n_financial_valid_sum": 3424,
+            "n_price_valid_sum": 4519,
+            "n_universe_listed_asof": 4810,
+            "n_industry_unknown": 80,
+            "annual_report_coverage_weighted": 0.7239,
+            "price_and_shares_coverage_weighted": 0.9554,
+            "cells": 304,
+            "ok_cells": 277,
+            "ok_rate": 0.9112,
+            "annual_metric_value_source_counts_total": {
+              "later_comparative": 3284,
+              "original_annual": 34555,
+              "revision": 1252
+            }
+          },
+          "verdict": "PARTIAL",
+          "reason_codes": [
+            "latest_restated_descriptive_only",
+            "backtest_eligible=false"
+          ],
+          "run_id": "bt-c6fedd20a25184d8",
+          "snapshot_hash": "48ab64bf7e91bcd23edd79acc08e63530c7f07bfe490ed434cc9468d798c92ac"
+        },
+        "2022": {
+          "target_year": 2022,
+          "as_of": "2023-05-06",
+          "taxonomy": "csrc_2012",
+          "n_industries": 19,
+          "n_universe_listed_asof": 5173,
+          "n_industry_unknown": 184,
+          "n_stocks_mapped": 4989,
+          "coverage": {
+            "n_industries": 19,
+            "n_stocks_sum": 4989,
+            "n_financial_valid_sum": 3867,
+            "n_price_valid_sum": 4827,
+            "n_universe_listed_asof": 5173,
+            "n_industry_unknown": 184,
+            "annual_report_coverage_weighted": 0.7751,
+            "price_and_shares_coverage_weighted": 0.9675,
+            "cells": 304,
+            "ok_cells": 273,
+            "ok_rate": 0.898,
+            "annual_metric_value_source_counts_total": {
+              "later_comparative": 3604,
+              "original_annual": 40717,
+              "revision": 261
+            }
+          },
+          "verdict": "PARTIAL",
+          "reason_codes": [
+            "latest_restated_descriptive_only",
+            "backtest_eligible=false"
+          ],
+          "run_id": "bt-af606059ba565dfe",
+          "snapshot_hash": "48ab64bf7e91bcd23edd79acc08e63530c7f07bfe490ed434cc9468d798c92ac"
+        },
+        "2023": {
+          "target_year": 2023,
+          "as_of": "2024-05-06",
+          "taxonomy": "csrc_2012",
+          "n_industries": 19,
+          "n_universe_listed_asof": 5367,
+          "n_industry_unknown": 241,
+          "n_stocks_mapped": 5126,
+          "coverage": {
+            "n_industries": 19,
+            "n_stocks_sum": 5126,
+            "n_financial_valid_sum": 4134,
+            "n_price_valid_sum": 5019,
+            "n_universe_listed_asof": 5367,
+            "n_industry_unknown": 241,
+            "annual_report_coverage_weighted": 0.8065,
+            "price_and_shares_coverage_weighted": 0.9791,
+            "cells": 304,
+            "ok_cells": 279,
+            "ok_rate": 0.9178,
+            "annual_metric_value_source_counts_total": {
+              "later_comparative": 4120,
+              "original_annual": 43615,
+              "revision": 163
+            }
+          },
+          "verdict": "PARTIAL",
+          "reason_codes": [
+            "latest_restated_descriptive_only",
+            "backtest_eligible=false"
+          ],
+          "run_id": "bt-ac7efba58f724a82",
+          "snapshot_hash": "48ab64bf7e91bcd23edd79acc08e63530c7f07bfe490ed434cc9468d798c92ac"
+        },
+        "2024": {
+          "target_year": 2024,
+          "as_of": "2025-05-06",
+          "taxonomy": "capco_association",
+          "n_industries": 19,
+          "n_universe_listed_asof": 5414,
+          "n_industry_unknown": 241,
+          "n_stocks_mapped": 5173,
+          "coverage": {
+            "n_industries": 19,
+            "n_stocks_sum": 5173,
+            "n_financial_valid_sum": 4219,
+            "n_price_valid_sum": 5096,
+            "n_universe_listed_asof": 5414,
+            "n_industry_unknown": 241,
+            "annual_report_coverage_weighted": 0.8156,
+            "price_and_shares_coverage_weighted": 0.9851,
+            "cells": 304,
+            "ok_cells": 280,
+            "ok_rate": 0.9211,
+            "annual_metric_value_source_counts_total": {
+              "later_comparative": 4170,
+              "original_annual": 44933,
+              "revision": 59
+            }
+          },
+          "verdict": "PARTIAL",
+          "reason_codes": [
+            "latest_restated_descriptive_only",
+            "backtest_eligible=false"
+          ],
+          "run_id": "bt-a3b83cebdb85b67c",
+          "snapshot_hash": "48ab64bf7e91bcd23edd79acc08e63530c7f07bfe490ed434cc9468d798c92ac"
+        }
+      },
+      "not_covered": [
+        "industry_stock_long_run_return_median_5y",
+        "industry_stock_long_run_return_median_10y",
+        "industry_stock_positive_return_share",
+        "pe_pb_10y_daily_percentile",
+        "leader_10y_stability",
+        "profit_volatility_10y",
+        "dynamic_asof_industry_membership",
+        "whole_industry_market_share",
+        "ttm_alignment"
+      ],
+      "limitations_count": 14,
+      "evidence_file": ".planning/2026-12-18-backtest-delivery/industry/industry_history_evidence.json",
+      "cli": "scripts/industry_screen.py",
+      "tests": "tests/regression/test_industry_screen.py",
+      "ind_evidence_keys": [
+        "artifact",
+        "build_notes",
+        "build_seconds",
+        "checks",
+        "coverage",
+        "data_snapshot_hash",
+        "db_imported_at",
+        "db_layout",
+        "effective_coverage_by_year",
+        "engine",
+        "examples_latest_year",
+        "limitations",
+        "load_seconds",
+        "metrics",
+        "not_covered",
+        "notes_patched_at",
+        "observed_resources",
+        "old_l_artifact_comparison",
+        "purpose",
+        "schema_version"
+      ]
+    },
+    "reviews": {
+      "data": {
+        "prelim": ".planning/2026-12-18-backtest-delivery/reviews/review-data-prelim.md",
+        "final": ".planning/2026-12-18-backtest-delivery/reviews/review-data-final.md",
+        "verdict": "D1 PASS / D2 PASS / D3 PASS / guard PASS; zero blocking must-fix (review-data-final.md, final update 23:15)"
+      },
+      "result": {
+        "final": ".planning/2026-12-18-backtest-delivery/reviews/review-result-final.md",
+        "verdict": "D5 PASS / D4 PASS (PARTIAL/exploratory, not alpha) / final red-team PASS; 0 must-fix after 4 factual fixes"
+      },
+      "fixed_during_review": [
+        "214 2019 median_B 0.0194 -> -0.0298",
+        "214 D4 text 2017/2018/2020 negative -> 2017/2020 negative",
+        "diff_summary primary source total 303,925 -> 303,525 (-398); OOS formation 2022-2024",
+        "review-data benchmark price-index -> total-return (benchmark_basis=total_return_index, price_index_only_benchmark=false)"
+      ]
+    }
+  }
+}

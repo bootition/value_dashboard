@@ -1,6 +1,7 @@
 ---
 title: Gemini 行业量化与回测数据就绪度审查
-status: approved
+status: superseded
+superseded-by: reports/214
 category: reports
 created: 2026-12-16
 last-reviewed: 2026-12-16

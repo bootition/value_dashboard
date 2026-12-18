@@ -3,7 +3,7 @@ title: 运行期硬约束知识库（Ops Knowledge Base）
 status: approved
 category: runbooks
 created: 2026-09-01
-last-reviewed: 2026-12-17
+last-reviewed: 2026-12-18
 supersedes: null
 ---
 
@@ -991,3 +991,13 @@ supersedes: null
 | D-FIELD-VERSION | **财务事实必须至少按“股票+报告期+字段+公告”留版本，旧值不可在维修时抹掉。** 本期 Alpha 的原公告与后续更正实际不同，本库相同字段仍为原值且公告日期为空；其他科目仍为原公告值，不能用整期覆盖把全部科目伪作新公告发布 | 同一证据 `#local_before_vs_corrected`；`reports/213` §2–3 |
 | D-UPDATE-FIX | **追查更新问题时必须沿“公告→源返回→字段→版本→投影”查，不可仅怪表名。** 该次更正对应的source_audit只看到原值匹配批次，没有新值批次；下一步要核实实际源返回与映射，而不能把公告登记存在当作财务修正已生效 | 同一证据 `#local_audit_before_corrected`；`reports/213` §2C、§3.3 |
 | D-CLEANING-ORDER | **清洗不是看见不完美的数据就删。** 保留原公告和更正规值，将现有视图作为按字段得到的最新投影，以隔离导入/幂等/时点回归为顺序；历史证券、无效复权记录和原始公告不可因“整理数据库”直接删除。先证源并提供正确映射，再改正式表 | `reports/213` §3–4；`reports/211`、`reports/212`（P0基础与版本约束） |
+
+## 67. 2026-12-18 回测数据入库与长期回测交付（`reports/214`）
+
+| # | 硬约束/事实 | 依据 |
+|---|---|---|
+| D-BACKTEST-SCHEMA | **正式库新增隔离 `backtest` schema**（11 表 + `dataset_manifest`；23,304,194 行来自 staging `backtest-staging-supplemented-baostock-actions-sina6-terminals`，`schema_version=backtest-schema-v1`，`imported_at=2026-12-18T13:45:09Z`）。旧 `main` 89 对象（70 表+19 视图）未动、SQLite 未动；`scripts/import_backtest_db.py --verify-only` PASS。**只允许经该导入器（唯一写者）写 `backtest`**；`--replace` 只重建 `backtest` 内对象（会 drop 未来额外 backtest 表，先协调）。`--verify-only` 对旧 main 指纹是严格校验：以后 main 合法变更会让 verify 报 `old_tables_unchanged`、普通 import 要求 `--replace`，须按 report/脚本说明处理，不能绕过 | `docs/evidence/evidence-backtest-delivery-2026-12-18.json#facts.backtest_db_import`；`.planning/2026-12-18-backtest-delivery/db-import/NOTES.md`；`reports/214` §2 |
+| D-BACKTEST-BACKUP | **写前整库备份在 `data/backup_accept/valuedashboard.PRE-BACKTEST-20261218.duckdb`**（30,917,275,648 B；sha256 `69411e0a577aa369c46dacd69901ed91f87851bee36997cb4e28f0dcb764f3af`，与写前原库 sha 一致）。回滚=关闭所有 DB 客户端后拷回覆盖。**保留期限未定：不得无登记删除**；后续确认稳定后再在 STATUS/本表登记清理。正式库 30,917,275,648→31,592,820,736 B（+0.63 GiB）；旧 main 指纹 `e83b41fd…` before==after | 同上；`db-import/backup-info.json`、`verify-result.json`；`reports/214` §2 |
+| D-BACKTEST-SOURCE | **回测读正式库：`backtest run --source db --db-path <正式库>`**；默认 `--source staging` 兼容旧用法；`--staging-dir` 与 db 互斥。DB 读取器只读、`source_manifest` 标 `layout=backtest-duckdb`、`hash_verified=true`+`hash_verification_stage=import`（**不声称读时重算表 hash**）；worktree 无 `data/`，全量 DB run 必须显式传正式库路径（默认 `<仓库根>/data/valuedashboard.duckdb` 只在主仓成立） | `reports/214` §3；`.planning/2026-12-18-backtest-delivery/engine-db/README.md`；`reviews/review-data-final.md` |
+| D-BACKTEST-GUARD | **财务版本 guard（T1/L）**：`first_disclosure_status='later_revision'` 且 `cninfo_report_period_mismatch is False` → 保留 revision 优先（已验证同期间更正）；True/None → 隔离回退 original/first（C4 certified 可恢复）；L 同样只认 verified mismatch=False later_revision；`not_applicable_later_version×restatement` 类真重述（600518 型）仍按 fail-safe 隔离保留待 C4。新增字段 `FinancialObservation.cninfo_report_period_mismatch` 进入 canonicalize → **旧 snapshot hash 不可复现**（old 3d3edc→baseline 44fc3da9→final 见 provenance）。已知残余：`original_confirmed×correction`（当前 0 行）、quarterly `first_observed_later_comparative`、`cninfo_unverified` fallback 未加门，披露不阻塞 | `reports/214` §4.0；`diff/guard_provenance.json`、`diff/guard_patch.diff`；`reviews/review-data-prelim.md` |
+| D-BACKTEST-IND | **行业历史指标是研究用近似、非官方认证 PIT**：`scripts/industry_screen.py` 输出 target 2018–2024 ×19 行业×16 指标；taxonomy target 2018–2023=`csrc_2012`、target 2024=`capco_association`（断点，不可严格同比）；标签全 `certified=0`，L latest-restated **最新标签回填（非逐期 as-of 成员）**；ROIC/capex/fcf 用 `not_mapped` L-only 派生输入；ROIC 有效覆盖 ~20–29%（5y 15–21%）；**不得进回测/认证/alpha**、不称「可信行业面板/行业 ROIC 认证」。artifact 默认在 planning（gitignored），`--build` 从正式库重算（约 16min、峰值 ~18GB）；未写 `backtest.industry_panel_history` | `reports/214` §6；`.planning/2026-12-18-backtest-delivery/industry/industry_history.json`（`not_covered`/`limitations`）；`reviews/review-result-*.md` |

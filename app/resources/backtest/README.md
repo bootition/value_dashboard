@@ -5,6 +5,15 @@ for the long-history backtest engine. It is a thin wrapper around
 `app.core.backtest.run_backtest`; it does not relax any PIT, history, ST/halt,
 total-return, industry-certification or verdict gate.
 
+> ## 2026-12-18 本轮交付（当前有效；以本块 + `docs/reports/214_BACKTEST_DELIVERY_2026-12-18.md` + `docs/STATUS.md` 为准）
+>
+> - **正式库 `backtest` schema（隔离）**：11 表 + `dataset_manifest`（**23,304,194 行**；staging `backtest-staging-supplemented-baostock-actions-sina6-terminals`；`schema_version=backtest-schema-v1`，`imported_at=2026-12-18T13:45:09Z`）。旧 `main` 89 对象未动、SQLite 未动；写前备份 `data/backup_accept/valuedashboard.PRE-BACKTEST-20261218.duckdb`（28.79 GiB，sha256 `69411e0a…`）；`uv run --locked python scripts/import_backtest_db.py --verify-only` PASS（16 checks）。只允许该导入器写 `backtest`；`--replace` 只重建 backtest 内对象。
+> - **回测读正式库**：`backtest run --source db --db-path <正式库>`（只读）；默认 `--source staging` 兼容；`--staging-dir` 与 db 互斥；本 worktree 无 `data/`，全量 DB run 必须显式传 `D:\Mr.Q\掌控经济\value-dashboard\data\valuedashboard.duckdb`。DB vs staging 100 码等价（snapshot `68ec9a85…` / `f514147b…`）；full primary 已从 DB 实跑（run `bt-a6d230f50db6e4e8`，18.6min）。
+> - **guard 最终版重跑（`--source db`）**：`primary 2016–2024`：**CERTIFIED 9/9**，A 1,947 / B 29,339 / U 74 / E 4,737，lift 中位 1.281119，OOS 3 窗 lift 0.832679（A 密度 41.98% vs B 50.37%；A 胜 1/3 → 反向，无 alpha）；`extended 2016–2025`：**CERTIFIED 10/10**，A 2,121 / B 33,953 / U 132 / E 5,037，lift 中位 1.183540，OOS 4 窗 lift 0.814720（A 39.20% vs B 48.21%；A 胜 1/4 → 反向，无 alpha）。旧 **primary 9/9、extended 10/10 是 guard 前历史，已被取代，不再作当前有效证书**。guard 相对旧：`later_revision` period-mismatch 隔离 + L 一致化；target-year revision 4,032→3,615；逐窗 diff 与证据见 `reports/214` §4。
+> - **5 年持有近似 A/B**：`app/resources/backtest/exploratory_quality_compounder_stock_longhold_5y.json`（2016–2020 五 cohort；基础 exit=entry+1249 交易日收盘 → 2021-06-22..2025-07-01，约 5.13–5.15 自然年；实际 exit 因停牌顺延至 2025-08-19、max effective 1459 交易日；`--source db`，run `bt-fae446f0d17ac5a8`）。**verdict PARTIAL，5/5 窗 PARTIAL**，原因 `no_walk_forward_split` + `return_unprovable_ratio_above_threshold`；A 848 / B 13,606 / U 66 / E 2,487；lift 中位 1.203701；A 密度中位 41.07% vs B 40.57%；A 中位 +4.26% vs B −6.50%；A 密度/中位各胜 4/5；**2020 窗反向**（lift 0.6962）；UNPROVABLE 439/14,454=3.04%（B 434，逐窗 2.51–3.81% 全 >1% 阈值；B 349 退市仅 25 settled、324 未结），median/halved 只在 PROVABLE 子样本算、会低估 B 退市风险。exploratory，**不称 OOS/alpha/可信**；5 窗重叠非 iid；`good_outcome=beat_benchmark` 为持有期累计总回报跑赢 000300 官方 TR，不是文档年化 12%/超额 30% 标尺；A/B 仅公司质量四条，不含行业四维联合筛选。
+> - **行业历史指标 + 筛选**：`uv run --locked python scripts/industry_screen.py --year 2024`（`--metric/--min/--max/--industry/--top/--json`；`--build` 从正式库重算约 16min、峰值约 18GB）。target 2018–2024 × 19 行业 × 16 指标 = 2,128 格（1,958 ok / 170 null，全部带原因不填 0）；**研究用近似、非官方认证 PIT**：taxonomy 2018–2023=`csrc_2012`、2024=`capco_association`；L latest-restated 最新标签回填（非逐期 as-of 成员）；ROIC 有效覆盖约 20–29%（5y 15–21%）。只用于行业层面研究/筛选，不进回测/认证/alpha；artifact 在 `.planning/2026-12-18-backtest-delivery/industry/`（gitignored，可 `--build` 重算）。
+> - 下文 `### 当前回测范围声明`、T1/L 审计告警等内容为 **2026-12-18 之前的历史**，保留追溯；与本节不一致处以本节、`docs/reports/214`、`docs/STATUS.md` 为准。
+
 ### 当前回测范围声明（Scope Statement，2026-12-18；Lead adopted；review39 CONDITIONAL SIGN；**已生效：HEAD 4e201c6 docs 写入 + push，2026-12-18**）
 
 **研究平台整体 usable 仍 NO（readiness 2/5）；当前仅历史回填/T1 数据与样本门禁证据；可用目标 ≠ 现在可用；不是策略/alpha/前瞻 OOS/实盘；不得称全市场/全 A/曾上市全集/零残余/退市原版全解。**
@@ -29,8 +38,10 @@ uv run --locked python -m app.cli.main backtest run `
 ```
 
 - `--definition` — research definition JSON (or a committed frozen rule definition).
-- `--staging-dir` — directory containing `prices`, `securities`, `actions`,
-  `terminals`, `industry`, `shares`, `benchmark` and `financial` parquet files.
+- `--source` — `staging`（默认，兼容旧用法）或 `db`（只读正式 DuckDB 的 `backtest` schema；2026-12-18 新增）。
+- `--staging-dir` — 仅 `--source staging` 时必填；含 `prices`, `securities`, `actions`,
+  `terminals`, `industry`, `shares`, `benchmark` 与 `financial` parquet 的目录（与 `--source db` 互斥）。
+- `--db-path` — 仅 `--source db` 时可传；缺省 `<仓库根>/data/valuedashboard.duckdb`（本 worktree 无 `data/`，全量运行须显式传 `D:\Mr.Q\掌控经济\value-dashboard\data\valuedashboard.duckdb`）。
 - `--stock-codes` — optional JSON list; use only for subset/smoke runs, never to
   call the subset a representative full-market sample.
 - `--date-from/--date-to` — research-formation overrides (also narrow the load window).
