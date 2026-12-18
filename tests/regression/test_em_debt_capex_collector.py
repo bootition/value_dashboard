@@ -98,12 +98,72 @@ def test_collect_resume_limit_failure_and_retry(tmp_path):
     assert [r["stock_code"] for r in _lines(out / "records.jsonl")] == ["600001", "600002", "600004"]
     assert {r["stock_code"] for r in _lines(out / "failures.jsonl")} == {"600003", "600009"}
     meta = json.loads((out / "collection_meta.json").read_text(encoding="utf-8"))
-    assert meta["completed_total"] == 3 and meta["failed_total"] == 2 and len(meta["batches"]) == 2
+    assert meta["completed_total"] == 3 and meta["failed_remaining_total"] == 2
+    assert meta["failed_codes_journal_total"] == 2 and len(meta["batches"]) == 2
     assert meta["selected_fields"]["balance"] == BALANCE_FIELDS and meta["selected_fields"]["cashflow"] == CASHFLOW_FIELDS
     # Retry failures: 600003 now succeeds, 600009 still fails; existing successes skipped/no dup.
     FAIL_CODES.discard("600003")
     run3 = collect_codes(codes, out, fetcher=_fake, workers=1, retry_failed=True)
     assert run3["requested"] == 2 and run3["succeeded"] == 1 and run3["failed"] == 1
     assert [r["stock_code"] for r in _lines(out / "records.jsonl")] == ["600001", "600002", "600004", "600003"]
-    assert [r["stock_code"] for r in _lines(out / "failures.jsonl")] == ["600009"]
+    # Failure journal is append-only history: old 600003 failure line stays,
+    # while completed wins for remaining-failure counts.
+    assert [r["stock_code"] for r in _lines(out / "failures.jsonl")] == ["600003", "600009", "600009"]
+    meta3 = json.loads((out / "collection_meta.json").read_text(encoding="utf-8"))
+    assert meta3["completed_total"] == 4 and meta3["failed_remaining_total"] == 1
+    assert meta3["failed_codes_journal_total"] == 2  # distinct code keys in append-only journal
     assert not list(out.glob("*.duckdb"))
+
+
+def test_single_table_success_is_partial_not_complete_and_retry_is_prioritized(tmp_path):
+    codes = ["600001", "600002", "600003"]
+    out = tmp_path / "out"
+
+    def fake_partial(code: str) -> dict:
+        if code == "600002":
+            return {"stock_code": code, "symbol": "SZ600002", "ok": False, "partial": True,
+                    "attempts": 3, "balance_ok": True, "cashflow_ok": False,
+                    "errors": [{"type": "cashflow", "error": "KeyError:'data'"}],
+                    "balance": {"records": [{"REPORT_DATE": "2024-12-31", "SHORT_LOAN": 1.0}],
+                                "stats": {"rows": 1, "columns_total": 10, "columns_present": ["REPORT_DATE", "SHORT_LOAN"],
+                                          "selected_sha256": "e" * 64, "columns_all_sha256": "f" * 64}},
+                    "cashflow": None, "fetched_at": "2026-12-18T19:00:00+08:00"}
+        return _fake(code)
+
+    run1 = collect_codes(codes, out, fetcher=fake_partial, workers=2, limit=2)
+    assert run1["requested"] == 2 and run1["succeeded"] == 1 and run1["partial"] == 1 and run1["failed"] == 0
+    assert [r["stock_code"] for r in _lines(out / "records.jsonl")] == ["600001"]
+    parts = _lines(out / "partial.jsonl")
+    assert [r["stock_code"] for r in parts] == ["600002"]
+    assert parts[0]["balance"]["records"][0]["SHORT_LOAN"] == 1.0 and parts[0]["cashflow"] is None
+    assert (out / "failures.jsonl").read_text(encoding="utf-8") == ""
+    meta1 = json.loads((out / "collection_meta.json").read_text(encoding="utf-8"))
+    assert meta1["completed_total"] == 1 and meta1["failed_remaining_total"] == 1
+    assert meta1["partial_codes_journal_total"] == 1
+    # retry_failed + limit=1 must retry 600002 first, NOT pick unattempted 600003.
+    def fake_retry_ok(code: str) -> dict:
+        return {**_fake(code), "attempts": 2, "balance_ok": True, "cashflow_ok": True}
+
+    run2 = collect_codes(codes, out, fetcher=fake_retry_ok, workers=1, limit=1, retry_failed=True)
+    assert run2["requested"] == 1 and run2["retried_failed_or_partial"] == 1
+    assert run2["succeeded"] == 1 and [r["stock_code"] for r in _lines(out / "records.jsonl")] == ["600001", "600002"]
+    # Partial journal stays append-only history; completed wins for remaining.
+    assert [r["stock_code"] for r in _lines(out / "partial.jsonl")] == ["600002"]
+    meta2 = json.loads((out / "collection_meta.json").read_text(encoding="utf-8"))
+    assert meta2["completed_total"] == 2 and meta2["failed_remaining_total"] == 0
+
+
+def test_serial_worker_exception_recorded_not_aborting_batch(tmp_path):
+    codes = ["600001", "600002"]
+    out = tmp_path / "out"
+
+    def flaky(code: str) -> dict:
+        if code == "600001":
+            raise RuntimeError("network exploded")
+        return _fake(code)
+
+    run = collect_codes(codes, out, fetcher=flaky, workers=1)
+    assert run["requested"] == 2 and run["succeeded"] == 1 and run["failed"] == 1
+    assert [r["stock_code"] for r in _lines(out / "records.jsonl")] == ["600002"]
+    fails = _lines(out / "failures.jsonl")
+    assert fails[0]["stock_code"] == "600001" and fails[0]["errors"][0]["type"] == "worker"

@@ -9,10 +9,15 @@ Output (never touches DB/formal data): append-only JSONL under the given
 directory:
 - ``records.jsonl``: one line per successfully fetched stock with all selected
   report-period rows + sha256 of the selected payload + column/row counts
-- ``failures.jsonl``: one line per stock after retries exhausted (error record)
+- ``failures.jsonl``: one line per stock where both statements failed (error record)
+- ``partial.jsonl``: one line per stock where one statement succeeded and the
+  other failed (successful payload retained, NOT counted complete; retry_failed
+  re-attempts it first)
 - ``collection_meta.json``: run/batch metadata, selected fields, counts
 Resuming reads existing records/failures and skips them, continuing with the
-next not-yet-seen codes (``--limit`` caps new stocks per run).
+next not-yet-seen codes (``--limit`` caps new stocks per run). Failure/partial
+journals are append-only history (no pre-retry rewrite); a code in records is
+completed even if an older failure/partial line remains.
 
 IMPORTANT: rows are latest-updated one-per-period values (NOTICE_DATE original
 notice, UPDATE_DATE later update/restatement). This collector is for candidate
@@ -140,6 +145,7 @@ def fetch_code_ak(code: str, *, attempts: int = 3, retry_sleep: float = 1.0) -> 
     symbol = code_to_symbol(code)
     out: dict[str, Any] = {
         "stock_code": code, "symbol": symbol, "ok": False, "attempts": 0,
+        "balance_ok": False, "cashflow_ok": False,
         "errors": [], "balance": None, "cashflow": None, "fetched_at": _now_iso(),
     }
     all_ok = True
@@ -165,6 +171,7 @@ def fetch_code_ak(code: str, *, attempts: int = 3, retry_sleep: float = 1.0) -> 
             continue
         records, present, stats = select_records(df, fields)
         out[typ] = {"records": records, "stats": stats}
+        out[f"{typ}_ok"] = True
     out["ok"] = all_ok
     return out
 
@@ -206,30 +213,43 @@ def collect_codes(
     out.mkdir(parents=True, exist_ok=True)
     records_path = out / "records.jsonl"
     failures_path = out / "failures.jsonl"
+    partial_path = out / "partial.jsonl"
     done = _read_jsonl_keys(records_path, "stock_code")
     failed = _read_jsonl_keys(failures_path, "stock_code")
-    skip = set(done)
-    if not retry_failed:
-        skip |= failed
-    todo = [c for c in codes if c not in skip]
+    partial = _read_jsonl_keys(partial_path, "stock_code")
+    retry_set = (failed | partial) - done if retry_failed else set()
+    new_codes = [
+        c for c in codes
+        if c not in done and c not in retry_set
+        and (retry_failed or (c not in failed and c not in partial))
+    ]
+    if retry_failed:
+        # Failed/partial retries are attempted first so --limit covers them before new codes.
+        retry_order = [c for c in codes if c in retry_set]
+        todo = retry_order + new_codes
+    else:
+        todo = new_codes
     if limit is not None:
         todo = todo[:max(0, int(limit))]
-    if retry_failed and failed:
-        # Re-attempt failed codes first (drop their failure lines by rewriting).
-        kept = [ln for ln in failures_path.read_text(encoding="utf-8").splitlines()
-                if ln.strip() and json.loads(ln).get("stock_code") not in failed]
-        failures_path.write_text("\n".join(kept) + ("\n" if kept else ""), encoding="utf-8")
     started = _now_iso()
     f = fetcher or fetch_code_ak
     run = {"started_at": started, "requested": len(todo), "workers": workers,
-           "skipped_completed": len(done), "skipped_failed": 0 if retry_failed else len(failed),
-           "succeeded": 0, "failed": 0, "attempts_sum": 0}
+           "skipped_completed": len(done),
+           "skipped_failed": 0 if retry_failed else len(failed | partial),
+           "retried_failed_or_partial": len(retry_set),
+           "succeeded": 0, "failed": 0, "partial": 0, "attempts_sum": 0}
     if todo:
-        with open(records_path, "a", encoding="utf-8") as rf, open(failures_path, "a", encoding="utf-8") as ff:
+        with open(records_path, "a", encoding="utf-8") as rf, open(failures_path, "a", encoding="utf-8") as ff, \
+                open(partial_path, "a", encoding="utf-8") as pf:
             if workers <= 1:
                 for code in todo:
-                    result = f(code)
-                    _write_result(code, result, rf, ff, run)
+                    try:
+                        result = f(code)
+                    except Exception as exc:  # noqa: BLE001 - serial worker crash becomes recorded failure
+                        result = {"stock_code": code, "symbol": code_to_symbol(code), "ok": False,
+                                  "attempts": 0, "errors": [{"type": "worker", "error": f"{type(exc).__name__}:{str(exc)[:160]}"}],
+                                  "fetched_at": _now_iso()}
+                    _write_result(code, result, rf, ff, pf, run)
             else:
                 with concurrent.futures.ThreadPoolExecutor(max_workers=max(1, int(workers))) as pool:
                     future_map = {pool.submit(f, code): code for code in todo}
@@ -241,7 +261,7 @@ def collect_codes(
                             result = {"stock_code": code, "symbol": code_to_symbol(code), "ok": False,
                                       "attempts": 0, "errors": [{"type": "worker", "error": f"{type(exc).__name__}:{str(exc)[:160]}"}],
                                       "fetched_at": _now_iso()}
-                        _write_result(code, result, rf, ff, run)
+                        _write_result(code, result, rf, ff, pf, run)
     run["finished_at"] = _now_iso()
     meta_path = out / "collection_meta.json"
     prior: dict[str, Any] = {}
@@ -260,20 +280,37 @@ def collect_codes(
         "batches": batches,
         "updated_at": run["finished_at"],
     }
-    meta["failed_total"] = len(_read_jsonl_keys(failures_path, "stock_code"))
-    meta["completed_total"] = len(_read_jsonl_keys(records_path, "stock_code"))
+    done_after = _read_jsonl_keys(records_path, "stock_code")
+    failed_after = _read_jsonl_keys(failures_path, "stock_code")
+    partial_after = _read_jsonl_keys(partial_path, "stock_code")
+    # Failure/partial journals are append-only history; a code that later
+    # succeeded via retry_failed is counted completed, not failed-remaining.
+    meta["completed_total"] = len(done_after)
+    meta["failed_remaining_total"] = len((failed_after | partial_after) - done_after)
+    meta["failed_codes_journal_total"] = len(failed_after)
+    meta["partial_codes_journal_total"] = len(partial_after)
     meta_path.write_text(json.dumps(meta, ensure_ascii=False, indent=2), encoding="utf-8")
     run["completed_total_after"] = meta["completed_total"]
-    run["failed_total_after"] = meta["failed_total"]
+    run["failed_total_after"] = meta["failed_remaining_total"]
+    run["partial_total_after"] = len((partial_after - failed_after) - done_after)
     return run
 
 
-def _write_result(code: str, result: dict[str, Any], rf: Any, ff: Any, run: dict[str, Any]) -> None:
+def _write_result(
+    code: str, result: dict[str, Any], rf: Any, ff: Any, pf: Any, run: dict[str, Any]
+) -> None:
     if result.get("ok"):
         result = {**result, "stock_code": code}
         rf.write(json.dumps(result, ensure_ascii=False, separators=(",", ":")) + "\n")
         rf.flush()
         run["succeeded"] += 1
+    elif result.get("balance") is not None or result.get("cashflow") is not None:
+        # Single-statement success: keep the successful payload for later merge,
+        # but do NOT count the code complete and do NOT write it as pure failure.
+        partial = {**result, "stock_code": code, "partial": True}
+        pf.write(json.dumps(partial, ensure_ascii=False, separators=(",", ":")) + "\n")
+        pf.flush()
+        run["partial"] += 1
     else:
         failed = {**result, "stock_code": code}
         ff.write(json.dumps(failed, ensure_ascii=False, separators=(",", ":")) + "\n")
