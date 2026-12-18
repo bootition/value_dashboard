@@ -446,11 +446,11 @@ data/sample gate. **Unresolved falls 48→44** (not 43): 2016 B5/2229=.224%;
 (600989 fail-closed) and B_u=10/4520=.221% (cohort total 11)**; residual 44 =
 **16 delist settlements + 9 price tails + 1 missing bar (002071) + 13
 action_unresolved + 4 action_partial + 1 late announcement**. Relative to the
-entrysusp baseline exactly five entries change: 002017 tail→PROVABLE
+entrysusp baseline exactly four entries change: 002017 tail→PROVABLE
 (+61.6495%, exit 2019-02-28 defer2); 600459 (+6.0161%, exit 2019-03-01 defer3);
 000901 (+2.5176%, exit 2020-03-06 defer5); 600989 2022A (+15.9596%, restriction
-tranche); 2024A fails closed and stays partial (relative to overlay v4 exactly
-one entry differs: 2024A 600989). exit_deferred_total **403**, bridge 206,
+tranche). 2024A fails closed and stays partial, i.e. unchanged from the
+baseline; relative to overlay v4 exactly one entry differs (2024A 600989). exit_deferred_total **403**, bridge 206,
 terminal 8 settled/16 missing unchanged; max exit defer 231/effective holding
 431. OOS aggregate: lift **0.834084**<1, A density 41.98% vs B 50.35%, median A
 −5.294% vs B +9.899%, A better 1/3; IS lift 1.40702, A37.85 vs B29.49, density
