@@ -17,8 +17,10 @@ pilot / staging 行（evidence.json）；本文件不认证任何真实数据。
 
 from __future__ import annotations
 
+import dataclasses
 import datetime as dt
 
+import pandas as pd
 import pytest
 
 from app.core.backtest import (
@@ -40,6 +42,7 @@ from app.core.backtest.fundamentals import (
     annual_quarantine_reason,
     resolve_annual_financial_policy,
 )
+from app.core.backtest.staging import StagingData
 
 INCOME_FIELDS = {
     "revenue", "total_operating_revenue", "operating_profit", "total_profit", "income_tax",
@@ -61,6 +64,7 @@ def _obs(
     usable: bool = True,
     vo: int = 1,
     ann: str = "",
+    mismatch: bool | None = None,
 ) -> FinancialObservation:
     return FinancialObservation(
         stock_code=code,
@@ -82,6 +86,7 @@ def _obs(
         first_disclosure_status=status,
         review_status="usable_pit_candidate",
         ambiguous_same_day=False,
+        cninfo_report_period_mismatch=mismatch,
     )
 
 
@@ -590,3 +595,283 @@ def test_c4_certification_is_the_only_way_to_restore_quarantined_versions_not_fl
         cert = dataclasses.replace(o, certified=True)
         assert annual_period_eligible(cert, annual_policy=ANNUAL_FINANCIAL_POLICY_C4) is True
         assert annual_period_eligible(cert, annual_policy=ANNUAL_FINANCIAL_POLICY_T1) is False
+
+
+# ─────────────────────────────────────────────────────────────────────────────
+# 7. 2026-12-18 residual fix: annual later_revision period-mismatch guard
+#    Only mismatch=False keeps revision priority; True/None quarantined in T1/L.
+# ─────────────────────────────────────────────────────────────────────────────
+def _later_revision_rows(
+    code: str = "000007",
+    *,
+    mismatch: bool | None,
+    certified: bool = False,
+    include_original: bool = True,
+) -> list[FinancialObservation]:
+    orig = {
+        "operating_profit": -52_600_000.0,
+        "parent_net_profit": 12_000_000.0,
+        "total_operating_revenue": 500_000_000.0,
+    }
+    revised = {
+        "operating_profit": -199_200_000.0,
+        "parent_net_profit": 5_000_000.0,
+        "total_operating_revenue": 480_000_000.0,
+    }
+    rows: list[FinancialObservation] = []
+    if include_original:
+        rows += [
+            _obs(code, f, v, "2019-04-30T00:00:00", year=2018, status="original_confirmed",
+                 rk="first_observed", vo=1, ann="orig-1", mismatch=False, certified=certified)
+            for f, v in orig.items()
+        ]
+    rows += [
+        _obs(code, f, v, "2020-06-19T00:00:00", year=2018, status="later_revision",
+             rk="restatement", vo=2, ann="rev-2", mismatch=mismatch, certified=certified)
+        for f, v in revised.items()
+    ]
+    return rows
+
+
+def test_financial_observation_mismatch_flag_normalization():
+    base = _obs("000007", "operating_profit", 1.0, "2020-04-30T00:00:00", mismatch=True)
+    assert base.cninfo_report_period_mismatch is True
+    assert dataclasses.replace(
+        base, cninfo_report_period_mismatch=False
+    ).cninfo_report_period_mismatch is False
+    assert dataclasses.replace(
+        base, cninfo_report_period_mismatch="False"
+    ).cninfo_report_period_mismatch is False
+    assert dataclasses.replace(
+        base, cninfo_report_period_mismatch="true"
+    ).cninfo_report_period_mismatch is True
+    assert dataclasses.replace(
+        base, cninfo_report_period_mismatch=None
+    ).cninfo_report_period_mismatch is None
+    assert dataclasses.replace(
+        base, cninfo_report_period_mismatch=float("nan")
+    ).cninfo_report_period_mismatch is None
+
+
+@pytest.mark.parametrize("mismatch", [True, None])
+def test_later_revision_mismatch_true_or_none_quarantined_original_kept(mismatch):
+    code = "000007"
+    rows = _later_revision_rows(code, mismatch=mismatch)
+    rev = next(r for r in rows if r.first_disclosure_status == "later_revision"
+               and r.field_name == "operating_profit")
+    assert rev.pit_candidate_usable is True  # loader keeps candidate; guard decides
+    # flags unchanged: class still says revision, but it must NOT be eligible/preferred
+    assert annual_observation_source_class(rev) == "revision"
+    for policy in (ANNUAL_FINANCIAL_POLICY_T1, ANNUAL_FINANCIAL_POLICY_L):
+        assert annual_quarantine_reason(rev, annual_policy=policy) == QUARANTINE_MISMATCH_RESTATEMENT
+        assert annual_period_eligible(rev, annual_policy=policy) is False
+    data = _data(code, rows)
+    sm = _metrics(data, code, 2018, dt.datetime(2020, 7, 1, 15, 0))
+    assert sm["annual_obs"][2018]["operating_profit"].value == pytest.approx(-52_600_000.0)
+    assert sm["annual_obs"][2018]["parent_net_profit"].value == pytest.approx(12_000_000.0)
+    meta = sm["annual_metric_value_source"]["2018"]["operating_profit"]
+    assert meta["source_class"] == "original_annual"
+    assert meta["first_disclosure_status"] == "original_confirmed"
+    assert meta["cninfo_report_period_mismatch"] is False
+    q = sm["annual_version_quarantine"]["2018"]
+    assert q["by_reason"].get(QUARANTINE_MISMATCH_RESTATEMENT, 0) == 3
+    assert any(w.startswith("annual_versions_quarantined:3") for w in sm["annual_financial_warnings"])
+    # L descriptive: verified later_revision is still excluded; unverified row flagged
+    l_sm = _metrics(data, code, 2018, None, allow_latest=True)
+    assert l_sm["annual_obs"][2018]["operating_profit"].value == pytest.approx(-52_600_000.0)
+    assert l_sm["annual_version_quarantine_total"] >= 3
+    assert any(w.startswith("l_descriptive_excluded_unverified_versions:")
+               for w in l_sm["annual_financial_warnings"])
+
+
+def test_later_revision_mismatch_false_keeps_revision_priority_and_l_uses_verified_revision():
+    code = "000007"
+    rows = _later_revision_rows(code, mismatch=False)
+    rev = next(r for r in rows if r.first_disclosure_status == "later_revision"
+               and r.field_name == "operating_profit")
+    assert annual_quarantine_reason(rev) == ""
+    assert annual_period_eligible(rev, annual_policy=ANNUAL_FINANCIAL_POLICY_T1) is True
+    assert annual_period_eligible(rev, annual_policy=ANNUAL_FINANCIAL_POLICY_L) is True
+    data = _data(code, rows)
+    # cutoff BEFORE the revision becomes available → original still used
+    early = _metrics(data, code, 2018, dt.datetime(2019, 7, 1, 15, 0))
+    assert early["annual_obs"][2018]["operating_profit"].value == pytest.approx(-52_600_000.0)
+    assert early["annual_metric_value_source"]["2018"]["operating_profit"]["source_class"] == "original_annual"
+    # cutoff AFTER: only mismatch=False later_revision keeps revision priority
+    sm = _metrics(data, code, 2018, dt.datetime(2020, 7, 1, 15, 0))
+    assert sm["annual_obs"][2018]["operating_profit"].value == pytest.approx(-199_200_000.0)
+    assert sm["annual_obs"][2018]["parent_net_profit"].value == pytest.approx(5_000_000.0)
+    meta = sm["annual_metric_value_source"]["2018"]["operating_profit"]
+    assert meta["source_class"] == "revision"
+    assert meta["first_disclosure_status"] == "later_revision"
+    assert meta["revision_kind"] == "restatement"
+    assert meta["cninfo_report_period_mismatch"] is False
+    assert sm["annual_version_quarantine_total"] == 0
+    # MF-2(a): L descriptive takes the final verified correction (mismatch=False)
+    l_sm = _metrics(data, code, 2018, None, allow_latest=True)
+    assert l_sm["annual_obs"][2018]["operating_profit"].value == pytest.approx(-199_200_000.0)
+    l_meta = l_sm["annual_metric_value_source"]["2018"]["operating_profit"]
+    assert l_meta["source_class"] == "revision"
+    assert l_meta["first_disclosure_status"] == "later_revision"
+    assert l_meta["cninfo_report_period_mismatch"] is False
+    assert l_sm["annual_version_quarantine_total"] == 0
+
+
+@pytest.mark.parametrize("mismatch", [True, None])
+def test_unverified_later_revision_alone_is_not_used_as_annual_value(mismatch):
+    code = "000007"
+    data = _data(code, _later_revision_rows(code, mismatch=mismatch, include_original=False))
+    sm = _metrics(data, code, 2018, dt.datetime(2020, 7, 1, 15, 0))
+    assert sm["annual_obs"][2018] == {}
+    assert sm["target_year_available"] is False
+    assert sm["metrics"]["operating_profit"] is None
+    assert sm["annual_version_quarantine_total"] == 3
+    l_sm = _metrics(data, code, 2018, None, allow_latest=True)
+    assert l_sm["annual_obs"][2018] == {}
+
+
+def test_c4_certified_ledger_still_restores_later_revision_regardless_of_proxy_mismatch():
+    code = "000007"
+    rows = _later_revision_rows(code, mismatch=True, certified=True)
+    rev = next(r for r in rows if r.first_disclosure_status == "later_revision"
+               and r.field_name == "operating_profit")
+    assert annual_quarantine_reason(rev, annual_policy=ANNUAL_FINANCIAL_POLICY_C4) == ""
+    assert annual_period_eligible(rev, annual_policy=ANNUAL_FINANCIAL_POLICY_C4) is True
+    data = _data(code, rows)
+    sm = _metrics(data, code, 2018, dt.datetime(2020, 7, 1, 15, 0),
+                  annual_policy=ANNUAL_FINANCIAL_POLICY_C4)
+    assert sm["annual_obs"][2018]["operating_profit"].value == pytest.approx(-199_200_000.0)
+    meta = sm["annual_metric_value_source"]["2018"]["operating_profit"]
+    assert meta["source_class"] == "revision" and meta["certified"] is True
+    assert meta["first_disclosure_status"] == "later_revision"
+    assert meta["cninfo_report_period_mismatch"] is True
+    # certified=0 in C4 → blocked/empty (no candidate fallback)
+    uncert = _data(code, _later_revision_rows(code, mismatch=True, certified=False))
+    blocked = _metrics(uncert, code, 2018, dt.datetime(2020, 7, 1, 15, 0),
+                       annual_policy=ANNUAL_FINANCIAL_POLICY_C4)
+    assert blocked["annual_obs"][2018] == {}
+    assert "c4_certified_pact_blocked:no_certified_financial_observations" in blocked["annual_financial_warnings"]
+
+
+@pytest.mark.parametrize("mismatch", [True, None])
+def test_quarterly_later_revision_mismatch_true_or_none_quarantined_from_t1_fallback(mismatch):
+    # reviewer probe: 381 year-end quarterly later_revision winners with mismatch True/None
+    # used to slip into the T1 fallback; the quarantine predicate must cover ANY
+    # observation_kind, not only annual_report.
+    code = "000007"
+    orig = _obs(code, "total_assets", 100.0, "2019-04-30T00:00:00", year=2018,
+                kind="annual_report", status="original_confirmed", rk="first_observed",
+                vo=1, mismatch=False)
+    qrev = _obs(code, "total_assets", 200.0, "2020-06-19T00:00:00", year=2018,
+                kind="quarterly_report", status="later_revision", rk="restatement",
+                vo=2, mismatch=mismatch)
+    assert annual_observation_source_class(qrev) == "revision"
+    assert annual_quarantine_reason(qrev) == QUARANTINE_MISMATCH_RESTATEMENT
+    assert annual_period_eligible(qrev, annual_policy=ANNUAL_FINANCIAL_POLICY_T1) is False
+    assert annual_period_eligible(qrev, annual_policy=ANNUAL_FINANCIAL_POLICY_L) is False
+    data = _data(code, [orig, qrev])
+    sm = _metrics(data, code, 2018, dt.datetime(2020, 7, 1, 15, 0))
+    assert sm["annual_obs"][2018]["total_assets"].value == pytest.approx(100.0)
+    assert sm["annual_metric_value_source"]["2018"]["total_assets"]["source_class"] == "original_annual"
+    assert sm["annual_version_quarantine"]["2018"]["by_reason"].get(
+        QUARANTINE_MISMATCH_RESTATEMENT, 0
+    ) == 1
+    # no original → unverified quarterly later_revision must NOT become fallback value
+    only = _data(code, [qrev])
+    sm_only = _metrics(only, code, 2018, dt.datetime(2020, 7, 1, 15, 0))
+    assert sm_only["annual_obs"][2018] == {}
+    assert sm_only["target_year_available"] is False
+    # L never uses later_revision regardless of mismatch
+    l_sm = _metrics(data, code, 2018, None, allow_latest=True)
+    assert l_sm["annual_obs"][2018]["total_assets"].value == pytest.approx(100.0)
+
+
+def test_quarterly_later_revision_mismatch_false_keeps_fallback_compatible():
+    code = "000007"
+    qrev = _obs(code, "total_assets", 200.0, "2020-06-19T00:00:00", year=2018,
+                kind="quarterly_report", status="later_revision", rk="restatement",
+                vo=2, mismatch=False)
+    assert annual_quarantine_reason(qrev) == ""
+    assert annual_quarantine_reason(qrev, annual_policy=ANNUAL_FINANCIAL_POLICY_L) == ""
+    assert annual_period_eligible(qrev, annual_policy=ANNUAL_FINANCIAL_POLICY_T1) is True
+    # MF-2(a): verified (mismatch=False) later_revision is allowed into L
+    assert annual_period_eligible(qrev, annual_policy=ANNUAL_FINANCIAL_POLICY_L) is True
+    data = _data(code, [qrev])
+    sm = _metrics(data, code, 2018, dt.datetime(2020, 7, 1, 15, 0))
+    # mismatch=False preserves old T1 fallback behavior (no revision-priority for
+    # quarterly; class label stays revision because flags are not rewritten)
+    assert sm["annual_obs"][2018]["total_assets"].value == pytest.approx(200.0)
+    meta = sm["annual_metric_value_source"]["2018"]["total_assets"]
+    assert meta["source_class"] == "revision"
+    assert meta["observation_kind"] == "quarterly_report"
+    assert meta["cninfo_report_period_mismatch"] is False
+    assert sm["annual_version_quarantine_total"] == 0
+    l_sm = _metrics(data, code, 2018, None, allow_latest=True)
+    assert l_sm["annual_obs"][2018]["total_assets"].value == pytest.approx(200.0)
+    assert l_sm["annual_metric_value_source"]["2018"]["total_assets"]["source_class"] == "revision"
+
+
+def _staging_frames(codes: tuple[str, ...]) -> tuple[pd.DataFrame, pd.DataFrame]:
+    price_rows = []
+    for code in codes:
+        for day in ("2019-01-02", "2020-01-02"):
+            price_rows.append({
+                "stock_code": code, "date": day, "open": 10.0, "high": 10.1, "low": 9.9,
+                "close": 10.0, "preclose": 10.0, "volume": 1_000_000.0,
+                "amount": 10_000_000.0, "adjustflag": "raw",
+            })
+    sec_rows = [
+        {"stock_code": code, "name": code, "exchange": "SZSE", "listing_date": "2010-01-04",
+         "ipo_date": None, "out_date": None, "bs_name": None, "is_listed": True}
+        for code in codes
+    ]
+    return pd.DataFrame(price_rows), pd.DataFrame(sec_rows)
+
+
+def test_staging_financial_loader_passes_mismatch_column_and_guard_uses_it():
+    codes = ("000007", "000008", "000009")
+    rows: list[dict] = []
+    for code, mismatch in zip(codes, (True, None, False), strict=True):
+        for o in _later_revision_rows(code, mismatch=mismatch):
+            rows.append({
+                "stock_code": o.stock_code, "statement": o.statement, "report_date": o.report_date,
+                "field_name": o.field_name, "value": o.value, "available_at": o.available_at,
+                "version_key": o.version_key, "announcement_id": o.announcement_id,
+                "revision_kind": o.revision_kind, "certified": o.certified,
+                "period_end": o.period_end, "version_order": o.version_order,
+                "observation_kind": o.observation_kind,
+                "usable_pit_candidate": o.usable_pit_candidate,
+                "period_report_flag": o.period_report_flag,
+                "first_disclosure_status": o.first_disclosure_status,
+                "review_status": o.review_status,
+                "ambiguous_same_day": o.ambiguous_same_day,
+                "quarantine_reason": o.quarantine_reason,
+                "cninfo_report_period_mismatch": o.cninfo_report_period_mismatch,
+            })
+    prices_df, securities_df = _staging_frames(codes)
+    sd = StagingData(prices_df=prices_df, securities_df=securities_df,
+                     financial_df=pd.DataFrame(rows))
+    assert len(sd.financial) == 18  # loader admits candidates; guard decides per period
+    loaded_flags = {
+        o.stock_code: o.cninfo_report_period_mismatch
+        for o in sd.financial
+        if o.first_disclosure_status == "later_revision" and o.field_name == "operating_profit"
+    }
+    assert loaded_flags == {"000007": True, "000008": None, "000009": False}
+    expected = {"000007": -52_600_000.0, "000008": -52_600_000.0, "000009": -199_200_000.0}
+    for code, value in expected.items():
+        sm = build_stock_metrics(sd, code, dt.datetime(2020, 7, 1, 15, 0),
+                                 target_year=2018, lookback_years=0)
+        assert sm["annual_obs"][2018]["operating_profit"].value == pytest.approx(value), code
+        meta = sm["annual_metric_value_source"]["2018"]["operating_profit"]
+        assert meta["source_class"] == ("revision" if code == "000009" else "original_annual")
+    # Legacy staging WITHOUT the mismatch column: fail closed (None → unverified),
+    # so even a later_revision row that was mismatch=False in origin is quarantined.
+    legacy_df = pd.DataFrame(rows).drop(columns=["cninfo_report_period_mismatch"])
+    sd_legacy = StagingData(prices_df=prices_df, securities_df=securities_df, financial_df=legacy_df)
+    assert all(o.cninfo_report_period_mismatch is None for o in sd_legacy.financial)
+    for code in codes:
+        sm = build_stock_metrics(sd_legacy, code, dt.datetime(2020, 7, 1, 15, 0),
+                                 target_year=2018, lookback_years=0)
+        assert sm["annual_obs"][2018]["operating_profit"].value == pytest.approx(-52_600_000.0), code
+        assert sm["annual_version_quarantine_total"] == 3, code

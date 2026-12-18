@@ -195,6 +195,9 @@ ANNUAL_PERIOD_OBSERVATION_KINDS: tuple[str, ...] = ("annual_report", "quarterly_
 #: 年度值来源类别（保持 first_disclosure/revision/kind 原义，不把后续比较数改标 original）。
 ANNUAL_VALUE_SOURCE_CLASSES: tuple[str, ...] = ("original_annual", "later_comparative", "revision")
 #: P 模式版本优先级：cutoff 可知的年度报表重述/更正 > 原始年报 > 后续比较/后续年度值兜底。
+#: 2026-12-18 residual guard：年末 later_revision（annual_report 与 quarterly_report 均适用）
+#: 仅在 CNINFO period mismatch is False 时保留原行为；mismatch=True/None 隔离（回退 original/first，
+#: C4 certified 不受此 proxy 限制）。
 ANNUAL_METRIC_VALUE_POLICY = "asof_revision_then_original_annual_then_later_comparative"
 _ORIGINAL_ANNUAL_REVISION_KINDS: tuple[str, ...] = ("first_observed", "original")
 _REVISION_KINDS: tuple[str, ...] = ("restatement", "correction", "restated")
@@ -271,12 +274,14 @@ def annual_l_latest_allowed(obs: FinancialObservation) -> bool:
       “快报后年报”这类未在 2024 复核的值混入；T1 才把 original_confirmed 全归 original）；
     - ``same_day_quarterly_prior_year`` × ``first_observed``/``original``（与年报同日的首次
       比较值，如 001227 2024 资产负债表）；
+    - ``later_revision`` × ``cninfo_report_period_mismatch is False``（MF-2(a)：L 描述取
+      最终已验证更正版；mismatch=True/None 未验证修订仍排除）；
     - 兼容例外：``original_confirmed`` × ``correction``（既有 L correction 测试的显式更正；
       2024 真实 staging 无此类行，不影响 preview revision=0）。
 
-    排除：restatement/restated、later_revision、later_observed、not_applicable_later_version、
-    first_observed_later_comparative、later_quarterly_prior_year、quarterly_prior_year_comparison
-    （原值缺失 → None + missing，不回填 suspect/不填 0）。
+    排除：restatement/restated、未验证的 later_revision（mismatch True/None）、later_observed、
+    not_applicable_later_version、first_observed_later_comparative、later_quarterly_prior_year、
+    quarterly_prior_year_comparison（原值缺失 → None + missing，不回填 suspect/不填 0）。
     """
     fds = str(obs.first_disclosure_status or "").strip().lower()
     rk = str(obs.revision_kind or "").strip().lower()
@@ -284,6 +289,8 @@ def annual_l_latest_allowed(obs: FinancialObservation) -> bool:
         return rk in ("first_observed", "original", "correction")
     if fds == "same_day_quarterly_prior_year":
         return rk in ("first_observed", "original")
+    if fds == "later_revision":
+        return obs.cninfo_report_period_mismatch is False
     return False
 
 
@@ -298,6 +305,8 @@ def annual_quarantine_reason(
       不再套用本 proxy（本函数返回空）。
     - T1/L：隔离年度报表的 mismatch-restatement / 未验证 later-comparative / later-observed
       版本；假、真重述同被隔离（600518 真重述保留在 quarantine 清单，不永久丢弃）。
+      年末 ``later_revision``（annual_report 与 quarterly_report）仅当
+      ``cninfo_report_period_mismatch is False`` 时保留原行为；True/None 归入本隔离。
     """
     if annual_policy == ANNUAL_FINANCIAL_POLICY_C4:
         return ""
@@ -306,6 +315,15 @@ def annual_quarantine_reason(
     kind = obs.observation_kind
     fds = str(obs.first_disclosure_status or "").strip().lower()
     rk = str(obs.revision_kind or "").strip().lower()
+    # 2026-12-18 residual fix: any year-end ``later_revision`` (annual_report AND
+    # quarterly_report) keeps its old behavior ONLY when CNINFO explicitly
+    # verified the report period (mismatch=False).  mismatch=True/None stay
+    # unverified: quarantine in T1/L and fall back to original/first.  C4
+    # certified ledger is unaffected (early return above).
+    if fds == "later_revision":
+        if obs.cninfo_report_period_mismatch is not False:
+            return QUARANTINE_MISMATCH_RESTATEMENT
+        return ""
     if kind == "annual_report":
         if fds == "not_applicable_later_version" and rk in _REVISION_KINDS:
             return QUARANTINE_MISMATCH_RESTATEMENT
@@ -432,6 +450,7 @@ def _annual_source_meta(
         "source": obs.source,
         "usable_pit_candidate": bool(obs.usable_pit_candidate),
         "certified": bool(obs.certified),
+        "cninfo_report_period_mismatch": obs.cninfo_report_period_mismatch,
         # 仅当 T1 把 later_observed 的年末季报当最后兜底被选中时非空（显式披露，不是认证）。
         "quarantine_proxy_reason": qreason,
         "unverified_later_version_fallback": bool(
