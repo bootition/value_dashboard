@@ -880,7 +880,10 @@ pre-registration** was added (no backtest outcomes exist; data ends 2026-12):
   primary quality-compounder definition (selected 2021-12-31; freeze evidence
   verifier verified=True, source_commit b296b656…); formation is **only
   `2027-05-06`** (holding 200), `walk_forward` test_start **2027-01-01**, test_end
-  **2028-06-30** (forward window covers all cohort exits); `research.
+  **2028-06-30** as the evaluation window boundary (it does NOT guarantee every
+  exit resolves inside; long suspensions/terminal extensions beyond the
+  boundary remain UNPROVABLE/price_tail/terminal-reported, H1 may be
+  PARTIAL/FAIL on data gates, and no date/rule fallback is allowed); `research.
   forward_preregistration` records `registered_at 2026-12-18T18:41:00+08:00`,
   prospective=true, registration_before_first_cohort=true.
 - Protocol `preregistration_forward_2027.json`: one primary hypothesis
@@ -901,6 +904,10 @@ pre-registration** was added (no backtest outcomes exist; data ends 2026-12):
   valid protocol and 10 mutation negatives (late registration, changed rule,
   early test_end, tampered sha, missing metrics/decision/hypothesis/non-claims,
   etc) — 11 passed.
+- P2 review30: test_end is only the evaluation window boundary; unresolved
+  exits extending beyond it (e.g. exit deferral/terminal extension/long
+  suspension) remain UNPROVABLE and H1 data gates may report PARTIAL/FAIL —
+  this is reported honestly and never repaired by changing dates or rules.
 - **This is a pre-registration protocol, NOT evidence of alpha or a prospective
   result.** It cannot be evaluated until future data through 2028-06-30 are
   collected and the run is executed; no outcomes have been observed. Past
@@ -909,7 +916,9 @@ pre-registration** was added (no backtest outcomes exist; data ends 2026-12):
   precede the 2027 cohort. The `--require-git-commit` run passed: both files are
   tracked, identical to HEAD after LF normalization, worktree clean, and the
   verified git commit times are **2026-12-18T18:43:05+08:00** (definition) and
-  **18:44:13+08:00** (protocol) — both before 2027-05-06. Definition sha256 is
+  **18:44:13+08:00** (original protocol commit; subsequent metadata-only edits
+  are on the same day; current times are in the verification evidence) — both
+  before 2027-05-06. Definition sha256 is
   the LF-normalized hash `5dcb2dbc…` (portable across CRLF/LF checkouts);
   normalized config hash `f1492a82…`; verification evidence is
   `.planning/2026-12-17-backtest-completion/forward_preregistration_verification.json`.
@@ -919,15 +928,24 @@ pre-registration** was added (no backtest outcomes exist; data ends 2026-12):
 Read-only formal-DB probes (`debt_capex_pit_source_feasibility.json`,
 `debt-capex-pit-source-feasibility.md`): **no existing source provides both
 official historical statement line items and announcement available_at/version
-for debt components or capex**. Alpha `financial_history_observation` has 19
-fields with no short/long borrowings, bonds, lease, due-1y or capex
-(pit_certified=0); CNINFO `financial_statement_version` sample has 60 fields for
-only 3–4 stocks and none of these; `balance_sheet`/`csmar_balance_items`/
-`csmar_cashflow_items` hold historical values (e.g. short_term_loans/long-term/
-bonds/lease and CSMAR capex C002006000) but **no announcement_id/available_at/
-version** (only source/fetch_time); `balance_sheet_ext` covers only 2025–2026
-with fetch_time; `cash_flow_activity.capex`/`indicator_ext.capex` are untimed
-or derived. Hence PIT-certified ROIC/capex/fcf cannot be produced from current
+for debt components or capex**. Alpha `financial_history_observation` has **18 named fields + 1 NULL bucket
+(19 distinct)**, 5,279,510 rows (NULL bucket 1,441,020), with no short/long
+borrowings, bonds, lease, due-1y or capex (pit_certified=0; period_end up to
+2026-12-31 only 2 rows, main through 2026-09-30); CNINFO
+`financial_statement_version` is a **small whole table of 620 rows/11 stocks/60
+fields** with none of these (pit0; the earlier 3–4 stocks was a sample);
+`balance_sheet` has historical short/long loans, bonds payable and lease
+liabilities columns but **no announcement_id/available_at/version**;
+**formal-DB `csmar_balance_items` (57 cols) does NOT contain the declared
+A002101000/A002201000/A002203000/A002211000 debt-component columns** (its
+debt-like columns are only A002105000/A002204000/A002212000/A002205..A002210),
+so CSMAR balance-items debt history is not available and must not be cited as a
+source; `csmar_cashflow_items` has capex C002006000 but only source/fetch_time/
+batch_id (no announcement timing/version). Formal-DB column scan shows debt
+components ∩ announcement-timed tables = empty and capex ∩ announcement-timed
+tables = empty; only balance_sheet holds both debt and capex raw columns but
+lacks timing/version. `balance_sheet_ext` covers only 2025–2026 with fetch_time;
+`cash_flow_activity.capex`/`indicator_ext.capex` are untimed or derived. Hence PIT-certified ROIC/capex/fcf cannot be produced from current
 data; the L-only descriptive repair (review29) is the maximum honest use now.
 Next required step: collect official annual-report line items (short-term
 borrowings, long-term borrowings, bonds payable, non-current liabilities due

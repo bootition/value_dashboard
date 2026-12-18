@@ -21,7 +21,7 @@
     "test_start": "2027-01-01",
     "test_end": "2028-06-30",
     "entry_rule": "same engine execution: cutoff 2027-05-06 15:00; entry next trading day(s) with entry_defer_days=5/entry_suspension_defer_days=90; holding200 trading days with exit deferral/settlement assumptions identical to primary execution block",
-    "exit_evaluation_requires": "data through test_end 2028-06-30 (all cohort exits must be inside test window)",
+    "exit_evaluation_requires": "evaluation uses data through test_end 2028-06-30 as the window boundary; it does NOT guarantee every cohort exit resolves inside the window (long suspensions/terminal extensions extending beyond boundary remain price_tail/terminal UNPROVABLE and are reported honestly; H1 may be PARTIAL/FAIL on data gates; no fallback to other dates/rules)",
     "evaluation_status_now": "NOT_EVALUABLE_YET; data ends 2026-12; no outcomes observed or claimed",
     "outcome_reporting_deadline": "with the first run after 2028-06-30 data are available; report the full cohort result and all pre-specified metrics, regardless of sign"
   },
@@ -65,6 +65,6 @@
     "If the 2027 cohort ends PARTIAL/FAIL due to data gates, it is reported as such; no fallback to other dates or existing 2016-2025 cohorts.",
     "Past 2016-2025 primary/extended results are not part of H1 prospective evidence."
   ],
-  "registered_commit": "verified in .planning/2026-12-17-backtest-completion/forward_preregistration_verification.json: definition git commit time 2026-12-18T18:43:05+08:00; protocol commit time 2026-12-18T18:43:43+08:00 (tracked in HEAD, bytes identical after LF normalization, worktree clean); recompute with scripts/verify_forward_preregistration.py --require-git-commit",
+  "registered_commit": "definition git commit 2026-12-18T18:43:05+08:00; original protocol commit 2026-12-18T18:44:13+08:00; subsequent metadata-only edits (this wording) are on the same 2026-12-18 day, all far before 2027; current verified commit times are recorded in .planning/2026-12-17-backtest-completion/forward_preregistration_verification.json and recomputable with scripts/verify_forward_preregistration.py --require-git-commit",
   "registration_before_first_cohort": true
 }
