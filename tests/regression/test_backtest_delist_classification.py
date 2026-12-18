@@ -9,10 +9,12 @@ from __future__ import annotations
 
 import datetime as dt
 
-from app.core.backtest import SecurityInfo, SyntheticBacktestData
+from app.core.backtest import SecurityInfo, SyntheticBacktestData, run_backtest
 from app.core.backtest.contracts import TerminalInfo
 from app.core.backtest.fundamentals import interval_total_return
 from app.core.backtest.synthetic import business_days, make_bar
+from tests.regression.test_backtest_event_study import _defn
+from tests.regression.test_backtest_pit_panel import make_fixture
 
 
 def _fixture(*, delisting_date, terminal=True):
@@ -62,3 +64,21 @@ def test_unknown_delisting_date_with_terminal_stays_conservatively_delisted():
     assert r["status"] == "UNPROVABLE"
     assert r["reason"] == "delist_settlement_missing"
     assert r["delisted_during_hold"] is True
+
+
+def test_audit_exposes_delist_policy_counts_and_unresolved_warning():
+    """P2 from review16: the delist classification fix must be self-describing."""
+    payload = run_backtest(_defn(run_ablation=False), make_fixture())["payload"]
+    audit = payload["audit"]
+    assert audit["delisted_entries"] == 0
+    assert audit["delist_settlement_unresolved_entries"] == 0
+    assert "delisted_during_hold iff delisting_date <= exit_date" in audit["delist_classification_policy"]
+    assert "DELIST_SETTLEMENT_UNRESOLVED_ENTRIES" not in payload["warnings"]
+
+    unsettled = make_fixture(delisting=("S5", dt.date(2019, 6, 14), False))
+    payload2 = run_backtest(_defn(run_ablation=False), unsettled)["payload"]
+    a2 = payload2["audit"]
+    assert a2["delisted_entries"] == 1
+    assert a2["delist_settlement_unresolved_entries"] == 1
+    assert "DELIST_SETTLEMENT_UNRESOLVED_ENTRIES" in payload2["warnings"]
+    assert "DELIST_SETTLEMENT_UNRESOLVED_ENTRIES" not in payload2["reason_codes"]

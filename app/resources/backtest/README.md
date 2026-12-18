@@ -296,6 +296,8 @@ to the prior 203, all 203 retained). Audit now explicitly carries
 0.83268<1, A density 41.98% vs B 50.37%, median A −5.31% vs B +9.93%, A better
 1/3; IS lift 1.408, density A37.85 vs B29.47, density 5/6, median 4/6).
 
+Independent flash review17 passed this v3/audit stage (the only required fix was the STATUS header wording; an explicit audit-field test was added).
+
 **Delisting settlement research (public announcements, not yet integrated):**
 of the 24 true delistings, 7 are absorption mergers with final announcement
 terms (000748 1.8437→000066; 600005 0.56→600019; 600270 3.8225→601598;
