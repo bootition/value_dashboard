@@ -1017,6 +1017,16 @@ def run_event_study(
     )
     if exit_deferred_total > 0:
         warnings.append("EXIT_DEFERRED_ON_SUSPENSION")
+    delisted_entries = sum(
+        1 for c in cohorts for e in c.get("entries", [])
+        if e.get("delisted_during_hold") is True
+    )
+    delist_unresolved_entries = sum(
+        1 for c in cohorts for e in c.get("entries", [])
+        if e.get("return_reason") == "delist_settlement_missing"
+    )
+    if delist_unresolved_entries > 0:
+        warnings.append("DELIST_SETTLEMENT_UNRESOLVED_ENTRIES")
     if any(c["metrics"]["return_unprovable_ratio_AB"] > 0 for c in cohorts):
         warnings.append("SOME_RETURNS_UNPROVABLE")
     if supp_present:
@@ -1111,6 +1121,14 @@ def run_event_study(
             "exit_deferred_total": exit_deferred_total,
             "max_exit_defer_days_observed": max_exit_defer_days_observed,
             "max_effective_holding_days_observed": holding_days + max_exit_defer_days_observed,
+            "delist_classification_policy": (
+                "delisted_during_hold iff delisting_date <= exit_date, OR "
+                "(delisting_date is null and terminal exists and last_bar < exit_date); "
+                "a future delisting_date with a suspended/missing exit bar is "
+                "price_tail_missing (eligible for opt-in exit deferral), not a delist"
+            ),
+            "delisted_entries": delisted_entries,
+            "delist_settlement_unresolved_entries": delist_unresolved_entries,
             "suspension_action_policy": suspension_action_policy,
             "corporate_action_bridge_total": corporate_action_bridge_total,
             "rights_policy": rights_policy,
