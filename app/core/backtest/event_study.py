@@ -112,6 +112,58 @@ def find_deferred_exit(
     return None, 0
 
 
+def find_suspended_through_delisting_settlement(
+    data: BacktestData,
+    stock_code: str,
+    exit_day: dt.date,
+    calendar: Any,
+    *,
+    max_exit_date: dt.date | None = None,
+) -> dt.date | None:
+    """Narrow opt-in candidate for a suspension that runs through delisting.
+
+    Only when: the fixed exit already has no tradable price tail; the security's
+    delisting_date is strictly after exit (future delisting); no TRADABLE bar
+    exists from after exit through the delisting date; the terminal is a
+    SETTLED swap_merger with positive ratio/successor_price and no cash
+    component (cash option for dissenters is not added); and the delisting date
+    is within the frozen WF role boundary.  Returns the delisting date as the
+    extension/terminal settlement date, else None (fail-closed: no-cash/missing
+    terminal, cash_offer, a tradable bar after exit, out_date<=exit, or role
+    boundary exceeded are all rejected).
+    """
+    sec = data.security(stock_code)
+    term = data.terminal(stock_code)
+    if sec is None or term is None:
+        return None
+    out_date = sec.delisting_date
+    if out_date is None or out_date <= exit_day:
+        return None
+    if max_exit_date is not None and out_date > max_exit_date:
+        return None
+    if str(term.settlement_status or "").strip().lower() != "settled":
+        return None
+    if str(term.settlement_type or "").strip().lower() != "swap_merger":
+        return None
+    ratio = term.swap_ratio
+    succ = term.successor_price
+    cash = term.cash_per_old_share
+    if ratio is None or float(ratio) <= 0 or succ is None or float(succ) <= 0:
+        return None
+    if cash is not None and float(cash) != 0.0:
+        return None
+    # Suspended through delisting: no TRADABLE bar strictly after exit through out_date.
+    for day in calendar.dates:
+        if day <= exit_day:
+            continue
+        if day > out_date:
+            break
+        bar = data.price_bar(stock_code, day)
+        if bar is not None and bar.tradable:
+            return None
+    return out_date
+
+
 def find_entry(
     data: BacktestData,
     stock_code: str,
@@ -476,6 +528,7 @@ def run_event_study(
     exit_defer_max_days: int = 250,
     entry_suspension_defer_days: int = 0,
     bridge_suspended_day_events: bool = False,
+    settle_suspended_through_delisting: bool = False,
     min_A: int = 20,
     min_B: int = 50,
     max_u_ratio: float = 0.05,
@@ -501,6 +554,8 @@ def run_event_study(
         raise BacktestError("entry_suspension_defer_days must be within 0..500")
     if not isinstance(bridge_suspended_day_events, bool):
         raise BacktestError("bridge_suspended_day_events must be boolean")
+    if not isinstance(settle_suspended_through_delisting, bool):
+        raise BacktestError("settle_suspended_through_delisting must be boolean")
     norm = normalize_rule(rule)
     supp_manifest = data.annual_metric_supplement_manifest()
     supp_present = bool(supp_manifest.get("present"))
@@ -689,6 +744,9 @@ def run_event_study(
                     "exit_date": None,
                     "exit_date_original": None,
                     "exit_defer_days": 0,
+                    "exit_terminal_settlement": False,
+                    "exit_terminal_settlement_type": None,
+                    "terminal_extension_holding_days": None,
                     "entry_price": None,
                     "gross_return": None,
                     "benchmark_return": None,
@@ -739,6 +797,34 @@ def run_event_study(
                                     rec["exit_date"] = exit_day.isoformat()
                                     rec["exit_defer_days"] = offset
                                     tr = tr2
+                        if (
+                            settle_suspended_through_delisting
+                            and tr.get("status") == "UNPROVABLE"
+                            and tr.get("reason") == "price_tail_missing"
+                        ):
+                            out_date = find_suspended_through_delisting_settlement(
+                                data, code, exit_day, calendar,
+                                max_exit_date=exit_role_bound(T),
+                            )
+                            if out_date is not None:
+                                tr2 = interval_total_return(
+                                    data, code, entry_day, out_date,
+                                    rights_policy=rights_policy,
+                                    suspension_action_policy=suspension_action_policy,
+                                    bridge_suspended_day_events=bridge_suspended_day_events,
+                                )
+                                # Accept only a fully provable terminal-settled
+                                # extension; otherwise keep the price_tail_missing.
+                                if tr2.get("status") == "PROVABLE" and tr2.get("gross_return") is not None:
+                                    rec["exit_date_original"] = exit_day.isoformat()
+                                    rec["exit_terminal_settlement"] = True
+                                    rec["exit_terminal_settlement_type"] = "swap_merger"
+                                    rec["terminal_extension_holding_days"] = (
+                                        calendar.index(out_date) - calendar.index(entry_day) + 1
+                                    )
+                                    exit_day = out_date
+                                    rec["exit_date"] = exit_day.isoformat()
+                                    tr = tr2
                         rec["corporate_action_bridge_count"] = len(
                             tr.get("corporate_action_bridges") or []
                         )
@@ -763,7 +849,7 @@ def run_event_study(
                             else:
                                 effective_holding_days = (
                                     calendar.index(exit_day) - calendar.index(entry_day) + 1
-                                    if rec.get("exit_defer_days")
+                                    if (rec.get("exit_defer_days") or rec.get("exit_terminal_settlement"))
                                     else holding_days
                                 )
                                 rec["good_outcome"] = _is_good(
@@ -1108,6 +1194,31 @@ def run_event_study(
         1 for c in cohorts for e in c.get("entries", [])
         if e.get("delisted_during_hold") is True and e.get("settled") is True
     )
+    terminal_extended_entries = [
+        e for c in cohorts for e in c.get("entries", [])
+        if e.get("exit_terminal_settlement") is True
+    ]
+    terminal_extended_total = len(terminal_extended_entries)
+    fixed_exit_delisted_entries = sum(
+        1 for c in cohorts for e in c.get("entries", [])
+        if e.get("delisted_during_hold") is True and e.get("exit_terminal_settlement") is not True
+    )
+    fixed_exit_delisted_settled_entries = sum(
+        1 for c in cohorts for e in c.get("entries", [])
+        if e.get("delisted_during_hold") is True and e.get("settled") is True
+        and e.get("exit_terminal_settlement") is not True
+    )
+    fixed_exit_delist_unresolved_entries = sum(
+        1 for c in cohorts for e in c.get("entries", [])
+        if e.get("return_reason") == "delist_settlement_missing"
+        and e.get("exit_terminal_settlement") is not True
+    )
+    max_terminal_extension_holding_days = max(
+        [int(e.get("terminal_extension_holding_days") or 0) for e in terminal_extended_entries]
+        or [0]
+    )
+    if terminal_extended_total > 0:
+        warnings.append("SUSPENDED_THROUGH_DELISTING_TERMINAL_SETTLEMENT")
 
     # Per-run provenance totals (aggregated from the per-stock entry sources).
     annual_source_totals: dict[str, int] = {}
@@ -1201,7 +1312,27 @@ def run_event_study(
             "exit_defer_max_days": int(exit_defer_max_days),
             "exit_deferred_total": exit_deferred_total,
             "max_exit_defer_days_observed": max_exit_defer_days_observed,
-            "max_effective_holding_days_observed": holding_days + max_exit_defer_days_observed,
+            "max_effective_holding_days_observed": max(
+                holding_days + max_exit_defer_days_observed,
+                max_terminal_extension_holding_days,
+            ),
+            "settle_suspended_through_delisting": bool(settle_suspended_through_delisting),
+            "suspended_through_delisting_settlement_policy": (
+                "opt-in narrow policy: only price_tail_missing at fixed exit, "
+                "delisting_date > exit, no tradable bar from after exit through "
+                "delisting date, terminal settled swap_merger with ratio>0/"
+                "successor_price>0/cash_per_old_share=0, out_date within frozen "
+                "WF role boundary; exit extended to out_date for terminal "
+                "settlement (exit_date_original records the fixed exit); "
+                "cash_offer/no_cash/missing terminal, tradable bar after exit "
+                "and out_date<=exit are rejected; original delist classification "
+                "still recorded via fixed_exit_delisted_entries"
+            ),
+            "suspended_through_delisting_settled_entries": terminal_extended_total,
+            "fixed_exit_delisted_entries": fixed_exit_delisted_entries,
+            "fixed_exit_delisted_settled_entries": fixed_exit_delisted_settled_entries,
+            "fixed_exit_delist_settlement_unresolved_entries": fixed_exit_delist_unresolved_entries,
+            "max_terminal_extension_holding_days_observed": max_terminal_extension_holding_days,
             "delist_classification_policy": (
                 "delisted_during_hold iff delisting_date <= exit_date, OR "
                 "(delisting_date is null and terminal exists and last_bar < exit_date); "

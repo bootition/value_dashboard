@@ -224,6 +224,9 @@ def run_backtest(definition: Mapping[str, Any], data: BacktestData) -> dict[str,
             bridge_suspended_day_events=bool(
                 execution.get("bridge_suspended_day_events", False)
             ),
+            settle_suspended_through_delisting=bool(
+                execution.get("settle_suspended_through_delisting", False)
+            ),
             min_A=int(thresholds.get("min_A", 20)),
             min_B=int(thresholds.get("min_B", 50)),
             max_u_ratio=float(thresholds.get("max_u_ratio", 0.05)),
