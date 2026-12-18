@@ -661,66 +661,83 @@ not live/prospective strategy evidence.
 
 Independent flash review24 passed this stage: helper conditions and 17 targeted tests; only 002013/600837 changed (other 31,304 entries unchanged); gross/benchmark independently recomputed diff=0; bridge209 adds only the 002013 2022-06-09 event; audit delisted26 vs fixed_exit24 and extension2 confirmed; unprov22/OOS-IS/claim boundary confirmed. P2 notes (not blocking): helper allows cash_per_old_share=None (both real entries explicitly 0.0; future tighten/test); 600837 fixed-basis good_outcome=False would flip under market sensitivity (fixed announced consideration remains the primary policy; OOS aggregates are fixed-basis and NOT market-realized returns).
 
-### Extended holdout 2016–2025 (post-selection, exploratory; 10th cohort PARTIAL)
+### Extended holdout 2016–2025 (post-selection, exploratory) — v6 overlay current, 10/10 data-gate CERTIFIED
 
 Separate exploratory definition `…_extendedholdout2025_exec_bridge_exitdefer_entrysusp_dedup_suspbridge_exitdefer500_settlethroughdelisting.json`
 (same rule/thresholds/rule_selection/source_commit/freeze as the primary):
 `formation.end` 2024-12-31 → **2025-12-31** (adds the 2025-05-06 formation
 only), `walk_forward.test_end` 2025-12-31 → **2026-12-31** (so the 2025 cohort
-and its ~2026-03/04 exits are inside the OOS window). The freeze verifier only
-uses `selected_on <= train_end/test_start`, so the original pinned evidence
-still verifies (train_end 2021-12-31/test_start 2022-05-05 unchanged;
-freeze/source_commit/rule_hash verified=True). **This is a post-selection
-extension, NOT a pre-registered prospective OOS**: test_end was moved after
-rule selection/backfill; it is exploratory/sensitivity only and does not
-replace the primary 2016-2024 9-cohort definition. `research.design_note` and
-`extended_holdout_2025` record this caveat.
+and its 2026-03/04 exits are inside the OOS window). The freeze verifier only
+uses `selected_on <= train_end/test_start`, so the pinned evidence still
+verifies (freeze/source_commit/rule_hash verified=True). **This is a
+post-selection extension, NOT a pre-registered prospective OOS**: test_end was
+moved after rule selection/backfill and the 2025 overlay was added after
+seeing 2025 results; exploratory/sensitivity only; it does not replace the
+primary 2016-2024 9-cohort definition (`research.design_note` /
+`extended_holdout_2025` record the caveat).
 
-Run `…-2025holdout-…-settlethroughdelist-delistfix.json` (run `bt-9229b91f…`,
-snapshot `2cf789b1…`, result `9229b91f…`): **overall PARTIAL**, reason_codes=
-`["return_unprovable_ratio_above_threshold"]`, **`oos_claimable=false`**; roles
-2016–2021 in_sample6 / 2022–2025 oos4, no straddling. **2016–2024 nine cohorts
-are identical to the primary: 31,306 entries, 0 changed**; all nine remain
-CERTIFIED. New **2025-05-06 OOS cohort**: A174 / B4614 / U58 / E300; entries
-2025-05-07..05-12, exits 2026-03-03..04-27 (data through 2026-12; horizon
-complete); **PARTIAL** solely due to `return_unprovable_ratio_above_threshold`:
-19 unprovable AB entries (.397% overall), **A_u = 3/174 = 1.724% > 1% gate**,
-B_u = 16/4614=.347%. Breakdown: **18 `action_events_partial` + 1
-`price_tail_missing` (603056 B)**; A-only action_partial: 600873, 600989,
-688208; B action_partial 15: 000623, 002706, 003001, 300695, 300708, 300953,
-301012, 301160, 301353, 301379, 601799, 601989, 603150, 688592, 688625.
-U58 reasons: roe missing57 / net_margin51 / ocf50 / debt28 (mostly delayed or
-missing 2024 annual data at 2025-05-06 cutoff); E300 (listing_age85 /
-no_price25 / st190). **Root cause of the 2025 PARTIAL**: the action overlay
-v5 target set (166 old-window events) does not include the new 2025-window
-provisional/alpha_only dividend events; this is a coverage gap to extend in a
-separate stage (overlay v6), not a claim that 2025 is already resolved. The
-600989 2025-05-13 identity-based holder event stays fail-closed; even so, if
-the other A events and B action events resolve, A_u could drop to 1/174=.575%
-≤1% and the 2025 cohort could become CERTIFIED (not yet done/not claimed).
+**Overlay v6 (2025 target extension, Sina public disclosures; no code change):**
+all 19 blockers in the 2025 cohort were new events outside the previous 166
+targets. Fetched 19 codes from Sina (div +210 / rights +3 rows, 0 errors; raw
+div 2,465 / rights 95; targets 166→**185**, codes 129→**148**). **18 events
+resolved** to complete with official ex-date/announcement/cash/bonus/transfer
+(ann≤ex; xdxr updated; Sina announcement used): 600873 .42597 (ann updated to
+2025-05-19); 688208 .50+transfer .49; 000623 .30; 002706 .22; 003001
+.28149+transfer .399277; 300695 .21+transfer .45; 300708 transfer .45;
+300953 .21+transfer .4; 301012 .142+transfer .4; 301160 1.0+transfer .45;
+301353 .5+transfer .3; 301379 .4+transfer .4; 601799 .2; 601989 .018;
+603056 .144; 603150 .15; 688592 .12+transfer .3; 688625 .25+transfer .4.
+**600989 2025-05-13 identity-based holder dividend remains fail-closed**
+(大股东/中小股东 tranche; Sina 4.598→.4598 small-holder rate NOT used;
+staging .41 preserved). 603056's event resolves but its exit still has no
+bar/next tradable so its `price_tail_missing` remains. New staging
+`…-sina6-terminals` (hardlinks of sina5; actions+manifest new; terminals
+a1fe17b9…/e277af39… unchanged): actions sha **97d2da72…**, manifest
+**5e92652d…**, hash_verified; Sina resolved **164**=13 same+151 override,
+skipped20, holder_identity_failclosed1; flat overrides **266** (99+164+3) /
+same101 / override165; dedup20 unchanged (`overlay_v6_2025_evidence.json`,
+`v6_fetch_log.json`, `action_overlay_manifest_v6.json`).
 
-10-window audit totals: delisted_entries **27** (fixed_exit_delisted 25 =
-8 settled +16 delist_settlement_missing +**1 new fixed-exit delist in 2025 =
-601989**: delisted True but return_reason `action_events_partial` with terminal
-missing, so it is in fixed_exit_delisted 25 but NOT in settled 10 or unresolved
-16; milestones: 25=8+16+1, 27=25+2 extensions=10 settled+16 unresolved+1
-601989; **603056 is a future-delisting price_tail (out_date 2026-03-31 > exit
-2026-03-03), not delisted and not in 25/27**); extensions 2; settled 10;
-unresolved 16; exit_deferred_total **414** (406+8 in 2025);
-max exit defer 421 / max effective holding 621 / max terminal extension
-holding 213; bridge **212** (209+3 in 2025); terminal 10 settled/696 missing
-unchanged. Aggregates (fixed-basis): OOS 4 windows lift **0.820467**<1,
-A density 39.41% vs B48.18%, median A **+3.89%** vs B **+15.11%**, A better in
-only 1/4; IS identical to primary (lift1.407899, A37.85 vs B29.470, 5/6,
-median4/6); overall 10 windows lift1.172682, A38.86 vs B36.66, median A
-−0.43% vs B+3.67%, A better density 6/10, median 5/10. **Extended 2025 does
-not reverse the conclusion: OOS still shows no A advantage; no alpha; overall
-PARTIAL and oos_claimable=false. Retain primary 9-cohort 9/9/22 claim; this
-extension is exploratory only.**
+Current extended run `…-2025holdout-…-sina6-terminals-…-delistfix.json` (run
+`bt-cd9c40e0…`, snapshot `a5462158…`, result `cd9c40e0…`): **overall
+CERTIFIED, reason_codes=[], oos_claimable=true (structural data/sample gate)**;
+**10/10 cohorts CERTIFIED**; roles6/4 no straddling. **2016–2024 nine cohorts
+remain identical to the primary: 31,306 entries, 0 changed**. The **2025
+CERTIFIED** cohort: A174 / B4614 / U58 / E300; unprov **3** (.0627%),
+**A_u=1/174=.5747% ≤1%**, **B_u=2/4614=.0433% ≤1%**: 600989 A
+action_events_partial (identity fail-closed), **601989 B
+delist_settlement_missing** (its 2025-06-18 .018 event resolved, but it is
+delisted True with a missing terminal → reason moves from action_partial to
+delist settlement missing; still UNPROVABLE), **603056 B
+price_tail_missing**. Relative to the prior extended run **17 entries change**:
+**16 newly PROVABLE** — A: 600873 +6.626% (good False), 688208 +21.549%
+(False); B: 000623 +17.279% (False), 002706 +30.348% (True), 003001 −36.507%
+(False), 300695 +32.206% (True), 300708 +29.898% (True), 300953 +30.441%
+(True), 301012 +52.764% (True), 301160 −11.306% (False), 301353 +24.14%
+(True), 301379 +21.462% (False), 601799 +9.898% (False), 603150 +85.955%
+(True), 688592 +46.924% (True), 688625 +94.344% (True); benchmark +23.75% for
+all 2025 entries; plus 601989's reason-only change (still UNPROVABLE).
+Audit (10 windows): delisted_entries **27**; **delist_settlement_unresolved
+17** (16 prior+601989); settled10; fixed_exit_delisted **25 = 8 settled +17
+unresolved**; extensions2; 27=25+2ext=10 settled+17 unresolved; exit_deferred
+414 / max defer421 / effective holding621 / max terminal extension213; bridge
+212 (209+3); terminal 10 settled/696 missing unchanged. Aggregates
+(fixed-basis): OOS 4 windows **lift 0.8154949<1**, A density **39.198%** vs B
+**48.204%**, median A **+3.89%** vs B **+15.16%**, A better density/median
+**1/4**; IS identical to primary (lift1.407899, A37.85 vs B29.470, 5/6,
+median4/6); overall 10 windows lift1.172682, A38.64 vs B36.66, median A
+−0.43% vs B+3.67%, A better density 6/10, median 5/10. **OOS still reversed;
+no alpha.** The 10/10 data/sample gate does NOT make this a pre-registered
+prospective OOS or strategy certification: extended is exploratory
+post-selection, test_end moved after selection, overlay v6 added after seeing
+2025; it does not replace primary (9/9 CERTIFIED, unprov22, 2016–2024). Each
+cohort is only a data/sample gate; mandatory opt-in execution assumptions
+(exit deferral up to 500 trading days/effective 621, terminal extension2/max
+213, entrysusp90, bridges212, dedup20, fixed announced consideration incl.
+600837 below-market sensitivity, holder identity fail-closed) remain, and
+unresolved 2025 entries (600989/601989/603056) are disclosed.
 
-Independent flash review25 passed this extended-holdout stage as exploratory: 2016-2024 nine cohorts 0/31,306 entries changed vs primary; 2025 counts/19 unprovable/18 action_partial+1 price_tail; audit 27=25+2 extensions with extra fixed-exit delist =601989 (action_partial with missing terminal, not settled/unresolved delist settlement), 603056 = future-delisting price_tail not delisted; OOS still reversed, overall PARTIAL, oos_claimable=false; not pre-registered prospective; primary remains 9/9/22. P2 suggestion (non-blocking, no data/rerun): future audit could expose `delisted_action_partial_entries` and `price_tail_future_delist_entries` explicitly.
-
-Certified/long-term claims require: all history/status/terminal coverage gates,
+Certified/long-term claims require:Certified/long-term claims require: all history/status/terminal coverage gates,
 total-return benchmark, clean action/return evidence, frozen pre-registration
 evidence with committed `source_commit`, walk-forward/OOS roles, and
 independent review. See `docs/STATUS.md` for current blockers.
