@@ -1133,6 +1133,45 @@ triggered; partial0). Remaining 5,001 not attempted; delisted source,
 original-version reconciliation and mapping audit (due/lease) precede any
 certification; P remains blocked.
 
+**Delisted-endpoint fallback + retry recovery + shard3 (cumulative 926 completed / 1 failed remaining / 4,554 remaining; NOT PIT):**
+A delisted-specific public Eastmoney report-period endpoint was found and integrated:
+`akshare.stock_balance_sheet_by_report_delisted_em` / `stock_cash_flow_sheet_by_report_delisted_em`
+work for delisted codes where the listed endpoint returns KeyError:'data'
+(tested 000004/000005/000024/000418/000511/000540; annual rows to 2025 etc).
+`scripts/collect_em_debt_capex.py` (commit **22c7678**; 7 mock tests passed/ruff)
+now tries the listed endpoint then the delisted endpoint as fallback per
+statement, recording `balance_endpoint/cashflow_endpoint`,
+`delisted_endpoint_used` and endpoint-specific errors; same latest-updated
+NOTICE/UPDATE semantics (still NOT PIT).
+- Batch3 `--retry-failed --limit500 --workers10`: 53 retry + 447 new; 19:39:55→19:48:37
+  (8.70 min, **~57.5 codes/min**, 1.54x workers8's 37.4, 2.70x workers4's 21.3);
+  **499 succeeded / 1 failed**; attempts1442; partial0.
+- Cumulative: attempted **927** (first 927 codes), **completed 926 (16.89%)**,
+  failed-remaining **1**, partial0, **4,554 not yet attempted**.
+- **Delisted recovery**: **52/53** previously failed delisted codes recovered via
+  delisted endpoint; records = listed854 + delisted72 (`delisted_endpoint_used`
+  72); attempted delisted73 → success72 / fail1; listed854/854 success. Only
+  **000627 天茂集团** (delisted out2025-09-30) fails both endpoints (listed
+  KeyError; delisted TypeError NoneType subscriptable); old failure journal
+  retained. Delisted coverage improved from 0/53 to 72/73 attempted.
+- Coverage: balance 82,071 rows/annual 23,415; cashflow 78,609/annual 21,314;
+  2024 annual rows 898 codes (both statements); 2024 non-null SHORT757/LONG626/
+  BOND188/DUE848/LEASE793; **2024 UPDATE>NOTICE 896/898**; the two exceptions
+  are delisted late reports 000005 (notice=update2025-11-20) and 000587
+  (2026-04-30); balance annual 13,783/23,415, cashflow annual 12,751/21,314.
+- 2024 vs Alpha (latest-available): debt **eq821 / neq3 / missing74**;
+  eq+neq824=annual648(eq645+neq3)+quarterly176eq; **neq: 000513 丽珠,
+  000987 越秀, and NEW 001227 兰州银行 (EM23,469,341,341.24 vs Alpha latest
+  38,557,010,298.88; Alpha larger ~15.088bn; bank; suspected EM missing due1y/
+  other interest-bearing or scope difference)**; missing74 no zero-fill. Capex
+  **eq834 / neq3 / missing61**; neq = 000090, 000513, **001227 (EM115,139,129.07
+  vs Alpha166,158,137.16)**. All are unresolved discrepancies requiring
+  official annual-report reconciliation; do not assume either side correct.
+  Remaining 4,554 (~1.3h at 57.5/min; workers12/16 possible); resolve 000627 via
+  alternate source; official original-version reconciliation + mapping audit
+  (due1y/lease/other debt, banks) precede any PIT certification. P industry
+  panel remains blocked.
+
 Certified/long-term claims require: all history/status/terminal coverage gates,
 total-return benchmark, clean action/return evidence, frozen pre-registration
 evidence with committed `source_commit`, walk-forward/OOS roles, and
