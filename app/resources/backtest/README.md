@@ -1162,8 +1162,7 @@ NOTICE/UPDATE semantics (still NOT PIT).
 - 2024 vs Alpha (latest-available): debt **eq821 / neq3 / missing74**;
   eq+neq824=annual648(eq645+neq3)+quarterly176eq; **neq: 000513 丽珠,
   000987 越秀, and NEW 001227 兰州银行 (EM23,469,341,341.24 vs Alpha latest
-  38,557,010,298.88; Alpha larger ~15.088bn; bank; suspected EM missing due1y/
-  other interest-bearing or scope difference)**; missing74 no zero-fill. Capex
+  38,557,010,298.88; Alpha larger ~15.088bn; bank; EM/original/DB all agree; Alpha 2026 latest differs in debt, capex AND total_liabilities (+38.449bn) / total_equity (−0.448bn? — equity −0.774bn), so this is NOT merely a missing due1y; more consistent with an Alpha 2026 restatement/scope difference; official annual report needed; do not call either side correct)**; missing74 no zero-fill. Capex
   **eq834 / neq3 / missing61**; neq = 000090, 000513, **001227 (EM115,139,129.07
   vs Alpha166,158,137.16)**. All are unresolved discrepancies requiring
   official annual-report reconciliation; do not assume either side correct.
@@ -1171,6 +1170,26 @@ NOTICE/UPDATE semantics (still NOT PIT).
   alternate source; official original-version reconciliation + mapping audit
   (due1y/lease/other debt, banks) precede any PIT certification. P industry
   panel remains blocked.
+
+**review34 precision notes (no code/data rerun):** 001227 兰州银行 is better localized:
+EM 2024 debt23,469,341,341.24 / capex115,139,129.07 / total_liabilities
+450,395,516,162.12 / total_equity35,889,411,307.09 equal Alpha ORIGINAL
+(2025-04-29) and DB components; Alpha LATEST (2026-04-29) shows
+debt38,557,010,298.88 / capex166,158,137.16 **and total_liabilities
+488,844,483,427.19 (+38.449bn) and total_equity35,889,411,307.09→35,115,481,328.20
+(−0.774bn) all differ**; EM UPDATE_DATE2026-04-28 yet values remain original →
+not merely a missing due1y; more consistent with an Alpha 2026 restatement/
+version or scope difference vs EM/original/DB inconsistency. Official annual
+report needed; do not call EM wrong or Alpha right. Legacy 427 shard1 records
+have endpoint None because endpoint fields were added later (expected, not an
+endpoint anomaly). Fallback triggers on ANY listed-request failure (not only
+delisted codes/KeyError; currently listed failures=0); per-statement attempts
+max 2×max_attempts (listed+delisted), total up to 4× (000627 attempts12
+correct). Next: 4,554 remaining (workers12/16 monitor error rate); resolve
+000627 via alternate source; delisted endpoint also latest-updated (same PIT
+timing caveat); CNINFO/PDF original-version reconciliation
+(000513/000987/001227/000090 etc); mapping audit (lease/due/other debt, banks)
+precedes certification; P remains blocked.
 
 Certified/long-term claims require: all history/status/terminal coverage gates,
 total-return benchmark, clean action/return evidence, frozen pre-registration
