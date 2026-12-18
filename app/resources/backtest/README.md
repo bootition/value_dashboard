@@ -70,7 +70,7 @@ CERTIFIED is not strategy/OOS certification.
 
 An explicit alternate staging directory
 `backtest-staging-supplemented-baostock/` adds `annual_metric_supplement.parquet`
-(1,360 rows; sha256 `e8919f8d…`; derived from Baostock original-report ratios
+(1,524 rows; sha256 `b65b629e…`; login-expiry retry of 166 failed records; derived from Baostock original-report ratios
 with original `pubDate`; evidence in `.planning/.../baostock-supplement/`).
 The engine fills only a missing target-year metric when supplement
 `available_at <= cutoff`, never overwrites Alpha values, and records
@@ -78,22 +78,23 @@ The engine fills only a missing target-year metric when supplement
 `ANNUAL_METRIC_SUPPLEMENT_DERIVED_BAOSTOCK` warning. Canonical staging and its
 snapshot remain unchanged (the canonical snapshot hash is not replaced).
 
-With this opt-in staging, canonical 2016–2024 (holding 250) gives U rates
-0.04/0.00/0.00/0.00/2.04/1.29/0.69/0.67/0.84% and overall reasons only
+With this opt-in staging (supplemented-retry), canonical 2016–2024 (holding 250)
+gives U rates 0.00/0.00/0.00/0.00/1.60/0.00/0.00/0.00/0.00% and overall reasons only
 `no_walk_forward_split + return_unprovable_ratio_above_threshold` (U gate now
-passes; no CERTIFIED because no walk-forward). The 200d walk-forward variant
-with the same supplement has selection_verified=True, roles 6 in-sample /
-3 OOS, 3 cohort-level CERTIFIED (2021, 2022, 2024), overall PARTIAL with only
-unprovable-ratio, `oos_claimable=false`; OOS lift ~0.83 with A density 42.31%
-vs B 50.53% and median A −5.82% vs B +9.97% (A better in only 1/3):
-**no out-of-sample edge, indeed reversed**.
+passes; no CERTIFIED because no walk-forward). The 200d walk-forward variant with the supplement (retry version) has
+selection_verified=True, roles 6 in-sample / 3 OOS, 3 cohort-level CERTIFIED
+(2021 in-sample, 2022 and 2024 OOS), overall PARTIAL with only
+unprovable-ratio, `oos_claimable=false`; OOS lift 0.832 with A density 41.87%
+vs B 50.39% and median A −5.31% vs B +9.93% (A better in only 1/3):
+**no out-of-sample edge, indeed reversed**. In-sample lift 1.412, density
+A 36.62% vs B 29.62%, density/median win 4/6.
 
 This is a **derived approximation**, not certified raw accounting data:
 ROE/debt_ratio are exact on the 30-stock alignment set; positive-parent-NP
 OCF/NP is exact; net_margin has median relative error ~1.8e-5, p90 3.21%,
 max 5.93% (1/30 >5%) from Baostock `MBRevenue` vs total operating revenue.
-Residual U 214 = 164 no record + 50 late disclosure (plus negative-NP
-denominator cases, which stay U). Do not cite supplemented runs as raw-data
+Residual U is 54, all in the 2020 cohort and all genuinely late annual
+reports (pubDate May–June 2020 after cutoff); 2016–19 and 2021–24 have U=0. Do not cite supplemented runs as raw-data
 completion, certified financial statements, alpha or OOS evidence; independent
 review (`review10`/`review11`) is required and still overall PARTIAL.
 
