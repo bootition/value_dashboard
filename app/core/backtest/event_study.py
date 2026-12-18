@@ -1011,6 +1011,10 @@ def run_event_study(
         1 for c in cohorts for e in c.get("entries", [])
         if int(e.get("exit_defer_days") or 0) > 0
     )
+    max_exit_defer_days_observed = max(
+        [int(e.get("exit_defer_days") or 0) for c in cohorts for e in c.get("entries", [])]
+        or [0]
+    )
     if exit_deferred_total > 0:
         warnings.append("EXIT_DEFERRED_ON_SUSPENSION")
     if any(c["metrics"]["return_unprovable_ratio_AB"] > 0 for c in cohorts):
@@ -1105,6 +1109,8 @@ def run_event_study(
             "exit_policy_mode": exit_policy,
             "exit_defer_max_days": int(exit_defer_max_days),
             "exit_deferred_total": exit_deferred_total,
+            "max_exit_defer_days_observed": max_exit_defer_days_observed,
+            "max_effective_holding_days_observed": holding_days + max_exit_defer_days_observed,
             "suspension_action_policy": suspension_action_policy,
             "corporate_action_bridge_total": corporate_action_bridge_total,
             "rights_policy": rights_policy,

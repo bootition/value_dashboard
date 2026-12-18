@@ -846,6 +846,11 @@ def from_backtest_staging(
                 "fetched_codes": om.get("fetched_codes"),
                 "official_rows": om.get("official_rows"),
                 "holder_skips": om.get("holder_skips"),
+                # Breakdown for merged overlays (CNINFO official + Sina public
+                # disclosure mirror); kept verbatim from the pinned manifest.
+                "sources": om.get("sources"),
+                "cninfo": om.get("cninfo"),
+                "sina": om.get("sina"),
             }
         except (OSError, json.JSONDecodeError, AttributeError):
             pass
