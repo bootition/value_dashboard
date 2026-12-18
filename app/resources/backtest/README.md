@@ -200,25 +200,67 @@ the original fail-closed tail). Benchmark window follows the deferred exit;
 annualization uses actual holding days; entries record `exit_date_original` /
 `exit_defer_days`; audit records policy/total; warning
 `EXIT_DEFERRED_ON_SUSPENSION`, plus `max_exit_defer_days_observed` and
-`max_effective_holding_days_observed`. In the v4 run 339 entries were deferred
-(max 231 trading days deferred; total holding span up to **431 trading days**
-= 200 + 231, e.g. 600733), roles remain 6 in-sample / 3 OOS with zero
-straddling; this is an explicit opt-in execution assumption (variable holding
-period, not the fixed-200d study), not default truth/execution proof.
+`max_effective_holding_days_observed`. Before the delisting-classification fix
+(commit `460afaa`) 339 entries were deferred; in the final run **396** entries
+were deferred (57 more, from future-delisting stocks suspended at exit), all
+396 had original exit day confirmed `tradestatus=0` / no price bar in per-code
+status and a tradable new exit bar; max 231 trading days deferred, total
+holding span up to **431 trading days** = 200 + 231 (e.g. 600733), roles remain
+6 in-sample / 3 OOS with zero straddling. This is an explicit opt-in execution
+assumption (variable holding period, not the fixed-200d study), not default
+truth/execution proof.
 
-With supplement + CNINFO/Sina Finance overlay + complete-only bridge + entry
-defer 5 + exit deferral (`…_exec_bridge_exitdefer.json`; source-corrected run
-`bt-6a34b78e4de16059`, snapshot `57781174808b9…`): **7/9 cohort CERTIFIED** — in-sample 2018, 2019, 2020,
-2021; OOS 2022, 2023, 2024. 2016/2017 remain PARTIAL: A group passes (2016
-A_u 0.87% = 1 delist, 2017 A_u 0), but B_u 1.39% (31) and 1.54% (37) exceed
-the 1% gate; **delist_settlement_missing alone is 25 (2016) and 34 (2017),
-already above the allowed B counts 22/24** — delist settlement is now the
-binding residual, alongside 2+2 unresolved actions and 3/1 price tail/missing
-bars. Overall PARTIAL (only unprovable-ratio); `oos_claimable=false`;
-OOS aggregate still reversed (lift 0.8325, A density 41.98% vs B 50.37%,
-median A −5.31% vs B +9.93%, A better 1/3); in-sample lift 1.408, density
-A 37.59% vs B 29.47%, density 5/6, median 4/6. No alpha/OOS. 203 bridge events
-in this run were all verified complete/no-bar/rights=None/halt=0.
+**Delisting classification fix (commit `460afaa`) and final 9/9 run.** The
+previous run (`bt-6a34b78e…`, 7/9) misclassified **65** future-delisting stocks
+(61 with a next tradable bar within 600 calendar days, 4 without) suspended at
+exit as `delist_settlement_missing`: old `delisted_during` was
+`(delisting_date<=exit) or (last_bar<exit and terminal is not None)`, so a
+stock whose real `out_date` was years later (e.g. 000046 out 2024-02-07, exit
+2018-02-23; 000540 out 2023-06-30; 002411 out 2023-07-12) was treated as
+already delisted. Now `delisted_during` requires `delisting_date<=exit` (or an
+unknown delisting date + terminal + missing tail is conservatively treated as
+delisted). Of the 89 old delist-missing entries: **24 are true delistings
+(out_date<=exit)**, 61 future-delisting with a next tradable bar within 600
+calendar days, 4 future with no resumption. 57 previously blocked future-delist
+entries now pass via exit deferral; 32 remain unresolved from the old delist
+set (24 true delistings + 8 future price tails). The `delisted_during` flag was
+corrected for **67** entries in total: 57 now PROVABLE via deferral + 8 remain
+price_tail + 2 old `action_events_unresolved_or_skipped` entries
+(000916/002147) whose flag became False and reason `price_tail_missing` (still
+UNPROVABLE); among the 8 future residual price tails, 3 have new-window
+provisional actions (002464/000540/300038), 300028's next bar is offset 320 >
+the 250-day deferral cap, and the remaining 4 (002013/002002/600225/600837)
+have no resumption within 600 calendar days. Final source-corrected run
+(`…-sina-exitdefer-delistfix.json`, run `bt-63747a3a5e0fb5f5`, snapshot
+`57781174…`): **9/9 cohort CERTIFIED**, overall **CERTIFIED**, reason_codes=[],
+`oos_claimable=true` at the engine's **data/sample gate** (all 9 cohorts pass;
+6 in-sample + 3 OOS, no straddling). 2016 is now CERTIFIED with A0/B_u 0.449%
+(10 unresolved = 3 true delist + 4 tail + 2 missing + 1 action); 2017 A0/B_u
+0.208% (5 = 3 tail + 1 missing + 1 action). Residual unresolved (all inside
+the 1% allowance, 70 total): **24 true delist settlements missing + 15 price
+tails + 12 missing bars + 13 action_unresolved + 5 action_partial + 1 late
+announcement**. Source totals and audit in the run show 396 exit deferrals and
+203 bridges. The current-run bridge evidence is the new sidecar
+`suspension_bridge_evidence_delistfix.json` (201 entries / 203 events; all
+complete, original ex-date no bar, rights=None, per-code halt=0; vs the prior
+run it removed 002013 2022-06-09 and added 300367 2017-05-26, retaining 202 of
+203; the prior `suspension_bridge_evidence_eastmoney_exitdefer.json` is
+historical, not current). Overlay 239 (CNINFO 99 + Sina 140) with actions
+`c86b6ba6…`/manifest `da5ffd44…`.
+
+**Claim boundary:** this is the first engine-level data/sample CERTIFIED run
+(9/9, `oos_claimable=true`), **not strategy alpha, not strategy
+certification, not prospective OOS, not live-tradable evidence**. The rule was
+historically backfilled and pinned
+(`pinned_commit_placeholder=True`, selected_on 2021-12-31; the 2022–2024 split
+is not a truly prospective pre-registration). OOS aggregate remains reversed:
+lift **0.83268**<1, A density **41.98%** vs B **50.37%**, median A **−5.31%**
+vs B **+9.93%**, A better only 1/3; in-sample lift 1.408, density A 37.85% vs
+B 29.47%, density 5/6, median 4/6. Research opt-ins (bridge, entry defer 5,
+exit deferral to next tradable) remain non-default execution assumptions;
+24 true delisting settlements are still unresolved (within allowed residual),
+plus 20 Sina unmatched, holder-sensitive 600989, subscribe-rights and derived
+supplement approximation.
 
 Certified/long-term claims require: all history/status/terminal coverage gates,
 total-return benchmark, clean action/return evidence, frozen pre-registration
