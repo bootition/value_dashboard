@@ -65,6 +65,6 @@
     "If the 2027 cohort ends PARTIAL/FAIL due to data gates, it is reported as such; no fallback to other dates or existing 2016-2025 cohorts.",
     "Past 2016-2025 primary/extended results are not part of H1 prospective evidence."
   ],
-  "registered_commit": "filled by scripts/verify_forward_preregistration.py after commit; timestamp is git commit author/committer date",
+  "registered_commit": "verified in .planning/2026-12-17-backtest-completion/forward_preregistration_verification.json: definition git commit time 2026-12-18T18:43:05+08:00; protocol commit time 2026-12-18T18:43:43+08:00 (tracked in HEAD, bytes identical after LF normalization, worktree clean); recompute with scripts/verify_forward_preregistration.py --require-git-commit",
   "registration_before_first_cohort": true
 }
