@@ -669,10 +669,6 @@ def compute_industry_panel(
             "concentration_proxy": "listed-company disclosed revenue CR/HHI, not whole-industry share",
             "leader_membership_basis": "asof_cohort (disclosed approximation; no future classification)",
             "valuation_membership_basis": "asof_cohort; historical points use raw close x historical shares",
-            "latest_only_derived_inputs": (
-                "L mode only: ROIC/capex/fcf may consume not_mapped derived fields "
-                "interest_bearing_debt/capex from a separate non-PIT ledger; never in PIT snapshot/reads, never backtest eligible"
-            ),
         },
     }
     if mode == "L":
@@ -686,4 +682,8 @@ def compute_industry_panel(
             "policy": "L latest-restated descriptive only; review_status=not_mapped derived inputs; NOT PIT; NOT backtest eligible",
             "ledger": latest_only_manifest,
         }
+        result_payload["panel_notes"]["latest_only_derived_inputs"] = (
+            "L mode only: ROIC/capex/fcf may consume not_mapped derived fields "
+            "interest_bearing_debt/capex from a separate non-PIT ledger; never in PIT snapshot/reads, never backtest eligible"
+        )
     return result_payload

@@ -182,7 +182,8 @@ def test_l_industry_panel_uses_latest_only_and_flags_non_pit_p_does_not():
     assert row_p["metrics"]["roic_nopat_median"]["value"] is None
     assert row_p["metrics"]["roic_nopat_median"]["null_reason"] == "no_effective_roic_nopat"
     assert row_p["metrics"]["capex_to_ocf"]["value"] is None
-    assert panel_p["non_pit_latest_only_derived_inputs"]["present"] is False
+    # P payload intentionally carries no latest-only key (byte-identical to pre-fix).
+    assert "non_pit_latest_only_derived_inputs" not in panel_p
     assert panel_p["backtest_eligible"] is True
     # L: descriptive ROIC/capex/fcf compute and are explicitly flagged non-PIT.
     panel_l = compute_industry_panel(data, "2020-05-01", mode="L", lookback_years=5)
