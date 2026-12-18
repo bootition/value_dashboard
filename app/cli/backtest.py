@@ -14,7 +14,7 @@ from typing import Annotated
 import typer
 
 from app.core.backtest.contracts import BacktestError
-from app.core.backtest.runner import run_definition_from_staging
+from app.core.backtest.runner import run_definition_from_db, run_definition_from_staging
 
 backtest_app = typer.Typer(
     name="backtest",
@@ -30,6 +30,21 @@ def _summary(envelope: dict) -> dict:
     result = envelope["result"]
     payload = result.get("payload") or {}
     audit = payload.get("audit") or {}
+    manifest = envelope.get("staging_manifest") or {}
+    sources = manifest.get("sources") or {}
+    data_source: dict = {"kind": manifest.get("kind"), "layout": sources.get("layout")}
+    if manifest.get("kind") == "backtest_duckdb":
+        data_source.update({
+            "db_path": sources.get("db_path"),
+            "schema": sources.get("schema"),
+            "schema_version": sources.get("schema_version"),
+            "imported_at": sources.get("imported_at"),
+            "source_staging_name": sources.get("source_staging_name"),
+            "hash_verified": sources.get("hash_verified"),
+            "hash_verification_stage": sources.get("hash_verification_stage"),
+        })
+    else:
+        data_source["staging_root"] = sources.get("staging_root")
     cohorts = []
     for c in payload.get("cohorts") or []:
         counts = c.get("counts") or {}
@@ -55,8 +70,14 @@ def _summary(envelope: dict) -> dict:
         "oos_claimable": audit.get("oos_claimable"),
         "cohorts": cohorts,
         "staging_warnings": envelope.get("staging_warnings", []),
+        "data_source": data_source,
         "note": "PARTIAL/FAIL 不是成功结论；无 walk_forward/预注册时禁止称样本外或 alpha。",
     }
+
+
+def default_db_path() -> Path:
+    """Default formal DB path: ``<repo root>/data/valuedashboard.duckdb``."""
+    return Path(__file__).resolve().parents[2] / "data" / "valuedashboard.duckdb"
 
 
 @backtest_app.command("run")
@@ -65,10 +86,18 @@ def run(
         "--definition", exists=True, dir_okay=False, readable=True,
         help="回测 definition JSON（研究定义或已冻结规则定义）",
     )],
-    staging_dir: Annotated[Path, typer.Option(
-        "--staging-dir", exists=True, file_okay=False, readable=True,
-        help="backtest-staging 目录（含 prices/securities/actions/terminals/industry/shares/benchmark/financial）",
-    )],
+    source: Annotated[str, typer.Option(
+        "--source",
+        help="数据源：staging=parquet staging 目录（默认，兼容旧用法）；db=正式 DuckDB 的 backtest schema（只读）",
+    )] = "staging",
+    staging_dir: Annotated[Path | None, typer.Option(
+        "--staging-dir",
+        help="backtest-staging 目录（含 prices/securities/actions/terminals/industry/shares/benchmark/financial）；--source staging 时必填，与 --source db 互斥",
+    )] = None,
+    db_path: Annotated[Path | None, typer.Option(
+        "--db-path", dir_okay=False,
+        help="正式 DuckDB 路径；--source db 时使用，缺省为仓库根 data/valuedashboard.duckdb；与 --source staging 互斥",
+    )] = None,
     stock_codes: Annotated[Path | None, typer.Option(
         "--stock-codes", exists=True, dir_okay=False, readable=True,
         help="可选：股票代码 JSON 列表（子集/冒烟测试；全市场不传）",
@@ -92,19 +121,69 @@ def run(
         help="若结果为 PARTIAL/FAIL/INSUFFICIENT_SAMPLE 则退出码 3；默认 0=运行完成",
     )] = False,
 ) -> None:
-    """运行一次真实/研究回测并输出 verdict、门禁原因与来源审计。"""
+    """运行一次真实/研究回测并输出 verdict、门禁原因与来源审计。
+
+    默认 ``--source staging``（旧用法不变）；``--source db`` 只读正式 DuckDB
+    的 ``backtest`` schema。数据源互斥/缺失或数据合同错误退出码 2；
+    ``--fail-on-not-certified`` 且非 CERTIFIED 退出码 3。
+    """
+    normalized_source = str(source or "").strip().lower()
+    if normalized_source not in ("staging", "db"):
+        typer.echo(f"参数错误: --source 只能是 staging 或 db，收到 {source!r}", err=True)
+        raise typer.Exit(code=2)
+    resolved_db: Path | None = None
+    if normalized_source == "db":
+        if staging_dir is not None:
+            typer.echo(
+                "参数错误: --source db 与 --staging-dir 互斥；从正式库读取时不要传 --staging-dir",
+                err=True,
+            )
+            raise typer.Exit(code=2)
+        resolved_db = db_path if db_path is not None else default_db_path()
+    else:
+        if staging_dir is None:
+            typer.echo(
+                "参数错误: --source staging（默认）时必须提供 --staging-dir；"
+                "若要从正式库读取请使用 --source db",
+                err=True,
+            )
+            raise typer.Exit(code=2)
+        if not staging_dir.exists() or not staging_dir.is_dir():
+            typer.echo(f"参数错误: staging 目录不存在或不是目录: {staging_dir}", err=True)
+            raise typer.Exit(code=2)
+        if db_path is not None:
+            typer.echo(
+                "参数错误: --source staging 与 --db-path 互斥；请改用 --source db 或去掉 --db-path",
+                err=True,
+            )
+            raise typer.Exit(code=2)
     try:
-        envelope = run_definition_from_staging(
-            definition,
-            staging_dir,
-            stock_codes_path=stock_codes,
-            date_from=date_from,
-            date_to=date_to,
-            price_from=price_from,
-            price_to=price_to,
-            benchmark_id=benchmark_id,
-            out_path=output,
-        )
+        if normalized_source == "db":
+            assert resolved_db is not None
+            envelope = run_definition_from_db(
+                definition,
+                resolved_db,
+                stock_codes_path=stock_codes,
+                date_from=date_from,
+                date_to=date_to,
+                price_from=price_from,
+                price_to=price_to,
+                benchmark_id=benchmark_id,
+                out_path=output,
+            )
+        else:
+            assert staging_dir is not None
+            envelope = run_definition_from_staging(
+                definition,
+                staging_dir,
+                stock_codes_path=stock_codes,
+                date_from=date_from,
+                date_to=date_to,
+                price_from=price_from,
+                price_to=price_to,
+                benchmark_id=benchmark_id,
+                out_path=output,
+            )
     except BacktestError as exc:
         typer.echo(f"回测失败: {exc}", err=True)
         raise typer.Exit(code=2) from exc

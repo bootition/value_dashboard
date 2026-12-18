@@ -18,6 +18,7 @@ from typing import Any
 
 from app.core.backtest import run_backtest
 from app.core.backtest.contracts import BacktestError
+from app.core.backtest.db_source import from_backtest_db
 from app.core.backtest.staging import from_backtest_staging
 
 
@@ -116,9 +117,8 @@ def default_price_window(definition: Mapping[str, Any]) -> tuple[str | None, str
     return load_from.isoformat(), load_to.isoformat()
 
 
-def run_definition_from_staging(
+def _prepare_definition_run(
     definition_path: str | Path,
-    staging_dir: str | Path,
     *,
     stock_codes_path: str | Path | None = None,
     date_from: str | None = None,
@@ -126,17 +126,8 @@ def run_definition_from_staging(
     price_from: str | None = None,
     price_to: str | None = None,
     benchmark_id: str | None = None,
-    out_path: str | Path | None = None,
-) -> dict[str, Any]:
-    """Load a committed/staged definition + parquet staging and run the engine.
-
-    Returns an envelope::
-
-        {"result": <run record>, "staging_warnings": [...], "staging_manifest": {...}}
-
-    ``out_path`` receives only the run record (same shape as ``run_backtest``).
-    CLI overrides are applied to the in-memory definition and recorded in the run.
-    """
+) -> tuple[dict[str, Any], list[str] | None, str | None, str | None, dict[str, Any]]:
+    """Shared definition loading + CLI override/load-window preparation."""
     definition_file = Path(definition_path).expanduser()
     if not definition_file.is_file():
         raise BacktestError(f"definition file not found: {definition_file}")
@@ -147,13 +138,6 @@ def run_definition_from_staging(
     if not isinstance(definition, dict):
         raise BacktestError("definition JSON must be an object")
     definition = dict(definition)
-
-    root = Path(staging_dir).expanduser().resolve()
-    if not root.is_dir():
-        raise BacktestError(f"staging dir not found: {root}")
-    financial = root / "financial.parquet"
-    if not financial.is_file():
-        raise BacktestError(f"financial.parquet not found under staging dir: {root}")
 
     formation = dict(definition.get("formation") or {})
     if date_from or date_to:
@@ -184,6 +168,66 @@ def run_definition_from_staging(
     # price/status window without changing the definition's formation dates.
     load_from = price_from or date_from or auto_from
     load_to = price_to or date_to or auto_to
+    price_window = {
+        "date_from": load_from, "date_to": load_to,
+        "inferred": not (price_from or date_from) and not (price_to or date_to),
+        "price_override_only": bool(price_from or price_to) and not (date_from or date_to),
+    }
+    return definition, codes, load_from, load_to, price_window
+
+
+def _envelope(
+    definition: Mapping[str, Any],
+    data: Any,
+    *,
+    price_window: dict[str, Any],
+    out_path: str | Path | None,
+) -> dict[str, Any]:
+    result = run_definition_on_data(definition, data, out_path=out_path)
+    return {
+        "result": result,
+        "price_window": price_window,
+        "staging_warnings": list(data.staging_warnings),
+        "staging_manifest": data.staging_manifest(),
+    }
+
+
+def run_definition_from_staging(
+    definition_path: str | Path,
+    staging_dir: str | Path,
+    *,
+    stock_codes_path: str | Path | None = None,
+    date_from: str | None = None,
+    date_to: str | None = None,
+    price_from: str | None = None,
+    price_to: str | None = None,
+    benchmark_id: str | None = None,
+    out_path: str | Path | None = None,
+) -> dict[str, Any]:
+    """Load a committed/staged definition + parquet staging and run the engine.
+
+    Returns an envelope::
+
+        {"result": <run record>, "staging_warnings": [...], "staging_manifest": {...}}
+
+    ``out_path`` receives only the run record (same shape as ``run_backtest``).
+    CLI overrides are applied to the in-memory definition and recorded in the run.
+    """
+    definition, codes, load_from, load_to, price_window = _prepare_definition_run(
+        definition_path,
+        stock_codes_path=stock_codes_path,
+        date_from=date_from,
+        date_to=date_to,
+        price_from=price_from,
+        price_to=price_to,
+        benchmark_id=benchmark_id,
+    )
+    root = Path(staging_dir).expanduser().resolve()
+    if not root.is_dir():
+        raise BacktestError(f"staging dir not found: {root}")
+    financial = root / "financial.parquet"
+    if not financial.is_file():
+        raise BacktestError(f"financial.parquet not found under staging dir: {root}")
     data = from_backtest_staging(
         root,
         financial_path=financial,
@@ -192,14 +236,46 @@ def run_definition_from_staging(
         date_to=load_to,
         benchmark_id=str(definition.get("benchmark_id") or "000300"),
     )
-    result = run_definition_on_data(definition, data, out_path=out_path)
-    return {
-        "result": result,
-        "price_window": {
-            "date_from": load_from, "date_to": load_to,
-            "inferred": not (price_from or date_from) and not (price_to or date_to),
-            "price_override_only": bool(price_from or price_to) and not (date_from or date_to),
-        },
-        "staging_warnings": list(data.staging_warnings),
-        "staging_manifest": data.staging_manifest(),
-    }
+    return _envelope(definition, data, price_window=price_window, out_path=out_path)
+
+
+def run_definition_from_db(
+    definition_path: str | Path,
+    db_path: str | Path,
+    *,
+    stock_codes_path: str | Path | None = None,
+    date_from: str | None = None,
+    date_to: str | None = None,
+    price_from: str | None = None,
+    price_to: str | None = None,
+    benchmark_id: str | None = None,
+    out_path: str | Path | None = None,
+) -> dict[str, Any]:
+    """Run a definition reading ``backtest.*`` from the formal DuckDB (read-only).
+
+    Same parameters, overrides and return envelope as
+    :func:`run_definition_from_staging`; only the data source differs
+    (``from_backtest_db`` instead of ``from_backtest_staging``).  ``out_path``
+    still receives only the run record; the DB/staging provenance lives in the
+    returned ``staging_manifest``.
+    """
+    definition, codes, load_from, load_to, price_window = _prepare_definition_run(
+        definition_path,
+        stock_codes_path=stock_codes_path,
+        date_from=date_from,
+        date_to=date_to,
+        price_from=price_from,
+        price_to=price_to,
+        benchmark_id=benchmark_id,
+    )
+    db_file = Path(db_path).expanduser()
+    if not db_file.exists() or not db_file.is_file():
+        raise BacktestError(f"backtest DB not found: {db_file}")
+    data = from_backtest_db(
+        db_file,
+        stock_codes=codes,
+        date_from=load_from,
+        date_to=load_to,
+        benchmark_id=str(definition.get("benchmark_id") or "000300"),
+    )
+    return _envelope(definition, data, price_window=price_window, out_path=out_path)

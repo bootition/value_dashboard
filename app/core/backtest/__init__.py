@@ -11,6 +11,10 @@
 真实 staging 接入::
 
     from app.core.backtest.staging import from_staging_root, StagingData
+
+正式库 ``backtest`` schema 接入（只读）::
+
+    from app.core.backtest.db_source import from_backtest_db
 """
 
 from app.core.backtest.contracts import (
@@ -44,6 +48,7 @@ from app.core.backtest.contracts import (
     stdev,
 )
 from app.core.backtest.data import BacktestData, SyntheticBacktestData
+from app.core.backtest.db_source import DbBacktestData, from_backtest_db
 from app.core.backtest.engine import (
     DEFAULT_DEFINITION,
     compare_runs,
@@ -120,4 +125,5 @@ __all__ = [
     "fee_for_trade", "sellable_shares", "build_demo_market", "demo_definition",
     "demo_rule", "business_days", "limit_prices", "make_bar",
     "StagingData", "from_backtest_staging", "from_staging_root",
+    "DbBacktestData", "from_backtest_db",
 ]

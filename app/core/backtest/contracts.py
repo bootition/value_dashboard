@@ -445,6 +445,11 @@ class FinancialObservation:
     ambiguous_same_day: bool = False
     quarantine_reason: str = ""
     quarantine: bool = False
+    #: CNINFO report-period mismatch flag (staging/DB column).  ``False`` means
+    #: the revision's report period was explicitly verified; ``True``/``None``
+    #: stay unverified and are quarantined for annual ``later_revision`` rows in
+    #: the T1/L guard (C4 certified ledger may still restore them).
+    cninfo_report_period_mismatch: bool | None = None
 
     def __post_init__(self) -> None:
         object.__setattr__(self, "stock_code", str(self.stock_code).strip())
@@ -472,6 +477,21 @@ class FinancialObservation:
         object.__setattr__(self, "ambiguous_same_day", bool(self.ambiguous_same_day))
         object.__setattr__(self, "quarantine_reason", str(self.quarantine_reason or "").strip())
         object.__setattr__(self, "quarantine", bool(self.quarantine))
+        mismatch = self.cninfo_report_period_mismatch
+        if mismatch is not None:
+            try:
+                if mismatch != mismatch:  # NaN
+                    mismatch = None
+            except (TypeError, ValueError):
+                pass
+            if isinstance(mismatch, str):
+                flag = mismatch.strip().lower()
+                mismatch = True if flag in ("true", "1", "t", "yes") else (
+                    False if flag in ("false", "0", "f", "no") else None
+                )
+            elif mismatch is not None:
+                mismatch = bool(mismatch)
+        object.__setattr__(self, "cninfo_report_period_mismatch", mismatch)
 
     @property
     def pit_candidate_usable(self) -> bool:

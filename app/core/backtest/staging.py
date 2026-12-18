@@ -176,6 +176,8 @@ class StagingData(SyntheticBacktestData):
         shares_df: pd.DataFrame | None = None,
         benchmark_df: pd.DataFrame | None = None,
         source_manifest: dict[str, Any] | None = None,
+        annual_supplement_df: pd.DataFrame | None = None,
+        annual_supplement_source: dict[str, Any] | None = None,
         stock_codes: Iterable[str] | None = None,
         date_from: dt.date | str | None = None,
         date_to: dt.date | str | None = None,
@@ -237,11 +239,20 @@ class StagingData(SyntheticBacktestData):
         # Optional derived annual-metric supplement (Baostock original-report
         # ratios).  Only loaded when the staging directory explicitly contains
         # the file, so canonical staging keeps its snapshot hash unchanged.
-        annual_supplement: list[dict[str, Any]] = []
-        annual_supplement_source: dict[str, Any] = {"present": False, "n_rows": 0}
-        if annual_supplement_path is not None and Path(annual_supplement_path).is_file():
+        # A caller may alternatively hand in ``annual_supplement_df`` (plus
+        # ``annual_supplement_source`` provenance) to reuse the exact same row
+        # cleaning/filter semantics without a temporary parquet file.
+        supp_frame: pd.DataFrame | None = None
+        supp_path: Path | None = None
+        if annual_supplement_df is not None:
+            supp_frame = annual_supplement_df
+        elif annual_supplement_path is not None and Path(annual_supplement_path).is_file():
             supp_path = Path(annual_supplement_path)
             supp_frame = pd.read_parquet(supp_path)
+        annual_supplement: list[dict[str, Any]] = []
+        supplied_source = annual_supplement_source
+        annual_supplement_source: dict[str, Any] = {"present": False, "n_rows": 0}
+        if supp_frame is not None:
             for _, row in supp_frame.iterrows():
                 rec: dict[str, Any] = {}
                 for col in supp_frame.columns:
@@ -264,10 +275,8 @@ class StagingData(SyntheticBacktestData):
                 if code_filter is not None and rec["stock_code"] not in code_filter:
                     continue
                 annual_supplement.append(rec)
-            annual_supplement_source = {
+            base_source: dict[str, Any] = {
                 "present": bool(annual_supplement),
-                "file": supp_path.name,
-                "sha256": hashlib.sha256(supp_path.read_bytes()).hexdigest(),
                 "n_rows": len(annual_supplement),
                 "policy": "fill_missing_target_year_metrics_only",
                 "never_overwrites_alpha": True,
@@ -277,6 +286,24 @@ class StagingData(SyntheticBacktestData):
                     if r.get("derivation_version")
                 }),
             }
+            if supplied_source is not None:
+                # Caller-supplied provenance (e.g. the DuckDB reader): keep its
+                # keys, but the actually loaded rows always own present/n_rows
+                # and the shared policy fields.
+                merged_source = dict(supplied_source)
+                for key, value in base_source.items():
+                    merged_source.setdefault(key, value)
+                merged_source["present"] = base_source["present"]
+                merged_source["n_rows"] = base_source["n_rows"]
+                annual_supplement_source = merged_source
+            elif supp_path is not None:
+                annual_supplement_source = {
+                    "file": supp_path.name,
+                    "sha256": hashlib.sha256(supp_path.read_bytes()).hexdigest(),
+                    **base_source,
+                }
+            else:
+                annual_supplement_source = {"file": "annual_supplement_df", **base_source}
         shares_frame = _read(shares_df, shares_path)
         if not shares_frame.empty:
             if code_filter is not None and "stock_code" in shares_frame.columns:
@@ -653,6 +680,11 @@ class StagingData(SyntheticBacktestData):
                 review_status = str(_clean(row.get("review_status")) or "").strip().lower()
                 period_flag = str(_clean(row.get("period_report_flag")) or "").strip().lower()
                 first_disc = str(_clean(row.get("first_disclosure_status")) or "").strip().lower()
+                mismatch_raw = (
+                    _clean(row.get("cninfo_report_period_mismatch"))
+                    if "cninfo_report_period_mismatch" in financial_frame.columns else None
+                )
+                mismatch_flag = None if mismatch_raw is None else _known_bool(mismatch_raw)
                 excl_reasons: list[str] = []
                 if not usable:
                     excl_reasons.append("not_usable_pit_candidate")
@@ -720,6 +752,7 @@ class StagingData(SyntheticBacktestData):
                             ambiguous_same_day=False,
                             quarantine_reason="",
                             quarantine=False,
+                            cninfo_report_period_mismatch=mismatch_flag,
                         ))
                     continue
                 val = _clean(row.get("value"))
@@ -745,6 +778,7 @@ class StagingData(SyntheticBacktestData):
                     ambiguous_same_day=ambiguous,
                     quarantine_reason=quarantine_reason,
                     quarantine=quarantine_flag,
+                    cninfo_report_period_mismatch=mismatch_flag,
                 ))
         if financial_excluded_rows:
             warnings.append(f"financial_rows_excluded_not_usable_pit_candidate:{financial_excluded_rows}")
