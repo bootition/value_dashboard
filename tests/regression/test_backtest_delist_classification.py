@@ -82,3 +82,24 @@ def test_audit_exposes_delist_policy_counts_and_unresolved_warning():
     assert a2["delist_settlement_unresolved_entries"] == 1
     assert "DELIST_SETTLEMENT_UNRESOLVED_ENTRIES" in payload2["warnings"]
     assert "DELIST_SETTLEMENT_UNRESOLVED_ENTRIES" not in payload2["reason_codes"]
+
+
+def test_audit_exposes_terminal_settlement_overlay_and_settled_counts():
+    """Staging terminal overlay must be self-describing (audit + warning)."""
+    data = make_fixture(delisting=("S5", dt.date(2019, 6, 14), True))
+    overlay = {
+        "policy": "settled at fixed announced consideration",
+        "manifest_sha256": "abc", "terminals_sha256": "def",
+        "n_settled_override": 1, "settled": [{"stock_code": "S5"}],
+    }
+    data.staging_sources = {"terminal_settlements": overlay}
+    payload = run_backtest(_defn(run_ablation=False), data)["payload"]
+    audit = payload["audit"]
+    assert audit["delisted_entries"] == 1
+    assert audit["delist_settlement_unresolved_entries"] == 0
+    assert audit["delisted_settlements_settled_entries"] == 1
+    assert audit["terminal_settlements"]["policy"] == "settled at fixed announced consideration"
+    assert "TERMINAL_SETTLEMENT_OVERLAY" in payload["warnings"]
+    clean = run_backtest(_defn(run_ablation=False), make_fixture())["payload"]
+    assert "terminal_settlements" not in clean["audit"]
+    assert "TERMINAL_SETTLEMENT_OVERLAY" not in clean["warnings"]

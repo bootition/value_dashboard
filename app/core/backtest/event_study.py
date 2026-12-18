@@ -1031,9 +1031,17 @@ def run_event_study(
         warnings.append("SOME_RETURNS_UNPROVABLE")
     if supp_present:
         warnings.append("ANNUAL_METRIC_SUPPLEMENT_DERIVED_BAOSTOCK")
-    action_overlay = (getattr(data, "staging_sources", {}) or {}).get("actions_official_overlay")
+    staging_sources = getattr(data, "staging_sources", {}) or {}
+    action_overlay = staging_sources.get("actions_official_overlay")
     if action_overlay:
         warnings.append("OFFICIAL_CNINFO_DIVIDEND_ACTION_OVERLAY")
+    terminal_overlay = staging_sources.get("terminal_settlements")
+    if terminal_overlay:
+        warnings.append("TERMINAL_SETTLEMENT_OVERLAY")
+    delisted_settled_entries = sum(
+        1 for c in cohorts for e in c.get("entries", [])
+        if e.get("delisted_during_hold") is True and e.get("settled") is True
+    )
 
     # Per-run provenance totals (aggregated from the per-stock entry sources).
     annual_source_totals: dict[str, int] = {}
@@ -1129,6 +1137,8 @@ def run_event_study(
             ),
             "delisted_entries": delisted_entries,
             "delist_settlement_unresolved_entries": delist_unresolved_entries,
+            "delisted_settlements_settled_entries": delisted_settled_entries,
+            **({"terminal_settlements": terminal_overlay} if terminal_overlay else {}),
             "suspension_action_policy": suspension_action_policy,
             "corporate_action_bridge_total": corporate_action_bridge_total,
             "rights_policy": rights_policy,

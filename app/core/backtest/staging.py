@@ -854,6 +854,26 @@ def from_backtest_staging(
             }
         except (OSError, json.JSONDecodeError, AttributeError):
             pass
+    terminal_manifest = r / "terminal_settlements_manifest.json"
+    if terminal_manifest.is_file():
+        try:
+            tm = json.loads(terminal_manifest.read_text(encoding="utf-8"))
+            if tm.get("present"):
+                source_manifest["terminal_settlements"] = {
+                    "file": terminal_manifest.name,
+                    "manifest_sha256": hashlib.sha256(terminal_manifest.read_bytes()).hexdigest(),
+                    "terminals_sha256": tm.get("terminals_sha256"),
+                    "policy": tm.get("policy"),
+                    "n_total": tm.get("n_total"),
+                    "n_settled_override": tm.get("n_settled_override"),
+                    "n_swap": tm.get("n_swap"),
+                    "n_cash_offer": tm.get("n_cash_offer"),
+                    "n_left_missing": tm.get("n_left_missing"),
+                    "settled": tm.get("settled"),
+                    "sources": tm.get("sources"),
+                }
+        except (OSError, json.JSONDecodeError, AttributeError):
+            pass
     return StagingData(
         prices_path=r / "prices.parquet",
         securities_path=r / "securities.parquet",
