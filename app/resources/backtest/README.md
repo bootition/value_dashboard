@@ -700,8 +700,13 @@ the other A events and B action events resolve, A_u could drop to 1/174=.575%
 ≤1% and the 2025 cohort could become CERTIFIED (not yet done/not claimed).
 
 10-window audit totals: delisted_entries **27** (fixed_exit_delisted 25 =
-8 settled +16 unresolved +1 new fixed-exit delist in 2025; extensions 2;
-settled 10; unresolved 16); exit_deferred_total **414** (406+8 in 2025);
+8 settled +16 delist_settlement_missing +**1 new fixed-exit delist in 2025 =
+601989**: delisted True but return_reason `action_events_partial` with terminal
+missing, so it is in fixed_exit_delisted 25 but NOT in settled 10 or unresolved
+16; milestones: 25=8+16+1, 27=25+2 extensions=10 settled+16 unresolved+1
+601989; **603056 is a future-delisting price_tail (out_date 2026-03-31 > exit
+2026-03-03), not delisted and not in 25/27**); extensions 2; settled 10;
+unresolved 16; exit_deferred_total **414** (406+8 in 2025);
 max exit defer 421 / max effective holding 621 / max terminal extension
 holding 213; bridge **212** (209+3 in 2025); terminal 10 settled/696 missing
 unchanged. Aggregates (fixed-basis): OOS 4 windows lift **0.820467**<1,
@@ -712,6 +717,8 @@ median4/6); overall 10 windows lift1.172682, A38.86 vs B36.66, median A
 not reverse the conclusion: OOS still shows no A advantage; no alpha; overall
 PARTIAL and oos_claimable=false. Retain primary 9-cohort 9/9/22 claim; this
 extension is exploratory only.**
+
+Independent flash review25 passed this extended-holdout stage as exploratory: 2016-2024 nine cohorts 0/31,306 entries changed vs primary; 2025 counts/19 unprovable/18 action_partial+1 price_tail; audit 27=25+2 extensions with extra fixed-exit delist =601989 (action_partial with missing terminal, not settled/unresolved delist settlement), 603056 = future-delisting price_tail not delisted; OOS still reversed, overall PARTIAL, oos_claimable=false; not pre-registered prospective; primary remains 9/9/22. P2 suggestion (non-blocking, no data/rerun): future audit could expose `delisted_action_partial_entries` and `price_tail_future_delist_entries` explicitly.
 
 Certified/long-term claims require: all history/status/terminal coverage gates,
 total-return benchmark, clean action/return evidence, frozen pre-registration
