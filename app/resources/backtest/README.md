@@ -5,6 +5,19 @@ for the long-history backtest engine. It is a thin wrapper around
 `app.core.backtest.run_backtest`; it does not relax any PIT, history, ST/halt,
 total-return, industry-certification or verdict gate.
 
+### 当前回测范围声明（Scope Statement，2026-12-18；Lead adopted；review39 CONDITIONAL SIGN；生效以本 docs 写入 + Lead commit/push 为准，当前未生效）
+
+**研究平台整体 usable 仍 NO（readiness 2/5）；当前仅历史回填/T1 数据与样本门禁证据；可用目标 ≠ 现在可用；不是策略/alpha/前瞻 OOS/实盘；不得称全市场/全 A/曾上市全集/零残余/退市原版全解。**
+
+- **范围**：沪深证券交易所 A 股 **5,481 只**（SSE 2,425 + SZSE 3,056；5,225 当前上市 + 256 已退市；含 1 只科创板 CDR 689009）· **2016–2025**（primary 2016–2024 九窗；extended 2016–2025 十窗，post-selection 探索性）历史回填/T1 数据与样本门禁；口径：原始未复权价格 + 公司行动总回报、交易所生命周期/日度 ST 停牌、opt-in 退市结算 overlay（固定公告对价/行权假设）、官方 TR 基准。5,481 为覆盖池，非每窗全部可交易。
+- **不包含**：北交所 BSE **604** 只（358 上市 +246 非上市/旧码）、B 股 **115** 只（200 59 +900 55 +201872 1；30 已退市 +85 在交易；B 股 85 在交易 staging 标 `is_listed=false` 是分类口径非事实退市）、pre2015、更宽曾上市全集、16 条强制退市无现金补偿、extended 601989 unresolved、PIT 财报/行业标签认证、策略 alpha/前瞻/实盘。**不得称“全市场”“全 A”“曾上市全集”“零残余”“退市原版全解”。**
+- **旧数 supersede**：**808 = BSE604 + B115 + 旧A89**（不是 604+114）；10 已结 = 7 固定换股 + 000666 现金选择权 + 2 tail（002013/600837），fixed 8；primary fixed24 = 8+16 → delisted26 = 10+16；extended25 = 8+17 → 27 = 10+17（601989 是 extended 第17条非16）；5,583 含 BSE358 非沪深A上市；**2,748 = CNINFO/staging 错配财务观测行数（133 公告id/6 代码对）非证券数**；706 = 256+89+246+115。
+- **T1 边界与审计状态**：原 primary 9/9（2016–24，unprov22）/extended 10/10（2016–25 post-selection，2025+3 unprov）；OOS 聚合反向（primary lift 0.834230、A 41.98% vs B 50.35%、A 胜1/3；extended lift 0.8154949、A 39.20% vs B 48.20%、A 胜1/4）→ **NO ALPHA**；H1 NOT_EVALUABLE_YET（待 2028-06-30 数据）；primary/extended 历史结果不构成 alpha。**但 review38 发现 mismatch-restatement 可能污染既有 T1/L，`ws-t1-audit` 审计在途（available≤2024-12-31 45,913行/4,231只；≤2025-05-06 49,790行/4,546只）→ T1 证书有效性暂不声称，标“T1审计中/结果待定”；若命中须重跑/披露；不得无条件写 9/9、10/10 有效。**
+- **可得性**：BSE/B 全历史价/状态/退市清单无免费完整源；B 原始价腾讯 7/7 抽样可采未纳、无状态/尾部；pre2015 免费部分已采未纳入、不完整未认证；16 无补偿无公开现金价 = UNPROVABLE 不填 0。
+- **签名/生效**：**review39 CONDITIONAL SIGN 独立接受范围限缩；P0-4 以“signed scope limitation”关闭，非全集覆盖 closed；生效 = 本段写入 README/STATUS + Lead commit/push（当前未生效）；不关闭 P0-1/2/3/5/P0-6，不恢复 P/不称 PIT/行业认证/alpha/当前可用。** 证据：`.planning/2026-12-17-backtest-completion/ws-universe-scope-plan.md` / `ws-universe-scope-evidence.json` / `review39-ws-universe-scope-flash.md`（gitignored planning；review 签署后由 Lead 决定是否迁移 docs/evidence/）。
+
+> **T1 certificate audit in progress — results pending (P0-5 exposure; review38, 2026-12-18):** existing T1/backtest and L paths may already have selected mislabeled mismatch-restatement rows. `fundamentals.py` `annual_period_eligible` / `_pick_annual_field` do not exclude `cninfo_report_period_mismatch=True` and prefer revision/restatement over original annual; cutoff ≥ 2026-03/04 would select wrong values such as 001227 2024 nine fields and 000513 total_liabilities 10,452,176,441.55 vs official 9,550,079,103.14. `ws-t1-audit` is auditing actual cutoff selections for primary 2016–2024, extended 2016–2025 and L (current/history). **Until its conclusion, T1 certificates are under audit, results pending; do not treat the 9/9 CERTIFIED / 10/10 data-gate CERTIFIED / "structural post-selection unchanged" statements in this README (historical runs below) as current effective certification or as proof of no impact.** If hits are confirmed, versioned reruns and disclosure are required. P0-5 OPEN/0 certified; guard pending implementation/review; P blocked/0 rows.
+
 ## Usage
 
 ```powershell
@@ -585,7 +598,7 @@ formation day as last trading day (cannot be bought); 000029 is long suspension
 
 Independent flash review23 passed this stage: only 002075 and 300028 changed (all other 31,304 entries unchanged); gross/benchmark independently recomputed diff=0; 6 tails stay fail-closed; exit406/max defer421/effective holding621/bridge208; OOS identical to v4c, IS slightly changed. P2 note: a dedicated warning for exit deferral beyond 250 days is recommended for a future version (audit fields already state the 500-day bound; no data/rerun needed).
 
-### Suspended-through-delisting terminal settlement (002013/600837) — primary current run (unprov 22)
+### Suspended-through-delisting terminal settlement (002013/600837) — primary current run (unprov 22; pre-audit historical — T1 certificate audit in progress, results pending)
 
 New narrow opt-in execution flag `settle_suspended_through_delisting: true` in
 `…_exec_bridge_exitdefer_entrysusp_dedup_suspbridge_exitdefer500_settlethroughdelisting.json`
@@ -661,7 +674,7 @@ not live/prospective strategy evidence.
 
 Independent flash review24 passed this stage: helper conditions and 17 targeted tests; only 002013/600837 changed (other 31,304 entries unchanged); gross/benchmark independently recomputed diff=0; bridge209 adds only the 002013 2022-06-09 event; audit delisted26 vs fixed_exit24 and extension2 confirmed; unprov22/OOS-IS/claim boundary confirmed. P2 notes (not blocking): helper allows cash_per_old_share=None (both real entries explicitly 0.0; future tighten/test); 600837 fixed-basis good_outcome=False would flip under market sensitivity (fixed announced consideration remains the primary policy; OOS aggregates are fixed-basis and NOT market-realized returns).
 
-### Extended holdout 2016–2025 (post-selection, exploratory) — v6 overlay current, 10/10 data-gate CERTIFIED
+### Extended holdout 2016–2025 (post-selection, exploratory) — v6 overlay current, 10/10 data-gate CERTIFIED (pre-audit historical — T1 certificate audit in progress, results pending)
 
 Separate exploratory definition `…_extendedholdout2025_exec_bridge_exitdefer_entrysusp_dedup_suspbridge_exitdefer500_settlethroughdelisting.json`
 (same rule/thresholds/rule_selection/source_commit/freeze as the primary):
@@ -864,11 +877,11 @@ Industry label certification, official PIT debt/capex mapping/collection,
 PIT historical industry panel and a usable industry screen/backtest entry
 remain open big-picture gaps (goal active).
 
-Independent flash review27 passed this industry-panel gap stage: P run FAIL with 0 rows/5146 unknown, L run PARTIAL with 19 rows/5146/backtest_eligible=false/pit_only=false/latest_restated_used=true; ROIC four metrics all 19/19 null and capex_to_ocf/fcf_to_net_profit also 19/19 null; universe/coverage/audit/hashes consistent; ROIC root cause remains undiagnosed/unfixed; no trusted PIT industry panel / no usable industry-ROIC screen or backtest; do not present the L descriptive statistics as certified industry conclusions or alpha. Primary 9/9/22 and extended 10/10 structural-post-selection unchanged.
+Independent flash review27 passed this industry-panel gap stage: P run FAIL with 0 rows/5146 unknown, L run PARTIAL with 19 rows/5146/backtest_eligible=false/pit_only=false/latest_restated_used=true; ROIC four metrics all 19/19 null and capex_to_ocf/fcf_to_net_profit also 19/19 null; universe/coverage/audit/hashes consistent; ROIC root cause remains undiagnosed/unfixed; no trusted PIT industry panel / no usable industry-ROIC screen or backtest; do not present the L descriptive statistics as certified industry conclusions or alpha. primary/extended T1 certificates are under audit (results pending); do not cite the historical 9/9/22 and 10/10 structural-post-selection "unchanged" wording as current.
 
 Independent flash review28 passed the ROIC root-cause diagnosis stage: all 2024 annual interest_bearing_debt (3,795 rows) and capex (5,290 rows) are not_mapped/unusable; staging excludes them; sample 600519/000002 have debt=None/invested capital=None → roic_operating missing_prior_capital (000002 2024 roic_nopat additionally nonpositive_pretax_profit; 2023 missing_prior_capital); excluded367=not_usable367=not_mapped267+quarantined100 (100 quarantined a subset); no alternative debt fields; root cause diagnosed but NOT fixed; industry PIT/ROIC panel still unavailable; repair options and prohibitions recorded.
 
-Independent flash review29 passed the L-only descriptive repair stage: separate non-PIT latest-only ledger verified, PIT reads/snapshot unchanged, P recheck byte-identical; L v2 ROIC18/19 ok (n_eff1,956), 5y nopat17/19, operating5y18/19, capex_to_ocf18/19, fcf_to_net_profit16/19 with explicit NON_PIT warnings; n_eff ok-only vs all-row precision and ledger 97,828 = 97,830 − 000562 two out-of-pool rows recorded; L still NOT PIT/not backtest eligible, no trusted PIT industry panel/usable ROIC screen or backtest; PIT official mapping remains required; primary9/9/22 and extended10/10 structural-post-selection unchanged.
+Independent flash review29 passed the L-only descriptive repair stage: separate non-PIT latest-only ledger verified, PIT reads/snapshot unchanged, P recheck byte-identical; L v2 ROIC18/19 ok (n_eff1,956), 5y nopat17/19, operating5y18/19, capex_to_ocf18/19, fcf_to_net_profit16/19 with explicit NON_PIT warnings; n_eff ok-only vs all-row precision and ledger 97,828 = 97,830 − 000562 two out-of-pool rows recorded; L still NOT PIT/not backtest eligible, no trusted PIT industry panel/usable ROIC screen or backtest; PIT official mapping remains required; primary/extended T1 certificates are under audit (results pending); do not cite the historical 9/9/22 and 10/10 structural-post-selection "unchanged" wording as current.
 
 ### True-prospective forward pre-registration 2027 (protocol ONLY; no outcomes yet; not a result/alpha)
 
@@ -1008,7 +1021,9 @@ operating_profit/tax so ROIC stays null.
   audit (lease double-count, 603288 capex, 600837-type missing), then independent
   certification. P trusted industry panel remains blocked; do not call PIT fixed.
 
-Independent flash review31 passed the EM report-period debt/capex pilot as a feasible candidate public source (not PIT-certified; no DB/code writes; no overclaim): 28/30 fetched with failures recorded, Alpha debt 27/27 (3 quarterly_report provenance disclosed; annual-only 24/27) and capex 27/27 agree, DB components no-neq/missing documented, NOTICE vs UPDATE latest-updated risk blocks any direct PIT use, lease double-count and 603288 capex need audit, 600837-type missing recorded; P industry panel/ROIC/trusted industry quant remain blocked; primary9/9/22 and extended10/10 structural-post-selection unchanged.
+Independent flash review31 passed the EM report-period debt/capex pilot as a feasible candidate public source (not PIT-certified; no DB/code writes; no overclaim): 28/30 fetched with failures recorded, Alpha debt 27/27 (3 quarterly_report provenance disclosed; annual-only 24/27) and capex 27/27 agree, DB components no-neq/missing documented, NOTICE vs UPDATE latest-updated risk blocks any direct PIT use, lease double-count and 603288 capex need audit, 600837-type missing recorded; P industry panel/ROIC/trusted industry quant remain blocked; primary/extended T1 certificates are under audit (results pending); do not cite the historical 9/9/22 and 10/10 structural-post-selection "unchanged" wording as current.
+
+> **Historical review note (attribution superseded):** review31–review34 record the review sequence and their PASS countersigns remain historical facts (non-PIT EM collection/review findings at the time). Their attribution of the 000513/000987/000090/001227 discrepancies is **superseded by the official annual-report PDF reconciliation (review35)** at the end of this subsection; only the review35 attribution is current. The earlier unresolved/anomaly/restatement wording below has been rewritten or withdrawn in place.
 
 **Resumable EM collection — shard1 progress (first 160 of 5,481; NOT PIT):
 ** `scripts/collect_em_debt_capex.py` (commit b8cb6b9; 3 mock tests passed:
@@ -1038,34 +1053,42 @@ first 160 SSE/SZSE A codes: **143 succeeded / 17 failed**, 391 attempts,
 - 2024 vs Alpha: debt-excl-lease **eq137 / neq1 / missing5**; the 137 eq consist
   of **101 annual_report + 36 quarterly_report** staging observations (annual-
   only eq101/neq1); **neq = 000513 丽珠集团: EM short+long+due 3,969,477,198.36 vs Alpha
-  latest interest_bearing_debt 5,905,625.23 — a major discrepancy (Alpha
-  ORIGINAL 2025-03-28 = 3,969,477,198.36 = EM/DB; Alpha latest 2026-03-26 is
-  anomalous) requiring official-report reconciliation; do not assert either
-  side correct**; missing5 = 000001 bank (EM bond695.2bn+lease5.41bn, Alpha debt
-  missing), 000410/000528/000539 (EM components present, Alpha missing), 000563
-  (both missing; EM only lease). Capex: **eq135 / neq2 / missing6**; neq =
-  **000090 天健 EM145,396,995.68 vs Alpha1,302,507.26** and **000513 丽珠
-  EM570,155,693.35 vs Alpha94,945,905.22** → official annual-report
-  reconciliation required. The collector validates the candidate pipeline but
-  these gaps + delisted failure + latest-updated timing block any PIT/ROIC/
-  trusted industry-panel use; next: resume remaining 5,321 (benchmark higher
-  workers), add delisted source, original-version/external reconciliation,
-  mapping audit, then independent certification. P industry panel remains
-  blocked.
+  latest 5,905,625.23** — **officially resolved by review35**: Alpha latest is
+  the 2025 annual report **parent-company (公司) current-period** due-1y column;
+  official 2024 consolidated narrow debt is 3,969,477,198.36 = EM = Alpha
+  original 2025-03-28 = DB (Alpha original capex 570,155,693.35 = DB); not an
+  Alpha anomaly and not a restatement. missing5 = 000001 bank (EM
+  bond695.2bn+lease5.41bn, Alpha debt missing), 000410/000528/000539 (EM
+  components present, Alpha missing), 000563 (both missing; EM only lease).
+  Capex: **eq135 / neq2 / missing6**; neq = **000090 天健 EM145,396,995.68 vs
+  Alpha1,302,507.26** and **000513 丽珠 EM570,155,693.35 vs Alpha94,945,905.22**
+  — **officially resolved by review35**: official 2024 consolidated capex =
+  EM (145,396,995.68 / 570,155,693.35) = Alpha original/DB; Alpha latest values
+  = 2025 annual report **parent-company** current-period capex. The collector
+  validates the candidate pipeline and these differences are explained, not
+  pending. Delisted failure + latest-updated timing still block any PIT/ROIC/
+  trusted industry-panel use; 603288 capex and other candidate differences
+  remain pending official checks; next: resume remaining 5,321 (benchmark
+  higher workers), add delisted source, mapping audit, then independent
+  certification. P industry panel remains blocked.
 
-**Precision/review32 notes for shard1 (no data rerun):** the 2024 Alpha comparison uses the
+**Historical review32 PASS countersign + precision notes for shard1 (no data rerun; attribution superseded by review35):** the 2024 Alpha comparison uses the
 **latest available_at version per (code, field)** at 2024-12-31 (staging has
 annual/quarterly rows; using first/original rows would give 129eq/9neq —
 e.g. 000058/000423/000422/000425/000498/000523/000552/000561 latest 2026-updated
 Alpha equals EM while older first rows differ). With the latest-version rule:
 debt eq137+neq1+missing5 (annual 101eq+1neq + quarterly 36eq); capex
 eq135+neq2+missing6. The corrected 000513 EM debt-excl value is
-**3,969,477,198.36** (short2.455bn+long1.465735112bn+due48.742m); Alpha ORIGINAL
-(2025-03-28) and DB components also equal 3,969,477,198.36/capex570,155,693.35,
-whereas Alpha LATEST (2026-03-26) shows 5,905,625.23/94,945,905.22; for 000090,
-EM/DB capex 145,396,995.68 vs Alpha latest 1,302,507.26 (Alpha only one capex
-row). These are **unresolved Alpha-latest anomalies requiring official annual
-report reconciliation**; do not call EM wrong or Alpha correct. Collector P2
+**3,969,477,198.36** (short+long+due); Alpha ORIGINAL (2025-03-28) and DB
+components also equal 3,969,477,198.36/capex 570,155,693.35, whereas Alpha
+LATEST (2026-03-26) shows 5,905,625.23/94,945,905.22; for 000090, EM/DB capex
+145,396,995.68 vs Alpha latest 1,302,507.26 (Alpha only one capex row). **These
+are resolved by the official annual-report PDFs (review35):** 000513 Alpha
+latest = 2025 annual report **parent-company** due-1y/capex, while official
+2024 consolidated narrow debt 3,969,477,198.36 and capex 570,155,693.35 = EM =
+Alpha original = DB; 000090 Alpha latest = 2025 annual report **parent-company**
+capex 1,302,507.26, while official 2024 consolidated capex 145,396,995.68 = EM
+= DB. They are neither 2024 Alpha anomalies nor restatements; the earlier unresolved/anomaly wording is withdrawn. Collector P2
 (non-blocking, before full scale): a single-table success with the other table
 failing currently makes the whole code a failure (current 17 failures had both
 tables fail, no loss; add balance_ok/cashflow_ok + partial ledger/retry-failed-
@@ -1098,29 +1121,42 @@ attempted**.
   cashflow annual 6,286/11,524 → latest-updated, NOT PIT.
 - 2024 vs Alpha (latest-available_at version): debt-excl **eq407 / neq2 /
   missing18**; eq+neq = annual_report 324 (322eq+2neq) + quarterly_report 85eq;
-  **neq: 000513 丽珠 (EM3,969,477,198.36 vs Alpha latest5,905,625.23; Alpha
-  original/DB=EM) and NEW 000987 越秀资本 (EM97,858,494,684.19 vs Alpha latest
-  137,916,067,016.71 — Alpha larger by ~40bn; source/scope/unit/restatement
-  unknown)**; missing18 (banks etc, no zero-fill). Capex **eq411 / neq2 /
-  missing14**; neq = 000090 天健 (EM145,396,995.68 vs Alpha latest1,302,507.26)
-  and 000513 (EM570,155,693.35 vs Alpha latest94,945,905.22). These are
-  unresolved discrepancies requiring official annual-report original-version
-  reconciliation; do not assume Alpha or EM correct. Remaining 5,001 not yet
-  attempted; next trials workers12/16 possible; delisted source + original
-  versions + mapping audit required before any PIT certification. P industry
-  panel remains blocked.
+  **neq: 000513 丽珠 (EM3,969,477,198.36 vs Alpha latest5,905,625.23; officially
+  resolved: Alpha latest = 2025 parent-company due-1y; official 2024
+  consolidated = EM = Alpha original/DB) and NEW 000987 越秀资本
+  (EM97,858,494,684.19 vs Alpha latest 137,916,067,016.71; officially resolved:
+  EM NONCURRENT_LIAB_1YEAR is NULL while official 2024 annual due-1y =
+  40,057,572,332.52; EM four components 97,858,494,684.19 + 40,057,572,332.52 =
+  137,916,067,016.71 = Alpha latest = official narrow debt; Alpha correct for
+  this row, EM missing due-1y — not a unit/source error or restatement;
+  official/EM/Alpha total_liab 173,902,694,812.02, equity 45,909,046,046.41
+  and capex 25,322,115,386.86 all agree)**; missing18 (banks etc, no
+  zero-fill). Capex **eq411 / neq2 / missing14**; neq = 000090 天健
+  (EM145,396,995.68 vs Alpha latest1,302,507.26) and 000513 (EM570,155,693.35
+  vs Alpha latest94,945,905.22) — officially resolved: official 2024
+  consolidated capex = EM = Alpha original/DB; Alpha latest values = 2025
+  parent-company capex. Both neq pairs are explained by the official PDFs
+  (review35); missing18 remains a gap. Remaining 5,001 not yet attempted; next
+  trials workers12/16 possible; delisted source + original versions + mapping
+  audit required before any PIT certification. P industry panel remains
+  blocked.
 
-**review33 precision notes (no code/data rerun):** 000987's gap is better localized:
+**Historical review33 PASS countersign + precision notes (no code/data rerun; attribution superseded by review35):** 000987's gap is localized to EM missing due-1y:
 EM SHORT7,244,317,661.60 + LONG57,911,267,742.26 + BOND32,702,909,280.33 + DUE1Y=NULL
 =97,858,494,684.19; Alpha latest debt137,916,067,016.71 (avail2025-04-07); gap
-40,057,572,332.52. EM and Alpha have **identical total_liabilities
-173,902,694,812.02 and total_equity45,909,046,046.41**, and Alpha capex
-253,221,153.86 equals EM/DB → same aggregate statements, not a unit error or
-overall restatement; the gap is likely Alpha including interest-bearing
-components (due-1y/other debt) that EM reports NULL (DB has no due1y2024, ext
-missing). Needs official annual-report confirmation — do not call EM wrong or
-Alpha right. 000513/000987 debt and 000090/000513 capex remain unresolved
-source discrepancies. Comparison method: latest available_at version;
+40,057,572,332.52. **Official 2024 annual report:** 一年内到期的非流动负债
+40,057,572,332.52 (note 34: current LT loans 22,622,676,892.76 + current bonds
+16,643,177,310.02 + current LT payables 721,831,261.21 + current lease
+69,886,868.53). EM four components 97,858,494,684.19 + official due-1y
+40,057,572,332.52 = 137,916,067,016.71 = Alpha latest = official narrow debt.
+**Alpha latest is correct for this row; EM is missing due-1y and understates
+narrow debt by 40,057,572,332.52.** Official/EM/Alpha total_liabilities
+173,902,694,812.02, total_equity 45,909,046,046.41 and capex 25,322,115,386.86
+all agree → not a unit error and not a restatement. 000513/000090/001227 are
+likewise resolved by review35 (official 2024 consolidated = EM = Alpha
+original = DB; Alpha latest = 2025 parent-company/本银行 current columns); the
+earlier "likely Alpha including ..." and "unresolved" wording is withdrawn.
+Comparison method: latest available_at version;
 eq+neq409=annual324(eq322+neq2)+quarterly85eq (annual-only eq322/neq2). P2
 semantics: journal totals are distinct code keys not attempt lines;
 retried_failed_or_partial is the eligible retry set (with --limit the actual
@@ -1129,9 +1165,11 @@ partial_total_after counts partial codes not failed/completed (a partial later
 retried-and-failed gives 0 while journal history remains); retry_failed
 re-fetches both statements (future: retry only failed table/merge partial);
 empty DataFrame/rows0 would count as statement success with rows0 stats (not
-triggered; partial0). Remaining 5,001 not attempted; delisted source,
-original-version reconciliation and mapping audit (due/lease) precede any
-certification; P remains blocked.
+triggered; partial0). Remaining 5,001 not attempted; official-PDF attribution
+for 000513/000987/000090/001227 is complete at pilot level (review35);
+delisted source, official checks of 603288 capex and other candidate
+differences, mapping audit (due/lease) and independent certification remain;
+P remains blocked.
 
 **Delisted-endpoint fallback + retry recovery + shard3 (cumulative 926 completed / 1 failed remaining / 4,554 remaining; NOT PIT):**
 A delisted-specific public Eastmoney report-period endpoint was found and integrated:
@@ -1162,39 +1200,101 @@ NOTICE/UPDATE semantics (still NOT PIT).
 - 2024 vs Alpha (latest-available): debt **eq821 / neq3 / missing74**;
   eq+neq824=annual648(eq645+neq3)+quarterly176eq; **neq: 000513 丽珠,
   000987 越秀, and NEW 001227 兰州银行 (EM23,469,341,341.24 vs Alpha latest
-  38,557,010,298.88; Alpha larger ~15.088bn; bank; EM/original/DB all agree; Alpha 2026 latest differs in debt, capex AND total_liabilities (+38.449bn) / total_equity (−0.774bn), so this is NOT merely a missing due1y; more consistent with an Alpha 2026 restatement/scope difference; official annual report needed; do not call either side correct)**; missing74 no zero-fill. Capex
-  **eq834 / neq3 / missing61**; neq = 000090, 000513, **001227 (EM115,139,129.07
-  vs Alpha166,158,137.16)**. All are unresolved discrepancies requiring
-  official annual-report reconciliation; do not assume either side correct.
-  Remaining 4,554 (~1.3h at 57.5/min; workers12/16 possible); resolve 000627 via
-  alternate source; official original-version reconciliation + mapping audit
-  (due1y/lease/other debt, banks) precede any PIT certification. P industry
-  panel remains blocked.
+  38,557,010,298.88; official-PDF explanation: Alpha latest debt = 2025 annual
+  consolidated bonds payable; capex 166,158,137.16 = 2025 annual **本银行
+  (bank-only)** capex; total_liab 488,844,483,427.19 and equity
+  35,115,481,328.20 = 2025 **本银行** columns; official 2024 annual
+  consolidated debt 23,469,341,341.24 / capex 115,139,129.07 / total_liab
+  450,395,516,162.12 / equity 35,889,411,307.09 = EM = Alpha original = DB;
+  the 2025 annual report's 2024 comparatives are identical → no restatement
+  found; earlier restatement attribution withdrawn)**; missing74 no
+  zero-fill (still unresolved). Capex **eq834 / neq3 / missing61**; neq =
+  000090, 000513, **001227 (EM115,139,129.07 vs Alpha166,158,137.16)**; all
+  three are officially explained by review35 (2025 parent-company/本银行
+  current columns; official 2024 consolidated capex = EM = Alpha original =
+  DB). Remaining 4,554 (~1.3h at 57.5/min; workers12/16 possible); resolve
+  000627 via alternate source; official-PDF attribution for these four is
+  complete (review35); missing74/61, 603288 capex and other candidate
+  differences await official checks; mapping audit (due1y/lease/other debt,
+  banks) precedes any PIT certification. P industry panel remains blocked.
 
-**review34 precision notes (no code/data rerun):** 001227 兰州银行 is better localized:
+**Historical review34 PASS countersign + precision notes (no code/data rerun; attribution superseded by review35):** 001227 兰州银行:
 EM 2024 debt23,469,341,341.24 / capex115,139,129.07 / total_liabilities
 450,395,516,162.12 / total_equity35,889,411,307.09 equal Alpha ORIGINAL
 (2025-04-29) and DB components; Alpha LATEST (2026-04-29) shows
-debt38,557,010,298.88 / capex166,158,137.16 **and total_liabilities
-488,844,483,427.19 (+38.449bn) and total_equity35,889,411,307.09→35,115,481,328.20
-(−0.774bn) all differ**; EM UPDATE_DATE2026-04-28 yet values remain original →
-not merely a missing due1y; more consistent with an Alpha 2026 restatement/
-version or scope difference vs EM/original/DB inconsistency. Official annual
-report needed; do not call EM wrong or Alpha right. Legacy 427 shard1 records
+debt38,557,010,298.88 / capex166,158,137.16 and total_liabilities
+488,844,483,427.19 / total_equity35,115,481,328.20. **Official 2025 annual
+report shows these are 2025 current-period columns mixed across scope:** debt
+38,557,010,298.88 = 2025 consolidated bonds payable; capex 166,158,137.16 =
+2025 **本银行 (bank-only)** column (2024 comparative bank-only capex
+111,347,218.14; official 2024 consolidated capex 115,139,129.07); total_liab
+488,844,483,427.19 and equity 35,115,481,328.20 = 2025 **本银行** columns.
+Official 2024 consolidated values (debt 23,469,341,341.24, capex 115,139,129.07,
+total_liab 450,395,516,162.12, equity 35,889,411,307.09) = EM = Alpha original
+= DB; the 2025 annual report's 2024 comparatives are identical → **no
+restatement found**. The earlier restatement/scope-difference attribution is withdrawn. Legacy 427 shard1 records
 have endpoint None because endpoint fields were added later (expected, not an
 endpoint anomaly). Fallback triggers on ANY listed-request failure (not only
 delisted codes/KeyError; currently listed failures=0); per-statement attempts
 max 2×max_attempts (listed+delisted), total up to 4× (000627 attempts12
 correct). Next: 4,554 remaining (workers12/16 monitor error rate); resolve
 000627 via alternate source; delisted endpoint also latest-updated (same PIT
-timing caveat); CNINFO/PDF original-version reconciliation
-(000513/000987/001227/000090 etc); mapping audit (lease/due/other debt, banks)
-precedes certification; P remains blocked.
+timing caveat); official-PDF attribution for 000513/000987/000090/001227 is
+complete (review35), while 603288 capex, missing74/61 and other candidate
+differences still await official checks; mapping audit (lease/due/other debt,
+banks) precedes certification; P remains blocked.
+
+**Official annual-report PDF reconciliation (review35 CONDITIONAL PASS; supersedes review31–34 attribution on 000513/000987/000090/001227; pilot-level, NOT PIT-certified):**
+Official CNINFO annual-report PDFs (4 codes × 2024+2025 reports + 000513 2025-03-31 correction; 9 PDFs, 9/9 HTTP 200, sha256/text quotes verified; `.planning/2026-12-17-backtest-completion/ws-pit-debt-capex-plan.md` / `ws-pit-debt-capex-evidence.json` / `review35-ws-pit-coverage-flash.md`) give the current single-truth attribution for the four rows flagged in sections above:
+- **000987 越秀资本 — EM missing due-1y; Alpha latest correct.** EM `NONCURRENT_LIAB_1YEAR=None`; four EM components 97,858,494,684.19 + official 2024 annual 一年内到期的非流动负债 **40,057,572,332.52** = 137,916,067,016.71 = Alpha latest = official narrow debt. Official/EM/Alpha total_liabilities 173,902,694,812.02, total_equity 45,909,046,046.41, capex 25,322,115,386.86 all agree; not a restatement or unit error. EM narrow debt understates by 40,057,572,332.52.
+- **000513 丽珠集团 — Alpha latest = 2025 annual report parent-company (公司) current-period column.** debt 5,905,625.23 = 2025 公司 due-1y; capex 94,945,905.22 = 2025 公司 capex. Official 2024 consolidated narrow debt 3,969,477,198.36 and capex 570,155,693.35 = EM = Alpha original (2025-03-28) = DB; 2025 report's 2024 comparatives unchanged → not a 2024 restatement. The 2025-03-31 correction (id 1222962613) concerns announcement 2025-023 (capital increase/related-party transaction) and is unrelated to the 2024 financial statements.
+- **000090 天健集团 — Alpha latest capex = 2025 annual report parent-company current-period column.** 1,302,507.26 (2025 公司 capex); official 2024 consolidated capex 145,396,995.68 = EM = DB. Alpha latest debt 15,809,959,642.84 = official 2024 narrow debt 15,809,959,642.84; 2024 comparatives unchanged → not a restatement.
+- **001227 兰州银行 — Alpha latest = 2025 annual report current-period columns mixed across scope.** debt 38,557,010,298.88 = 2025 consolidated bonds payable; capex 166,158,137.16 = 2025 **本银行 (bank-only)** column (not the 2024 bank-only comparative 111,347,218.14, nor the official 2024 consolidated capex); total_liabilities 488,844,483,427.19 and total_equity 35,115,481,328.20 = 2025 **本银行** columns. Official 2024 annual consolidated debt 23,469,341,341.24, capex 115,139,129.07, total_liabilities 450,395,516,162.12, total_equity 35,889,411,307.09 = EM = Alpha original (2025-04-29) = DB; the 2025 annual report's 2024 comparatives are identical → **no 2024 restatement found**; the earlier restatement/scope-difference attribution is withdrawn.
+
+**Current statistics and remaining open items (keep separate from the attribution):** the EM-collection comparison counts remain debt **eq821 / neq3 / missing74** (eq+neq824 = annual648[eq645+neq3] + quarterly176eq) and capex **eq834 / neq3 / missing61**. All **neq3 debt** rows (000513/000987/001227) and all **neq3 capex** rows (000090/000513/001227) are explained by the official PDFs above (EM missing due-1y; Alpha latest 2025 parent-company/本银行 columns; official 2024 consolidated = EM = Alpha original = DB). **missing74 / missing61 remain unresolved gaps** (no zero-fill); 603288 海天味业 capex (EM/Alpha 1,576,229,554.19 vs DB 1,575,700,218.89) and other candidate differences still await official checks. This is a 4-code pilot: **it does not mean whole-market reconciliation is complete or that PIT debt/capex is certified**; the Alpha staging "restatement"/2024 label defect is assigned to `ws-alpha-ledger`; P industry panel/ROIC/trusted industry quant remain blocked. **T1 certificate audit in progress, results pending (original primary 9/9 and extended 10/10 statements are pre-audit historical certificates, not current effective certification).** review32–34 PASS countersigns and historical evidence remain as history; their attribution is superseded — do not cite the old unresolved/anomaly/restatement wording as current.
 
 Certified/long-term claims require: all history/status/terminal coverage gates,
 total-return benchmark, clean action/return evidence, frozen pre-registration
 evidence with committed `source_commit`, walk-forward/OOS roles, and
 independent review. See `docs/STATUS.md` for current blockers.
+
+### Industry research entry (read-only, exploratory; P0-3)
+
+`scripts/industry_research.py` is a read-only industry-level entry (no DB/artifact/file writes; no stock-level ROIC; no fabricated rows). Code/tests passed review36 (CONDITIONAL PASS, 9 tests); with this tracked README section merged, P0-3 remains **OPEN pending review closure** — not closed/usable. Extended runbook/examples/evidence stay in untracked `.planning/2026-12-17-backtest-completion/ws-industry-entry/`.
+
+```bash
+uv run --locked python scripts/industry_research.py --mode L              # real L panel: trust banner, coverage/gaps, industry table, ledger
+uv run --locked python scripts/industry_research.py --mode L --json       # structured trust/source/panel/ledger/coverage/filter/rows/links
+uv run --locked python scripts/industry_research.py --mode L --industry 制造 --metric roic_nopat_median --min-value 0.05 --top 5
+uv run --locked python scripts/industry_research.py --mode L --metric capex_to_ocf --min-value 0.1
+uv run --locked python scripts/industry_research.py --mode P              # blocked state: 0 rows / FAIL
+uv run --locked python scripts/industry_research.py --mode P --json
+uv run --locked python scripts/industry_research.py --artifact .planning/2026-12-17-backtest-completion/real-industry-panel-L-capco-20250506-nonpitfix.json --mode L --json
+```
+
+- **Trust tiers (always printed in human output and in `--json`):**
+  - **L = exploratory / latest-restated / non-PIT / not usable for backtest certification or alpha** (`T2_EXPLORATORY_DESCRIPTIVE_NON_PIT`; `verdict=PARTIAL`, `backtest_eligible=false`, `usable_for_backtest_certification=false`, `usable_for_alpha=false`, `trusted_pit_industry_panel=false`, `usable_industry_roic_backtest=false`; `audit.latest_restated_used=true`, `audit.pit_only=false`). Real L artifact: 19 industries, 5,146 listed universe, ROIC `roic_nopat_median` ok 18/19 with `n_eff` sum **1,956** — **1,956 is an L-only non-PIT descriptive denominator, not trusted ROIC**; some inputs come from the not_mapped non-PIT derived ledger. Industry filters/rankings/threshold hits are exploratory descriptive observations only (small `n_eff` can rank first, e.g. 教育 2/12); never treat as industry conclusions or alpha.
+  - **P = 0 rows / FAIL / T3 blocked** (`T3_OPEN_DATA_GAP_P_BLOCKED`, `blocked=true`, `rows=0`, `no_industry_panel_rows`, universe 5,146/5,146 unknown): industry labels are all `certified=false` and PIT debt/capex inputs are uncertified → no panel rows are produced or fabricated. `audit.backtest_eligible=true` is **only the P-path contract marker**; under 0 rows/FAIL there is no usable industry ROIC panel or backtest. `exit 0` / `ok=true` means **only that the tool executed** (including displaying the P blocked state), not that the panel is usable.
+- **Only industry-level screening; no stock-level ROIC:** L details contain no public stock-level ROIC; do not derive individual ROIC from industry aggregates or fabricate it. Filters use decimals (0.05 = 5%); `--min-value`/`--top` require `--metric`; `--mode` must match artifact/definition mode (mismatch → exit 2); unknown industry/metric or no match → exit 2, without fabricated rows. Trust violations (L with `backtest_eligible=true`/`CERTIFIED`/`pit_only=true`, or mode mismatch) exit 2.
+- **Artifacts and errors:** default real L/P artifacts live under `.planning/2026-12-17-backtest-completion/` (gitignored, not a tracked deliverable; absent in a fresh clone). Missing default → explicit `default_artifact_missing` error hinting `--artifact PATH` or `--run --mode L|P`; bad/missing/non-UTF-8/bad-JSON/mode/trust-contract inputs exit 2 with structured error, trust declarations and `rows=[]` (no silent repair/fabrication). `--artifact` takes precedence; `--run` cannot combine with `--artifact`, and `--definition`/`--staging-dir` only work with `--run`.
+- **What has actually been run:** real L/P artifact reads, L/P human+JSON output, L industry/metric/threshold/top filters (e.g. `--mode L --metric roic_nopat_median --min-value 0.05 --top 5` → 5 returned, 7 matched before top), P blocked-state output (0 rows/FAIL), error/trust-violation paths, and `tests/regression/test_industry_research_entry.py` (9 passed; real L/P artifacts + synthetic cases). `--json` links point to the backtest CLI/primary/extended/2027 protocol with boundary claims.
+- **`--run` is optional and NOT validated on real full-market data:** it calls `app.core.backtest.runner.run_definition_from_staging` (read-only staging, no output write) and is covered only by a mock-runner contract/failure-safety test. A real full-market `--run --mode L --json` attempt on 2026-12-18 20:05 ran ~7 min with ~9.4 GB WorkingSet and was aborted at 20:13 with no output; **do not claim real `--run` passed**. Prefer existing artifacts daily; any `--run` validation needs an exclusive-memory window (and ideally staging-load optimization).
+- **Boundary with backtest evidence:** separate command `uv run --locked python -m app.cli.main backtest run --definition <DEF> --staging-dir <STAGING> --output <RUN.json>`. primary/extended were T1 data/sample gates in the declared SSE/SZSE A-share 2016–2025 scope (extended is post-selection exploratory, not forward OOS; neither is alpha nor a usable industry-ROIC backtest); **T1 certificate audit in progress, results pending** (original 9/9 and 10/10 claims are pre-audit statements, not current effective certification; see the top warning); 2027 is only a pre-registered protocol with no outcomes. **NO TRUSTED PIT INDUSTRY PANEL / NO USABLE INDUSTRY-ROIC BACKTEST.**
+- **Known P2 (non-blocking; no trust bypass found):** `run_panel_definition` catches only `BacktestError` (MemoryError/other exceptions may surface as traceback; real `--run` unverified); P's `trust.pit` is derived from `rows>0` rather than verdict (actual P is 0 rows/FAIL; explicit `panel_usable=false` recommended); `ok=true`/exit 0 in P mode is tool-execution success, not panel availability.
+
+### P0-2 industry labels — OPEN / 0 certified / No-Go for P (review37; do not read as certified)
+
+- `industry_evidence_v2.parquet`, root `backtest-staging/industry.parquet`, default `sina6-terminals/industry.parquet`: **302,936 rows / 5,834 stocks**, `certified=True=0` in all three (csrc_2012 259,035; capco_association 43,901). `PIT_VERIFIED_INDUSTRY_BASES` is not relaxed; P remains **0 rows/FAIL**, 5,146 unknown; **P0-2 stays OPEN; no label-year is certified** (evidence: `.planning/2026-12-17-backtest-completion/ws-industry-labels-plan.md` / `ws-industry-labels-evidence.json`; review37).
+- Candidates only: full table/any year/1990–2006/delisted/FY2025 → No-Go; conditional candidate subset only capco 2023H2–2025H1 listed or csrc 2007–2022, and only if official CSRC/association 《上市公司行业分类结果》 originals become available (currently not obtained). 000008 2010 is the sole announcement-level PIT sample with three pieces (not certification); p_stock2110 has no announcement id/version history and unstable delisted coverage; 260 change announcements/239 stocks are change events only; annual-report text, annual-report announcement date and statutory deadline are not label evidence (15 annual reports rejected; 600053 narrative ≠ official trail).
+- **Warning — formal DB `industry_observation` is still v1 single-axis capco** (302,936 rows/5,834 stocks; statutory-deadline basis; no certified column; 000008 FY2020 = H61 住宿业 vs v2 C37): current L/P defaults read v2 staging (`certified=0`), not DB v1; **do not read the DB/CLI history path as v2/PIT**; existing DB consumers need owner disable/migration or explicit warning.
+- **Warning — v2 backfill lookahead / period mismatch:** 002741 gives C39 at 2023-06-30 with available_at 2023-08-31, but the official 2023H2 result announcement is 2024-07-25 (result published ~2024-02-08); 002299 attaches the 2024H2 result to 2025-03-31 report date (official result 2025-04-22) → do not use v2 report_date/statutory timing for PIT; certification requires result_period→report_period mapping + available_at ≥ official publication/announcement date + claim effective period; cross-axis bridging (csrc2012→capco_association) is unresolved; historical L-only rankings using v2 dates carry lookahead and are not PIT.
+
+### P0-5 PIT financials — OPEN / 0 certified (staging candidates are NOT PIT; review pending)
+
+- Staging `financial.parquet`: 4,936,061 rows/5,564 stocks/1990-12-31..2026-09-30; **certified=0**; `usable_pit_candidate=4,482,060` is a candidate flag only and must never be treated as PIT. `interest_bearing_debt`/`capex` are all `usable_pit_candidate=False` (193,079/232,509 rows) and belong to P0-1, not P0-5. (Evidence: `.planning/2026-12-17-backtest-completion/ws-pit-financials-plan.md` / `ws-pit-financials-evidence.json`; review pending.)
+- Minimal core 10 fields: operating_profit, total_profit, income_tax, parent_net_profit, total_equity, total_equity_parent, total_assets, total_liabilities, cf_from_operating, revenue / total_operating_revenue (consumers must combine both revenue fields). Pilot official 2024 consolidated originals = Alpha original for the 3 valid codes; 000090 income-statement/cash-flow fields are missing at Alpha source (not wrong values); official evidence is pilot-level only (3 codes).
+- **34,909 is not the whole restatement contamination — it is only the annual_report `later_revision` subset (severe undercount):** 34,909 rows/1,468 stocks are CNINFO period-excluded later revisions (26,463 revision-only; 7,571 mismatch=True); it is not "all restatements". Broader: annual_report `restatement` = **386,649 rows/4,764 stocks**; annual `cninfo_report_period_mismatch=True` = **135,331 rows (usable 123,657)**, of which usable mislabeled `restatement` = **52,605 rows** and **41,520 rows differ from the original report** (41,516 keys/4,404 stocks); **2024 alone: 2,345 diff keys/374 stocks**; usable `later_observed` mismatch rows with **51,056 keys having no same-key original** risk `later_comparative` fallback (5,359 stocks). Independent review38 re-read: `rows_with_original` 43,620 vs evidence 43,624 and `rows_differ` 41,516 vs 41,520 (**4-row drift, snapshot/read-time; keys 41,516/stocks 4,404/2024/fallback keys exact; fallback stocks 5,358 vs 5,359, 1-stock drift**) — annotate read-time/recompute version; conclusions unchanged. True restatements exist: e.g. 600518 2018 operating_profit **1,358,770,601.52 → 686,920,707.07** (2019 annual comparison; original available 2019-05-06, revised 2020-06-19; parent_net_profit 1,135,188,498.44 → 374,492,320.97; cf_from_operating −3,191,529,576.31 → 305,616,727.44) — labels/mismatch alone cannot separate true vs fake restatements, so do not blanket-delete.
+- **Engine risk / guard scope (pending implementation + review):** `fundamentals.py` annual selection does not exclude mismatch rows and prefers revision/restatement over original annual; for cutoff ≥ 2026-03/04 it would select wrong values such as 001227 2024 nine fields (e.g. operating_profit 1,600,922,026.29) and 000513 total_liabilities (10,452,176,441.55 vs official 9,550,079,103.14). **Existing T1/L exposure cannot be dismissed by the new 2026 available dates:** usable annual mismatch-restatement rows with `available_at <= 2024-12-31` = **45,913 rows/4,231 stocks**; `<= 2025-05-06` = **49,790 rows/4,546 stocks** (`<= 2019-05-06` 18,857/2,919). **`ws-t1-audit` is auditing actual cutoff selections for primary 2016–2024, extended 2016–2025 and L; T1 certificate audit in progress, results pending — do not assert primary/extended/L "unchanged/unaffected" or keep 9/9, 10/10 unconditionally valid until the audit reports; if hits are found, versioned reruns and disclosure are required.** Lead-assigned guard must: keep P0-5/P industry panel reads on the certified-only ledger (currently 0 rows/blocked); **not** globally apply "P only certified" to existing A/B T1 candidates (would empty/change T1 — needs a separate flag/migration/rerun); isolate mismatch in candidate annual reads or prefer original + explicit warning; L excludes mismatch-restatement or prominently flags/downgrades (warning alone is insufficient); preserve true restatements via C3 official comparison + certified ledger; cover `_pick_annual_field`/`annual_period_eligible` and all callers/direct staging readers with reverse tests. **Guard is not yet implemented/reviewed.** P0-5 OPEN; P remains blocked/0 rows; do not claim additional full-market restatements are certified.
 
 ## Output safety
 
