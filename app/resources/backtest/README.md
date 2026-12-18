@@ -537,7 +537,7 @@ annual supplement approximation; not live/prospective strategy evidence.
 
 Independent flash review22 passed this stage: dedup 20/20 rows independently verified as stale duplicates (14 exact single + 6 exact sum of two actual events; all matched actual events still present; no actual modified); 18/18 new gross returns independently recomputed diff=0; 600122/002147/000916 outcomes and the empty-flags partial bug fix confirmed; no other entries changed.
 
-### Extended exit deferral (500 trading days) — current run (unprov 24)
+### Extended exit deferral (500 trading days) — earlier run (unprov 24; exit_defer_max500 still current)
 
 New execution definition `…_exec_bridge_exitdefer_entrysusp_dedup_suspbridge_exitdefer500.json`
 changes only `exit_defer_max_days: 250 → 500` (entrysusp90 + suspended-day
@@ -584,6 +584,76 @@ formation day as last trading day (cannot be bought); 000029 is long suspension
 2016-09-14..2020-11-08 (next tradable 2020-11-09, offset 900 trading days after exit).
 
 Independent flash review23 passed this stage: only 002075 and 300028 changed (all other 31,304 entries unchanged); gross/benchmark independently recomputed diff=0; 6 tails stay fail-closed; exit406/max defer421/effective holding621/bridge208; OOS identical to v4c, IS slightly changed. P2 note: a dedicated warning for exit deferral beyond 250 days is recommended for a future version (audit fields already state the 500-day bound; no data/rerun needed).
+
+### Suspended-through-delisting terminal settlement (002013/600837) — current run (unprov 22)
+
+New narrow opt-in execution flag `settle_suspended_through_delisting: true` in
+`…_exec_bridge_exitdefer_entrysusp_dedup_suspbridge_exitdefer500_settlethroughdelisting.json`
+(other flags unchanged: exitdefer500 + entrysusp90 + suspended-day bridge +
+dedup v4c). Policy, fail-closed: only a fixed-exit `price_tail_missing` with
+**delisting_date > exit_date**, **no tradable bar from after exit through
+out_date** (suspended through delisting), **within the frozen WF role boundary**,
+and a **settled swap_merger terminal** with positive ratio/successor_price,
+`cash_per_old_share=0`; then exit is extended to out_date and settled at fixed
+announced swap consideration. No-cash/missing terminal, cash_offer, any tradable
+bar after exit, out_date<=exit or role-boundary breach are rejected; original
+fixed-exit classification is kept in `fixed_exit_delisted_entries`.
+
+Terminal overlay v5 staging `backtest-staging-supplemented-baostock-actions-sina5-terminals/`
+(hardlinks of v4c; actions 734557d0/manifest f7d59b92/dedup20/overlay248/holder3
+unchanged; new terminals + terminal manifest): **706 = 10 settled (9 swap + 1
+cash) / 696 missing**; terminals sha `a1fe17b9…`, manifest sha `e277af39…`,
+hash+counts verified. Added settled swap mergers (public final announcements;
+Eastmoney notice mirror + PDFs; 14 source URLs each; see
+`PLAN/tail-merger-research-flash.md` + `tail-merger-candidates.json`):
+- **002013 中航机电 → 600372 中航电子**: ratio **0.6647** (adjusted from
+  0.6605), successor swap price **18.94** (adjusted from 19.06; target 12.59),
+  per-old **12.589418**; cash option 10.33 dissenters-only, **0 exercised**,
+  not added; out_date **2023-03-17**; fixed exit 2023-02-28; last bar 2023-02-07
+  close 10.78; no bars exit..out; exit extended +13 calendar days / extension
+  holding **213** trading days.
+- **600837 海通证券 → 601211 国泰君安**: ratio **0.62**, successor **13.83**
+  (adjusted from 13.98; target 8.57), per-old **8.5746**; A-share cash option
+  9.28 dissenters-only, **0 exercised**, not added; out_date **2025-03-04**;
+  fixed exit 2025-03-03; last bar 2025-02-05 close 10.41; no bars exit..out;
+  extension holding **201** trading days.
+- Market sensitivity (not engine; `terminal_settlement_sensitivity_v5.json`):
+  successor first close on/after out_date 600372 17.93 → per-old 11.918 vs fixed
+  12.589; 601211 18.34 → per-old 11.371 vs fixed 8.575 (600837 fixed
+  consideration is materially below immediate successor market value; same
+  fixed-announced-consideration policy as the earlier 7 swap settlements,
+  disclosed here; 16 no-cash delistings remain missing, never 0/last price).
+
+Run `…-sina5-terminals-entrysusp90-suspbridge-exitdefer500-settlethroughdelist-delistfix.json`
+(run `bt-0d4a1b28…`, snapshot `3d3edc27…`, result `0d4a1b28…`): still **9/9
+CERTIFIED**, overall CERTIFIED, reason_codes=[], `oos_claimable=true`. **Unprov
+falls 24→22**; residual 22 = **16 no-compensation delist settlements + 4 price
+tails (000029, 000916, 002002, 600225) + 1 missing bar (002071) + 1
+action_partial (600989 2024A identity fail-closed)**. Only **two entries
+change**: 002013 (2022B) tail→PROVABLE, delisted True, gross **+24.426%**,
+benchmark +3.02%, exit **2023-03-17** (orig 2023-02-28), extension holding 213,
+bridge1 (2022-06-09 .10 bridged to 2022-06-13), good **True**, settled True;
+600837 (2024B) gross **+3.750%**, benchmark +9.65%, exit **2025-03-04** (orig
+2025-03-03), extension holding 201, good **False**, settled True. Counts: 2016
+B3=.135%; 2017 B0; 2018 B1=.037%; 2019 B0; 2020 B2=.064% (U54); 2021 B2=.061%;
+2022 B**5/3734=.134%**; 2023 B2=.048%; 2024 **A_u1=.446% + B_u6/4520=.133%
+(cohort total7)**; A/B/U counts unchanged. Audit: **delisted_entries 26** (10
+settled +16 unresolved), `fixed_exit_delisted_entries=24` (8 settled +16
+unresolved), `suspended_through_delisting_settled_entries=2`; exit_deferred
+406/max421/max effective621; max terminal extension holding **213**; bridge
+**209** (208+1); suspended-day1; warning
+`SUSPENDED_THROUGH_DELISTING_TERMINAL_SETTLEMENT` added. OOS: lift
+**0.834230**<1, A41.98% vs B50.354%, median A −5.3098% vs B+9.899%, A better
+1/3; IS same as v4d (lift1.407899, A37.85 vs B29.470, 5/6, median4/6); overall
+lift1.281119, A40.87 vs B35.038, 6/9, median5/9. Still reversed, no alpha.
+Claim boundary: data/sample gate only; historical backfill; opt-in execution
+(exit deferral to 500 trading days/effective 621; terminal extension 2 entries
+to out_date, max213; entrysusp90; bridges209/dedup20); fixed announced
+consideration is contractual value, not market liquidation (600837 sensitivity
+disclosed); holder restriction-only/identity fail-closed; 16 no-compensation
+delistings unresolved within 1% tolerance; 4 tails/1 missing/1 partial; 20 Sina
+unmatched; subscribe rights not modelled; derived annual supplement approximate;
+not live/prospective strategy evidence.
 
 Certified/long-term claims require: all history/status/terminal coverage gates,
 total-return benchmark, clean action/return evidence, frozen pre-registration
