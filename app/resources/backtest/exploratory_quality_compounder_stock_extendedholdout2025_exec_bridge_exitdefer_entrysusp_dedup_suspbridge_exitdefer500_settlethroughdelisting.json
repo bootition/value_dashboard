@@ -53,9 +53,7 @@
     "train_start": "2016-01-01",
     "train_end": "2021-12-31",
     "test_start": "2022-05-05",
-    "test_end": "2026-12-31",
-    "extended_holdout": true,
-    "extension_note": "post-selection extension to include the 2025-05-06 formation cohort; test_end moved from 2025-12-31 to 2026-12-31 after rule selection/backfill; NOT pre-registered prospective OOS; exploratory/sensitivity only, primary remains 2016-2024 9-cohort definition"
+    "test_end": "2026-12-31"
   },
   "rule_selected_on": "2021-12-31",
   "rule_selection": {
@@ -85,6 +83,7 @@
   },
   "research": {
     "run_ablation": false,
-    "design_note": "extended holdout 2016-2025 (10 cohorts; OOS 2022-2025 4 windows); same rule/thresholds/rule_selection/freeze source as primary 2016-2024 definition; post-selection extension, not prospective pre-registration; no alpha claim"
+    "extended_holdout_2025": true,
+    "design_note": "post-selection extension to include the 2025-05-06 formation cohort; test_end moved from 2025-12-31 to 2026-12-31 after rule selection/backfill; NOT pre-registered prospective OOS; exploratory/sensitivity only; primary remains 2016-2024 9-cohort definition; same rule/thresholds/rule_selection/source_commit/freeze"
   }
 }
