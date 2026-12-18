@@ -453,7 +453,7 @@ tranche). 2024A fails closed and stays partial, i.e. unchanged from the
 baseline; relative to overlay v4 exactly one entry differs (2024A 600989). exit_deferred_total **403**, bridge 206,
 terminal 8 settled/16 missing unchanged; max exit defer 231/effective holding
 431. OOS aggregate: lift **0.834084**<1, A density 41.98% vs B 50.35%, median A
-−5.294% vs B +9.899%, A better 1/3; IS lift 1.40702, A37.85 vs B29.49, density
+−5.3098% vs B +9.899%, A better 1/3; IS lift 1.40702, A37.85 vs B29.49, density
 5/6, median 4/6. No alpha. Claim boundary unchanged: engine data/sample gate
 only, historical backfill, opt-ins (entry susp90, exit deferral to 431 trading
 days, bridge), restriction-based tranche only / identity-based holder dividends
