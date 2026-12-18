@@ -134,12 +134,14 @@ window, applying the same event factor to prior bar close -> resumption close:
 1.04). Fail-closed when no next tradable bar exists, multiple events map to one
 bar, or the target bar already has an event. Late announcements are still
 checked at original ex-date; provisional/quarantined/unresolved events are NEVER
-bridged. Audit records per-entry bridge count, total, policy and warning
+bridged, and complete rights events (rights_ratio>0) are excluded too. All 150
+v2 bridge dates were independently confirmed as true halt days
+(tradestatus=0 in per-code status files; rights_nonnull=0). Audit records per-entry bridge count, total, policy and warning
 `SUSPENSION_ACTION_BRIDGED_EVENTS`. `entry_defer_days=5` in the exec variant
 only defers buys blocked at T+1 (e.g. limit-up sealed) by up to 5 trading
 days; normal entries are unchanged, while a deferred entry's exit moves with
-the same `shift(entry, holding_days-1)` rule (33 entries delayed by 1–4 days
-in v2); roles remain 6 in-sample / 3 OOS with no straddling.
+the same `shift(entry, holding_days-1)` rule (34 entries delayed by 1–4 days:
+21/8/3/2 in v2); roles remain 6 in-sample / 3 OOS with no straddling.
 
 `exploratory_quality_compounder_stock_walkforward_2022_2024_exec_bridge.json`
 (same rule/thresholds/freeze evidence; exec-only variant) + supplement +
