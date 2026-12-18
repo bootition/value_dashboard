@@ -361,7 +361,46 @@ strategy alpha/prospective OOS/live evidence; fixed merger consideration is
 contractual value, not bank cash; 000666 is assumption-based; 16 true
 delistings remain unresolved and within the 1% allowance.
 
-Independent flash review18 passed this terminal-settlement stage (all 8 gross returns recalculated from raw prices and in-window distributions with diff=0; 16 no-compensation rows remain NULL/unsettled). P2 residual: staging currently copies the manifest's terminals sha/counts into audit without recomputing the actual parquet hash/counts; the values were independently verified consistent, but a future hardened loader should recompute/fail-closed (rerun if written to JSON).
+Independent flash review18 passed this terminal-settlement stage (all 8 gross returns recalculated from raw prices and in-window distributions with diff=0; 16 no-compensation rows remain NULL/unsettled). Its P2 (audit copied manifest-reported terminals hash/counts) was **closed in the next stage (commit 3a8c401)**: staging now recomputes the actual `terminals.parquet` and `actions.parquet` SHA-256 plus actual terminal row/status/type/code counts and raises `DataContractError` on any mismatch; audit carries `hash_verified`/`counts_verified` and actual values (verified in the latest run).
+
+### Entry suspension deferral (opt-in 90 trading days) — 11 more missing-bar entries provable
+
+The earlier `entry_defer_days=5` only deferred limit-up-blocked T+1 buys and
+could not enter stocks suspended on T+1 (12 `missing_bar` entries). The new
+execution definition `…_exec_bridge_exitdefer_entrysusp.json` adds opt-in
+`entry_suspension_defer_days=90`: for `missing_bar`/`suspended` T+1 blocks,
+scan forward (within 90 trading days) to the first buyable bar; limit-up
+deferral remains 5 days; any delay that would push the exit across the frozen
+WF role boundary falls back to strict no-deferral (roles unchanged); default
+`0` preserves legacy behavior. Audit records `entry_suspension_defer_days=90`,
+extended `entry_policy`, and warning `ENTRY_SUSPENSION_DEFERRED_UP_TO_90_DAYS`.
+New staging is the same terminal-overlay data (`sina2-terminals`; snapshot
+`939a1afd…` unchanged). Run `…-sina2-terminals-entrysusp90-exitdefer-delistfix.json`
+(run `bt-f7a94f2f…`, result `f7a94f2f…`): still **9/9 CERTIFIED**, overall
+CERTIFIED, reason_codes=[], `oos_claimable=true` at the data/sample gate.
+**Unresolved falls 59→48**: 2016 B 5/2229=0.224%; 2017 B 2/2404=0.083%; 2018 B
+9/2733=.329%; 2019 B 3=.095%; 2020 B 4=.129% (U54); 2021 B 2=.061%; 2022 B8;
+2023 B4; 2024 B11=.221%; residual 48 = **16 delist settlements + 12 price
+tails + 1 missing bar + 13 action_unresolved + 5 action_partial + 1 late
+announcement**. The 11 newly entered entries: 300185 (2016B, entry
+2016-05-25, delay15, +25.94%), 603518 (2016B, 2016-05-11, delay5, +19.51%),
+600614 (2017B, 2017-05-05, delay2, −12.88%), 000633 (2018B, 2018-05-17,
+delay10, −25.57%), 002270 (2018B, 2018-07-03, delay42, −0.77%), 002716 (2018B,
+2018-08-31, delay85, −13.75%), 600724 (2018B, 2018-08-24, delay80, +27.88%),
+000803 (2019B, 2019-05-13, delay4, −7.21%), 600277 (2019B, 2019-05-21,
+delay10, −43.12%), 603518 (2021B, 2021-05-12, delay3, −30.21%), 300641 (2024B,
+2024-05-14, delay5, +2.77%); 11/11 entry_date is the first tradable bar after
+formation, exit = shift(entry,199), roles preserved (`entry_suspension_deferral_evidence.json`).
+Only 002071 (2021B) has no tradable bar after formation and remains
+`missing_bar`. exit_deferred_total **400** (399+1), bridge **206**, overlay
+242, terminal 8 settled unchanged; audit overlay/terminal `hash_verified=True`
+and `counts_verified=True` (actual SHA/count checks passed). OOS aggregate:
+lift 0.832679<1, A 41.98% vs B 50.35%, median A −5.31% vs B +9.90%, A better
+1/3; IS lift 1.40819, density A37.85% vs B29.47%, 5/6, median 4/6. Claim
+boundary unchanged: engine data/sample gate only; historical backfill, opt-in
+variable holding period (exit deferral up to 431 trading days) and entry
+deferral to first tradable bar; not alpha/prospective OOS/live; 16 true
+delistings unresolved within tolerance.
 
 Certified/long-term claims require: all history/status/terminal coverage gates,
 total-return benchmark, clean action/return evidence, frozen pre-registration
