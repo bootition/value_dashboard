@@ -1,0 +1,842 @@
+{
+  "failed_final_review_attempts": [
+    {
+      "attempts": [
+        {
+          "agent": "global-final-review-deepseek",
+          "code": "QUOTA",
+          "http_status": 402,
+          "phase": "phase-2-after-plan",
+          "verdict": null
+        },
+        {
+          "agent": "sql-recheck-deepseek",
+          "code": "QUOTA",
+          "http_status": 402,
+          "phase": "task-78-takeover",
+          "verdict": null
+        },
+        {
+          "agent": "cleanup-script-review-deepseek",
+          "code": "QUOTA",
+          "http_status": 402,
+          "phase": "task-78-takeover-retry",
+          "verdict": null
+        },
+        {
+          "agent": "cleanup-script-review-deepseek",
+          "code": "QUOTA",
+          "http_status": 402,
+          "phase": "task-78-concise-retry",
+          "verdict": null
+        },
+        {
+          "agent": "cleanup-script-review-deepseek",
+          "code": "QUOTA",
+          "http_status": 402,
+          "phase": "goal-round-7-quota-probe",
+          "verdict": null
+        },
+        {
+          "agent": "cleanup-script-review-deepseek",
+          "code": "QUOTA",
+          "http_status": 402,
+          "phase": "goal-round-8-quota-probe",
+          "verdict": null
+        }
+      ],
+      "hashes_before": ".task78-final-review/hashes-before.json",
+      "note": "llmgw/deepseek-flash quota was exhausted at these times; after the user authorized switching DeepSeek sources, global-final-v41-deepseek (llmgw/deepseek-v4.1-flash) performed the independent review. task-78 was accepted in final_review_history and is included in accepted_reviews",
+      "outcome": "no verdict; superseded by V4.1 final independent review",
+      "plan_path": ".task78-final-review/PLAN.md",
+      "plan_sha256": "FAD3CA4F6A02B5DDDFA4D2016AC2129A61F872DED42078BCD047C3C40349659F",
+      "report_path": null,
+      "scope": "2026-12-18 04:20–04:36 的 llmgw/deepseek-flash QUOTA 402 中断尝试（在用户允许切换 DeepSeek 来源之前；没有产生 verdict）。最终独立 verdict 见 final_review_history 与 accepted_reviews 的 task-78",
+      "task_id": "task-78",
+      "verdict": null
+    }
+  ],
+  "final_review_history": [
+    {
+      "agent": "global-final-v41-deepseek",
+      "evidence_path": ".task78-final-review/evidence_task78.json",
+      "finding": "D4: CLI namespace attribute write (args.yes=True/1, args.dry_run=False, setattr) left old guard dominating write; D7 pure external Query boundary pending adjudication",
+      "model": "llmgw/deepseek-v4.1-flash",
+      "report_path": ".task78-final-review/REVIEW_task78.md",
+      "report_sha256": "5A3F47F1AC4F465A563B02AAF434604AC8CE04121E54783463798617683C4AD4",
+      "source_commit": "46fa6a96cc8c0d0674bf606bc987ded5972911e8",
+      "stage": "v41-initial",
+      "verdict": "REJECT"
+    },
+    {
+      "agent": "global-final-v41-deepseek",
+      "evidence_path": ".task78-final-review/evidence_recheck.json",
+      "finding": "same-family fail-open: literal list/dict/tuple holder aliases, a=[args][0], unpack, for over [args], with nullcontext(args)",
+      "model": "llmgw/deepseek-v4.1-flash",
+      "report_path": ".task78-final-review/REVIEW_task78_recheck.md",
+      "report_sha256": "54F306EFC00D0BA8B69105CD12548F4A44CD7F8681FD3B7F2B791B00F896423F",
+      "source_commit": "cf98d51c3134e4431c83f9890964c99303ac96a9",
+      "stage": "v41-recheck-1",
+      "verdict": "REJECT"
+    },
+    {
+      "agent": "global-final-v41-deepseek",
+      "code_commit": "f06a87f15a65ea747ad8c0d9a5456a6a9e793008",
+      "evidence_path": ".task78-final-review/evidence_resolved.json",
+      "model": "llmgw/deepseek-v4.1-flash",
+      "notes": "original 7 bypasses all red/CLI1; 12/12 bypass red; old 50 probes not loosened (1 known conservative over-red, non-leak); D7/cross-function/reflection residuals disclosed; S1 bounded disclosure accepted (S1 not rerun on final scanner tree)",
+      "report_path": ".task78-final-review/REVIEW_task78_resolved.md",
+      "report_sha256": "889EDDC6046B1929AC3AC04AC0D37E71D6E7DD032D387E37A6556E0F4944FC10",
+      "source_commit": "0482b699fb5a37d71d5ae308c51b9f300b8bf648",
+      "stage": "v41-resolved",
+      "verdict": "ACCEPT"
+    }
+  ],
+  "frontend": {
+    "browser_e2e": false,
+    "component_files": 40,
+    "component_tests": 271,
+    "deployment": false,
+    "dist_files": 37,
+    "dist_manifest": {
+      "assets/Add-DHtCtAXJ.js": {
+        "bytes": 406,
+        "sha256": "360a6b0c9e30090705aad0e579a4777038b16971761eb6a0104ffacd67a50946"
+      },
+      "assets/BlacklistPage-D0zQV0QN.js": {
+        "bytes": 18524,
+        "sha256": "364376e9d2463249368115bd0634e74b35d945bb0ab9856dc1e94ef9d7c75655"
+      },
+      "assets/BlacklistPage-UfRSrYpT.css": {
+        "bytes": 673,
+        "sha256": "2800a2dc1ea7cfa2272594bffcdcc24dbceb07ea7914e04164ecf05b03b614aa"
+      },
+      "assets/DataStatusPage-AgtmS9oD.js": {
+        "bytes": 45832,
+        "sha256": "2d75c9f3003979e8c2c1cb16cd093669d88e6b67919728e0ac5ede2987a48594"
+      },
+      "assets/DataStatusPage-B3q_fTWk.css": {
+        "bytes": 4460,
+        "sha256": "77ffa3fb5fcd9217fc4a645adc282c67805fb1893846e1fc009445bd24dedd6a"
+      },
+      "assets/DataTable-DSKLCBHq.js": {
+        "bytes": 274481,
+        "sha256": "a440fda2c316ba518931056f0f7dc962fd6a9191b90c8f1d764c47e4ed9ad2d6"
+      },
+      "assets/DescriptionsItem-SaxQJycw.js": {
+        "bytes": 9320,
+        "sha256": "72f9045baef7f10776abd2e985755c7851c051fbe96f058f6b60d14bd329b278"
+      },
+      "assets/Grid-Cg0f8b3K.js": {
+        "bytes": 5786,
+        "sha256": "15dbb7762c6e2ce16a1e19f0c631de92edee3dc3403e6aa673a6c14531792e17"
+      },
+      "assets/IndexDetailPage-CSIBu2p8.css": {
+        "bytes": 902,
+        "sha256": "c974ad32f629a8ae655f37a24def05f82d44504d1cbcfd988cce1f217a64ce74"
+      },
+      "assets/IndexDetailPage-CcmJY6i9.js": {
+        "bytes": 7479,
+        "sha256": "99e13c520ce2197b35d1861f96620a01a034220ff289892a863d8691025d1117"
+      },
+      "assets/IndexPage-B0_19ssv.css": {
+        "bytes": 3665,
+        "sha256": "2f4c8914bea0747856090c54da354ca001f30b227211f3ca47a15dfa31d682d0"
+      },
+      "assets/IndexPage-jOA0ItJO.js": {
+        "bytes": 31699,
+        "sha256": "91a8660023b52e9f4bd68dfad218cc7e52dc575f13a47598c0578b3761e68f9c"
+      },
+      "assets/IndustryContributionBars-DBkvlYwA.css": {
+        "bytes": 6469,
+        "sha256": "1419d12ff632a3561725db723e355b2f3ea9aebe34b5f9b7bb926a68586098ad"
+      },
+      "assets/IndustryContributionBars-XRqGAMwg.js": {
+        "bytes": 17121,
+        "sha256": "b2c8546b673286b18b18d20a0527f5b5b5ee0facd30295d3984ddb3a7b97cec8"
+      },
+      "assets/InputNumber-DKcnRjfW.js": {
+        "bytes": 43148,
+        "sha256": "ec6ab0db65bdfd887bcb1da9ab9e1250c1b75b6efee21555719ee831c0163c10"
+      },
+      "assets/NotFoundPage-DuGdoVfj.js": {
+        "bytes": 519,
+        "sha256": "2f49a38ed4c79d79395edb21b845da64ecae7a551887a83831573521fbdb1a8b"
+      },
+      "assets/RadioButton-D1dk4R6R.js": {
+        "bytes": 1003,
+        "sha256": "b23fe0d27622dd13693ab668eab863429adc45bd35adf92a8f6e3f9675b86471"
+      },
+      "assets/Result-BsbhGFkM.js": {
+        "bytes": 8695,
+        "sha256": "56727dbb29b5f76f9fbc3239ac0dde7a4919b0415fa4c39362ada328c13d47ce"
+      },
+      "assets/ScreeningPage-BboyzO8Z.js": {
+        "bytes": 76841,
+        "sha256": "a06e728439e6d949058678cc6d5ca4d188473f21f7eaf6766aeace5ae1fa9e5e"
+      },
+      "assets/ScreeningPage-CcWox1B0.css": {
+        "bytes": 16280,
+        "sha256": "205667ca1cb718631a429c06092d671a564f3fe6e3ebaaafa2d61fbacd3ac3c9"
+      },
+      "assets/Space-6bAXsZx_.js": {
+        "bytes": 2744,
+        "sha256": "216df9c75d42b50577337886ad006110dd6410d77273d774c5974774feb1b4a0"
+      },
+      "assets/Spin-BnWS6TP5.js": {
+        "bytes": 3834,
+        "sha256": "4ad72a19c99b08ced633c7796e679ac1d93912fbc37d6fb2763d07564dfbd48e"
+      },
+      "assets/StockDetailPage-CNzCUqxs.css": {
+        "bytes": 16174,
+        "sha256": "e2eb6c73401f01448dc2f4f956c1ec45ec35bba6e8b5c482b67862f051049394"
+      },
+      "assets/StockDetailPage-qD37XSVE.js": {
+        "bytes": 435145,
+        "sha256": "f167c0f1b1692ef281809ae4478bd23eecf38df21f8d26635a5d3ce2e5929ddf"
+      },
+      "assets/StockSearchPage-1Lf0-HsA.js": {
+        "bytes": 2491,
+        "sha256": "f7e9912e210625601d499cee01456fde619c6d3cb5befef83b1be87c840d71d9"
+      },
+      "assets/StockSearchPage-tPCcZLnp.css": {
+        "bytes": 2471,
+        "sha256": "a99cacf57e041656e5bdd17e714ee533116c75a4916ea2df3dfb17d342b2e24c"
+      },
+      "assets/Tabs-DmtrXg8y.js": {
+        "bytes": 36999,
+        "sha256": "fedcc610d11675c4ac40acb762852dedaed5458ecde49b1b6fd0de1a275311e8"
+      },
+      "assets/WatchlistPage-Bo4wuYl2.css": {
+        "bytes": 6529,
+        "sha256": "73379afbde337827c0c10f879d193b60b64ae91852ee2755bb87ba28ea636040"
+      },
+      "assets/WatchlistPage-CnBRx5vn.js": {
+        "bytes": 25467,
+        "sha256": "0b7e9b6434c4290af0fae3068c82ed671aa72ad401bfec547b5cd2de295ed688"
+      },
+      "assets/api-error-C3Rus_qc.js": {
+        "bytes": 11518,
+        "sha256": "e3d7ce68485aecfeb8a5a847f01fb1d16d880571b94a87261b5621353fc4c960"
+      },
+      "assets/index-BnzlA1IG.js": {
+        "bytes": 355637,
+        "sha256": "71ec30090076157c36dc3c97c0d8fe79c201fe615638412f5fb6dbf67b3c62dc"
+      },
+      "assets/index-CPI7Xwo3.css": {
+        "bytes": 4552,
+        "sha256": "4b39f7e5ccffdc27156392e2d1fe019e69160637b84d923f0cec0b4e598d56e7"
+      },
+      "assets/screening-format-GLB0OLnu.js": {
+        "bytes": 63218,
+        "sha256": "cb69b8cf5fff5dbca27b6874323a4311835dbf94ab3d41441749697deaa82094"
+      },
+      "assets/use-message-D1ArxLim.js": {
+        "bytes": 520,
+        "sha256": "34f559f37d0563d5562880300f876118b3e8341cbf79c094079dc0f70c05ad5c"
+      },
+      "favicon.svg": {
+        "bytes": 9522,
+        "sha256": "61bc9a161de58248288e6905425d7180f0624c2865007b97d763fdac12043a66"
+      },
+      "icons.svg": {
+        "bytes": 5055,
+        "sha256": "7ca2d67c9c3aebf50cdc8709ee8aacf8cdb8cc7ea6325ea94939caef5da1c53d"
+      },
+      "index.html": {
+        "bytes": 505,
+        "sha256": "f2f3416f639df6a24593c9adf81b6db47ec1e1016233980dab70e3491c2c9234"
+      }
+    },
+    "entry": {
+      "bytes": 505,
+      "sha256": "f2f3416f639df6a24593c9adf81b6db47ec1e1016233980dab70e3491c2c9234"
+    },
+    "entry_scripts": [
+      "index-BnzlA1IG.js"
+    ],
+    "node_unit": {
+      "fail": 0,
+      "pass": 150,
+      "tests": 150
+    },
+    "package_manager_invoked": false,
+    "same_paths_and_bytes": true,
+    "served_files": 37,
+    "served_manifest": {
+      "assets/Add-DHtCtAXJ.js": {
+        "bytes": 406,
+        "sha256": "360a6b0c9e30090705aad0e579a4777038b16971761eb6a0104ffacd67a50946"
+      },
+      "assets/BlacklistPage-D0zQV0QN.js": {
+        "bytes": 18524,
+        "sha256": "364376e9d2463249368115bd0634e74b35d945bb0ab9856dc1e94ef9d7c75655"
+      },
+      "assets/BlacklistPage-UfRSrYpT.css": {
+        "bytes": 673,
+        "sha256": "2800a2dc1ea7cfa2272594bffcdcc24dbceb07ea7914e04164ecf05b03b614aa"
+      },
+      "assets/DataStatusPage-AgtmS9oD.js": {
+        "bytes": 45832,
+        "sha256": "2d75c9f3003979e8c2c1cb16cd093669d88e6b67919728e0ac5ede2987a48594"
+      },
+      "assets/DataStatusPage-B3q_fTWk.css": {
+        "bytes": 4460,
+        "sha256": "77ffa3fb5fcd9217fc4a645adc282c67805fb1893846e1fc009445bd24dedd6a"
+      },
+      "assets/DataTable-DSKLCBHq.js": {
+        "bytes": 274481,
+        "sha256": "a440fda2c316ba518931056f0f7dc962fd6a9191b90c8f1d764c47e4ed9ad2d6"
+      },
+      "assets/DescriptionsItem-SaxQJycw.js": {
+        "bytes": 9320,
+        "sha256": "72f9045baef7f10776abd2e985755c7851c051fbe96f058f6b60d14bd329b278"
+      },
+      "assets/Grid-Cg0f8b3K.js": {
+        "bytes": 5786,
+        "sha256": "15dbb7762c6e2ce16a1e19f0c631de92edee3dc3403e6aa673a6c14531792e17"
+      },
+      "assets/IndexDetailPage-CSIBu2p8.css": {
+        "bytes": 902,
+        "sha256": "c974ad32f629a8ae655f37a24def05f82d44504d1cbcfd988cce1f217a64ce74"
+      },
+      "assets/IndexDetailPage-CcmJY6i9.js": {
+        "bytes": 7479,
+        "sha256": "99e13c520ce2197b35d1861f96620a01a034220ff289892a863d8691025d1117"
+      },
+      "assets/IndexPage-B0_19ssv.css": {
+        "bytes": 3665,
+        "sha256": "2f4c8914bea0747856090c54da354ca001f30b227211f3ca47a15dfa31d682d0"
+      },
+      "assets/IndexPage-jOA0ItJO.js": {
+        "bytes": 31699,
+        "sha256": "91a8660023b52e9f4bd68dfad218cc7e52dc575f13a47598c0578b3761e68f9c"
+      },
+      "assets/IndustryContributionBars-DBkvlYwA.css": {
+        "bytes": 6469,
+        "sha256": "1419d12ff632a3561725db723e355b2f3ea9aebe34b5f9b7bb926a68586098ad"
+      },
+      "assets/IndustryContributionBars-XRqGAMwg.js": {
+        "bytes": 17121,
+        "sha256": "b2c8546b673286b18b18d20a0527f5b5b5ee0facd30295d3984ddb3a7b97cec8"
+      },
+      "assets/InputNumber-DKcnRjfW.js": {
+        "bytes": 43148,
+        "sha256": "ec6ab0db65bdfd887bcb1da9ab9e1250c1b75b6efee21555719ee831c0163c10"
+      },
+      "assets/NotFoundPage-DuGdoVfj.js": {
+        "bytes": 519,
+        "sha256": "2f49a38ed4c79d79395edb21b845da64ecae7a551887a83831573521fbdb1a8b"
+      },
+      "assets/RadioButton-D1dk4R6R.js": {
+        "bytes": 1003,
+        "sha256": "b23fe0d27622dd13693ab668eab863429adc45bd35adf92a8f6e3f9675b86471"
+      },
+      "assets/Result-BsbhGFkM.js": {
+        "bytes": 8695,
+        "sha256": "56727dbb29b5f76f9fbc3239ac0dde7a4919b0415fa4c39362ada328c13d47ce"
+      },
+      "assets/ScreeningPage-BboyzO8Z.js": {
+        "bytes": 76841,
+        "sha256": "a06e728439e6d949058678cc6d5ca4d188473f21f7eaf6766aeace5ae1fa9e5e"
+      },
+      "assets/ScreeningPage-CcWox1B0.css": {
+        "bytes": 16280,
+        "sha256": "205667ca1cb718631a429c06092d671a564f3fe6e3ebaaafa2d61fbacd3ac3c9"
+      },
+      "assets/Space-6bAXsZx_.js": {
+        "bytes": 2744,
+        "sha256": "216df9c75d42b50577337886ad006110dd6410d77273d774c5974774feb1b4a0"
+      },
+      "assets/Spin-BnWS6TP5.js": {
+        "bytes": 3834,
+        "sha256": "4ad72a19c99b08ced633c7796e679ac1d93912fbc37d6fb2763d07564dfbd48e"
+      },
+      "assets/StockDetailPage-CNzCUqxs.css": {
+        "bytes": 16174,
+        "sha256": "e2eb6c73401f01448dc2f4f956c1ec45ec35bba6e8b5c482b67862f051049394"
+      },
+      "assets/StockDetailPage-qD37XSVE.js": {
+        "bytes": 435145,
+        "sha256": "f167c0f1b1692ef281809ae4478bd23eecf38df21f8d26635a5d3ce2e5929ddf"
+      },
+      "assets/StockSearchPage-1Lf0-HsA.js": {
+        "bytes": 2491,
+        "sha256": "f7e9912e210625601d499cee01456fde619c6d3cb5befef83b1be87c840d71d9"
+      },
+      "assets/StockSearchPage-tPCcZLnp.css": {
+        "bytes": 2471,
+        "sha256": "a99cacf57e041656e5bdd17e714ee533116c75a4916ea2df3dfb17d342b2e24c"
+      },
+      "assets/Tabs-DmtrXg8y.js": {
+        "bytes": 36999,
+        "sha256": "fedcc610d11675c4ac40acb762852dedaed5458ecde49b1b6fd0de1a275311e8"
+      },
+      "assets/WatchlistPage-Bo4wuYl2.css": {
+        "bytes": 6529,
+        "sha256": "73379afbde337827c0c10f879d193b60b64ae91852ee2755bb87ba28ea636040"
+      },
+      "assets/WatchlistPage-CnBRx5vn.js": {
+        "bytes": 25467,
+        "sha256": "0b7e9b6434c4290af0fae3068c82ed671aa72ad401bfec547b5cd2de295ed688"
+      },
+      "assets/api-error-C3Rus_qc.js": {
+        "bytes": 11518,
+        "sha256": "e3d7ce68485aecfeb8a5a847f01fb1d16d880571b94a87261b5621353fc4c960"
+      },
+      "assets/index-BnzlA1IG.js": {
+        "bytes": 355637,
+        "sha256": "71ec30090076157c36dc3c97c0d8fe79c201fe615638412f5fb6dbf67b3c62dc"
+      },
+      "assets/index-CPI7Xwo3.css": {
+        "bytes": 4552,
+        "sha256": "4b39f7e5ccffdc27156392e2d1fe019e69160637b84d923f0cec0b4e598d56e7"
+      },
+      "assets/screening-format-GLB0OLnu.js": {
+        "bytes": 63218,
+        "sha256": "cb69b8cf5fff5dbca27b6874323a4311835dbf94ab3d41441749697deaa82094"
+      },
+      "assets/use-message-D1ArxLim.js": {
+        "bytes": 520,
+        "sha256": "34f559f37d0563d5562880300f876118b3e8341cbf79c094079dc0f70c05ad5c"
+      },
+      "favicon.svg": {
+        "bytes": 9522,
+        "sha256": "61bc9a161de58248288e6905425d7180f0624c2865007b97d763fdac12043a66"
+      },
+      "icons.svg": {
+        "bytes": 5055,
+        "sha256": "7ca2d67c9c3aebf50cdc8709ee8aacf8cdb8cc7ea6325ea94939caef5da1c53d"
+      },
+      "index.html": {
+        "bytes": 505,
+        "sha256": "f2f3416f639df6a24593c9adf81b6db47ec1e1016233980dab70e3491c2c9234"
+      }
+    }
+  },
+  "independent_acceptances": [
+    {
+      "report_path": ".task224-zero-review/EVIDENCE.md",
+      "report_sha256": "73BF13CC2053194A33E0EEBFC8B079A6098075038E21617258C4FEB2A1B569AC",
+      "scope": "保险写意图在有候选与零候选时都先校验备份和锁路径；完整事务与回滚",
+      "source_commit": "3d12855528e1901c3146c9c49f1f17b69b78cb6e",
+      "task_id": "task-224",
+      "verdict": "ACCEPT"
+    },
+    {
+      "report_path": ".task226-review/REVIEW_task226.md",
+      "report_sha256": "995CCD5A65592C1379A81EED72FD2090C41DB838A32D23F2BDB1A92F76BB7860",
+      "scope": "成交量锁内三表同目标集、提交前终检、整体回滚与备份",
+      "source_commit": "076212684bf5e699e483ba87a8781d747808ec60",
+      "task_id": "task-226",
+      "verdict": "ACCEPT"
+    },
+    {
+      "report_path": ".task228-review/REVIEW.md",
+      "report_sha256": "D276B56D471289A9507F181F97395953A1A7D658F055DD44DD275A588926A654",
+      "scope": "备份根真实锚点、原子唯一目录、COPY逃逸拒绝",
+      "source_commit": "076212684bf5e699e483ba87a8781d747808ec60",
+      "task_id": "task-228",
+      "verdict": "ACCEPT"
+    },
+    {
+      "report_path": ".task237-x100-review/EVIDENCE_SUMMARY.md",
+      "report_sha256": "2D4E70D343651F47666CC3D03DFD78A0F88FE26DB5368DB02A815DAD28E9CEED",
+      "scope": "x100省略DatabasePathSet时不允许备份自授权",
+      "source_commit": "f2672b1517c4cb80764309170372f74324f98af6",
+      "task_id": "task-237",
+      "verdict": "ACCEPT"
+    },
+    {
+      "report_path": ".planning/2026-12-13-first-principles-remediation/objfield-review/REVIEW_task243.md",
+      "report_sha256": "8780B3030528EF0AEB7DD0099394C1354F720349E8A0739E8DAD7A14BEFE056C",
+      "scope": "CSMAR原子不覆盖发布、暂存身份、完整数据库事实与部分发布",
+      "source_commit": "73c8460dae9c1f8d2e4dea239580fa926441c88b",
+      "task_id": "task-243",
+      "verdict": "ACCEPT"
+    },
+    {
+      "hold_resolution": ".task212-evidence/share-final-45.log",
+      "hold_resolved_by": "lead",
+      "report_path": ".planning/2026-12-13-first-principles-remediation/objfield-review/REVIEW_task222.md",
+      "report_sha256": "66787CCCC9F8AE5B255011B6C58D2269A4666B16A0BBD51FF4C08C3801DA7013",
+      "scope": "股本备份输出隔离本身为原独立ACCEPT；其HOLD阻断由lead在最新主扫描器复跑45项予以解除，不冒称45项为新的独立终审",
+      "source_commit": "076212684bf5e699e483ba87a8781d747808ec60",
+      "task_id": "task-222",
+      "verdict": "ACCEPT"
+    },
+    {
+      "report_path": ".task32-cleanup-review/REVIEW_recheck_c7_7.md",
+      "report_sha256": "1D242FFE4F05E913CF8A2A6B316BD42251E640DD97A865838B97FD1FDC23CA4F",
+      "scope": "C7 清理脚本扫描器/import-time 与动态 SQL 独立复核（最终强制约束由 task-261 最终轮覆盖）",
+      "source_commit": "61551b377a4e0d9338ca493bf27eab1692b9facc",
+      "task_id": "task-32",
+      "verdict": "ACCEPT"
+    },
+    {
+      "report_path": ".task251-hygiene-recheck-review/EVIDENCE_task251_recheck3.md",
+      "report_sha256": "57F54448AC05C964CDEFA04AE7E9A4416EC683021D9A561F67395D55DBE0CACE",
+      "scope": "测试临时根与磁盘残留清理工具（temp_hygiene/scoped_pytest）最终独立 ACCEPT",
+      "source_commit": "62864459dbc776494c5bf5dc241ffe64694e3501",
+      "task_id": "task-251",
+      "verdict": "ACCEPT"
+    },
+    {
+      "report_path": ".task261-sql-recheck-review/SUMMARY_recheck12.md",
+      "report_sha256": "E65C1FEEA52F0EE463E549131F92865DF12528CB660A71C0B95FE9B0B2B45452",
+      "scope": "SQL 主证明器十二轮独立复审最终 ACCEPT（Tier1/Tier2 强制边界与明确残余；R7–R12 阻断全闭）",
+      "source_commit": "59b61f2943769f61edf99067f838916a45d181c4",
+      "task_id": "task-261",
+      "verdict": "ACCEPT"
+    },
+    {
+      "report_path": ".task204-final-sql-review/REVIEW_task204.md",
+      "report_sha256": "DCFD20113B8AD3C63B07884333D93E00C3C1D684D263DFB5A68D6A337BE3CF6D",
+      "scope": "最终独立验收：事务/备份/写锁/CLI/别名闭包不 false-green、合法输入保真、literal bootstrap metadata 真实",
+      "source_commit": "59b61f2943769f61edf99067f838916a45d181c4",
+      "task_id": "task-204",
+      "verdict": "ACCEPT"
+    },
+    {
+      "report_path": ".task78-final-review/REVIEW_task78_resolved.md",
+      "report_sha256": "889EDDC6046B1929AC3AC04AC0D37E71D6E7DD032D387E37A6556E0F4944FC10",
+      "scope": "DeepSeek V4.1 Flash 最终全局独立复审 ACCEPT：D4 两轮 REJECT→回修（19cf08d/f06a87f）闭环、原7例容器/解包/for/with别名全红、旧50例未放宽；D7/跨函数/反射残余与 S1 仅 1db8d2d 的 bounded 披露；natural/full safety/scanner-9/boundaries/定向/ruff 计数见该报告与最终证据 post_s1_verification",
+      "source_commit": "0482b699fb5a37d71d5ae308c51b9f300b8bf648",
+      "task_id": "task-78",
+      "verdict": "ACCEPT"
+    }
+  ],
+  "onboarding_metrics": {
+    "duplicate_helpers": [
+      "_to_date ×6",
+      "_now_iso ×4",
+      "_parse_date ×3",
+      "list_rules ×3",
+      "update_rule ×3"
+    ],
+    "header": "指标                                               基线           当前  变化\r\napp_files                                       105          139  +34  ← 变差\r\napp_loc                                       63185        88369  +25184  ← 变差\r\ntop_file_loc                                   6575         5171  -1404  ← 改善\r\nfunctions_gt_150                                 35           50  +15  ← 变差\r\nfunctions_gt_80                                 112          154  +42  ← 变差\r\nwidest_class_methods                            136          144  +8  ← 变差\r\ngod_modules                                      17           23  +6  ← 变差\r\nduplicate_helper_names                           19           29  +10  ← 变差\r\nreport_refs_in_code                             325          389  +64  ← 变差\r\nday1_docs_chars                              182422       285960  +103538  ← 变差\r\nsuperseded_reports                               59           61  +2  ← 变差\r\ntotal_reports                                   132          210  +78  ← 变差\r\nincident_named_tests                             25            0  -25  ← 改善\r\ntotal_test_files                                156          272  +116  ← 变差\r\nimport_cycles                                     4            4  +0\r\n\r\n基线缺失（本版新增指标，不参与 delta / 回归判定）: duplicate_helper_defs, stale_approved_docs\r\n",
+    "metrics": {
+      "app_files": 139,
+      "app_loc": 88369,
+      "closure::app.cli.main": "109 modules / 78860 LOC",
+      "closure::app.core.indicators.calculator": "48 modules / 28996 LOC",
+      "closure::app.core.update": "72 modules / 51175 LOC",
+      "closure::app.web.main": "102 modules / 73385 LOC",
+      "day1_docs_chars": 285960,
+      "duplicate_helper_defs": 41,
+      "duplicate_helper_names": 29,
+      "functions_gt_150": 50,
+      "functions_gt_80": 154,
+      "god_modules": 23,
+      "import_cycles": 4,
+      "incident_named_tests": 0,
+      "report_refs_in_code": 389,
+      "stale_approved_docs": 62,
+      "superseded_reports": 61,
+      "top_file_loc": 5171,
+      "total_reports": 210,
+      "total_test_files": 272,
+      "widest_class": "app/core/update.py::IncrementalUpdater",
+      "widest_class_methods": 144
+    },
+    "producer": {
+      "command": "scripts/onboarding_metrics.py --compare docs/reference/onboarding-baseline-2026-11-17.json --json",
+      "exitCode": 0
+    },
+    "schema_version": 1,
+    "top_files": [
+      "5171 app/core/update.py",
+      "3599 app/core/indicators/calculator.py",
+      "3352 app/core/storage/schema.py",
+      "3231 app/cli/main.py",
+      "3186 app/core/data_quality.py"
+    ]
+  },
+  "post_s1_verification": {
+    "changed_since_s1": [
+      "scripts/verify_no_dangerous_maintenance.py",
+      "tests/regression/test_maintenance_scripts_safety.py",
+      "docs/STATUS.md",
+      "docs/reports/212_FIRST_PRINCIPLES_REMEDIATION_2026-12-13.md",
+      "docs/runbooks/ops-knowledge-base.md",
+      "docs/evidence/*"
+    ],
+    "checks": {
+      "boundaries": {
+        "exit_code": 0,
+        "log": ".task281-sql-repair13/boundaries_round2_final.log",
+        "sha256": "52A9CED537F11F049F14A7C318987AB12F9309A238A998254CA6290A6370D069",
+        "summary": "14 passed in 4.91s"
+      },
+      "full_safety": {
+        "exit_code": 0,
+        "log": ".task281-sql-repair13/full_safety_round2_final.log",
+        "sha256": "D634445FBC077D0D4EE97ED2C9F14E522BE3943CB5DB549136917E411BFBDCE9",
+        "summary": "863 passed in 912.60s (0:15:12)"
+      },
+      "natural": {
+        "exit_code": 0,
+        "log": ".task281-sql-repair13/natural_round2_final.log",
+        "sha256": "3D203660ECCF6DC2922A2A8BA08BBA219E6CD31B8342206CF86197BDCD4562B5",
+        "summary": "Scanned 101 scripts: 61 findings, 0 violations"
+      },
+      "ruff": {
+        "exit_code": 0,
+        "log": ".task281-sql-repair13/ruff_round2.log",
+        "sha256": "A4443AFDCFB6D7363ADB285762515CCF7CF50473B1A05C20C1A50F6BED4D26B0"
+      },
+      "scanner_importing_9_files": {
+        "exit_code": 0,
+        "log": ".task281-sql-repair13/scanner_tests_round2_final.log",
+        "sha256": "02DC835F747C3BF2300D385DB098B0D8F5B0D3C1299450928FAEE014C88035B7",
+        "summary": "1102 passed in 444.81s (0:07:24)"
+      },
+      "task280_281_targeted": {
+        "exit_code": 0,
+        "log": ".task281-sql-repair13/lead_target_round2.log",
+        "runner": "lead",
+        "sha256": "633F8F9B7E9D466AAFC9E5E032108846622A7EDC4FB7399D72D94031F7870BBA",
+        "summary": "287 passed, 576 deselected in 23.11s"
+      }
+    },
+    "code_head": "f06a87f15a65ea747ad8c0d9a5456a6a9e793008",
+    "s1_tested_head": "1db8d2d9e0a8c3628997132f0ddce478276c66ca",
+    "scope": "final scanner tree f06a87f after S1 tested_head 1db8d2d; S1 not rerun"
+  },
+  "previous_final_evidence": {
+    "note": "kept unchanged (evidence only added); superseded by this recheck evidence after D4 repair",
+    "path": "docs/evidence/evidence-first-principles-remediation-2026-12-13.json",
+    "sha256": "8FFA83E4F9A4E1189D9093358434982505FAA6343E7F4E64C84D7DEFE73AF7C4"
+  },
+  "producer": {
+    "git_head": "1db8d2d9e0a8c3628997132f0ddce478276c66ca",
+    "s1_command": "scripts/s1-pytest.ps1 tests/regression",
+    "script": ".task212-evidence/build_final_evidence.py"
+  },
+  "prohibitions_observed_in_this_verification": {
+    "package_manager_install": false,
+    "production_database_sql": false,
+    "real_maintenance_writes": false,
+    "real_web_e2e_deployment": false
+  },
+  "readonly": {
+    "audit": {
+      "after": {
+        "app/core/storage/schema.py": "ACBDC714547C9662976C0AD8FEF0FEF9AD73D6686641D3839ACFC17CD16B4D11",
+        "scripts/_sql_readonly_ast.py": "C036907032E0A9E1D16811BF7C46F00D101D728592794615157BDF59D3160E63",
+        "scripts/verify_no_dangerous_maintenance.py": "792FF5CEC767AAF77B2A4FA47FBF27FD162D30E84AE827EE2E0C674354572038",
+        "tests/regression/test_maintenance_script_boundaries.py": "C1393C3F1C5109CB0CFD20CD60CFB38B5E8F7FE8C781043BC5C6E592D4DF42E9",
+        "tests/regression/test_maintenance_scripts_safety.py": "50333EA1DF776C3610F47F6DAC03E18AEE675DA66A0195C6CE5C659DBC1E9EAE",
+        "tests/regression/test_sql_source_readonly.py": "D1C8D5BAACDB8C38903FFBE0BB9ACF7371DF63F24E3D990B73F11BEECF5FA1FA"
+      },
+      "before": {
+        "app/core/storage/schema.py": "ACBDC714547C9662976C0AD8FEF0FEF9AD73D6686641D3839ACFC17CD16B4D11",
+        "scripts/_sql_readonly_ast.py": "C036907032E0A9E1D16811BF7C46F00D101D728592794615157BDF59D3160E63",
+        "scripts/verify_no_dangerous_maintenance.py": "792FF5CEC767AAF77B2A4FA47FBF27FD162D30E84AE827EE2E0C674354572038",
+        "tests/regression/test_maintenance_script_boundaries.py": "C1393C3F1C5109CB0CFD20CD60CFB38B5E8F7FE8C781043BC5C6E592D4DF42E9",
+        "tests/regression/test_maintenance_scripts_safety.py": "50333EA1DF776C3610F47F6DAC03E18AEE675DA66A0195C6CE5C659DBC1E9EAE",
+        "tests/regression/test_sql_source_readonly.py": "D1C8D5BAACDB8C38903FFBE0BB9ACF7371DF63F24E3D990B73F11BEECF5FA1FA"
+      },
+      "blobs": {
+        "app/core/storage/schema.py": "cb74a6de2f57c3cf5562e1661234117f3cb3324d",
+        "scripts/_sql_readonly_ast.py": "4356d1aef99904e62681b822217dc3f756a7fc13",
+        "tests/regression/test_sql_source_readonly.py": "9ff94e11ec21db0d6f0368b97e93b63778f1445c"
+      },
+      "copy_fact": null,
+      "cursor_strict_select": {
+        "copy_in_bindings": false,
+        "kinds": {
+          "readonly_pragma": 1,
+          "select": 8
+        },
+        "n_bindings": 9,
+        "owners": [
+          "scripts/export_data_package.py::_Reader._cursor",
+          "scripts/export_data_package.py::_Reader.sqlite"
+        ],
+        "per_owner_kind": {
+          "scripts/export_data_package.py::_Reader._cursor.sql|readonly_pragma": 1,
+          "scripts/export_data_package.py::_Reader._cursor.sql|select": 7,
+          "scripts/export_data_package.py::_Reader.export.table|select": 1
+        },
+        "rejections": [],
+        "status": "proven"
+      },
+      "duck_rejections": [
+        "line 806: duckdb.connect(read_only=**kwargs forwarded from not allow_same_process_rw) via read_connection->_open_read_connection->_store_connect 不是字面 True；存在 RW fallback，不能凭名字/yield 判只读"
+      ],
+      "duckdb_read_connection": {
+        "n_bindings": 0,
+        "owners": [
+          "app.core.storage.duckdb_store::DuckDBStore.read_connection"
+        ],
+        "rejections": [
+          "line 806: duckdb.connect(read_only=**kwargs forwarded from not allow_same_process_rw) via read_connection->_open_read_connection->_store_connect 不是字面 True；存在 RW fallback，不能凭名字/yield 判只读"
+        ],
+        "status": "unsupported"
+      },
+      "elapsed": 118.57,
+      "fresh_only_schema_init": {
+        "ddl_ops": {
+          "alter": 735,
+          "create": 9,
+          "drop": 1
+        },
+        "dml_all_fresh": true,
+        "dml_all_targets": true,
+        "dml_main_only": true,
+        "dml_targets": [
+          "raw_response_archive_partitions",
+          "raw_response_archive_valid_hash",
+          "schema_migrations",
+          "stock_meta"
+        ],
+        "kind_by_op": {
+          "ddl:alter": 735,
+          "ddl:create": 9,
+          "ddl:drop": 1,
+          "ddl_script:": 2,
+          "dml:delete": 1,
+          "dml:insert": 52,
+          "dml:update": 2,
+          "select:select": 6
+        },
+        "kinds": {
+          "ddl": 745,
+          "ddl_script": 2,
+          "dml": 55,
+          "select": 6
+        },
+        "n_bindings": 808,
+        "ops": {
+          "delete": 1,
+          "insert": 52,
+          "update": 2
+        },
+        "owners": [
+          "app.core.storage.schema::init_duckdb_schema"
+        ],
+        "rejections": [],
+        "status": "proven",
+        "upd_del_where": true
+      },
+      "head": "f2672b1517c4cb80764309170372f74324f98af6",
+      "schema_history": [
+        "0a79aba fix(csmar): 移除已废弃杠杆表的导入登记",
+        "87c3bf3 feat(blacklist): 浮动黑名单 + 规则库（含李大霄「黑五类」5 条预置规则）",
+        "14c1dd7 feat(watchlist): 自选操作审计日志（v22）+ 自查修掉两个原子性/顺序隐患",
+        "dca358a feat(watchlist): 自选分组改为注册表实体 + 详情页/筛选结果逐只「加入自选」",
+        "e06e859 fix: 独立审查证伪后修掉 8 个真缺陷（缓存假绿 / 迁移不重试 / 新鲜度参数错位 / 3 处漏算 / 2 条回归）"
+      ],
+      "sqlite_lazy_readonly": {
+        "callee": "app.core.storage.sqlite_store::open_readonly_sqlite",
+        "main_only": true,
+        "n_bindings": 1,
+        "owner": "scripts/export_data_package.py::_Reader.sqlite",
+        "owners": [
+          "scripts/export_data_package.py::_Reader.sqlite"
+        ],
+        "rejections": [],
+        "status": "proven"
+      },
+      "stable": true,
+      "status_porcelain": " M docs/reference/CODE_MAP.md\n M docs/runbooks/ops-auto-update-retry.md\n M docs/runbooks/ops-knowledge-base.md\n M scripts/verify_no_dangerous_maintenance.py\n M tests/regression/test_maintenance_cli_coordination.py\n M tests/regression/test_maintenance_scripts_safety.py\n?? .task175-repair/\n?? .task175-review/\n?? .task176-repair/\n?? .task176-review/\n?? .task177-review/\n?? .task178-guards/\n?? .task179-review/\n?? .task180-revert/\n?? .task181-review/\n?? .task182-cli/\n?? .task183-review/\n?? .task184-count/\n?? .task185-review/\n?? .task186-integrity/\n?? .task187-integrity-review/\n?? .task188-dividands/\n?? .task189-dividends-review/\n?? .task190-phase/\n?? .task191-phase-review/\n?? .task192-postcondition/\n?? .task194-postcondition-review/\n?? .task195-isolation/\n?? .task196-isolation-review/\n?? .task197-logic-ui/\n?? .task198-ui-review/\n?? .task199-isolation/\n?? .task200-isolation-review/\n?? .task201-literal/\n?? .task202-literal-review/\n?? .task203-writecontract/\n?? .task205-balance/\n?? .task206-star/\n?? .task207-insurance/\n?? .task212-evidence/\n?? .task214-balance-review/\n?? .task215-star-review/\n?? .task216-insurance-review/\n?? .task217-share/\n?? .task218-review/\n?? .task219-reflection/\n?? .task220-reflection-review/\n?? .task221-backup-test-root/\n?? .task222-review/\n?? .task223-zero/\n?? .task224-zero-review/\n?? .task225-anchor/\n?? .task226-review/\n?? .task227-star-lock/\n?? .task228-review/\n?? .task229-main-final/\n?? .task230-descriptor/\n?? .task231-capability-review/\n?? .task232-custom-anchors/\n?? .task233-review/\n?? .task234-runtime-object/\n?? .task236-path-context/\n?? .task237-x100-review/\n?? .task238-evidence-root/\n?? .task239-csmar-review/\n?? .task81-lock/\n?? .task81-main/\n?? .task81-normalizer/\n?? .task87-main-review/\n"
+    },
+    "audit_mode": "pure_ast_current_plus_historical_same_fingerprint_full",
+    "bounded": [
+      "file-local AST proofs",
+      "Unsupported is not proof of safety",
+      "COPY is an artifact, not a readonly SQL fact",
+      "DuckDB read connections retain RW fallback"
+    ],
+    "current_identical_to_historical": {
+      "app/core/storage/schema.py": "ACBDC714547C9662976C0AD8FEF0FEF9AD73D6686641D3839ACFC17CD16B4D11",
+      "scripts/_sql_readonly_ast.py": "C036907032E0A9E1D16811BF7C46F00D101D728592794615157BDF59D3160E63",
+      "tests/regression/test_sql_source_readonly.py": "D1C8D5BAACDB8C38903FFBE0BB9ACF7371DF63F24E3D990B73F11BEECF5FA1FA"
+    },
+    "dependency_changes_from_candidate": [],
+    "dependency_files": [
+      "scripts/_sql_readonly_ast.py",
+      "tests/regression/test_sql_source_readonly.py",
+      "scripts/_sql_ast_bindings.py",
+      "tests/regression/test_sql_ast_bindings.py",
+      "app/core/storage/schema.py",
+      "app/core/storage/duckdb_store.py"
+    ],
+    "historical_candidate": "446c8e8d399fe021a5ec65bada0bc999ef77afce",
+    "historical_full": {
+      "log": ".task177-review/full_readonly.log",
+      "log_sha256": "4F623DA8968D94BD831C139A1A2DCADEFEC3E91C3BDA4E1A710A4DE42173859B",
+      "passed": 211,
+      "seconds": 925.18,
+      "skipped": 0
+    },
+    "not_a_current_s1_run": true
+  },
+  "s1": {
+    "external_process_evidence": {
+      "note": "not spawned by this S1 pytest run; started 2026-12-18T04:15:08+08:00 during this run (other session), hence counted as survivors by the machine-wide before/after Python PID check",
+      "observed_command": "app.cli.main backtest run --definition app/resources/backtest/exploratory_quality_compounder_stock.json",
+      "observed_worktree": ".agents/worktrees/audit-backtest-data-readiness",
+      "pids": [
+        267676,
+        340196
+      ]
+    },
+    "first_failed_run": {
+      "failed": 10,
+      "formal_delta_detected": true,
+      "note": "kept first S1 failure: 10 tests failed from test-side pandas pollution/outdated fixtures + app-fallback.log created under cwd data/; after fixing 5 test/guard files (a0cade1) and VD_LOG_DIR redirect, second S1 tests all passed",
+      "passed": 5359,
+      "pytest_exit_code": 1,
+      "pytest_outcome": "failed",
+      "run_id": "5e55054732ce4bdaa910842b6a0bec2f",
+      "skipped": 3,
+      "wrapper_exit_code": 99,
+      "wrapper_log": ".task212-evidence/s1-final-wrapper.log",
+      "wrapper_log_sha256": "D319611FF716A815AD0FAD9DBEC7DD4ECE8B8C944A79D5E46C659108DD837B5B"
+    },
+    "formal_delta_detected": false,
+    "log": "docs/evidence/evidence-s1/9aa8fe399a80473b8b06ccbc8df549d2/pytest-stdout.log",
+    "log_sha256": "B8F27CE2334C2E3F0C0D346A53D28F94D5938FE63CA3EA2E58FAB5A101A63634",
+    "passed": 5369,
+    "pytest_exit_code": 0,
+    "pytest_outcome": "passed",
+    "run_id": "9aa8fe399a80473b8b06ccbc8df549d2",
+    "seconds": 4084.22,
+    "skipped": 3,
+    "summary_failed": 0,
+    "summary_skipped": 3,
+    "tested_head": "1db8d2d9e0a8c3628997132f0ddce478276c66ca",
+    "wrapper_errors": [
+      "S1 execution error: Process(es) survived into After capture: 267676,340196",
+      "[WARN] 运行根目录清理失败（请手动删除）: C:\\Users\\qhdjxgm\\AppData\\Local\\Temp\\vd-s1-9aa8fe399a80473b8b06ccbc8df549d2 — Refusing cleanup because the run tree contains a reparse point: C:\\Users\\qhdjxgm\\AppData\\Local\\Temp\\vd-s1-9aa8fe399a80473b8b06ccbc8df549d2\\pytest-tmp\\test_prune_child_swap_to_junct0\\vd-scoped-child-swap\\sub"
+    ],
+    "wrapper_exit_code": 97,
+    "wrapper_log": ".task212-evidence/s1-final2-wrapper.log",
+    "wrapper_log_sha256": "E1C102392AE1DE65FDA8D9D84021F118796B3C89E81B7F857BF3CA19D6D0D57F",
+    "wrapper_notes": "test suite exit 0 and formal tree delta false; wrapper non-zero ONLY from external concurrent Python processes and/or cleanup-reparse warning; see retained logs",
+    "wrapper_success": false
+  },
+  "schema_version": 1,
+  "source": {
+    "evidence_generated_at_head": "7ee31024771f7aa64faee71e183d71377f081a37",
+    "note": "S1 pytest was launched at tested_head 1db8d2d (two runs; second pytest exit 0, wrapper exit 97 from external survivors). Later task-280 commits 19cf08d and f06a87f changed ONLY verify_no_dangerous_maintenance.py and test_maintenance_scripts_safety.py (plus docs/evidence); S1 was NOT rerun on the final scanner tree. post_s1_verification records independent natural/full safety/scanner-9/boundaries/task280+281/ruff checks on f06a87f. Product code, helper and readonly deps unchanged since S1.",
+    "post_s1_code_head": "f06a87f15a65ea747ad8c0d9a5456a6a9e793008",
+    "tested_head": "1db8d2d9e0a8c3628997132f0ddce478276c66ca"
+  },
+  "source_hashes": {
+    "app/core/screening/engine.py": "9F30568379FA9FCE664DB4A479978972E946152386905C39E2C726B5C468F6BB",
+    "app/core/update_health.py": "2E11A9AF9BBBB46CF24536873E4A31A8B7BFE395B9F5B01D59E8FC4C0A845EEE",
+    "app/core/update_parts/step_progress.py": "20B32D5037B5E89DA73241C2B25B2CB5B1ACA08D00209DEE4E2ACA500CFA3197",
+    "app/web/api/data_status.py": "C0C46B519F2A4D0E6EF642CD03FD67E19B48B4784BFAECBE008CC6512A8A7B24",
+    "app/web/api/screening.py": "C23BA5F83C6FE369DD05A1BE0900821ABEEEE49CD305D25738305774F3988EEE",
+    "app/web/main.py": "896FBF287FA11F6E63B2FBA6E1750315CD821AACA6AC4FA968650DDE66BE5DAB",
+    "frontend/src/components/ScreeningRuleEditor.vue": "EFBC7AC3A5FDC18290EF65B27CAAFD9CCBA417E0D4CB3D0D5902298ED62AD0DB",
+    "scripts/_maintenance_safety.py": "3EFE593BB474E455FFD9E9337C0F389D7416CA82D9769EC06BAAAF059E81462E",
+    "scripts/_sql_literal_ast.py": "9E157BF535CEE149DEB87E1DED9019939F407120A231E61D64019632A004ACAF",
+    "scripts/import_csmar_deducted_profit.py": "4908F3BC00E07CB93348B48DDBF6C39ACFDE9D0F13149B32AC9FBB1A426F0A88",
+    "scripts/repair_star_volume_x100.py": "7A61A1787B0884E27F7DA5EDCF5C14952792FCF30C0B61BD347CEB1015720578",
+    "scripts/verify_no_dangerous_maintenance.py": "753E43DEB7BF9003E098E19942594445C29FF35B607E12E2790856B99EC1755C"
+  }
+}
