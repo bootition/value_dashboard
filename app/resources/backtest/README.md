@@ -906,7 +906,13 @@ pre-registration** was added (no backtest outcomes exist; data ends 2026-12):
   collected and the run is executed; no outcomes have been observed. Past
   2016-2025 primary/extended runs are not part of H1. Registration timestamp is
   the file's declared time plus git commit time; both are auditable now and
-  precede the 2027 cohort.
+  precede the 2027 cohort. The `--require-git-commit` run passed: both files are
+  tracked, identical to HEAD after LF normalization, worktree clean, and the
+  verified git commit times are **2026-12-18T18:43:05+08:00** (definition) and
+  **18:44:13+08:00** (protocol) — both before 2027-05-06. Definition sha256 is
+  the LF-normalized hash `5dcb2dbc…` (portable across CRLF/LF checkouts);
+  normalized config hash `f1492a82…`; verification evidence is
+  `.planning/2026-12-17-backtest-completion/forward_preregistration_verification.json`.
 
 ### PIT debt/capex official-source feasibility (trusted P industry panel still blocked)
 
