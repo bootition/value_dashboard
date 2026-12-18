@@ -954,6 +954,49 @@ version/revision provenance and raw evidence, validate against existing
 snapshots, independently certify mapping, then rerun P industry panel; industry
 label certification remains a separate blocker.
 
+**EM report-period line-item pilot (new candidate public source; NOT PIT-certified):**
+Since the formal-DB scan showed no existing PIT-timed debt/capex source, a
+public Eastmoney F10 report-period pilot was run (`em_pit_lineitem_pilot_evidence.json`,
+`em-pit-lineitem-pilot-report.md`, raw selected rows under `em-pit-lineitem-pilot/`).
+`akshare.stock_balance_sheet_by_report_em` / `stock_cash_flow_sheet_by_report_em`
+return report-period rows with `REPORT_DATE`, `NOTICE_DATE`, `UPDATE_DATE` and
+line items SHORT_LOAN, LONG_LOAN, BOND_PAYABLE, NONCURRENT_LIAB_1YEAR,
+LEASE_LIAB, CONSTRUCT_LONG_ASSET. **30 stocks requested, 28 fetched** (601989
+and 603056 failed with KeyError:'data' after 3 retries; recorded, not
+fabricated); balance 1,796 rows (535 annual), cashflow 1,777 rows (506
+annual); **600837 has annual rows only through 2023** (2024 missing; delisted/
+merged sample, not fabricated); 2024 annual rows for 27 stocks. 2024 component
+non-null counts among 27: SHORT_LOAN20 / LONG_LOAN15 / BOND_PAYABLE10 /
+NONCURRENT_LIAB_1YEAR23 / LEASE_LIAB24; banks/insurers differ and lack
+operating_profit/tax so ROIC stays null.
+- **Agreement**: Alpha `interest_bearing_debt` (excl. lease) equals EM
+  short+long+bond+due-1y **27/27**; Alpha `capex` equals EM CONSTRUCT_LONG_ASSET
+  **27/27**. DB balance_sheet 2024 components equal where present (short20 /
+  long15 / bond9 / lease24; 0 neq) but DB is missing many values (short7 /
+  long12 / bond18 / lease3) → EM fills gaps. DB `cash_flow_activity.capex`
+  agrees 26/27; the one difference is 603288 海天味业 (EM/Alpha 1,576,229,554.19
+  vs DB 1,575,700,218.89, ~0.03% — reconcile before certification).
+- **Candidate formula (NOT certified yet)**: `debt_incl_lease = SHORT_LOAN +
+  LONG_LOAN + BOND_PAYABLE + NONCURRENT_LIAB_1YEAR + LEASE_LIAB` (non-null sum,
+  require ≥1 component, never fill zero). Alpha debt excludes lease;
+  incl-lease adds it (e.g. 000002 365.018bn +16.893bn =381.911bn; 601318
+  1,184.744bn+8.801bn; 600519 111.951m+313.906m). Whether part of LEASE_LIAB
+  due within 1y is already in NONCURRENT_LIAB_1YEAR is not ruled out → mapping
+  audit required to prevent double counting; do not certify as-is.
+- **PIT timing caveat (critical)**: the endpoint returns ONE latest-updated row
+  per report period (no version history); NOTICE_DATE is the original notice,
+  UPDATE_DATE is a later update/restatement. **All 27/27 2024 annual rows and all
+  27/27 2025 annual rows have UPDATE_DATE>NOTICE_DATE; all annual 371/535** (e.g.
+  600519 2024 notice 2025-04-03 / update 2026-04-17; 000002 2025-04-01 /
+  2026-04-01; 600036 2025-03-26 / 2026-03-28). Latest values must **not** be
+  treated as available at NOTICE_DATE (would leak later restatements); PIT needs
+  original announcement versions (CNINFO/PDF) or conservative availability=
+  UPDATE_DATE (which is too late for 2025-05 cutoffs). The pilot is a viable
+  candidate source, **not PIT-certified**; next steps: full-market staged
+  collection with retries/raw hashes, original-version extraction and mapping
+  audit (lease double-count, 603288 capex, 600837-type missing), then independent
+  certification. P trusted industry panel remains blocked; do not call PIT fixed.
+
 Certified/long-term claims require: all history/status/terminal coverage gates,
 total-return benchmark, clean action/return evidence, frozen pre-registration
 evidence with committed `source_commit`, walk-forward/OOS roles, and
