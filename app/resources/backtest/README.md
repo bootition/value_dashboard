@@ -158,6 +158,57 @@ v2 (complete-only) and v3 (post rights_ratio restriction; independent rerun)
 have identical run_id/snapshot/result and identical payload (only generated_at
 differs), with 150 confirmed-halt bridge events; results below are v2/v3.
 
+### Opt-in Eastmoney public-disclosure second overlay (dividends + rights)
+
+The strict staging is further supplemented (opt-in) with Eastmoney
+`stock_history_dividend_detail` 分红/配股 public disclosure records (via
+AkShare; works for delisted codes where CNINFO is empty; 125 target codes,
+2,170 dividend rows + 87 rights rows, 0 errors), applied ONLY to the 160 unique
+noncomplete action-event keys inside v3 unprovable-entry windows (600989
+holder-sensitive excluded). Rules: `进度=实施`, exact ex-date, announcement ≤
+ex-date, per-10/10 units; rights use `配股方案/10` and `配股价格`, require an
+official rights row; no official/late/no match -> fail-closed. 140 events
+resolved (93 dividends + 47 rights; 13 identical + 127 official overrides; 20
+no-official skipped). Examples: 300630 2018-05-22 official 转增5/派1.6 ->
+cash .16, transfer .5, bonus 0 (staging had recorded transfer as bonus);
+600380 2018-10-16 rights 2.4@4.70, bonus 0; 002466 2017-12-26 rights
+1.5@11.06; 300121 2018-02-12 rights 3.0@6.96; 600837 cash .45 overriding
+.405. New staging `backtest-staging-supplemented-baostock-actions-eastmoney/`:
+actions sha `ab24b66c…`, merged manifest sha `48f2ca35…` (CNINFO 99 + Eastmoney
+140 = 239 overrides; sources/raw hashes in manifest). Eastmoney is a free
+public disclosure mirror, not the CNINFO official endpoint; see planning
+`eastmoney-disclosure/README.md`.
+
+### Opt-in exit deferral on suspension
+
+`exit_policy` defaults to `fixed` (close of 200th trading day after entry).
+The opt-in `next_tradable_on_suspension` applies only when the fixed exit
+returned `price_tail_missing` (suspension at exit): it finds the next
+**tradable** bar within `exit_defer_max_days=250` trading days, capped at the
+walk-forward role boundary (in-sample new exit < test_start; OOS new exit ≤
+test_end), and adopts it ONLY if the extended interval is PROVABLE (else keeps
+the original fail-closed tail). Benchmark window follows the deferred exit;
+annualization uses actual holding days; entries record `exit_date_original` /
+`exit_defer_days`; audit records policy/total; warning
+`EXIT_DEFERRED_ON_SUSPENSION`. In the v4 run 339 entries were deferred (max 231
+trading days), roles remain 6 in-sample / 3 OOS with zero straddling; this is
+an explicit opt-in execution assumption (holding period can exceed 200 days),
+not default truth/execution proof.
+
+With supplement + CNINFO/Eastmoney overlay + complete-only bridge + entry
+defer 5 + exit deferral (`…_exec_bridge_exitdefer.json`, run `bt-e0f2a87c…`,
+snapshot `c8fc5f9a…`): **7/9 cohort CERTIFIED** — in-sample 2018, 2019, 2020,
+2021; OOS 2022, 2023, 2024. 2016/2017 remain PARTIAL: A group passes (2016
+A_u 0.87% = 1 delist, 2017 A_u 0), but B_u 1.39% (31) and 1.54% (37) exceed
+the 1% gate; **delist_settlement_missing alone is 25 (2016) and 34 (2017),
+already above the allowed B counts 22/24** — delist settlement is now the
+binding residual, alongside 2+2 unresolved actions and 3/1 price tail/missing
+bars. Overall PARTIAL (only unprovable-ratio); `oos_claimable=false`;
+OOS aggregate still reversed (lift 0.8325, A density 41.98% vs B 50.37%,
+median A −5.31% vs B +9.93%, A better 1/3); in-sample lift 1.408, density
+A 37.59% vs B 29.47%, density 5/6, median 4/6. No alpha/OOS. 203 bridge events
+in this run were all verified complete/no-bar/rights=None/halt=0.
+
 Certified/long-term claims require: all history/status/terminal coverage gates,
 total-return benchmark, clean action/return evidence, frozen pre-registration
 evidence with committed `source_commit`, walk-forward/OOS roles, and
