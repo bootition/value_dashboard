@@ -1110,7 +1110,30 @@ attempted**.
   versions + mapping audit required before any PIT certification. P industry
   panel remains blocked.
 
-Certified/long-term claims require:Certified/long-term claims require: all history/status/terminal coverage gates,
+**review33 precision notes (no code/data rerun):** 000987's gap is better localized:
+EM SHORT7,244,317,661.60 + LONG57,911,267,742.26 + BOND32,702,909,280.33 + DUE1Y=NULL
+=97,858,494,684.19; Alpha latest debt137,916,067,016.71 (avail2025-04-07); gap
+40,057,572,332.52. EM and Alpha have **identical total_liabilities
+173,902,694,812.02 and total_equity45,909,046,046.41**, and Alpha capex
+253,221,153.86 equals EM/DB → same aggregate statements, not a unit error or
+overall restatement; the gap is likely Alpha including interest-bearing
+components (due-1y/other debt) that EM reports NULL (DB has no due1y2024, ext
+missing). Needs official annual-report confirmation — do not call EM wrong or
+Alpha right. 000513/000987 debt and 000090/000513 capex remain unresolved
+source discrepancies. Comparison method: latest available_at version;
+eq+neq409=annual324(eq322+neq2)+quarterly85eq (annual-only eq322/neq2). P2
+semantics: journal totals are distinct code keys not attempt lines;
+retried_failed_or_partial is the eligible retry set (with --limit the actual
+retried can be fewer); skipped_failed includes partial when not retrying;
+partial_total_after counts partial codes not failed/completed (a partial later
+retried-and-failed gives 0 while journal history remains); retry_failed
+re-fetches both statements (future: retry only failed table/merge partial);
+empty DataFrame/rows0 would count as statement success with rows0 stats (not
+triggered; partial0). Remaining 5,001 not attempted; delisted source,
+original-version reconciliation and mapping audit (due/lease) precede any
+certification; P remains blocked.
+
+Certified/long-term claims require: all history/status/terminal coverage gates,
 total-return benchmark, clean action/return evidence, frozen pre-registration
 evidence with committed `source_commit`, walk-forward/OOS roles, and
 independent review. See `docs/STATUS.md` for current blockers.
