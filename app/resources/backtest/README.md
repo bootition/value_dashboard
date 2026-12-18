@@ -1010,6 +1010,48 @@ operating_profit/tax so ROIC stays null.
 
 Independent flash review31 passed the EM report-period debt/capex pilot as a feasible candidate public source (not PIT-certified; no DB/code writes; no overclaim): 28/30 fetched with failures recorded, Alpha debt 27/27 (3 quarterly_report provenance disclosed; annual-only 24/27) and capex 27/27 agree, DB components no-neq/missing documented, NOTICE vs UPDATE latest-updated risk blocks any direct PIT use, lease double-count and 603288 capex need audit, 600837-type missing recorded; P industry panel/ROIC/trusted industry quant remain blocked; primary9/9/22 and extended10/10 structural-post-selection unchanged.
 
+**Resumable EM collection — shard1 progress (first 160 of 5,481; NOT PIT):
+** `scripts/collect_em_debt_capex.py` (commit b8cb6b9; 3 mock tests passed:
+symbol mapping, record cleaning/hash determinism, resume/limit/failure/retry)
+now collects the EM report-period line items into resumable append-only JSONL
+under `em-debt-capex-full/` (never writes DB/formal data). Batch 1 requested the
+first 160 SSE/SZSE A codes: **143 succeeded / 17 failed**, 391 attempts,
+19:06:54→19:14:24 at workers4 (~21 codes/min; naive full-market estimate ~4.3h);
+143/5,481 completed (2.61%), 17 failed, **5,321 not yet attempted**. Evidence:
+`em_debt_capex_shard1_progress_evidence.json`, `em-debt-capex-collection-progress.md`.
+- **Failure/coverage finding (important)**: all 17 failures were both-statement
+  `KeyError:'data'` after retries and **all 17 are `is_listed=False`
+  (delisted/ST-legacy: 000004,000005,000016,000018,000023,000024,000033,000038,
+  000040,000046,000150,000413,000416,000418,000502,000511,000540)**; the first
+  160 codes contain 17 delisted names and **0 delisted succeeded**, while all
+  143 successes are currently listed. **EM report-period API covers the
+  currently-listed sample but not delisted history** — a separate delisted/
+  legacy source (CNINFO/PDF or alternative) is required for the full ever-listed
+  universe. Failures were recorded, not fabricated.
+- Coverage: balance 16,396 rows/annual 4,755; cashflow 14,691/annual 3,965;
+  2024 annual rows for 143 codes; 2024 non-null SHORT_LOAN119/LONG_LOAN114/
+  BOND_PAYABLE47/NONCURRENT_LIAB_1YEAR139/LEASE_LIAB135.
+- Timing: **143/143 2024 annual rows have UPDATE_DATE>NOTICE_DATE**; balance
+  annual 2,351/4,755 and cashflow annual 2,147/3,965 too → latest-updated
+  values cannot be PIT at NOTICE date; conservative UPDATE is 2026 and misses
+  the 2025-05 cutoff. **NOT PIT-certified.**
+- 2024 vs Alpha: debt-excl-lease **eq137 / neq1 / missing5**; the 137 eq consist
+  of **101 annual_report + 36 quarterly_report** staging observations (annual-
+  only eq101/neq1); **neq = 000513 丽珠集团: EM short+long+bond+due
+  3,968,780,198.36 vs Alpha interest_bearing_debt 5,905,625.23 — a major
+  discrepancy requiring official-report reconciliation; do not trust either
+  blindly**; missing5 = 000001 bank (EM bond695.2bn+lease5.41bn, Alpha debt
+  missing), 000410/000528/000539 (EM components present, Alpha missing), 000563
+  (both missing; EM only lease). Capex: **eq135 / neq2 / missing6**; neq =
+  **000090 天健 EM145,396,995.68 vs Alpha1,302,507.26** and **000513 丽珠
+  EM570,155,693.35 vs Alpha94,945,905.22** → official annual-report
+  reconciliation required. The collector validates the candidate pipeline but
+  these gaps + delisted failure + latest-updated timing block any PIT/ROIC/
+  trusted industry-panel use; next: resume remaining 5,321 (benchmark higher
+  workers), add delisted source, original-version/external reconciliation,
+  mapping audit, then independent certification. P industry panel remains
+  blocked.
+
 Certified/long-term claims require: all history/status/terminal coverage gates,
 total-return benchmark, clean action/return evidence, frozen pre-registration
 evidence with committed `source_commit`, walk-forward/OOS roles, and
