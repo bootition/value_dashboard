@@ -646,7 +646,7 @@ def compute_industry_panel(
             )
     if unknown_codes:
         warnings.append(f"industry_unknown:{len(unknown_codes)}")
-    return {
+    result_payload = {
         "as_of_date": as_of_day.isoformat(),
         "mode": mode,
         "backtest_eligible": mode == "P",
@@ -664,14 +664,6 @@ def compute_industry_panel(
         "rows": rows,
         "warnings": warnings,
         "formula_version": PANEL_FORMULA_VERSION,
-        "non_pit_latest_only_derived_inputs": {
-            "present": bool(latest_only_used_fields),
-            "fields_stock_year_counts": dict(sorted(latest_only_used_fields.items())),
-            "n_stocks": len(latest_only_stocks),
-            "source": LATEST_ONLY_DERIVED_SOURCE,
-            "policy": "L latest-restated descriptive only; review_status=not_mapped derived inputs; NOT PIT; NOT backtest eligible",
-            "ledger": latest_only_manifest,
-        },
         "panel_notes": {
             "units": "ratios are decimals (0.10 == 10%); percentile is 0..100; HHI is 0..10000 points",
             "concentration_proxy": "listed-company disclosed revenue CR/HHI, not whole-industry share",
@@ -683,3 +675,15 @@ def compute_industry_panel(
             ),
         },
     }
+    if mode == "L":
+        # P payload stays byte-identical to the pre-fix code path (old P run
+        # artifact reproducible); only the descriptive L output declares use.
+        result_payload["non_pit_latest_only_derived_inputs"] = {
+            "present": bool(latest_only_used_fields),
+            "fields_stock_year_counts": dict(sorted(latest_only_used_fields.items())),
+            "n_stocks": len(latest_only_stocks),
+            "source": LATEST_ONLY_DERIVED_SOURCE,
+            "policy": "L latest-restated descriptive only; review_status=not_mapped derived inputs; NOT PIT; NOT backtest eligible",
+            "ledger": latest_only_manifest,
+        }
+    return result_payload
