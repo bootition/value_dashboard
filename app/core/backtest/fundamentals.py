@@ -14,6 +14,7 @@ from dataclasses import dataclass, field
 from typing import Any
 
 from app.core.backtest.contracts import (
+    LATEST_ONLY_DERIVED_SOURCE,
     RETURN_FORMULA_VERSION,
     BacktestError,
     CorporateActionEvent,
@@ -199,7 +200,9 @@ _ORIGINAL_ANNUAL_REVISION_KINDS: tuple[str, ...] = ("first_observed", "original"
 _REVISION_KINDS: tuple[str, ...] = ("restatement", "correction", "restated")
 
 
-def annual_period_eligible(obs: FinancialObservation) -> bool:
+def annual_period_eligible(
+    obs: FinancialObservation, *, allow_latest_only_derived: bool = False
+) -> bool:
     """年度期末值资格：仅年末 period_end，annual_report 或年末 quarterly_report（非 express/中期/歧义/隔离）。
 
     - 只检查观测自身时可纳入年度指标；是否 available<=cutoff、certified 由调用方过滤。
@@ -214,6 +217,14 @@ def annual_period_eligible(obs: FinancialObservation) -> bool:
         return False
     if (rd.month, rd.day) != (12, 31) or (pe.month, pe.day) != (12, 31):
         return False
+    if allow_latest_only_derived:
+        # Explicit L-only branch for the separate not_mapped derived ledger;
+        # shape checks above still apply. Never reachable from PIT reads.
+        return bool(
+            obs.source == LATEST_ONLY_DERIVED_SOURCE
+            and obs.review_status == "not_mapped"
+            and obs.observation_kind == "annual_report"
+        )
     return bool(obs.pit_candidate_usable)
 
 
@@ -242,6 +253,8 @@ def _annual_source_meta(obs: FinancialObservation) -> dict[str, Any]:
         "available_at": obs.available_at.isoformat(),
         "version_key": obs.version_key,
         "version_order": int(obs.version_order),
+        "source": obs.source,
+        "usable_pit_candidate": bool(obs.usable_pit_candidate),
     }
 
 
@@ -293,11 +306,20 @@ def annual_period_financial_at(
     wanted = set(fields) if fields is not None else None
     cutoff_dt = None if cutoff is None else as_datetime(cutoff)
     rows: list[FinancialObservation] = []
-    source_rows = data.financial_observations(stock_code, rd)
+    source_rows = list(data.financial_observations(stock_code, rd))
+    if allow_latest:
+        # L latest-restated descriptive only: merge the separate non-PIT
+        # not_mapped derived ledger (never included in PIT snapshot/reads).
+        source_rows = source_rows + list(data.latest_only_derived_observations(stock_code, rd))
     for obs in source_rows:
         if wanted is not None and obs.field_name not in wanted:
             continue
-        if not annual_period_eligible(obs):
+        if not annual_period_eligible(
+            obs,
+            allow_latest_only_derived=(
+                allow_latest and obs.source == LATEST_ONLY_DERIVED_SOURCE
+            ),
+        ):
             continue
         if cutoff_dt is not None and obs.available_at > cutoff_dt:
             continue
@@ -472,6 +494,14 @@ def build_stock_metrics(
         )
         annual_obs[y] = obs if core else {}
         annual_sources[y] = prov if core else {}
+    latest_only_derived_inputs: dict[str, list[str]] = {}
+    for y in range(start_year, target_year + 1):
+        fs = sorted(
+            f for f, meta in annual_sources.get(y, {}).items()
+            if meta.get("source") == LATEST_ONLY_DERIVED_SOURCE
+        )
+        if fs:
+            latest_only_derived_inputs[str(y)] = fs
     for y in range(start_year, target_year + 1):
         obs = annual_obs.get(y) or {}
         prev = annual_obs.get(y - 1) or {}
@@ -561,6 +591,11 @@ def build_stock_metrics(
         "supplement_metrics_used": supplement_used,
         "annual_metric_supplement_policy": (
             "baostock_original_derived_v1" if supplement_used else None
+        ),
+        "latest_only_derived_inputs": latest_only_derived_inputs,
+        "latest_only_derived_policy": (
+            "L latest-restated descriptive only; not_mapped derived inputs; NOT PIT; NOT backtest eligible"
+            if latest_only_derived_inputs else None
         ),
     }
 

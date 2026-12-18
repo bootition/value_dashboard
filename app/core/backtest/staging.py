@@ -64,6 +64,8 @@ from typing import Any
 import pandas as pd
 
 from app.core.backtest.contracts import (
+    LATEST_ONLY_DERIVED_FIELDS,
+    LATEST_ONLY_DERIVED_SOURCE,
     OBSERVATION_KINDS,
     PIT_VERIFIED_INDUSTRY_BASES,
     BacktestError,
@@ -610,6 +612,9 @@ class StagingData(SyntheticBacktestData):
 
         # ── 财务版本 / 股本 ───────────────────────────────────────────
         financial: list[FinancialObservation] = []
+        # L-only descriptive ledger: annual not_mapped derived fields
+        # (interest_bearing_debt/capex) kept OUTSIDE the PIT ledger and snapshot.
+        financial_latest_only: list[FinancialObservation] = []
         financial_excluded_rows = 0
         financial_exclusion_reasons: Counter[str] = Counter()
         if not financial_frame.empty:
@@ -678,6 +683,44 @@ class StagingData(SyntheticBacktestData):
                     financial_excluded_rows += 1
                     for reason in excl_reasons:
                         financial_exclusion_reasons[reason] += 1
+                    # Retain ONLY the explicitly allow-listed not_mapped derived
+                    # annual fields for L descriptive reads; never for P/backtest,
+                    # never added to the PIT ledger/snapshot, and exclusion counts
+                    # above remain unchanged.
+                    if (
+                        not usable
+                        and not quarantine_flag and not quarantine_reason
+                        and not ambiguous
+                        and review_status == "not_mapped"
+                        and field in LATEST_ONLY_DERIVED_FIELDS
+                        and kind == "annual_report"
+                        and period_flag == "annual_report"
+                        and _clean(row.get("value")) is not None
+                    ):
+                        val_lo = _clean(row.get("value"))
+                        cert_lo = _clean(row.get("certified")) if "certified" in financial_frame.columns else None
+                        financial_latest_only.append(FinancialObservation(
+                            stock_code=code, statement=str(_clean(row.get("statement")) or "unknown"),
+                            report_date=rep, field_name=str(field),
+                            value=float(val_lo),
+                            available_at=avail,
+                            version_key=str(_clean(row.get("version_key")) or f"{code}:{rep}:{field}:{avail.isoformat()}"),
+                            announcement_id=str(_clean(row.get("announcement_id")) or ""),
+                            revision_kind=str(_clean(row.get("revision_kind")) or "original"),
+                            certified=bool(cert_lo) if cert_lo is not None else False,
+                            unit=_clean(row.get("unit")),
+                            period_end=as_date(_clean(row.get("period_end"))),
+                            version_order=int(_clean(row.get("version_order")) or 0),
+                            source=LATEST_ONLY_DERIVED_SOURCE,
+                            observation_kind=kind,
+                            usable_pit_candidate=False,
+                            period_report_flag=period_flag,
+                            first_disclosure_status=first_disc,
+                            review_status=review_status,
+                            ambiguous_same_day=False,
+                            quarantine_reason="",
+                            quarantine=False,
+                        ))
                     continue
                 val = _clean(row.get("value"))
                 cert_val = _clean(row.get("certified")) if "certified" in financial_frame.columns else None
@@ -763,6 +806,7 @@ class StagingData(SyntheticBacktestData):
         super().__init__(
             calendar=cal_dates, securities=list(securities.values()), prices=prices,
             corporate_actions=actions, terminals=terminals, financial=financial,
+            latest_only_derived_financial=financial_latest_only,
             industry=industry, shares=shares, benchmarks=benchmark,
             annual_metric_supplement=annual_supplement,
         )

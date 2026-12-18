@@ -20,6 +20,8 @@ from collections.abc import Iterable, Mapping
 from typing import Any
 
 from app.core.backtest.contracts import (
+    LATEST_ONLY_DERIVED_FIELDS,
+    LATEST_ONLY_DERIVED_SOURCE,
     BenchmarkPoint,
     CorporateActionEvent,
     DataContractError,
@@ -151,6 +153,19 @@ class BacktestData(abc.ABC):
         """
         return []
 
+    def latest_only_derived_observations(
+        self, stock_code: str, report_date: dt.date
+    ) -> list[FinancialObservation]:
+        """L-only derived (not_mapped) observations; default none.
+
+        Kept OUTSIDE the PIT snapshot/ledger; only ``allow_latest`` reads may
+        merge them for latest-restated descriptive panels.
+        """
+        return []
+
+    def latest_only_derived_manifest(self) -> dict[str, Any]:
+        return {"present": False, "n_rows": 0}
+
     def annual_metric_supplement_manifest(self) -> dict[str, Any]:
         return {"present": False, "n_rows": 0}
 
@@ -207,6 +222,7 @@ class SyntheticBacktestData(BacktestData):
         corporate_actions: Iterable[CorporateActionEvent] = (),
         terminals: Mapping[str, TerminalInfo] | Iterable[TerminalInfo] = (),
         financial: Iterable[FinancialObservation] = (),
+        latest_only_derived_financial: Iterable[FinancialObservation] = (),
         industry: Iterable[IndustryObservation] = (),
         shares: Iterable[ShareObservation] = (),
         benchmarks: Mapping[str, Iterable[BenchmarkPoint]] | Iterable[BenchmarkPoint] = (),
@@ -251,6 +267,9 @@ class SyntheticBacktestData(BacktestData):
         self._financial: dict[tuple[str, dt.date], list[FinancialObservation]] = defaultdict(list)
         for obs in financial:
             self._financial[(obs.stock_code, obs.report_date)].append(obs)
+        self._latest_only_derived: dict[tuple[str, dt.date], list[FinancialObservation]] = defaultdict(list)
+        for obs in latest_only_derived_financial:
+            self._latest_only_derived[(obs.stock_code, obs.report_date)].append(obs)
         self._industry_by_code: dict[str, list[IndustryObservation]] = defaultdict(list)
         for ind in industry:
             self._industry_by_code[ind.stock_code].append(ind)
@@ -317,6 +336,35 @@ class SyntheticBacktestData(BacktestData):
         back to a lossy latest-only read.
         """
         return list(self._financial.get((str(stock_code), as_date(report_date)), []))
+
+    def latest_only_derived_observations(
+        self, stock_code: str, report_date: dt.date
+    ) -> list[FinancialObservation]:
+        """Non-PIT derived observations for L descriptive reads only."""
+        return list(self._latest_only_derived.get((str(stock_code), as_date(report_date)), []))
+
+    def latest_only_derived_manifest(self) -> dict[str, Any]:
+        rows = [
+            obs for key in sorted(self._latest_only_derived, key=lambda k: (k[0], k[1]))
+            for obs in sorted(self._latest_only_derived[key], key=lambda o: (o.field_name, o.rank_key()))
+        ]
+        if not rows:
+            return {"present": False, "n_rows": 0}
+        by_field: dict[str, int] = {}
+        by_review: dict[str, int] = {}
+        for obs in rows:
+            by_field[obs.field_name] = by_field.get(obs.field_name, 0) + 1
+            by_review[obs.review_status] = by_review.get(obs.review_status, 0) + 1
+        return {
+            "present": True,
+            "n_rows": len(rows),
+            "fields": dict(sorted(by_field.items())),
+            "review_status": dict(sorted(by_review.items())),
+            "source": LATEST_ONLY_DERIVED_SOURCE,
+            "allowed_fields": list(LATEST_ONLY_DERIVED_FIELDS),
+            "policy": "L latest-restated descriptive only; NOT PIT; NOT backtest eligible; excluded from PIT snapshot",
+            "sha256": stable_hash(rows),
+        }
 
     def annual_metric_supplement_for(
         self,

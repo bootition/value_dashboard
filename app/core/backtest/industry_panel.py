@@ -27,6 +27,7 @@ from collections import defaultdict
 from typing import Any
 
 from app.core.backtest.contracts import (
+    LATEST_ONLY_DERIVED_SOURCE,
     PANEL_FORMULA_VERSION,
     BacktestError,
     PanelMetric,
@@ -196,6 +197,18 @@ def compute_industry_panel(
         if info is None:
             continue
         groups[info].append(sm)
+    # L-only descriptive inputs: which not_mapped derived fields were actually
+    # consumed from the separate non-PIT ledger (never present in P).
+    latest_only_used_fields: dict[str, int] = {}
+    latest_only_stocks: set[str] = set()
+    for sm in members:
+        li = sm.get("latest_only_derived_inputs") or {}
+        if li:
+            latest_only_stocks.add(sm["stock_code"])
+            for fs in li.values():
+                for f in fs:
+                    latest_only_used_fields[f] = latest_only_used_fields.get(f, 0) + 1
+    latest_only_manifest = data.latest_only_derived_manifest()
 
     rows: list[dict[str, Any]] = []
     for (version, ind_code, ind_name), group in sorted(groups.items()):
@@ -625,6 +638,12 @@ def compute_industry_panel(
     warnings: list[str] = []
     if mode == "L":
         warnings.extend(["latest_restated_view", "backtest_eligible=false"])
+        if latest_only_used_fields:
+            warnings.append(
+                "latest_restated_uses_not_mapped_derived_inputs:"
+                + ",".join(sorted(latest_only_used_fields))
+                + ";NON_PIT;NOT_backtest_eligible"
+            )
     if unknown_codes:
         warnings.append(f"industry_unknown:{len(unknown_codes)}")
     return {
@@ -645,10 +664,22 @@ def compute_industry_panel(
         "rows": rows,
         "warnings": warnings,
         "formula_version": PANEL_FORMULA_VERSION,
+        "non_pit_latest_only_derived_inputs": {
+            "present": bool(latest_only_used_fields),
+            "fields_stock_year_counts": dict(sorted(latest_only_used_fields.items())),
+            "n_stocks": len(latest_only_stocks),
+            "source": LATEST_ONLY_DERIVED_SOURCE,
+            "policy": "L latest-restated descriptive only; review_status=not_mapped derived inputs; NOT PIT; NOT backtest eligible",
+            "ledger": latest_only_manifest,
+        },
         "panel_notes": {
             "units": "ratios are decimals (0.10 == 10%); percentile is 0..100; HHI is 0..10000 points",
             "concentration_proxy": "listed-company disclosed revenue CR/HHI, not whole-industry share",
             "leader_membership_basis": "asof_cohort (disclosed approximation; no future classification)",
             "valuation_membership_basis": "asof_cohort; historical points use raw close x historical shares",
+            "latest_only_derived_inputs": (
+                "L mode only: ROIC/capex/fcf may consume not_mapped derived fields "
+                "interest_bearing_debt/capex from a separate non-PIT ledger; never in PIT snapshot/reads, never backtest eligible"
+            ),
         },
     }

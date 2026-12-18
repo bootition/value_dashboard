@@ -28,6 +28,11 @@ OBSERVATION_KINDS: tuple[str, ...] = (
     "annual_report", "express_report", "forecast", "quarterly_report", "interim_report", "other", "unknown",
 )
 ANNUAL_OBSERVATION_KINDS: tuple[str, ...] = ("annual_report",)
+#: L-only descriptive inputs: review_status=not_mapped derived fields kept in a
+#: SEPARATE ledger for latest-restated (L) industry-panel description only.
+#: They are never usable PIT candidates and never enter P/backtest reads.
+LATEST_ONLY_DERIVED_SOURCE = "staging:financial_latest_only_not_mapped"
+LATEST_ONLY_DERIVED_FIELDS: tuple[str, ...] = ("interest_bearing_debt", "capex")
 #: 行业 available_at 可进入 P 认证的 basis（必须含真实公告证据；仅法定截止日不算）。
 PIT_VERIFIED_INDUSTRY_BASES: tuple[str, ...] = (
     "max_statutory_and_announcement",
