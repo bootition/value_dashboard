@@ -543,7 +543,7 @@ New execution definition `…_exec_bridge_exitdefer_entrysusp_dedup_suspbridge_e
 changes only `exit_defer_max_days: 250 → 500` (entrysusp90 + suspended-day
 bridge + dedup v4c unchanged; no code change; validation already allows
 0..500). Rationale: two remaining long-suspension tails resumed within 500
-trading days of the fixed exit; one 899-day suspension (000029) remains outside
+trading days of the fixed exit; one long suspension (000029; next tradable is 900 trading days after exit) remains outside
 the bound and its two complete events map to the same target anyway; 000916
 still fails multi-event uniqueness; four merger/no-resumption tails are not
 covered by exit deferral (see tail research, not yet integrated).
@@ -581,7 +581,9 @@ public fixed consideration; they are NOT yet integrated (next stage requires a
 new suspended-through-delisting terminal policy); 002002/600225 are
 no-compensation forced delistings; 002071 was delisted 2021-05-07 with
 formation day as last trading day (cannot be bought); 000029 is long suspension
-2016-09-14..2020-11-08 (offset899).
+2016-09-14..2020-11-08 (next tradable 2020-11-09, offset 900 trading days after exit).
+
+Independent flash review23 passed this stage: only 002075 and 300028 changed (all other 31,304 entries unchanged); gross/benchmark independently recomputed diff=0; 6 tails stay fail-closed; exit406/max defer421/effective holding621/bridge208; OOS identical to v4c, IS slightly changed. P2 note: a dedicated warning for exit deferral beyond 250 days is recommended for a future version (audit fields already state the 500-day bound; no data/rerun needed).
 
 Certified/long-term claims require: all history/status/terminal coverage gates,
 total-return benchmark, clean action/return evidence, frozen pre-registration
