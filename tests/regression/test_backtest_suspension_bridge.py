@@ -17,7 +17,10 @@ from app.core.backtest.fundamentals import interval_total_return
 from app.core.backtest.synthetic import business_days, make_bar
 
 
-def _bridge_fixture(*, announcement=dt.date(2020, 1, 20), status="complete"):
+def _bridge_fixture(
+    *, announcement=dt.date(2020, 1, 20), status="complete",
+    rights_ratio=None, rights_price=None,
+):
     calendar = business_days(dt.date(2020, 1, 2), dt.date(2020, 2, 21))
     gap = dt.date(2020, 2, 3)
     bars = []
@@ -32,6 +35,7 @@ def _bridge_fixture(*, announcement=dt.date(2020, 1, 20), status="complete"):
     event = CorporateActionEvent(
         stock_code="G1", event_date=gap, cash_per_share=0.5, transfer_per_share=0.1,
         share_event_class="distribution", status=status,
+        rights_ratio=rights_ratio, rights_price=rights_price,
         announcement_date=announcement, evidence_id="bridge-test",
     )
     return SyntheticBacktestData(
@@ -108,3 +112,13 @@ def test_provisional_or_unverified_no_bar_event_is_never_bridged():
         )
         assert r["status"] == "UNPROVABLE", status
         assert r["corporate_action_bridges"] == [], status
+
+
+def test_complete_rights_event_with_no_bar_is_not_bridged():
+    data = _bridge_fixture(status="complete", rights_ratio=0.2, rights_price=5.0)
+    r = interval_total_return(
+        data, "G1", dt.date(2020, 1, 3), dt.date(2020, 2, 4),
+        suspension_action_policy="bridge_to_next_tradable_bar",
+    )
+    assert r["status"] == "UNPROVABLE"
+    assert r["corporate_action_bridges"] == []

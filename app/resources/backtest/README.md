@@ -136,8 +136,10 @@ bar, or the target bar already has an event. Late announcements are still
 checked at original ex-date; provisional/quarantined/unresolved events are NEVER
 bridged. Audit records per-entry bridge count, total, policy and warning
 `SUSPENSION_ACTION_BRIDGED_EVENTS`. `entry_defer_days=5` in the exec variant
-only defers buys blocked at T+1 (e.g. limit-up sealed); normal entries are
-unchanged, and exits/roles are unchanged.
+only defers buys blocked at T+1 (e.g. limit-up sealed) by up to 5 trading
+days; normal entries are unchanged, while a deferred entry's exit moves with
+the same `shift(entry, holding_days-1)` rule (33 entries delayed by 1–4 days
+in v2); roles remain 6 in-sample / 3 OOS with no straddling.
 
 `exploratory_quality_compounder_stock_walkforward_2022_2024_exec_bridge.json`
 (same rule/thresholds/freeze evidence; exec-only variant) + supplement +

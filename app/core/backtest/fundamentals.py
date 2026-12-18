@@ -730,13 +730,16 @@ def interval_total_return(
     if bridge_enabled:
         bar_dates = {b.trade_date for b in bars}
         original_event_dates = {ev.event_date for ev in events}
-        # Contract: ONLY fully verified ("complete") events may be bridged.
-        # Provisional/quarantined/unresolved events stay fail-closed at their
-        # original ex-date even if a later tradable bar exists.
+        # Contract: ONLY fully verified ("complete") cash/bonus/transfer events
+        # (no rights issue) may be bridged.  Provisional/quarantined/unresolved
+        # events and rights events stay fail-closed at their original ex-date
+        # even if a later tradable bar exists.  (All 150 bridges in the current
+        # real run were confirmed halt dates and had rights_ratio=None.)
         pending = [
             ev for ev in events
             if ev.event_date not in bar_dates
             and str(ev.status or "").strip().lower() == "complete"
+            and (ev.rights_ratio is None or float(ev.rights_ratio) == 0.0)
         ]
         target_map: dict[dt.date, list[Any]] = {}
         for ev in pending:
