@@ -380,7 +380,7 @@ New staging is the same terminal-overlay data (`sina2-terminals`; snapshot
 CERTIFIED, reason_codes=[], `oos_claimable=true` at the data/sample gate.
 **Unresolved falls 59→48**: 2016 B 5/2229=0.224%; 2017 B 2/2404=0.083%; 2018 B
 9/2733=.329%; 2019 B 3=.095%; 2020 B 4=.129% (U54); 2021 B 2=.061%; 2022 B8;
-2023 B4; 2024 B11=.221%; residual 48 = **16 delist settlements + 12 price
+2023 B4; 2024 A_u=1 (600989, .446%) and B_u=10/4520=.221% (cohort total 11); residual 48 = **16 delist settlements + 12 price
 tails + 1 missing bar + 13 action_unresolved + 5 action_partial + 1 late
 announcement**. The 11 newly entered entries: 300185 (2016B, entry
 2016-05-25, delay15, +25.94%), 603518 (2016B, 2016-05-11, delay5, +19.51%),
@@ -390,11 +390,12 @@ delay10, −25.57%), 002270 (2018B, 2018-07-03, delay42, −0.77%), 002716 (2018
 000803 (2019B, 2019-05-13, delay4, −7.21%), 600277 (2019B, 2019-05-21,
 delay10, −43.12%), 603518 (2021B, 2021-05-12, delay3, −30.21%), 300641 (2024B,
 2024-05-14, delay5, +2.77%); 11/11 entry_date is the first tradable bar after
-formation, exit = shift(entry,199), roles preserved (`entry_suspension_deferral_evidence.json`).
+formation; exit base = shift(entry,199) and roles preserved — 600614's base exit 2018-02-27 is then exit-deferred +40 trading days to 2018-04-26, so exit_deferred_total is 400 (not 399); see `entry_suspension_deferral_evidence.json`.
 Only 002071 (2021B) has no tradable bar after formation and remains
 `missing_bar`. exit_deferred_total **400** (399+1), bridge **206**, overlay
-242, terminal 8 settled unchanged; audit overlay/terminal `hash_verified=True`
-and `counts_verified=True` (actual SHA/count checks passed). OOS aggregate:
+242, terminal 8 settled unchanged; audit actions overlay `hash_verified=True` (SHA only; no counts_verified),
+and terminal overlay `hash_verified=True` **and** `counts_verified=True`
+(actual SHA/count/type/settled-code checks passed). OOS aggregate:
 lift 0.832679<1, A 41.98% vs B 50.35%, median A −5.31% vs B +9.90%, A better
 1/3; IS lift 1.40819, density A37.85% vs B29.47%, 5/6, median 4/6. Claim
 boundary unchanged: engine data/sample gate only; historical backfill, opt-in
