@@ -501,8 +501,10 @@ changes:
    `SUSPENDED_DAY_COMPLETE_EVENTS_BRIDGED`. 600122 (entry 2018-05-03, event
    2018-06-25 on suspended bar, next tradable 2018-11-02 at 6.66, prior 7.40)
    becomes PROVABLE with gross **−48.516%** (bridge 1, suspended 1). 000916
-   still fails closed: its two complete events map to the same target
-   2017-06-28 (multi-event uniqueness rule), so its tail stays UNPROVABLE.
+   still fails closed: in the exit-deferral candidate window (entry →
+   2017-06-28) its two complete events map to the same target 2017-06-28
+   (multi-event uniqueness rule), so the candidate is rejected and the
+   original exit 2017-02-28 / tail is retained as UNPROVABLE.
    Also fixed `is_ignorable_decline_rights_price`: empty flags with partial=True
    are no longer treated as ignorable; only exactly `{"rights_price_missing"}`
    may be ignored (synthetic suspended fixture exposed the old PROVABLE bug;
@@ -532,6 +534,8 @@ backfill; opt-in entry susp90 / exit deferral (to 431 trading days) / bridges;
 holder restriction-only with identity fail-closed; 16 true delistings unsettled
 within 1% tolerance; 20 Sina unmatched; subscribe rights not modelled; derived
 annual supplement approximation; not live/prospective strategy evidence.
+
+Independent flash review22 passed this stage: dedup 20/20 rows independently verified as stale duplicates (14 exact single + 6 exact sum of two actual events; all matched actual events still present; no actual modified); 18/18 new gross returns independently recomputed diff=0; 600122/002147/000916 outcomes and the empty-flags partial bug fix confirmed; no other entries changed.
 
 Certified/long-term claims require: all history/status/terminal coverage gates,
 total-return benchmark, clean action/return evidence, frozen pre-registration
