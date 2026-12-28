@@ -1,0 +1,2960 @@
+{
+  "schema": "evidence-industry-asof-v1",
+  "created_at": "2026-12-29T00:43:23+08:00",
+  "topic": "industry history panel: per-period as-of dynamic membership (mode A) — uncertified research approximation",
+  "report": "docs/reports/216_INDUSTRY_ASOF_MEMBERSHIP_2026-12-29.md",
+  "artifacts": {
+    "asof": {
+      "path": ".planning/2026-12-28-backtest-next/industry/industry_history_asof.json",
+      "sha256": "d37a99c057e74c68c7ef592eae519dc21786ee3b77adbd0153faf2b13830c0e0",
+      "bytes": 1405360,
+      "artifact_id": "industry_history_2018_2024_A_asof_uncertified_approx_db",
+      "generated_at": "2026-12-29T00:41:45+08:00"
+    },
+    "latest_restated_old": {
+      "path": ".planning/2026-12-18-backtest-delivery/industry/industry_history.json",
+      "sha256": "f9485f41454690477c2aef8c9d635622e5b3e295a9f8b1b987217286b238ae96",
+      "bytes": 1396375,
+      "artifact_id": "industry_history_2018_2024_L_research_approx_db"
+    }
+  },
+  "trust": {
+    "level": "research_approximate",
+    "banner": "研究用近似 · 非官方认证 PIT：行业分类按法定披露日/年报可见代理（未逐份官方认证），财务按原报原值优先清洗；仅行业层面研究/筛选，不构成 alpha 或投资建议",
+    "official_certified": false,
+    "pit_claimed": false,
+    "backtest_eligible": false,
+    "alpha_claimed": false,
+    "investment_advice": false
+  },
+  "scope": {
+    "target_years": [
+      2018,
+      2019,
+      2020,
+      2021,
+      2022,
+      2023,
+      2024
+    ],
+    "as_of_by_target_year": {
+      "2018": "2019-05-06",
+      "2019": "2020-05-06",
+      "2020": "2021-05-06",
+      "2021": "2022-05-06",
+      "2022": "2023-05-06",
+      "2023": "2024-05-06",
+      "2024": "2025-05-06"
+    },
+    "taxonomy_by_target_year": {
+      "2018": "csrc_2012",
+      "2019": "csrc_2012",
+      "2020": "csrc_2012",
+      "2021": "csrc_2012",
+      "2022": "csrc_2012",
+      "2023": "csrc_2012",
+      "2024": "capco_association"
+    },
+    "level": "L1",
+    "lookback_years": 5,
+    "hurdle": 0.1,
+    "hurdle_basis": "after_tax",
+    "mode": "A",
+    "membership": "asof",
+    "panel_formula_version": "industry_panel_v1",
+    "metric_count": 16
+  },
+  "build": {
+    "source": "backtest-db",
+    "source_detail": {
+      "source": "db",
+      "date_from": "2014-04-02",
+      "date_to": "2025-05-06",
+      "stock_codes": "all",
+      "benchmark_id": "000300",
+      "db_path": "D:\\Mr.Q\\掌控经济\\value-dashboard\\data\\valuedashboard.duckdb"
+    },
+    "data_snapshot_hash": "f5d164c15d9d691c42e543c70dc2857a2ae4974af945881146af9d1f712fa2d8",
+    "build_seconds": 1041.5,
+    "load_seconds": 715.3,
+    "engine": {
+      "engine_version": "backtest_core_v1",
+      "panel_formula_version": "industry_panel_v1",
+      "definition_template": "app\\resources\\backtest\\L_latest_restated_descriptive_only_20250506.json",
+      "guard": {
+        "path": "app/core/backtest/fundamentals.py::annual_l_latest_allowed + annual_period_financial_at (l_descriptive original-first; allow_latest=True; cutoff = as_of 15:00 still enforced)",
+        "policy": "l_descriptive / original-first (allow_latest=True; cutoff = as_of 15:00 still enforced): keep original_confirmed×first_observed|original|correction and same_day_quarterly_prior_year×first_observed|original; exclude unverified restatement/later revision/later observed; null on missing (no suspect/zero fill); plus separate not_mapped derived ledger (interest_bearing_debt/capex) merged for allow_latest only and cutoff-filtered (available_at <= cutoff); NON_PIT; NOT PIT certified; NOT backtest eligible"
+      },
+      "panel_mode": "A (as-of uncertified approximation; dynamic as-of membership via available_at<=as_of 15:00 label proxy; certified=False; pit_verified=False; financial l_descriptive original-first + cutoff + not_mapped derived ledger cutoff-filtered; NOT PIT certified; NOT backtest eligible)",
+      "annual_metric_value_policy": "l_descriptive original-first + cutoff + not_mapped derived ledger (cutoff-filtered); NOT PIT certified; NOT backtest eligible",
+      "hurdle": 0.1,
+      "hurdle_basis": "after_tax",
+      "lookback_years": 5,
+      "level": "L1",
+      "mode": "A; backtest_eligible=false; pit_only=false; latest_restated_used=false; certified=false; pit_verified=false"
+    },
+    "membership_basis": "A as-of: per-stock latest label with available_at <= as_of 15:00 cutoff (certified_only=False, allow_latest=False); dynamic as-of membership; uncertified approximation, NOT PIT certified",
+    "taxonomy_basis": {
+      "by_target_year": {
+        "2018": "csrc_2012",
+        "2019": "csrc_2012",
+        "2020": "csrc_2012",
+        "2021": "csrc_2012",
+        "2022": "csrc_2012",
+        "2023": "csrc_2012",
+        "2024": "capco_association"
+      },
+      "as_of_by_target_year": {
+        "2018": "2019-05-06",
+        "2019": "2020-05-06",
+        "2020": "2021-05-06",
+        "2021": "2022-05-06",
+        "2022": "2023-05-06",
+        "2023": "2024-05-06",
+        "2024": "2025-05-06"
+      },
+      "rule": "as_of year <= 2024 → csrc_2012 (L1); as_of year >= 2025 → capco_association (L1)",
+      "certified": false,
+      "pit_verified": false,
+      "panel_mode": "A",
+      "membership": "asof",
+      "selection": "A as-of: per-stock latest label with available_at <= as_of 15:00 cutoff (certified_only=False, allow_latest=False); dynamic as-of membership; uncertified approximation, NOT PIT certified",
+      "note": "all labels certified=False; pit_verified=False; available_at from statutory deadline / annual-report visible proxy; A selects per-stock latest label with available_at <= as_of 15:00 cutoff (allow_latest=False); dynamic as-of membership, uncertified approximation, NOT PIT certified"
+    },
+    "run_artifacts": {
+      "2018": "runs\\panel_A_2019-05-06_csrc_2012_A.json",
+      "2019": "runs\\panel_A_2020-05-06_csrc_2012_A.json",
+      "2020": "runs\\panel_A_2021-05-06_csrc_2012_A.json",
+      "2021": "runs\\panel_A_2022-05-06_csrc_2012_A.json",
+      "2022": "runs\\panel_A_2023-05-06_csrc_2012_A.json",
+      "2023": "runs\\panel_A_2024-05-06_csrc_2012_A.json",
+      "2024": "runs\\panel_A_2025-05-06_capco_association_A.json"
+    },
+    "row_counts": {
+      "trading_dates": 2703,
+      "securities": 6289,
+      "prices": 10089684,
+      "corporate_actions": 36081,
+      "terminals": 706,
+      "financial_observations": 4482060,
+      "industry_observations": 302936,
+      "share_observations": 221141,
+      "benchmark_points": 2702,
+      "annual_metric_supplement": 1524
+    }
+  },
+  "coverage": {
+    "target_years": [
+      2018,
+      2019,
+      2020,
+      2021,
+      2022,
+      2023,
+      2024
+    ],
+    "n_year_industries": 133,
+    "n_cells": 2128,
+    "cells_ok": 1949,
+    "cells_null": 179,
+    "cells_ok_rate": 0.9159
+  },
+  "coverage_by_year": {
+    "2018": {
+      "n_industries": 19,
+      "cells": 304,
+      "ok": 282,
+      "null": 22,
+      "ok_rate": 0.9276
+    },
+    "2019": {
+      "n_industries": 19,
+      "cells": 304,
+      "ok": 282,
+      "null": 22,
+      "ok_rate": 0.9276
+    },
+    "2020": {
+      "n_industries": 19,
+      "cells": 304,
+      "ok": 276,
+      "null": 28,
+      "ok_rate": 0.9079
+    },
+    "2021": {
+      "n_industries": 19,
+      "cells": 304,
+      "ok": 277,
+      "null": 27,
+      "ok_rate": 0.9112
+    },
+    "2022": {
+      "n_industries": 19,
+      "cells": 304,
+      "ok": 273,
+      "null": 31,
+      "ok_rate": 0.898
+    },
+    "2023": {
+      "n_industries": 19,
+      "cells": 304,
+      "ok": 279,
+      "null": 25,
+      "ok_rate": 0.9178
+    },
+    "2024": {
+      "n_industries": 19,
+      "cells": 304,
+      "ok": 280,
+      "null": 24,
+      "ok_rate": 0.9211
+    }
+  },
+  "coverage_by_metric": {
+    "roic_nopat_median": {
+      "cells": 133,
+      "ok": 122,
+      "null": 11,
+      "ok_rate": 0.9173,
+      "null_reasons": {
+        "no_effective_roic_nopat": 11
+      }
+    },
+    "roic_nopat_median_5y": {
+      "cells": 133,
+      "ok": 113,
+      "null": 20,
+      "ok_rate": 0.8496,
+      "null_reasons": {
+        "missing_periods:2014,2015,2016,2017,2018": 1,
+        "missing_periods:2015,2016,2017": 1,
+        "missing_periods:2015,2016,2017,2018,2019": 1,
+        "missing_periods:2016,2017,2018,2019,2020": 1,
+        "missing_periods:2017,2018,2019,2020,2021": 1,
+        "missing_periods:2018,2019,2020,2021,2022": 1,
+        "missing_periods:2019,2020,2021,2022,2023": 1,
+        "missing_periods:2020": 5,
+        "missing_periods:2020,2021": 4,
+        "missing_periods:2020,2021,2022,2023,2024": 1,
+        "missing_periods:2022": 3
+      }
+    },
+    "roic_operating_median_5y": {
+      "cells": 133,
+      "ok": 121,
+      "null": 12,
+      "ok_rate": 0.9098,
+      "null_reasons": {
+        "missing_periods:2014,2015,2016,2017,2018": 1,
+        "missing_periods:2015,2016,2017": 1,
+        "missing_periods:2015,2016,2017,2018,2019": 1,
+        "missing_periods:2016,2017,2018,2019,2020": 1,
+        "missing_periods:2017,2018,2019,2020,2021": 1,
+        "missing_periods:2018,2019,2020,2021,2022": 1,
+        "missing_periods:2019,2020,2021,2022": 1,
+        "missing_periods:2020": 4,
+        "missing_periods:2020,2021,2022,2024": 1
+      }
+    },
+    "roic_hurdle_share": {
+      "cells": 133,
+      "ok": 122,
+      "null": 11,
+      "ok_rate": 0.9173,
+      "null_reasons": {
+        "no_effective_roic": 11
+      }
+    },
+    "profit_growth_volatility": {
+      "cells": 133,
+      "ok": 90,
+      "null": 43,
+      "ok_rate": 0.6767,
+      "null_reasons": {
+        "missing_profit_years": 3,
+        "nonpositive_profit_base": 40
+      }
+    },
+    "profit_loss_year_count": {
+      "cells": 133,
+      "ok": 133,
+      "null": 0,
+      "ok_rate": 1.0,
+      "null_reasons": {}
+    },
+    "cr3": {
+      "cells": 133,
+      "ok": 125,
+      "null": 8,
+      "ok_rate": 0.9398,
+      "null_reasons": {
+        "fewer_than_3_revenue_observations": 8
+      }
+    },
+    "cr5": {
+      "cells": 133,
+      "ok": 122,
+      "null": 11,
+      "ok_rate": 0.9173,
+      "null_reasons": {
+        "fewer_than_5_revenue_observations": 11
+      }
+    },
+    "hhi": {
+      "cells": 133,
+      "ok": 131,
+      "null": 2,
+      "ok_rate": 0.985,
+      "null_reasons": {
+        "no_positive_revenue": 2
+      }
+    },
+    "leader_top3_stability": {
+      "cells": 133,
+      "ok": 124,
+      "null": 9,
+      "ok_rate": 0.9323,
+      "null_reasons": {
+        "fewer_than_3_current_leader_revenue": 8,
+        "insufficient_leader_history": 1
+      }
+    },
+    "capex_to_ocf": {
+      "cells": 133,
+      "ok": 126,
+      "null": 7,
+      "ok_rate": 0.9474,
+      "null_reasons": {
+        "INVALID_DENOMINATOR": 5,
+        "missing_ocf_or_capex": 2
+      }
+    },
+    "fcf_to_net_profit": {
+      "cells": 133,
+      "ok": 108,
+      "null": 25,
+      "ok_rate": 0.812,
+      "null_reasons": {
+        "INVALID_DENOMINATOR": 23,
+        "missing_fcf_or_net_profit": 2
+      }
+    },
+    "pe_median": {
+      "cells": 133,
+      "ok": 127,
+      "null": 6,
+      "ok_rate": 0.9549,
+      "null_reasons": {
+        "no_positive_earnings_or_price": 6
+      }
+    },
+    "pb_median": {
+      "cells": 133,
+      "ok": 131,
+      "null": 2,
+      "ok_rate": 0.985,
+      "null_reasons": {
+        "no_positive_equity_or_price": 2
+      }
+    },
+    "pe_percentile": {
+      "cells": 133,
+      "ok": 126,
+      "null": 7,
+      "ok_rate": 0.9474,
+      "null_reasons": {
+        "insufficient_valuation_history": 7
+      }
+    },
+    "pb_percentile": {
+      "cells": 133,
+      "ok": 128,
+      "null": 5,
+      "ok_rate": 0.9624,
+      "null_reasons": {
+        "insufficient_valuation_history": 5
+      }
+    }
+  },
+  "membership": {
+    "2018": {
+      "as_of": "2019-05-06",
+      "taxonomy": "csrc_2012",
+      "n_universe_listed_asof": 3626,
+      "n_industry_unknown": 0,
+      "n_industries": 19,
+      "n_stocks_mapped": 3626,
+      "ok_cells": 282,
+      "label_profile": {
+        "selection": "A as-of uncertified: per-stock latest label with available_at <= as_of 15:00 cutoff (certified_only=False, allow_latest=False); dynamic as-of membership; uncertified approximation, NOT PIT certified",
+        "report_date_counts": {
+          "2018-06-30": 1,
+          "2018-09-30": 1,
+          "2018-12-31": 2,
+          "2019-03-31": 3622
+        },
+        "available_at_min": "2018-08-31T00:00:00",
+        "available_at_max": "2019-04-30T00:00:00",
+        "n_with_label": 3626,
+        "n_unknown": 0,
+        "certified_true_count": 0,
+        "pit_verified_true_count": 0
+      }
+    },
+    "2019": {
+      "as_of": "2020-05-06",
+      "taxonomy": "csrc_2012",
+      "n_universe_listed_asof": 3848,
+      "n_industry_unknown": 0,
+      "n_industries": 19,
+      "n_stocks_mapped": 3848,
+      "ok_cells": 282,
+      "label_profile": {
+        "selection": "A as-of uncertified: per-stock latest label with available_at <= as_of 15:00 cutoff (certified_only=False, allow_latest=False); dynamic as-of membership; uncertified approximation, NOT PIT certified",
+        "report_date_counts": {
+          "2019-09-30": 2,
+          "2019-12-31": 1,
+          "2020-03-31": 3845
+        },
+        "available_at_min": "2019-10-31T00:00:00",
+        "available_at_max": "2020-04-30T00:00:00",
+        "n_with_label": 3848,
+        "n_unknown": 0,
+        "certified_true_count": 0,
+        "pit_verified_true_count": 0
+      }
+    },
+    "2020": {
+      "as_of": "2021-05-06",
+      "taxonomy": "csrc_2012",
+      "n_universe_listed_asof": 4349,
+      "n_industry_unknown": 42,
+      "n_industries": 19,
+      "n_stocks_mapped": 4307,
+      "ok_cells": 276,
+      "label_profile": {
+        "selection": "A as-of uncertified: per-stock latest label with available_at <= as_of 15:00 cutoff (certified_only=False, allow_latest=False); dynamic as-of membership; uncertified approximation, NOT PIT certified",
+        "report_date_counts": {
+          "2020-12-31": 2,
+          "2021-03-31": 4305
+        },
+        "available_at_min": "2021-04-30T00:00:00",
+        "available_at_max": "2021-04-30T00:00:00",
+        "n_with_label": 4307,
+        "n_unknown": 42,
+        "certified_true_count": 0,
+        "pit_verified_true_count": 0
+      }
+    },
+    "2021": {
+      "as_of": "2022-05-06",
+      "taxonomy": "csrc_2012",
+      "n_universe_listed_asof": 4810,
+      "n_industry_unknown": 80,
+      "n_industries": 19,
+      "n_stocks_mapped": 4730,
+      "ok_cells": 277,
+      "label_profile": {
+        "selection": "A as-of uncertified: per-stock latest label with available_at <= as_of 15:00 cutoff (certified_only=False, allow_latest=False); dynamic as-of membership; uncertified approximation, NOT PIT certified",
+        "report_date_counts": {
+          "2021-09-30": 3,
+          "2022-03-31": 4727
+        },
+        "available_at_min": "2021-10-31T00:00:00",
+        "available_at_max": "2022-04-30T00:00:00",
+        "n_with_label": 4730,
+        "n_unknown": 80,
+        "certified_true_count": 0,
+        "pit_verified_true_count": 0
+      }
+    },
+    "2022": {
+      "as_of": "2023-05-06",
+      "taxonomy": "csrc_2012",
+      "n_universe_listed_asof": 5173,
+      "n_industry_unknown": 184,
+      "n_industries": 19,
+      "n_stocks_mapped": 4989,
+      "ok_cells": 273,
+      "label_profile": {
+        "selection": "A as-of uncertified: per-stock latest label with available_at <= as_of 15:00 cutoff (certified_only=False, allow_latest=False); dynamic as-of membership; uncertified approximation, NOT PIT certified",
+        "report_date_counts": {
+          "2022-09-30": 3,
+          "2023-03-31": 4986
+        },
+        "available_at_min": "2022-10-31T00:00:00",
+        "available_at_max": "2023-04-30T00:00:00",
+        "n_with_label": 4989,
+        "n_unknown": 184,
+        "certified_true_count": 0,
+        "pit_verified_true_count": 0
+      }
+    },
+    "2023": {
+      "as_of": "2024-05-06",
+      "taxonomy": "csrc_2012",
+      "n_universe_listed_asof": 5367,
+      "n_industry_unknown": 241,
+      "n_industries": 19,
+      "n_stocks_mapped": 5126,
+      "ok_cells": 279,
+      "label_profile": {
+        "selection": "A as-of uncertified: per-stock latest label with available_at <= as_of 15:00 cutoff (certified_only=False, allow_latest=False); dynamic as-of membership; uncertified approximation, NOT PIT certified",
+        "report_date_counts": {
+          "2022-12-31": 79,
+          "2023-03-31": 5047
+        },
+        "available_at_min": "2023-04-30T00:00:00",
+        "available_at_max": "2023-04-30T00:00:00",
+        "n_with_label": 5126,
+        "n_unknown": 241,
+        "certified_true_count": 0,
+        "pit_verified_true_count": 0
+      }
+    },
+    "2024": {
+      "as_of": "2025-05-06",
+      "taxonomy": "capco_association",
+      "n_universe_listed_asof": 5414,
+      "n_industry_unknown": 241,
+      "n_industries": 19,
+      "n_stocks_mapped": 5173,
+      "ok_cells": 280,
+      "label_profile": {
+        "selection": "A as-of uncertified: per-stock latest label with available_at <= as_of 15:00 cutoff (certified_only=False, allow_latest=False); dynamic as-of membership; uncertified approximation, NOT PIT certified",
+        "report_date_counts": {
+          "2024-09-30": 8,
+          "2025-03-31": 5165
+        },
+        "available_at_min": "2024-10-31T00:00:00",
+        "available_at_max": "2025-04-30T00:00:00",
+        "n_with_label": 5173,
+        "n_unknown": 241,
+        "certified_true_count": 0,
+        "pit_verified_true_count": 0
+      }
+    }
+  },
+  "diff_vs_latest_restated": {
+    "totals": {
+      "changed_cells_across_years": 904,
+      "changed_member_codes_across_years": 338,
+      "L_coverage": {
+        "target_years": [
+          2018,
+          2019,
+          2020,
+          2021,
+          2022,
+          2023,
+          2024
+        ],
+        "n_year_industries": 133,
+        "n_cells": 2128,
+        "cells_ok": 1958,
+        "cells_null": 170,
+        "cells_ok_rate": 0.9201,
+        "by_metric": {
+          "roic_nopat_median": {
+            "cells": 133,
+            "ok": 122,
+            "null": 11,
+            "ok_rate": 0.9173,
+            "null_reasons": {
+              "no_effective_roic_nopat": 11
+            }
+          },
+          "roic_nopat_median_5y": {
+            "cells": 133,
+            "ok": 114,
+            "null": 19,
+            "ok_rate": 0.8571,
+            "null_reasons": {
+              "missing_periods:2014,2015,2016,2017,2018": 1,
+              "missing_periods:2015,2016,2017,2018,2019": 1,
+              "missing_periods:2016,2017,2018,2019,2020": 1,
+              "missing_periods:2017,2018,2019,2020,2021": 1,
+              "missing_periods:2018,2019,2020,2021,2022": 1,
+              "missing_periods:2019,2020,2021,2022,2023": 1,
+              "missing_periods:2020": 5,
+              "missing_periods:2020,2021": 4,
+              "missing_periods:2020,2021,2022,2023,2024": 1,
+              "missing_periods:2022": 3
+            }
+          },
+          "roic_operating_median_5y": {
+            "cells": 133,
+            "ok": 122,
+            "null": 11,
+            "ok_rate": 0.9173,
+            "null_reasons": {
+              "missing_periods:2014,2015,2016,2017,2018": 1,
+              "missing_periods:2015,2016,2017,2018,2019": 1,
+              "missing_periods:2016,2017,2018,2019,2020": 1,
+              "missing_periods:2017,2018,2019,2020,2021": 1,
+              "missing_periods:2018,2019,2020,2021,2022": 1,
+              "missing_periods:2019,2020,2021,2022": 1,
+              "missing_periods:2020": 4,
+              "missing_periods:2020,2021,2022,2024": 1
+            }
+          },
+          "roic_hurdle_share": {
+            "cells": 133,
+            "ok": 122,
+            "null": 11,
+            "ok_rate": 0.9173,
+            "null_reasons": {
+              "no_effective_roic": 11
+            }
+          },
+          "profit_growth_volatility": {
+            "cells": 133,
+            "ok": 91,
+            "null": 42,
+            "ok_rate": 0.6842,
+            "null_reasons": {
+              "missing_profit_years": 2,
+              "nonpositive_profit_base": 40
+            }
+          },
+          "profit_loss_year_count": {
+            "cells": 133,
+            "ok": 133,
+            "null": 0,
+            "ok_rate": 1.0,
+            "null_reasons": {}
+          },
+          "cr3": {
+            "cells": 133,
+            "ok": 126,
+            "null": 7,
+            "ok_rate": 0.9474,
+            "null_reasons": {
+              "fewer_than_3_revenue_observations": 7
+            }
+          },
+          "cr5": {
+            "cells": 133,
+            "ok": 124,
+            "null": 9,
+            "ok_rate": 0.9323,
+            "null_reasons": {
+              "fewer_than_5_revenue_observations": 9
+            }
+          },
+          "hhi": {
+            "cells": 133,
+            "ok": 132,
+            "null": 1,
+            "ok_rate": 0.9925,
+            "null_reasons": {
+              "no_positive_revenue": 1
+            }
+          },
+          "leader_top3_stability": {
+            "cells": 133,
+            "ok": 126,
+            "null": 7,
+            "ok_rate": 0.9474,
+            "null_reasons": {
+              "fewer_than_3_current_leader_revenue": 7
+            }
+          },
+          "capex_to_ocf": {
+            "cells": 133,
+            "ok": 126,
+            "null": 7,
+            "ok_rate": 0.9474,
+            "null_reasons": {
+              "INVALID_DENOMINATOR": 6,
+              "missing_ocf_or_capex": 1
+            }
+          },
+          "fcf_to_net_profit": {
+            "cells": 133,
+            "ok": 108,
+            "null": 25,
+            "ok_rate": 0.812,
+            "null_reasons": {
+              "INVALID_DENOMINATOR": 24,
+              "missing_fcf_or_net_profit": 1
+            }
+          },
+          "pe_median": {
+            "cells": 133,
+            "ok": 127,
+            "null": 6,
+            "ok_rate": 0.9549,
+            "null_reasons": {
+              "no_positive_earnings_or_price": 6
+            }
+          },
+          "pb_median": {
+            "cells": 133,
+            "ok": 131,
+            "null": 2,
+            "ok_rate": 0.985,
+            "null_reasons": {
+              "no_positive_equity_or_price": 2
+            }
+          },
+          "pe_percentile": {
+            "cells": 133,
+            "ok": 126,
+            "null": 7,
+            "ok_rate": 0.9474,
+            "null_reasons": {
+              "insufficient_valuation_history": 7
+            }
+          },
+          "pb_percentile": {
+            "cells": 133,
+            "ok": 128,
+            "null": 5,
+            "ok_rate": 0.9624,
+            "null_reasons": {
+              "insufficient_valuation_history": 5
+            }
+          }
+        },
+        "by_year": {
+          "2018": {
+            "n_industries": 19,
+            "cells": 304,
+            "ok": 288,
+            "null": 16,
+            "ok_rate": 0.9474
+          },
+          "2019": {
+            "n_industries": 19,
+            "cells": 304,
+            "ok": 285,
+            "null": 19,
+            "ok_rate": 0.9375
+          },
+          "2020": {
+            "n_industries": 19,
+            "cells": 304,
+            "ok": 276,
+            "null": 28,
+            "ok_rate": 0.9079
+          },
+          "2021": {
+            "n_industries": 19,
+            "cells": 304,
+            "ok": 277,
+            "null": 27,
+            "ok_rate": 0.9112
+          },
+          "2022": {
+            "n_industries": 19,
+            "cells": 304,
+            "ok": 273,
+            "null": 31,
+            "ok_rate": 0.898
+          },
+          "2023": {
+            "n_industries": 19,
+            "cells": 304,
+            "ok": 279,
+            "null": 25,
+            "ok_rate": 0.9178
+          },
+          "2024": {
+            "n_industries": 19,
+            "cells": 304,
+            "ok": 280,
+            "null": 24,
+            "ok_rate": 0.9211
+          }
+        }
+      },
+      "A_coverage": {
+        "target_years": [
+          2018,
+          2019,
+          2020,
+          2021,
+          2022,
+          2023,
+          2024
+        ],
+        "n_year_industries": 133,
+        "n_cells": 2128,
+        "cells_ok": 1949,
+        "cells_null": 179,
+        "cells_ok_rate": 0.9159,
+        "by_metric": {
+          "roic_nopat_median": {
+            "cells": 133,
+            "ok": 122,
+            "null": 11,
+            "ok_rate": 0.9173,
+            "null_reasons": {
+              "no_effective_roic_nopat": 11
+            }
+          },
+          "roic_nopat_median_5y": {
+            "cells": 133,
+            "ok": 113,
+            "null": 20,
+            "ok_rate": 0.8496,
+            "null_reasons": {
+              "missing_periods:2014,2015,2016,2017,2018": 1,
+              "missing_periods:2015,2016,2017": 1,
+              "missing_periods:2015,2016,2017,2018,2019": 1,
+              "missing_periods:2016,2017,2018,2019,2020": 1,
+              "missing_periods:2017,2018,2019,2020,2021": 1,
+              "missing_periods:2018,2019,2020,2021,2022": 1,
+              "missing_periods:2019,2020,2021,2022,2023": 1,
+              "missing_periods:2020": 5,
+              "missing_periods:2020,2021": 4,
+              "missing_periods:2020,2021,2022,2023,2024": 1,
+              "missing_periods:2022": 3
+            }
+          },
+          "roic_operating_median_5y": {
+            "cells": 133,
+            "ok": 121,
+            "null": 12,
+            "ok_rate": 0.9098,
+            "null_reasons": {
+              "missing_periods:2014,2015,2016,2017,2018": 1,
+              "missing_periods:2015,2016,2017": 1,
+              "missing_periods:2015,2016,2017,2018,2019": 1,
+              "missing_periods:2016,2017,2018,2019,2020": 1,
+              "missing_periods:2017,2018,2019,2020,2021": 1,
+              "missing_periods:2018,2019,2020,2021,2022": 1,
+              "missing_periods:2019,2020,2021,2022": 1,
+              "missing_periods:2020": 4,
+              "missing_periods:2020,2021,2022,2024": 1
+            }
+          },
+          "roic_hurdle_share": {
+            "cells": 133,
+            "ok": 122,
+            "null": 11,
+            "ok_rate": 0.9173,
+            "null_reasons": {
+              "no_effective_roic": 11
+            }
+          },
+          "profit_growth_volatility": {
+            "cells": 133,
+            "ok": 90,
+            "null": 43,
+            "ok_rate": 0.6767,
+            "null_reasons": {
+              "missing_profit_years": 3,
+              "nonpositive_profit_base": 40
+            }
+          },
+          "profit_loss_year_count": {
+            "cells": 133,
+            "ok": 133,
+            "null": 0,
+            "ok_rate": 1.0,
+            "null_reasons": {}
+          },
+          "cr3": {
+            "cells": 133,
+            "ok": 125,
+            "null": 8,
+            "ok_rate": 0.9398,
+            "null_reasons": {
+              "fewer_than_3_revenue_observations": 8
+            }
+          },
+          "cr5": {
+            "cells": 133,
+            "ok": 122,
+            "null": 11,
+            "ok_rate": 0.9173,
+            "null_reasons": {
+              "fewer_than_5_revenue_observations": 11
+            }
+          },
+          "hhi": {
+            "cells": 133,
+            "ok": 131,
+            "null": 2,
+            "ok_rate": 0.985,
+            "null_reasons": {
+              "no_positive_revenue": 2
+            }
+          },
+          "leader_top3_stability": {
+            "cells": 133,
+            "ok": 124,
+            "null": 9,
+            "ok_rate": 0.9323,
+            "null_reasons": {
+              "fewer_than_3_current_leader_revenue": 8,
+              "insufficient_leader_history": 1
+            }
+          },
+          "capex_to_ocf": {
+            "cells": 133,
+            "ok": 126,
+            "null": 7,
+            "ok_rate": 0.9474,
+            "null_reasons": {
+              "INVALID_DENOMINATOR": 5,
+              "missing_ocf_or_capex": 2
+            }
+          },
+          "fcf_to_net_profit": {
+            "cells": 133,
+            "ok": 108,
+            "null": 25,
+            "ok_rate": 0.812,
+            "null_reasons": {
+              "INVALID_DENOMINATOR": 23,
+              "missing_fcf_or_net_profit": 2
+            }
+          },
+          "pe_median": {
+            "cells": 133,
+            "ok": 127,
+            "null": 6,
+            "ok_rate": 0.9549,
+            "null_reasons": {
+              "no_positive_earnings_or_price": 6
+            }
+          },
+          "pb_median": {
+            "cells": 133,
+            "ok": 131,
+            "null": 2,
+            "ok_rate": 0.985,
+            "null_reasons": {
+              "no_positive_equity_or_price": 2
+            }
+          },
+          "pe_percentile": {
+            "cells": 133,
+            "ok": 126,
+            "null": 7,
+            "ok_rate": 0.9474,
+            "null_reasons": {
+              "insufficient_valuation_history": 7
+            }
+          },
+          "pb_percentile": {
+            "cells": 133,
+            "ok": 128,
+            "null": 5,
+            "ok_rate": 0.9624,
+            "null_reasons": {
+              "insufficient_valuation_history": 5
+            }
+          }
+        },
+        "by_year": {
+          "2018": {
+            "n_industries": 19,
+            "cells": 304,
+            "ok": 282,
+            "null": 22,
+            "ok_rate": 0.9276
+          },
+          "2019": {
+            "n_industries": 19,
+            "cells": 304,
+            "ok": 282,
+            "null": 22,
+            "ok_rate": 0.9276
+          },
+          "2020": {
+            "n_industries": 19,
+            "cells": 304,
+            "ok": 276,
+            "null": 28,
+            "ok_rate": 0.9079
+          },
+          "2021": {
+            "n_industries": 19,
+            "cells": 304,
+            "ok": 277,
+            "null": 27,
+            "ok_rate": 0.9112
+          },
+          "2022": {
+            "n_industries": 19,
+            "cells": 304,
+            "ok": 273,
+            "null": 31,
+            "ok_rate": 0.898
+          },
+          "2023": {
+            "n_industries": 19,
+            "cells": 304,
+            "ok": 279,
+            "null": 25,
+            "ok_rate": 0.9178
+          },
+          "2024": {
+            "n_industries": 19,
+            "cells": 304,
+            "ok": 280,
+            "null": 24,
+            "ok_rate": 0.9211
+          }
+        }
+      }
+    },
+    "per_year": {
+      "2018": {
+        "label_selection": {
+          "n_codes_with_both": 3626,
+          "n_level1_code_changed": 161,
+          "changed_examples": [
+            {
+              "stock_code": "300313",
+              "L_code": "L",
+              "L_name": "租赁和商务服务业",
+              "L_report_date": "2023-03-31",
+              "A_code": "A",
+              "A_name": "农、林、牧、渔业"
+            },
+            {
+              "stock_code": "300344",
+              "L_code": "C",
+              "L_name": "制造业",
+              "L_report_date": "2023-03-31",
+              "A_code": "I",
+              "A_name": "信息传输、软件和信息技术服务业"
+            },
+            {
+              "stock_code": "300125",
+              "L_code": "M",
+              "L_name": "科学研究和技术服务业",
+              "L_report_date": "2023-03-31",
+              "A_code": "C",
+              "A_name": "制造业"
+            },
+            {
+              "stock_code": "300192",
+              "L_code": "C",
+              "L_name": "制造业",
+              "L_report_date": "2023-03-31",
+              "A_code": "P",
+              "A_name": "教育"
+            },
+            {
+              "stock_code": "300416",
+              "L_code": "C",
+              "L_name": "制造业",
+              "L_report_date": "2023-03-31",
+              "A_code": "M",
+              "A_name": "科学研究和技术服务业"
+            },
+            {
+              "stock_code": "002803",
+              "L_code": "C",
+              "L_name": "制造业",
+              "L_report_date": "2023-03-31",
+              "A_code": "I",
+              "A_name": "信息传输、软件和信息技术服务业"
+            },
+            {
+              "stock_code": "300475",
+              "L_code": "C",
+              "L_name": "制造业",
+              "L_report_date": "2023-03-31",
+              "A_code": "F",
+              "A_name": "批发和零售业"
+            },
+            {
+              "stock_code": "300592",
+              "L_code": "R",
+              "L_name": "文化、体育和娱乐业",
+              "L_report_date": "2023-03-31",
+              "A_code": "F",
+              "A_name": "批发和零售业"
+            },
+            {
+              "stock_code": "000666",
+              "L_code": "C",
+              "L_name": "制造业",
+              "L_report_date": "2023-03-31",
+              "A_code": "J",
+              "A_name": "金融业"
+            },
+            {
+              "stock_code": "000158",
+              "L_code": "C",
+              "L_name": "制造业",
+              "L_report_date": "2023-03-31",
+              "A_code": "I",
+              "A_name": "信息传输、软件和信息技术服务业"
+            },
+            {
+              "stock_code": "000909",
+              "L_code": "S",
+              "L_name": "综合",
+              "L_report_date": "2023-03-31",
+              "A_code": "K",
+              "A_name": "房地产业"
+            },
+            {
+              "stock_code": "600455",
+              "L_code": "S",
+              "L_name": "综合",
+              "L_report_date": "2023-03-31",
+              "A_code": "P",
+              "A_name": "教育"
+            },
+            {
+              "stock_code": "600696",
+              "L_code": "K",
+              "L_name": "房地产业",
+              "L_report_date": "2023-03-31",
+              "A_code": "C",
+              "A_name": "制造业"
+            },
+            {
+              "stock_code": "600769",
+              "L_code": "E",
+              "L_name": "建筑业",
+              "L_report_date": "2023-03-31",
+              "A_code": "D",
+              "A_name": "电力、热力、燃气及水生产和供应业"
+            },
+            {
+              "stock_code": "600783",
+              "L_code": "S",
+              "L_name": "综合",
+              "L_report_date": "2023-03-31",
+              "A_code": "J",
+              "A_name": "金融业"
+            }
+          ],
+          "n_asof_selected_by_available_date": 3
+        },
+        "cells": {
+          "total": 304,
+          "changed": 215,
+          "changed_null_vs_value": 6,
+          "changed_value": 209,
+          "examples": [
+            {
+              "industry_code": "A",
+              "metric": "profit_growth_volatility",
+              "L": 3.3368251347741777,
+              "A": 3.179337965955267,
+              "kind": "value"
+            },
+            {
+              "industry_code": "A",
+              "metric": "cr3",
+              "L": 0.5407699909499766,
+              "A": 0.42254659209488943,
+              "kind": "value"
+            },
+            {
+              "industry_code": "A",
+              "metric": "cr5",
+              "L": 0.6526193600803799,
+              "A": 0.5995384858784996,
+              "kind": "value"
+            },
+            {
+              "industry_code": "A",
+              "metric": "hhi",
+              "L": 1684.262963099413,
+              "A": 998.8387260628398,
+              "kind": "value"
+            },
+            {
+              "industry_code": "A",
+              "metric": "leader_top3_stability",
+              "L": 0.6666666666666666,
+              "A": 0.3333333333333333,
+              "kind": "value"
+            },
+            {
+              "industry_code": "A",
+              "metric": "capex_to_ocf",
+              "L": 1.526220705106914,
+              "A": 0.9186058663373573,
+              "kind": "value"
+            },
+            {
+              "industry_code": "A",
+              "metric": "fcf_to_net_profit",
+              "L": -1.0898827419059802,
+              "A": 0.10547930683912454,
+              "kind": "value"
+            },
+            {
+              "industry_code": "A",
+              "metric": "pe_median",
+              "L": 75.70045348429784,
+              "A": 72.14870310601655,
+              "kind": "value"
+            },
+            {
+              "industry_code": "A",
+              "metric": "pb_median",
+              "L": 3.5362376615354476,
+              "A": 3.122473708803494,
+              "kind": "value"
+            },
+            {
+              "industry_code": "A",
+              "metric": "pb_percentile",
+              "L": 20.0,
+              "A": 40.0,
+              "kind": "value"
+            },
+            {
+              "industry_code": "B",
+              "metric": "roic_nopat_median",
+              "L": 0.043384918450613756,
+              "A": 0.04237860591423985,
+              "kind": "value"
+            },
+            {
+              "industry_code": "B",
+              "metric": "roic_operating_median_5y",
+              "L": 0.01978663996480856,
+              "A": 0.025898394611116055,
+              "kind": "value"
+            },
+            {
+              "industry_code": "B",
+              "metric": "roic_hurdle_share",
+              "L": 0.1111111111111111,
+              "A": 0.10344827586206896,
+              "kind": "value"
+            },
+            {
+              "industry_code": "B",
+              "metric": "profit_growth_volatility",
+              "L": 0.9706214660487904,
+              "A": 0.9499516770963682,
+              "kind": "value"
+            },
+            {
+              "industry_code": "B",
+              "metric": "cr3",
+              "L": 0.8736462909483869,
+              "A": 0.87017710091206,
+              "kind": "value"
+            },
+            {
+              "industry_code": "B",
+              "metric": "cr5",
+              "L": 0.9069712975354479,
+              "A": 0.90336977616319,
+              "kind": "value"
+            },
+            {
+              "industry_code": "B",
+              "metric": "hhi",
+              "L": 3523.1296640694127,
+              "A": 3495.3311327218967,
+              "kind": "value"
+            },
+            {
+              "industry_code": "B",
+              "metric": "capex_to_ocf",
+              "L": 0.6174560224982695,
+              "A": 0.617879321686484,
+              "kind": "value"
+            },
+            {
+              "industry_code": "B",
+              "metric": "fcf_to_net_profit",
+              "L": 1.4593150348109751,
+              "A": 1.464993524504756,
+              "kind": "value"
+            },
+            {
+              "industry_code": "B",
+              "metric": "pe_median",
+              "L": 23.676795952429384,
+              "A": 18.645476743285492,
+              "kind": "value"
+            }
+          ]
+        },
+        "L": {
+          "n_universe_listed_asof": 3626,
+          "n_industry_unknown": 0,
+          "n_industries": 19,
+          "n_stocks_mapped": 3626,
+          "ok_cells": 288,
+          "label_report_date_top": {
+            "2023-03-31": 3522,
+            "2022-03-31": 38,
+            "2020-03-31": 12,
+            "2021-03-31": 12,
+            "2020-09-30": 9
+          }
+        },
+        "A": {
+          "n_universe_listed_asof": 3626,
+          "n_industry_unknown": 0,
+          "n_industries": 19,
+          "n_stocks_mapped": 3626,
+          "ok_cells": 282,
+          "label_report_date_top": {
+            "2019-03-31": 3622,
+            "2018-12-31": 2,
+            "2018-06-30": 1,
+            "2018-09-30": 1
+          },
+          "label_available_at_max": "2019-04-30T00:00:00"
+        },
+        "n_industries_changed_set": 0
+      },
+      "2019": {
+        "label_selection": {
+          "n_codes_with_both": 3848,
+          "n_level1_code_changed": 120,
+          "changed_examples": [
+            {
+              "stock_code": "600993",
+              "L_code": "F",
+              "L_name": "批发和零售业",
+              "L_report_date": "2023-03-31",
+              "A_code": "C",
+              "A_name": "制造业"
+            },
+            {
+              "stock_code": "603318",
+              "L_code": "C",
+              "L_name": "制造业",
+              "L_report_date": "2023-03-31",
+              "A_code": "D",
+              "A_name": "电力、热力、燃气及水生产和供应业"
+            },
+            {
+              "stock_code": "300459",
+              "L_code": "C",
+              "L_name": "制造业",
+              "L_report_date": "2023-03-31",
+              "A_code": "I",
+              "A_name": "信息传输、软件和信息技术服务业"
+            },
+            {
+              "stock_code": "300650",
+              "L_code": "C",
+              "L_name": "制造业",
+              "L_report_date": "2023-03-31",
+              "A_code": "F",
+              "A_name": "批发和零售业"
+            },
+            {
+              "stock_code": "300803",
+              "L_code": "I",
+              "L_name": "信息传输、软件和信息技术服务业",
+              "L_report_date": "2023-03-31",
+              "A_code": "J",
+              "A_name": "金融业"
+            },
+            {
+              "stock_code": "300640",
+              "L_code": "R",
+              "L_name": "文化、体育和娱乐业",
+              "L_report_date": "2023-03-31",
+              "A_code": "C",
+              "A_name": "制造业"
+            },
+            {
+              "stock_code": "000004",
+              "L_code": "C",
+              "L_name": "制造业",
+              "L_report_date": "2023-03-31",
+              "A_code": "I",
+              "A_name": "信息传输、软件和信息技术服务业"
+            },
+            {
+              "stock_code": "000803",
+              "L_code": "C",
+              "L_name": "制造业",
+              "L_report_date": "2023-03-31",
+              "A_code": "N",
+              "A_name": "水利、环境和公共设施管理业"
+            },
+            {
+              "stock_code": "600696",
+              "L_code": "K",
+              "L_name": "房地产业",
+              "L_report_date": "2023-03-31",
+              "A_code": "C",
+              "A_name": "制造业"
+            },
+            {
+              "stock_code": "601965",
+              "L_code": "C",
+              "L_name": "制造业",
+              "L_report_date": "2023-03-31",
+              "A_code": "M",
+              "A_name": "科学研究和技术服务业"
+            },
+            {
+              "stock_code": "002469",
+              "L_code": "M",
+              "L_name": "科学研究和技术服务业",
+              "L_report_date": "2023-03-31",
+              "A_code": "C",
+              "A_name": "制造业"
+            },
+            {
+              "stock_code": "002738",
+              "L_code": "M",
+              "L_name": "科学研究和技术服务业",
+              "L_report_date": "2023-03-31",
+              "A_code": "C",
+              "A_name": "制造业"
+            },
+            {
+              "stock_code": "300008",
+              "L_code": "M",
+              "L_name": "科学研究和技术服务业",
+              "L_report_date": "2023-03-31",
+              "A_code": "E",
+              "A_name": "建筑业"
+            },
+            {
+              "stock_code": "600517",
+              "L_code": "C",
+              "L_name": "制造业",
+              "L_report_date": "2023-03-31",
+              "A_code": "J",
+              "A_name": "金融业"
+            },
+            {
+              "stock_code": "002564",
+              "L_code": "M",
+              "L_name": "科学研究和技术服务业",
+              "L_report_date": "2023-03-31",
+              "A_code": "E",
+              "A_name": "建筑业"
+            }
+          ],
+          "n_asof_selected_by_available_date": 2
+        },
+        "cells": {
+          "total": 304,
+          "changed": 192,
+          "changed_null_vs_value": 5,
+          "changed_value": 187,
+          "examples": [
+            {
+              "industry_code": "A",
+              "metric": "profit_growth_volatility",
+              "L": 2.1903163933265337,
+              "A": 2.626042314324358,
+              "kind": "value"
+            },
+            {
+              "industry_code": "A",
+              "metric": "cr3",
+              "L": 0.6243591270358905,
+              "A": 0.6178352763987646,
+              "kind": "value"
+            },
+            {
+              "industry_code": "A",
+              "metric": "cr5",
+              "L": 0.7311004488519662,
+              "A": 0.723461271457877,
+              "kind": "value"
+            },
+            {
+              "industry_code": "A",
+              "metric": "hhi",
+              "L": 1724.3188496330938,
+              "A": 1692.7846750304416,
+              "kind": "value"
+            },
+            {
+              "industry_code": "A",
+              "metric": "capex_to_ocf",
+              "L": 1.088596208335109,
+              "A": 1.0693433161374803,
+              "kind": "value"
+            },
+            {
+              "industry_code": "A",
+              "metric": "fcf_to_net_profit",
+              "L": -0.14006069593999085,
+              "A": -0.10366793130818244,
+              "kind": "value"
+            },
+            {
+              "industry_code": "A",
+              "metric": "pe_median",
+              "L": 120.59523934057208,
+              "A": 86.13945675601052,
+              "kind": "value"
+            },
+            {
+              "industry_code": "A",
+              "metric": "pb_median",
+              "L": 3.8852379243936204,
+              "A": 3.005517503779964,
+              "kind": "value"
+            },
+            {
+              "industry_code": "A",
+              "metric": "pe_percentile",
+              "L": 60.0,
+              "A": 40.0,
+              "kind": "value"
+            },
+            {
+              "industry_code": "B",
+              "metric": "profit_growth_volatility",
+              "L": 0.9107654297777019,
+              "A": 0.8920709170812327,
+              "kind": "value"
+            },
+            {
+              "industry_code": "B",
+              "metric": "cr3",
+              "L": 0.7850045724739695,
+              "A": 0.7933691953785521,
+              "kind": "value"
+            },
+            {
+              "industry_code": "B",
+              "metric": "cr5",
+              "L": 0.8386900490962086,
+              "A": 0.8476267180539532,
+              "kind": "value"
+            },
+            {
+              "industry_code": "B",
+              "metric": "hhi",
+              "L": 4744.170511502858,
+              "A": 4844.948889801748,
+              "kind": "value"
+            },
+            {
+              "industry_code": "B",
+              "metric": "capex_to_ocf",
+              "L": 0.7704114051991686,
+              "A": 0.7624619061853147,
+              "kind": "value"
+            },
+            {
+              "industry_code": "B",
+              "metric": "fcf_to_net_profit",
+              "L": 0.9025741849532835,
+              "A": 0.9512950747757457,
+              "kind": "value"
+            },
+            {
+              "industry_code": "B",
+              "metric": "pe_median",
+              "L": 21.686498237649488,
+              "A": 19.208197785325687,
+              "kind": "value"
+            },
+            {
+              "industry_code": "B",
+              "metric": "pb_median",
+              "L": 1.2025700729735098,
+              "A": 1.0731466360875432,
+              "kind": "value"
+            },
+            {
+              "industry_code": "B",
+              "metric": "pe_percentile",
+              "L": 20.0,
+              "A": 0.0,
+              "kind": "value"
+            },
+            {
+              "industry_code": "C",
+              "metric": "roic_nopat_median_5y",
+              "L": 0.051495608242910454,
+              "A": 0.051959054038956703,
+              "kind": "value"
+            },
+            {
+              "industry_code": "C",
+              "metric": "roic_operating_median_5y",
+              "L": 0.055282517311064476,
+              "A": 0.056646373988226244,
+              "kind": "value"
+            }
+          ]
+        },
+        "L": {
+          "n_universe_listed_asof": 3848,
+          "n_industry_unknown": 0,
+          "n_industries": 19,
+          "n_stocks_mapped": 3848,
+          "ok_cells": 285,
+          "label_report_date_top": {
+            "2023-03-31": 3757,
+            "2022-03-31": 38,
+            "2020-03-31": 12,
+            "2021-03-31": 12,
+            "2020-09-30": 9
+          }
+        },
+        "A": {
+          "n_universe_listed_asof": 3848,
+          "n_industry_unknown": 0,
+          "n_industries": 19,
+          "n_stocks_mapped": 3848,
+          "ok_cells": 282,
+          "label_report_date_top": {
+            "2020-03-31": 3845,
+            "2019-09-30": 2,
+            "2019-12-31": 1
+          },
+          "label_available_at_max": "2020-04-30T00:00:00"
+        },
+        "n_industries_changed_set": 0
+      },
+      "2020": {
+        "label_selection": {
+          "n_codes_with_both": 4307,
+          "n_level1_code_changed": 57,
+          "changed_examples": [
+            {
+              "stock_code": "601028",
+              "L_code": "C",
+              "L_name": "制造业",
+              "L_report_date": "2023-03-31",
+              "A_code": "F",
+              "A_name": "批发和零售业"
+            },
+            {
+              "stock_code": "300336",
+              "L_code": "R",
+              "L_name": "文化、体育和娱乐业",
+              "L_report_date": "2023-03-31",
+              "A_code": "L",
+              "A_name": "租赁和商务服务业"
+            },
+            {
+              "stock_code": "603032",
+              "L_code": "G",
+              "L_name": "交通运输、仓储和邮政业",
+              "L_report_date": "2023-03-31",
+              "A_code": "C",
+              "A_name": "制造业"
+            },
+            {
+              "stock_code": "002245",
+              "L_code": "G",
+              "L_name": "交通运输、仓储和邮政业",
+              "L_report_date": "2023-03-31",
+              "A_code": "C",
+              "A_name": "制造业"
+            },
+            {
+              "stock_code": "000409",
+              "L_code": "S",
+              "L_name": "综合",
+              "L_report_date": "2023-03-31",
+              "A_code": "I",
+              "A_name": "信息传输、软件和信息技术服务业"
+            },
+            {
+              "stock_code": "000803",
+              "L_code": "C",
+              "L_name": "制造业",
+              "L_report_date": "2023-03-31",
+              "A_code": "N",
+              "A_name": "水利、环境和公共设施管理业"
+            },
+            {
+              "stock_code": "000509",
+              "L_code": "C",
+              "L_name": "制造业",
+              "L_report_date": "2023-03-31",
+              "A_code": "Q",
+              "A_name": "卫生和社会工作"
+            },
+            {
+              "stock_code": "600532",
+              "L_code": "B",
+              "L_name": "采矿业",
+              "L_report_date": "2023-03-31",
+              "A_code": "F",
+              "A_name": "批发和零售业"
+            },
+            {
+              "stock_code": "600626",
+              "L_code": "F",
+              "L_name": "批发和零售业",
+              "L_report_date": "2023-03-31",
+              "A_code": "C",
+              "A_name": "制造业"
+            },
+            {
+              "stock_code": "002157",
+              "L_code": "C",
+              "L_name": "制造业",
+              "L_report_date": "2023-03-31",
+              "A_code": "A",
+              "A_name": "农、林、牧、渔业"
+            },
+            {
+              "stock_code": "002219",
+              "L_code": "C",
+              "L_name": "制造业",
+              "L_report_date": "2023-03-31",
+              "A_code": "Q",
+              "A_name": "卫生和社会工作"
+            },
+            {
+              "stock_code": "600769",
+              "L_code": "E",
+              "L_name": "建筑业",
+              "L_report_date": "2023-03-31",
+              "A_code": "D",
+              "A_name": "电力、热力、燃气及水生产和供应业"
+            },
+            {
+              "stock_code": "600766",
+              "L_code": "B",
+              "L_name": "采矿业",
+              "L_report_date": "2023-03-31",
+              "A_code": "S",
+              "A_name": "综合"
+            },
+            {
+              "stock_code": "002306",
+              "L_code": "H",
+              "L_name": "住宿和餐饮业",
+              "L_report_date": "2023-03-31",
+              "A_code": "I",
+              "A_name": "信息传输、软件和信息技术服务业"
+            },
+            {
+              "stock_code": "000785",
+              "L_code": "F",
+              "L_name": "批发和零售业",
+              "L_report_date": "2023-03-31",
+              "A_code": "L",
+              "A_name": "租赁和商务服务业"
+            }
+          ],
+          "n_asof_selected_by_available_date": 1
+        },
+        "cells": {
+          "total": 304,
+          "changed": 175,
+          "changed_null_vs_value": 4,
+          "changed_value": 171,
+          "examples": [
+            {
+              "industry_code": "A",
+              "metric": "profit_growth_volatility",
+              "L": 2.212127839286566,
+              "A": 2.407080274847079,
+              "kind": "value"
+            },
+            {
+              "industry_code": "A",
+              "metric": "cr3",
+              "L": 0.43288877549818494,
+              "A": 0.45018572379582716,
+              "kind": "value"
+            },
+            {
+              "industry_code": "A",
+              "metric": "cr5",
+              "L": 0.5337662696247794,
+              "A": 0.5586487037699295,
+              "kind": "value"
+            },
+            {
+              "industry_code": "A",
+              "metric": "hhi",
+              "L": 988.6662503334909,
+              "A": 1023.6333745648569,
+              "kind": "value"
+            },
+            {
+              "industry_code": "A",
+              "metric": "capex_to_ocf",
+              "L": 1.5412327359586473,
+              "A": 1.3516651916532612,
+              "kind": "value"
+            },
+            {
+              "industry_code": "A",
+              "metric": "fcf_to_net_profit",
+              "L": -3.8481759406856653,
+              "A": -1.3107840580620809,
+              "kind": "value"
+            },
+            {
+              "industry_code": "A",
+              "metric": "pe_median",
+              "L": 93.85332904842146,
+              "A": 72.65312697265304,
+              "kind": "value"
+            },
+            {
+              "industry_code": "A",
+              "metric": "pb_median",
+              "L": 4.685111242619367,
+              "A": 3.730745675619104,
+              "kind": "value"
+            },
+            {
+              "industry_code": "B",
+              "metric": "roic_nopat_median_5y",
+              "L": 0.043384918450613756,
+              "A": 0.0428817621824268,
+              "kind": "value"
+            },
+            {
+              "industry_code": "B",
+              "metric": "roic_operating_median_5y",
+              "L": 0.04999288494756182,
+              "A": 0.04922956928504814,
+              "kind": "value"
+            },
+            {
+              "industry_code": "B",
+              "metric": "profit_growth_volatility",
+              "L": 0.8991143400907602,
+              "A": 0.896794655102844,
+              "kind": "value"
+            },
+            {
+              "industry_code": "B",
+              "metric": "cr3",
+              "L": 0.803556119576133,
+              "A": 0.8064183892704587,
+              "kind": "value"
+            },
+            {
+              "industry_code": "B",
+              "metric": "cr5",
+              "L": 0.8623149287337761,
+              "A": 0.8653864975108034,
+              "kind": "value"
+            },
+            {
+              "industry_code": "B",
+              "metric": "hhi",
+              "L": 2939.9949176922137,
+              "A": 2960.8307254922865,
+              "kind": "value"
+            },
+            {
+              "industry_code": "B",
+              "metric": "capex_to_ocf",
+              "L": 0.6996710743907241,
+              "A": 0.7023877994518333,
+              "kind": "value"
+            },
+            {
+              "industry_code": "B",
+              "metric": "fcf_to_net_profit",
+              "L": 1.6418688619373403,
+              "A": 1.6213859598026068,
+              "kind": "value"
+            },
+            {
+              "industry_code": "B",
+              "metric": "pe_median",
+              "L": 37.7646289770483,
+              "A": 27.94070686476976,
+              "kind": "value"
+            },
+            {
+              "industry_code": "B",
+              "metric": "pb_median",
+              "L": 1.9886851541005401,
+              "A": 1.670567176103108,
+              "kind": "value"
+            },
+            {
+              "industry_code": "C",
+              "metric": "roic_nopat_median",
+              "L": 0.06707154965503864,
+              "A": 0.06695463831934667,
+              "kind": "value"
+            },
+            {
+              "industry_code": "C",
+              "metric": "roic_nopat_median_5y",
+              "L": 0.060171500428581964,
+              "A": 0.060533030190340904,
+              "kind": "value"
+            }
+          ]
+        },
+        "L": {
+          "n_universe_listed_asof": 4349,
+          "n_industry_unknown": 42,
+          "n_industries": 19,
+          "n_stocks_mapped": 4307,
+          "ok_cells": 276,
+          "label_report_date_top": {
+            "2023-03-31": 4240,
+            "2022-03-31": 38,
+            "2021-03-31": 11,
+            "2022-09-30": 9,
+            "2021-09-30": 7
+          }
+        },
+        "A": {
+          "n_universe_listed_asof": 4349,
+          "n_industry_unknown": 42,
+          "n_industries": 19,
+          "n_stocks_mapped": 4307,
+          "ok_cells": 276,
+          "label_report_date_top": {
+            "2021-03-31": 4305,
+            "2020-12-31": 2
+          },
+          "label_available_at_max": "2021-04-30T00:00:00"
+        },
+        "n_industries_changed_set": 0
+      },
+      "2021": {
+        "label_selection": {
+          "n_codes_with_both": 4730,
+          "n_level1_code_changed": 0,
+          "changed_examples": [],
+          "n_asof_selected_by_available_date": 2
+        },
+        "cells": {
+          "total": 304,
+          "changed": 124,
+          "changed_null_vs_value": 0,
+          "changed_value": 124,
+          "examples": [
+            {
+              "industry_code": "A",
+              "metric": "profit_growth_volatility",
+              "L": 12.231472576023716,
+              "A": 12.027973673667113,
+              "kind": "value"
+            },
+            {
+              "industry_code": "A",
+              "metric": "cr3",
+              "L": 0.6348766319821103,
+              "A": 0.6350814408037384,
+              "kind": "value"
+            },
+            {
+              "industry_code": "A",
+              "metric": "cr5",
+              "L": 0.7495654060932961,
+              "A": 0.7497058824872103,
+              "kind": "value"
+            },
+            {
+              "industry_code": "A",
+              "metric": "hhi",
+              "L": 1860.6198551414634,
+              "A": 1859.2998261476268,
+              "kind": "value"
+            },
+            {
+              "industry_code": "A",
+              "metric": "pe_median",
+              "L": 94.14944609730878,
+              "A": 87.84115427215922,
+              "kind": "value"
+            },
+            {
+              "industry_code": "A",
+              "metric": "pb_median",
+              "L": 3.821498516963832,
+              "A": 3.4780739556895015,
+              "kind": "value"
+            },
+            {
+              "industry_code": "A",
+              "metric": "pe_percentile",
+              "L": 40.0,
+              "A": 60.0,
+              "kind": "value"
+            },
+            {
+              "industry_code": "A",
+              "metric": "pb_percentile",
+              "L": 40.0,
+              "A": 60.0,
+              "kind": "value"
+            },
+            {
+              "industry_code": "B",
+              "metric": "profit_growth_volatility",
+              "L": 0.6340525312876227,
+              "A": 0.6235338526872265,
+              "kind": "value"
+            },
+            {
+              "industry_code": "B",
+              "metric": "cr3",
+              "L": 0.8651719870652039,
+              "A": 0.8693253805006506,
+              "kind": "value"
+            },
+            {
+              "industry_code": "B",
+              "metric": "cr5",
+              "L": 0.9115339959082864,
+              "A": 0.9159099574181296,
+              "kind": "value"
+            },
+            {
+              "industry_code": "B",
+              "metric": "hhi",
+              "L": 3360.064945486447,
+              "A": 3392.1729540982546,
+              "kind": "value"
+            },
+            {
+              "industry_code": "B",
+              "metric": "capex_to_ocf",
+              "L": 0.6237227934771413,
+              "A": 0.625282432337497,
+              "kind": "value"
+            },
+            {
+              "industry_code": "B",
+              "metric": "fcf_to_net_profit",
+              "L": 1.079748501364248,
+              "A": 1.0789604374153245,
+              "kind": "value"
+            },
+            {
+              "industry_code": "B",
+              "metric": "pe_median",
+              "L": 28.60243682148158,
+              "A": 25.96897780476544,
+              "kind": "value"
+            },
+            {
+              "industry_code": "B",
+              "metric": "pb_median",
+              "L": 2.062783815910462,
+              "A": 2.043887460660416,
+              "kind": "value"
+            },
+            {
+              "industry_code": "B",
+              "metric": "pe_percentile",
+              "L": 60.0,
+              "A": 40.0,
+              "kind": "value"
+            },
+            {
+              "industry_code": "B",
+              "metric": "pb_percentile",
+              "L": 60.0,
+              "A": 80.0,
+              "kind": "value"
+            },
+            {
+              "industry_code": "C",
+              "metric": "profit_growth_volatility",
+              "L": 0.24679560662583627,
+              "A": 0.24273277568134924,
+              "kind": "value"
+            },
+            {
+              "industry_code": "C",
+              "metric": "cr3",
+              "L": 0.08954118143069167,
+              "A": 0.08998123709566977,
+              "kind": "value"
+            }
+          ]
+        },
+        "L": {
+          "n_universe_listed_asof": 4810,
+          "n_industry_unknown": 80,
+          "n_industries": 19,
+          "n_stocks_mapped": 4730,
+          "ok_cells": 277,
+          "label_report_date_top": {
+            "2023-03-31": 4680,
+            "2022-03-31": 38,
+            "2022-09-30": 9,
+            "2021-09-30": 3
+          }
+        },
+        "A": {
+          "n_universe_listed_asof": 4810,
+          "n_industry_unknown": 80,
+          "n_industries": 19,
+          "n_stocks_mapped": 4730,
+          "ok_cells": 277,
+          "label_report_date_top": {
+            "2022-03-31": 4727,
+            "2021-09-30": 3
+          },
+          "label_available_at_max": "2022-04-30T00:00:00"
+        },
+        "n_industries_changed_set": 0
+      },
+      "2022": {
+        "label_selection": {
+          "n_codes_with_both": 4989,
+          "n_level1_code_changed": 0,
+          "changed_examples": [],
+          "n_asof_selected_by_available_date": 2
+        },
+        "cells": {
+          "total": 304,
+          "changed": 94,
+          "changed_null_vs_value": 0,
+          "changed_value": 94,
+          "examples": [
+            {
+              "industry_code": "A",
+              "metric": "pe_median",
+              "L": 62.064357315222374,
+              "A": 62.070480197444574,
+              "kind": "value"
+            },
+            {
+              "industry_code": "A",
+              "metric": "pb_median",
+              "L": 3.455517973977492,
+              "A": 3.3833578293683932,
+              "kind": "value"
+            },
+            {
+              "industry_code": "A",
+              "metric": "pe_percentile",
+              "L": 0.0,
+              "A": 40.0,
+              "kind": "value"
+            },
+            {
+              "industry_code": "A",
+              "metric": "pb_percentile",
+              "L": 20.0,
+              "A": 40.0,
+              "kind": "value"
+            },
+            {
+              "industry_code": "B",
+              "metric": "pe_median",
+              "L": 29.1158257637554,
+              "A": 26.505968253568064,
+              "kind": "value"
+            },
+            {
+              "industry_code": "B",
+              "metric": "pb_median",
+              "L": 2.7075556535201004,
+              "A": 2.2509303834096963,
+              "kind": "value"
+            },
+            {
+              "industry_code": "B",
+              "metric": "pe_percentile",
+              "L": 60.0,
+              "A": 40.0,
+              "kind": "value"
+            },
+            {
+              "industry_code": "C",
+              "metric": "roic_nopat_median",
+              "L": 0.06618865026915421,
+              "A": 0.06619667556510153,
+              "kind": "value"
+            },
+            {
+              "industry_code": "C",
+              "metric": "roic_hurdle_share",
+              "L": 0.29784366576819404,
+              "A": 0.2982456140350877,
+              "kind": "value"
+            },
+            {
+              "industry_code": "C",
+              "metric": "profit_growth_volatility",
+              "L": 0.2365664987572252,
+              "A": 0.23681192245899274,
+              "kind": "value"
+            },
+            {
+              "industry_code": "C",
+              "metric": "cr3",
+              "L": 0.08050427392466472,
+              "A": 0.08049553999227699,
+              "kind": "value"
+            },
+            {
+              "industry_code": "C",
+              "metric": "cr5",
+              "L": 0.1147558733995988,
+              "A": 0.11474342350109647,
+              "kind": "value"
+            },
+            {
+              "industry_code": "C",
+              "metric": "hhi",
+              "L": 58.59874145358184,
+              "A": 58.58746868486435,
+              "kind": "value"
+            },
+            {
+              "industry_code": "C",
+              "metric": "capex_to_ocf",
+              "L": 0.8908262180941887,
+              "A": 0.890448817202211,
+              "kind": "value"
+            },
+            {
+              "industry_code": "C",
+              "metric": "fcf_to_net_profit",
+              "L": 0.1816241496344,
+              "A": 0.18145083846217308,
+              "kind": "value"
+            },
+            {
+              "industry_code": "C",
+              "metric": "pe_median",
+              "L": 37.63629261895252,
+              "A": 34.92983327092925,
+              "kind": "value"
+            },
+            {
+              "industry_code": "C",
+              "metric": "pb_median",
+              "L": 2.648111432553475,
+              "A": 2.4979683911396635,
+              "kind": "value"
+            },
+            {
+              "industry_code": "C",
+              "metric": "pe_percentile",
+              "L": 40.0,
+              "A": 60.0,
+              "kind": "value"
+            },
+            {
+              "industry_code": "C",
+              "metric": "pb_percentile",
+              "L": 20.0,
+              "A": 40.0,
+              "kind": "value"
+            },
+            {
+              "industry_code": "D",
+              "metric": "profit_growth_volatility",
+              "L": 27.70447705269903,
+              "A": 27.703306817126194,
+              "kind": "value"
+            }
+          ]
+        },
+        "L": {
+          "n_universe_listed_asof": 5173,
+          "n_industry_unknown": 184,
+          "n_industries": 19,
+          "n_stocks_mapped": 4989,
+          "ok_cells": 273,
+          "label_report_date_top": {
+            "2023-03-31": 4986,
+            "2022-09-30": 3
+          }
+        },
+        "A": {
+          "n_universe_listed_asof": 5173,
+          "n_industry_unknown": 184,
+          "n_industries": 19,
+          "n_stocks_mapped": 4989,
+          "ok_cells": 273,
+          "label_report_date_top": {
+            "2023-03-31": 4986,
+            "2022-09-30": 3
+          },
+          "label_available_at_max": "2023-04-30T00:00:00"
+        },
+        "n_industries_changed_set": 0
+      },
+      "2023": {
+        "label_selection": {
+          "n_codes_with_both": 5126,
+          "n_level1_code_changed": 0,
+          "changed_examples": [],
+          "n_asof_selected_by_available_date": 1
+        },
+        "cells": {
+          "total": 304,
+          "changed": 75,
+          "changed_null_vs_value": 0,
+          "changed_value": 75,
+          "examples": [
+            {
+              "industry_code": "A",
+              "metric": "pe_median",
+              "L": 55.053433355039985,
+              "A": 53.99369882314302,
+              "kind": "value"
+            },
+            {
+              "industry_code": "A",
+              "metric": "pb_median",
+              "L": 2.646077080894024,
+              "A": 2.659784591967491,
+              "kind": "value"
+            },
+            {
+              "industry_code": "B",
+              "metric": "profit_growth_volatility",
+              "L": 0.47885601578044323,
+              "A": 0.47885114587186456,
+              "kind": "value"
+            },
+            {
+              "industry_code": "B",
+              "metric": "capex_to_ocf",
+              "L": 0.6729889130307356,
+              "A": 0.6729374766422569,
+              "kind": "value"
+            },
+            {
+              "industry_code": "B",
+              "metric": "fcf_to_net_profit",
+              "L": 0.732603846955114,
+              "A": 0.7327397291862621,
+              "kind": "value"
+            },
+            {
+              "industry_code": "B",
+              "metric": "pb_median",
+              "L": 2.0850253643031396,
+              "A": 2.0858321530745805,
+              "kind": "value"
+            },
+            {
+              "industry_code": "B",
+              "metric": "pb_percentile",
+              "L": 60.0,
+              "A": 80.0,
+              "kind": "value"
+            },
+            {
+              "industry_code": "C",
+              "metric": "profit_growth_volatility",
+              "L": 0.19830231024562953,
+              "A": 0.19796692963816948,
+              "kind": "value"
+            },
+            {
+              "industry_code": "C",
+              "metric": "cr3",
+              "L": 0.07387993423676638,
+              "A": 0.07390334677351909,
+              "kind": "value"
+            },
+            {
+              "industry_code": "C",
+              "metric": "cr5",
+              "L": 0.10571105688864103,
+              "A": 0.10574455670195491,
+              "kind": "value"
+            },
+            {
+              "industry_code": "C",
+              "metric": "hhi",
+              "L": 50.71719318613922,
+              "A": 50.74878701203888,
+              "kind": "value"
+            },
+            {
+              "industry_code": "C",
+              "metric": "capex_to_ocf",
+              "L": 0.7598868096477255,
+              "A": 0.7598705803284567,
+              "kind": "value"
+            },
+            {
+              "industry_code": "C",
+              "metric": "fcf_to_net_profit",
+              "L": 0.48169468225416157,
+              "A": 0.4807148391722168,
+              "kind": "value"
+            },
+            {
+              "industry_code": "C",
+              "metric": "pe_median",
+              "L": 34.900224224893805,
+              "A": 33.5730448532735,
+              "kind": "value"
+            },
+            {
+              "industry_code": "C",
+              "metric": "pb_median",
+              "L": 2.204113171518804,
+              "A": 2.1528554625361958,
+              "kind": "value"
+            },
+            {
+              "industry_code": "C",
+              "metric": "pe_percentile",
+              "L": 0.0,
+              "A": 40.0,
+              "kind": "value"
+            },
+            {
+              "industry_code": "D",
+              "metric": "profit_growth_volatility",
+              "L": 27.579495132643736,
+              "A": 27.579495851880584,
+              "kind": "value"
+            },
+            {
+              "industry_code": "D",
+              "metric": "cr3",
+              "L": 0.3096136881422965,
+              "A": 0.309615216001354,
+              "kind": "value"
+            },
+            {
+              "industry_code": "D",
+              "metric": "cr5",
+              "L": 0.4376741753240859,
+              "A": 0.43767633512669996,
+              "kind": "value"
+            },
+            {
+              "industry_code": "D",
+              "metric": "hhi",
+              "L": 528.6446702698368,
+              "A": 528.6498760372717,
+              "kind": "value"
+            }
+          ]
+        },
+        "L": {
+          "n_universe_listed_asof": 5367,
+          "n_industry_unknown": 241,
+          "n_industries": 19,
+          "n_stocks_mapped": 5126,
+          "ok_cells": 279,
+          "label_report_date_top": {
+            "2023-03-31": 5047,
+            "2022-12-31": 79
+          }
+        },
+        "A": {
+          "n_universe_listed_asof": 5367,
+          "n_industry_unknown": 241,
+          "n_industries": 19,
+          "n_stocks_mapped": 5126,
+          "ok_cells": 279,
+          "label_report_date_top": {
+            "2023-03-31": 5047,
+            "2022-12-31": 79
+          },
+          "label_available_at_max": "2023-04-30T00:00:00"
+        },
+        "n_industries_changed_set": 0
+      },
+      "2024": {
+        "label_selection": {
+          "n_codes_with_both": 5173,
+          "n_level1_code_changed": 0,
+          "changed_examples": [],
+          "n_asof_selected_by_available_date": 2
+        },
+        "cells": {
+          "total": 304,
+          "changed": 29,
+          "changed_null_vs_value": 0,
+          "changed_value": 29,
+          "examples": [
+            {
+              "industry_code": "B",
+              "metric": "profit_growth_volatility",
+              "L": 0.47843168634714506,
+              "A": 0.47982516959993277,
+              "kind": "value"
+            },
+            {
+              "industry_code": "B",
+              "metric": "cr3",
+              "L": 0.7971314384175643,
+              "A": 0.7979582506402496,
+              "kind": "value"
+            },
+            {
+              "industry_code": "B",
+              "metric": "cr5",
+              "L": 0.862528896401338,
+              "A": 0.8634235411231416,
+              "kind": "value"
+            },
+            {
+              "industry_code": "B",
+              "metric": "hhi",
+              "L": 2834.629513674617,
+              "A": 2840.5021557801138,
+              "kind": "value"
+            },
+            {
+              "industry_code": "B",
+              "metric": "capex_to_ocf",
+              "L": 0.7500261818394943,
+              "A": 0.7519133342427402,
+              "kind": "value"
+            },
+            {
+              "industry_code": "B",
+              "metric": "fcf_to_net_profit",
+              "L": 0.5213155577103705,
+              "A": 0.5158286292397849,
+              "kind": "value"
+            },
+            {
+              "industry_code": "C",
+              "metric": "profit_growth_volatility",
+              "L": 0.2457893640739165,
+              "A": 0.2453868220027509,
+              "kind": "value"
+            },
+            {
+              "industry_code": "C",
+              "metric": "cr3",
+              "L": 0.07802993445500402,
+              "A": 0.07803385823142353,
+              "kind": "value"
+            },
+            {
+              "industry_code": "C",
+              "metric": "cr5",
+              "L": 0.10764915514555873,
+              "A": 0.10765456834011658,
+              "kind": "value"
+            },
+            {
+              "industry_code": "C",
+              "metric": "hhi",
+              "L": 52.6049183164776,
+              "A": 52.61019666327083,
+              "kind": "value"
+            },
+            {
+              "industry_code": "C",
+              "metric": "capex_to_ocf",
+              "L": 0.7247404624124176,
+              "A": 0.724641334144306,
+              "kind": "value"
+            },
+            {
+              "industry_code": "C",
+              "metric": "fcf_to_net_profit",
+              "L": 0.6145986366057893,
+              "A": 0.6148191152493067,
+              "kind": "value"
+            },
+            {
+              "industry_code": "C",
+              "metric": "pb_median",
+              "L": 2.4069952886437536,
+              "A": 2.407792996854374,
+              "kind": "value"
+            },
+            {
+              "industry_code": "D",
+              "metric": "cr3",
+              "L": 0.2823607297680405,
+              "A": 0.2822684838953401,
+              "kind": "value"
+            },
+            {
+              "industry_code": "D",
+              "metric": "cr5",
+              "L": 0.40145463209113613,
+              "A": 0.4013234788216383,
+              "kind": "value"
+            },
+            {
+              "industry_code": "D",
+              "metric": "hhi",
+              "L": 461.36485394009844,
+              "A": 461.07997601101397,
+              "kind": "value"
+            },
+            {
+              "industry_code": "E",
+              "metric": "pb_percentile",
+              "L": 80.0,
+              "A": 100.0,
+              "kind": "value"
+            },
+            {
+              "industry_code": "G",
+              "metric": "pe_percentile",
+              "L": 0.0,
+              "A": 20.0,
+              "kind": "value"
+            },
+            {
+              "industry_code": "I",
+              "metric": "pb_percentile",
+              "L": 60.0,
+              "A": 80.0,
+              "kind": "value"
+            },
+            {
+              "industry_code": "J",
+              "metric": "pe_percentile",
+              "L": 20.0,
+              "A": 40.0,
+              "kind": "value"
+            }
+          ]
+        },
+        "L": {
+          "n_universe_listed_asof": 5414,
+          "n_industry_unknown": 241,
+          "n_industries": 19,
+          "n_stocks_mapped": 5173,
+          "ok_cells": 280,
+          "label_report_date_top": {
+            "2025-03-31": 5165,
+            "2024-09-30": 8
+          }
+        },
+        "A": {
+          "n_universe_listed_asof": 5414,
+          "n_industry_unknown": 241,
+          "n_industries": 19,
+          "n_stocks_mapped": 5173,
+          "ok_cells": 280,
+          "label_report_date_top": {
+            "2025-03-31": 5165,
+            "2024-09-30": 8
+          },
+          "label_available_at_max": "2025-04-30T00:00:00"
+        },
+        "n_industries_changed_set": 0
+      }
+    }
+  },
+  "per_year": {
+    "2018": {
+      "target_year": 2018,
+      "as_of": "2019-05-06",
+      "taxonomy": "csrc_2012",
+      "mode": "A",
+      "backtest_eligible": false,
+      "verdict": "PARTIAL",
+      "reason_codes": [
+        "asof_uncertified_approximation",
+        "backtest_eligible=false"
+      ],
+      "run_id": "bt-3689e7e31633f64a",
+      "snapshot_hash": "f5d164c15d9d691c42e543c70dc2857a2ae4974af945881146af9d1f712fa2d8",
+      "result_hash": "3689e7e31633f64afed8d0606475f640cc3ddfbb879965b03ab850475f9e67d5",
+      "config_hash": "6de5aef98ce2b90be07bcff3c0a347ac8907a350fe437043f429eaee8d2fe247",
+      "panel_warnings": [
+        "asof_uncertified_view",
+        "backtest_eligible=false",
+        "industry_labels_uncertified_asof_available_at_proxy",
+        "asof_uncertified_uses_not_mapped_derived_inputs:capex,interest_bearing_debt;NON_PIT;NOT_backtest_eligible"
+      ],
+      "n_universe_listed_asof": 3626,
+      "n_industry_unknown": 0,
+      "n_industries": 19,
+      "n_stocks_mapped": 3626,
+      "not_covered_metrics": [
+        "industry_stock_long_run_return_median_5y",
+        "industry_stock_long_run_return_median_10y",
+        "industry_stock_positive_return_share",
+        "pe_pb_10y_daily_percentile",
+        "leader_10y_stability",
+        "profit_volatility_10y",
+        "whole_industry_market_share",
+        "ttm_alignment"
+      ]
+    },
+    "2019": {
+      "target_year": 2019,
+      "as_of": "2020-05-06",
+      "taxonomy": "csrc_2012",
+      "mode": "A",
+      "backtest_eligible": false,
+      "verdict": "PARTIAL",
+      "reason_codes": [
+        "asof_uncertified_approximation",
+        "backtest_eligible=false"
+      ],
+      "run_id": "bt-2224b49a079800ab",
+      "snapshot_hash": "f5d164c15d9d691c42e543c70dc2857a2ae4974af945881146af9d1f712fa2d8",
+      "result_hash": "2224b49a079800ab1282bcb0665f8ee7c999eaecadd7019e055a8e4a3e2b75c0",
+      "config_hash": "b980cbf86616596d41cbb05dd0f375f1ceb8341604db58a3a4cad2528f7b9a3d",
+      "panel_warnings": [
+        "asof_uncertified_view",
+        "backtest_eligible=false",
+        "industry_labels_uncertified_asof_available_at_proxy",
+        "asof_uncertified_uses_not_mapped_derived_inputs:capex,interest_bearing_debt;NON_PIT;NOT_backtest_eligible"
+      ],
+      "n_universe_listed_asof": 3848,
+      "n_industry_unknown": 0,
+      "n_industries": 19,
+      "n_stocks_mapped": 3848,
+      "not_covered_metrics": [
+        "industry_stock_long_run_return_median_5y",
+        "industry_stock_long_run_return_median_10y",
+        "industry_stock_positive_return_share",
+        "pe_pb_10y_daily_percentile",
+        "leader_10y_stability",
+        "profit_volatility_10y",
+        "whole_industry_market_share",
+        "ttm_alignment"
+      ]
+    },
+    "2020": {
+      "target_year": 2020,
+      "as_of": "2021-05-06",
+      "taxonomy": "csrc_2012",
+      "mode": "A",
+      "backtest_eligible": false,
+      "verdict": "PARTIAL",
+      "reason_codes": [
+        "asof_uncertified_approximation",
+        "backtest_eligible=false"
+      ],
+      "run_id": "bt-bab064e1febe2dfc",
+      "snapshot_hash": "f5d164c15d9d691c42e543c70dc2857a2ae4974af945881146af9d1f712fa2d8",
+      "result_hash": "bab064e1febe2dfc9dc1119b2c9a8bced91d19f94b07c095c71acac42cbbba7a",
+      "config_hash": "83b574338d854e28df0c3f7649cf744babebcc3ffd1de124388b693cd7c3830f",
+      "panel_warnings": [
+        "asof_uncertified_view",
+        "backtest_eligible=false",
+        "industry_labels_uncertified_asof_available_at_proxy",
+        "asof_uncertified_uses_not_mapped_derived_inputs:capex,interest_bearing_debt;NON_PIT;NOT_backtest_eligible",
+        "industry_unknown:42"
+      ],
+      "n_universe_listed_asof": 4349,
+      "n_industry_unknown": 42,
+      "n_industries": 19,
+      "n_stocks_mapped": 4307,
+      "not_covered_metrics": [
+        "industry_stock_long_run_return_median_5y",
+        "industry_stock_long_run_return_median_10y",
+        "industry_stock_positive_return_share",
+        "pe_pb_10y_daily_percentile",
+        "leader_10y_stability",
+        "profit_volatility_10y",
+        "whole_industry_market_share",
+        "ttm_alignment"
+      ]
+    },
+    "2021": {
+      "target_year": 2021,
+      "as_of": "2022-05-06",
+      "taxonomy": "csrc_2012",
+      "mode": "A",
+      "backtest_eligible": false,
+      "verdict": "PARTIAL",
+      "reason_codes": [
+        "asof_uncertified_approximation",
+        "backtest_eligible=false"
+      ],
+      "run_id": "bt-480e594861e8badd",
+      "snapshot_hash": "f5d164c15d9d691c42e543c70dc2857a2ae4974af945881146af9d1f712fa2d8",
+      "result_hash": "480e594861e8baddfd8034e2af03c7fce1810a334fa8b41b2b0ead8483e13596",
+      "config_hash": "139975b6033bae5d16f2d8fe57dc874f42ca2ffcec4b331bca481cf046792f44",
+      "panel_warnings": [
+        "asof_uncertified_view",
+        "backtest_eligible=false",
+        "industry_labels_uncertified_asof_available_at_proxy",
+        "asof_uncertified_uses_not_mapped_derived_inputs:capex,interest_bearing_debt;NON_PIT;NOT_backtest_eligible",
+        "industry_unknown:80"
+      ],
+      "n_universe_listed_asof": 4810,
+      "n_industry_unknown": 80,
+      "n_industries": 19,
+      "n_stocks_mapped": 4730,
+      "not_covered_metrics": [
+        "industry_stock_long_run_return_median_5y",
+        "industry_stock_long_run_return_median_10y",
+        "industry_stock_positive_return_share",
+        "pe_pb_10y_daily_percentile",
+        "leader_10y_stability",
+        "profit_volatility_10y",
+        "whole_industry_market_share",
+        "ttm_alignment"
+      ]
+    },
+    "2022": {
+      "target_year": 2022,
+      "as_of": "2023-05-06",
+      "taxonomy": "csrc_2012",
+      "mode": "A",
+      "backtest_eligible": false,
+      "verdict": "PARTIAL",
+      "reason_codes": [
+        "asof_uncertified_approximation",
+        "backtest_eligible=false"
+      ],
+      "run_id": "bt-4fba0e86e08c31cb",
+      "snapshot_hash": "f5d164c15d9d691c42e543c70dc2857a2ae4974af945881146af9d1f712fa2d8",
+      "result_hash": "4fba0e86e08c31cbc6efb1e27c28ff9e5ceaaa8316f686822049cc5037a55810",
+      "config_hash": "d6c3cecbccd33c795fe4f73de8d50923b18554cb1b2772d6dc6822f6c075b4d9",
+      "panel_warnings": [
+        "asof_uncertified_view",
+        "backtest_eligible=false",
+        "industry_labels_uncertified_asof_available_at_proxy",
+        "asof_uncertified_uses_not_mapped_derived_inputs:capex,interest_bearing_debt;NON_PIT;NOT_backtest_eligible",
+        "industry_unknown:184"
+      ],
+      "n_universe_listed_asof": 5173,
+      "n_industry_unknown": 184,
+      "n_industries": 19,
+      "n_stocks_mapped": 4989,
+      "not_covered_metrics": [
+        "industry_stock_long_run_return_median_5y",
+        "industry_stock_long_run_return_median_10y",
+        "industry_stock_positive_return_share",
+        "pe_pb_10y_daily_percentile",
+        "leader_10y_stability",
+        "profit_volatility_10y",
+        "whole_industry_market_share",
+        "ttm_alignment"
+      ]
+    },
+    "2023": {
+      "target_year": 2023,
+      "as_of": "2024-05-06",
+      "taxonomy": "csrc_2012",
+      "mode": "A",
+      "backtest_eligible": false,
+      "verdict": "PARTIAL",
+      "reason_codes": [
+        "asof_uncertified_approximation",
+        "backtest_eligible=false"
+      ],
+      "run_id": "bt-debb58237f0d7abf",
+      "snapshot_hash": "f5d164c15d9d691c42e543c70dc2857a2ae4974af945881146af9d1f712fa2d8",
+      "result_hash": "debb58237f0d7abf0dee1552056aa2e062dda2a90a53e86c27d7459d6b9bb369",
+      "config_hash": "7046da0a7b605739262cfd1032617bc973ce5276e024183aeead48702c42afab",
+      "panel_warnings": [
+        "asof_uncertified_view",
+        "backtest_eligible=false",
+        "industry_labels_uncertified_asof_available_at_proxy",
+        "asof_uncertified_uses_not_mapped_derived_inputs:capex,interest_bearing_debt;NON_PIT;NOT_backtest_eligible",
+        "industry_unknown:241"
+      ],
+      "n_universe_listed_asof": 5367,
+      "n_industry_unknown": 241,
+      "n_industries": 19,
+      "n_stocks_mapped": 5126,
+      "not_covered_metrics": [
+        "industry_stock_long_run_return_median_5y",
+        "industry_stock_long_run_return_median_10y",
+        "industry_stock_positive_return_share",
+        "pe_pb_10y_daily_percentile",
+        "leader_10y_stability",
+        "profit_volatility_10y",
+        "whole_industry_market_share",
+        "ttm_alignment"
+      ]
+    },
+    "2024": {
+      "target_year": 2024,
+      "as_of": "2025-05-06",
+      "taxonomy": "capco_association",
+      "mode": "A",
+      "backtest_eligible": false,
+      "verdict": "PARTIAL",
+      "reason_codes": [
+        "asof_uncertified_approximation",
+        "backtest_eligible=false"
+      ],
+      "run_id": "bt-22b066cc5e5b8dde",
+      "snapshot_hash": "f5d164c15d9d691c42e543c70dc2857a2ae4974af945881146af9d1f712fa2d8",
+      "result_hash": "22b066cc5e5b8ddea3d3512956607710163017796f219bbe374cfa8ac23e5d26",
+      "config_hash": "fc31857b10796d593a3dc9c85200d6f535082a5fcccbe1c1ede81b27fe848ba0",
+      "panel_warnings": [
+        "asof_uncertified_view",
+        "backtest_eligible=false",
+        "industry_labels_uncertified_asof_available_at_proxy",
+        "asof_uncertified_uses_not_mapped_derived_inputs:capex,interest_bearing_debt;NON_PIT;NOT_backtest_eligible",
+        "industry_unknown:241"
+      ],
+      "n_universe_listed_asof": 5414,
+      "n_industry_unknown": 241,
+      "n_industries": 19,
+      "n_stocks_mapped": 5173,
+      "not_covered_metrics": [
+        "industry_stock_long_run_return_median_5y",
+        "industry_stock_long_run_return_median_10y",
+        "industry_stock_positive_return_share",
+        "pe_pb_10y_daily_percentile",
+        "leader_10y_stability",
+        "profit_volatility_10y",
+        "whole_industry_market_share",
+        "ttm_alignment"
+      ]
+    }
+  },
+  "not_covered_metrics": [
+    "industry_stock_long_run_return_median_5y",
+    "industry_stock_long_run_return_median_10y",
+    "industry_stock_positive_return_share",
+    "pe_pb_10y_daily_percentile",
+    "leader_10y_stability",
+    "profit_volatility_10y",
+    "whole_industry_market_share",
+    "ttm_alignment"
+  ],
+  "limitations": [
+    "研究用近似 / 非官方认证 PIT：所有行业标签 certified=False、pit_verified=False（certified=0 / pit_verified=0）；available_at 依据法定披露日/年报可见代理；未逐份官方认证，不称“可信 PIT 行业面板”，不称“行业 ROIC 认证”。",
+    "A 模式 = as-of 未认证近似（audit.pit_only=false、latest_restated_used=false、backtest_eligible=false）；行业成员按 as-of 时点从 available_at <= cutoff 的逐期标签动态选择，但不是认证 PIT；只能用于行业层面研究/筛选，不得进入回测、不得作 alpha/投资建议。",
+    "行业成员为逐期 as-of 动态选择（A）：每只股票在每个 as-of 取 available_at <= as_of 当日 15:00 的最新可得标签（allow_latest=False）；CSMAR Indcd 季末标签的 available_at 为法定披露截止/年报可见代理，历史标签可能滞后、被后续期次回填订正或与当时实际分类不一致（uncertified），不是当时真实行业归属的认证记录。实际选中的 report_date/available_at 分布见各年 label_profile；各年成员集合随 as-of 上市存续与可用标签不同而不同。",
+    "taxonomy 在 as-of 2025（target 2024）从 csrc_2012 切到 capco_association；两套分类口径不同，2024 与 2018–2023 的行业数值/行业数不可严格同比，跨年比较需谨慎。",
+    "财务为 l_descriptive original-first 清洗 + cutoff（allow_latest=True 仅启用原报/首次/显式更正清洗，所有观测含 not_mapped 派生账本仍过滤 available_at <= as_of 15:00）：只保留 original/first_observed/explicit correction，排除未验证 restatement/later revision/later observed；缺数→null+reason（尤其银行等金融业缺经营利润/税/有息负债/资本开支），不补 0、不用 suspect 值。",
+    "ROIC 有效覆盖有限：“ok” 只表示该行业至少有有效 ROIC 观测。roic_nopat_median 的 n_effective/n_total、n_financial_valid/n_stocks 与价格/股本覆盖以 artifact 各年 coverage、metric_summary 与每格 n_effective 为准（逐期成员变化后与 L 对照不同，不手抄固定数字）；roic_hurdle_share 分母为“有有效 ROIC 的成员”（n_effective）而非全体成员；银行/金融及缺 operating_profit/税/有息负债/capex 等字段的成员未入样。不得把 ROIC 中位/门槛占比当全行业或全成员口径；n_effective 与 n_total 在每格披露。",
+    "目标年财务有效覆盖（n_financial_valid/n_stocks）与价格/股本覆盖逐年披露于 artifact.coverage；早期年份（尤其 2018–2019）大量成员缺目标年年度期末观测（缺数→null，不补 0），相关 n_effective 偏低；与 staging 财务原报/可清洗观测在 2015–2019 段覆盖不足有关，不是指标公式失败。",
+    "行业未知/未映射：as-of 上市但无可用（available_at <= cutoff）逐期标签的成员数逐年披露于 year.n_industry_unknown（n_universe_listed_asof 与 n_stocks_mapped 差额即 unknown），并在各年 warnings 记 industry_unknown；这些成员不进入任何行业行，不伪造归属。",
+    "ROIC/capex/fcf 可能用到非 PIT 的 not_mapped 派生账本（interest_bearing_debt/capex；A 描述性路径允许读取，但 derived 行同样过滤 available_at <= as_of 15:00；见 non_pit_latest_only_derived_inputs / ledger sha256）；不是官方报表科目映射，不能当 PIT 认证值。",
+    "5 年指标严格：5 年 ROIC 需窗口内每年都有有效观测，缺年→null+missing_periods；利润波动/亏损年数为 5 年窗口（行业总利润=可得成员净利润求和，覆盖不全时按可得样本）；不是 10 年。",
+    "集中度 CR3/CR5/HHI 是上市公司披露营收的行业内份额代理，不是全行业市场份额；leader_top3_stability 为 as-of 成员口径下目标年 vs 5 年前前 3 名单重合度。",
+    "估值是近似：PE/PB 用 as-of 价格日原始收盘×as-of 总股本 / 目标年归母净利润或归母权益（A 取 as-of 股本，不是全库最新值）；历史分位用 5 个年末点（各年末 15:00 cutoff 的可见财报×年末股本），不是 10 年日频分位；点<3→null；负利润/负权益不入样。",
+    "ROIC hurdle 默认 0.10（after_tax NOPAT 口径）；roic_hurdle_share 分母为“有有效 ROIC 的成员”，n_total 仅披露。可用 --build --hurdle 调整；本 artifact 按文档“ROIC>10%”用 0.10。",
+    "未覆盖（不造数）：行业个股长期收益中位数/正收益比例、10 年日频估值分位、10 年龙头稳定性、10 年利润波动、全行业份额、TTM 对齐；详见 artifact.not_covered。逐期 as-of 动态行业成员已由 A 的未认证近似覆盖（不再列为未覆盖），但非认证 PIT、不可回测。"
+  ],
+  "old_L_limitations": [
+    "研究用近似 / 非官方认证 PIT：所有行业标签 certified=False，available_at 依据法定披露日或年报可见代理；未逐份官方认证，不称“可信 PIT 行业面板”，不称“行业 ROIC 认证”。",
+    "L 模式 = latest-restated 描述性（audit.pit_only=false、latest_restated_used=true、backtest_eligible=false）；只能用于行业层面研究/筛选，不得进入 A/B 回测、不得作 alpha/投资建议。",
+    "行业分类为最新标签回填（L latest-restated，非逐期 as-of 历史成员）：每只股票在每个 taxonomy 内各年使用同一个全库最新标签（不随 as-of 变化），实际选中的 report_date/available_at 分布见各年 label_profile。csrc_2012 年份以 2023-03-31（available_at 2023-04-30）为主；2023 目标年另含 79 只 report_date=2022-12-31；已退市/历史公司保留其最后可得标签（2018 年有 104 只更早日期，2018–2022 各季）。capco_association（2024 目标年）以 2025-03-31（available_at 2025-04-30）为主，另 8 只 2024-09-30。各年成员集合因 as-of 上市存续不同而不同；2023 目标年用 csrc 时标签主要为 2023-04-30 可见的 2022 年报口径，存在分类时滞。",
+    "taxonomy 在 as-of 2025（target 2024）从 csrc_2012 切到 capco_association；两套分类口径不同，2024 与 2018–2023 的行业数值/行业数不可严格同比，跨年比较需谨慎。",
+    "财务为 original-first 清洗（annual_l_latest_allowed：只保留 original/first_observed/explicit correction，排除未验证 restatement/later revision/later_observed）；因此部分公司/年份缺值→null+reason（尤其银行等金融业 缺经营利润/税/有息负债/资本开支），不补 0、不用 suspect 值。",
+    "ROIC 有效覆盖有限：“ok” 只表示该行业至少有有效 ROIC 观测。目标年 roic_nopat_median 的 n_effective 占映射成员比例：2018 19.9%、2019 17.3%、2020 14.6%、2021 18.3%、2022 22.9%、2023 27.1%、2024 29.3%（723/3626 … 1515/5173）；5 年 ROIC 的股票-年有效率约 15–21%。roic_hurdle_share 分母为“有有效 ROIC 的成员”（n_effective）而非全体成员；银行/金融及缺 operating_profit/税/有息负债/capex 等字段的成员未入样。不得把 ROIC 中位/门槛占比当全行业或全成员口径；n_effective 与 n_total 在每格披露。",
+    "目标年财务有效覆盖（n_financial_valid/n_stocks）：2018 51.0%、2019 49.9%、2020 64.7%、2021 72.4%、2022 77.5%、2023 80.6%、2024 81.6%；价格/股本覆盖 92.7%→98.5%。早期年份（尤其 2018–2019）大量成员缺目标年年度期末观测（缺数→null，不补 0），相关 n_effective 偏低；与 staging 财务原报/可清洗观测在 2015–2019 段覆盖不足有关，不是指标公式失败。",
+    "行业未知/未映射：as-of 上市但无该 taxonomy 标签的成员数 2020 42、2021 80、2022 184、2023 241、2024 241（2018/2019 为 0）；这些成员不进入任何行业行（n_universe_listed_asof 与 n_stocks_mapped 差额即 unknown），仅在各年 warnings 记 industry_unknown；不伪造归属。",
+    "ROIC/capex/fcf 可能用到非 PIT 的 not_mapped 派生账本（interest_bearing_debt/capex，仅 L 允许读取；见 non_pit_latest_only_derived_inputs / ledger sha256）；不是官方报表科目映射，不能当 PIT 认证值。",
+    "5 年指标严格：5 年 ROIC 需窗口内每年都有有效观测，缺年→null+missing_periods；利润波动/亏损年数为 5 年窗口（行业总利润=可得成员净利润求和，覆盖不全时按可得样本）；不是 10 年。",
+    "集中度 CR3/CR5/HHI 是上市公司披露营收的行业内份额代理，不是全行业市场份额；leader_top3_stability 为 as-of 成员口径下目标年 vs 5 年前前 3 名单重合度。",
+    "估值是近似：PE/PB 用 as-of 价格日原始收盘×最新总股本 / 目标年归母净利润或归母权益（L 取最新股本，不是历史时点股本；总股本为全库最新值）；历史分位用 5 个年末点（各年 raw close×最新总股本 / 该年可见原报），不是 10 年日频分位；点<3→null；负利润/负权益不入样。",
+    "ROIC hurdle 默认 0.10（after_tax NOPAT 口径）；roic_hurdle_share 分母为“有有效 ROIC 的成员”，n_total 仅披露。可用 --build --hurdle 调整；旧样例定义曾用 0.08，本 artifact 按文档“ROIC>10%”用 0.10。",
+    "未覆盖（不造数）：行业个股长期收益中位数/正收益比例、10 年日频估值分位、10 年龙头稳定性、10 年利润波动、全行业份额、TTM 对齐、逐期 as-of 动态行业分类；详见 artifact.not_covered。"
+  ],
+  "limitations_changed_from_L": [
+    "研究用近似 / 非官方认证 PIT：所有行业标签 certified=False、pit_verified=False（certified=0 / pit_verified=0）；available_at 依据法定披露日/年报可见代理；未逐份官方认证，不称“可信 PIT 行业面板”，不称“行业 ROIC 认证”。",
+    "A 模式 = as-of 未认证近似（audit.pit_only=false、latest_restated_used=false、backtest_eligible=false）；行业成员按 as-of 时点从 available_at <= cutoff 的逐期标签动态选择，但不是认证 PIT；只能用于行业层面研究/筛选，不得进入回测、不得作 alpha/投资建议。",
+    "行业成员为逐期 as-of 动态选择（A）：每只股票在每个 as-of 取 available_at <= as_of 当日 15:00 的最新可得标签（allow_latest=False）；CSMAR Indcd 季末标签的 available_at 为法定披露截止/年报可见代理，历史标签可能滞后、被后续期次回填订正或与当时实际分类不一致（uncertified），不是当时真实行业归属的认证记录。实际选中的 report_date/available_at 分布见各年 label_profile；各年成员集合随 as-of 上市存续与可用标签不同而不同。",
+    "财务为 l_descriptive original-first 清洗 + cutoff（allow_latest=True 仅启用原报/首次/显式更正清洗，所有观测含 not_mapped 派生账本仍过滤 available_at <= as_of 15:00）：只保留 original/first_observed/explicit correction，排除未验证 restatement/later revision/later observed；缺数→null+reason（尤其银行等金融业缺经营利润/税/有息负债/资本开支），不补 0、不用 suspect 值。",
+    "ROIC 有效覆盖有限：“ok” 只表示该行业至少有有效 ROIC 观测。roic_nopat_median 的 n_effective/n_total、n_financial_valid/n_stocks 与价格/股本覆盖以 artifact 各年 coverage、metric_summary 与每格 n_effective 为准（逐期成员变化后与 L 对照不同，不手抄固定数字）；roic_hurdle_share 分母为“有有效 ROIC 的成员”（n_effective）而非全体成员；银行/金融及缺 operating_profit/税/有息负债/capex 等字段的成员未入样。不得把 ROIC 中位/门槛占比当全行业或全成员口径；n_effective 与 n_total 在每格披露。",
+    "目标年财务有效覆盖（n_financial_valid/n_stocks）与价格/股本覆盖逐年披露于 artifact.coverage；早期年份（尤其 2018–2019）大量成员缺目标年年度期末观测（缺数→null，不补 0），相关 n_effective 偏低；与 staging 财务原报/可清洗观测在 2015–2019 段覆盖不足有关，不是指标公式失败。",
+    "行业未知/未映射：as-of 上市但无可用（available_at <= cutoff）逐期标签的成员数逐年披露于 year.n_industry_unknown（n_universe_listed_asof 与 n_stocks_mapped 差额即 unknown），并在各年 warnings 记 industry_unknown；这些成员不进入任何行业行，不伪造归属。",
+    "ROIC/capex/fcf 可能用到非 PIT 的 not_mapped 派生账本（interest_bearing_debt/capex；A 描述性路径允许读取，但 derived 行同样过滤 available_at <= as_of 15:00；见 non_pit_latest_only_derived_inputs / ledger sha256）；不是官方报表科目映射，不能当 PIT 认证值。",
+    "估值是近似：PE/PB 用 as-of 价格日原始收盘×as-of 总股本 / 目标年归母净利润或归母权益（A 取 as-of 股本，不是全库最新值）；历史分位用 5 个年末点（各年末 15:00 cutoff 的可见财报×年末股本），不是 10 年日频分位；点<3→null；负利润/负权益不入样。",
+    "ROIC hurdle 默认 0.10（after_tax NOPAT 口径）；roic_hurdle_share 分母为“有有效 ROIC 的成员”，n_total 仅披露。可用 --build --hurdle 调整；本 artifact 按文档“ROIC>10%”用 0.10。",
+    "未覆盖（不造数）：行业个股长期收益中位数/正收益比例、10 年日频估值分位、10 年龙头稳定性、10 年利润波动、全行业份额、TTM 对齐；详见 artifact.not_covered。逐期 as-of 动态行业成员已由 A 的未认证近似覆盖（不再列为未覆盖），但非认证 PIT、不可回测。"
+  ]
+}
