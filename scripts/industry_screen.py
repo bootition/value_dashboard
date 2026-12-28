@@ -1,10 +1,13 @@
-"""行业历史量化指标 + 行业筛选 CLI（D5，研究用近似；非官方认证 PIT）。
+"""行业历史量化指标 + 行业筛选 CLI（D5/D7，研究用近似；非官方认证 PIT）。
 
 定位
 ----
-把 ``app/core/backtest/industry_panel.py::compute_industry_panel``（mode L、latest-restated 描述性）
-按目标年 2018–2024（as-of 2019-05-06 … 2025-05-06）逐期计算，汇总成一个可直接查询/筛选的
-多年度 artifact（默认 ``.planning/2026-12-18-backtest-delivery/industry/industry_history.json``）。
+把 ``app/core/backtest/industry_panel.py::compute_industry_panel`` 按目标年 2018–2024
+（as-of 2019-05-06 … 2025-05-06）逐期计算，汇总成一个可直接查询/筛选的多年度 artifact：
+默认 mode A（逐期 as-of 动态行业成员、未认证近似，``--membership asof``），
+默认 artifact ``.planning/2026-12-28-backtest-next/industry/industry_history_asof.json``；
+``--membership latest`` 为旧 mode L（latest-restated 描述性），未给 ``--output`` 时仍写旧路径
+``.planning/2026-12-18-backtest-delivery/industry/industry_history.json``（查询端可用 ``--artifact`` 读）。
 本脚本 **只读** artifact；``--build`` 也只读正式库/ staging，把结果写到 planning 文件，不写任何数据库。
 
 用法::
@@ -20,7 +23,9 @@
     uv run --locked python scripts/industry_screen.py --list-metrics
     uv run --locked python scripts/industry_screen.py --list-years
     # 研究用重算（读 DB/staging → 写 planning artifact；不写 DB）：
+    # 默认 --membership asof → mode A；--membership latest → 旧 mode L
     uv run --locked python scripts/industry_screen.py --build --source db --write-csv
+    uv run --locked python scripts/industry_screen.py --build --membership latest --source db
 
 口径摘要
 --------
@@ -29,20 +34,26 @@
 - 行业分类（均为 ``certified=False``，非官方认证）：
   * target 2018–2023（as-of 2019–2024）：``csrc_2012``，L1；
   * target 2024（as-of 2025）：``capco_association``，L1（分类体系切换，跨年同比不严格）。
-  * **L 模式是 latest-restated**：每只股票在每个 taxonomy 内取“全库最新”标签回填所有年份，不是逐期
-    as-of 历史成员（``label_profile`` 记录实际选中的 report_date/available_at；csrc 以
-    2023-03-31/2023-04-30 为主，已退市/历史公司保留最后可得标签；capco 以 2025-03-31/2025-04-30 为主）。
-    动态历史行业分类属已知未覆盖项。
-- 财务：L 路径 ``annual_l_latest_allowed``（original-first 清洗：只保留 original/first_observed/
-  explicit correction，排除未验证 restatement/later revision）；缺数保留 **null + null_reason**，不填 0。
-  ROIC/capex/fcf 若用到 ``not_mapped`` 派生输入（interest_bearing_debt/capex），来自非 PIT 独立账本，
-  仅 L 描述可用，artifact 中显著披露。
+  * **A（默认，``--membership asof``）逐期 as-of 动态成员**：每只股票在每个 as_of 取
+    ``available_at <= as_of 当日 15:00`` 的最新可得逐期标签（``allow_latest=False``；CSMAR Indcd，
+    certified=False / pit_verified=False），不是 latest-restated 回填；未认证近似、非 PIT 认证、
+    backtest_eligible=false、不可回测/alpha。动态 as-of 成员由该未认证近似覆盖（不再列未覆盖）；
+    ``label_profile.selection`` 记录选择口径与实际 report_date/available_at 分布。
+  * **L（``--membership latest``）是 latest-restated**：每只股票在每个 taxonomy 内取“全库最新”标签
+    回填所有年份，不是逐期 as-of 历史成员（csrc 以 2023-03-31/2023-04-30 为主，已退市/历史公司保留
+    最后可得标签；capco 以 2025-03-31/2025-04-30 为主）；动态历史行业分类在 L 中仍属已知未覆盖项。
+- 财务：缺数保留 **null + null_reason**，不填 0。
+  * A/L 均走 ``l_descriptive`` original-first guard（``allow_latest=True``；只保留 original/first_observed/
+    explicit correction，排除未验证 restatement/later revision）；A 的 cutoff 仍生效（available_at <=
+    as_of 15:00），L 无 cutoff（latest-restated）。
+  * ROIC/capex/fcf 若用到 ``not_mapped`` 派生输入（interest_bearing_debt/capex），来自非 PIT 独立账本，
+    A/L 描述性路径允许读取；A 的 derived 行同样过滤 available_at <= cutoff，artifact 中显著披露。
 - 单位：ratio 是小数（0.10 == 10%）；x 是倍数；percentile 0–100；HHI 0–10000 点；count 为年数。
 - hurdle 默认 0.10（文档“ROIC 大于 10% 占比”）；``roic_hurdle_share`` = 目标年 NOPAT ROIC > hurdle
   的成员占“有有效 ROIC 的成员”的比例（分母为 n_effective，不是 n_total；n_total 仅披露）。
 - 未覆盖（不造数）：行业内个股长期收益率中位数/正收益比例（5/10 年）、10 年日频 PE/PB 分位、
-  10 年龙头稳定性、10 年利润波动、全行业市场份额（CR/HHI 仅是上市公司披露营收代理）、TTM 对齐、
-  逐期 as-of 动态行业成员。
+  10 年龙头稳定性、10 年利润波动、全行业市场份额（CR/HHI 仅是上市公司披露营收代理）、TTM 对齐；
+  逐期 as-of 动态行业成员在 L 中未覆盖，在 A 中由未认证近似覆盖（不再列未覆盖，仍非认证 PIT/不可回测）。
 
 信任契约（任何输出都带）
 ------------------------
@@ -81,7 +92,10 @@ if str(ROOT) not in sys.path:
 SCHEMA_VERSION = "industry_history_v1"
 QUERY_SCHEMA_VERSION = "industry_screen_query_v1"
 
-DEFAULT_ARTIFACT = ROOT / ".planning/2026-12-18-backtest-delivery/industry/industry_history.json"
+DEFAULT_ARTIFACT = ROOT / ".planning/2026-12-28-backtest-next/industry/industry_history_asof.json"
+L_ARTIFACT = ROOT / ".planning/2026-12-18-backtest-delivery/industry/industry_history.json"
+MEMBERSHIPS = ("asof", "latest")
+ASOF_ARTIFACT = DEFAULT_ARTIFACT
 DEFAULT_STAGING = (
     ROOT
     / ".planning/2026-12-17-backtest-completion"
@@ -100,6 +114,11 @@ TRUST_FALSE_KEYS = (
     "official_certified", "pit_claimed", "backtest_eligible", "alpha_claimed", "investment_advice",
 )
 TRUST_BANNER_KEYWORDS = ("研究用近似", "非官方认证", "不构成 alpha")
+
+MODE_DESCRIPTIONS = {
+    "A": "A as-of 未认证近似（逐期 as-of 动态行业成员；非 PIT 认证；不可回测）",
+    "L": "L latest-restated（最新标签回填；非 PIT；不可回测）",
+}
 
 OLD_POLLUTED_ARTIFACT_NOTE = (
     "旧 real-industry-panel-L-capco-20250506-nonpitfix.json 是 guard 前污染 artifact（ROIC/capex/fcf 全 null），"
@@ -331,6 +350,23 @@ LATEST_LABEL_TAXONOMY_NOTE = (
     "capco 以 2025-03-31/2025-04-30 为主）。"
 )
 
+ASOF_TAXONOMY_SWITCH_NOTE = (
+    "target 2018–2023 (as_of 2019–2024) 使用 csrc_2012（L1）；target 2024 (as_of 2025-05-06) "
+    "切换为 capco_association（L1）。两套分类口径不同，跨年数值/行业数不可严格同比。"
+    "A 为逐期 as-of 动态成员（每只股票在每个 as-of 取 available_at <= as_of 当日 15:00 的最新可得"
+    "逐期标签，certified=False、pit_verified=False、allow_latest=False）：CSMAR Indcd 季末标签的 "
+    "available_at 为法定披露截止/年报可见代理，不同年份可能选中不同标签/不同行业；不是每 taxonomy "
+    "最新标签回填。仍非官方认证 PIT、不可回测；实际分布见各年 label_profile。"
+)
+
+ASOF_LABEL_TAXONOMY_NOTE = (
+    "A 模式逐期 as-of 动态成员：对每个 as-of 上市股票取 available_at <= as_of 当日 15:00 的"
+    "最新可得逐期行业标签（CSMAR Indcd 季末标签；certified=False、pit_verified=False；allow_latest=False）；"
+    "不同年份可用不同标签（动态 as-of 成员），不是每 taxonomy 最新标签回填。available_at 为法定披露截止/"
+    "年报可见代理，标签可能滞后/回填；非官方认证 PIT，不可回测、不可作 alpha。"
+    "实际选中标签的 report_date/available_at 分布见各年 label_profile。"
+)
+
 LIMITATIONS: tuple[str, ...] = (
     "研究用近似 / 非官方认证 PIT：所有行业标签 certified=False，available_at 依据法定披露日或年报可见代理；"
     "未逐份官方认证，不称“可信 PIT 行业面板”，不称“行业 ROIC 认证”。",
@@ -372,6 +408,51 @@ LIMITATIONS: tuple[str, ...] = (
     "可用 --build --hurdle 调整；旧样例定义曾用 0.08，本 artifact 按文档“ROIC>10%”用 0.10。",
     "未覆盖（不造数）：行业个股长期收益中位数/正收益比例、10 年日频估值分位、10 年龙头稳定性、10 年利润波动、"
     "全行业份额、TTM 对齐、逐期 as-of 动态行业分类；详见 artifact.not_covered。",
+)
+
+ASOF_LIMITATIONS: tuple[str, ...] = (
+    "研究用近似 / 非官方认证 PIT：所有行业标签 certified=False、pit_verified=False（certified=0 / pit_verified=0）；available_at 依据"
+    "法定披露日/年报可见代理；未逐份官方认证，不称“可信 PIT 行业面板”，不称“行业 ROIC 认证”。",
+    "A 模式 = as-of 未认证近似（audit.pit_only=false、latest_restated_used=false、backtest_eligible=false）；"
+    "行业成员按 as-of 时点从 available_at <= cutoff 的逐期标签动态选择，但不是认证 PIT；只能用于行业层面"
+    "研究/筛选，不得进入回测、不得作 alpha/投资建议。",
+    "行业成员为逐期 as-of 动态选择（A）：每只股票在每个 as-of 取 available_at <= as_of 当日 15:00 的"
+    "最新可得标签（allow_latest=False）；CSMAR Indcd 季末标签的 available_at 为法定披露截止/年报可见代理，"
+    "历史标签可能滞后、被后续期次回填订正或与当时实际分类不一致（uncertified），不是当时真实行业归属的"
+    "认证记录。实际选中的 report_date/available_at 分布见各年 label_profile；各年成员集合随 as-of 上市存续"
+    "与可用标签不同而不同。",
+    "taxonomy 在 as-of 2025（target 2024）从 csrc_2012 切到 capco_association；两套分类口径不同，2024 与 "
+    "2018–2023 的行业数值/行业数不可严格同比，跨年比较需谨慎。",
+    "财务为 l_descriptive original-first 清洗 + cutoff（allow_latest=True 仅启用原报/首次/显式更正清洗，"
+    "所有观测含 not_mapped 派生账本仍过滤 available_at <= as_of 15:00）：只保留 original/first_observed/"
+    "explicit correction，排除未验证 restatement/later revision/later observed；缺数→null+reason（尤其银行"
+    "等金融业缺经营利润/税/有息负债/资本开支），不补 0、不用 suspect 值。",
+    "ROIC 有效覆盖有限：“ok” 只表示该行业至少有有效 ROIC 观测。roic_nopat_median 的 n_effective/n_total、"
+    "n_financial_valid/n_stocks 与价格/股本覆盖以 artifact 各年 coverage、metric_summary 与每格 n_effective 为准"
+    "（逐期成员变化后与 L 对照不同，不手抄固定数字）；roic_hurdle_share 分母为“有有效 ROIC 的成员”"
+    "（n_effective）而非全体成员；银行/金融及缺 operating_profit/税/有息负债/capex 等字段的成员未入样。"
+    "不得把 ROIC 中位/门槛占比当全行业或全成员口径；n_effective 与 n_total 在每格披露。",
+    "目标年财务有效覆盖（n_financial_valid/n_stocks）与价格/股本覆盖逐年披露于 artifact.coverage；早期年份"
+    "（尤其 2018–2019）大量成员缺目标年年度期末观测（缺数→null，不补 0），相关 n_effective 偏低；"
+    "与 staging 财务原报/可清洗观测在 2015–2019 段覆盖不足有关，不是指标公式失败。",
+    "行业未知/未映射：as-of 上市但无可用（available_at <= cutoff）逐期标签的成员数逐年披露于 "
+    "year.n_industry_unknown（n_universe_listed_asof 与 n_stocks_mapped 差额即 unknown），并在各年 warnings "
+    "记 industry_unknown；这些成员不进入任何行业行，不伪造归属。",
+    "ROIC/capex/fcf 可能用到非 PIT 的 not_mapped 派生账本（interest_bearing_debt/capex；A 描述性路径允许"
+    "读取，但 derived 行同样过滤 available_at <= as_of 15:00；见 non_pit_latest_only_derived_inputs / ledger "
+    "sha256）；不是官方报表科目映射，不能当 PIT 认证值。",
+    "5 年指标严格：5 年 ROIC 需窗口内每年都有有效观测，缺年→null+missing_periods；利润波动/亏损年数为 5 年"
+    "窗口（行业总利润=可得成员净利润求和，覆盖不全时按可得样本）；不是 10 年。",
+    "集中度 CR3/CR5/HHI 是上市公司披露营收的行业内份额代理，不是全行业市场份额；leader_top3_stability 为 "
+    "as-of 成员口径下目标年 vs 5 年前前 3 名单重合度。",
+    "估值是近似：PE/PB 用 as-of 价格日原始收盘×as-of 总股本 / 目标年归母净利润或归母权益（A 取 as-of 股本，"
+    "不是全库最新值）；历史分位用 5 个年末点（各年末 15:00 cutoff 的可见财报×年末股本），不是 10 年日频分位；"
+    "点<3→null；负利润/负权益不入样。",
+    "ROIC hurdle 默认 0.10（after_tax NOPAT 口径）；roic_hurdle_share 分母为“有有效 ROIC 的成员”，n_total 仅披露。"
+    "可用 --build --hurdle 调整；本 artifact 按文档“ROIC>10%”用 0.10。",
+    "未覆盖（不造数）：行业个股长期收益中位数/正收益比例、10 年日频估值分位、10 年龙头稳定性、10 年利润波动、"
+    "全行业份额、TTM 对齐；详见 artifact.not_covered。逐期 as-of 动态行业成员已由 A 的未认证近似覆盖"
+    "（不再列为未覆盖），但非认证 PIT、不可回测。",
 )
 
 
@@ -424,6 +505,47 @@ def _as_of_for_target_year(target_year: int) -> date:
     return date(target_year + 1, DEFAULT_AS_OF_MONTH_DAY[0], DEFAULT_AS_OF_MONTH_DAY[1])
 
 
+def _panel_mode_for_membership(membership: str) -> str:
+    """asof → A（逐期 as-of 未认证近似）；latest → L（旧 latest-restated 描述性）。"""
+    return "A" if membership == "asof" else "L"
+
+
+def _default_artifact_for(membership: str) -> Path:
+    """A 新默认路径；L 旧路径保留（旧 artifact 仍可 --artifact 读取）。"""
+    return ASOF_ARTIFACT if membership == "asof" else L_ARTIFACT
+
+
+def _validate_membership(membership: Any) -> str:
+    if membership not in MEMBERSHIPS:
+        raise ScreenError(
+            f"--membership 非法: {membership!r}（只支持 asof|latest；asof=A 未认证近似，latest=L 旧 latest-restated）"
+        )
+    return str(membership)
+
+
+def _mode_description(mode: Any) -> str:
+    return MODE_DESCRIPTIONS.get(str(mode), f"{mode}（未知模式）")
+
+
+def _artifact_mode(artifact: dict[str, Any]) -> str:
+    modes = {str(year.get("mode")) for year in artifact.get("years", {}).values()}
+    if len(modes) == 1:
+        return next(iter(modes))
+    return "mixed"
+
+
+def _not_covered_for_membership(membership: str) -> list[dict[str, str]]:
+    """A 已用未认证近似覆盖动态 as-of 成员，不再列该项为未覆盖；L 保留原清单。"""
+    items = [dict(item) for item in NOT_COVERED]
+    if _panel_mode_for_membership(membership) == "A":
+        items = [item for item in items if item.get("metric") != "dynamic_asof_industry_membership"]
+    return items
+
+
+def _limitations_for_membership(membership: str) -> list[str]:
+    return list(ASOF_LIMITATIONS if _panel_mode_for_membership(membership) == "A" else LIMITATIONS)
+
+
 def _read_json_file(path: Path, what: str) -> Any:
     if not path.is_file():
         raise ScreenError(f"{what}不存在: {path}")
@@ -458,6 +580,24 @@ def _validate_trust(trust: Any, where: str) -> None:
         raise ArtifactError(
             f"{where}.trust.banner 缺少诚实边界关键词 {missing}；不是有效的信任横幅: {banner!r}"
         )
+
+
+_FALSE_CLAIM_KEYS = (
+    "pit_certified", "pit_verified", "official_certified", "pit_claimed",
+    "alpha_claimed", "investment_advice",
+)
+
+
+def _validate_false_claims(container: Any, where: str) -> None:
+    """任何位置出现的认证/PIT/alpha 声明都必须是 false（A 尤其不得冒充认证 PIT）。"""
+    if not isinstance(container, dict):
+        return
+    for key in _FALSE_CLAIM_KEYS:
+        if key in container and container.get(key) is not False:
+            raise ArtifactError(
+                f"{where}.{key}={container.get(key)!r}：只接受研究用近似（非官方认证/非 PIT/非 alpha/"
+                "非投资建议）artifact，拒绝官方认证/PIT/alpha/投资建议声明。"
+            )
 
 
 def _validate_cell(metric: str, cell: Any, unit: str, where: str) -> None:
@@ -508,6 +648,19 @@ def validate_artifact(artifact: Any) -> dict[str, Any]:
     _validate_trust(artifact.get("trust"), "artifact")
     if not isinstance(artifact.get("artifact_id"), str) or not artifact["artifact_id"]:
         raise ArtifactError("artifact.artifact_id 缺失")
+    _validate_false_claims(artifact, "artifact")
+    scope = artifact.get("scope")
+    if not isinstance(scope, dict):
+        raise ArtifactError("artifact.scope 缺失或不是对象")
+    scope_mode = scope.get("mode")
+    if scope_mode not in ("L", "A"):
+        raise ArtifactError(
+            f"artifact.scope.mode={scope_mode!r}；只接受 L（latest-restated 描述性）或 "
+            "A（as-of 未认证近似）"
+        )
+    if scope.get("backtest_eligible") is not None and scope.get("backtest_eligible") is not False:
+        raise ArtifactError("artifact.scope.backtest_eligible 不是 false；研究用近似 artifact 不可回测")
+    _validate_false_claims(scope, "artifact.scope")
     catalog = artifact.get("metrics_catalog")
     if not isinstance(catalog, dict) or not catalog:
         raise ArtifactError("artifact.metrics_catalog 缺失或为空")
@@ -546,10 +699,19 @@ def validate_artifact(artifact: Any) -> dict[str, Any]:
             raise ArtifactError(f"{where}.as_of={as_of_text!r} 不是 ISO 日期") from exc
         if target != as_of_day.year - 1:
             raise ArtifactError(f"{where}: target_year({target}) 应等于 as_of({as_of_text}) 年份-1")
-        if year_obj.get("mode") != "L":
-            raise ArtifactError(f"{where}.mode={year_obj.get('mode')!r}；只接受 L（latest-restated 描述性）")
+        year_mode = year_obj.get("mode")
+        if year_mode not in ("L", "A"):
+            raise ArtifactError(
+                f"{where}.mode={year_mode!r}；只接受 L（latest-restated 描述性）或 A（as-of 未认证近似）"
+            )
+        if year_mode != scope_mode:
+            raise ArtifactError(
+                f"{where}.mode={year_mode!r} 与 artifact.scope.mode={scope_mode!r} 不一致"
+                "（同一 artifact 的年份必须是同一模式）"
+            )
         if year_obj.get("backtest_eligible") is not False:
             raise ArtifactError(f"{where}.backtest_eligible 不是 false；研究用近似 artifact 不可回测")
+        _validate_false_claims(year_obj, where)
         if year_obj.get("taxonomy") not in ("csrc_2012", "capco_association"):
             raise ArtifactError(f"{where}.taxonomy={year_obj.get('taxonomy')!r} 非法")
         rows = year_obj.get("industries")
@@ -574,10 +736,16 @@ def validate_artifact(artifact: Any) -> dict[str, Any]:
                 if metric not in row["metrics"]:
                     raise ArtifactError(f"{rwhere}.metrics 缺少 {metric}")
                 _validate_cell(metric, row["metrics"][metric], catalog[metric]["unit"], rwhere)
-            if row.get("mode") not in (None, "L"):
-                raise ArtifactError(f"{rwhere}.mode 非 L")
+            row_mode = row.get("mode")
+            if row_mode not in (None, "L", "A"):
+                raise ArtifactError(f"{rwhere}.mode={row_mode!r} 非 L/A")
+            if row_mode is not None and row_mode != year_mode:
+                raise ArtifactError(
+                    f"{rwhere}.mode={row_mode!r} 与 {where}.mode={year_mode!r} 不一致"
+                )
             if row.get("backtest_eligible") not in (None, False):
                 raise ArtifactError(f"{rwhere}.backtest_eligible 非 false")
+            _validate_false_claims(row, rwhere)
     return artifact
 
 
@@ -972,6 +1140,7 @@ def query_overview(artifact: dict[str, Any], artifact_path: str | Path) -> dict[
             "target_year": int(yk),
             "as_of": yobj.get("as_of"),
             "taxonomy": yobj.get("taxonomy"),
+            "mode": yobj.get("mode"),
             "verdict": yobj.get("verdict"),
             "reason_codes": yobj.get("reason_codes"),
             "run_id": yobj.get("run_id"),
@@ -987,6 +1156,7 @@ def query_overview(artifact: dict[str, Any], artifact_path: str | Path) -> dict[
         })
     return {
         "mode": "overview",
+        "panel_mode": _artifact_mode(artifact),
         "artifact": _artifact_meta(artifact, artifact_path),
         "trust_banner": TRUST_BANNER,
         "trust": dict(artifact["trust"]),
@@ -1040,6 +1210,7 @@ def query_year(artifact: dict[str, Any], year_key: str) -> dict[str, Any]:
     cov = _coverage_summary(yobj)
     return {
         "mode": "year",
+        "panel_mode": yobj.get("mode"),
         "year": int(year_key),
         "target_year": int(year_key),
         "as_of": yobj.get("as_of"),
@@ -1167,6 +1338,8 @@ def query_industry(
     ascending: bool,
 ) -> dict[str, Any]:
     year_keys = [year_key] if year_key is not None else _sorted_year_keys(artifact)
+    modes = {str(artifact["years"][yk].get("mode")) for yk in year_keys}
+    panel_mode = next(iter(modes)) if len(modes) == 1 else "mixed"
     names: set[str] = set()
     for yk in year_keys:
         for row in artifact["years"][yk]["industries"]:
@@ -1187,6 +1360,7 @@ def query_industry(
         rows = matched_w + ([] if threshold_applied else nulls_sorted)
         return {
             "mode": "industry",
+            "panel_mode": panel_mode,
             "industry_code": code,
             "industry_name": sorted(names)[-1] if names else code,
             "industry_names": sorted(names),
@@ -1219,6 +1393,7 @@ def query_industry(
         history.append({
             "year": int(yk),
             "target_year": int(yk),
+            "mode": yobj.get("mode"),
             "as_of": yobj.get("as_of"),
             "taxonomy": yobj.get("taxonomy"),
             "taxonomy_version": row.get("taxonomy_version"),
@@ -1233,6 +1408,7 @@ def query_industry(
         })
     return {
         "mode": "industry",
+        "panel_mode": panel_mode,
         "industry_code": code,
         "industry_names": sorted(names),
         "year": int(year_key) if year_key is not None else None,
@@ -1283,7 +1459,8 @@ def render_overview(artifact: dict[str, Any], artifact_path: str | Path,
     lines.append(
         f"范围: target_years={scope.get('target_years')}  as_of={scope.get('as_of_by_target_year')}  "
         f"level={scope.get('level')}  lookback_years={scope.get('lookback_years')}  "
-        f"hurdle={scope.get('hurdle')} ({scope.get('hurdle_basis')})"
+        f"hurdle={scope.get('hurdle')} ({scope.get('hurdle_basis')})  "
+        f"mode={scope.get('mode')} ({_mode_description(scope.get('mode'))})"
     )
     note = scope.get("taxonomy_switch_note")
     if note:
@@ -1293,16 +1470,16 @@ def render_overview(artifact: dict[str, Any], artifact_path: str | Path,
     table_rows = []
     for y in result["years"]:
         table_rows.append([
-            y["target_year"], y["as_of"], y["taxonomy"], y["verdict"],
+            y["target_year"], y["as_of"], y["taxonomy"], y.get("mode"), y["verdict"],
             y["n_industries"], y["n_universe_listed_asof"], y["n_industry_unknown"],
             f"{y['ok_cells']}/{y['cells']}",
             f"{(y['ok_rate'] or 0) * 100:.1f}%",
             y["run_id"] or "",
         ])
     lines += _render_table(
-        ["目标年", "as_of", "taxonomy", "verdict", "行业数", "上市数", "行业未知", "ok格", "ok率", "run_id"],
+        ["目标年", "as_of", "taxonomy", "mode", "verdict", "行业数", "上市数", "行业未知", "ok格", "ok率", "run_id"],
         table_rows,
-        ["right", "left", "left", "left", "right", "right", "right", "right", "right", "left"],
+        ["right", "left", "left", "left", "left", "right", "right", "right", "right", "right", "left"],
     )
     _cov_all = result.get("coverage") or {}
     if _cov_all.get("n_cells"):
@@ -1340,7 +1517,9 @@ def render_overview(artifact: dict[str, Any], artifact_path: str | Path,
         )
         lines.append(f"    公式: {meta_m['formula']}")
     lines.append("")
-    lines.append("【taxonomy 切换与标签口径（L latest-restated，务必读）】")
+    overview_modes = {str(y.get("mode")) for y in result["years"]}
+    overview_mode = next(iter(overview_modes)) if len(overview_modes) == 1 else "mixed"
+    lines.append(f"【taxonomy 切换与标签口径（{_mode_description(overview_mode)}，务必读）】")
     for y in result["years"]:
         yobj = artifact["years"][str(y["target_year"])]
         lp = yobj.get("label_profile")
@@ -1355,7 +1534,13 @@ def render_overview(artifact: dict[str, Any], artifact_path: str | Path,
             f"basis={basis}; certified_true={lp.get('certified_true_count')}; "
             f"pit_verified={lp.get('pit_verified_true_count')}"
         )
-    lines.append("  说明: 成员为每 taxonomy 最新标签回填；同 taxonomy 内各年成员相同，非逐期 as-of 历史分类。")
+    if overview_mode == "A":
+        lines.append(
+            "  说明: 成员为逐期 as-of 动态选择（每只股票取 available_at <= as_of 当日 15:00 的最新可得"
+            "逐期标签），不是 latest-restated 回填；未认证近似、非 PIT 认证、不可回测。"
+        )
+    else:
+        lines.append("  说明: 成员为每 taxonomy 最新标签回填；同 taxonomy 内各年成员相同，非逐期 as-of 历史分类。")
     lines.append("")
     lines.append("【未覆盖 / 只做近似（不造数）】")
     for item in result.get("not_covered") or []:
@@ -1383,8 +1568,8 @@ def render_catalog(result: dict[str, Any]) -> list[str]:
     lines.append("【可用目标年（--year）与 as-of / taxonomy】")
     rows = []
     for y in result["years"]:
-        rows.append([y["target_year"], y["as_of"], y["taxonomy"], y["verdict"]])
-    lines += _render_table(["目标年", "as-of", "taxonomy", "verdict"], rows)
+        rows.append([y["target_year"], y["as_of"], y["taxonomy"], y.get("mode"), y["verdict"]])
+    lines += _render_table(["目标年", "as-of", "taxonomy", "mode", "verdict"], rows)
     return lines
 
 
@@ -1392,9 +1577,14 @@ def render_year(artifact: dict[str, Any], result: dict[str, Any]) -> list[str]:
     lines = _banner_lines()
     ym = result["year_meta"]
     cov = result["coverage"]
+    mode = str(ym.get("mode") or result.get("panel_mode") or "L")
+    label_heading = (
+        "A as-of 未认证近似（available_at<=cutoff 动态成员）"
+        if mode == "A" else "L latest-restated"
+    )
     lines.append(
         f"【目标年 {result['year']}】 as_of={result['as_of']}  taxonomy={result['taxonomy']} "
-        f"(versions={', '.join(result.get('taxonomy_versions') or [])})  mode=L latest-restated"
+        f"(versions={', '.join(result.get('taxonomy_versions') or [])})  mode={_mode_description(mode)}"
     )
     lines.append(
         f"verdict={ym.get('verdict')}  reason_codes={ym.get('reason_codes')}  run_id={ym.get('run_id')}"
@@ -1417,17 +1607,21 @@ def render_year(artifact: dict[str, Any], result: dict[str, Any]) -> list[str]:
     if lp:
         rd = ", ".join(f"{k}×{v}" for k, v in (lp.get("report_date_counts") or {}).items())
         lines.append(
-            f"行业标签(L latest-restated): report_date={rd}; available_at={lp.get('available_at_min')}.."
+            f"行业标签({label_heading}): report_date={rd}; available_at={lp.get('available_at_min')}.."
             f"{lp.get('available_at_max')}; basis={lp.get('availability_basis_counts')}; "
             f"certified_true={lp.get('certified_true_count')}; pit_verified={lp.get('pit_verified_true_count')}"
         )
     lines.append(
-        f"标签成员口径: {ym.get('taxonomy_note') or LATEST_LABEL_TAXONOMY_NOTE}"
+        "标签成员口径: "
+        + str(
+            ym.get("taxonomy_note")
+            or (ASOF_LABEL_TAXONOMY_NOTE if mode == "A" else LATEST_LABEL_TAXONOMY_NOTE)
+        )
     )
     derived = result.get("non_pit_latest_only_derived_inputs") or {}
     if derived:
         lines.append(
-            "非 PIT 派生输入（仅 L 描述；NON_PIT）: "
+            f"非 PIT 派生输入（仅 {mode} 描述性路径；NON_PIT）: "
             f"present={derived.get('present')}  fields_stock_year_counts={derived.get('fields_stock_year_counts')}  "
             f"n_stocks={derived.get('n_stocks')}  source={derived.get('source')}"
         )
@@ -1557,6 +1751,16 @@ def render_top(result: dict[str, Any]) -> list[str]:
 def render_industry(result: dict[str, Any]) -> list[str]:
     lines = _banner_lines()
     label = f"{result['industry_code']} {('/'.join(result.get('industry_names') or []))}"
+    mode = str(result.get("panel_mode") or "mixed")
+    if mode == "A":
+        membership_hint = (
+            "A 模式逐期 as-of 未认证近似（每只股票取 available_at <= as_of 15:00 的最新可得逐期标签；"
+            "非 PIT 认证，不可回测）。"
+        )
+    else:
+        membership_hint = (
+            "L 模式最新标签回填（每 taxonomy 最新），非逐期 as-of 历史成员，非 PIT。"
+        )
     if result.get("metric") is not None:
         meta = result["metric_meta"]
         lines.append(
@@ -1591,7 +1795,10 @@ def render_industry(result: dict[str, Any]) -> list[str]:
             ["right", "left", "right", "right", "left"],
         )
         lines.append("")
-        lines.append("提示: 2018–2023 用 csrc_2012、2024 用 capco_association（taxonomy 切换不可严格同比）；L 为最新标签回填，非 PIT。")
+        lines.append(
+            "提示: 2018–2023 用 csrc_2012、2024 用 capco_association（taxonomy 切换不可严格同比）；"
+            + membership_hint
+        )
         return lines
     history = result.get("history") or []
     years = [h["year"] for h in history]
@@ -1603,7 +1810,7 @@ def render_industry(result: dict[str, Any]) -> list[str]:
     lines.append(
         "as_of: " + ", ".join(f"{h['year']}→{h['as_of']}" for h in history)
         + "；taxonomy 切换：2018–2023 用 csrc_2012、2024 用 capco_association（不可严格同比）；"
-        "L 模式最新标签回填（每 taxonomy 最新），非逐期 as-of 历史成员，非 PIT。"
+        + membership_hint
     )
     if result.get("missing_years"):
         lines.append(f"缺失年份（该行业在该年无行，不填数）: {result['missing_years']}")
@@ -1623,6 +1830,7 @@ def render_industry(result: dict[str, Any]) -> list[str]:
     rows.append(["成员数 n_stocks", "count"] + [str(h.get("n_stocks")) for h in history])
     rows.append(["财务目标年有效", "count"] + [str(h.get("n_financial_valid")) for h in history])
     rows.append(["价格/股本有效", "count"] + [str(h.get("n_price_valid")) for h in history])
+    rows.append(["mode", ""] + [str(h.get("mode")) for h in history])
     rows.append(["taxonomy", ""] + [str(h["taxonomy"]) for h in history])
     rows.append(["taxonomy_version", ""] + [str(h.get("taxonomy_version")) for h in history])
     lines += _render_table(headers, rows, ["left", "left"] + ["right"] * len(years))
@@ -1676,10 +1884,20 @@ def _parse_years(spec: str | None) -> list[int]:
 def _build_definition(
     base_def: dict[str, Any], *, target_year: int, as_of: date, taxonomy: str,
     level: str, lookback_years: int, hurdle: float, hurdle_basis: str,
+    membership: str = "latest",
 ) -> dict[str, Any]:
+    membership = _validate_membership(membership)
+    panel_mode = _panel_mode_for_membership(membership)
     definition = copy.deepcopy(base_def)
     definition["mode"] = "industry_panel"
-    definition["name"] = f"industry_history_{target_year}_{taxonomy}_{as_of.isoformat()}_L_research_approx"
+    if panel_mode == "A":
+        definition["name"] = (
+            f"industry_history_{target_year}_{taxonomy}_{as_of.isoformat()}_A_asof_uncertified_approx"
+        )
+    else:
+        definition["name"] = (
+            f"industry_history_{target_year}_{taxonomy}_{as_of.isoformat()}_L_research_approx"
+        )
     definition["market"] = {
         **definition.get("market", {}),
         "taxonomy": taxonomy,
@@ -1689,7 +1907,7 @@ def _build_definition(
         "hurdle_basis": hurdle_basis,
     }
     definition["panel"] = {
-        "mode": "L",
+        "mode": panel_mode,
         "as_of": as_of.isoformat(),
         "taxonomy": taxonomy,
         "level": level,
@@ -1706,25 +1924,52 @@ def _build_definition(
     definition["walk_forward"] = None
     definition["rule_selected_on"] = None
     definition["rule_selection"] = None
-    definition["research"] = {
-        "run_ablation": False,
-        "panel_purpose": (
+    if panel_mode == "A":
+        panel_purpose = (
+            "industry history research approximation (D7): A as-of uncertified approximation; "
+            "dynamic as-of industry membership (available_at <= as_of cutoff proxy; CSMAR Indcd labels "
+            "certified=False); l_descriptive original-first financials (allow_latest=True; cutoff=as_of 15:00 "
+            "still enforced) + not_mapped derived ledger (cutoff-filtered, NON_PIT); "
+            "NOT PIT certified; NOT backtest eligible; NOT alpha; NOT investment advice"
+        )
+        panel_note = (
+            "research approximation; A as-of uncertified dynamic membership; taxonomy labels certified=False "
+            "(available_at proxy); l_descriptive original-first + cutoff + not_mapped derived ledger "
+            "(cutoff-filtered); NOT PIT certified; NOT backtest eligible; NOT alpha; "
+            "not for A/B backtest or investment advice"
+        )
+    else:
+        panel_purpose = (
             "industry history research approximation (D5): L latest-restated descriptive; "
             "non-certified taxonomy labels (available_at proxy); original-first cleaned financials; "
             "NOT PIT; NOT backtest eligible; NOT alpha; NOT investment advice"
-        ),
+        )
+        panel_note = (
+            "research approximation; taxonomy labels certified=False; L latest-restated labels; "
+            "not for A/B backtest or investment advice"
+        )
+    definition["research"] = {
+        "run_ablation": False,
+        "panel_purpose": panel_purpose,
     }
-    definition["panel_note"] = (
-        "research approximation; taxonomy labels certified=False; L latest-restated labels; "
-        "not for A/B backtest or investment advice"
-    )
+    definition["panel_note"] = panel_note
     return definition
 
 
 def _label_profile(
-    data: Any, *, as_of: date, taxonomy: str, level: str
+    data: Any, *, as_of: date, taxonomy: str, level: str, membership: str = "latest"
 ) -> dict[str, Any]:
-    """L 模式实际选中的行业标签（与 compute_industry_panel 同口径：无 cutoff、per-taxonomy 最新）。"""
+    """实际选中的行业标签（与 compute_industry_panel 同口径）。
+
+    A：as_of 当日 15:00 cutoff 下 available_at<=cutoff 的最新可得逐期标签（allow_latest=False）；
+    L：无 cutoff、per-taxonomy 最新标签（latest-restated）。
+    """
+    membership = _validate_membership(membership)
+    cutoff = (
+        datetime(as_of.year, as_of.month, as_of.day, 15, 0)
+        if membership == "asof" else None
+    )
+    allow_latest = membership == "latest"
     listed = [sec for sec in data.securities() if sec.is_listed_as_of(as_of)]
     report_dates: Counter[str] = Counter()
     bases: Counter[str] = Counter()
@@ -1735,8 +1980,8 @@ def _label_profile(
     pit_verified_true = 0
     for sec in listed:
         obs = data.industry_as_of(
-            sec.stock_code, None, taxonomy=taxonomy, level=level,
-            certified_only=False, allow_latest=True,
+            sec.stock_code, cutoff, taxonomy=taxonomy, level=level,
+            certified_only=False, allow_latest=allow_latest,
         )
         if obs is None:
             n_unknown += 1
@@ -1751,8 +1996,16 @@ def _label_profile(
         "taxonomy": taxonomy,
         "level": level,
         "selection": (
-            "L latest-restated: per-stock latest label for this taxonomy with no cutoff "
-            "(max report_date, available_at, evidence_id); NOT as-of historical membership"
+            (
+                "A as-of uncertified: per-stock latest label with available_at <= as_of 15:00 cutoff "
+                "(certified_only=False, allow_latest=False); dynamic as-of membership; "
+                "uncertified approximation, NOT PIT certified"
+            )
+            if membership == "asof"
+            else (
+                "L latest-restated: per-stock latest label for this taxonomy with no cutoff "
+                "(max report_date, available_at, evidence_id); NOT as-of historical membership"
+            )
         ),
         "n_listed_asof": len(listed),
         "n_with_label": n_with_label,
@@ -1841,6 +2094,7 @@ def build_history(
     hurdle: float = 0.10,
     lookback_years: int = 5,
     level: str = "L1",
+    membership: str = "asof",
     date_from: str | None = None,
     date_to: str | None = None,
     runs_dir: str | Path | None = None,
@@ -1848,7 +2102,7 @@ def build_history(
     csv_path: str | Path | None = None,
     verbose: bool = True,
 ) -> dict[str, Any]:
-    """重算 industry_history artifact：单进程加载一次数据，逐 as-of 年调用 run_backtest（panel L）。"""
+    """重算 industry_history artifact：单进程加载一次数据，逐 as-of 年调用 run_backtest（panel A 或 L）。"""
     from app.core.backtest import run_backtest
     from app.core.backtest.contracts import ENGINE_VERSION, PANEL_FORMULA_VERSION, BacktestError
 
@@ -1864,6 +2118,8 @@ def build_history(
         raise ScreenError(f"--lookback-years 必须是正整数，得到 {lookback_years!r}")
     if level != "L1":
         raise ScreenError(f"--level 目前只支持 L1（L2 未在本次 16 指标面板中产出），得到 {level!r}")
+    membership = _validate_membership(membership)
+    panel_mode = _panel_mode_for_membership(membership)
     target_years = sorted(set(years or list(DEFAULT_TARGET_YEARS)))
     as_of_by_year = {str(y): _as_of_for_target_year(y) for y in target_years}
     taxonomy_by_year = {str(y): _taxonomy_for_as_of(as_of_by_year[str(y)]) for y in target_years}
@@ -1871,7 +2127,7 @@ def build_history(
     max_as_of = max(as_of_by_year.values())
     effective_from = date_from or (min_as_of - timedelta(days=lookback_years * 366 + 30)).isoformat()
     effective_to = date_to or max_as_of.isoformat()
-    output_path = Path(output).expanduser() if output else DEFAULT_ARTIFACT
+    output_path = Path(output).expanduser() if output else _default_artifact_for(membership)
     runs_root = Path(runs_dir).expanduser() if runs_dir else output_path.parent / "runs"
     if db_path is None:
         db_path = _default_db_path()
@@ -1881,6 +2137,7 @@ def build_history(
 
     log(f"target_years={target_years}; as_of_by_year={as_of_text}")
     log(f"taxonomy_by_year={taxonomy_by_year}; lookback={lookback_years}; hurdle={hurdle}; level={level}")
+    log(f"membership={membership}; panel_mode={panel_mode}; labels={panel_mode} mode")
     log(f"source={source}; date_from={effective_from}; date_to={effective_to}; output={output_path}")
     t0 = time.time()
     data_source: dict[str, Any] = {
@@ -1936,6 +2193,9 @@ def build_history(
     base_def = _read_json_file(L_DEFINITION_TEMPLATE, "L 定义模板")
     if not isinstance(base_def, dict):
         raise ScreenError(f"L 定义模板不是 JSON 对象: {L_DEFINITION_TEMPLATE}")
+    label_taxonomy_note = (
+        ASOF_LABEL_TAXONOMY_NOTE if panel_mode == "A" else LATEST_LABEL_TAXONOMY_NOTE
+    )
     year_objects: dict[str, Any] = {}
     run_artifacts: dict[str, str] = {}
     snapshot_hashes: set[str] = set()
@@ -1947,19 +2207,20 @@ def build_history(
         definition = _build_definition(
             base_def, target_year=target, as_of=as_of, taxonomy=taxonomy, level=level,
             lookback_years=lookback_years, hurdle=float(hurdle), hurdle_basis="after_tax",
+            membership=membership,
         )
         t1 = time.time()
-        log(f"computing target_year={target} as_of={as_of.isoformat()} taxonomy={taxonomy} ...")
+        log(f"computing target_year={target} as_of={as_of.isoformat()} taxonomy={taxonomy} mode={panel_mode} ...")
         try:
             run = run_backtest(definition, data)
         except BacktestError as exc:
             raise ScreenError(f"target_year={target} industry_panel 运行失败: {exc}") from exc
         elapsed = time.time() - t1
         payload = run["payload"]
-        if payload.get("mode") != "L" or payload.get("backtest_eligible") is not False:
+        if payload.get("mode") != panel_mode or payload.get("backtest_eligible") is not False:
             raise ScreenError(
                 f"target_year={target}: 引擎返回 mode={payload.get('mode')!r} "
-                f"backtest_eligible={payload.get('backtest_eligible')!r}，不是 L 研究用近似路径"
+                f"backtest_eligible={payload.get('backtest_eligible')!r}，不是请求的 {panel_mode} 研究用近似路径"
             )
         if payload.get("taxonomy") != taxonomy:
             raise ScreenError(
@@ -1977,8 +2238,10 @@ def build_history(
                 "（不可生成空面板；请检查 taxonomy/数据）"
             )
         for row in rows:
-            if row.get("mode") != "L" or row.get("backtest_eligible") is not False:
-                raise ScreenError(f"target_year={target}: 行业行 {row.get('industry_code')} 不是 L/非回测")
+            if row.get("mode") != panel_mode or row.get("backtest_eligible") is not False:
+                raise ScreenError(
+                    f"target_year={target}: 行业行 {row.get('industry_code')} 不是 {panel_mode}/非回测"
+                )
         industries = [_industry_row(row) for row in rows]
         snap = run.get("snapshot_hash")
         snapshot_hashes.add(str(snap))
@@ -1987,14 +2250,20 @@ def build_history(
                 f"target_year={target}: run snapshot_hash={snap} 与 data.snapshot_manifest()="
                 f"{source_snapshot_hash} 不一致（数据快照计算不稳定）"
             )
-        run_file = runs_root / f"panel_L_{as_of.isoformat()}_{taxonomy}.json"
+        run_file = runs_root / (
+            f"panel_A_{as_of.isoformat()}_{taxonomy}_A.json"
+            if panel_mode == "A"
+            else f"panel_L_{as_of.isoformat()}_{taxonomy}.json"
+        )
         _write_json(run_file, run)
         try:
             run_artifact = os.path.relpath(run_file, output_path.parent)
         except ValueError:
             run_artifact = str(run_file)
         run_artifacts[yk] = run_artifact
-        label_profile = _label_profile(data, as_of=as_of, taxonomy=taxonomy, level=level)
+        label_profile = _label_profile(
+            data, as_of=as_of, taxonomy=taxonomy, level=level, membership=membership
+        )
         cov = _coverage_summary({
             "industries": industries,
             "n_universe_listed_asof": payload.get("n_universe_listed_asof"),
@@ -2007,7 +2276,7 @@ def build_history(
             "as_of": as_of.isoformat(),
             "taxonomy": taxonomy,
             "taxonomy_versions": sorted({r.get("taxonomy_version") for r in industries}),
-            "mode": "L",
+            "mode": panel_mode,
             "backtest_eligible": False,
             "verdict": run.get("verdict"),
             "reason_codes": run.get("reason_codes") or [],
@@ -2030,7 +2299,7 @@ def build_history(
             "non_pit_latest_only_derived_inputs": derived,
             "definition": run.get("definition"),
             "run_artifact": run_artifact,
-            "taxonomy_note": LATEST_LABEL_TAXONOMY_NOTE,
+            "taxonomy_note": label_taxonomy_note,
         }
         ok_cells = cov["ok_cells"]
         total_cells = cov["cells"]
@@ -2042,15 +2311,79 @@ def build_history(
     if len(snapshot_hashes) != 1 and snapshot_hashes:
         raise ScreenError(f"各年 run 的 snapshot_hash 不一致: {sorted(snapshot_hashes)}")
     built_at = datetime.now().astimezone().isoformat(timespec="seconds")
+    if panel_mode == "A":
+        guard = {
+            "path": (
+                "app/core/backtest/fundamentals.py::annual_l_latest_allowed + "
+                "annual_period_financial_at (l_descriptive original-first; allow_latest=True; "
+                "cutoff = as_of 15:00 still enforced)"
+            ),
+            "policy": (
+                "l_descriptive / original-first (allow_latest=True; cutoff = as_of 15:00 still enforced): "
+                "keep original_confirmed×first_observed|original|correction and "
+                "same_day_quarterly_prior_year×first_observed|original; exclude unverified "
+                "restatement/later revision/later observed; null on missing (no suspect/zero fill); "
+                "plus separate not_mapped derived ledger (interest_bearing_debt/capex) merged for "
+                "allow_latest only and cutoff-filtered (available_at <= cutoff); NON_PIT; "
+                "NOT PIT certified; NOT backtest eligible"
+            ),
+        }
+        panel_mode_text = (
+            "A (as-of uncertified approximation; dynamic as-of membership via available_at<=as_of 15:00 "
+            "label proxy; certified=False; pit_verified=False; financial l_descriptive original-first + cutoff "
+            "+ not_mapped derived ledger cutoff-filtered; NOT PIT certified; NOT backtest eligible)"
+        )
+        annual_policy_text = (
+            "l_descriptive original-first + cutoff + not_mapped derived ledger (cutoff-filtered); "
+            "NOT PIT certified; NOT backtest eligible"
+        )
+        engine_mode_text = (
+            "A; backtest_eligible=false; pit_only=false; latest_restated_used=false; "
+            "certified=false; pit_verified=false"
+        )
+        taxonomy_basis_note = (
+            "all labels certified=False; pit_verified=False; available_at from statutory deadline / "
+            "annual-report visible proxy; A selects per-stock latest label with available_at <= as_of 15:00 "
+            "cutoff (allow_latest=False); dynamic as-of membership, uncertified approximation, "
+            "NOT PIT certified"
+        )
+        membership_selection = (
+            "A as-of: per-stock latest label with available_at <= as_of 15:00 cutoff "
+            "(certified_only=False, allow_latest=False); dynamic as-of membership; "
+            "uncertified approximation, NOT PIT certified"
+        )
+        taxonomy_switch_note = ASOF_TAXONOMY_SWITCH_NOTE
+    else:
+        guard = {
+            "path": "app/core/backtest/fundamentals.py::annual_l_latest_allowed",
+            "policy": (
+                "l_descriptive / original-first: keep original_confirmed×first_observed|original|correction "
+                "and same_day_quarterly_prior_year×first_observed|original; exclude unverified "
+                "restatement/later revision/later observed; null on missing (no suspect/zero fill)"
+            ),
+        }
+        panel_mode_text = "L (latest-restated descriptive only)"
+        annual_policy_text = "l_descriptive original-first (see guard)"
+        engine_mode_text = "L; backtest_eligible=false; pit_only=false; latest_restated_used=true"
+        taxonomy_basis_note = (
+            "all labels certified=False; available_at from statutory deadline / annual-report visible proxy; "
+            "L selects latest label per taxonomy (latest-restated), NOT as-of historical membership"
+        )
+        membership_selection = (
+            "L latest-restated: per-stock latest label for this taxonomy with no cutoff "
+            "(max report_date, available_at, evidence_id); NOT as-of historical membership"
+        )
+        taxonomy_switch_note = TAXONOMY_SWITCH_NOTE
     taxonomy_basis = {
         "by_target_year": taxonomy_by_year,
         "as_of_by_target_year": as_of_text,
         "rule": "as_of year <= 2024 → csrc_2012 (L1); as_of year >= 2025 → capco_association (L1)",
         "certified": False,
-        "note": (
-            "all labels certified=False; available_at from statutory deadline / annual-report visible proxy; "
-            "L selects latest label per taxonomy (latest-restated), NOT as-of historical membership"
-        ),
+        "pit_verified": False,
+        "panel_mode": panel_mode,
+        "membership": membership,
+        "selection": membership_selection,
+        "note": taxonomy_basis_note,
     }
     provenance = {
         "kind": "industry_history_build",
@@ -2064,25 +2397,23 @@ def build_history(
         "snapshot_manifest": snapshot_manifest,
         "staging_warnings": staging_warnings,
         "source_manifest": staging_manifest,
+        "membership": {
+            "requested": membership,
+            "panel_mode": panel_mode,
+            "selection": membership_selection,
+        },
         "engine": {
             "engine_version": ENGINE_VERSION,
             "panel_formula_version": PANEL_FORMULA_VERSION,
             "definition_template": str(L_DEFINITION_TEMPLATE.relative_to(ROOT)),
-            "guard": {
-                "path": "app/core/backtest/fundamentals.py::annual_l_latest_allowed",
-                "policy": (
-                    "l_descriptive / original-first: keep original_confirmed×first_observed|original|correction "
-                    "and same_day_quarterly_prior_year×first_observed|original; exclude unverified "
-                    "restatement/later revision/later observed; null on missing (no suspect/zero fill)"
-                ),
-            },
-            "panel_mode": "L (latest-restated descriptive only)",
-            "annual_metric_value_policy": "l_descriptive original-first (see guard)",
+            "guard": guard,
+            "panel_mode": panel_mode_text,
+            "annual_metric_value_policy": annual_policy_text,
             "hurdle": float(hurdle),
             "hurdle_basis": "after_tax",
             "lookback_years": lookback_years,
             "level": level,
-            "mode": "L; backtest_eligible=false; pit_only=false; latest_restated_used=true",
+            "mode": engine_mode_text,
         },
         "taxonomy_basis": taxonomy_basis,
         "run_artifacts": run_artifacts,
@@ -2099,12 +2430,18 @@ def build_history(
             )
         except AttributeError:
             pass
+    if panel_mode == "A":
+        artifact_id = (
+            f"industry_history_{target_years[0]}_{target_years[-1]}_A_asof_uncertified_approx_{source}"
+        )
+    else:
+        artifact_id = (
+            f"industry_history_{target_years[0]}_{target_years[-1]}_L_research_approx_{source}"
+        )
     artifact: dict[str, Any] = {
         "schema_version": SCHEMA_VERSION,
         "kind": "industry_history",
-        "artifact_id": (
-            f"industry_history_{target_years[0]}_{target_years[-1]}_L_research_approx_{source}"
-        ),
+        "artifact_id": artifact_id,
         "generated_at": built_at,
         "trust": _default_trust(),
         "scope": {
@@ -2115,16 +2452,17 @@ def build_history(
             "lookback_years": lookback_years,
             "hurdle": float(hurdle),
             "hurdle_basis": "after_tax",
-            "mode": "L",
+            "mode": panel_mode,
+            "membership": membership,
             "panel_formula_version": PANEL_FORMULA_VERSION,
             "metric_count": len(METRIC_NAMES),
-            "taxonomy_switch_note": TAXONOMY_SWITCH_NOTE,
+            "taxonomy_switch_note": taxonomy_switch_note,
             "old_artifact_note": OLD_POLLUTED_ARTIFACT_NOTE,
         },
         "metrics_catalog": {m: dict(meta) for m, meta in METRIC_CATALOG.items()},
         "years": year_objects,
-        "not_covered": [dict(item) for item in NOT_COVERED],
-        "limitations": list(LIMITATIONS),
+        "not_covered": _not_covered_for_membership(membership),
+        "limitations": _limitations_for_membership(membership),
         "provenance": provenance,
     }
     coverage = _compute_coverage(artifact, METRIC_CATALOG)
@@ -2151,6 +2489,8 @@ def build_history(
         "trust": _default_trust(),
         "artifact": _artifact_meta(artifact, output_path),
         "source": provenance["source"],
+        "membership": membership,
+        "panel_mode": panel_mode,
         "data_snapshot_hash": provenance["data_snapshot_hash"],
         "target_years": target_years,
         "as_of_by_target_year": as_of_text,
@@ -2179,6 +2519,7 @@ def _build_summary_lines(summary: dict[str, Any]) -> list[str]:
     lines = [
         TRUST_BANNER,
         f"artifact: {summary['artifact']['path']}  ({summary['build_seconds']}s, source={summary['source']})",
+        f"mode: {summary.get('panel_mode', 'L')}（membership={summary.get('membership', 'latest')}）",
         f"snapshot_hash: {summary['data_snapshot_hash']}",
         f"目标年: {summary['target_years']}；行业数/年: {summary['n_industries_by_year']}",
         f"指标格 ok: {summary['cells_ok']}/{summary['cells_total']} ({summary['cells_ok_rate']})",
@@ -2203,6 +2544,7 @@ def _run_build_cli(args: Any) -> int:
         hurdle=args.hurdle,
         lookback_years=args.lookback_years,
         level=args.level,
+        membership=args.membership,
         date_from=args.date_from,
         date_to=args.date_to,
         runs_dir=args.runs_dir,
@@ -2235,10 +2577,15 @@ EPILOG = """\
   python scripts/industry_screen.py --metric capex_to_ocf --max 0.30 --year 2024
   python scripts/industry_screen.py --industry 制造业
   python scripts/industry_screen.py --industry C --metric roic_nopat_median
-  python scripts/industry_screen.py --build --source db --write-csv   # 只读 DB，写 planning artifact；不写 DB
+  python scripts/industry_screen.py --build --source db --write-csv   # 默认 asof=A（逐期 as-of 未认证近似）；只读 DB，不写 DB
+  python scripts/industry_screen.py --build --membership latest --source db   # 旧 L（latest-restated），默认写旧 artifact 路径
 
 说明:
   * --year 是目标财年 target_year（2018–2024）；as-of = 目标年+1 的 5 月 6 日（--as-of 2025-05-06 对应 --year 2024）。
+  * --membership asof（默认）= mode A：逐期 as-of 动态行业成员（available_at <= as_of 15:00 的最新可得标签），
+    未认证近似、非 PIT 认证、backtest_eligible=false；默认 artifact industry_history_asof.json。
+  * --membership latest = 旧 mode L：每 taxonomy 最新标签回填（latest-restated），未给 --output 时仍写旧 L artifact 路径。
+  * 默认 --artifact 读 A artifact；旧 L artifact 用 --artifact 指定仍可读取。
   * --metric 不给 --year 时跨全部年份筛选；--top 不给 --year 时默认最新目标年（结果里 year_selection=latest_year_default）。
   * --min/--max 只过滤有值单元；null 不参与比较、不当作 0；阈值排除的 null 行数在结果中披露。
   * ratio 均为小数（0.10=10%）；缺数显示 null+原因（--year 表下方列空值原因；--json 每个 cell 带 null_reason）。
@@ -2260,14 +2607,14 @@ def _build_parser() -> argparse.ArgumentParser:
         prog="industry_screen.py",
         description=(
             f"{TRUST_BANNER}。\n"
-            "行业历史量化指标 + 行业筛选（D5 研究用近似；非官方认证 PIT）。"
+            "行业历史量化指标 + 行业筛选（D5/D7 研究用近似；非官方认证 PIT）。"
             "读 industry_history_v1 artifact；--build 只读 DB/staging 重算并写 planning artifact，不写 DB。"
         ),
         epilog=EPILOG,
         formatter_class=argparse.RawDescriptionHelpFormatter,
     )
     query = parser.add_argument_group("查询/筛选（读 artifact）")
-    query.add_argument("--artifact", default=None, help="industry_history_v1 artifact 路径（默认 planning/industry/industry_history.json）")
+    query.add_argument("--artifact", default=None, help="industry_history_v1 artifact 路径（默认 planning/2026-12-28-backtest-next/industry/industry_history_asof.json；旧 L 可用 --artifact 指定）")
     query.add_argument("--year", default=None, help="目标财年（target_year，2018–2024）；as-of = 次年 5 月 6 日")
     query.add_argument("--as-of", dest="as_of", default=None, help="as-of 日期（如 2025-05-06），映射到对应目标年")
     query.add_argument("--metric", default=None, help="指标名（16 个之一；见 --list-metrics）")
@@ -2278,13 +2625,14 @@ def _build_parser() -> argparse.ArgumentParser:
     query.add_argument("--ascending", action="store_true", help="反向排名（取 bottom：higher_better 低→高、lower_better 高→低；仅 --metric 或 --top）")
     query.add_argument("--json", action="store_true", help="结构化 JSON 输出（同样带 trust_banner/trust）")
     query.add_argument("--list-metrics", action="store_true", help="列出 16 指标及其口径/单位/方向")
-    query.add_argument("--list-years", action="store_true", help="列出 artifact 中的目标年/as-of/taxonomy")
+    query.add_argument("--list-years", action="store_true", help="列出 artifact 中的目标年/as-of/taxonomy/mode")
     build = parser.add_argument_group("重算 artifact（--build；只读 DB/staging，不写 DB）")
-    build.add_argument("--build", action="store_true", help="运行 industry_panel L 逐期重算并写 artifact（不写正式库）")
+    build.add_argument("--build", action="store_true", help="运行 industry_panel 逐期重算并写 artifact（默认 A；不写正式库）")
+    build.add_argument("--membership", choices=("asof", "latest"), default="asof", help="--build 行业成员口径：asof（默认，mode A 逐期 as-of 未认证近似）| latest（旧 mode L latest-restated）；仅 --build 使用")
     build.add_argument("--source", choices=("db", "staging"), default="db", help="--build 数据源（默认 db：正式库 backtest schema 只读；staging=parquet）")
     build.add_argument("--db-path", default=None, help="--build --source db 的 DuckDB 路径（默认正式库 data/valuedashboard.duckdb）")
     build.add_argument("--staging-dir", default=None, help="--build --source staging 的 staging 目录（默认最新 sina6-terminals staging）")
-    build.add_argument("--output", default=None, help="--build 输出 artifact JSON 路径（默认 planning/industry/industry_history.json）")
+    build.add_argument("--output", default=None, help="--build 输出 artifact JSON 路径（默认 asof → planning/2026-12-28-backtest-next/industry/industry_history_asof.json；latest → 旧 planning/2026-12-18-backtest-delivery/industry/industry_history.json）")
     build.add_argument("--years", default=None, help="--build 目标年（默认 2018-2024；支持 2018-2024 或逗号列表）")
     build.add_argument("--hurdle", type=float, default=0.10, help="--build ROIC hurdle（默认 0.10，即 10%%；after_tax）")
     build.add_argument("--lookback-years", type=int, default=5, help="--build 5 年窗口长度（默认 5）")
@@ -2313,7 +2661,8 @@ def _dispatch_query(
             yobj = artifact["years"][yk]
             rows.append({
                 "target_year": int(yk), "as_of": yobj.get("as_of"),
-                "taxonomy": yobj.get("taxonomy"), "verdict": yobj.get("verdict"),
+                "taxonomy": yobj.get("taxonomy"), "mode": yobj.get("mode"),
+                "verdict": yobj.get("verdict"),
                 "n_industries": len(yobj["industries"]),
             })
         return {
@@ -2395,6 +2744,11 @@ def main(argv: list[str] | None = None) -> int:
             if any(v is not None for v in query_flags) or args.ascending or args.list_metrics or args.list_years:
                 raise ScreenError("--build 不能与查询/筛选参数混用；查询请去掉 --build（读已有 artifact）")
             return _run_build_cli(args)
+        if args.membership != "asof":
+            raise ScreenError(
+                "--membership 仅用于 --build（asof|latest）；查询请去掉 --membership，"
+                "artifact 的 mode 已写入 artifact 本身"
+            )
         artifact_path = (
             Path(args.artifact).expanduser() if args.artifact else DEFAULT_ARTIFACT
         )

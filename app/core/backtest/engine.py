@@ -141,6 +141,8 @@ def _panel_verdict(payload: dict[str, Any]) -> tuple[str, list[str]]:
         return "FAIL", ["no_industry_panel_rows"]
     if mode == "L":
         return "PARTIAL", ["latest_restated_descriptive_only", "backtest_eligible=false"]
+    if mode == "A":
+        return "PARTIAL", ["asof_uncertified_approximation", "backtest_eligible=false"]
     unknown = int(payload.get("n_industry_unknown") or 0)
     if unknown:
         reasons.append("industry_unknown_present")

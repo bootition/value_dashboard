@@ -1,4 +1,4 @@
-"""行业面板（四维原始指标）：PIT P 模式 与 latest_restated L 模式严格分离。
+"""行业面板（四维原始指标）：PIT P / latest_restated L / as-of 未认证近似 A 三模式严格分离。
 
 维度（对应原始材料 273–407 与 reports/211 §4 / 212 §6；只输出原始事实，不做玄学总分）：
 1. 盈利与分布：roic_nopat_median / roic_nopat_median_5y / roic_operating_median_5y /
@@ -14,6 +14,11 @@
   ``available_at <= cutoff`` 且 ``certified=True``。未认证/缺失→指标 null + 原因。
 - L：显式 ``allow_latest=True``，读取当前最新值/最新分类，``backtest_eligible=False``；
   仅作描述性对照，不得进入 A/B 或组合。
+- A（as-of 未认证近似）：``cutoff`` 必填（默认 as_of 当天 15:00）；行业标签取
+  ``available_at <= cutoff`` 的最新可得逐期标签（CSMAR Indcd，不要求 certified）；财务走
+  l_descriptive original-first guard（allow_latest=True + cutoff，含 separate not_mapped
+  derived 账本且同样被 cutoff 过滤）、股本/估值 as-of；仍 certified=False、非官方 PIT 认证、
+  非回测资格（``backtest_eligible=False``）；仅描述性研究近似，不得进入 A/B 或组合。
 - 比值分母 <=0 保留原值/None 并标 ``INVALID_DENOMINATOR``，不截断不置 0。
 - 严格窗口：5 年指标需要窗口内每年都有有效观测，缺年 → None + ``missing_periods``。
 - PE/PB 历史分位：用 as_of 当时行业成员（披露 ``valuation_membership_basis=asof_cohort``）
@@ -137,8 +142,8 @@ def compute_industry_panel(
     hurdle_basis: str = "after_tax",
 ) -> dict[str, Any]:
     """计算 as_of 日行业面板。见模块说明；返回可直接 JSON 序列化的 dict。"""
-    if mode not in ("P", "L"):
-        raise ValueError(f"mode must be 'P' or 'L', got {mode!r}")
+    if mode not in ("P", "L", "A"):
+        raise ValueError(f"mode must be 'P', 'L' or 'A', got {mode!r}")
     if hurdle_basis not in ("after_tax", "pre_tax"):
         raise ValueError(f"hurdle_basis must be 'after_tax' or 'pre_tax', got {hurdle_basis!r}")
     as_of_day = as_date(as_of)
@@ -149,12 +154,19 @@ def compute_industry_panel(
     target_year = as_of_day.year - 1
     allow_latest = mode == "L"
     certified_only = mode == "P"
-    if mode == "P":
+    asof_uncertified = mode == "A"
+    # A uses the L original-first guard (l_descriptive) WITH a cutoff, so the separate
+    # not_mapped derived ledger (interest_bearing_debt/capex) is merged and cutoff-filtered.
+    financial_latest = mode in ("L", "A")
+    annual_policy = None
+    if mode in ("P", "A"):
         eff_cutoff = (
             dt.datetime.combine(as_of_day, dt.time(15, 0))
             if cutoff is None
             else (cutoff if isinstance(cutoff, dt.datetime) else dt.datetime.fromisoformat(str(cutoff)))
         )
+        if asof_uncertified and eff_cutoff > dt.datetime.combine(as_of_day, dt.time(15, 0)):
+            raise ValueError("as-of mode A cutoff must not be later than as_of 15:00")
     else:
         eff_cutoff = None
     window_years = list(range(target_year - lookback_years + 1, target_year + 1))
@@ -187,7 +199,8 @@ def compute_industry_panel(
         sm = build_stock_metrics(
             data, code, eff_cutoff,
             target_year=target_year, lookback_years=lookback_years,
-            certified_only=certified_only, allow_latest=allow_latest,
+            certified_only=certified_only, allow_latest=financial_latest,
+            annual_policy=annual_policy,
         )
         members.append(sm)
 
@@ -519,7 +532,7 @@ def compute_industry_panel(
             except BacktestError:
                 hist_missing_years.append(y)
                 continue
-            cutoff_y = dt.datetime.combine(val_day, dt.time(15, 0)) if mode == "P" else None
+            cutoff_y = dt.datetime.combine(val_day, dt.time(15, 0)) if mode in ("P", "A") else None
             # 年末点时，可用的最新年报为 y-1；用 data.financial_at 直接读取，不借道当前值
             y_pe: list[float] = []
             y_pb: list[float] = []
@@ -532,7 +545,8 @@ def compute_industry_panel(
                 obs_y, _prov_y = annual_period_financial_at(
                     data, code, dt.date(y - 1, 12, 31), cutoff_y,
                     fields=("parent_net_profit", "net_profit", "total_equity_parent", "total_equity"),
-                    certified_only=certified_only, allow_latest=allow_latest,
+                    certified_only=certified_only, allow_latest=financial_latest,
+                    annual_policy=annual_policy,
                 )
                 pnp = _parent_net_profit(obs_y) if obs_y else None
                 eq = _parent_equity(obs_y) if obs_y else None
@@ -630,7 +644,10 @@ def compute_industry_panel(
             },
             "warnings": (
                 ["latest_restated_view", "backtest_eligible=false"]
-                if mode == "L" else []
+                if mode == "L"
+                else ["asof_uncertified_view", "backtest_eligible=false"]
+                if asof_uncertified
+                else []
             ),
             "formula_version": PANEL_FORMULA_VERSION,
         })
@@ -638,12 +655,20 @@ def compute_industry_panel(
     warnings: list[str] = []
     if mode == "L":
         warnings.extend(["latest_restated_view", "backtest_eligible=false"])
-        if latest_only_used_fields:
-            warnings.append(
-                "latest_restated_uses_not_mapped_derived_inputs:"
-                + ",".join(sorted(latest_only_used_fields))
-                + ";NON_PIT;NOT_backtest_eligible"
-            )
+    elif asof_uncertified:
+        warnings.extend(["asof_uncertified_view", "backtest_eligible=false"])
+        warnings.append("industry_labels_uncertified_asof_available_at_proxy")
+    if mode in ("L", "A") and latest_only_used_fields:
+        prefix = (
+            "latest_restated_uses_not_mapped_derived_inputs:"
+            if mode == "L"
+            else "asof_uncertified_uses_not_mapped_derived_inputs:"
+        )
+        warnings.append(
+            prefix
+            + ",".join(sorted(latest_only_used_fields))
+            + ";NON_PIT;NOT_backtest_eligible"
+        )
     if unknown_codes:
         warnings.append(f"industry_unknown:{len(unknown_codes)}")
     result_payload = {
@@ -671,19 +696,29 @@ def compute_industry_panel(
             "valuation_membership_basis": "asof_cohort; historical points use raw close x historical shares",
         },
     }
-    if mode == "L":
+    if mode in ("L", "A"):
         # P payload stays byte-identical to the pre-fix code path (old P run
-        # artifact reproducible); only the descriptive L output declares use.
+        # artifact reproducible); only the descriptive L/A outputs declare use.
         result_payload["non_pit_latest_only_derived_inputs"] = {
             "present": bool(latest_only_used_fields),
             "fields_stock_year_counts": dict(sorted(latest_only_used_fields.items())),
             "n_stocks": len(latest_only_stocks),
             "source": LATEST_ONLY_DERIVED_SOURCE,
-            "policy": "L latest-restated descriptive only; review_status=not_mapped derived inputs; NOT PIT; NOT backtest eligible",
+            "policy": (
+                "L latest-restated descriptive only; review_status=not_mapped derived inputs; NOT PIT; NOT backtest eligible"
+                if mode == "L"
+                else "A as-of uncertified descriptive only; review_status=not_mapped derived inputs; NOT PIT; NOT backtest eligible"
+            ),
             "ledger": latest_only_manifest,
         }
         result_payload["panel_notes"]["latest_only_derived_inputs"] = (
-            "L mode only: ROIC/capex/fcf may consume not_mapped derived fields "
+            f"{mode} mode only: ROIC/capex/fcf may consume not_mapped derived fields "
             "interest_bearing_debt/capex from a separate non-PIT ledger; never in PIT snapshot/reads, never backtest eligible"
         )
+        if asof_uncertified:
+            result_payload["panel_notes"]["membership_basis"] = (
+                "A: per-stock latest industry label with available_at <= as_of 15:00 cutoff "
+                "(CSMAR Indcd; available_at = statutory-deadline or annual-report-visible proxy; "
+                "certified=False, pit_verified=False); dynamic as-of membership, uncertified approximation, NOT PIT"
+            )
     return result_payload

@@ -12,7 +12,9 @@ import json
 import os
 import subprocess
 import sys
+from datetime import date, datetime
 from pathlib import Path
+from types import SimpleNamespace
 from typing import Any
 
 import pytest
@@ -22,6 +24,7 @@ from scripts import industry_screen as isc
 ROOT = Path(__file__).resolve().parents[2]
 SCRIPT = ROOT / "scripts/industry_screen.py"
 REAL_ARTIFACT = ROOT / ".planning/2026-12-18-backtest-delivery/industry/industry_history.json"
+REAL_ASOF_ARTIFACT = ROOT / ".planning/2026-12-28-backtest-next/industry/industry_history_asof.json"
 UNITS = {m: meta["unit"] for m, meta in isc.METRIC_CATALOG.items()}
 BANNER_KEYWORDS = ("研究用近似", "非官方认证", "不构成 alpha", "投资建议")
 
@@ -1055,6 +1058,8 @@ def test_cli_subprocess_help_and_argparse_error_carry_banner() -> None:
     )
     assert help_run.returncode == 0
     assert isc.TRUST_BANNER in help_run.stdout
+    assert "--membership" in help_run.stdout
+    assert "industry_history_asof.json" in help_run.stdout
     bad_run = subprocess.run(
         [sys.executable, str(SCRIPT), "--no-such-flag"], cwd=str(ROOT), capture_output=True,
         text=True, encoding="utf-8", errors="replace", env=env, timeout=120, check=False,
@@ -1072,7 +1077,7 @@ def test_real_cli_under_gbk_console_does_not_crash() -> None:
     env.pop("PYTHONIOENCODING", None)
     env.pop("PYTHONUTF8", None)
     run = subprocess.run(
-        [sys.executable, str(SCRIPT), "--year", "2024"],
+        [sys.executable, str(SCRIPT), "--artifact", str(REAL_ARTIFACT), "--year", "2024"],
         cwd=str(ROOT), capture_output=True, env=env, timeout=120, check=False,
     )
     assert run.returncode == 0, run.stderr.decode("utf-8", "replace")
@@ -1088,3 +1093,452 @@ def test_real_cli_under_gbk_console_does_not_crash() -> None:
             break
     assert decoded is not None, "stdout 解码后未找到信任横幅/年份（可能控制台编码异常）"
     assert "非官方认证" in decoded and "制造业" in decoded
+
+
+# ── mode A（逐期 as-of 未认证近似）/ membership（D7）──────────────────────
+
+
+def _asof_artifact() -> dict[str, Any]:
+    """把 L fixture 转成结构等价的 A artifact（mode A / 逐期 as-of 声明）。"""
+    art = copy.deepcopy(_artifact())
+    art["artifact_id"] = "industry_history_fixture_2023_2024_A_asof_uncertified_approx"
+    art["scope"].update({
+        "mode": "A",
+        "membership": "asof",
+        "taxonomy_switch_note": "2023 csrc_2012; 2024 capco_association; A as-of dynamic membership",
+    })
+    for target, yobj in art["years"].items():
+        yobj["mode"] = "A"
+        yobj["verdict"] = "PARTIAL"
+        yobj["reason_codes"] = ["asof_uncertified_approximation", "backtest_eligible=false"]
+        yobj["panel_warnings"] = [
+            "asof_uncertified_view", "backtest_eligible=false",
+            "industry_labels_uncertified_asof_available_at_proxy",
+        ]
+        yobj["panel_notes"] = {
+            "units": "ratio decimals",
+            "membership_basis": (
+                "A: per-stock latest industry label with available_at <= as_of 15:00 cutoff "
+                "(CSMAR Indcd; certified=False, pit_verified=False); dynamic as-of membership, "
+                "uncertified approximation, NOT PIT"
+            ),
+        }
+        profile = _label_profile(int(target), int(yobj["n_universe_listed_asof"]), yobj["taxonomy"])
+        profile["selection"] = (
+            "A as-of uncertified: per-stock latest label with available_at <= as_of 15:00 cutoff "
+            "(certified_only=False, allow_latest=False); dynamic as-of membership; "
+            "uncertified approximation, NOT PIT certified"
+        )
+        yobj["label_profile"] = profile
+        yobj["taxonomy_note"] = (
+            "A mode as-of dynamic membership; NOT PIT certified; NOT backtest eligible"
+        )
+        yobj["non_pit_latest_only_derived_inputs"]["policy"] = (
+            "A as-of uncertified descriptive only; review_status=not_mapped derived inputs; "
+            "NOT PIT; NOT backtest eligible"
+        )
+        yobj["run_artifact"] = f"runs/panel_A_{yobj['as_of']}_{yobj['taxonomy']}_A.json"
+        for row in yobj["industries"]:
+            row["mode"] = "A"
+            row["backtest_eligible"] = False
+    art["not_covered"] = isc._not_covered_for_membership("asof")
+    art["limitations"] = isc._limitations_for_membership("asof")
+    prov = art["provenance"]
+    prov["guard"] = {
+        "path": (
+            "app/core/backtest/fundamentals.py::annual_l_latest_allowed + "
+            "annual_period_financial_at (l_descriptive original-first; allow_latest=True; "
+            "cutoff = as_of 15:00 still enforced)"
+        ),
+        "policy": (
+            "l_descriptive / original-first (allow_latest=True; cutoff = as_of 15:00 still enforced); "
+            "plus separate not_mapped derived ledger (interest_bearing_debt/capex) merged for "
+            "allow_latest only and cutoff-filtered (available_at <= cutoff); NON_PIT"
+        ),
+    }
+    prov["engine"] = {
+        "engine_version": prov.get("engine_version") or "test_engine",
+        "panel_formula_version": prov.get("formula_version") or "industry_panel_v1",
+        "panel_mode": "A (as-of uncertified approximation)",
+        "guard": dict(prov["guard"]),
+        "annual_metric_value_policy": (
+            "l_descriptive original-first + cutoff + not_mapped derived ledger (cutoff-filtered)"
+        ),
+        "mode": (
+            "A; backtest_eligible=false; pit_only=false; latest_restated_used=false; "
+            "certified=false; pit_verified=false"
+        ),
+    }
+    prov["membership"] = {"requested": "asof", "panel_mode": "A"}
+    return art
+
+
+def test_both_a_and_l_fixtures_pass_validation_and_a_not_covered_differs() -> None:
+    l_art = _artifact()
+    a_art = _asof_artifact()
+    assert isc.validate_artifact(l_art) is l_art
+    assert isc.validate_artifact(a_art) is a_art
+    assert a_art["scope"]["mode"] == "A"
+    assert all(y["mode"] == "A" for y in a_art["years"].values())
+    assert all(r["mode"] == "A" for y in a_art["years"].values() for r in y["industries"])
+    assert a_art["trust"]["backtest_eligible"] is False
+    assert a_art["trust"]["pit_claimed"] is False
+    # A 已用未认证近似覆盖动态 as-of 成员 → 不再列为未覆盖；L 保留该项
+    l_not = {item["metric"] for item in isc._not_covered_for_membership("latest")}
+    a_not = {item["metric"] for item in isc._not_covered_for_membership("asof")}
+    assert "dynamic_asof_industry_membership" in l_not
+    assert "dynamic_asof_industry_membership" not in a_not
+    assert "dynamic_asof_industry_membership" not in {
+        item["metric"] for item in a_art["not_covered"]
+    }
+    assert any("certified=False" in item and "pit_verified=False" in item for item in a_art["limitations"])
+    assert any("CSMAR Indcd" in item and "滞后" in item for item in a_art["limitations"])
+    assert any("不得进入回测" in item for item in a_art["limitations"])
+
+
+def _mutate_asof(art: dict[str, Any], case: str) -> None:
+    if case == "trust_backtest_true":
+        art["trust"]["backtest_eligible"] = True
+    elif case == "trust_pit_claimed_true":
+        art["trust"]["pit_claimed"] = True
+    elif case == "trust_banner_missing":
+        del art["trust"]["banner"]
+    elif case == "artifact_pit_certified_true":
+        art["pit_certified"] = True
+    elif case == "scope_mode_p":
+        art["scope"]["mode"] = "P"
+    elif case == "scope_backtest_true":
+        art["scope"]["backtest_eligible"] = True
+    elif case == "year_backtest_true":
+        art["years"]["2024"]["backtest_eligible"] = True
+    elif case == "year_pit_certified_true":
+        art["years"]["2024"]["pit_certified"] = True
+    elif case == "year_mode_l":
+        art["years"]["2024"]["mode"] = "L"
+    elif case == "row_backtest_true":
+        art["years"]["2024"]["industries"][0]["backtest_eligible"] = True
+    elif case == "row_pit_certified_true":
+        art["years"]["2024"]["industries"][0]["pit_certified"] = True
+    elif case == "row_mode_l":
+        art["years"]["2024"]["industries"][0]["mode"] = "L"
+    else:  # pragma: no cover
+        raise AssertionError(case)
+
+
+@pytest.mark.parametrize("case", [
+    "trust_backtest_true", "trust_pit_claimed_true", "trust_banner_missing",
+    "artifact_pit_certified_true", "scope_mode_p", "scope_backtest_true",
+    "year_backtest_true", "year_pit_certified_true", "year_mode_l",
+    "row_backtest_true", "row_pit_certified_true", "row_mode_l",
+])
+def test_asof_artifact_rejects_backtest_pit_banner_or_mode_claims(case: str) -> None:
+    art = _asof_artifact()
+    _mutate_asof(art, case)
+    with pytest.raises(isc.ArtifactError):
+        isc.validate_artifact(art)
+
+
+def test_cli_rejects_asof_artifact_claiming_backtest_eligible(
+    tmp_path: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    art = _asof_artifact()
+    art["years"]["2024"]["backtest_eligible"] = True
+    path = _write(tmp_path, art, "industry_history_asof.json")
+    code, out, err = _run(capsys, "--artifact", str(path), "--year", "2024", "--json")
+    assert code == 2
+    assert isc.TRUST_BANNER in err
+    payload = json.loads(out)
+    assert payload["exit_code"] == 2 and payload["schema_version"] == "industry_screen_error_v1"
+    assert "backtest_eligible" in payload["error"] and "不可回测" in payload["error"]
+
+
+def test_build_definition_modes_asof_and_latest() -> None:
+    base = json.loads(isc.L_DEFINITION_TEMPLATE.read_text(encoding="utf-8"))
+    common = dict(
+        target_year=2024, as_of=date(2025, 5, 6), taxonomy="capco_association",
+        level="L1", lookback_years=5, hurdle=0.10, hurdle_basis="after_tax",
+    )
+    a = isc._build_definition(base, membership="asof", **common)
+    l_def = isc._build_definition(base, membership="latest", **common)
+    assert a["panel"]["mode"] == "A" and l_def["panel"]["mode"] == "L"
+    assert a["panel"]["as_of"] == "2025-05-06" and a["market"]["taxonomy"] == "capco_association"
+    assert a["name"].endswith("_A_asof_uncertified_approx")
+    assert a["name"] == "industry_history_2024_capco_association_2025-05-06_A_asof_uncertified_approx"
+    assert l_def["name"].endswith("_L_research_approx")
+    a_purpose = a["research"]["panel_purpose"]
+    for needle in (
+        "A as-of uncertified approximation", "dynamic as-of industry membership",
+        "available_at <= as_of cutoff", "certified=False", "l_descriptive original-first",
+        "allow_latest=True", "cutoff=as_of 15:00", "not_mapped derived ledger",
+        "cutoff-filtered", "NON_PIT",
+        "NOT PIT certified", "NOT backtest eligible", "NOT alpha", "NOT investment advice",
+    ):
+        assert needle in a_purpose, needle
+    assert "latest-restated" not in a_purpose and "t1_candidate_compat" not in a_purpose
+    for needle in (
+        "A as-of uncertified dynamic membership", "certified=False", "available_at proxy",
+        "l_descriptive original-first", "cutoff", "not_mapped derived ledger", "cutoff-filtered",
+        "NOT PIT certified", "NOT backtest eligible", "NOT alpha",
+    ):
+        assert needle in a["panel_note"], needle
+    assert "latest-restated" not in a["panel_note"]
+    assert "latest-restated" in l_def["research"]["panel_purpose"]
+    assert "L latest-restated labels" in l_def["panel_note"]
+    # base 不被原地修改
+    assert base["panel"]["mode"] == "L" and base["panel"]["as_of"] == "2025-05-06"
+    with pytest.raises(isc.ScreenError):
+        isc._build_definition(base, membership="bogus", **common)
+
+
+class _FakeSecurity:
+    def __init__(self, code: str, listed: bool = True) -> None:
+        self.stock_code = code
+        self._listed = listed
+
+    def is_listed_as_of(self, day: Any) -> bool:
+        return self._listed
+
+
+class _FakeIndustryData:
+    """按 available_at<=cutoff / allow_latest 选择标签的最小 fake data（镜像 industry_as_of 契约）。"""
+
+    def __init__(self, labels: dict[str, list[Any]]) -> None:
+        self.labels = labels
+        self.calls: list[dict[str, Any]] = []
+
+    def securities(self) -> list[_FakeSecurity]:
+        return [_FakeSecurity(code) for code in self.labels]
+
+    def industry_as_of(
+        self, stock_code: str, cutoff: Any, *, taxonomy: str, level: str = "L1",
+        certified_only: bool = False, allow_latest: bool = False,
+    ) -> Any:
+        self.calls.append({
+            "code": stock_code, "cutoff": cutoff, "taxonomy": taxonomy, "level": level,
+            "certified_only": certified_only, "allow_latest": allow_latest,
+        })
+        obs = self.labels[stock_code]
+        if allow_latest:
+            candidates = list(obs)
+        else:
+            if cutoff is None:
+                return None
+            candidates = [o for o in obs if o.available_at <= cutoff]
+        if not candidates:
+            return None
+        return max(candidates, key=lambda o: (o.report_date, o.available_at))
+
+
+def _obs(report_date: date, available_at: datetime, label: str) -> Any:
+    return SimpleNamespace(
+        report_date=report_date, available_at=available_at, availability_basis="statutory_deadline_only",
+        certified=False, pit_verified=False, label=label,
+    )
+
+
+def _label_fake_data() -> _FakeIndustryData:
+    labels = {
+        # S1：2021-12-31 标签可用（2022-04-30），2023-12-31 标签在未来（2024-04-30 才可见）
+        "S1": [
+            _obs(date(2020, 12, 31), datetime(2021, 4, 30, 8, 0), "C"),
+            _obs(date(2021, 12, 31), datetime(2022, 4, 30, 8, 0), "K"),
+            _obs(date(2023, 12, 31), datetime(2024, 4, 30, 8, 0), "I"),
+        ],
+        # S2：只有未来标签（2024-04-30 才能可见）→ as-of 2022-05-06 无可用标签
+        "S2": [_obs(date(2023, 12, 31), datetime(2024, 4, 30, 8, 0), "I")],
+        # S3：available_at 恰好等于 as-of 15:00 cutoff → 边界应包含（<=）
+        "S3": [_obs(date(2021, 12, 31), datetime(2022, 5, 6, 15, 0), "C")],
+    }
+    return _FakeIndustryData(labels)
+
+
+def test_label_profile_asof_selects_only_available_labels_and_excludes_future() -> None:
+    data = _label_fake_data()
+    profile = isc._label_profile(
+        data, as_of=date(2022, 5, 6), taxonomy="csrc_2012", level="L1", membership="asof"
+    )
+    cutoff = datetime(2022, 5, 6, 15, 0)
+    assert len(data.calls) == 3
+    assert all(
+        call["cutoff"] == cutoff and call["allow_latest"] is False
+        and call["certified_only"] is False and call["taxonomy"] == "csrc_2012"
+        for call in data.calls
+    )
+    assert profile["n_listed_asof"] == 3
+    assert profile["n_with_label"] == 2 and profile["n_unknown"] == 1
+    # S1 必须选 2021-12-31（可用），绝不能选 2023-12-31（available_at 2024-04-30 > cutoff）
+    assert profile["report_date_counts"] == {"2021-12-31": 2}
+    assert "2023-12-31" not in profile["report_date_counts"]
+    assert profile["available_at_max"] == "2022-05-06T15:00:00"
+    assert profile["certified_true_count"] == 0 and profile["pit_verified_true_count"] == 0
+    assert "A as-of uncertified" in profile["selection"]
+    assert "available_at <= as_of 15:00 cutoff" in profile["selection"]
+    assert "allow_latest=False" in profile["selection"]
+    assert "NOT PIT certified" in profile["selection"]
+    assert "latest-restated" not in profile["selection"]
+
+
+def test_label_profile_latest_keeps_old_latest_restated_behavior() -> None:
+    data = _label_fake_data()
+    profile = isc._label_profile(
+        data, as_of=date(2022, 5, 6), taxonomy="csrc_2012", level="L1", membership="latest"
+    )
+    assert len(data.calls) == 3
+    assert all(
+        call["cutoff"] is None and call["allow_latest"] is True and call["certified_only"] is False
+        for call in data.calls
+    )
+    assert profile["n_listed_asof"] == 3 and profile["n_with_label"] == 3 and profile["n_unknown"] == 0
+    # L 无视 cutoff 取全库最新：S1/S2 均取 2023-12-31；这正是 A 要避免的未来回填
+    assert profile["report_date_counts"] == {"2021-12-31": 1, "2023-12-31": 2}
+    assert profile["available_at_max"] == "2024-04-30T08:00:00"
+    assert profile["selection"].startswith("L latest-restated")
+    assert "NOT as-of historical membership" in profile["selection"]
+
+
+def test_membership_defaults_artifact_paths() -> None:
+    assert isc.DEFAULT_ARTIFACT == isc.ASOF_ARTIFACT
+    assert isc.DEFAULT_ARTIFACT.name == "industry_history_asof.json"
+    assert "2026-12-28-backtest-next" in str(isc.DEFAULT_ARTIFACT)
+    assert isc.L_ARTIFACT.name == "industry_history.json"
+    assert "2026-12-18-backtest-delivery" in str(isc.L_ARTIFACT)
+    assert isc.DEFAULT_ARTIFACT != isc.L_ARTIFACT
+    assert isc._default_artifact_for("asof") == isc.DEFAULT_ARTIFACT
+    assert isc._default_artifact_for("latest") == isc.L_ARTIFACT
+    assert isc._panel_mode_for_membership("asof") == "A"
+    assert isc._panel_mode_for_membership("latest") == "L"
+    assert isc.validate_artifact(_asof_artifact())["scope"]["mode"] == "A"
+
+
+def test_asof_artifact_cli_carries_trust_banner_and_a_mode_text(
+    tmp_path: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    path = _write(tmp_path, _asof_artifact(), "industry_history_asof.json")
+    commands = [
+        [], ["--year", "2024"], ["--as-of", "2025-05-06"],
+        ["--metric", "roic_nopat_median", "--min", "0.10", "--year", "2024"],
+        ["--metric", "roic_nopat_median", "--min", "0.10", "--year", "2024", "--top", "3"],
+        ["--industry", "C"], ["--industry", "C", "--metric", "roic_nopat_median"],
+        ["--list-metrics"], ["--list-years"],
+    ]
+    for args in commands:
+        code, out, err = _run(capsys, "--artifact", str(path), *args)
+        assert code == 0, (args, err)
+        assert isc.TRUST_BANNER in out, args
+        assert "非官方认证" in out and "不构成 alpha" in out, args
+        assert "backtest_eligible=false" in out, args
+
+    code, out, err = _run(capsys, "--artifact", str(path), "--year", "2024")
+    assert code == 0 and "mode=A as-of 未认证近似" in out
+    assert "行业标签(A as-of 未认证近似" in out
+    assert "mode=L latest-restated" not in out
+    assert "A mode as-of dynamic membership; NOT PIT certified" in out
+
+    code, out, err = _run(capsys, "--artifact", str(path))
+    assert code == 0
+    assert "【taxonomy 切换与标签口径（A as-of 未认证近似" in out
+    assert "逐期 as-of 动态选择" in out and "不是 latest-restated 回填" in out
+    assert "【taxonomy 切换与标签口径（L latest-restated" not in out
+
+    for args in (["--industry", "C"], ["--industry", "C", "--metric", "roic_nopat_median"]):
+        code, out, err = _run(capsys, "--artifact", str(path), *args)
+        assert code == 0, (args, err)
+        assert "A 模式逐期 as-of 未认证近似" in out
+        assert "非 PIT 认证，不可回测" in out
+
+    code, overview, err = _json_out(capsys, "--artifact", str(path))
+    assert code == 0 and overview["panel_mode"] == "A"
+    assert [y["mode"] for y in overview["years"]] == ["A", "A"]
+    assert overview["trust"]["backtest_eligible"] is False
+    assert "dynamic_asof_industry_membership" not in {
+        item["metric"] for item in overview["not_covered"]
+    }
+    assert any("A 模式 = as-of 未认证近似" in text for text in overview["limitations"])
+    assert any("CSMAR Indcd" in text and "滞后" in text for text in overview["limitations"])
+    assert any("不得进入回测" in text for text in overview["limitations"])
+
+    code, payload, err = _json_out(capsys, "--artifact", str(path), "--year", "2024")
+    assert code == 0 and payload["panel_mode"] == "A"
+    assert payload["year_meta"]["mode"] == "A"
+    assert payload["year_meta"]["verdict"] == "PARTIAL"
+    assert payload["year_meta"]["reason_codes"] == [
+        "asof_uncertified_approximation", "backtest_eligible=false",
+    ]
+    assert payload["label_profile"]["selection"].startswith("A as-of uncertified")
+    assert payload["trust_banner"] == isc.TRUST_BANNER
+
+
+def test_membership_cli_validation_and_build_guard_before_data_load(
+    tmp_path: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    out_path = tmp_path / "should_not_exist.json"
+    # 非法 --membership：argparse choices 直接拒绝（带信任横幅），在加载数据前失败
+    for args in (
+        ["--membership", "bogus"],
+        ["--build", "--membership", "bogus", "--output", str(out_path)],
+    ):
+        with pytest.raises(SystemExit) as exc:
+            isc.main(args)
+        assert exc.value.code == 2
+        captured = capsys.readouterr()
+        assert isc.TRUST_BANNER in captured.err and "invalid choice" in captured.err
+    assert not out_path.exists()
+
+    # --membership 只能用于 --build（asof 是默认值；显式 latest 走查询应报错）
+    path = _write(tmp_path, _artifact())
+    code, out, err = _run(capsys, "--artifact", str(path), "--membership", "latest")
+    assert code == 2 and "--membership 仅用于 --build" in err
+    assert isc.TRUST_BANNER in err
+
+    # --build 与查询参数混用仍被拒绝（带 membership 也不放行）
+    code, out, err = _run(capsys, "--build", "--membership", "asof", "--year", "2024")
+    assert code == 2 and "不能与查询/筛选参数混用" in err
+
+    # build_history 直接调用：membership 校验先于数据加载/写文件
+    with pytest.raises(isc.ScreenError) as exc_info:
+        isc.build_history(
+            membership="bogus", db_path=tmp_path / "nope.duckdb", output=out_path,
+            years=[2024], verbose=False,
+        )
+    assert "--membership" in str(exc_info.value)
+    assert not out_path.exists()
+
+
+# ── 真实 A artifact（存在时；可选校验）─────────────────────────────────────
+
+
+def test_real_asof_artifact_schema_guard_and_default_cli_if_present(
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    if not REAL_ASOF_ARTIFACT.is_file():
+        pytest.skip("真实 industry_history_asof.json 尚未构建（Lead 全量 build 落盘后再校验）")
+    art = isc.load_artifact(REAL_ASOF_ARTIFACT)
+    assert art["schema_version"] == "industry_history_v1"
+    assert art["scope"]["mode"] == "A"
+    assert all(y["mode"] == "A" and y["backtest_eligible"] is False for y in art["years"].values())
+    assert all(r["mode"] == "A" for y in art["years"].values() for r in y["industries"])
+    assert "dynamic_asof_industry_membership" not in {
+        item["metric"] for item in (art.get("not_covered") or [])
+    }
+    assert any("CSMAR Indcd" in text for text in art.get("limitations") or [])
+    prov = art["provenance"]
+    guard = prov["engine"]["guard"]
+    assert "l_descriptive" in guard["policy"] and "cutoff" in guard["policy"]
+    assert "not_mapped derived ledger" in guard["policy"] and "cutoff-filtered" in guard["policy"]
+    assert "allow_latest=True" in guard["path"] and "cutoff = as_of 15:00 still enforced" in guard["path"]
+    assert "annual_l_latest_allowed" in guard["path"]
+    assert "not_mapped derived ledger" in prov["engine"]["annual_metric_value_policy"]
+    assert "cutoff" in prov["engine"]["annual_metric_value_policy"]
+    assert prov["engine"]["panel_mode"].startswith("A")
+    assert "l_descriptive original-first" in prov["engine"]["panel_mode"]
+    assert "not_mapped derived ledger cutoff-filtered" in prov["engine"]["panel_mode"]
+    assert prov["taxonomy_basis"]["membership"] == "asof"
+    assert prov["membership"]["panel_mode"] == "A"
+    assert "latest_restated_used=false" in prov["engine"]["mode"]
+    assert any("not_mapped 派生账本" in text or "not_mapped" in text for text in art["limitations"])
+    # 默认入口（不给 --artifact）读取 A 默认路径
+    code, payload, err = _json_out(capsys, "--year", "2024")
+    assert code == 0, err
+    assert payload["panel_mode"] == "A" and payload["year_meta"]["mode"] == "A"
+    assert payload["trust_banner"] == isc.TRUST_BANNER
+    assert payload["trust"]["backtest_eligible"] is False
