@@ -537,6 +537,7 @@ def _annual_fin(
     kind: str = "annual_report", status: str = "original_confirmed",
     revision_kind: str = "first_observed", version_order: int = 0,
     period_end: dt.date | None = None, ambiguous: bool = False,
+    mismatch: bool | None = None,
 ) -> FinancialObservation:
     return FinancialObservation(
         stock_code=code, statement="income_statement", report_date=dt.date(year, 12, 31),
@@ -547,6 +548,7 @@ def _annual_fin(
         first_disclosure_status=status, usable_pit_candidate=True,
         review_status="usable_pit_candidate", ambiguous_same_day=ambiguous,
         announcement_id=f"{code}-{year}",
+        cninfo_report_period_mismatch=mismatch,
     )
 
 
@@ -626,7 +628,8 @@ def test_original_annual_preferred_over_later_comparative_and_available_revision
     ]
     revision = [
         _annual_fin("S1", 2019, "total_assets", 120.0, dt.datetime(2020, 4, 20, 8, 0),
-                    status="later_revision", revision_kind="restatement", version_order=1),
+                    status="later_revision", revision_kind="restatement", version_order=1,
+                    mismatch=False),  # verified same-period revision (cninfo_report_period_mismatch=False)
     ]
     data = SyntheticBacktestData(
         calendar=CAL, securities=[SecurityInfo(stock_code="S1", listing_date=dt.date(2015, 1, 5))],
