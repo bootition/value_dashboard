@@ -23,6 +23,7 @@ from fastapi.testclient import TestClient
 from app.web.api.industry_research import (
     BACKTEST_SUMMARY_ENV,
     INDUSTRY_ARTIFACT_ENV,
+    INDUSTRY_SOURCE_ENV,
 )
 from app.web.api.industry_research import (
     router as industry_research_router,
@@ -59,6 +60,15 @@ def _panel25() -> dict[str, Any]:
         for row in yobj["industries"]:
             code = row["industry_code"]
             n = int(row["n_stocks"])
+            # 与真实 artifact 同口径：行 coverage 是成员计数的精确除法（非 4 位舍入）。
+            # DB 重建按同一公式还原，等价测试才能逐值相等（真实 133 行已验证）。
+            n_fin = int(row.get("n_financial_valid") or 0)
+            n_price = int(row.get("n_price_valid") or 0)
+            row["coverage"] = {
+                "annual_report": n_fin / n if n else None,
+                "annual_period_eligible": n_fin / n if n else None,
+                "price_and_shares": n_price / n if n else None,
+            }
             for name in NEW_METRICS:
                 if name == VALUE_METRIC:
                     value: float | None = round(share[code] + bump, 4)
@@ -102,6 +112,8 @@ def _api_client() -> TestClient:
 def artifact_path(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> Path:
     path = _write_json(tmp_path, _panel25(), "industry_history_asof.json")
     monkeypatch.setenv(INDUSTRY_ARTIFACT_ENV, str(path))
+    # 本文件只验证 artifact 模式（CLI 同结构）；DB 优先/回退单独在 test_industry_research_db_api.py。
+    monkeypatch.setenv(INDUSTRY_SOURCE_ENV, "artifact")
     # 默认把摘要路径指到不存在的 tmp 文件：测试不依赖仓库里的真实摘要产物。
     monkeypatch.setenv(BACKTEST_SUMMARY_ENV, str(tmp_path / "absent_summary.json"))
     return path
@@ -452,6 +464,7 @@ def test_missing_artifact_returns_503_without_fake_data(
     monkeypatch: pytest.MonkeyPatch, tmp_path: Path
 ) -> None:
     monkeypatch.setenv(INDUSTRY_ARTIFACT_ENV, str(tmp_path / "missing.json"))
+    monkeypatch.setenv(INDUSTRY_SOURCE_ENV, "artifact")
     client = _api_client()
     urls = (
         "/api/industry-research/overview",
@@ -508,6 +521,7 @@ def test_bad_or_untrusted_artifact_is_422(
     path = tmp_path / f"bad_{case}.json"
     path.write_text(text, encoding="utf-8")
     monkeypatch.setenv(INDUSTRY_ARTIFACT_ENV, str(path))
+    monkeypatch.setenv(INDUSTRY_SOURCE_ENV, "artifact")
     client = _api_client()
     resp = client.get("/api/industry-research/overview")
     assert resp.status_code == 422
@@ -526,6 +540,7 @@ def test_deleted_artifact_is_not_served_from_stale_cache(
 ) -> None:
     path = _write_json(tmp_path, _panel25(), "ephemeral.json")
     monkeypatch.setenv(INDUSTRY_ARTIFACT_ENV, str(path))
+    monkeypatch.setenv(INDUSTRY_SOURCE_ENV, "artifact")
     client = _api_client()
     assert client.get("/api/industry-research/overview").status_code == 200
     path.unlink()
