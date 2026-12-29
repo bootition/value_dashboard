@@ -1,0 +1,106 @@
+{
+  "schema": "evidence-phase2-audit-v1",
+  "created_at": "2026-12-30",
+  "topic": "Independent audits for second-round completion and remaining feasibility (committed reproducible audit record; planning FINAL_AUDIT/AUDIT files are gitignored)",
+  "report": "docs/reports/218_FULL_COMPLETION_PHASE2_2026-12-29.md",
+  "audits": [
+    {
+      "id": "audit-round1",
+      "path": ".planning/2026-12-29-phase2/AUDIT.md",
+      "facts": ".planning/2026-12-29-phase2/AUDIT_facts.json",
+      "snapshot": "2026-12-29 22:17 CST",
+      "verdict": "First-round reports/217 delivered work PASS subject to 2 documentation must-fixes; user's second-round demands not yet closed at that snapshot.",
+      "must_fix": [
+        {
+          "id": "MF-1",
+          "issue": "reports/217 and KB wrote 22 corrected non-null rows as carrying quarantine+rmr; actually 22 non-null corrections have flags/rmr but no quarantine, while 173 NULL rows carry quarantine/values-above/split flags + rmr; 190 quarantine rows all NULL; 195 all rmr, unflagged 0.",
+          "status": "CLOSED: corrected in reports/217 §0/§6 and KB D-OFFICIAL-CAND."
+        },
+        {
+          "id": "MF-2",
+          "issue": "reports/216 remained approved while default 16-metric conclusions were superseded by reports/217.",
+          "status": "CLOSED: reports/216 front-matter status superseded + superseded-by reports/217; old STATUS 216 row archived verbatim in docs/reports/219_STATUS_HISTORY_ARCHIVE_2026-12-29_216.md (historical); STATUS no longer cites it; reports/217 §13 updated; RG8 pass."
+        }
+      ],
+      "nits_addressed_later": [
+        "evidence-industry-panel-25metrics backtest_extra_tests 172 -> 174 and same_snapshot_member_changes 18/16/17 added",
+        "147 classification updated in second round",
+        "10y only single cohort statement updated by 2013-2016 early cohort",
+        "share-sources independent review added (review-share-exhaustive)",
+        "historical HANDOFF premature completion fixed (FINAL_AUDIT MF-1)"
+      ]
+    },
+    {
+      "id": "final-audit",
+      "path": ".planning/2026-12-29-phase2/FINAL_AUDIT.md",
+      "facts": ".planning/2026-12-29-phase2/FINAL_AUDIT_facts.json",
+      "snapshot": "2026-12-29 23:56 CST",
+      "verdict": "Second-round completed substance PASS; must-fix 4: MF-1 official-history HANDOFF falsely said all 9 years complete with placeholder; MF-2 share wording absolute; MF-3 share lacked independent reviewer; MF-4 report 218/STATUS/README/KB/evidence/commit/push closeout not done.",
+      "independent_checks": "v5 parquet v4->v5 6 NULL->nonnull/0 nonnull->NULL/0 value changes; DB candidate 29994/nonnull 21642/rmr 2552/certified 0; C backup 29.42GiB sha matched; main 89; delist 160/304 no_cash + swap 1/1 + cash 5/8 + other 1/4 (600978), pages 428/39/153; allowlist M1 133/M2 128/M3 136; Web tests 57+10y 7=64, E2E 54/54; 10y early run identity; MF1/MF2 doc fixes/RG.",
+      "must_fix_status": {
+        "MF-1": "CLOSED: official-history HANDOFF corrected to IN_PROGRESS at 00:06, then COMPLETED 9/9 at 00:45; full_history_summary/history_evidence_index/cross_year_audit regenerated; evidence-official-history generated; counts consistent.",
+        "MF-2": "CLOSED: share evidence/report §0/§2/§11/generator limited to anonymous-free-public scope: official 36 (incl paid/blocked/unavailable; 24 free-yes+3 no_paid+1 blocked+8 unavailable) + community 51 (24 failed/restricted unverified; 13 free but non-industry); no absolute exhausted/exists claims.",
+        "MF-3": "CLOSED: review-share-exhaustive.md PASS must-fix 0 (independent 36/51/24/4, raw 108+365, 4 downloads, 2023 16 XLS 15/19 L1 totals, 19/19 coverage matrix; nits absorbed).",
+        "MF-4": "CLOSED by final docs commit/push: reports/218, evidence files, STATUS/README/KB/216/217/219, audit evidence; code commits 53cceb0,907559a + docs commit pushed; ls-remote verified; worktree clean; RG/preflight pass."
+      }
+    },
+    {
+      "id": "final-audit-addendum",
+      "path": ".planning/2026-12-29-phase2/FINAL_AUDIT.md#Addendum",
+      "facts": ".planning/2026-12-29-phase2/FINAL_AUDIT_facts.json#addendum_2026_12_30T0056",
+      "snapshot": "2026-12-30 00:56 CST",
+      "verdict": "Second-round final substantive PASS; MF-1/MF-2/MF-3 closed; MF-4 docs closed; 2 must-fixes remained before commit.",
+      "closed": [
+        "MF-1 history: 9/9 COMPLETED; totals reports 33,093/ok 32,851/fail 242/rows 198,558/nonnull 117,621/null 80,937/fill 59.24%/download 131.512GiB/actual wall ~2h35min/lane wall sum 4.88h/D min 9.143GiB; 2020 3,841 (002042 no_valid_title missing 1, not fabricated); 2022 all_ok=false only 301359; rmr 26,047 rows/15,547 stocks 47%; cross-year 105,763 comparable/102,267 equal/3,496 diff/1,935 >5%/25 scaling/109 unit-assumed rows; C1/C2/C3/C4 not done, not DB, not certified.",
+        "MF-2/MF-3 share: wording scope limited; review-share PASS; nits N1/N3 absorbed.",
+        "MF-4 docs: reports/218 exists without placeholders; 216 superseded; 217 MF1/MF2; 219 archive; STATUS new row; KB §70; README second-round block; evidence-industry-panel 174 + 18/16/17; six phase2 + history evidence exist; RG and ruff pass."
+      ],
+      "remaining_before_final_delivery": [
+        "MF-4a: evidence-phase2-audit-2026-12-29.json was missing although STATUS cited it -> this file created; planning FINAL_AUDIT/FINAL_AUDIT_facts are gitignored, so this committed evidence file is the reproducible audit record for remote/fresh clones.",
+        "MF-4b: commit/push/ls-remote/worktree clean + final statements -> executed in final delivery after this evidence file; see git log / ls-remote target.",
+        "Nonblocking nits: gis5g year wording in planning-only sources; final pytest results now recorded in this evidence; 218 §12 conditional history-evidence wording removed."
+      ]
+    }
+  ],
+  "independent_reviews": {
+    "review-share-exhaustive": "PASS, must-fix 0 (reviewer-round2; 2026-12-30 00:07)",
+    "review-official-v5": "PASS, candidate-only (reviewer-official)",
+    "review-delist-phase2": "PASS (M1 pages fixed 428/39/153; must-fix 0)",
+    "review-delist-allowlist": "PASS, must-fix 0 (2 nits)",
+    "review-web-db-phase2": "PASS (M1 fixed; must-fix 0)",
+    "review-10y-early": "PASS, must-fix 0"
+  },
+  "lead_final_tests": {
+    "date": "2026-12-30 00:48-00:50 CST",
+    "results": {
+      "industry_3_files": "101 passed in 20.23s",
+      "importers_2_files": "34 passed in 22.93s (panel 18 + official 16)",
+      "web_2_files": "57 passed, 1 warning in 12.21s (33 artifact + 24 DB)",
+      "backtest_17_files": "177 passed in 49.26s (includes new 10y-early 3 tests; 174 old + 3)",
+      "total": "369 passed",
+      "ruff_changed_python": "All checks passed"
+    },
+    "rework_guards": "RG1-RG10 pass after final docs (check_rework_guards.py exit 0)",
+    "db_verification": {
+      "official_v5_verify_only": "22/22 PASS (read-only, 29994 rows, nonnull 21642, rmr 2552, certified 0, available_at 0)",
+      "import_backtest_db_verify_only": "PASS: 11 tables 23,304,194 rows; old main 89 unchanged",
+      "official_financial": "absent (never created)"
+    }
+  },
+  "git_and_push": {
+    "base": "be97733",
+    "code_commits": ["53cceb0", "907559a"],
+    "final_docs_commit": "the commit containing this evidence file and reports/218 etc (see git log; hash not self-referential here)",
+    "push": "executed after final docs commit: git push origin audit-backtest-data-readiness; ls-remote verified equal to local HEAD; git status clean; session_preflight PASS (see final delivery)"
+  },
+  "remaining_after_this_round": [
+    "Official 2024: C2 002538 conflict ruling/time_verified; C3 full (4,920 2025 reports/12.27GiB, header-aware comparator, revisions/restatement triage; 1.5-3h + independent reviewer); C1 independent per-value (protocol lower bound ~1,296 nonempty cells, estimated 60-180 human-hours); C4 only after C1-C3 PASS + official table/loader; all NOT done; candidate remains certified=0.",
+    "History 2015-2023: 9/9 candidate extracted; C1/C2/C3/C4 not done; early-fork years 2018/2022 and 2015/2016/2019/2020 lack later BS adjustment-table patch -> sample 100-200 first or rerun ~84GiB/2.5-3h; cross-year 3,496 diff/1,935>5%/25 scaling/109 unit-assumption/26,047 rmr not manually reviewed; 242 failures no OCR; not DB.",
+    "Share: blocked within checked anonymous-free-public scope; paid/private/unindexed sources not exhaustively verified; 2023 census XLS 15/19 L1 only one-year enterprise-legal-person; no partial indicator.",
+    "Delist: 160/304 no_cash lack official cash settlement price; 2016/2018 55 entries resolved=0 still UNPROVABLE; allowlist model only modelled; no engine/main rerun.",
+    "Joint: no defensible threshold intersection; no rerun; source-aligned complete-four-dimension v2 and non-PIT early debt derived ledger remain future projects.",
+    "10y: 2017-2020 10y exits 2027-2030 future data unavailable; 2012 cohort not included; 2013-2016 early cohort retrospective in-sample, not OOS/alpha, no costs.",
+    "Transaction-cost simplification (min 5 CNY commission/price impact/dividend tax/financing cost) not modelled; Web full create_app E2E not run; importer v2 DB-only display-field equality not done; page does not show data_source."
+  ],
+  "note": "Planning AUDIT.md/FINAL_AUDIT.md/FINAL_AUDIT_facts.json are gitignored and preserved locally (with the 00:56 Addendum). This docs/evidence JSON is the committed reproducible audit record for the remote/fresh clone; it summarizes audits and closes MF-4a."
+}

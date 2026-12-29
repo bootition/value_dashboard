@@ -1,10 +1,11 @@
 ---
 title: 行业历史面板升级为逐期 as-of 动态行业成员近似（mode A）
-status: approved
+status: superseded
 category: reports
 created: 2026-12-29
 last-reviewed: 2026-12-29
 related: reports/214、reports/211、reports/212
+superseded-by: reports/217_FULL_COMPLETION_2026-12-29
 ---
 
 # 行业历史面板升级为逐期 as-of 动态行业成员近似（mode A）

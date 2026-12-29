@@ -1,0 +1,4604 @@
+{
+  "schema": "evidence-official-history-2015-2023-v1",
+  "created_at": "2026-12-30",
+  "topic": "Official CNINFO annual-report PDF streaming extraction FY2015-FY2023 (candidate only; author-side auto checks)",
+  "report": "docs/reports/218_FULL_COMPLETION_PHASE2_2026-12-29.md",
+  "scope": "SSE/SZSE A (60/68/00/30), non-financial by as-of industry label; 2015-2023; annual reports; 6 fields short_loan/long_loan/bond_payable/noncurrent_liab_1year/noncurrent_lease_liability/capex_gross; CNY, consolidated, current column; BSE/B excluded; not 5,481 static pool coverage; 2020 002042 has no valid original title in staging -> canonical 3,841 (not fabricated).",
+  "status": "COMPLETED 9/9 years finalize (summary + ledger.parquet/jsonl + final_sanity) as at 2026-12-30T00:45 CST; candidate only, NOT C1 independently reviewed / NOT C3 / NOT C2 / NOT certified / not in DB.",
+  "totals": {
+    "reports": 33093,
+    "extracted_ok": 32851,
+    "extract_failed": 242,
+    "ledger_rows": 198558,
+    "nonnull": 117621,
+    "null": 80937,
+    "fill_rate": 0.5924,
+    "wall_s": 17561.0,
+    "wall_hours": 4.88,
+    "downloaded_gib": 131.512,
+    "peak_work_mb_max": 92.14,
+    "peak_rss_mb_max": 335.07,
+    "min_free_gb_min": 9.143
+  },
+  "years": {
+    "2015": {
+      "run_dir": "full2015",
+      "status": "complete",
+      "canonical_expected": 2531,
+      "canonical_gib": 6.748,
+      "reports": 2531,
+      "extracted_ok": 2513,
+      "extract_failed": 18,
+      "download_failed": 0,
+      "convert_failed": 0,
+      "worker_exception": 0,
+      "fail_rate": 0.0071,
+      "ledger_rows": 15186,
+      "nonnull": 7768,
+      "null": 7418,
+      "fill_rate": 0.5115,
+      "per_field": {
+        "short_loan": {
+          "label": "短期借款",
+          "nonnull": 1981,
+          "null_total": 550,
+          "missing_reasons": {
+            "label_present_no_values_on_row": 366,
+            "current_consolidated_blank": 161,
+            "not_attempted": 16,
+            "label_absent_on_face": 4,
+            "extra_tokens_ambiguous": 3
+          }
+        },
+        "long_loan": {
+          "label": "长期借款",
+          "nonnull": 1377,
+          "null_total": 1154,
+          "missing_reasons": {
+            "label_present_no_values_on_row": 936,
+            "label_absent_on_face": 9,
+            "current_consolidated_blank": 191,
+            "not_attempted": 16,
+            "extra_tokens_ambiguous": 2
+          }
+        },
+        "bond_payable": {
+          "label": "应付债券",
+          "nonnull": 545,
+          "null_total": 1986,
+          "missing_reasons": {
+            "label_present_no_values_on_row": 1855,
+            "label_absent_on_face": 41,
+            "current_consolidated_blank": 72,
+            "not_attempted": 16,
+            "extra_tokens_ambiguous": 2
+          }
+        },
+        "noncurrent_liab_1year": {
+          "label": "一年内到期的非流动负债",
+          "nonnull": 1357,
+          "null_total": 1174,
+          "missing_reasons": {
+            "label_absent_on_face": 14,
+            "label_present_no_values_on_row": 960,
+            "current_consolidated_blank": 182,
+            "not_attempted": 16,
+            "extra_tokens_ambiguous": 2
+          }
+        },
+        "noncurrent_lease_liability": {
+          "label": "租赁负债",
+          "nonnull": 0,
+          "null_total": 2531,
+          "missing_reasons": {
+            "label_absent_on_face": 2515,
+            "not_attempted": 16
+          }
+        },
+        "capex_gross": {
+          "label": "购建固定资产、无形资产和其他长期资产支付的现金",
+          "nonnull": 2508,
+          "null_total": 23,
+          "missing_reasons": {
+            "not_attempted": 11,
+            "current_consolidated_blank": 6,
+            "label_present_no_values_on_row": 6
+          }
+        }
+      },
+      "methods": {
+        "two_sided_right_column": 35,
+        "row_order_full_K": 7059,
+        "page_modal_sparse_row": 674
+      },
+      "layouts": {
+        "two_sided_bs": 13,
+        "one_sided": 2502,
+        "bs_not_found": 16
+      },
+      "units": {
+        "元": 7618,
+        "千元": 112,
+        "元(assumed; no explicit unit phrase found)": 10,
+        "百万元": 24,
+        "万元": 4
+      },
+      "K": {
+        "4": 106,
+        "2": 7662
+      },
+      "verify": {
+        "nonnull_checked": 7768,
+        "nonnull_ok": 7768,
+        "nonnull_failed": 0,
+        "null_checked": 7327,
+        "null_ok": 7327,
+        "null_failed": 0,
+        "not_applicable_skipped": 37,
+        "failed_report_count": 0
+      },
+      "report_flags": {
+        "two_sided_bs_layout": 13,
+        "extract_failed": 18,
+        "extract_error:bs_statement_not_found": 16,
+        "extract_error:cf_statement_not_found": 11,
+        "bs_unqualified_single_statement_title": 52,
+        "values_above_label_layout": 5
+      },
+      "rows_requiring_manual_review": 1868,
+      "reports_requiring_manual_review": 1060,
+      "timings": {
+        "wall_s": 1699.53,
+        "workers": 5,
+        "sum_per_report_stage_s": {
+          "download_s": 3839.55,
+          "convert_s": 4146.26,
+          "extract_s": 230.62,
+          "verify_s": 174.76,
+          "total_s": 8427.29
+        },
+        "avg_report_total_s": 3.33,
+        "reports_per_s_wall": 1.489,
+        "peak_rss_mb": 152.05,
+        "peak_work_bytes_sampled": 51486240,
+        "peak_work_mb_sampled": 49.1,
+        "peak_evidence_bytes": 29961210,
+        "min_free_gb_sampled": 12.581,
+        "downloaded_bytes_total": 7243508803,
+        "downloaded_gib_total": 6.746
+      },
+      "workers": 5,
+      "peak_work_mb": 49.1,
+      "peak_rss_mb": 152.05,
+      "min_free_gb": 12.581,
+      "downloaded_gib": 6.746,
+      "downloaded_gib_all_reports_cache_sum": 6.746,
+      "evidence_bytes": 29961210,
+      "cache_bytes": 23338605,
+      "output_sizes": {
+        "ledger.jsonl": 32510570,
+        "ledger.parquet": 1740269,
+        "manifest.jsonl": 4356689,
+        "manifest.parquet": 619824,
+        "summary.json": 7059,
+        "failures.json": 12212
+      },
+      "extractor": {
+        "path": "extractor_history.py",
+        "version": "official-fin-extractor-v4-history-fork-2026-12-29",
+        "sha256": "8cbee9ba48f8a75862d7c10f0e5ef449967b89d7f97997231802ceee84a23d41",
+        "fork_of": "official-fin/extractor_v4.py sha256 93c866aa20fd2dd94b99d879fbc19c55460f7dd8dc234edd4b17dc79a1a47cea",
+        "fork_diff": "only hard-coded 2024/2023 year literals parameterised by fy; 19/19 v4 regressions pass on fork"
+      },
+      "failure_counts": {
+        "bs_statement_not_found_only_capex_available": 7,
+        "bs_and_cf_statement_not_found": 9,
+        "cf_statement_not_found_only": 2
+      },
+      "failure_rows": [
+        {
+          "stock_code": "000096",
+          "name": "广聚能源",
+          "category": "bs_statement_not_found_only_capex_available",
+          "extract_errors": [
+            "bs_statement_not_found"
+          ],
+          "nonnull_values": 1,
+          "txt_bytes": 364340,
+          "page_count": 122
+        },
+        {
+          "stock_code": "000151",
+          "name": "中成股份",
+          "category": "bs_statement_not_found_only_capex_available",
+          "extract_errors": [
+            "bs_statement_not_found"
+          ],
+          "nonnull_values": 1,
+          "txt_bytes": 388332,
+          "page_count": 140
+        },
+        {
+          "stock_code": "000417",
+          "name": "合肥百货",
+          "category": "bs_and_cf_statement_not_found",
+          "extract_errors": [
+            "bs_statement_not_found",
+            "cf_statement_not_found"
+          ],
+          "nonnull_values": 0,
+          "txt_bytes": 191497,
+          "page_count": 180
+        },
+        {
+          "stock_code": "000524",
+          "name": "岭南控股",
+          "category": "bs_statement_not_found_only_capex_available",
+          "extract_errors": [
+            "bs_statement_not_found"
+          ],
+          "nonnull_values": 1,
+          "txt_bytes": 390576,
+          "page_count": 128
+        },
+        {
+          "stock_code": "000530",
+          "name": "大冷股份",
+          "category": "cf_statement_not_found_only",
+          "extract_errors": [
+            "cf_statement_not_found"
+          ],
+          "nonnull_values": 1,
+          "txt_bytes": 458304,
+          "page_count": 145
+        },
+        {
+          "stock_code": "000534",
+          "name": "万泽股份",
+          "category": "bs_and_cf_statement_not_found",
+          "extract_errors": [
+            "bs_statement_not_found",
+            "cf_statement_not_found"
+          ],
+          "nonnull_values": 0,
+          "txt_bytes": 159980,
+          "page_count": 176
+        },
+        {
+          "stock_code": "000672",
+          "name": "上峰水泥",
+          "category": "bs_statement_not_found_only_capex_available",
+          "extract_errors": [
+            "bs_statement_not_found"
+          ],
+          "nonnull_values": 1,
+          "txt_bytes": 418405,
+          "page_count": 143
+        },
+        {
+          "stock_code": "000957",
+          "name": "中通客车",
+          "category": "bs_and_cf_statement_not_found",
+          "extract_errors": [
+            "bs_statement_not_found",
+            "cf_statement_not_found"
+          ],
+          "nonnull_values": 0,
+          "txt_bytes": 6252,
+          "page_count": 145
+        },
+        {
+          "stock_code": "002010",
+          "name": "传化股份",
+          "category": "bs_and_cf_statement_not_found",
+          "extract_errors": [
+            "bs_statement_not_found",
+            "cf_statement_not_found"
+          ],
+          "nonnull_values": 0,
+          "txt_bytes": 67942,
+          "page_count": 189
+        },
+        {
+          "stock_code": "002551",
+          "name": "尚荣医疗",
+          "category": "cf_statement_not_found_only",
+          "extract_errors": [
+            "cf_statement_not_found"
+          ],
+          "nonnull_values": 3,
+          "txt_bytes": 565597,
+          "page_count": 187
+        },
+        {
+          "stock_code": "300127",
+          "name": "银河磁体",
+          "category": "bs_and_cf_statement_not_found",
+          "extract_errors": [
+            "bs_statement_not_found",
+            "cf_statement_not_found"
+          ],
+          "nonnull_values": 0,
+          "txt_bytes": 123285,
+          "page_count": 115
+        },
+        {
+          "stock_code": "600029",
+          "name": "南方航空",
+          "category": "bs_and_cf_statement_not_found",
+          "extract_errors": [
+            "bs_statement_not_found",
+            "cf_statement_not_found"
+          ],
+          "nonnull_values": 0,
+          "txt_bytes": 508081,
+          "page_count": 189
+        },
+        {
+          "stock_code": "600048",
+          "name": "保利地产",
+          "category": "bs_and_cf_statement_not_found",
+          "extract_errors": [
+            "bs_statement_not_found",
+            "cf_statement_not_found"
+          ],
+          "nonnull_values": 0,
+          "txt_bytes": 205354,
+          "page_count": 206
+        },
+        {
+          "stock_code": "600063",
+          "name": "皖维高新",
+          "category": "bs_and_cf_statement_not_found",
+          "extract_errors": [
+            "bs_statement_not_found",
+            "cf_statement_not_found"
+          ],
+          "nonnull_values": 0,
+          "txt_bytes": 7785,
+          "page_count": 147
+        },
+        {
+          "stock_code": "600152",
+          "name": "维科精华",
+          "category": "bs_and_cf_statement_not_found",
+          "extract_errors": [
+            "bs_statement_not_found",
+            "cf_statement_not_found"
+          ],
+          "nonnull_values": 0,
+          "txt_bytes": 362229,
+          "page_count": 126
+        },
+        {
+          "stock_code": "600315",
+          "name": "上海家化",
+          "category": "bs_statement_not_found_only_capex_available",
+          "extract_errors": [
+            "bs_statement_not_found"
+          ],
+          "nonnull_values": 1,
+          "txt_bytes": 427954,
+          "page_count": 167
+        },
+        {
+          "stock_code": "601333",
+          "name": "广深铁路",
+          "category": "bs_statement_not_found_only_capex_available",
+          "extract_errors": [
+            "bs_statement_not_found"
+          ],
+          "nonnull_values": 1,
+          "txt_bytes": 409581,
+          "page_count": 113
+        },
+        {
+          "stock_code": "603025",
+          "name": "大豪科技",
+          "category": "bs_statement_not_found_only_capex_available",
+          "extract_errors": [
+            "bs_statement_not_found"
+          ],
+          "nonnull_values": 1,
+          "txt_bytes": 361527,
+          "page_count": 129
+        }
+      ],
+      "sanity_all_ok": true,
+      "run_meta": {
+        "aborted": null,
+        "pending_left": 0,
+        "resumed": 0,
+        "finished_at": "2026-12-30T00:19:02+08:00"
+      }
+    },
+    "2016": {
+      "run_dir": "full2016",
+      "status": "complete",
+      "canonical_expected": 2810,
+      "canonical_gib": 7.755,
+      "reports": 2810,
+      "extracted_ok": 2778,
+      "extract_failed": 32,
+      "download_failed": 0,
+      "convert_failed": 0,
+      "worker_exception": 0,
+      "fail_rate": 0.0114,
+      "ledger_rows": 16860,
+      "nonnull": 8404,
+      "null": 8456,
+      "fill_rate": 0.4985,
+      "per_field": {
+        "short_loan": {
+          "label": "短期借款",
+          "nonnull": 2106,
+          "null_total": 704,
+          "missing_reasons": {
+            "label_present_no_values_on_row": 478,
+            "current_consolidated_blank": 187,
+            "extra_tokens_ambiguous": 4,
+            "not_attempted": 30,
+            "label_absent_on_face": 5
+          }
+        },
+        "long_loan": {
+          "label": "长期借款",
+          "nonnull": 1471,
+          "null_total": 1339,
+          "missing_reasons": {
+            "current_consolidated_blank": 187,
+            "label_present_no_values_on_row": 1108,
+            "label_absent_on_face": 10,
+            "extra_tokens_ambiguous": 4,
+            "not_attempted": 30
+          }
+        },
+        "bond_payable": {
+          "label": "应付债券",
+          "nonnull": 557,
+          "null_total": 2253,
+          "missing_reasons": {
+            "current_consolidated_blank": 94,
+            "label_present_no_values_on_row": 2089,
+            "label_absent_on_face": 38,
+            "not_attempted": 30,
+            "extra_tokens_ambiguous": 2
+          }
+        },
+        "noncurrent_liab_1year": {
+          "label": "一年内到期的非流动负债",
+          "nonnull": 1488,
+          "null_total": 1322,
+          "missing_reasons": {
+            "label_absent_on_face": 14,
+            "current_consolidated_blank": 187,
+            "label_present_no_values_on_row": 1088,
+            "extra_tokens_ambiguous": 3,
+            "not_attempted": 30
+          }
+        },
+        "noncurrent_lease_liability": {
+          "label": "租赁负债",
+          "nonnull": 0,
+          "null_total": 2810,
+          "missing_reasons": {
+            "label_absent_on_face": 2780,
+            "not_attempted": 30
+          }
+        },
+        "capex_gross": {
+          "label": "购建固定资产、无形资产和其他长期资产支付的现金",
+          "nonnull": 2782,
+          "null_total": 28,
+          "missing_reasons": {
+            "not_attempted": 20,
+            "label_present_no_values_on_row": 4,
+            "current_consolidated_blank": 4
+          }
+        }
+      },
+      "methods": {
+        "two_sided_right_column": 24,
+        "row_order_full_K": 7698,
+        "page_modal_sparse_row": 682
+      },
+      "layouts": {
+        "two_sided_bs": 10,
+        "one_sided": 2770,
+        "bs_not_found": 30
+      },
+      "units": {
+        "元": 8253,
+        "千元": 122,
+        "百万元": 25,
+        "元(assumed; no explicit unit phrase found)": 1,
+        "万元": 3
+      },
+      "K": {
+        "4": 86,
+        "2": 8318
+      },
+      "verify": {
+        "nonnull_checked": 8404,
+        "nonnull_ok": 8404,
+        "nonnull_failed": 0,
+        "null_checked": 8286,
+        "null_ok": 8286,
+        "null_failed": 0,
+        "not_applicable_skipped": 62,
+        "failed_report_count": 0
+      },
+      "report_flags": {
+        "two_sided_bs_layout": 10,
+        "extract_failed": 32,
+        "extract_error:bs_statement_not_found": 29,
+        "extract_error:cf_statement_not_found": 19,
+        "bs_unqualified_single_statement_title": 55,
+        "extract_error:report_year_mismatch": 1,
+        "values_above_label_layout": 7
+      },
+      "rows_requiring_manual_review": 2000,
+      "reports_requiring_manual_review": 1130,
+      "timings": {
+        "wall_s": 1917.99,
+        "workers": 5,
+        "sum_per_report_stage_s": {
+          "download_s": 4673.95,
+          "convert_s": 4316.67,
+          "extract_s": 269.43,
+          "verify_s": 205.43,
+          "total_s": 9509.41
+        },
+        "avg_report_total_s": 3.384,
+        "reports_per_s_wall": 1.465,
+        "peak_rss_mb": 159.82,
+        "peak_work_bytes_sampled": 34901248,
+        "peak_work_mb_sampled": 33.28,
+        "peak_evidence_bytes": 35836325,
+        "min_free_gb_sampled": 12.516,
+        "downloaded_bytes_total": 8321418701,
+        "downloaded_gib_total": 7.75
+      },
+      "workers": 5,
+      "peak_work_mb": 33.28,
+      "peak_rss_mb": 159.82,
+      "min_free_gb": 12.516,
+      "downloaded_gib": 7.75,
+      "downloaded_gib_all_reports_cache_sum": 7.75,
+      "evidence_bytes": 35836325,
+      "cache_bytes": 25792821,
+      "output_sizes": {
+        "ledger.jsonl": 36075271,
+        "ledger.parquet": 1909340,
+        "manifest.jsonl": 4839984,
+        "manifest.parquet": 694048,
+        "summary.json": 7139,
+        "failures.json": 21683
+      },
+      "extractor": {
+        "path": "extractor_history.py",
+        "version": "official-fin-extractor-v4-history-fork-2026-12-29",
+        "sha256": "8cbee9ba48f8a75862d7c10f0e5ef449967b89d7f97997231802ceee84a23d41",
+        "fork_of": "official-fin/extractor_v4.py sha256 93c866aa20fd2dd94b99d879fbc19c55460f7dd8dc234edd4b17dc79a1a47cea",
+        "fork_diff": "only hard-coded 2024/2023 year literals parameterised by fy; 19/19 v4 regressions pass on fork"
+      },
+      "failure_counts": {
+        "bs_statement_not_found_only_capex_available": 12,
+        "bs_and_cf_statement_not_found": 17,
+        "cf_statement_not_found_only": 2,
+        "pdf_no_text_layer_all_pages": 1
+      },
+      "failure_rows": [
+        {
+          "stock_code": "000096",
+          "name": "广聚能源",
+          "category": "bs_statement_not_found_only_capex_available",
+          "extract_errors": [
+            "bs_statement_not_found"
+          ],
+          "nonnull_values": 1,
+          "txt_bytes": 365289,
+          "page_count": 131
+        },
+        {
+          "stock_code": "000513",
+          "name": "丽珠集团",
+          "category": "bs_and_cf_statement_not_found",
+          "extract_errors": [
+            "bs_statement_not_found",
+            "cf_statement_not_found"
+          ],
+          "nonnull_values": 0,
+          "txt_bytes": 709891,
+          "page_count": 236
+        },
+        {
+          "stock_code": "000524",
+          "name": "岭南控股",
+          "category": "bs_statement_not_found_only_capex_available",
+          "extract_errors": [
+            "bs_statement_not_found"
+          ],
+          "nonnull_values": 1,
+          "txt_bytes": 423149,
+          "page_count": 141
+        },
+        {
+          "stock_code": "000530",
+          "name": "大冷股份",
+          "category": "cf_statement_not_found_only",
+          "extract_errors": [
+            "cf_statement_not_found"
+          ],
+          "nonnull_values": 2,
+          "txt_bytes": 459771,
+          "page_count": 125
+        },
+        {
+          "stock_code": "000534",
+          "name": "万泽股份",
+          "category": "bs_and_cf_statement_not_found",
+          "extract_errors": [
+            "bs_statement_not_found",
+            "cf_statement_not_found"
+          ],
+          "nonnull_values": 0,
+          "txt_bytes": 140646,
+          "page_count": 164
+        },
+        {
+          "stock_code": "000616",
+          "name": "海航投资",
+          "category": "bs_and_cf_statement_not_found",
+          "extract_errors": [
+            "bs_statement_not_found",
+            "cf_statement_not_found"
+          ],
+          "nonnull_values": 0,
+          "txt_bytes": 463615,
+          "page_count": 175
+        },
+        {
+          "stock_code": "000703",
+          "name": "恒逸石化",
+          "category": "bs_and_cf_statement_not_found",
+          "extract_errors": [
+            "bs_statement_not_found",
+            "cf_statement_not_found"
+          ],
+          "nonnull_values": 0,
+          "txt_bytes": 581508,
+          "page_count": 207
+        },
+        {
+          "stock_code": "000729",
+          "name": "燕京啤酒",
+          "category": "bs_and_cf_statement_not_found",
+          "extract_errors": [
+            "bs_statement_not_found",
+            "cf_statement_not_found"
+          ],
+          "nonnull_values": 0,
+          "txt_bytes": 657334,
+          "page_count": 166
+        },
+        {
+          "stock_code": "000968",
+          "name": "*ST煤气",
+          "category": "cf_statement_not_found_only",
+          "extract_errors": [
+            "cf_statement_not_found"
+          ],
+          "nonnull_values": 1,
+          "txt_bytes": 769387,
+          "page_count": 234
+        },
+        {
+          "stock_code": "000988",
+          "name": "华工科技",
+          "category": "bs_and_cf_statement_not_found",
+          "extract_errors": [
+            "bs_statement_not_found",
+            "cf_statement_not_found"
+          ],
+          "nonnull_values": 0,
+          "txt_bytes": 535080,
+          "page_count": 196
+        },
+        {
+          "stock_code": "002010",
+          "name": "传化智联",
+          "category": "bs_and_cf_statement_not_found",
+          "extract_errors": [
+            "bs_statement_not_found",
+            "cf_statement_not_found"
+          ],
+          "nonnull_values": 0,
+          "txt_bytes": 576334,
+          "page_count": 197
+        },
+        {
+          "stock_code": "002393",
+          "name": "力生制药",
+          "category": "bs_statement_not_found_only_capex_available",
+          "extract_errors": [
+            "bs_statement_not_found"
+          ],
+          "nonnull_values": 1,
+          "txt_bytes": 500180,
+          "page_count": 198
+        },
+        {
+          "stock_code": "300058",
+          "name": "蓝色光标",
+          "category": "bs_and_cf_statement_not_found",
+          "extract_errors": [
+            "bs_statement_not_found",
+            "cf_statement_not_found"
+          ],
+          "nonnull_values": 0,
+          "txt_bytes": 544270,
+          "page_count": 202
+        },
+        {
+          "stock_code": "300243",
+          "name": "瑞丰高材",
+          "category": "bs_and_cf_statement_not_found",
+          "extract_errors": [
+            "bs_statement_not_found",
+            "cf_statement_not_found"
+          ],
+          "nonnull_values": 0,
+          "txt_bytes": 4180,
+          "page_count": 137
+        },
+        {
+          "stock_code": "300286",
+          "name": "安科瑞",
+          "category": "bs_and_cf_statement_not_found",
+          "extract_errors": [
+            "bs_statement_not_found",
+            "cf_statement_not_found"
+          ],
+          "nonnull_values": 0,
+          "txt_bytes": 187952,
+          "page_count": 163
+        },
+        {
+          "stock_code": "300437",
+          "name": "清水源",
+          "category": "bs_and_cf_statement_not_found",
+          "extract_errors": [
+            "bs_statement_not_found",
+            "cf_statement_not_found"
+          ],
+          "nonnull_values": 0,
+          "txt_bytes": 479397,
+          "page_count": 187
+        },
+        {
+          "stock_code": "300494",
+          "name": "盛天网络",
+          "category": "bs_statement_not_found_only_capex_available",
+          "extract_errors": [
+            "bs_statement_not_found"
+          ],
+          "nonnull_values": 1,
+          "txt_bytes": 354940,
+          "page_count": 148
+        },
+        {
+          "stock_code": "300505",
+          "name": "川金诺",
+          "category": "pdf_no_text_layer_all_pages",
+          "extract_errors": [
+            "report_year_mismatch"
+          ],
+          "nonnull_values": 0,
+          "txt_bytes": 155,
+          "page_count": 156
+        },
+        {
+          "stock_code": "600007",
+          "name": "中国国贸",
+          "category": "bs_and_cf_statement_not_found",
+          "extract_errors": [
+            "bs_statement_not_found",
+            "cf_statement_not_found"
+          ],
+          "nonnull_values": 0,
+          "txt_bytes": 353865,
+          "page_count": 176
+        },
+        {
+          "stock_code": "600029",
+          "name": "南方航空",
+          "category": "bs_and_cf_statement_not_found",
+          "extract_errors": [
+            "bs_statement_not_found",
+            "cf_statement_not_found"
+          ],
+          "nonnull_values": 0,
+          "txt_bytes": 522399,
+          "page_count": 210
+        },
+        {
+          "stock_code": "600066",
+          "name": "宇通客车",
+          "category": "bs_statement_not_found_only_capex_available",
+          "extract_errors": [
+            "bs_statement_not_found"
+          ],
+          "nonnull_values": 1,
+          "txt_bytes": 451029,
+          "page_count": 122
+        },
+        {
+          "stock_code": "600152",
+          "name": "维科精华",
+          "category": "bs_and_cf_statement_not_found",
+          "extract_errors": [
+            "bs_statement_not_found",
+            "cf_statement_not_found"
+          ],
+          "nonnull_values": 0,
+          "txt_bytes": 348525,
+          "page_count": 122
+        },
+        {
+          "stock_code": "600196",
+          "name": "复星医药",
+          "category": "bs_statement_not_found_only_capex_available",
+          "extract_errors": [
+            "bs_statement_not_found"
+          ],
+          "nonnull_values": 1,
+          "txt_bytes": 882671,
+          "page_count": 340
+        },
+        {
+          "stock_code": "600315",
+          "name": "上海家化",
+          "category": "bs_and_cf_statement_not_found",
+          "extract_errors": [
+            "bs_statement_not_found",
+            "cf_statement_not_found"
+          ],
+          "nonnull_values": 0,
+          "txt_bytes": 629839,
+          "page_count": 118
+        },
+        {
+          "stock_code": "600428",
+          "name": "中远海特",
+          "category": "bs_and_cf_statement_not_found",
+          "extract_errors": [
+            "bs_statement_not_found",
+            "cf_statement_not_found"
+          ],
+          "nonnull_values": 0,
+          "txt_bytes": 442838,
+          "page_count": 142
+        },
+        {
+          "stock_code": "600650",
+          "name": "锦江投资",
+          "category": "bs_and_cf_statement_not_found",
+          "extract_errors": [
+            "bs_statement_not_found",
+            "cf_statement_not_found"
+          ],
+          "nonnull_values": 0,
+          "txt_bytes": 421761,
+          "page_count": 130
+        },
+        {
+          "stock_code": "601333",
+          "name": "广深铁路",
+          "category": "bs_statement_not_found_only_capex_available",
+          "extract_errors": [
+            "bs_statement_not_found"
+          ],
+          "nonnull_values": 1,
+          "txt_bytes": 408137,
+          "page_count": 113
+        },
+        {
+          "stock_code": "601390",
+          "name": "中国中铁",
+          "category": "bs_statement_not_found_only_capex_available",
+          "extract_errors": [
+            "bs_statement_not_found"
+          ],
+          "nonnull_values": 1,
+          "txt_bytes": 921524,
+          "page_count": 275
+        },
+        {
+          "stock_code": "603025",
+          "name": "大豪科技",
+          "category": "bs_statement_not_found_only_capex_available",
+          "extract_errors": [
+            "bs_statement_not_found"
+          ],
+          "nonnull_values": 1,
+          "txt_bytes": 386566,
+          "page_count": 145
+        },
+        {
+          "stock_code": "603421",
+          "name": "鼎信通讯",
+          "category": "bs_statement_not_found_only_capex_available",
+          "extract_errors": [
+            "bs_statement_not_found"
+          ],
+          "nonnull_values": 1,
+          "txt_bytes": 339723,
+          "page_count": 124
+        },
+        {
+          "stock_code": "603918",
+          "name": "金桥信息",
+          "category": "bs_statement_not_found_only_capex_available",
+          "extract_errors": [
+            "bs_statement_not_found"
+          ],
+          "nonnull_values": 1,
+          "txt_bytes": 364386,
+          "page_count": 156
+        },
+        {
+          "stock_code": "603929",
+          "name": "亚翔集成",
+          "category": "bs_statement_not_found_only_capex_available",
+          "extract_errors": [
+            "bs_statement_not_found"
+          ],
+          "nonnull_values": 1,
+          "txt_bytes": 389102,
+          "page_count": 153
+        }
+      ],
+      "sanity_all_ok": true,
+      "run_meta": {
+        "aborted": null,
+        "pending_left": 0,
+        "resumed": 0,
+        "finished_at": "2026-12-30T00:22:35+08:00"
+      }
+    },
+    "2017": {
+      "run_dir": "full2017_final",
+      "status": "complete",
+      "canonical_expected": 3053,
+      "canonical_gib": 8.99,
+      "reports": 3053,
+      "extracted_ok": 3023,
+      "extract_failed": 30,
+      "download_failed": 0,
+      "convert_failed": 0,
+      "worker_exception": 0,
+      "fail_rate": 0.0098,
+      "ledger_rows": 18318,
+      "nonnull": 9106,
+      "null": 9212,
+      "fill_rate": 0.4971,
+      "per_field": {
+        "short_loan": {
+          "label": "短期借款",
+          "nonnull": 2268,
+          "null_total": 785,
+          "missing_reasons": {
+            "label_present_no_values_on_row": 557,
+            "current_consolidated_blank": 197,
+            "not_attempted": 25,
+            "label_absent_on_face": 3,
+            "extra_tokens_ambiguous": 3
+          }
+        },
+        "long_loan": {
+          "label": "长期借款",
+          "nonnull": 1612,
+          "null_total": 1441,
+          "missing_reasons": {
+            "label_present_no_values_on_row": 1218,
+            "current_consolidated_blank": 186,
+            "label_absent_on_face": 9,
+            "not_attempted": 25,
+            "extra_tokens_ambiguous": 3
+          }
+        },
+        "bond_payable": {
+          "label": "应付债券",
+          "nonnull": 568,
+          "null_total": 2485,
+          "missing_reasons": {
+            "label_present_no_values_on_row": 2336,
+            "label_absent_on_face": 37,
+            "current_consolidated_blank": 85,
+            "not_attempted": 25,
+            "extra_tokens_ambiguous": 2
+          }
+        },
+        "noncurrent_liab_1year": {
+          "label": "一年内到期的非流动负债",
+          "nonnull": 1642,
+          "null_total": 1411,
+          "missing_reasons": {
+            "label_absent_on_face": 14,
+            "label_present_no_values_on_row": 1168,
+            "current_consolidated_blank": 201,
+            "not_attempted": 25,
+            "extra_tokens_ambiguous": 3
+          }
+        },
+        "noncurrent_lease_liability": {
+          "label": "租赁负债",
+          "nonnull": 0,
+          "null_total": 3053,
+          "missing_reasons": {
+            "label_absent_on_face": 3028,
+            "not_attempted": 25
+          }
+        },
+        "capex_gross": {
+          "label": "购建固定资产、无形资产和其他长期资产支付的现金",
+          "nonnull": 3016,
+          "null_total": 37,
+          "missing_reasons": {
+            "label_present_no_values_on_row": 3,
+            "not_attempted": 23,
+            "current_consolidated_blank": 11
+          }
+        }
+      },
+      "methods": {
+        "two_sided_right_column": 23,
+        "row_order_full_K": 8251,
+        "page_modal_sparse_row": 832
+      },
+      "layouts": {
+        "two_sided_bs": 9,
+        "one_sided": 3019,
+        "bs_not_found": 25
+      },
+      "units": {
+        "元": 8950,
+        "千元": 127,
+        "百万元": 26,
+        "万元": 3
+      },
+      "K": {
+        "4": 98,
+        "2": 9008
+      },
+      "verify": {
+        "nonnull_checked": 9106,
+        "nonnull_ok": 9106,
+        "nonnull_failed": 0,
+        "null_checked": 9059,
+        "null_ok": 9059,
+        "null_failed": 0,
+        "not_applicable_skipped": 39,
+        "failed_report_count": 0
+      },
+      "report_flags": {
+        "two_sided_bs_layout": 9,
+        "bs_unqualified_single_statement_title": 49,
+        "extract_failed": 30,
+        "extract_error:bs_statement_not_found": 22,
+        "extract_error:cf_statement_not_found": 20,
+        "extract_error:report_year_mismatch": 3,
+        "values_above_label_layout": 3
+      },
+      "rows_requiring_manual_review": 2096,
+      "reports_requiring_manual_review": 1254,
+      "timings": {
+        "wall_s": 1469.45,
+        "workers": 5,
+        "sum_per_report_stage_s": {
+          "download_s": 4847.42,
+          "convert_s": 4481.49,
+          "extract_s": 294.01,
+          "verify_s": 223.54,
+          "total_s": 9892.63
+        },
+        "avg_report_total_s": 3.24,
+        "reports_per_s_wall": 2.078,
+        "peak_rss_mb": 247.68,
+        "peak_work_bytes_sampled": 67862476,
+        "peak_work_mb_sampled": 64.72,
+        "peak_evidence_bytes": 29202989,
+        "min_free_gb_sampled": 12.074,
+        "downloaded_bytes_total": 6118276848,
+        "downloaded_gib_total": 5.698
+      },
+      "workers": 5,
+      "peak_work_mb": 64.72,
+      "peak_rss_mb": 247.68,
+      "min_free_gb": 12.074,
+      "downloaded_gib": 5.698,
+      "downloaded_gib_all_reports_cache_sum": 8.996,
+      "evidence_bytes": 29202989,
+      "cache_bytes": 28058872,
+      "output_sizes": {
+        "ledger.jsonl": 39193620,
+        "ledger.parquet": 2067788,
+        "manifest.jsonl": 5259405,
+        "manifest.parquet": 758254,
+        "summary.json": 7141,
+        "failures.json": 20627
+      },
+      "extractor": {
+        "path": "extractor_history.py",
+        "version": "official-fin-extractor-v4-history-fork-2026-12-29",
+        "sha256": "3a579f85dba6c3f02f28ee5113b2732c80e8f9074817fa37d93385a3e69162ad",
+        "fork_of": "official-fin/extractor_v4.py sha256 93c866aa20fd2dd94b99d879fbc19c55460f7dd8dc234edd4b17dc79a1a47cea",
+        "fork_diff": "only hard-coded 2024/2023 year literals parameterised by fy; 19/19 v4 regressions pass on fork"
+      },
+      "failure_counts": {
+        "bs_and_cf_statement_not_found": 15,
+        "bs_statement_not_found_only_capex_available": 7,
+        "cf_statement_not_found_only": 5,
+        "pdf_no_text_layer_all_pages": 3
+      },
+      "failure_rows": [
+        {
+          "stock_code": "000043",
+          "name": "中航地产",
+          "category": "bs_and_cf_statement_not_found",
+          "extract_errors": [
+            "bs_statement_not_found",
+            "cf_statement_not_found"
+          ],
+          "nonnull_values": 0,
+          "txt_bytes": 764758,
+          "page_count": 280
+        },
+        {
+          "stock_code": "000096",
+          "name": "广聚能源",
+          "category": "bs_statement_not_found_only_capex_available",
+          "extract_errors": [
+            "bs_statement_not_found"
+          ],
+          "nonnull_values": 1,
+          "txt_bytes": 373116,
+          "page_count": 134
+        },
+        {
+          "stock_code": "000513",
+          "name": "丽珠集团",
+          "category": "bs_and_cf_statement_not_found",
+          "extract_errors": [
+            "bs_statement_not_found",
+            "cf_statement_not_found"
+          ],
+          "nonnull_values": 0,
+          "txt_bytes": 808666,
+          "page_count": 254
+        },
+        {
+          "stock_code": "000530",
+          "name": "大冷股份",
+          "category": "cf_statement_not_found_only",
+          "extract_errors": [
+            "cf_statement_not_found"
+          ],
+          "nonnull_values": 2,
+          "txt_bytes": 475938,
+          "page_count": 143
+        },
+        {
+          "stock_code": "000616",
+          "name": "海航投资",
+          "category": "bs_and_cf_statement_not_found",
+          "extract_errors": [
+            "bs_statement_not_found",
+            "cf_statement_not_found"
+          ],
+          "nonnull_values": 0,
+          "txt_bytes": 495224,
+          "page_count": 182
+        },
+        {
+          "stock_code": "000637",
+          "name": "茂化实华",
+          "category": "cf_statement_not_found_only",
+          "extract_errors": [
+            "cf_statement_not_found"
+          ],
+          "nonnull_values": 0,
+          "txt_bytes": 609241,
+          "page_count": 174
+        },
+        {
+          "stock_code": "000688",
+          "name": "建新矿业",
+          "category": "bs_and_cf_statement_not_found",
+          "extract_errors": [
+            "bs_statement_not_found",
+            "cf_statement_not_found"
+          ],
+          "nonnull_values": 0,
+          "txt_bytes": 453941,
+          "page_count": 157
+        },
+        {
+          "stock_code": "000703",
+          "name": "恒逸石化",
+          "category": "bs_and_cf_statement_not_found",
+          "extract_errors": [
+            "bs_statement_not_found",
+            "cf_statement_not_found"
+          ],
+          "nonnull_values": 0,
+          "txt_bytes": 561097,
+          "page_count": 206
+        },
+        {
+          "stock_code": "000988",
+          "name": "华工科技",
+          "category": "bs_and_cf_statement_not_found",
+          "extract_errors": [
+            "bs_statement_not_found",
+            "cf_statement_not_found"
+          ],
+          "nonnull_values": 0,
+          "txt_bytes": 585426,
+          "page_count": 214
+        },
+        {
+          "stock_code": "002627",
+          "name": "宜昌交运",
+          "category": "bs_and_cf_statement_not_found",
+          "extract_errors": [
+            "bs_statement_not_found",
+            "cf_statement_not_found"
+          ],
+          "nonnull_values": 0,
+          "txt_bytes": 194844,
+          "page_count": 197
+        },
+        {
+          "stock_code": "002832",
+          "name": "比音勒芬",
+          "category": "bs_statement_not_found_only_capex_available",
+          "extract_errors": [
+            "bs_statement_not_found"
+          ],
+          "nonnull_values": 1,
+          "txt_bytes": 315744,
+          "page_count": 97
+        },
+        {
+          "stock_code": "300043",
+          "name": "星辉娱乐",
+          "category": "cf_statement_not_found_only",
+          "extract_errors": [
+            "cf_statement_not_found"
+          ],
+          "nonnull_values": 3,
+          "txt_bytes": 677423,
+          "page_count": 260
+        },
+        {
+          "stock_code": "300494",
+          "name": "盛天网络",
+          "category": "bs_statement_not_found_only_capex_available",
+          "extract_errors": [
+            "bs_statement_not_found"
+          ],
+          "nonnull_values": 1,
+          "txt_bytes": 362199,
+          "page_count": 141
+        },
+        {
+          "stock_code": "300527",
+          "name": "华舟应急",
+          "category": "pdf_no_text_layer_all_pages",
+          "extract_errors": [
+            "report_year_mismatch"
+          ],
+          "nonnull_values": 0,
+          "txt_bytes": 193,
+          "page_count": 194
+        },
+        {
+          "stock_code": "300595",
+          "name": "欧普康视",
+          "category": "bs_statement_not_found_only_capex_available",
+          "extract_errors": [
+            "bs_statement_not_found"
+          ],
+          "nonnull_values": 1,
+          "txt_bytes": 507905,
+          "page_count": 239
+        },
+        {
+          "stock_code": "300669",
+          "name": "沪宁股份",
+          "category": "pdf_no_text_layer_all_pages",
+          "extract_errors": [
+            "report_year_mismatch"
+          ],
+          "nonnull_values": 0,
+          "txt_bytes": 180,
+          "page_count": 181
+        },
+        {
+          "stock_code": "300690",
+          "name": "双一科技",
+          "category": "pdf_no_text_layer_all_pages",
+          "extract_errors": [
+            "report_year_mismatch"
+          ],
+          "nonnull_values": 0,
+          "txt_bytes": 174,
+          "page_count": 175
+        },
+        {
+          "stock_code": "600007",
+          "name": "中国国贸",
+          "category": "bs_and_cf_statement_not_found",
+          "extract_errors": [
+            "bs_statement_not_found",
+            "cf_statement_not_found"
+          ],
+          "nonnull_values": 0,
+          "txt_bytes": 361037,
+          "page_count": 181
+        },
+        {
+          "stock_code": "600276",
+          "name": "恒瑞医药",
+          "category": "bs_statement_not_found_only_capex_available",
+          "extract_errors": [
+            "bs_statement_not_found"
+          ],
+          "nonnull_values": 1,
+          "txt_bytes": 397274,
+          "page_count": 146
+        },
+        {
+          "stock_code": "600337",
+          "name": "美克家居",
+          "category": "bs_and_cf_statement_not_found",
+          "extract_errors": [
+            "bs_statement_not_found",
+            "cf_statement_not_found"
+          ],
+          "nonnull_values": 0,
+          "txt_bytes": 550559,
+          "page_count": 219
+        },
+        {
+          "stock_code": "600650",
+          "name": "锦江投资",
+          "category": "bs_and_cf_statement_not_found",
+          "extract_errors": [
+            "bs_statement_not_found",
+            "cf_statement_not_found"
+          ],
+          "nonnull_values": 0,
+          "txt_bytes": 363939,
+          "page_count": 129
+        },
+        {
+          "stock_code": "600721",
+          "name": "百花村",
+          "category": "cf_statement_not_found_only",
+          "extract_errors": [
+            "cf_statement_not_found"
+          ],
+          "nonnull_values": 1,
+          "txt_bytes": 479043,
+          "page_count": 310
+        },
+        {
+          "stock_code": "600823",
+          "name": "世茂股份",
+          "category": "bs_and_cf_statement_not_found",
+          "extract_errors": [
+            "bs_statement_not_found",
+            "cf_statement_not_found"
+          ],
+          "nonnull_values": 0,
+          "txt_bytes": 177011,
+          "page_count": 193
+        },
+        {
+          "stock_code": "600875",
+          "name": "东方电气",
+          "category": "bs_and_cf_statement_not_found",
+          "extract_errors": [
+            "bs_statement_not_found",
+            "cf_statement_not_found"
+          ],
+          "nonnull_values": 0,
+          "txt_bytes": 585988,
+          "page_count": 242
+        },
+        {
+          "stock_code": "600885",
+          "name": "宏发股份",
+          "category": "bs_and_cf_statement_not_found",
+          "extract_errors": [
+            "bs_statement_not_found",
+            "cf_statement_not_found"
+          ],
+          "nonnull_values": 0,
+          "txt_bytes": 458084,
+          "page_count": 176
+        },
+        {
+          "stock_code": "600901",
+          "name": "江苏租赁",
+          "category": "bs_and_cf_statement_not_found",
+          "extract_errors": [
+            "bs_statement_not_found",
+            "cf_statement_not_found"
+          ],
+          "nonnull_values": 0,
+          "txt_bytes": 157180,
+          "page_count": 202
+        },
+        {
+          "stock_code": "601333",
+          "name": "广深铁路",
+          "category": "bs_statement_not_found_only_capex_available",
+          "extract_errors": [
+            "bs_statement_not_found"
+          ],
+          "nonnull_values": 1,
+          "txt_bytes": 422071,
+          "page_count": 114
+        },
+        {
+          "stock_code": "601390",
+          "name": "中国中铁",
+          "category": "bs_and_cf_statement_not_found",
+          "extract_errors": [
+            "bs_statement_not_found",
+            "cf_statement_not_found"
+          ],
+          "nonnull_values": 0,
+          "txt_bytes": 346088,
+          "page_count": 334
+        },
+        {
+          "stock_code": "603025",
+          "name": "大豪科技",
+          "category": "bs_statement_not_found_only_capex_available",
+          "extract_errors": [
+            "bs_statement_not_found"
+          ],
+          "nonnull_values": 1,
+          "txt_bytes": 422502,
+          "page_count": 150
+        },
+        {
+          "stock_code": "603729",
+          "name": "龙韵股份",
+          "category": "cf_statement_not_found_only",
+          "extract_errors": [
+            "cf_statement_not_found"
+          ],
+          "nonnull_values": 1,
+          "txt_bytes": 388116,
+          "page_count": 175
+        }
+      ],
+      "sanity_all_ok": true,
+      "run_meta": {
+        "merged_from": [
+          "full2017",
+          "full2017_fix"
+        ],
+        "fix_codes": [
+          "300585"
+        ],
+        "changed_announcement_ids_vs_main": [],
+        "extractor_note": "main rows use earlier history fork sha; fix codes use latest fork sha; per-row extractor_sha256 recorded",
+        "finished_at": "2026-12-30T00:40:37+08:00"
+      }
+    },
+    "2018": {
+      "run_dir": "full2018",
+      "status": "complete",
+      "canonical_expected": 3231,
+      "canonical_gib": 10.025,
+      "reports": 3231,
+      "extracted_ok": 3203,
+      "extract_failed": 28,
+      "download_failed": 0,
+      "convert_failed": 0,
+      "worker_exception": 0,
+      "fail_rate": 0.0087,
+      "ledger_rows": 19386,
+      "nonnull": 9834,
+      "null": 9552,
+      "fill_rate": 0.5073,
+      "per_field": {
+        "short_loan": {
+          "label": "短期借款",
+          "nonnull": 2486,
+          "null_total": 745,
+          "missing_reasons": {
+            "extra_tokens_ambiguous": 31,
+            "label_present_no_values_on_row": 557,
+            "not_attempted": 26,
+            "current_consolidated_blank": 124,
+            "label_absent_on_face": 7
+          }
+        },
+        "long_loan": {
+          "label": "长期借款",
+          "nonnull": 1750,
+          "null_total": 1481,
+          "missing_reasons": {
+            "extra_tokens_ambiguous": 25,
+            "label_present_no_values_on_row": 1264,
+            "current_consolidated_blank": 155,
+            "not_attempted": 26,
+            "label_absent_on_face": 11
+          }
+        },
+        "bond_payable": {
+          "label": "应付债券",
+          "nonnull": 569,
+          "null_total": 2662,
+          "missing_reasons": {
+            "extra_tokens_ambiguous": 19,
+            "label_present_no_values_on_row": 2460,
+            "label_absent_on_face": 43,
+            "not_attempted": 26,
+            "current_consolidated_blank": 114
+          }
+        },
+        "noncurrent_liab_1year": {
+          "label": "一年内到期的非流动负债",
+          "nonnull": 1842,
+          "null_total": 1389,
+          "missing_reasons": {
+            "extra_tokens_ambiguous": 25,
+            "label_present_no_values_on_row": 1159,
+            "current_consolidated_blank": 160,
+            "label_absent_on_face": 19,
+            "not_attempted": 26
+          }
+        },
+        "noncurrent_lease_liability": {
+          "label": "租赁负债",
+          "nonnull": 0,
+          "null_total": 3231,
+          "missing_reasons": {
+            "label_absent_on_face": 3205,
+            "not_attempted": 26
+          }
+        },
+        "capex_gross": {
+          "label": "购建固定资产、无形资产和其他长期资产支付的现金",
+          "nonnull": 3187,
+          "null_total": 44,
+          "missing_reasons": {
+            "not_attempted": 21,
+            "current_consolidated_blank": 14,
+            "label_present_no_values_on_row": 9
+          }
+        }
+      },
+      "methods": {
+        "row_order_full_K": 8952,
+        "page_modal_sparse_row": 845,
+        "two_sided_right_column": 17,
+        "sparse_row_order_no_reference": 20
+      },
+      "layouts": {
+        "one_sided": 3198,
+        "two_sided_bs": 7,
+        "bs_not_found": 26
+      },
+      "units": {
+        "元": 9715,
+        "千元": 110,
+        "百万元": 9
+      },
+      "K": {
+        "2": 9764,
+        "4": 70
+      },
+      "verify": {
+        "nonnull_checked": 9834,
+        "nonnull_ok": 9834,
+        "nonnull_failed": 0,
+        "null_checked": 9390,
+        "null_ok": 9390,
+        "null_failed": 0,
+        "not_applicable_skipped": 30,
+        "failed_report_count": 0
+      },
+      "report_flags": {
+        "bs_unqualified_single_statement_title": 42,
+        "two_sided_bs_layout": 7,
+        "extract_failed": 28,
+        "extract_error:bs_statement_not_found": 24,
+        "extract_error:cf_statement_not_found": 19,
+        "values_above_label_layout": 2,
+        "extract_error:report_year_mismatch": 2
+      },
+      "rows_requiring_manual_review": 2055,
+      "reports_requiring_manual_review": 1227,
+      "timings": {
+        "wall_s": 601.75,
+        "workers": 4,
+        "sum_per_report_stage_s": {
+          "download_s": 4498.1,
+          "convert_s": 4070.7,
+          "extract_s": 271.25,
+          "verify_s": 206.23,
+          "total_s": 9082.4
+        },
+        "avg_report_total_s": 2.811,
+        "reports_per_s_wall": 5.369,
+        "peak_rss_mb": 233.7,
+        "peak_work_bytes_sampled": 43791618,
+        "peak_work_mb_sampled": 41.76,
+        "peak_evidence_bytes": 47687714,
+        "min_free_gb_sampled": 9.143,
+        "downloaded_bytes_total": 3144666327,
+        "downloaded_gib_total": 2.929
+      },
+      "workers": 4,
+      "peak_work_mb": 41.76,
+      "peak_rss_mb": 233.7,
+      "min_free_gb": 9.143,
+      "downloaded_gib": 2.929,
+      "downloaded_gib_all_reports_cache_sum": 15.945,
+      "evidence_bytes": 47687714,
+      "cache_bytes": 29680513,
+      "output_sizes": {
+        "ledger.jsonl": 41479442,
+        "ledger.parquet": 2216792,
+        "manifest.jsonl": 5563910,
+        "manifest.parquet": 779969,
+        "summary.json": 7375,
+        "failures.json": 19116
+      },
+      "extractor": {
+        "path": "extractor_history.py",
+        "version": "official-fin-extractor-v4-history-fork-2026-12-29",
+        "sha256": "8cbee9ba48f8a75862d7c10f0e5ef449967b89d7f97997231802ceee84a23d41",
+        "fork_of": "official-fin/extractor_v4.py sha256 93c866aa20fd2dd94b99d879fbc19c55460f7dd8dc234edd4b17dc79a1a47cea",
+        "fork_diff": "only hard-coded 2024/2023 year literals parameterised by fy; 19/19 v4 regressions pass on fork"
+      },
+      "failure_counts": {
+        "bs_and_cf_statement_not_found": 17,
+        "bs_statement_not_found_only_capex_available": 6,
+        "pdf_no_text_layer_all_pages": 2,
+        "cf_statement_not_found_only": 2,
+        "bs_statement_not_found_only_no_values": 1
+      },
+      "failure_rows": [
+        {
+          "stock_code": "000060",
+          "name": "中金岭南",
+          "category": "bs_and_cf_statement_not_found",
+          "extract_errors": [
+            "bs_statement_not_found",
+            "cf_statement_not_found"
+          ],
+          "nonnull_values": 0,
+          "txt_bytes": 670987,
+          "page_count": 231
+        },
+        {
+          "stock_code": "000090",
+          "name": "天健集团",
+          "category": "bs_and_cf_statement_not_found",
+          "extract_errors": [
+            "bs_statement_not_found",
+            "cf_statement_not_found"
+          ],
+          "nonnull_values": 0,
+          "txt_bytes": 313345,
+          "page_count": 183
+        },
+        {
+          "stock_code": "000096",
+          "name": "广聚能源",
+          "category": "bs_statement_not_found_only_capex_available",
+          "extract_errors": [
+            "bs_statement_not_found"
+          ],
+          "nonnull_values": 1,
+          "txt_bytes": 393926,
+          "page_count": 146
+        },
+        {
+          "stock_code": "000513",
+          "name": "丽珠集团",
+          "category": "bs_and_cf_statement_not_found",
+          "extract_errors": [
+            "bs_statement_not_found",
+            "cf_statement_not_found"
+          ],
+          "nonnull_values": 0,
+          "txt_bytes": 911866,
+          "page_count": 273
+        },
+        {
+          "stock_code": "000534",
+          "name": "万泽股份",
+          "category": "bs_and_cf_statement_not_found",
+          "extract_errors": [
+            "bs_statement_not_found",
+            "cf_statement_not_found"
+          ],
+          "nonnull_values": 0,
+          "txt_bytes": 150914,
+          "page_count": 184
+        },
+        {
+          "stock_code": "000688",
+          "name": "国城矿业",
+          "category": "bs_and_cf_statement_not_found",
+          "extract_errors": [
+            "bs_statement_not_found",
+            "cf_statement_not_found"
+          ],
+          "nonnull_values": 0,
+          "txt_bytes": 504760,
+          "page_count": 163
+        },
+        {
+          "stock_code": "000703",
+          "name": "恒逸石化",
+          "category": "bs_and_cf_statement_not_found",
+          "extract_errors": [
+            "bs_statement_not_found",
+            "cf_statement_not_found"
+          ],
+          "nonnull_values": 0,
+          "txt_bytes": 658964,
+          "page_count": 235
+        },
+        {
+          "stock_code": "000885",
+          "name": "城发环境",
+          "category": "pdf_no_text_layer_all_pages",
+          "extract_errors": [
+            "report_year_mismatch"
+          ],
+          "nonnull_values": 0,
+          "txt_bytes": 170,
+          "page_count": 171
+        },
+        {
+          "stock_code": "002028",
+          "name": "思源电气",
+          "category": "bs_and_cf_statement_not_found",
+          "extract_errors": [
+            "bs_statement_not_found",
+            "cf_statement_not_found"
+          ],
+          "nonnull_values": 0,
+          "txt_bytes": 484544,
+          "page_count": 162
+        },
+        {
+          "stock_code": "002701",
+          "name": "奥瑞金",
+          "category": "bs_and_cf_statement_not_found",
+          "extract_errors": [
+            "bs_statement_not_found",
+            "cf_statement_not_found"
+          ],
+          "nonnull_values": 0,
+          "txt_bytes": 612754,
+          "page_count": 260
+        },
+        {
+          "stock_code": "002908",
+          "name": "德生科技",
+          "category": "pdf_no_text_layer_all_pages",
+          "extract_errors": [
+            "report_year_mismatch"
+          ],
+          "nonnull_values": 0,
+          "txt_bytes": 168,
+          "page_count": 169
+        },
+        {
+          "stock_code": "300159",
+          "name": "新研股份",
+          "category": "bs_statement_not_found_only_capex_available",
+          "extract_errors": [
+            "bs_statement_not_found"
+          ],
+          "nonnull_values": 1,
+          "txt_bytes": 582189,
+          "page_count": 219
+        },
+        {
+          "stock_code": "600115",
+          "name": "东方航空",
+          "category": "cf_statement_not_found_only",
+          "extract_errors": [
+            "cf_statement_not_found"
+          ],
+          "nonnull_values": 0,
+          "txt_bytes": 623391,
+          "page_count": 260
+        },
+        {
+          "stock_code": "600276",
+          "name": "恒瑞医药",
+          "category": "bs_statement_not_found_only_capex_available",
+          "extract_errors": [
+            "bs_statement_not_found"
+          ],
+          "nonnull_values": 1,
+          "txt_bytes": 421440,
+          "page_count": 149
+        },
+        {
+          "stock_code": "600337",
+          "name": "美克家居",
+          "category": "bs_and_cf_statement_not_found",
+          "extract_errors": [
+            "bs_statement_not_found",
+            "cf_statement_not_found"
+          ],
+          "nonnull_values": 0,
+          "txt_bytes": 601388,
+          "page_count": 245
+        },
+        {
+          "stock_code": "600528",
+          "name": "中铁工业",
+          "category": "bs_and_cf_statement_not_found",
+          "extract_errors": [
+            "bs_statement_not_found",
+            "cf_statement_not_found"
+          ],
+          "nonnull_values": 0,
+          "txt_bytes": 581332,
+          "page_count": 244
+        },
+        {
+          "stock_code": "600685",
+          "name": "中船防务",
+          "category": "bs_and_cf_statement_not_found",
+          "extract_errors": [
+            "bs_statement_not_found",
+            "cf_statement_not_found"
+          ],
+          "nonnull_values": 0,
+          "txt_bytes": 1002297,
+          "page_count": 298
+        },
+        {
+          "stock_code": "600803",
+          "name": "新奥股份",
+          "category": "bs_and_cf_statement_not_found",
+          "extract_errors": [
+            "bs_statement_not_found",
+            "cf_statement_not_found"
+          ],
+          "nonnull_values": 0,
+          "txt_bytes": 637911,
+          "page_count": 147
+        },
+        {
+          "stock_code": "600817",
+          "name": "ST宏盛",
+          "category": "bs_statement_not_found_only_no_values",
+          "extract_errors": [
+            "bs_statement_not_found"
+          ],
+          "nonnull_values": 0,
+          "txt_bytes": 257451,
+          "page_count": 86
+        },
+        {
+          "stock_code": "600885",
+          "name": "宏发股份",
+          "category": "bs_and_cf_statement_not_found",
+          "extract_errors": [
+            "bs_statement_not_found",
+            "cf_statement_not_found"
+          ],
+          "nonnull_values": 0,
+          "txt_bytes": 477652,
+          "page_count": 176
+        },
+        {
+          "stock_code": "601333",
+          "name": "广深铁路",
+          "category": "bs_statement_not_found_only_capex_available",
+          "extract_errors": [
+            "bs_statement_not_found"
+          ],
+          "nonnull_values": 1,
+          "txt_bytes": 444552,
+          "page_count": 127
+        },
+        {
+          "stock_code": "601390",
+          "name": "中国中铁",
+          "category": "bs_and_cf_statement_not_found",
+          "extract_errors": [
+            "bs_statement_not_found",
+            "cf_statement_not_found"
+          ],
+          "nonnull_values": 0,
+          "txt_bytes": 947965,
+          "page_count": 393
+        },
+        {
+          "stock_code": "601598",
+          "name": "中国外运",
+          "category": "bs_and_cf_statement_not_found",
+          "extract_errors": [
+            "bs_statement_not_found",
+            "cf_statement_not_found"
+          ],
+          "nonnull_values": 0,
+          "txt_bytes": 421539,
+          "page_count": 331
+        },
+        {
+          "stock_code": "603025",
+          "name": "大豪科技",
+          "category": "bs_statement_not_found_only_capex_available",
+          "extract_errors": [
+            "bs_statement_not_found"
+          ],
+          "nonnull_values": 1,
+          "txt_bytes": 418427,
+          "page_count": 175
+        },
+        {
+          "stock_code": "603136",
+          "name": "天目湖",
+          "category": "cf_statement_not_found_only",
+          "extract_errors": [
+            "cf_statement_not_found"
+          ],
+          "nonnull_values": 0,
+          "txt_bytes": 563375,
+          "page_count": 115
+        },
+        {
+          "stock_code": "603185",
+          "name": "上机数控",
+          "category": "bs_statement_not_found_only_capex_available",
+          "extract_errors": [
+            "bs_statement_not_found"
+          ],
+          "nonnull_values": 1,
+          "txt_bytes": 309351,
+          "page_count": 136
+        },
+        {
+          "stock_code": "603885",
+          "name": "吉祥航空",
+          "category": "bs_and_cf_statement_not_found",
+          "extract_errors": [
+            "bs_statement_not_found",
+            "cf_statement_not_found"
+          ],
+          "nonnull_values": 0,
+          "txt_bytes": 389797,
+          "page_count": 200
+        },
+        {
+          "stock_code": "603993",
+          "name": "洛阳钼业",
+          "category": "bs_and_cf_statement_not_found",
+          "extract_errors": [
+            "bs_statement_not_found",
+            "cf_statement_not_found"
+          ],
+          "nonnull_values": 0,
+          "txt_bytes": 253416,
+          "page_count": 224
+        }
+      ],
+      "sanity_all_ok": true,
+      "run_meta": {
+        "aborted": null,
+        "pending_left": 0,
+        "resumed": 2256,
+        "finished_at": "2026-12-29T23:37:07+08:00"
+      }
+    },
+    "2019": {
+      "run_dir": "full2019",
+      "status": "complete",
+      "canonical_expected": 3447,
+      "canonical_gib": 11.903,
+      "reports": 3447,
+      "extracted_ok": 3424,
+      "extract_failed": 23,
+      "download_failed": 0,
+      "convert_failed": 0,
+      "worker_exception": 0,
+      "fail_rate": 0.0067,
+      "ledger_rows": 20682,
+      "nonnull": 10673,
+      "null": 10009,
+      "fill_rate": 0.5161,
+      "per_field": {
+        "short_loan": {
+          "label": "短期借款",
+          "nonnull": 2645,
+          "null_total": 802,
+          "missing_reasons": {
+            "label_present_no_values_on_row": 616,
+            "label_absent_on_face": 7,
+            "current_consolidated_blank": 136,
+            "extra_tokens_ambiguous": 25,
+            "not_attempted": 18
+          }
+        },
+        "long_loan": {
+          "label": "长期借款",
+          "nonnull": 1896,
+          "null_total": 1551,
+          "missing_reasons": {
+            "label_present_no_values_on_row": 1324,
+            "current_consolidated_blank": 179,
+            "extra_tokens_ambiguous": 20,
+            "not_attempted": 18,
+            "label_absent_on_face": 10
+          }
+        },
+        "bond_payable": {
+          "label": "应付债券",
+          "nonnull": 610,
+          "null_total": 2837,
+          "missing_reasons": {
+            "label_present_no_values_on_row": 2637,
+            "label_absent_on_face": 56,
+            "current_consolidated_blank": 120,
+            "not_attempted": 18,
+            "extra_tokens_ambiguous": 6
+          }
+        },
+        "noncurrent_liab_1year": {
+          "label": "一年内到期的非流动负债",
+          "nonnull": 1971,
+          "null_total": 1476,
+          "missing_reasons": {
+            "label_present_no_values_on_row": 1202,
+            "current_consolidated_blank": 206,
+            "extra_tokens_ambiguous": 19,
+            "not_attempted": 18,
+            "label_absent_on_face": 31
+          }
+        },
+        "noncurrent_lease_liability": {
+          "label": "租赁负债",
+          "nonnull": 141,
+          "null_total": 3306,
+          "missing_reasons": {
+            "label_present_no_values_on_row": 3164,
+            "label_absent_on_face": 123,
+            "not_attempted": 18,
+            "current_consolidated_blank": 1
+          }
+        },
+        "capex_gross": {
+          "label": "购建固定资产、无形资产和其他长期资产支付的现金",
+          "nonnull": 3410,
+          "null_total": 37,
+          "missing_reasons": {
+            "not_attempted": 17,
+            "label_present_no_values_on_row": 10,
+            "current_consolidated_blank": 9,
+            "extra_tokens_ambiguous": 1
+          }
+        }
+      },
+      "methods": {
+        "row_order_full_K": 9661,
+        "page_modal_sparse_row": 995,
+        "two_sided_right_column": 17
+      },
+      "layouts": {
+        "one_sided": 3423,
+        "bs_not_found": 18,
+        "two_sided_bs": 6
+      },
+      "units": {
+        "元": 10475,
+        "千元": 155,
+        "元(assumed; no explicit unit phrase found)": 19,
+        "百万元": 24
+      },
+      "K": {
+        "2": 10591,
+        "4": 82
+      },
+      "verify": {
+        "nonnull_checked": 10673,
+        "nonnull_ok": 10673,
+        "nonnull_failed": 0,
+        "null_checked": 9902,
+        "null_ok": 9902,
+        "null_failed": 0,
+        "not_applicable_skipped": 35,
+        "failed_report_count": 0
+      },
+      "report_flags": {
+        "extract_failed": 23,
+        "extract_error:bs_statement_not_found": 18,
+        "extract_error:cf_statement_not_found": 17,
+        "two_sided_bs_layout": 6,
+        "bs_unqualified_single_statement_title": 32,
+        "values_above_label_layout": 3
+      },
+      "rows_requiring_manual_review": 2470,
+      "reports_requiring_manual_review": 1538,
+      "timings": {
+        "wall_s": 2824.62,
+        "workers": 5,
+        "sum_per_report_stage_s": {
+          "download_s": 8827.58,
+          "convert_s": 4861.51,
+          "extract_s": 330.19,
+          "verify_s": 24.29,
+          "total_s": 14066.35
+        },
+        "avg_report_total_s": 4.081,
+        "reports_per_s_wall": 1.22,
+        "peak_rss_mb": 240.21,
+        "peak_work_bytes_sampled": 64175598,
+        "peak_work_mb_sampled": 61.2,
+        "peak_evidence_bytes": 59459722,
+        "min_free_gb_sampled": 12.098,
+        "downloaded_bytes_total": 20389652383,
+        "downloaded_gib_total": 18.989
+      },
+      "workers": 5,
+      "peak_work_mb": 61.2,
+      "peak_rss_mb": 240.21,
+      "min_free_gb": 12.098,
+      "downloaded_gib": 18.989,
+      "downloaded_gib_all_reports_cache_sum": 18.989,
+      "evidence_bytes": 59459722,
+      "cache_bytes": 34143585,
+      "output_sizes": {
+        "ledger.jsonl": 45064397,
+        "ledger.parquet": 2562663,
+        "manifest.jsonl": 5938366,
+        "manifest.parquet": 843526,
+        "summary.json": 7338,
+        "failures.json": 15604
+      },
+      "extractor": {
+        "path": "extractor_history.py",
+        "version": "official-fin-extractor-v4-history-fork-2026-12-29",
+        "sha256": "8cbee9ba48f8a75862d7c10f0e5ef449967b89d7f97997231802ceee84a23d41",
+        "fork_of": "official-fin/extractor_v4.py sha256 93c866aa20fd2dd94b99d879fbc19c55460f7dd8dc234edd4b17dc79a1a47cea",
+        "fork_diff": "only hard-coded 2024/2023 year literals parameterised by fy; 19/19 v4 regressions pass on fork"
+      },
+      "failure_counts": {
+        "bs_and_cf_statement_not_found": 12,
+        "bs_statement_not_found_only_capex_available": 6,
+        "cf_statement_not_found_only": 5
+      },
+      "failure_rows": [
+        {
+          "stock_code": "000090",
+          "name": "天健集团",
+          "category": "bs_and_cf_statement_not_found",
+          "extract_errors": [
+            "bs_statement_not_found",
+            "cf_statement_not_found"
+          ],
+          "nonnull_values": 0,
+          "txt_bytes": 323110,
+          "page_count": 192
+        },
+        {
+          "stock_code": "000513",
+          "name": "丽珠集团",
+          "category": "bs_statement_not_found_only_capex_available",
+          "extract_errors": [
+            "bs_statement_not_found"
+          ],
+          "nonnull_values": 1,
+          "txt_bytes": 948845,
+          "page_count": 271
+        },
+        {
+          "stock_code": "000530",
+          "name": "冰山冷热",
+          "category": "cf_statement_not_found_only",
+          "extract_errors": [
+            "cf_statement_not_found"
+          ],
+          "nonnull_values": 4,
+          "txt_bytes": 478943,
+          "page_count": 155
+        },
+        {
+          "stock_code": "000550",
+          "name": "江铃汽车",
+          "category": "bs_statement_not_found_only_capex_available",
+          "extract_errors": [
+            "bs_statement_not_found"
+          ],
+          "nonnull_values": 1,
+          "txt_bytes": 452281,
+          "page_count": 190
+        },
+        {
+          "stock_code": "000703",
+          "name": "恒逸石化",
+          "category": "bs_and_cf_statement_not_found",
+          "extract_errors": [
+            "bs_statement_not_found",
+            "cf_statement_not_found"
+          ],
+          "nonnull_values": 0,
+          "txt_bytes": 719736,
+          "page_count": 250
+        },
+        {
+          "stock_code": "002028",
+          "name": "思源电气",
+          "category": "cf_statement_not_found_only",
+          "extract_errors": [
+            "cf_statement_not_found"
+          ],
+          "nonnull_values": 1,
+          "txt_bytes": 524812,
+          "page_count": 179
+        },
+        {
+          "stock_code": "300199",
+          "name": "翰宇药业",
+          "category": "bs_and_cf_statement_not_found",
+          "extract_errors": [
+            "bs_statement_not_found",
+            "cf_statement_not_found"
+          ],
+          "nonnull_values": 0,
+          "txt_bytes": 688459,
+          "page_count": 221
+        },
+        {
+          "stock_code": "300545",
+          "name": "联得装备",
+          "category": "bs_and_cf_statement_not_found",
+          "extract_errors": [
+            "bs_statement_not_found",
+            "cf_statement_not_found"
+          ],
+          "nonnull_values": 0,
+          "txt_bytes": 174099,
+          "page_count": 173
+        },
+        {
+          "stock_code": "600028",
+          "name": "中国石化",
+          "category": "bs_and_cf_statement_not_found",
+          "extract_errors": [
+            "bs_statement_not_found",
+            "cf_statement_not_found"
+          ],
+          "nonnull_values": 0,
+          "txt_bytes": 820278,
+          "page_count": 212
+        },
+        {
+          "stock_code": "600115",
+          "name": "东方航空",
+          "category": "bs_and_cf_statement_not_found",
+          "extract_errors": [
+            "bs_statement_not_found",
+            "cf_statement_not_found"
+          ],
+          "nonnull_values": 0,
+          "txt_bytes": 619328,
+          "page_count": 265
+        },
+        {
+          "stock_code": "600236",
+          "name": "桂冠电力",
+          "category": "cf_statement_not_found_only",
+          "extract_errors": [
+            "cf_statement_not_found"
+          ],
+          "nonnull_values": 4,
+          "txt_bytes": 595295,
+          "page_count": 289
+        },
+        {
+          "stock_code": "600276",
+          "name": "恒瑞医药",
+          "category": "bs_statement_not_found_only_capex_available",
+          "extract_errors": [
+            "bs_statement_not_found"
+          ],
+          "nonnull_values": 1,
+          "txt_bytes": 418395,
+          "page_count": 147
+        },
+        {
+          "stock_code": "600362",
+          "name": "江西铜业",
+          "category": "bs_and_cf_statement_not_found",
+          "extract_errors": [
+            "bs_statement_not_found",
+            "cf_statement_not_found"
+          ],
+          "nonnull_values": 0,
+          "txt_bytes": 668456,
+          "page_count": 293
+        },
+        {
+          "stock_code": "600528",
+          "name": "中铁工业",
+          "category": "bs_and_cf_statement_not_found",
+          "extract_errors": [
+            "bs_statement_not_found",
+            "cf_statement_not_found"
+          ],
+          "nonnull_values": 0,
+          "txt_bytes": 597541,
+          "page_count": 243
+        },
+        {
+          "stock_code": "600817",
+          "name": "ST宏盛",
+          "category": "bs_statement_not_found_only_capex_available",
+          "extract_errors": [
+            "bs_statement_not_found"
+          ],
+          "nonnull_values": 1,
+          "txt_bytes": 235806,
+          "page_count": 77
+        },
+        {
+          "stock_code": "601005",
+          "name": "重庆钢铁",
+          "category": "bs_statement_not_found_only_capex_available",
+          "extract_errors": [
+            "bs_statement_not_found"
+          ],
+          "nonnull_values": 1,
+          "txt_bytes": 459395,
+          "page_count": 196
+        },
+        {
+          "stock_code": "601068",
+          "name": "中铝国际",
+          "category": "bs_and_cf_statement_not_found",
+          "extract_errors": [
+            "bs_statement_not_found",
+            "cf_statement_not_found"
+          ],
+          "nonnull_values": 0,
+          "txt_bytes": 761920,
+          "page_count": 239
+        },
+        {
+          "stock_code": "601117",
+          "name": "中国化学",
+          "category": "cf_statement_not_found_only",
+          "extract_errors": [
+            "cf_statement_not_found"
+          ],
+          "nonnull_values": 2,
+          "txt_bytes": 665674,
+          "page_count": 248
+        },
+        {
+          "stock_code": "601598",
+          "name": "中国外运",
+          "category": "bs_and_cf_statement_not_found",
+          "extract_errors": [
+            "bs_statement_not_found",
+            "cf_statement_not_found"
+          ],
+          "nonnull_values": 0,
+          "txt_bytes": 393344,
+          "page_count": 403
+        },
+        {
+          "stock_code": "601607",
+          "name": "上海医药",
+          "category": "bs_and_cf_statement_not_found",
+          "extract_errors": [
+            "bs_statement_not_found",
+            "cf_statement_not_found"
+          ],
+          "nonnull_values": 0,
+          "txt_bytes": 615929,
+          "page_count": 236
+        },
+        {
+          "stock_code": "603136",
+          "name": "天目湖",
+          "category": "bs_statement_not_found_only_capex_available",
+          "extract_errors": [
+            "bs_statement_not_found"
+          ],
+          "nonnull_values": 1,
+          "txt_bytes": 637379,
+          "page_count": 123
+        },
+        {
+          "stock_code": "603829",
+          "name": "洛凯股份",
+          "category": "cf_statement_not_found_only",
+          "extract_errors": [
+            "cf_statement_not_found"
+          ],
+          "nonnull_values": 1,
+          "txt_bytes": 427158,
+          "page_count": 219
+        },
+        {
+          "stock_code": "603885",
+          "name": "吉祥航空",
+          "category": "bs_and_cf_statement_not_found",
+          "extract_errors": [
+            "bs_statement_not_found",
+            "cf_statement_not_found"
+          ],
+          "nonnull_values": 0,
+          "txt_bytes": 311061,
+          "page_count": 245
+        }
+      ],
+      "sanity_all_ok": true,
+      "run_meta": {
+        "aborted": null,
+        "pending_left": 0,
+        "resumed": 0,
+        "finished_at": "2026-12-30T00:37:44+08:00"
+      }
+    },
+    "2020": {
+      "run_dir": "full2020",
+      "status": "complete",
+      "canonical_expected": 3842,
+      "canonical_gib": 14.755,
+      "reports": 3841,
+      "extracted_ok": 3815,
+      "extract_failed": 26,
+      "download_failed": 0,
+      "convert_failed": 0,
+      "worker_exception": 0,
+      "fail_rate": 0.0068,
+      "ledger_rows": 23046,
+      "nonnull": 11841,
+      "null": 11205,
+      "fill_rate": 0.5138,
+      "per_field": {
+        "short_loan": {
+          "label": "短期借款",
+          "nonnull": 2945,
+          "null_total": 896,
+          "missing_reasons": {
+            "current_consolidated_blank": 215,
+            "label_present_no_values_on_row": 643,
+            "label_absent_on_face": 7,
+            "extra_tokens_ambiguous": 10,
+            "not_attempted": 21
+          }
+        },
+        "long_loan": {
+          "label": "长期借款",
+          "nonnull": 2055,
+          "null_total": 1786,
+          "missing_reasons": {
+            "label_present_no_values_on_row": 1478,
+            "extra_tokens_ambiguous": 10,
+            "not_attempted": 21,
+            "current_consolidated_blank": 260,
+            "label_absent_on_face": 17
+          }
+        },
+        "bond_payable": {
+          "label": "应付债券",
+          "nonnull": 699,
+          "null_total": 3142,
+          "missing_reasons": {
+            "label_present_no_values_on_row": 2934,
+            "label_absent_on_face": 56,
+            "current_consolidated_blank": 128,
+            "not_attempted": 21,
+            "extra_tokens_ambiguous": 3
+          }
+        },
+        "noncurrent_liab_1year": {
+          "label": "一年内到期的非流动负债",
+          "nonnull": 2175,
+          "null_total": 1666,
+          "missing_reasons": {
+            "label_present_no_values_on_row": 1376,
+            "current_consolidated_blank": 224,
+            "extra_tokens_ambiguous": 7,
+            "not_attempted": 21,
+            "label_absent_on_face": 38
+          }
+        },
+        "noncurrent_lease_liability": {
+          "label": "租赁负债",
+          "nonnull": 168,
+          "null_total": 3673,
+          "missing_reasons": {
+            "label_present_no_values_on_row": 3537,
+            "label_absent_on_face": 112,
+            "not_attempted": 21,
+            "extra_tokens_ambiguous": 1,
+            "current_consolidated_blank": 2
+          }
+        },
+        "capex_gross": {
+          "label": "购建固定资产、无形资产和其他长期资产支付的现金",
+          "nonnull": 3799,
+          "null_total": 42,
+          "missing_reasons": {
+            "not_attempted": 22,
+            "current_consolidated_blank": 12,
+            "label_present_no_values_on_row": 7,
+            "extra_tokens_ambiguous": 1
+          }
+        }
+      },
+      "methods": {
+        "row_order_full_K": 10739,
+        "page_modal_sparse_row": 1078,
+        "two_sided_right_column": 24
+      },
+      "layouts": {
+        "one_sided": 3812,
+        "two_sided_bs": 8,
+        "bs_not_found": 21
+      },
+      "units": {
+        "元": 11641,
+        "千元": 160,
+        "百万元": 30,
+        "元(assumed; no explicit unit phrase found)": 5,
+        "万元": 5
+      },
+      "K": {
+        "2": 11764,
+        "4": 77
+      },
+      "verify": {
+        "nonnull_checked": 11841,
+        "nonnull_ok": 11841,
+        "nonnull_failed": 0,
+        "null_checked": 11068,
+        "null_ok": 11068,
+        "null_failed": 0,
+        "not_applicable_skipped": 23,
+        "failed_report_count": 0
+      },
+      "report_flags": {
+        "two_sided_bs_layout": 8,
+        "extract_failed": 26,
+        "extract_error:bs_statement_not_found": 20,
+        "extract_error:cf_statement_not_found": 21,
+        "bs_unqualified_single_statement_title": 42,
+        "extract_error:report_year_mismatch": 1,
+        "values_above_label_layout": 4
+      },
+      "rows_requiring_manual_review": 2860,
+      "reports_requiring_manual_review": 1745,
+      "timings": {
+        "wall_s": 2751.36,
+        "workers": 5,
+        "sum_per_report_stage_s": {
+          "download_s": 7795.28,
+          "convert_s": 5449.33,
+          "extract_s": 387.21,
+          "verify_s": 26.48,
+          "total_s": 13687.35
+        },
+        "avg_report_total_s": 3.563,
+        "reports_per_s_wall": 1.396,
+        "peak_rss_mb": 245.71,
+        "peak_work_bytes_sampled": 73219359,
+        "peak_work_mb_sampled": 69.83,
+        "peak_evidence_bytes": 32249602,
+        "min_free_gb_sampled": 12.118,
+        "downloaded_bytes_total": 17244657546,
+        "downloaded_gib_total": 16.06
+      },
+      "workers": 5,
+      "peak_work_mb": 69.83,
+      "peak_rss_mb": 245.71,
+      "min_free_gb": 12.118,
+      "downloaded_gib": 16.06,
+      "downloaded_gib_all_reports_cache_sum": 16.06,
+      "evidence_bytes": 32249602,
+      "cache_bytes": 37976427,
+      "output_sizes": {
+        "ledger.jsonl": 50379659,
+        "ledger.parquet": 2874268,
+        "manifest.jsonl": 6649559,
+        "manifest.parquet": 950244,
+        "summary.json": 7498,
+        "failures.json": 18078
+      },
+      "extractor": {
+        "path": "extractor_history.py",
+        "version": "official-fin-extractor-v4-history-fork-2026-12-29",
+        "sha256": "8cbee9ba48f8a75862d7c10f0e5ef449967b89d7f97997231802ceee84a23d41",
+        "fork_of": "official-fin/extractor_v4.py sha256 93c866aa20fd2dd94b99d879fbc19c55460f7dd8dc234edd4b17dc79a1a47cea",
+        "fork_diff": "only hard-coded 2024/2023 year literals parameterised by fy; 19/19 v4 regressions pass on fork"
+      },
+      "failure_counts": {
+        "bs_and_cf_statement_not_found": 16,
+        "bs_statement_not_found_only_capex_available": 4,
+        "cf_statement_not_found_only": 5,
+        "pdf_no_text_layer_all_pages": 1
+      },
+      "failure_rows": [
+        {
+          "stock_code": "000069",
+          "name": "华侨城Ａ",
+          "category": "bs_and_cf_statement_not_found",
+          "extract_errors": [
+            "bs_statement_not_found",
+            "cf_statement_not_found"
+          ],
+          "nonnull_values": 0,
+          "txt_bytes": 829200,
+          "page_count": 292
+        },
+        {
+          "stock_code": "000096",
+          "name": "广聚能源",
+          "category": "bs_statement_not_found_only_capex_available",
+          "extract_errors": [
+            "bs_statement_not_found"
+          ],
+          "nonnull_values": 1,
+          "txt_bytes": 405825,
+          "page_count": 152
+        },
+        {
+          "stock_code": "000530",
+          "name": "冰山冷热",
+          "category": "cf_statement_not_found_only",
+          "extract_errors": [
+            "cf_statement_not_found"
+          ],
+          "nonnull_values": 3,
+          "txt_bytes": 474319,
+          "page_count": 159
+        },
+        {
+          "stock_code": "000550",
+          "name": "江铃汽车",
+          "category": "bs_statement_not_found_only_capex_available",
+          "extract_errors": [
+            "bs_statement_not_found"
+          ],
+          "nonnull_values": 1,
+          "txt_bytes": 476181,
+          "page_count": 196
+        },
+        {
+          "stock_code": "000616",
+          "name": "海航投资",
+          "category": "bs_and_cf_statement_not_found",
+          "extract_errors": [
+            "bs_statement_not_found",
+            "cf_statement_not_found"
+          ],
+          "nonnull_values": 0,
+          "txt_bytes": 566890,
+          "page_count": 194
+        },
+        {
+          "stock_code": "000703",
+          "name": "恒逸石化",
+          "category": "bs_and_cf_statement_not_found",
+          "extract_errors": [
+            "bs_statement_not_found",
+            "cf_statement_not_found"
+          ],
+          "nonnull_values": 0,
+          "txt_bytes": 757956,
+          "page_count": 261
+        },
+        {
+          "stock_code": "002028",
+          "name": "思源电气",
+          "category": "cf_statement_not_found_only",
+          "extract_errors": [
+            "cf_statement_not_found"
+          ],
+          "nonnull_values": 1,
+          "txt_bytes": 584023,
+          "page_count": 185
+        },
+        {
+          "stock_code": "002311",
+          "name": "海大集团",
+          "category": "cf_statement_not_found_only",
+          "extract_errors": [
+            "cf_statement_not_found"
+          ],
+          "nonnull_values": 0,
+          "txt_bytes": 894658,
+          "page_count": 282
+        },
+        {
+          "stock_code": "002348",
+          "name": "高乐股份",
+          "category": "bs_and_cf_statement_not_found",
+          "extract_errors": [
+            "bs_statement_not_found",
+            "cf_statement_not_found"
+          ],
+          "nonnull_values": 0,
+          "txt_bytes": 425932,
+          "page_count": 149
+        },
+        {
+          "stock_code": "002890",
+          "name": "弘宇股份",
+          "category": "pdf_no_text_layer_all_pages",
+          "extract_errors": [
+            "report_year_mismatch"
+          ],
+          "nonnull_values": 0,
+          "txt_bytes": 161,
+          "page_count": 162
+        },
+        {
+          "stock_code": "300299",
+          "name": "富春股份",
+          "category": "cf_statement_not_found_only",
+          "extract_errors": [
+            "cf_statement_not_found"
+          ],
+          "nonnull_values": 0,
+          "txt_bytes": 580454,
+          "page_count": 189
+        },
+        {
+          "stock_code": "600076",
+          "name": "康欣新材",
+          "category": "bs_and_cf_statement_not_found",
+          "extract_errors": [
+            "bs_statement_not_found",
+            "cf_statement_not_found"
+          ],
+          "nonnull_values": 0,
+          "txt_bytes": 22947,
+          "page_count": 11
+        },
+        {
+          "stock_code": "600115",
+          "name": "东方航空",
+          "category": "bs_and_cf_statement_not_found",
+          "extract_errors": [
+            "bs_statement_not_found",
+            "cf_statement_not_found"
+          ],
+          "nonnull_values": 0,
+          "txt_bytes": 579072,
+          "page_count": 273
+        },
+        {
+          "stock_code": "600196",
+          "name": "复星医药",
+          "category": "bs_statement_not_found_only_capex_available",
+          "extract_errors": [
+            "bs_statement_not_found"
+          ],
+          "nonnull_values": 1,
+          "txt_bytes": 822329,
+          "page_count": 339
+        },
+        {
+          "stock_code": "600276",
+          "name": "恒瑞医药",
+          "category": "bs_statement_not_found_only_capex_available",
+          "extract_errors": [
+            "bs_statement_not_found"
+          ],
+          "nonnull_values": 1,
+          "txt_bytes": 488292,
+          "page_count": 168
+        },
+        {
+          "stock_code": "600293",
+          "name": "三峡新材",
+          "category": "bs_and_cf_statement_not_found",
+          "extract_errors": [
+            "bs_statement_not_found",
+            "cf_statement_not_found"
+          ],
+          "nonnull_values": 0,
+          "txt_bytes": 14335,
+          "page_count": 8
+        },
+        {
+          "stock_code": "600362",
+          "name": "江西铜业",
+          "category": "bs_and_cf_statement_not_found",
+          "extract_errors": [
+            "bs_statement_not_found",
+            "cf_statement_not_found"
+          ],
+          "nonnull_values": 0,
+          "txt_bytes": 636471,
+          "page_count": 282
+        },
+        {
+          "stock_code": "600398",
+          "name": "海澜之家",
+          "category": "cf_statement_not_found_only",
+          "extract_errors": [
+            "cf_statement_not_found"
+          ],
+          "nonnull_values": 3,
+          "txt_bytes": 835193,
+          "page_count": 134
+        },
+        {
+          "stock_code": "600528",
+          "name": "中铁工业",
+          "category": "bs_and_cf_statement_not_found",
+          "extract_errors": [
+            "bs_statement_not_found",
+            "cf_statement_not_found"
+          ],
+          "nonnull_values": 0,
+          "txt_bytes": 258182,
+          "page_count": 257
+        },
+        {
+          "stock_code": "600572",
+          "name": "康恩贝",
+          "category": "bs_and_cf_statement_not_found",
+          "extract_errors": [
+            "bs_statement_not_found",
+            "cf_statement_not_found"
+          ],
+          "nonnull_values": 0,
+          "txt_bytes": 63476,
+          "page_count": 21
+        },
+        {
+          "stock_code": "601005",
+          "name": "重庆钢铁",
+          "category": "bs_and_cf_statement_not_found",
+          "extract_errors": [
+            "bs_statement_not_found",
+            "cf_statement_not_found"
+          ],
+          "nonnull_values": 0,
+          "txt_bytes": 521904,
+          "page_count": 228
+        },
+        {
+          "stock_code": "601068",
+          "name": "中铝国际",
+          "category": "bs_and_cf_statement_not_found",
+          "extract_errors": [
+            "bs_statement_not_found",
+            "cf_statement_not_found"
+          ],
+          "nonnull_values": 0,
+          "txt_bytes": 794788,
+          "page_count": 252
+        },
+        {
+          "stock_code": "601225",
+          "name": "陕西煤业",
+          "category": "bs_and_cf_statement_not_found",
+          "extract_errors": [
+            "bs_statement_not_found",
+            "cf_statement_not_found"
+          ],
+          "nonnull_values": 0,
+          "txt_bytes": 66957,
+          "page_count": 23
+        },
+        {
+          "stock_code": "601598",
+          "name": "中国外运",
+          "category": "bs_and_cf_statement_not_found",
+          "extract_errors": [
+            "bs_statement_not_found",
+            "cf_statement_not_found"
+          ],
+          "nonnull_values": 0,
+          "txt_bytes": 468450,
+          "page_count": 495
+        },
+        {
+          "stock_code": "603798",
+          "name": "康普顿",
+          "category": "bs_and_cf_statement_not_found",
+          "extract_errors": [
+            "bs_statement_not_found",
+            "cf_statement_not_found"
+          ],
+          "nonnull_values": 0,
+          "txt_bytes": 13458,
+          "page_count": 8
+        },
+        {
+          "stock_code": "688002",
+          "name": "睿创微纳",
+          "category": "bs_and_cf_statement_not_found",
+          "extract_errors": [
+            "bs_statement_not_found",
+            "cf_statement_not_found"
+          ],
+          "nonnull_values": 0,
+          "txt_bytes": 36814,
+          "page_count": 13
+        }
+      ],
+      "sanity_all_ok": true,
+      "run_meta": {
+        "aborted": null,
+        "pending_left": 0,
+        "resumed": 0,
+        "finished_at": "2026-12-30T00:36:36+08:00"
+      }
+    },
+    "2021": {
+      "run_dir": "full2021_final",
+      "status": "complete",
+      "canonical_expected": 4417,
+      "canonical_gib": 17.407,
+      "reports": 4417,
+      "extracted_ok": 4385,
+      "extract_failed": 32,
+      "download_failed": 0,
+      "convert_failed": 0,
+      "worker_exception": 0,
+      "fail_rate": 0.0072,
+      "ledger_rows": 26502,
+      "nonnull": 18185,
+      "null": 8317,
+      "fill_rate": 0.6862,
+      "per_field": {
+        "short_loan": {
+          "label": "短期借款",
+          "nonnull": 3258,
+          "null_total": 1159,
+          "missing_reasons": {
+            "current_consolidated_blank": 282,
+            "extra_tokens_ambiguous": 17,
+            "label_present_no_values_on_row": 820,
+            "label_absent_on_face": 12,
+            "not_attempted": 28
+          }
+        },
+        "long_loan": {
+          "label": "长期借款",
+          "nonnull": 2356,
+          "null_total": 2061,
+          "missing_reasons": {
+            "label_present_no_values_on_row": 1731,
+            "extra_tokens_ambiguous": 14,
+            "current_consolidated_blank": 264,
+            "not_attempted": 28,
+            "label_absent_on_face": 24
+          }
+        },
+        "bond_payable": {
+          "label": "应付债券",
+          "nonnull": 712,
+          "null_total": 3705,
+          "missing_reasons": {
+            "label_present_no_values_on_row": 3457,
+            "extra_tokens_ambiguous": 7,
+            "label_absent_on_face": 71,
+            "not_attempted": 28,
+            "current_consolidated_blank": 142
+          }
+        },
+        "noncurrent_liab_1year": {
+          "label": "一年内到期的非流动负债",
+          "nonnull": 3834,
+          "null_total": 583,
+          "missing_reasons": {
+            "extra_tokens_ambiguous": 30,
+            "label_present_no_values_on_row": 391,
+            "not_attempted": 28,
+            "current_consolidated_blank": 46,
+            "label_absent_on_face": 88
+          }
+        },
+        "noncurrent_lease_liability": {
+          "label": "租赁负债",
+          "nonnull": 3670,
+          "null_total": 747,
+          "missing_reasons": {
+            "extra_tokens_ambiguous": 5,
+            "label_present_no_values_on_row": 695,
+            "not_attempted": 28,
+            "label_absent_on_face": 11,
+            "current_consolidated_blank": 8
+          }
+        },
+        "capex_gross": {
+          "label": "购建固定资产、无形资产和其他长期资产支付的现金",
+          "nonnull": 4355,
+          "null_total": 62,
+          "missing_reasons": {
+            "not_attempted": 25,
+            "current_consolidated_blank": 27,
+            "label_present_no_values_on_row": 10
+          }
+        }
+      },
+      "methods": {
+        "row_order_full_K": 12705,
+        "page_modal_sparse_row": 5444,
+        "two_sided_right_column": 36
+      },
+      "layouts": {
+        "one_sided": 4380,
+        "two_sided_bs": 9,
+        "bs_not_found": 28
+      },
+      "units": {
+        "元": 17880,
+        "元(assumed; no explicit unit phrase found)": 60,
+        "千元": 190,
+        "百万元": 39,
+        "万元": 16
+      },
+      "K": {
+        "2": 18084,
+        "4": 101
+      },
+      "verify": {
+        "nonnull_checked": 18185,
+        "nonnull_ok": 18185,
+        "nonnull_failed": 0,
+        "null_checked": 8151,
+        "null_ok": 8151,
+        "null_failed": 0,
+        "not_applicable_skipped": 34,
+        "failed_report_count": 0
+      },
+      "report_flags": {
+        "two_sided_bs_layout": 9,
+        "extract_failed": 32,
+        "extract_error:report_year_mismatch": 7,
+        "extract_error:bs_statement_not_found": 21,
+        "extract_error:cf_statement_not_found": 18,
+        "bs_unqualified_single_statement_title": 38,
+        "values_above_label_layout": 1
+      },
+      "rows_requiring_manual_review": 6910,
+      "reports_requiring_manual_review": 3838,
+      "timings": {
+        "wall_s": 2369.0,
+        "workers": 5,
+        "sum_per_report_stage_s": {
+          "download_s": 8903.73,
+          "convert_s": 6824.96,
+          "extract_s": 497.79,
+          "verify_s": 30.51,
+          "total_s": 16295.6
+        },
+        "avg_report_total_s": 3.689,
+        "reports_per_s_wall": 1.864,
+        "peak_rss_mb": 289.01,
+        "peak_work_bytes_sampled": 68969470,
+        "peak_work_mb_sampled": 65.77,
+        "peak_evidence_bytes": 61406184,
+        "min_free_gb_sampled": 12.354,
+        "downloaded_bytes_total": 12328180422,
+        "downloaded_gib_total": 11.482
+      },
+      "workers": 5,
+      "peak_work_mb": 65.77,
+      "peak_rss_mb": 289.01,
+      "min_free_gb": 12.354,
+      "downloaded_gib": 11.482,
+      "downloaded_gib_all_reports_cache_sum": 17.403,
+      "evidence_bytes": 61406184,
+      "cache_bytes": 44555055,
+      "output_sizes": {
+        "ledger.jsonl": 58314345,
+        "ledger.parquet": 3631514,
+        "manifest.jsonl": 7648218,
+        "manifest.parquet": 1088950,
+        "summary.json": 7439,
+        "failures.json": 22407
+      },
+      "extractor": {
+        "path": "extractor_history.py",
+        "version": "official-fin-extractor-v4-history-fork-2026-12-29",
+        "sha256": "22833662aaefa57d0131445c651b29b8bfb56c8b9c2a88a9567c6e7ecef79147",
+        "fork_of": "official-fin/extractor_v4.py sha256 93c866aa20fd2dd94b99d879fbc19c55460f7dd8dc234edd4b17dc79a1a47cea",
+        "fork_diff": "only hard-coded 2024/2023 year literals parameterised by fy; 19/19 v4 regressions pass on fork"
+      },
+      "failure_counts": {
+        "pdf_no_text_layer_all_pages": 7,
+        "bs_statement_not_found_only_capex_available": 6,
+        "bs_and_cf_statement_not_found": 14,
+        "cf_statement_not_found_only": 4,
+        "bs_statement_not_found_only_no_values": 1
+      },
+      "failure_rows": [
+        {
+          "stock_code": "000100",
+          "name": "TCL科技",
+          "category": "pdf_no_text_layer_all_pages",
+          "extract_errors": [
+            "report_year_mismatch"
+          ],
+          "nonnull_values": 0,
+          "txt_bytes": 269,
+          "page_count": 270
+        },
+        {
+          "stock_code": "000550",
+          "name": "江铃汽车",
+          "category": "bs_statement_not_found_only_capex_available",
+          "extract_errors": [
+            "bs_statement_not_found"
+          ],
+          "nonnull_values": 1,
+          "txt_bytes": 498412,
+          "page_count": 211
+        },
+        {
+          "stock_code": "000616",
+          "name": "ST海投",
+          "category": "bs_and_cf_statement_not_found",
+          "extract_errors": [
+            "bs_statement_not_found",
+            "cf_statement_not_found"
+          ],
+          "nonnull_values": 0,
+          "txt_bytes": 627283,
+          "page_count": 209
+        },
+        {
+          "stock_code": "000703",
+          "name": "恒逸石化",
+          "category": "bs_and_cf_statement_not_found",
+          "extract_errors": [
+            "bs_statement_not_found",
+            "cf_statement_not_found"
+          ],
+          "nonnull_values": 0,
+          "txt_bytes": 793112,
+          "page_count": 281
+        },
+        {
+          "stock_code": "000862",
+          "name": "银星能源",
+          "category": "bs_statement_not_found_only_capex_available",
+          "extract_errors": [
+            "bs_statement_not_found"
+          ],
+          "nonnull_values": 1,
+          "txt_bytes": 480982,
+          "page_count": 159
+        },
+        {
+          "stock_code": "002028",
+          "name": "思源电气",
+          "category": "cf_statement_not_found_only",
+          "extract_errors": [
+            "cf_statement_not_found"
+          ],
+          "nonnull_values": 3,
+          "txt_bytes": 600264,
+          "page_count": 191
+        },
+        {
+          "stock_code": "002551",
+          "name": "尚荣医疗",
+          "category": "bs_and_cf_statement_not_found",
+          "extract_errors": [
+            "bs_statement_not_found",
+            "cf_statement_not_found"
+          ],
+          "nonnull_values": 0,
+          "txt_bytes": 730210,
+          "page_count": 265
+        },
+        {
+          "stock_code": "002941",
+          "name": "新疆交建",
+          "category": "pdf_no_text_layer_all_pages",
+          "extract_errors": [
+            "report_year_mismatch"
+          ],
+          "nonnull_values": 0,
+          "txt_bytes": 240,
+          "page_count": 241
+        },
+        {
+          "stock_code": "002953",
+          "name": "日丰股份",
+          "category": "pdf_no_text_layer_all_pages",
+          "extract_errors": [
+            "report_year_mismatch"
+          ],
+          "nonnull_values": 0,
+          "txt_bytes": 229,
+          "page_count": 230
+        },
+        {
+          "stock_code": "300243",
+          "name": "瑞丰高材",
+          "category": "pdf_no_text_layer_all_pages",
+          "extract_errors": [
+            "report_year_mismatch"
+          ],
+          "nonnull_values": 0,
+          "txt_bytes": 223,
+          "page_count": 224
+        },
+        {
+          "stock_code": "300540",
+          "name": "蜀道装备",
+          "category": "pdf_no_text_layer_all_pages",
+          "extract_errors": [
+            "report_year_mismatch"
+          ],
+          "nonnull_values": 0,
+          "txt_bytes": 199,
+          "page_count": 200
+        },
+        {
+          "stock_code": "300809",
+          "name": "华辰装备",
+          "category": "pdf_no_text_layer_all_pages",
+          "extract_errors": [
+            "report_year_mismatch"
+          ],
+          "nonnull_values": 0,
+          "txt_bytes": 237,
+          "page_count": 238
+        },
+        {
+          "stock_code": "300966",
+          "name": "共同药业",
+          "category": "pdf_no_text_layer_all_pages",
+          "extract_errors": [
+            "report_year_mismatch"
+          ],
+          "nonnull_values": 0,
+          "txt_bytes": 174,
+          "page_count": 175
+        },
+        {
+          "stock_code": "600076",
+          "name": "康欣新材",
+          "category": "bs_and_cf_statement_not_found",
+          "extract_errors": [
+            "bs_statement_not_found",
+            "cf_statement_not_found"
+          ],
+          "nonnull_values": 0,
+          "txt_bytes": 18948,
+          "page_count": 9
+        },
+        {
+          "stock_code": "600311",
+          "name": "ST荣华",
+          "category": "bs_and_cf_statement_not_found",
+          "extract_errors": [
+            "bs_statement_not_found",
+            "cf_statement_not_found"
+          ],
+          "nonnull_values": 0,
+          "txt_bytes": 12298,
+          "page_count": 7
+        },
+        {
+          "stock_code": "600362",
+          "name": "江西铜业",
+          "category": "bs_and_cf_statement_not_found",
+          "extract_errors": [
+            "bs_statement_not_found",
+            "cf_statement_not_found"
+          ],
+          "nonnull_values": 0,
+          "txt_bytes": 693350,
+          "page_count": 276
+        },
+        {
+          "stock_code": "600398",
+          "name": "海澜之家",
+          "category": "cf_statement_not_found_only",
+          "extract_errors": [
+            "cf_statement_not_found"
+          ],
+          "nonnull_values": 2,
+          "txt_bytes": 895121,
+          "page_count": 146
+        },
+        {
+          "stock_code": "600528",
+          "name": "中铁工业",
+          "category": "bs_statement_not_found_only_no_values",
+          "extract_errors": [
+            "bs_statement_not_found"
+          ],
+          "nonnull_values": 0,
+          "txt_bytes": 647412,
+          "page_count": 261
+        },
+        {
+          "stock_code": "600600",
+          "name": "青岛啤酒",
+          "category": "bs_statement_not_found_only_capex_available",
+          "extract_errors": [
+            "bs_statement_not_found"
+          ],
+          "nonnull_values": 1,
+          "txt_bytes": 667173,
+          "page_count": 222
+        },
+        {
+          "stock_code": "600629",
+          "name": "华建集团",
+          "category": "bs_and_cf_statement_not_found",
+          "extract_errors": [
+            "bs_statement_not_found",
+            "cf_statement_not_found"
+          ],
+          "nonnull_values": 0,
+          "txt_bytes": 16951,
+          "page_count": 8
+        },
+        {
+          "stock_code": "600875",
+          "name": "东方电气",
+          "category": "bs_and_cf_statement_not_found",
+          "extract_errors": [
+            "bs_statement_not_found",
+            "cf_statement_not_found"
+          ],
+          "nonnull_values": 0,
+          "txt_bytes": 649594,
+          "page_count": 242
+        },
+        {
+          "stock_code": "601005",
+          "name": "重庆钢铁",
+          "category": "bs_and_cf_statement_not_found",
+          "extract_errors": [
+            "bs_statement_not_found",
+            "cf_statement_not_found"
+          ],
+          "nonnull_values": 0,
+          "txt_bytes": 602160,
+          "page_count": 244
+        },
+        {
+          "stock_code": "601068",
+          "name": "中铝国际",
+          "category": "bs_and_cf_statement_not_found",
+          "extract_errors": [
+            "bs_statement_not_found",
+            "cf_statement_not_found"
+          ],
+          "nonnull_values": 0,
+          "txt_bytes": 758259,
+          "page_count": 246
+        },
+        {
+          "stock_code": "601111",
+          "name": "中国国航",
+          "category": "bs_statement_not_found_only_capex_available",
+          "extract_errors": [
+            "bs_statement_not_found"
+          ],
+          "nonnull_values": 1,
+          "txt_bytes": 581472,
+          "page_count": 226
+        },
+        {
+          "stock_code": "601225",
+          "name": "陕西煤业",
+          "category": "bs_and_cf_statement_not_found",
+          "extract_errors": [
+            "bs_statement_not_found",
+            "cf_statement_not_found"
+          ],
+          "nonnull_values": 0,
+          "txt_bytes": 70274,
+          "page_count": 27
+        },
+        {
+          "stock_code": "601598",
+          "name": "中国外运",
+          "category": "bs_and_cf_statement_not_found",
+          "extract_errors": [
+            "bs_statement_not_found",
+            "cf_statement_not_found"
+          ],
+          "nonnull_values": 0,
+          "txt_bytes": 1091591,
+          "page_count": 471
+        },
+        {
+          "stock_code": "601607",
+          "name": "上海医药",
+          "category": "bs_and_cf_statement_not_found",
+          "extract_errors": [
+            "bs_statement_not_found",
+            "cf_statement_not_found"
+          ],
+          "nonnull_values": 0,
+          "txt_bytes": 715053,
+          "page_count": 272
+        },
+        {
+          "stock_code": "601668",
+          "name": "中国建筑",
+          "category": "cf_statement_not_found_only",
+          "extract_errors": [
+            "cf_statement_not_found"
+          ],
+          "nonnull_values": 1,
+          "txt_bytes": 1103215,
+          "page_count": 430
+        },
+        {
+          "stock_code": "603136",
+          "name": "天目湖",
+          "category": "cf_statement_not_found_only",
+          "extract_errors": [
+            "cf_statement_not_found"
+          ],
+          "nonnull_values": 3,
+          "txt_bytes": 604347,
+          "page_count": 147
+        },
+        {
+          "stock_code": "603711",
+          "name": "香飘飘",
+          "category": "bs_and_cf_statement_not_found",
+          "extract_errors": [
+            "bs_statement_not_found",
+            "cf_statement_not_found"
+          ],
+          "nonnull_values": 0,
+          "txt_bytes": 634668,
+          "page_count": 216
+        },
+        {
+          "stock_code": "605016",
+          "name": "百龙创园",
+          "category": "bs_statement_not_found_only_capex_available",
+          "extract_errors": [
+            "bs_statement_not_found"
+          ],
+          "nonnull_values": 1,
+          "txt_bytes": 452087,
+          "page_count": 182
+        },
+        {
+          "stock_code": "688700",
+          "name": "东威科技",
+          "category": "bs_statement_not_found_only_capex_available",
+          "extract_errors": [
+            "bs_statement_not_found"
+          ],
+          "nonnull_values": 1,
+          "txt_bytes": 588436,
+          "page_count": 227
+        }
+      ],
+      "sanity_all_ok": true,
+      "run_meta": {
+        "merged_from": [
+          "full2021",
+          "full2021_fix"
+        ],
+        "fix_codes": [
+          "300357",
+          "600320"
+        ],
+        "changed_announcement_ids_vs_main": [],
+        "extractor_note": "main rows use earlier history fork sha; fix codes use latest fork sha; per-row extractor_sha256 recorded",
+        "finished_at": "2026-12-30T00:34:26+08:00"
+      }
+    },
+    "2022": {
+      "run_dir": "full2022",
+      "status": "complete",
+      "canonical_expected": 4796,
+      "canonical_gib": 18.808,
+      "reports": 4796,
+      "extracted_ok": 4773,
+      "extract_failed": 23,
+      "download_failed": 0,
+      "convert_failed": 0,
+      "worker_exception": 0,
+      "fail_rate": 0.0048,
+      "ledger_rows": 28776,
+      "nonnull": 20441,
+      "null": 8335,
+      "fill_rate": 0.7103,
+      "per_field": {
+        "short_loan": {
+          "label": "短期借款",
+          "nonnull": 3692,
+          "null_total": 1104,
+          "missing_reasons": {
+            "label_present_no_values_on_row": 873,
+            "label_absent_on_face": 14,
+            "current_consolidated_blank": 196,
+            "not_attempted": 20,
+            "extra_tokens_ambiguous": 1
+          }
+        },
+        "long_loan": {
+          "label": "长期借款",
+          "nonnull": 2769,
+          "null_total": 2027,
+          "missing_reasons": {
+            "label_present_no_values_on_row": 1766,
+            "current_consolidated_blank": 218,
+            "not_attempted": 20,
+            "extra_tokens_ambiguous": 1,
+            "label_absent_on_face": 22
+          }
+        },
+        "bond_payable": {
+          "label": "应付债券",
+          "nonnull": 841,
+          "null_total": 3955,
+          "missing_reasons": {
+            "label_present_no_values_on_row": 3733,
+            "current_consolidated_blank": 131,
+            "label_absent_on_face": 71,
+            "not_attempted": 20
+          }
+        },
+        "noncurrent_liab_1year": {
+          "label": "一年内到期的非流动负债",
+          "nonnull": 4348,
+          "null_total": 448,
+          "missing_reasons": {
+            "not_attempted": 20,
+            "label_present_no_values_on_row": 282,
+            "current_consolidated_blank": 59,
+            "extra_tokens_ambiguous": 1,
+            "label_absent_on_face": 86
+          }
+        },
+        "noncurrent_lease_liability": {
+          "label": "租赁负债",
+          "nonnull": 4047,
+          "null_total": 749,
+          "missing_reasons": {
+            "current_consolidated_blank": 194,
+            "not_attempted": 20,
+            "label_present_no_values_on_row": 525,
+            "label_absent_on_face": 10
+          }
+        },
+        "capex_gross": {
+          "label": "购建固定资产、无形资产和其他长期资产支付的现金",
+          "nonnull": 4744,
+          "null_total": 52,
+          "missing_reasons": {
+            "current_consolidated_blank": 21,
+            "not_attempted": 20,
+            "label_present_no_values_on_row": 10,
+            "extra_tokens_ambiguous": 1
+          }
+        }
+      },
+      "methods": {
+        "row_order_full_K": 19054,
+        "page_modal_sparse_row": 1353,
+        "sparse_row_order_no_reference": 4,
+        "two_sided_right_column": 30
+      },
+      "layouts": {
+        "one_sided": 4768,
+        "two_sided_bs": 8,
+        "bs_not_found": 20
+      },
+      "units": {
+        "元": 20195,
+        "千元": 195,
+        "百万元": 27,
+        "元(assumed; no explicit unit phrase found)": 7,
+        "万元": 17
+      },
+      "K": {
+        "2": 20346,
+        "4": 95
+      },
+      "verify": {
+        "nonnull_checked": 20441,
+        "nonnull_ok": 20441,
+        "nonnull_failed": 0,
+        "null_checked": 8209,
+        "null_ok": 8208,
+        "null_failed": 1,
+        "not_applicable_skipped": 12,
+        "failed_report_count": 1
+      },
+      "report_flags": {
+        "two_sided_bs_layout": 8,
+        "extract_failed": 23,
+        "extract_error:bs_statement_not_found": 19,
+        "extract_error:cf_statement_not_found": 19,
+        "bs_unqualified_single_statement_title": 55,
+        "extract_error:report_year_mismatch": 1,
+        "auto_verify_issue:capex_gross": 1,
+        "values_above_label_layout": 4
+      },
+      "rows_requiring_manual_review": 2979,
+      "reports_requiring_manual_review": 1925,
+      "timings": {
+        "wall_s": 1842.86,
+        "workers": 5,
+        "sum_per_report_stage_s": {
+          "download_s": 5692.35,
+          "convert_s": 5323.3,
+          "extract_s": 467.54,
+          "verify_s": 25.52,
+          "total_s": 11548.33
+        },
+        "avg_report_total_s": 2.408,
+        "reports_per_s_wall": 2.602,
+        "peak_rss_mb": 335.07,
+        "peak_work_bytes_sampled": 96612904,
+        "peak_work_mb_sampled": 92.14,
+        "peak_evidence_bytes": 32456485,
+        "min_free_gb_sampled": 9.147,
+        "downloaded_bytes_total": 16037219144,
+        "downloaded_gib_total": 14.936
+      },
+      "workers": 5,
+      "peak_work_mb": 92.14,
+      "peak_rss_mb": 335.07,
+      "min_free_gb": 9.147,
+      "downloaded_gib": 14.936,
+      "downloaded_gib_all_reports_cache_sum": 18.804,
+      "evidence_bytes": 32456485,
+      "cache_bytes": 48685346,
+      "output_sizes": {
+        "ledger.jsonl": 63430254,
+        "ledger.parquet": 4155585,
+        "manifest.jsonl": 8304915,
+        "manifest.parquet": 1168187,
+        "summary.json": 7842,
+        "failures.json": 16152
+      },
+      "extractor": {
+        "path": "extractor_history.py",
+        "version": "official-fin-extractor-v4-history-fork-2026-12-29",
+        "sha256": "8cbee9ba48f8a75862d7c10f0e5ef449967b89d7f97997231802ceee84a23d41",
+        "fork_of": "official-fin/extractor_v4.py sha256 93c866aa20fd2dd94b99d879fbc19c55460f7dd8dc234edd4b17dc79a1a47cea",
+        "fork_diff": "only hard-coded 2024/2023 year literals parameterised by fy; 19/19 v4 regressions pass on fork"
+      },
+      "failure_counts": {
+        "bs_and_cf_statement_not_found": 16,
+        "cf_statement_not_found_only": 3,
+        "pdf_no_text_layer_all_pages": 1,
+        "bs_statement_not_found_only_capex_available": 2,
+        "bs_statement_not_found_only_no_values": 1
+      },
+      "failure_rows": [
+        {
+          "stock_code": "000407",
+          "name": "胜利股份",
+          "category": "bs_and_cf_statement_not_found",
+          "extract_errors": [
+            "bs_statement_not_found",
+            "cf_statement_not_found"
+          ],
+          "nonnull_values": 0,
+          "txt_bytes": 517644,
+          "page_count": 167
+        },
+        {
+          "stock_code": "000601",
+          "name": "韶能股份",
+          "category": "bs_and_cf_statement_not_found",
+          "extract_errors": [
+            "bs_statement_not_found",
+            "cf_statement_not_found"
+          ],
+          "nonnull_values": 0,
+          "txt_bytes": 643277,
+          "page_count": 242
+        },
+        {
+          "stock_code": "000703",
+          "name": "恒逸石化",
+          "category": "bs_and_cf_statement_not_found",
+          "extract_errors": [
+            "bs_statement_not_found",
+            "cf_statement_not_found"
+          ],
+          "nonnull_values": 0,
+          "txt_bytes": 827030,
+          "page_count": 295
+        },
+        {
+          "stock_code": "000778",
+          "name": "新兴铸管",
+          "category": "bs_and_cf_statement_not_found",
+          "extract_errors": [
+            "bs_statement_not_found",
+            "cf_statement_not_found"
+          ],
+          "nonnull_values": 0,
+          "txt_bytes": 677833,
+          "page_count": 218
+        },
+        {
+          "stock_code": "000915",
+          "name": "华特达因",
+          "category": "cf_statement_not_found_only",
+          "extract_errors": [
+            "cf_statement_not_found"
+          ],
+          "nonnull_values": 0,
+          "txt_bytes": 744049,
+          "page_count": 120
+        },
+        {
+          "stock_code": "002028",
+          "name": "思源电气",
+          "category": "bs_and_cf_statement_not_found",
+          "extract_errors": [
+            "bs_statement_not_found",
+            "cf_statement_not_found"
+          ],
+          "nonnull_values": 0,
+          "txt_bytes": 586701,
+          "page_count": 189
+        },
+        {
+          "stock_code": "002352",
+          "name": "顺丰控股",
+          "category": "cf_statement_not_found_only",
+          "extract_errors": [
+            "cf_statement_not_found"
+          ],
+          "nonnull_values": 5,
+          "txt_bytes": 1057090,
+          "page_count": 110
+        },
+        {
+          "stock_code": "300540",
+          "name": "蜀道装备",
+          "category": "pdf_no_text_layer_all_pages",
+          "extract_errors": [
+            "report_year_mismatch"
+          ],
+          "nonnull_values": 0,
+          "txt_bytes": 178,
+          "page_count": 179
+        },
+        {
+          "stock_code": "300816",
+          "name": "艾可蓝",
+          "category": "bs_and_cf_statement_not_found",
+          "extract_errors": [
+            "bs_statement_not_found",
+            "cf_statement_not_found"
+          ],
+          "nonnull_values": 0,
+          "txt_bytes": 15070,
+          "page_count": 7
+        },
+        {
+          "stock_code": "600050",
+          "name": "中国联通",
+          "category": "bs_statement_not_found_only_capex_available",
+          "extract_errors": [
+            "bs_statement_not_found"
+          ],
+          "nonnull_values": 1,
+          "txt_bytes": 613287,
+          "page_count": 206
+        },
+        {
+          "stock_code": "600115",
+          "name": "中国东航",
+          "category": "bs_and_cf_statement_not_found",
+          "extract_errors": [
+            "bs_statement_not_found",
+            "cf_statement_not_found"
+          ],
+          "nonnull_values": 0,
+          "txt_bytes": 612578,
+          "page_count": 286
+        },
+        {
+          "stock_code": "600362",
+          "name": "江西铜业",
+          "category": "bs_and_cf_statement_not_found",
+          "extract_errors": [
+            "bs_statement_not_found",
+            "cf_statement_not_found"
+          ],
+          "nonnull_values": 0,
+          "txt_bytes": 267096,
+          "page_count": 278
+        },
+        {
+          "stock_code": "600528",
+          "name": "中铁工业",
+          "category": "bs_statement_not_found_only_no_values",
+          "extract_errors": [
+            "bs_statement_not_found"
+          ],
+          "nonnull_values": 0,
+          "txt_bytes": 653951,
+          "page_count": 268
+        },
+        {
+          "stock_code": "600875",
+          "name": "东方电气",
+          "category": "bs_and_cf_statement_not_found",
+          "extract_errors": [
+            "bs_statement_not_found",
+            "cf_statement_not_found"
+          ],
+          "nonnull_values": 0,
+          "txt_bytes": 245141,
+          "page_count": 260
+        },
+        {
+          "stock_code": "600938",
+          "name": "中国海油",
+          "category": "bs_and_cf_statement_not_found",
+          "extract_errors": [
+            "bs_statement_not_found",
+            "cf_statement_not_found"
+          ],
+          "nonnull_values": 0,
+          "txt_bytes": 465434,
+          "page_count": 268
+        },
+        {
+          "stock_code": "601005",
+          "name": "重庆钢铁",
+          "category": "bs_and_cf_statement_not_found",
+          "extract_errors": [
+            "bs_statement_not_found",
+            "cf_statement_not_found"
+          ],
+          "nonnull_values": 0,
+          "txt_bytes": 605994,
+          "page_count": 231
+        },
+        {
+          "stock_code": "601068",
+          "name": "中铝国际",
+          "category": "bs_and_cf_statement_not_found",
+          "extract_errors": [
+            "bs_statement_not_found",
+            "cf_statement_not_found"
+          ],
+          "nonnull_values": 0,
+          "txt_bytes": 363696,
+          "page_count": 245
+        },
+        {
+          "stock_code": "601598",
+          "name": "中国外运",
+          "category": "bs_and_cf_statement_not_found",
+          "extract_errors": [
+            "bs_statement_not_found",
+            "cf_statement_not_found"
+          ],
+          "nonnull_values": 0,
+          "txt_bytes": 477888,
+          "page_count": 491
+        },
+        {
+          "stock_code": "601607",
+          "name": "上海医药",
+          "category": "bs_and_cf_statement_not_found",
+          "extract_errors": [
+            "bs_statement_not_found",
+            "cf_statement_not_found"
+          ],
+          "nonnull_values": 0,
+          "txt_bytes": 810331,
+          "page_count": 295
+        },
+        {
+          "stock_code": "601668",
+          "name": "中国建筑",
+          "category": "bs_and_cf_statement_not_found",
+          "extract_errors": [
+            "bs_statement_not_found",
+            "cf_statement_not_found"
+          ],
+          "nonnull_values": 0,
+          "txt_bytes": 1118584,
+          "page_count": 431
+        },
+        {
+          "stock_code": "601949",
+          "name": "中国出版",
+          "category": "bs_statement_not_found_only_capex_available",
+          "extract_errors": [
+            "bs_statement_not_found"
+          ],
+          "nonnull_values": 1,
+          "txt_bytes": 602019,
+          "page_count": 200
+        },
+        {
+          "stock_code": "603136",
+          "name": "天目湖",
+          "category": "cf_statement_not_found_only",
+          "extract_errors": [
+            "cf_statement_not_found"
+          ],
+          "nonnull_values": 1,
+          "txt_bytes": 608993,
+          "page_count": 137
+        },
+        {
+          "stock_code": "603885",
+          "name": "吉祥航空",
+          "category": "bs_and_cf_statement_not_found",
+          "extract_errors": [
+            "bs_statement_not_found",
+            "cf_statement_not_found"
+          ],
+          "nonnull_values": 0,
+          "txt_bytes": 646100,
+          "page_count": 247
+        }
+      ],
+      "sanity_all_ok": false,
+      "run_meta": {
+        "aborted": null,
+        "pending_left": 0,
+        "resumed": 997,
+        "finished_at": "2026-12-29T23:33:51+08:00"
+      }
+    },
+    "2023": {
+      "run_dir": "full2023_final",
+      "status": "complete",
+      "canonical_expected": 4967,
+      "canonical_gib": 20.823,
+      "reports": 4967,
+      "extracted_ok": 4937,
+      "extract_failed": 30,
+      "download_failed": 0,
+      "convert_failed": 0,
+      "worker_exception": 0,
+      "fail_rate": 0.006,
+      "ledger_rows": 29802,
+      "nonnull": 21369,
+      "null": 8433,
+      "fill_rate": 0.717,
+      "per_field": {
+        "short_loan": {
+          "label": "短期借款",
+          "nonnull": 3855,
+          "null_total": 1112,
+          "missing_reasons": {
+            "label_present_no_values_on_row": 834,
+            "label_absent_on_face": 15,
+            "current_consolidated_blank": 235,
+            "not_attempted": 28
+          }
+        },
+        "long_loan": {
+          "label": "长期借款",
+          "nonnull": 2926,
+          "null_total": 2041,
+          "missing_reasons": {
+            "label_present_no_values_on_row": 1734,
+            "label_absent_on_face": 25,
+            "current_consolidated_blank": 254,
+            "not_attempted": 28
+          }
+        },
+        "bond_payable": {
+          "label": "应付债券",
+          "nonnull": 863,
+          "null_total": 4104,
+          "missing_reasons": {
+            "label_present_no_values_on_row": 3877,
+            "label_absent_on_face": 80,
+            "not_attempted": 28,
+            "current_consolidated_blank": 119
+          }
+        },
+        "noncurrent_liab_1year": {
+          "label": "一年内到期的非流动负债",
+          "nonnull": 4552,
+          "null_total": 415,
+          "missing_reasons": {
+            "not_attempted": 28,
+            "label_present_no_values_on_row": 232,
+            "current_consolidated_blank": 63,
+            "label_absent_on_face": 92
+          }
+        },
+        "noncurrent_lease_liability": {
+          "label": "租赁负债",
+          "nonnull": 4267,
+          "null_total": 700,
+          "missing_reasons": {
+            "label_present_no_values_on_row": 503,
+            "current_consolidated_blank": 157,
+            "not_attempted": 28,
+            "label_absent_on_face": 12
+          }
+        },
+        "capex_gross": {
+          "label": "购建固定资产、无形资产和其他长期资产支付的现金",
+          "nonnull": 4906,
+          "null_total": 61,
+          "missing_reasons": {
+            "current_consolidated_blank": 15,
+            "not_attempted": 22,
+            "label_present_no_values_on_row": 23,
+            "extra_tokens_ambiguous": 1
+          }
+        }
+      },
+      "methods": {
+        "row_order_full_K": 20198,
+        "page_modal_sparse_row": 1131,
+        "two_sided_right_column": 36,
+        "sparse_row_order_no_reference": 4
+      },
+      "layouts": {
+        "one_sided": 4929,
+        "two_sided_bs": 10,
+        "bs_not_found": 28
+      },
+      "units": {
+        "元": 21127,
+        "千元": 187,
+        "百万元": 31,
+        "元(assumed; no explicit unit phrase found)": 7,
+        "万元": 17
+      },
+      "K": {
+        "2": 21271,
+        "4": 98
+      },
+      "verify": {
+        "nonnull_checked": 21369,
+        "nonnull_ok": 21369,
+        "nonnull_failed": 0,
+        "null_checked": 8269,
+        "null_ok": 8269,
+        "null_failed": 0,
+        "not_applicable_skipped": 32,
+        "failed_report_count": 0
+      },
+      "report_flags": {
+        "values_above_label_layout": 5,
+        "two_sided_bs_layout": 10,
+        "extract_failed": 30,
+        "extract_error:bs_statement_not_found": 24,
+        "extract_error:cf_statement_not_found": 18,
+        "extract_error:report_year_mismatch": 4,
+        "bs_unqualified_single_statement_title": 44
+      },
+      "rows_requiring_manual_review": 2809,
+      "reports_requiring_manual_review": 1830,
+      "timings": {
+        "wall_s": 2084.48,
+        "workers": 5,
+        "sum_per_report_stage_s": {
+          "download_s": 4063.15,
+          "convert_s": 5630.01,
+          "extract_s": 506.58,
+          "verify_s": 27.75,
+          "total_s": 10277.86
+        },
+        "avg_report_total_s": 2.069,
+        "reports_per_s_wall": 2.383,
+        "peak_rss_mb": 281.23,
+        "peak_work_bytes_sampled": 93350837,
+        "peak_work_mb_sampled": 89.03,
+        "peak_evidence_bytes": 85379705,
+        "min_free_gb_sampled": 17.353,
+        "downloaded_bytes_total": 22374302938,
+        "downloaded_gib_total": 20.838
+      },
+      "workers": 5,
+      "peak_work_mb": 89.03,
+      "peak_rss_mb": 281.23,
+      "min_free_gb": 17.353,
+      "downloaded_gib": 20.838,
+      "downloaded_gib_all_reports_cache_sum": 20.819,
+      "evidence_bytes": 85379705,
+      "cache_bytes": 50430406,
+      "output_sizes": {
+        "ledger.jsonl": 65708390,
+        "ledger.parquet": 4345080,
+        "manifest.jsonl": 8599696,
+        "manifest.parquet": 1198463,
+        "summary.json": 8066,
+        "failures.json": 20815
+      },
+      "extractor": {
+        "path": "extractor_history.py",
+        "version": "official-fin-extractor-v4-history-fork-2026-12-29",
+        "sha256": "8cbee9ba48f8a75862d7c10f0e5ef449967b89d7f97997231802ceee84a23d41",
+        "fork_of": "official-fin/extractor_v4.py sha256 93c866aa20fd2dd94b99d879fbc19c55460f7dd8dc234edd4b17dc79a1a47cea",
+        "fork_diff": "only hard-coded 2024/2023 year literals parameterised by fy; 19/19 v4 regressions pass on fork"
+      },
+      "failure_counts": {
+        "bs_and_cf_statement_not_found": 16,
+        "pdf_no_text_layer_all_pages": 4,
+        "bs_statement_not_found_only_capex_available": 6,
+        "bs_statement_not_found_only_no_values": 2,
+        "cf_statement_not_found_only": 2
+      },
+      "failure_rows": [
+        {
+          "stock_code": "000090",
+          "name": "天健集团",
+          "category": "bs_and_cf_statement_not_found",
+          "extract_errors": [
+            "bs_statement_not_found",
+            "cf_statement_not_found"
+          ],
+          "nonnull_values": 0,
+          "txt_bytes": 697992,
+          "page_count": 194
+        },
+        {
+          "stock_code": "000407",
+          "name": "胜利股份",
+          "category": "bs_and_cf_statement_not_found",
+          "extract_errors": [
+            "bs_statement_not_found",
+            "cf_statement_not_found"
+          ],
+          "nonnull_values": 0,
+          "txt_bytes": 533614,
+          "page_count": 159
+        },
+        {
+          "stock_code": "000420",
+          "name": "吉林化纤",
+          "category": "pdf_no_text_layer_all_pages",
+          "extract_errors": [
+            "report_year_mismatch"
+          ],
+          "nonnull_values": 0,
+          "txt_bytes": 192,
+          "page_count": 193
+        },
+        {
+          "stock_code": "000663",
+          "name": "永安林业",
+          "category": "bs_statement_not_found_only_capex_available",
+          "extract_errors": [
+            "bs_statement_not_found"
+          ],
+          "nonnull_values": 1,
+          "txt_bytes": 851061,
+          "page_count": 260
+        },
+        {
+          "stock_code": "000703",
+          "name": "恒逸石化",
+          "category": "bs_and_cf_statement_not_found",
+          "extract_errors": [
+            "bs_statement_not_found",
+            "cf_statement_not_found"
+          ],
+          "nonnull_values": 0,
+          "txt_bytes": 800605,
+          "page_count": 308
+        },
+        {
+          "stock_code": "000862",
+          "name": "银星能源",
+          "category": "bs_statement_not_found_only_capex_available",
+          "extract_errors": [
+            "bs_statement_not_found"
+          ],
+          "nonnull_values": 1,
+          "txt_bytes": 558858,
+          "page_count": 155
+        },
+        {
+          "stock_code": "000960",
+          "name": "锡业股份",
+          "category": "pdf_no_text_layer_all_pages",
+          "extract_errors": [
+            "report_year_mismatch"
+          ],
+          "nonnull_values": 0,
+          "txt_bytes": 229,
+          "page_count": 230
+        },
+        {
+          "stock_code": "000997",
+          "name": "新 大 陆",
+          "category": "bs_statement_not_found_only_capex_available",
+          "extract_errors": [
+            "bs_statement_not_found"
+          ],
+          "nonnull_values": 1,
+          "txt_bytes": 563337,
+          "page_count": 200
+        },
+        {
+          "stock_code": "002017",
+          "name": "东信和平",
+          "category": "bs_statement_not_found_only_capex_available",
+          "extract_errors": [
+            "bs_statement_not_found"
+          ],
+          "nonnull_values": 1,
+          "txt_bytes": 610531,
+          "page_count": 278
+        },
+        {
+          "stock_code": "002028",
+          "name": "思源电气",
+          "category": "bs_statement_not_found_only_no_values",
+          "extract_errors": [
+            "bs_statement_not_found"
+          ],
+          "nonnull_values": 0,
+          "txt_bytes": 801811,
+          "page_count": 301
+        },
+        {
+          "stock_code": "002489",
+          "name": "浙江永强",
+          "category": "bs_statement_not_found_only_capex_available",
+          "extract_errors": [
+            "bs_statement_not_found"
+          ],
+          "nonnull_values": 1,
+          "txt_bytes": 612896,
+          "page_count": 169
+        },
+        {
+          "stock_code": "002949",
+          "name": "华阳国际",
+          "category": "cf_statement_not_found_only",
+          "extract_errors": [
+            "cf_statement_not_found"
+          ],
+          "nonnull_values": 4,
+          "txt_bytes": 651628,
+          "page_count": 177
+        },
+        {
+          "stock_code": "300540",
+          "name": "蜀道装备",
+          "category": "pdf_no_text_layer_all_pages",
+          "extract_errors": [
+            "report_year_mismatch"
+          ],
+          "nonnull_values": 0,
+          "txt_bytes": 206,
+          "page_count": 207
+        },
+        {
+          "stock_code": "300630",
+          "name": "普利制药",
+          "category": "bs_and_cf_statement_not_found",
+          "extract_errors": [
+            "bs_statement_not_found",
+            "cf_statement_not_found"
+          ],
+          "nonnull_values": 0,
+          "txt_bytes": 584969,
+          "page_count": 236
+        },
+        {
+          "stock_code": "301288",
+          "name": "清研环境",
+          "category": "pdf_no_text_layer_all_pages",
+          "extract_errors": [
+            "report_year_mismatch"
+          ],
+          "nonnull_values": 0,
+          "txt_bytes": 270,
+          "page_count": 271
+        },
+        {
+          "stock_code": "600115",
+          "name": "中国东航",
+          "category": "bs_and_cf_statement_not_found",
+          "extract_errors": [
+            "bs_statement_not_found",
+            "cf_statement_not_found"
+          ],
+          "nonnull_values": 0,
+          "txt_bytes": 631733,
+          "page_count": 290
+        },
+        {
+          "stock_code": "600362",
+          "name": "江西铜业",
+          "category": "bs_and_cf_statement_not_found",
+          "extract_errors": [
+            "bs_statement_not_found",
+            "cf_statement_not_found"
+          ],
+          "nonnull_values": 0,
+          "txt_bytes": 391876,
+          "page_count": 250
+        },
+        {
+          "stock_code": "600528",
+          "name": "中铁工业",
+          "category": "bs_statement_not_found_only_no_values",
+          "extract_errors": [
+            "bs_statement_not_found"
+          ],
+          "nonnull_values": 0,
+          "txt_bytes": 701454,
+          "page_count": 289
+        },
+        {
+          "stock_code": "600938",
+          "name": "中国海油",
+          "category": "bs_and_cf_statement_not_found",
+          "extract_errors": [
+            "bs_statement_not_found",
+            "cf_statement_not_found"
+          ],
+          "nonnull_values": 0,
+          "txt_bytes": 457967,
+          "page_count": 271
+        },
+        {
+          "stock_code": "601005",
+          "name": "重庆钢铁",
+          "category": "bs_and_cf_statement_not_found",
+          "extract_errors": [
+            "bs_statement_not_found",
+            "cf_statement_not_found"
+          ],
+          "nonnull_values": 0,
+          "txt_bytes": 527140,
+          "page_count": 208
+        },
+        {
+          "stock_code": "601021",
+          "name": "春秋航空",
+          "category": "bs_and_cf_statement_not_found",
+          "extract_errors": [
+            "bs_statement_not_found",
+            "cf_statement_not_found"
+          ],
+          "nonnull_values": 0,
+          "txt_bytes": 525910,
+          "page_count": 217
+        },
+        {
+          "stock_code": "601068",
+          "name": "中铝国际",
+          "category": "bs_and_cf_statement_not_found",
+          "extract_errors": [
+            "bs_statement_not_found",
+            "cf_statement_not_found"
+          ],
+          "nonnull_values": 0,
+          "txt_bytes": 728296,
+          "page_count": 249
+        },
+        {
+          "stock_code": "601607",
+          "name": "上海医药",
+          "category": "bs_and_cf_statement_not_found",
+          "extract_errors": [
+            "bs_statement_not_found",
+            "cf_statement_not_found"
+          ],
+          "nonnull_values": 0,
+          "txt_bytes": 818667,
+          "page_count": 297
+        },
+        {
+          "stock_code": "601668",
+          "name": "中国建筑",
+          "category": "bs_and_cf_statement_not_found",
+          "extract_errors": [
+            "bs_statement_not_found",
+            "cf_statement_not_found"
+          ],
+          "nonnull_values": 0,
+          "txt_bytes": 1082253,
+          "page_count": 391
+        },
+        {
+          "stock_code": "601888",
+          "name": "中国中免",
+          "category": "cf_statement_not_found_only",
+          "extract_errors": [
+            "cf_statement_not_found"
+          ],
+          "nonnull_values": 4,
+          "txt_bytes": 573602,
+          "page_count": 239
+        },
+        {
+          "stock_code": "603136",
+          "name": "天目湖",
+          "category": "bs_and_cf_statement_not_found",
+          "extract_errors": [
+            "bs_statement_not_found",
+            "cf_statement_not_found"
+          ],
+          "nonnull_values": 0,
+          "txt_bytes": 658945,
+          "page_count": 140
+        },
+        {
+          "stock_code": "603696",
+          "name": "安记食品",
+          "category": "bs_and_cf_statement_not_found",
+          "extract_errors": [
+            "bs_statement_not_found",
+            "cf_statement_not_found"
+          ],
+          "nonnull_values": 0,
+          "txt_bytes": 15369,
+          "page_count": 9
+        },
+        {
+          "stock_code": "603860",
+          "name": "中公高科",
+          "category": "bs_statement_not_found_only_capex_available",
+          "extract_errors": [
+            "bs_statement_not_found"
+          ],
+          "nonnull_values": 1,
+          "txt_bytes": 407859,
+          "page_count": 148
+        },
+        {
+          "stock_code": "603885",
+          "name": "吉祥航空",
+          "category": "bs_and_cf_statement_not_found",
+          "extract_errors": [
+            "bs_statement_not_found",
+            "cf_statement_not_found"
+          ],
+          "nonnull_values": 0,
+          "txt_bytes": 652054,
+          "page_count": 230
+        },
+        {
+          "stock_code": "603993",
+          "name": "洛阳钼业",
+          "category": "bs_and_cf_statement_not_found",
+          "extract_errors": [
+            "bs_statement_not_found",
+            "cf_statement_not_found"
+          ],
+          "nonnull_values": 0,
+          "txt_bytes": 315836,
+          "page_count": 253
+        }
+      ],
+      "sanity_all_ok": true,
+      "run_meta": {
+        "merged_from": [
+          "full2023",
+          "full2023_fix"
+        ],
+        "fix_codes": [
+          "000938",
+          "600500",
+          "605090",
+          "605123"
+        ],
+        "notice_selection_fix": "selection_2023.json rebuilt with BAD_TITLE_RE including 公告|披露",
+        "extractor_note": "main rows use earlier history fork sha; 4 fix codes use latest fork sha; per-row extractor_sha256 recorded",
+        "finished_at": "2026-12-29T22:55:34+08:00"
+      }
+    }
+  },
+  "pre_fix_2023": {
+    "tag": "full2023",
+    "reports": 4967,
+    "extracted_ok": 4934,
+    "extract_failed": 33,
+    "nonnull": 21350,
+    "wall_s": 2078.83,
+    "failure_counts": {
+      "bs_and_cf_statement_not_found": 17,
+      "pdf_no_text_layer_all_pages": 4,
+      "bs_statement_not_found_only_capex_available": 6,
+      "report_year_mismatch_text_present": 2,
+      "bs_statement_not_found_only_no_values": 2,
+      "cf_statement_not_found_only": 2
+    },
+    "extractor": {
+      "path": "extractor_history.py",
+      "version": "official-fin-extractor-v4-history-fork-2026-12-29",
+      "sha256": "205c75ec0aa6d44a4c4c6281e20b76d904df2f19f42483489fd08f90b55703aa",
+      "fork_of": "official-fin/extractor_v4.py sha256 93c866aa20fd2dd94b99d879fbc19c55460f7dd8dc234edd4b17dc79a1a47cea",
+      "fork_diff": "only hard-coded 2024/2023 year literals parameterised by fy; 19/19 v4 regressions pass on fork"
+    },
+    "note": "ran before notice-title selection fix and before CN-cover/hyphen/document-wide gate patches; superseded by full2023_final"
+  },
+  "fix_2023": {
+    "tag": "full2023_fix",
+    "reports": 4,
+    "extracted_ok": 4,
+    "nonnull": 21,
+    "extractor": {
+      "path": "extractor_history.py",
+      "version": "official-fin-extractor-v4-history-fork-2026-12-29",
+      "sha256": "8cbee9ba48f8a75862d7c10f0e5ef449967b89d7f97997231802ceee84a23d41",
+      "fork_of": "official-fin/extractor_v4.py sha256 93c866aa20fd2dd94b99d879fbc19c55460f7dd8dc234edd4b17dc79a1a47cea",
+      "fork_diff": "only hard-coded 2024/2023 year literals parameterised by fy; 19/19 v4 regressions pass on fork"
+    },
+    "codes": [
+      "000938",
+      "600500",
+      "605090",
+      "605123"
+    ]
+  },
+  "quality_limits": {
+    "failures": "242 / 33,093 = 0.73% (bs+cf not found 132; bs-only-capex 56; cf-only 30; no text layer all pages 19; bs-only-no-value 5); per-year failures.json + failure_classification.json; no OCR/alternate source.",
+    "rmr": "requires_manual_review 26,047 rows / 15,547 stocks (47% reports) — not manually reviewed; nonnull 117,621 is author-side auto-consistent only and not equal to semantically correct; 2022 301359 capex null-claim is the only non-pass auto_verify issue (rmr flagged).",
+    "cross_year_sanity": {
+      "source": ".planning/2026-12-29-phase2/official-history/cross_year_audit.json",
+      "comparable": 105763,
+      "equal": 102267,
+      "diff": 3496,
+      "diff_rate": 0.033,
+      "diff_gt_5pct": 1935,
+      "scaling_x1000_or_x1e6": 25,
+      "assumed_unit_rows": 109,
+      "note": "C3 queue starting point, NOT C3 conclusion; no values rewritten based on cross-year audit except four/few rerun fixes (300357/600320/300585/2023 4 stocks); other big diff candidates (256 stocks >=3 big diffs) not individually judged."
+    },
+    "residual_version_risk": "full2018/full2022 ran on an earlier extractor_history fork (missing later patches); full2019/full2020/full2016/full2015 contain CN/negative/cover patches but not the BS first-time-adjustment-table scoring patch; full2017/full2021/full2023 were fixed/merged with later patches. A rerun with latest fork would re-download ~84GiB/parallel 2.5-3h; sampling 100-200 first is recommended (especially 2019 first-time new lease, 2018 new financial instruments). C1 needed.",
+    "c1_c2_c3_c4_not_done": "C1 independent value review NOT done; C2 available_at/calendar NOT done; C3 comparative-column/restatement NOT done; C4 certified NOT done; no DB write; candidate cannot enter official_financial/C4/P.",
+    "evidence_pdfs_samples": "history_evidence_index.json: per final year 6 sample codes PDF+txt SHA/bytes (~12 files per year); extreme cases 000090/601668/000513/300357/600320/605123/300585/000938/600500."
+  },
+  "operations": {
+    "wall": "actual 22:05->00:40 about 2h35min using 6 year lanes x 5 workers (30 parallel); prior/interrupted attempts cumulative lane time ~6.5-7h; final lane wall sum 17,561s = 4.88h; downloaded bytes 131.512GiB (cache sum; retries included); no 429/555 (about 5 connection retries succeeded); D free min 9.143GB (floor 4GB not triggered); peak work 92.14MB; peak RSS 335MB; planning dir 1.867GB incl cache/evidence.",
+    "files": "each final: runs/<tag>/ledger.parquet + ledger.jsonl + manifest.jsonl/parquet + summary.json + failures.json + failure_classification.json + auto_verify_issues.json + final_sanity.json + run_meta.json + cache/ + evidence/; aggregates: full_history_summary.json, history_evidence_index.json, cross_year_audit.json; pilot/dup dirs retained.",
+    "extractor": "planning fork extractor_history.py (sha256 3a579f85dba6c3f02f28ee5113b2732c80e8f9074817fa37d93385a3e69162ad), fork of official-fin/extractor_v4.py sha93c866aa…; 19/19 v4 regressions pass on fork; some years use older fork sha in ledger; tracked files/DB untouched."
+  },
+  "reviews": {
+    "independent_c1": "NOT done — needed before certified/use",
+    "final_audit": "final audit Addendum appended 2026-12-30 00:56 (auditor-final): final 9/9 history state/counts/HANDOFF/evidence matched; PASS; independent C1/C3/C2/C4 still NOT done; see FINAL_AUDIT.md Addendum and docs/evidence/evidence-phase2-audit-2026-12-29.json"
+  },
+  "sources": {
+    "handoff": ".planning/2026-12-29-phase2/official-history/HANDOFF.md",
+    "pilot_report": ".planning/2026-12-29-phase2/official-history/PILOT_REPORT.md",
+    "summary_index": ".planning/2026-12-29-phase2/official-history/full_history_summary.json",
+    "evidence_index": ".planning/2026-12-29-phase2/official-history/history_evidence_index.json",
+    "cross_year_audit": ".planning/2026-12-29-phase2/official-history/cross_year_audit.json",
+    "runs": ".planning/2026-12-29-phase2/official-history/runs/full20{15,16,17_final,18,19,20,21_final,22,23_final}/"
+  }
+}

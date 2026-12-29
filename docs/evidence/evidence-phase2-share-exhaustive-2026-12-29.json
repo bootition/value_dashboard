@@ -1,0 +1,443 @@
+{
+  "schema": "evidence-phase2-share-exhaustive-v1",
+  "created_at": "2026-12-29",
+  "topic": "whole_industry_market_share: exhaustive free-source search (official + hobbyist/community/platform)",
+  "report": "docs/reports/218_FULL_COMPLETION_PHASE2_2026-12-29.md",
+  "conclusion": "Within the checked scope (anonymous/free/public, no login/payment/WAF/authorization bypass): official 36 sources (incl. paid/blocked/unavailable; 24 free-yes, 3 no_paid, 1 blocked, 8 unavailable) + community/enthusiast/platform 51 sources (24 failed/restricted unverified; 13 free but all non-industry) were searched; no 2018-2024 x 19 CSRC 2012 L1 true whole-industry revenue denominator was found. Keep whole_industry_market_share not_covered/blocked; no interpolation and no partial proxy as full-industry share; this does not prove paid/private/unindexed sources do not exist.",
+  "official_scope": {
+    "sources_n": 36,
+    "coverage_summary": {
+      "annual_all_enterprise_19L1_free_official": 0,
+      "annual_partial_free_official": [
+        "B/C/D：统计年鉴13-2 规模以上工业营业收入（≥2000万元；2018–2024；GB/T 工业大类；3/19 L1 合计）",
+        "E：统计年鉴14-17 建筑业企业营业收入（2018–2024；分地区×登记注册类别；非分行业/非全行业）",
+        "F：统计年鉴15-1 限额以上批零企业主要指标（只有商品购进/销售额，无营业收入；限额以上）",
+        "I：统计年鉴16-37 软件业务收入（2018–2024；口径变化：主营收入≥500万/≥2000万等；仅软件子集，非营业收入）",
+        "K：统计年鉴19-13 房地产开发企业主营业务收入（2018–2024；仅开发企业、非全K、非营业收入）",
+        "R：统计年鉴23-32 规模以上文化服务业营业收入（仅规模以上文化服务业子集）"
+      ],
+      "census_years": [
+        2018,
+        2023
+      ],
+      "census_2023_full_15_L1": [
+        "B",
+        "C",
+        "D",
+        "F",
+        "G",
+        "H",
+        "I",
+        "J",
+        "L",
+        "M",
+        "N",
+        "O",
+        "P",
+        "Q",
+        "R"
+      ],
+      "census_2023_partial_L1": [
+        "K"
+      ],
+      "census_2023_absent_L1": [
+        "A",
+        "E",
+        "S"
+      ],
+      "census_scope": "工业企业为‘全部工业’（规上+规下）工业企业法人/调查单位；其他行业为‘企业法人单位’（服务业/批零/住餐等）；均不含个体经营户，P/Q/N/R除企业法人外还有行政事业及非企业法人表（未合并），故即使普查年也不是字面意义的‘全行业所有经营主体’。",
+      "census_2018_values_parsed_L1": [
+        "B",
+        "C",
+        "D",
+        "F(仅批发业部分)",
+        "G",
+        "I",
+        "J"
+      ],
+      "census_2018_tables_exist_but_not_parsed": "F(零售)、H、K(非开发4-9)、L、M、N、O、P、Q、R 表在2018目录存在；xls下载返回反爬HTML（未绕过）；C3-04房地产开发无营业收入指标。",
+      "no_source_for": "年度全企业（含规下/个体）营收；A(农林牧渔)、E(建筑业)、S(综合) 的普查年全企业营收。",
+      "matrix_files": [
+        "coverage_matrix_19L1.json",
+        "coverage_matrix_19L1.csv",
+        "build_coverage.py"
+      ]
+    },
+    "source_types_note": "Official 36 includes free/paid/blocked/unavailable (reviewer: free yes 24, no_paid 3, blocked 1, unavailable 8); not all are free downloadable sources.",
+    "key_increments": [
+      "2023 5th economic census yearbook: 16 XLS tables parseable (C4-02..C4-30 service, C1-A-03/07, C2-A-3/7, C3-04); covers 15/19 L1 enterprise-legal-person 2023 revenue incl. K partial; missing A/E/S; enterprise legal persons only (no individual businesses/administrative institutions). One census year only; not an annual 19-L1 full-industry panel.",
+      "China Third-Industry Statistical Yearbook contains annual service-enterprise revenue but is a paid official book (2013 list price 320 CNY; 2024 not free online); no free legal mirror was found.",
+      "Annual free official sources remain partial: NBS yearbook 13-2 above-scale industry (3/19 L1, >=20m CNY, GB/T, JPG, 2018-2024); 14-17 construction by region; 15-1 limit-above wholesale/retail sales only (no revenue); 19-13 real-estate development main-business revenue only; 16-37 software business revenue threshold subset; 23-32 above-scale cultural services; national data easyquery 403 WAF not bypassed."
+    ],
+    "sources": [
+      [
+        {
+          "what": "2023 五经普服务业/批零/住餐 企业法人营收 XLS（11+4张）",
+          "url_pattern": "https://www.stats.gov.cn/sj/pcsj/jjpc/5jp/zk/html/C4-02.xls … C4-30.xls；C1-A-03/07.xls；C2-A-3/7.xls",
+          "files": "raw/census_5jp_C4-*.xls, raw/census_5jp_C1-A-0*.xls, raw/census_5jp_C2-A-*.xls",
+          "values": "raw/xls_totals.json"
+        },
+        {
+          "what": "2023 全部工业营收（JPG + 五经普公报第三号HTML表3-3）",
+          "url": "https://www.stats.gov.cn/sj/pcsj/jjpc/5jp/zk/html/Ba1-A-01.jpg；https://www.stats.gov.cn/sj/tjgb/jjpcgb/qgjpgb/202605/t20260508_1963638.html",
+          "files": "raw/p1_census2023_1A01.jpg, raw/census_comm_3.html, raw/industry_split.json"
+        },
+        {
+          "what": "2018 全部工业 XLS（有效）",
+          "url": "https://www.stats.gov.cn/sj/pcsj/jjpc/4jp/zk/html/Ba01-A-01.xls",
+          "files": "raw/p1_census2018_1A01_valid.xls, raw/p1_census2018_1A01_decoded.txt"
+        },
+        {
+          "what": "2026 统计年鉴 规上工业（2025数据，2018–2024看2019–2025版）",
+          "url": "https://www.stats.gov.cn/sj/ndsj/2026/html/C13-02.jpg",
+          "files": "raw/p1_yb2026_C13-02.jpg"
+        },
+        {
+          "what": "2026 统计年鉴 房地产开发企业主营业务收入（2018–2024序列）",
+          "url": "https://www.stats.gov.cn/sj/ndsj/2026/html/C19-13.jpg",
+          "files": "raw/yb2026_C19-13.jpg"
+        },
+        {
+          "what": "2026 统计年鉴 建筑业企业营业收入（按地区）",
+          "url": "https://www.stats.gov.cn/sj/ndsj/2026/html/C14-17.jpg",
+          "files": "raw/yb2026_C14-17.jpg"
+        },
+        {
+          "what": "2026 统计年鉴 软件业务收入（口径注）",
+          "url": "https://www.stats.gov.cn/sj/ndsj/2026/html/C16-37.jpg",
+          "files": "raw/yb2026_C16-37.jpg"
+        },
+        {
+          "what": "第三产业统计年鉴付费线索（NBS答复确认口径）",
+          "url": "https://www.stats.gov.cn/hd/lyzx/zxgk/202502/t20250217_1958746.html",
+          "files": "raw/nbs_tertiary_consult.html"
+        }
+      ],
+      {
+        "raw_dir": "raw/",
+        "matrix": [
+          "coverage_matrix_19L1.json",
+          "coverage_matrix_19L1.csv"
+        ],
+        "census_totals": "raw/xls_totals.json",
+        "industry_split": "raw/industry_split.json",
+        "search_scripts": [
+          "raw/inspect_xls.py",
+          "raw/parse_xls_totals.py",
+          "raw/split_industry.py",
+          "raw/dump_xls_utf8.py",
+          "raw/dump_xls.py"
+        ],
+        "official_snapshots": [
+          "raw/nbs_tertiary_consult.html",
+          "raw/nbs_tertiary_book2013.html",
+          "raw/nbs_industrial_consult.html",
+          "raw/nbs_industrial_book2021.html",
+          "raw/nbs_2024_communique.html",
+          "raw/pbc_2024_stats.html",
+          "raw/nbs_jjpcgb_index.html",
+          "raw/nbs_annual_communique_index.html"
+        ],
+        "yearbook_toc": "raw/yb2019_left.htm … raw/yb2026_left.htm",
+        "census_toc": [
+          "raw/jjpc_5jp_left.htm",
+          "raw/jjpc_4jp_left.htm"
+        ]
+      }
+    ]
+  },
+  "hobby_community_scope": {
+    "sources_n": 51,
+    "failed_attempts_n": 24,
+    "source_types_note": "51 community/platform sources = 13 free=True (all usable=false) + 24 free=False + 14 gated/unknown/etc; the 24 failed_attempts are share-hunter's failed/restricted records (403/429/521/405/captcha/gated/auth/engine-block/not-downloaded); paid/coins/member/follow-public-account/private-channel leads are in sources S entries, not in failed_attempts, and were not accessed/paid/verified.",
+    "downloads": [
+      {
+        "id": "D01",
+        "dataset": "lixinhua2333/china-statistical-yearbook-1949-2020",
+        "source_url": "https://www.kaggle.com/datasets/lixinhua2333/china-statistical-yearbook-1949-2020",
+        "api": "https://www.kaggle.com/api/v1/datasets/download/lixinhua2333/china-statistical-yearbook-1949-2020 (anonymous GET, HTTP 200, application/zip)",
+        "local_zip": "raw/kaggle_lixinhua_download.bin",
+        "local_extracted": "raw/kaggle_lixinhua/1949-2020-.xlsx",
+        "bytes_zip": 12950536,
+        "sha256_zip": "CDE3B238E93581F0C2DD8D1C35B76B9062A95FBD91F4C133C4F288BB751CA9FE",
+        "bytes_xlsx": 15189374,
+        "sha256_xlsx": "DAB0A72FB3DBFBA1BB78C8641B991937876A0E31AA2DAA8EEACF7E694B93C50A",
+        "format": "xlsx (one sheet Sheet1)",
+        "license_metadata": "MIT",
+        "last_updated": "2025-10-22",
+        "download_count_at_access": 126,
+        "structure": "A1:ANQ3311 = 3,311 rows x 1,057 columns; 5 header rows (r1-r2 WeChat promotions, r3 group, r4 subgroup, r5 column names); 3,306 data rows; row = 年度 x 省份/城市; 88 distinct geo labels including 中国, 31 provinces and some cities",
+        "years": "1949-2020 (distinct years 1949..2020; 2018-2020 have 32 rows each = 中国 + 31 provinces); no 2021-2024",
+        "industry_scope": "No industry dimension. Groups include 国内生产总值状况/农业状况/建筑业状况/国内贸易情况/人口就业与工资/对外贸易/财政金融/固定资产投资/居民收入与消费/工业状况/价格指数/人口/旅游业/运输和邮电. The 工业状况 columns 676-841 are 分省份全部工业企业主要经济指标/全部国有及规模以上非国有/国有及国有控股/私营/三资/大中型 etc, with 主营业务收入(亿元) at province level. Zero columns named 营业收入, 规模以上, 市场份额 or 集中度; no by-industry (分行业) rows or CSRC L1 mapping.",
+        "usable_as_whole_industry_denominator": false,
+        "credibility": "Community redistribution: first two rows promote WeChat account 学术严选 and a 数据清单; NBS-derived source but uploader redistribution, unsupported indicator names, no codebook. Metadata license MIT asserted by uploader, not by NBS.",
+        "notes": "Only usable, if at all, as province-level context/controls, never as an industry revenue denominator. Even the 工业状况 主营业务收入 is 全部工业企业 total by province, not by industry. Values for individual columns over 2018-2020 were not exhaustively checked.",
+        "crawl_evidence": [
+          "raw/kaggle_lixinhua_headers.txt",
+          "raw/kaggle_lixinhua_inspect.txt"
+        ]
+      },
+      {
+        "id": "D02",
+        "dataset": "xinyilea/mathematical-modeling-data",
+        "source_url": "https://www.kaggle.com/datasets/xinyilea/mathematical-modeling-data",
+        "api": "https://www.kaggle.com/api/v1/datasets/download/xinyilea/mathematical-modeling-data (anonymous, HTTP 200)",
+        "local_zip": "raw/kaggle_xinyilea.bin",
+        "local_extracted": "raw/kaggle_xinyilea/initial_data.xlsx",
+        "bytes_zip": 8293402,
+        "sha256_zip": "B54106DA87F2DF4A9B6232122EBF73F5B39DA9B3A408E89ACF4D89B2A053E404",
+        "bytes_xlsx": 9433327,
+        "sha256_xlsx": "8740B3028BBE1A97B51D06293214569B538C2ADCEDEAA46DF383E7E9467D88EA",
+        "format": "xlsx, one sheet initial_data.xlsx Sheet1",
+        "license_metadata": "MIT (description: academic research use only)",
+        "last_updated": "2023-11-16",
+        "structure": "A1:ANQ1811 = 1,811 rows x 1,057 columns; 3 header rows; 1,808 data rows; 25 distinct years 1996-2020; same layout as D01 without promo rows",
+        "years": "1996-2020; no 2021-2024",
+        "industry_scope": "Year x province/city macro panel (China + provinces), no by-industry dimension; no 营业收入-named columns; same limitation as D01",
+        "usable_as_whole_industry_denominator": false,
+        "credibility": "Community/teaching dataset; NBS yearbook-derived macro panel; no codebook; uploader asserts MIT",
+        "notes": "Confirmed 25 distinct years 1996-2020; created for a mathematical-modelling course; not an industry revenue dataset.",
+        "crawl_evidence": [
+          "raw/kaggle_xinyilea_inspect.txt"
+        ]
+      },
+      {
+        "id": "D03",
+        "dataset": "willianoliveiragibin/china-statistical-database",
+        "source_url": "https://www.kaggle.com/datasets/willianoliveiragibin/china-statistical-database",
+        "local_zip": "raw/kaggle_willian.bin",
+        "local_extracted": "raw/kaggle_willian/percentages and Rmillion new.csv",
+        "bytes_zip": 2592,
+        "sha256_zip": "A88C72A1AC267446CFAAA3BD7A831935A30FC15692A611E63C122FA106CF4884",
+        "bytes_csv": 5948,
+        "sha256_csv": "69C2500CFCA8C427477C74F7D88CE505D2FBE873051FFC25F0ED9E7199881345",
+        "format": "csv",
+        "license_metadata": "CC0",
+        "years": "quarterly 2000q1-...",
+        "industry_scope": "None: data are South African macro series (STATSSA, IMF, Rmillion, Tax/GDP, unemployment, SOCBEN); metadata description is copied NBS database text but file is mislabeled foreign data",
+        "usable_as_whole_industry_denominator": false,
+        "credibility": "Mislabeled/wrong content; not China",
+        "notes": "Verified by reading first rows; exclude."
+      },
+      {
+        "id": "D04",
+        "dataset": "nvmioi/industry-control-vars",
+        "source_url": "https://www.kaggle.com/datasets/nvmioi/industry-control-vars",
+        "local_zip": "raw/kaggle_nvmioi.bin",
+        "local_extracted": "raw/kaggle_nvmioi/last_final_utf8.csv",
+        "bytes_zip": 2998942,
+        "sha256_zip": "DB5C12624CC6CDEE2D42EFBAE26FF9802FF97DBAF840042A3EF1174100699BA8",
+        "bytes_csv": 8804050,
+        "sha256_csv": "7E221A4D6232298CE985B0CDEEF2F6C50005564BAB5F6B9647EB2C7C31C15429",
+        "format": "csv",
+        "license_metadata": "MIT",
+        "last_updated": "2025-10-18",
+        "structure": "17 columns: 证券代码, 证券简称, date, 资产总计, 资产负债率, 营业总收入, 营运资金对流动资产比率, 固定资产比率, 无形资产比率, 总资产净利润率(ROA)A, 市净率（PB）, 托宾Q值A, 资本密集度, 总资产周转率A, 月个股总市值, 月个股收益率, 行业",
+        "industry_scope": "Listed-company (A-share) firm-month control panel; 营业总收入 is per company, 行业 is a single firm label; no industry totals and not all enterprises; sample starts 2009/1/1 (full range not checked)",
+        "usable_as_whole_industry_denominator": false,
+        "notes": "Name suggested industry controls; content is listed-firm control variables, not industry revenue. Exclude."
+      }
+    ],
+    "platform_summary": [
+      {
+        "platform": "360 search (so.com)",
+        "queries": "44 (22 + 18 + 4), plus link resolution for key hits",
+        "result": "main usable Chinese engine; produced all community leads; logs raw/so360_search_log.txt, raw/so360b_search_log.txt, raw/so360/parsed.json, raw/so360b/parsed.json, raw/so360extra/resolved_log.txt"
+      },
+      {
+        "platform": "GitHub API repo search",
+        "queries": "30 (20 + 10); plus 4 lead repos and follow-up tree/README/list checks",
+        "result": "only lonlonago paid listings, suyu0925 Fuzhou PDFs, Explorer206 pipeline, fanyy073 CLDS, code-only tools; logs raw/api/gh_search_log.txt, raw/api/gh_search2_log.txt, raw/api/gh_search/"
+      },
+      {
+        "platform": "Kaggle API",
+        "queries": "28 dataset searches (plus 10 failed %20 queries and author listings; 7 datasets of lixinhua2333 checked)",
+        "result": "three candidate panels downloaded and inspected; no all-industry revenue; log raw/api/kaggle_search_log.txt, raw/api/kaggle_search/"
+      },
+      {
+        "platform": "HuggingFace API",
+        "queries": "21 searches + 3 author listings + 4 dataset detail/README",
+        "result": "only gated jinmuxige power/Zhejiang yearbooks and unrelated datasets; log raw/api/hf/"
+      },
+      {
+        "platform": "Zenodo API",
+        "queries": "12 (8 type=dataset + 4 exact phrase; 1 timeout)",
+        "result": "no relevant dataset; only single-sector cement CCID; raw/api/zenodo/"
+      },
+      {
+        "platform": "Harvard Dataverse API",
+        "queries": "14 (10 + 4 exact)",
+        "result": "no all-industry annual revenue; ASIE/listed firm replication only; raw/api/dataverse/"
+      },
+      {
+        "platform": "Mendeley Data API",
+        "queries": "8",
+        "result": "search ignored; unusable; raw/api/mendeley/"
+      },
+      {
+        "platform": "Internet Archive",
+        "queries": "4",
+        "result": "scanned/lending books only; no dataset"
+      },
+      {
+        "platform": "Gitee",
+        "queries": "5 API + 1 web",
+        "result": "empty/captcha"
+      },
+      {
+        "platform": "grep.app",
+        "queries": "4",
+        "result": "429 challenge"
+      },
+      {
+        "platform": "Bing/Google/DuckDuckGo/Baidu",
+        "queries": "Bing 5, Google 1, DDG 1 good + 18 failed, Baidu 1 unparsed",
+        "result": "unusable/blocked; see failed_attempts"
+      },
+      {
+        "platform": "Chinese community sites (tjcn.org, tjnj.net, tjnjdata.com, gis5g, bbs.pinggu, CSDN, Bilibili, Zhihu, Douban, macrodatas, dydata, selectdataset)",
+        "queries": "via 44 360 queries + direct page fetches",
+        "result": "community copies exist, but paid/coin/private-gated and only partial scope; see sources"
+      }
+    ],
+    "coverage_matrix_19l1": {
+      "basis": "19 CSRC 2012 L1 (A-S); target 2018-2024 annual whole-industry revenue; combine old RECON + share_official/lead official checks + this community search",
+      "l1": [
+        {
+          "code": "A",
+          "name": "农林牧渔业",
+          "free_whole_industry_2018_2024_found": false,
+          "closest_partial": "none (economic census and third-industry yearbook do not cover A; above-scale industrial does not cover A)"
+        },
+        {
+          "code": "B",
+          "name": "采矿业",
+          "free_whole_industry_2018_2024_found": false,
+          "closest_partial": "above-scale industrial yearbook/monthly (official, JPG/paid community copies); 规上 only, GB/T; not all-industry"
+        },
+        {
+          "code": "C",
+          "name": "制造业",
+          "free_whole_industry_2018_2024_found": false,
+          "closest_partial": "above-scale industrial yearbook/monthly; 规上 only, GB/T; community free lead ends data 2021"
+        },
+        {
+          "code": "D",
+          "name": "电力热力燃气及水生产和供应业",
+          "free_whole_industry_2018_2024_found": false,
+          "closest_partial": "above-scale industrial yearbook/monthly; 规上 only"
+        },
+        {
+          "code": "E",
+          "name": "建筑业",
+          "free_whole_industry_2018_2024_found": false,
+          "closest_partial": "construction yearbook general/specialized contractors, regional (official); not all-industry; community full set 2018-2024 not found free"
+        },
+        {
+          "code": "F",
+          "name": "批发和零售业",
+          "free_whole_industry_2018_2024_found": false,
+          "closest_partial": "限额以上批发零售 (official); census 企业法人 only for 2018/2023; third-industry yearbook paid/partial; no all-industry"
+        },
+        {
+          "code": "G",
+          "name": "交通运输仓储和邮政业",
+          "free_whole_industry_2018_2024_found": false,
+          "closest_partial": "third-industry yearbook enterprise-legal annual potential (official paid; community paid or private WeChat, ends at data 2023/2021 depending item); 规上服务业 subset; not all-industry"
+        },
+        {
+          "code": "H",
+          "name": "住宿和餐饮业",
+          "free_whole_industry_2018_2024_found": false,
+          "closest_partial": "限额以上住宿餐饮 (official); census 企业法人 2018/2023; no annual all-industry"
+        },
+        {
+          "code": "I",
+          "name": "信息传输软件和信息技术服务业",
+          "free_whole_industry_2018_2024_found": false,
+          "closest_partial": "third-industry yearbook enterprise-legal potential (paid/gated); 规上服务业/软件业务收入 subset; not all-industry"
+        },
+        {
+          "code": "J",
+          "name": "金融业",
+          "free_whole_industry_2018_2024_found": false,
+          "closest_partial": "census-year financial enterprise-legal table / financial regulator statistics (official); no annual all-industry free"
+        },
+        {
+          "code": "K",
+          "name": "房地产业",
+          "free_whole_industry_2018_2024_found": false,
+          "closest_partial": "real-estate development enterprise revenue (official/regional); census-year 企业法人; third-industry yearbook paid/partial; no all-industry"
+        },
+        {
+          "code": "L",
+          "name": "租赁和商务服务业",
+          "free_whole_industry_2018_2024_found": false,
+          "closest_partial": "third-industry yearbook enterprise-legal potential (official paid; community paid/private WeChat); not all-industry"
+        },
+        {
+          "code": "M",
+          "name": "科学研究和技术服务业",
+          "free_whole_industry_2018_2024_found": false,
+          "closest_partial": "third-industry yearbook enterprise-legal potential (paid/gated); not all-industry"
+        },
+        {
+          "code": "N",
+          "name": "水利环境和公共设施管理业",
+          "free_whole_industry_2018_2024_found": false,
+          "closest_partial": "third-industry yearbook enterprise-legal potential (paid/gated); not all-industry"
+        },
+        {
+          "code": "O",
+          "name": "居民服务修理和其他服务业",
+          "free_whole_industry_2018_2024_found": false,
+          "closest_partial": "third-industry yearbook enterprise-legal potential (paid/gated); not all-industry"
+        },
+        {
+          "code": "P",
+          "name": "教育",
+          "free_whole_industry_2018_2024_found": false,
+          "closest_partial": "third-industry yearbook enterprise-legal potential (paid/gated); excludes public institutions; not all-industry"
+        },
+        {
+          "code": "Q",
+          "name": "卫生和社会工作",
+          "free_whole_industry_2018_2024_found": false,
+          "closest_partial": "third-industry yearbook enterprise-legal potential (paid/gated); excludes public institutions; not all-industry"
+        },
+        {
+          "code": "R",
+          "name": "文化体育和娱乐业",
+          "free_whole_industry_2018_2024_found": false,
+          "closest_partial": "third-industry yearbook enterprise-legal potential; 规上文化企业 quarterly subset; not all-industry"
+        },
+        {
+          "code": "S",
+          "name": "综合",
+          "free_whole_industry_2018_2024_found": false,
+          "closest_partial": "none (no corresponding industry; excluded from CSRC industry statistics by design)"
+        }
+      ],
+      "claim": "0/19 L1 have a free public/community whole-industry 2018-2024 annual revenue denominator; the closest paid/gated partial sources cover only above-scale industry (B/C/D) or service enterprise-legal subsets and cannot be combined into whole-industry."
+    },
+    "conclusion": "Free hobbyist datasets exist but are province/city macro panels or listed-company/month panels, not industry revenue totals: Kaggle lixinhua2333/china-statistical-yearbook-1949-2020 (MIT; 3,311x1,057; 1949-2020; annual x province/city; no industry dimension); xinyilea/mathematical-modeling-data (1996-2020 province panel; no industry); nvmioi/industry-control-vars (listed firms x month; single-company revenue/industry); willianoliveiragibin/china-statistical-database is actually South Africa STATSSA/IMF data (mislabeled).",
+    "paid_or_gated_leads": "China Third-Industry Statistical Yearbook (gis5g RMB20/PDF, jingguan RMB5-10/Excel, 100 forum coins, tjcn 10 coins); China Industrial Statistical Yearbook (forum free post requires login; paid RMB42/580 CNY official); monthly above-scale industry (jingguan hidden requires reply/login); industry HHI/CR datasets mostly Wind/CSMAR listed-company derivations (paid CSDN RMB19.90-29.90); Bilibili '学术严选' claims free 1991-2022 PDF+disc via WeChat follow (private channel, not verified, data only to 2021). All gated; none free full-industry 19-L1 2018-2024."
+  },
+  "decision": {
+    "whole_industry_market_share": "blocked/not_covered (unchanged)",
+    "no_partial_variant_added": true,
+    "no_interpolation_or_extrapolation": true,
+    "2023_census_use": "only one-off external validation evidence, not in indicator catalog / DB panel history",
+    "final_wording": "Under the principle of anonymous free public access without login/payment/WAF/authorization bypass, we checked official 36 (including paid/blocked/unavailable) + community/enthusiast/platform 51 sources (community 24 failed/restricted/unverified; 13 free but non-industry); no annual 2018-2024 x 19 CSRC L1 true whole-industry revenue denominator was found; keep blocked/not_covered; do not claim 'no official source at all' or that paid/private/unindexed sources absolutely do not exist."
+  },
+  "evidence": {
+    "share_official_handoff": ".planning/2026-12-29-phase2/share_official/HANDOFF.md",
+    "share_official_sources": ".planning/2026-12-29-phase2/share_official/sources.json",
+    "share_official_coverage": ".planning/2026-12-29-phase2/share_official/coverage_matrix_19L1.{json,csv}",
+    "share_hunter_handoff": ".planning/2026-12-29-phase2/share_hunter/HANDOFF.md",
+    "share_hunter_sources": ".planning/2026-12-29-phase2/share_hunter/sources.json",
+    "share_review": ".planning/2026-12-29-phase2/reviews/review-share-exhaustive.md",
+    "share_hunter_raw": ".planning/2026-12-29-phase2/share_hunter/raw/ (365 files, 103,868,411 B)",
+    "initial_share_recon": ".planning/2026-12-29-full-completion/share/RECON.md"
+  }
+}

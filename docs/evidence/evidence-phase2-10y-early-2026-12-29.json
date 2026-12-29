@@ -1,0 +1,558 @@
+{
+  "schema": "evidence-phase2-10y-early-v1",
+  "created_at": "2026-12-29",
+  "topic": "10-year holding early cohorts 2013-2016 (retrospective exploratory; separate definition; not OOS/alpha)",
+  "report": "docs/reports/218_FULL_COMPLETION_PHASE2_2026-12-29.md",
+  "definition": "app/resources/backtest/exploratory_quality_compounder_stock_longhold_10y_early_cohorts.json",
+  "test": "tests/regression/test_backtest_10y_early_cohorts.py (3 tests; 7 passed with extra definitions; ruff pass)",
+  "old_definition_unchanged": "longhold_10y definition hash 5d5d4fbe…7305; old run bt-376b38e52165533e unchanged",
+  "run": {
+    "path": ".planning/2026-12-29-phase2/bt10y-early/runs/early_10y.json",
+    "bytes": 24414306,
+    "sha256": "293a3c1f82d5b39105e17272eb2c17f9907daad19f2950ffe953b403c5edc50f",
+    "run_id": "bt-300b266d78f18b83",
+    "snapshot_hash": "1ea29c099cdb7df8dabad2da12ab333f5d071f807053628b41d4217c3b693156",
+    "config_hash": "1631342b50b0d83f295ea41e9abd661d0ef1f7f7e1860767ab4cd5c48ce6e29a",
+    "result_hash": "300b266d78f18b83a265ce5a1603ee8adf0955db539324c8109b0ce38227142e",
+    "verdict": "PARTIAL",
+    "reason_codes": [
+      "no_walk_forward_split",
+      "return_unprovable_ratio_above_threshold"
+    ],
+    "totals": {
+      "A": 399,
+      "B": 8083,
+      "U": 117,
+      "E": 1912
+    },
+    "aggregate": {
+      "n_cohorts": 4,
+      "verdict_counts": {
+        "PARTIAL": 4
+      },
+      "lift_median": 1.4083366608279857,
+      "ab_density_ratio_median": 1.4376581512676716,
+      "density_A_median": 0.3566247582205029,
+      "density_B_median": 0.24839534076052666,
+      "median_return_A_median": 0.240286276349238,
+      "median_return_B_median": 0.017143154418019363,
+      "windows_A_density_better": 4,
+      "windows_A_density_comparable": 4,
+      "windows_A_median_better": 4,
+      "windows_A_median_comparable": 4,
+      "cohort_overlap_warning": "cohorts may overlap when holding_days spans multiple formation dates; do not treat as iid",
+      "verdicts": [
+        "PARTIAL",
+        "PARTIAL",
+        "PARTIAL",
+        "PARTIAL"
+      ],
+      "scope": "all_cohorts_exploratory_including_in_sample_and_straddling"
+    },
+    "audit_flags": {
+      "lookahead_guard": true,
+      "pit_only": true,
+      "latest_restated_used": false,
+      "backtest_eligible": true,
+      "industry_scope_mode": null,
+      "transaction_costs_applied": null,
+      "oos_claimable": false,
+      "rule_selection_verified": false
+    },
+    "warnings": [
+      "NO_WALK_FORWARD_SPLIT",
+      "ENTRY_DEFERRED_UP_TO_5_DAYS",
+      "ENTRY_SUSPENSION_DEFERRED_UP_TO_90_DAYS",
+      "SUSPENSION_ACTION_BRIDGED_EVENTS",
+      "SUSPENDED_DAY_COMPLETE_EVENTS_BRIDGED",
+      "EXIT_DEFERRED_ON_SUSPENSION",
+      "DELIST_SETTLEMENT_UNRESOLVED_ENTRIES",
+      "SOME_RETURNS_UNPROVABLE",
+      "ANNUAL_METRIC_SUPPLEMENT_DERIVED_BAOSTOCK",
+      "OFFICIAL_CNINFO_DIVIDEND_ACTION_OVERLAY",
+      "TERMINAL_SETTLEMENT_OVERLAY"
+    ],
+    "cohorts": [
+      {
+        "formation_date": "2013-05-02",
+        "cutoff": "2013-05-02T15:00:00",
+        "counts": {
+          "universe_listed_asof": 2463,
+          "eligible": 2063,
+          "A": 88,
+          "B": 1957,
+          "U": 18,
+          "E": 400,
+          "excluded_by_reason": {
+            "listing_age": 91,
+            "no_price_at_formation": 193,
+            "st": 67,
+            "suspended": 49
+          },
+          "u_reasons": {
+            "stock.debt_ratio:missing_or_unavailable": 9,
+            "stock.net_margin:missing_or_unavailable": 8,
+            "stock.ocf_to_net_profit:missing_or_unavailable": 8,
+            "stock.roe:missing_or_unavailable": 17
+          },
+          "outside_universe": {
+            "not_yet_listed": 3018
+          }
+        },
+        "verdict": "PARTIAL",
+        "reason_codes": [
+          "return_unprovable_ratio_above_threshold",
+          "no_walk_forward_split"
+        ],
+        "A": {
+          "n": 88,
+          "return_valid_n": 83,
+          "return_unprovable_n": 5,
+          "return_unprovable_reasons": {
+            "action_events_partial": 4,
+            "action_events_unresolved_or_skipped": 1
+          },
+          "good_evaluable_n": 83,
+          "good_true_n": 34,
+          "density": 0.40963855421686746,
+          "median_return": 0.7753990660657601,
+          "mean_return": 2.021887283526304,
+          "positive_ratio": 0.7951807228915663,
+          "halved_ratio": 0.03614457831325301,
+          "delisted_n": 0,
+          "delisted_settled_n": 0,
+          "delisted_unsettled_n": 0,
+          "delisted_ratio": 0.0,
+          "left_tail": -0.7179753705438999,
+          "right_tail": 15.280400779419548
+        },
+        "B": {
+          "n": 1957,
+          "return_valid_n": 1890,
+          "return_unprovable_n": 67,
+          "return_unprovable_reasons": {
+            "action_events_partial": 44,
+            "action_events_unresolved_or_skipped": 20,
+            "delist_settlement_missing": 3
+          },
+          "good_evaluable_n": 1890,
+          "good_true_n": 749,
+          "density": 0.3962962962962963,
+          "median_return": 0.7298750166127504,
+          "mean_return": 1.4817923324812585,
+          "positive_ratio": 0.8354497354497354,
+          "halved_ratio": 0.020634920634920634,
+          "delisted_n": 9,
+          "delisted_settled_n": 0,
+          "delisted_unsettled_n": 9,
+          "delisted_ratio": 0.004598875830352581,
+          "left_tail": -0.8687928371824325,
+          "right_tail": 55.63076568235365
+        },
+        "metrics": {
+          "density_A": 0.40963855421686746,
+          "density_B": 0.3962962962962963,
+          "lift_A_vs_base": 1.0322054501531028,
+          "ab_density_ratio": 1.0336673797995721,
+          "median_return_A": 0.7753990660657601,
+          "median_return_B": 0.7298750166127504,
+          "positive_ratio_A": 0.7951807228915663,
+          "positive_ratio_B": 0.8354497354497354,
+          "halved_ratio_A": 0.03614457831325301,
+          "halved_ratio_B": 0.020634920634920634,
+          "delisted_ratio_A": 0.0,
+          "delisted_ratio_B": 0.004598875830352581
+        },
+        "unprovable_ratio_AB": 0.035207823960880194,
+        "unprovable_ratio_A": 0.056818181818181816,
+        "unprovable_ratio_B": 0.0342360756259581,
+        "unprovable_ratio_max_group": 0.056818181818181816,
+        "n_entries": 2045,
+        "n_provable": 1973,
+        "n_unprovable": 72,
+        "unprovable_reasons": {
+          "action_events_partial": 48,
+          "action_events_unresolved_or_skipped": 21,
+          "delist_settlement_missing": 3
+        },
+        "n_horizon_incomplete": 0,
+        "exit_min": "2023-08-08",
+        "exit_max": "2023-10-16",
+        "entry_delay_max": 43,
+        "exit_defer_total": 1,
+        "exit_defer_max": 2,
+        "delisted_during_hold": 9,
+        "terminal_settlement": 0
+      },
+      {
+        "formation_date": "2014-05-05",
+        "cutoff": "2014-05-05T15:00:00",
+        "counts": {
+          "universe_listed_asof": 2513,
+          "eligible": 2042,
+          "A": 94,
+          "B": 1944,
+          "U": 4,
+          "E": 471,
+          "excluded_by_reason": {
+            "listing_age": 50,
+            "no_price_at_formation": 208,
+            "st": 48,
+            "suspended": 165
+          },
+          "u_reasons": {
+            "stock.debt_ratio:missing_or_unavailable": 1,
+            "stock.net_margin:missing_or_unavailable": 3,
+            "stock.ocf_to_net_profit:missing_or_unavailable": 2,
+            "stock.roe:missing_or_unavailable": 3
+          },
+          "outside_universe": {
+            "not_yet_listed": 2968
+          }
+        },
+        "verdict": "PARTIAL",
+        "reason_codes": [
+          "return_unprovable_ratio_above_threshold",
+          "no_walk_forward_split"
+        ],
+        "A": {
+          "n": 94,
+          "return_valid_n": 88,
+          "return_unprovable_n": 6,
+          "return_unprovable_reasons": {
+            "action_events_partial": 4,
+            "action_events_unresolved_or_skipped": 1,
+            "delist_settlement_missing": 1
+          },
+          "good_evaluable_n": 88,
+          "good_true_n": 30,
+          "density": 0.3409090909090909,
+          "median_return": 0.3982676259230361,
+          "mean_return": 1.0111747617892457,
+          "positive_ratio": 0.6704545454545454,
+          "halved_ratio": 0.10227272727272728,
+          "delisted_n": 1,
+          "delisted_settled_n": 0,
+          "delisted_unsettled_n": 1,
+          "delisted_ratio": 0.010638297872340425,
+          "left_tail": -0.8839738312274408,
+          "right_tail": 10.493661055888248
+        },
+        "B": {
+          "n": 1944,
+          "return_valid_n": 1877,
+          "return_unprovable_n": 67,
+          "return_unprovable_reasons": {
+            "action_events_partial": 44,
+            "action_events_unresolved_or_skipped": 19,
+            "delist_settlement_missing": 2,
+            "limit_up_sealed": 1,
+            "suspended": 1
+          },
+          "good_evaluable_n": 1877,
+          "good_true_n": 436,
+          "density": 0.2322855620671284,
+          "median_return": 0.20894278111731257,
+          "mean_return": 0.6394620574259858,
+          "positive_ratio": 0.595631326584976,
+          "halved_ratio": 0.10229088971763452,
+          "delisted_n": 8,
+          "delisted_settled_n": 0,
+          "delisted_unsettled_n": 8,
+          "delisted_ratio": 0.00411522633744856,
+          "left_tail": -0.9078859747334745,
+          "right_tail": 26.716733423610606
+        },
+        "metrics": {
+          "density_A": 0.3409090909090909,
+          "density_B": 0.2322855620671284,
+          "lift_A_vs_base": 1.4375243854857587,
+          "ab_density_ratio": 1.4676292743953294,
+          "median_return_A": 0.3982676259230361,
+          "median_return_B": 0.20894278111731257,
+          "positive_ratio_A": 0.6704545454545454,
+          "positive_ratio_B": 0.595631326584976,
+          "halved_ratio_A": 0.10227272727272728,
+          "halved_ratio_B": 0.10229088971763452,
+          "delisted_ratio_A": 0.010638297872340425,
+          "delisted_ratio_B": 0.00411522633744856
+        },
+        "unprovable_ratio_AB": 0.035819430814524045,
+        "unprovable_ratio_A": 0.06382978723404255,
+        "unprovable_ratio_B": 0.03446502057613169,
+        "unprovable_ratio_max_group": 0.06382978723404255,
+        "n_entries": 2038,
+        "n_provable": 1965,
+        "n_unprovable": 73,
+        "unprovable_reasons": {
+          "action_events_partial": 48,
+          "delist_settlement_missing": 3,
+          "action_events_unresolved_or_skipped": 20,
+          "limit_up_sealed": 1,
+          "suspended": 1
+        },
+        "n_horizon_incomplete": 0,
+        "exit_min": "2024-08-08",
+        "exit_max": "2024-08-23",
+        "entry_delay_max": 11,
+        "exit_defer_total": 1,
+        "exit_defer_max": 5,
+        "delisted_during_hold": 9,
+        "terminal_settlement": 0
+      },
+      {
+        "formation_date": "2015-05-04",
+        "cutoff": "2015-05-04T15:00:00",
+        "counts": {
+          "universe_listed_asof": 2691,
+          "eligible": 2150,
+          "A": 102,
+          "B": 1955,
+          "U": 93,
+          "E": 541,
+          "excluded_by_reason": {
+            "listing_age": 178,
+            "no_price_at_formation": 321,
+            "st": 40,
+            "suspended": 2
+          },
+          "u_reasons": {
+            "stock.debt_ratio:missing_or_unavailable": 51,
+            "stock.net_margin:missing_or_unavailable": 91,
+            "stock.ocf_to_net_profit:missing_or_unavailable": 92,
+            "stock.roe:missing_or_unavailable": 93
+          },
+          "outside_universe": {
+            "not_yet_listed": 2790
+          }
+        },
+        "verdict": "PARTIAL",
+        "reason_codes": [
+          "return_unprovable_ratio_above_threshold",
+          "no_walk_forward_split"
+        ],
+        "A": {
+          "n": 102,
+          "return_valid_n": 94,
+          "return_unprovable_n": 8,
+          "return_unprovable_reasons": {
+            "action_events_partial": 5,
+            "action_events_unresolved_or_skipped": 2,
+            "limit_up_sealed": 1
+          },
+          "good_evaluable_n": 94,
+          "good_true_n": 35,
+          "density": 0.3723404255319149,
+          "median_return": -0.0717104872853217,
+          "mean_return": 0.21942312267886968,
+          "positive_ratio": 0.44680851063829785,
+          "halved_ratio": 0.13829787234042554,
+          "delisted_n": 2,
+          "delisted_settled_n": 0,
+          "delisted_unsettled_n": 2,
+          "delisted_ratio": 0.0196078431372549,
+          "left_tail": -0.8304242631085078,
+          "right_tail": 6.7256921573994735
+        },
+        "B": {
+          "n": 1955,
+          "return_valid_n": 1758,
+          "return_unprovable_n": 197,
+          "return_unprovable_reasons": {
+            "action_events_partial": 109,
+            "action_events_unresolved_or_skipped": 42,
+            "delist_settlement_missing": 42,
+            "limit_up_sealed": 2,
+            "missing_bar": 1,
+            "price_tail_missing": 1
+          },
+          "good_evaluable_n": 1758,
+          "good_true_n": 465,
+          "density": 0.2645051194539249,
+          "median_return": -0.2592966741507769,
+          "mean_return": 0.01938833373391736,
+          "positive_ratio": 0.31399317406143346,
+          "halved_ratio": 0.26621160409556316,
+          "delisted_n": 140,
+          "delisted_settled_n": 0,
+          "delisted_unsettled_n": 140,
+          "delisted_ratio": 0.07161125319693094,
+          "left_tail": -0.9223340806335387,
+          "right_tail": 24.901352324809814
+        },
+        "metrics": {
+          "density_A": 0.3723404255319149,
+          "density_B": 0.2645051194539249,
+          "lift_A_vs_base": 1.3791489361702127,
+          "ab_density_ratio": 1.4076870281400138,
+          "median_return_A": -0.0717104872853217,
+          "median_return_B": -0.2592966741507769,
+          "positive_ratio_A": 0.44680851063829785,
+          "positive_ratio_B": 0.31399317406143346,
+          "halved_ratio_A": 0.13829787234042554,
+          "halved_ratio_B": 0.26621160409556316,
+          "delisted_ratio_A": 0.0196078431372549,
+          "delisted_ratio_B": 0.07161125319693094
+        },
+        "unprovable_ratio_AB": 0.09965969859017987,
+        "unprovable_ratio_A": 0.0784313725490196,
+        "unprovable_ratio_B": 0.10076726342710997,
+        "unprovable_ratio_max_group": 0.10076726342710997,
+        "n_entries": 2057,
+        "n_provable": 1852,
+        "n_unprovable": 205,
+        "unprovable_reasons": {
+          "action_events_partial": 114,
+          "action_events_unresolved_or_skipped": 44,
+          "limit_up_sealed": 3,
+          "delist_settlement_missing": 42,
+          "price_tail_missing": 1,
+          "missing_bar": 1
+        },
+        "n_horizon_incomplete": 0,
+        "exit_min": "2025-08-12",
+        "exit_max": "2025-12-18",
+        "entry_delay_max": 86,
+        "exit_defer_total": 2,
+        "exit_defer_max": 4,
+        "delisted_during_hold": 142,
+        "terminal_settlement": 0
+      },
+      {
+        "formation_date": "2016-05-03",
+        "cutoff": "2016-05-03T15:00:00",
+        "counts": {
+          "universe_listed_asof": 2844,
+          "eligible": 2344,
+          "A": 115,
+          "B": 2227,
+          "U": 2,
+          "E": 500,
+          "excluded_by_reason": {
+            "listing_age": 158,
+            "no_price_at_formation": 292,
+            "st": 48,
+            "suspended": 2
+          },
+          "u_reasons": {
+            "stock.roe:missing_or_unavailable": 2
+          },
+          "outside_universe": {
+            "delisted_before_or_on": 5,
+            "not_yet_listed": 2632
+          }
+        },
+        "verdict": "PARTIAL",
+        "reason_codes": [
+          "return_unprovable_ratio_above_threshold",
+          "no_walk_forward_split"
+        ],
+        "A": {
+          "n": 115,
+          "return_valid_n": 113,
+          "return_unprovable_n": 2,
+          "return_unprovable_reasons": {
+            "delist_settlement_missing": 2
+          },
+          "good_evaluable_n": 113,
+          "good_true_n": 32,
+          "density": 0.2831858407079646,
+          "median_return": 0.08230492677543988,
+          "mean_return": 0.6894828020546322,
+          "positive_ratio": 0.5663716814159292,
+          "halved_ratio": 0.12389380530973451,
+          "delisted_n": 2,
+          "delisted_settled_n": 0,
+          "delisted_unsettled_n": 2,
+          "delisted_ratio": 0.017391304347826087,
+          "left_tail": -0.7756664688892297,
+          "right_tail": 7.59227636241101
+        },
+        "B": {
+          "n": 2227,
+          "return_valid_n": 2042,
+          "return_unprovable_n": 185,
+          "return_unprovable_reasons": {
+            "action_events_partial": 29,
+            "action_events_unresolved_or_skipped": 8,
+            "delist_settlement_missing": 148
+          },
+          "good_evaluable_n": 2042,
+          "good_true_n": 337,
+          "density": 0.16503428011753182,
+          "median_return": -0.17465647228127384,
+          "mean_return": 0.35088070645790986,
+          "positive_ratio": 0.39764936336924583,
+          "halved_ratio": 0.20861900097943192,
+          "delisted_n": 173,
+          "delisted_settled_n": 8,
+          "delisted_unsettled_n": 165,
+          "delisted_ratio": 0.0776829815895824,
+          "left_tail": -0.933616668712959,
+          "right_tail": 43.57555518329071
+        },
+        "metrics": {
+          "density_A": 0.2831858407079646,
+          "density_B": 0.16503428011753182,
+          "lift_A_vs_base": 1.6538360073866225,
+          "ab_density_ratio": 1.7159213255954413,
+          "median_return_A": 0.08230492677543988,
+          "median_return_B": -0.17465647228127384,
+          "positive_ratio_A": 0.5663716814159292,
+          "positive_ratio_B": 0.39764936336924583,
+          "halved_ratio_A": 0.12389380530973451,
+          "halved_ratio_B": 0.20861900097943192,
+          "delisted_ratio_A": 0.017391304347826087,
+          "delisted_ratio_B": 0.0776829815895824
+        },
+        "unprovable_ratio_AB": 0.0798462852263023,
+        "unprovable_ratio_A": 0.017391304347826087,
+        "unprovable_ratio_B": 0.08307139649753031,
+        "unprovable_ratio_max_group": 0.08307139649753031,
+        "n_entries": 2342,
+        "n_provable": 2155,
+        "n_unprovable": 187,
+        "unprovable_reasons": {
+          "delist_settlement_missing": 150,
+          "action_events_unresolved_or_skipped": 8,
+          "action_events_partial": 29
+        },
+        "n_horizon_incomplete": 0,
+        "exit_min": "2026-08-17",
+        "exit_max": "2026-09-07",
+        "entry_delay_max": 15,
+        "exit_defer_total": 2,
+        "exit_defer_max": 5,
+        "delisted_during_hold": 175,
+        "terminal_settlement": 0
+      }
+    ],
+    "correct_codes": "known_codes_full.json = 5,481 A-share codes (same as old 10y); both old/new snapshots securities=5,481; snapshot diff due extra 2012-2014 prices/actions/benchmark rows (+1,640,982 prices; +725 trading days)",
+    "diagnostic_first_run": {
+      "file": "early_10y_allsecurities_DIAGNOSTIC.json",
+      "run_id": "bt-1f17465b101e5f4b",
+      "totals": {
+        "A": 399,
+        "B": 8084,
+        "U": 210,
+        "E": 1913
+      },
+      "reason": "no --stock-codes; loaded 6,289 securities incl B shares/non-A; st/suspend_status_unavailable; 2016 U=20 not old U2; not a conclusion"
+    },
+    "2016_crosscheck": "2016 cohort equals old longhold_10y in counts/entries/2,342 entry fields (gross 0 diff)/stats/exit/verdict; snapshot differs due wider window; cross-check only, not independent sample",
+    "pit_note": "rule frozen v1 selected_on=2021-12-31; all 2013-2016 formations earlier -> retrospective in-sample; no walk_forward/rule_selected_on; selection_verified=false; not OOS/alpha. 2017-2020 10y exits 2027-2030 unavailable."
+  },
+  "caveats": [
+    "4 overlapping cohorts not iid; all PARTIAL; no costs gross-only",
+    "B unprovable high: 2013 3.42%, 2014 3.45%, 2015 10.08% (B delisted 140 all unsettled), 2016 8.31% (173 delisted only 8 settled); median/density only PROVABLE subsample",
+    "2013 A 77.54% vs B 72.99%; 2014 A 39.83% vs B 20.89%; 2015 A median -7.17% (still > B -25.93%), A density 37.23% > B 26.45%; 2016 A 8.23% vs B -17.47%; A wins 4/4 density/median but not alpha",
+    "2014 2 entries and 2015 4 entries have exit_date=None (limit_up_sealed/suspended/missing_bar); exit ranges are based on non-null exits; horizon_incomplete=0",
+    "4 cohort totals A399/B8083/U117/E1912; A+B entries 8,482; PROVABLE 7,945 / UNPROVABLE 537 (A 21, B 516)."
+  ],
+  "review": "review-10y-early PASS (must-fix 0); nits N1 actual 5,481 securities (not 5,483), N2 6 exit_date None, N3 2015 wording must not say A lost (A still beats B; absolute median turned negative), N4 update old 'single cohort' statements",
+  "evidence": {
+    "handoff": ".planning/2026-12-29-phase2/bt10y-early/HANDOFF.md",
+    "run_summary": ".planning/2026-12-29-phase2/bt10y-early/runs/early_10y.summary.json",
+    "review": ".planning/2026-12-29-phase2/reviews/review-10y-early.md"
+  }
+}

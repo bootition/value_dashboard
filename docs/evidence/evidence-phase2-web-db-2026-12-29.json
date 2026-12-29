@@ -1,0 +1,58 @@
+{
+  "schema": "evidence-phase2-web-db-v1",
+  "created_at": "2026-12-29",
+  "topic": "Web read-only industry research: DB-only source mode + fallback/422 contract + browser E2E",
+  "report": "docs/reports/218_FULL_COMPLETION_PHASE2_2026-12-29.md",
+  "code": [
+    "app/web/api/industry_research.py (now 878 lines; +659/-22)",
+    "tests/regression/test_industry_research_api.py (+15)",
+    "tests/regression/test_industry_research_db_api.py (new, 24 cases)"
+  ],
+  "source_contract": {
+    "env": "VD_INDUSTRY_RESEARCH_SOURCE=auto|db|artifact (auto default: DB first; missing DB/tables or read-only connect failure falls back to artifact; DB content/contract corruption -> 422 even in auto, no silent fallback); db only: missing -> 503, corrupt -> 422; artifact: old behavior",
+    "db_path": "VD_INDUSTRY_DB_PATH -> app.state.duck.db_path -> ancestor formal DB; short duckdb.connect(read_only=True) when different; same path uses store.read_query; SELECT only; no cache/writes",
+    "db_rebuild": "manifest -> top-level+year_meta; history 3,325 rows -> cells; same validate_artifact + _dispatch_query; DB-only omits 10 display-only fields (omitted_fields discloses); if local artifact sha256 == manifest artifact_sha256, use it to fill display fields; sha mismatch never reuse; DB-only still 200 when artifact absent",
+    "hardened_errors": "manifest key/value columns missing -> 422 industry_db_invalid (db+auto); non-numeric year_meta key -> 422; provenance_json non-object -> 422; _industry_screen ImportError -> 503 industry_screen_dependency_missing"
+  },
+  "checks": {
+    "pytest": "57 passed (33 artifact + 24 DB, no skip) in 14.60s",
+    "ruff": "App files/tests All checks passed",
+    "rework_guards": "RG1-RG10 pass",
+    "read_only_proof": "formal DB size 31,592,820,736 B, size/mtime unchanged across 7 DB-only requests, no .wal; independent read_only spy + same-path fake store test",
+    "e2e": {
+      "status": "PASS",
+      "checks_total": 54,
+      "checks_failed": 0,
+      "steps_n": 10,
+      "api_responses_n": 6,
+      "console_errors": [
+        {
+          "type": "error",
+          "text": "Failed to load resource: the server responded with a status of 404 (Not Found)"
+        },
+        {
+          "type": "error",
+          "text": "Failed to load resource: the server responded with a status of 404 (Not Found)"
+        }
+      ],
+      "page_errors": [],
+      "request_failures": [],
+      "screenshots_n": 8,
+      "base_url": "http://127.0.0.1:8907/industry-research",
+      "note": "temporary router+SPA instance on 127.0.0.1:8907 DB-only; closed after; no 8765/create_app; 2 console 404 are expected missing data-status endpoint; 8 Playwright + 3 bsk screenshots; real interactions year/metric/Top5/filter/limitations/summary"
+    }
+  },
+  "reviews": "review-web-db-phase2: first FAIL must-fix 1 (bad manifest columns/year_meta key) -> fixed -> PASS (must-fix 0), 57 passed independently, E2E not rerun (normal path unchanged)",
+  "not_done": [
+    "full create_app E2E not run (minimal router+SPA instance instead; data-status 404 expected)",
+    "DB-only display fields omission requires importer v2 for full field equality (disclosed)",
+    "page does not show data_source"
+  ],
+  "evidence": {
+    "handoff": ".planning/2026-12-29-phase2/web-next/HANDOFF.md",
+    "e2e_report": ".planning/2026-12-29-phase2/web-next/e2e/playwright_report.json",
+    "screenshots": ".planning/2026-12-29-phase2/web-next/e2e/",
+    "api_snapshots": ".planning/2026-12-29-phase2/web-next/e2e_api_*.json",
+    "reviews": ".planning/2026-12-29-phase2/reviews/review-web-db-phase2.md"
+  }
+}

@@ -1,0 +1,213 @@
+{
+  "schema": "evidence-official-v5-candidate-v1",
+  "created_at": "2026-12-29",
+  "topic": "Official FY2024 non-financial ledger v5 proposal: 6 flagged False NULL fixed, exhaustive values-above scan; candidate-only import; C2 prototype; C3/C1/C4 feasibility",
+  "report": "docs/reports/218_FULL_COMPLETION_PHASE2_2026-12-29.md",
+  "v5_ledger": {
+    "path": ".planning/2026-12-29-phase2/official-next/ledger_2024_nonfin_v5_proposed.parquet",
+    "sha256": "30e3e56827b6662d7032b1b6c77c148fff26af5331d18d089cc3f23198bf754a",
+    "rows": 29994,
+    "cols": 61,
+    "nonnull": 21642,
+    "null": 8352,
+    "rmr_rows": 2552,
+    "certified_true_rows": 0,
+    "extractor": {
+      "path": "extractor_v5.py",
+      "version": "official-fin-extractor-v5-2026-12-29",
+      "sha256": "db99f0aa16b3e3077f135bf52727e4bdf0df2202ddbb43325f46c0c6ea28f491",
+      "parent": "official-fin/extractor_v4.py sha 93c866aa20fd2dd94b99d879fbc19c55460f7dd8dc234edd4b17dc79a1a47cea",
+      "notes": "v5 prototype: section-header note-ref prefixes (第十节/六、（二), 3-digit plain-integer note refs (243) no longer money-like, narrow single-row values-above structural signal; v4 rules otherwise unchanged; see HANDOFF.md"
+    }
+  },
+  "six_false_null_fixed": [
+    {
+      "stock": "603062",
+      "field": "short_loan",
+      "value": 149740023.73,
+      "flag": "values_above_label_layout",
+      "evidence": "2024 MD&A/BS p30/p120 + notes p195; 2025 annual report 2024 comparative p126; 2024 PDF sha matches v4"
+    },
+    {
+      "stock": "603062",
+      "field": "noncurrent_liab_1year",
+      "value": 795847.86,
+      "flag": "values_above_label_layout",
+      "evidence": "2024 p30/p121 + notes p199; 2025 p127"
+    },
+    {
+      "stock": "603062",
+      "field": "noncurrent_lease_liability",
+      "value": 1234148.02,
+      "flag": "values_above_label_layout",
+      "evidence": "2024 p30/p121 + notes p201; 2025 p127"
+    },
+    {
+      "stock": "605058",
+      "field": "short_loan",
+      "value": 167780476.23,
+      "flag": "values_above_label_layout",
+      "evidence": "2024 original + 2025 p89"
+    },
+    {
+      "stock": "603895",
+      "field": "noncurrent_liab_1year",
+      "value": 82989761.43,
+      "flag": "values_above_label_layout+values_above_single_row",
+      "evidence": "2024 original + 2025 p91"
+    },
+    {
+      "stock": "600081",
+      "field": "noncurrent_liab_1year",
+      "value": 9347075.41,
+      "flag": "note_ref_3digit_filtered",
+      "evidence": "2024 original/note ref + 2025 p88"
+    },
+    {
+      "stock": "603788",
+      "field": "noncurrent_lease_liability",
+      "value": null,
+      "flag": "prior-only NULL (correct)"
+    },
+    {
+      "stock": "600497",
+      "field": "bond_payable",
+      "value": null,
+      "flag": "trial1 false candidate rejected by guard (correct NULL)"
+    }
+  ],
+  "diff_vs_v4": {
+    "NULL_to_nonnull": 6,
+    "nonnull_to_NULL": 0,
+    "nonnull_value_changed": 0,
+    "flag_only": 13,
+    "rmr_false_to_true": 8,
+    "rmr_true_to_false": 0,
+    "evidence_only_rows": 5,
+    "evidence_only_rows_detail": "quote_lines/evidence appended note-ref continuation; values/flags/rmr unchanged; all_changed_rows 24"
+  },
+  "values_above_full_scan": {
+    "bs_rows_scanned": 24995,
+    "reports": 4999,
+    "candidate_A": 1,
+    "candidate_B": 1,
+    "candidate_C": 0,
+    "candidate_D": 1947,
+    "new_nonnull": 6,
+    "flags_7_stocks": [
+      "300408",
+      "603062",
+      "603557",
+      "603788",
+      "603895",
+      "605058",
+      "688502"
+    ],
+    "note": "6 rows are the only new values-above; not claimed 'whole-market False NULL=0'"
+  },
+  "reviews": {
+    "official_v5": "reviewer-official PASS candidate-only (no blocker value must-fix; nits: 5 evidence-only rows not separately disclosed; C2 002538 conflict; C3/C1/C4 not done)",
+    "v4_recheck": "review-official-fin-v4 PASS candidate-only (prior)"
+  },
+  "db_import": {
+    "table": "backtest.official_financial_candidate + official_financial_candidate_manifest (candidate only; official_financial absent)",
+    "status": "IMPORTED",
+    "action": "replace",
+    "ledger_sha256": "30e3e56827b6662d7032b1b6c77c148fff26af5331d18d089cc3f23198bf754a",
+    "rows": 29994,
+    "total_seconds": 289.2,
+    "backup": {
+      "backup_path": "C:\\VD-backup-accept\\valuedashboard.PRE-OFFICIAL-CANDIDATE-20261229-153443.duckdb",
+      "backup_size_bytes": 31592820736,
+      "reused_existing_backup": false,
+      "sha256_before_write": "b24c4ec3df907a310b6c410c225fbe681183ee736ba583925e5bcc12bf7d6f63",
+      "sha256_backup": "b24c4ec3df907a310b6c410c225fbe681183ee736ba583925e5bcc12bf7d6f63",
+      "hash_match": true,
+      "copy_seconds": 197.69,
+      "hash_seconds": 28.22,
+      "elapsed_seconds": 225.91
+    },
+    "backup_location_note": "C:\\VD-backup-accept (D free was 17GB < 29.42GiB; backup dir explicitly placed on C; D 3 old backups retained; C backup sha b24c4ec3…; 29.42GiB)",
+    "main_fingerprint_before": "e83b41fd21e5df2917ba60e3ec0ccb6925286da40c9eb7075326c381d9262ecf",
+    "main_fingerprint_after": "e83b41fd21e5df2917ba60e3ec0ccb6925286da40c9eb7075326c381d9262ecf",
+    "main_comparison": {
+      "equal": true,
+      "object_count_before": 89,
+      "object_count_after": 89,
+      "missing": [],
+      "added": [],
+      "changed": [],
+      "fingerprint_before": "e83b41fd21e5df2917ba60e3ec0ccb6925286da40c9eb7075326c381d9262ecf",
+      "fingerprint_after": "e83b41fd21e5df2917ba60e3ec0ccb6925286da40c9eb7075326c381d9262ecf"
+    },
+    "official_financial_present_before": false,
+    "official_financial_present_after": false,
+    "certification_counts": {
+      "certified_true_rows": 0,
+      "non_false_flag_rows": 0,
+      "certified_rows": 0,
+      "flags_all_false": true
+    },
+    "in_txn_verify": "PASS",
+    "post_verify": "PASS (from import report; total 289.2s including backup; write; post verify)",
+    "verify_only_checks": {
+      "status": "PASS",
+      "checks": "22/22 PASS",
+      "candidate_rows": 29994,
+      "nonnull": 21642,
+      "rmr": 2552,
+      "available_at_nonnull": 0
+    },
+    "after_import_db_state": {
+      "candidate_rows": 29994,
+      "nonnull": 21642,
+      "rmr": 2552,
+      "certified_true": 0,
+      "available_at_nonnull": 0,
+      "backtest_objects": 16,
+      "official_financial_exists": false
+    },
+    "import_backtest_verify": {
+      "status": "PASS",
+      "detail": "11 tables 23,304,194 rows; main 89 unchanged"
+    }
+  },
+  "c2_prototype": {
+    "status": "prototype PASS (reviewer independent 4,999/4,999 equal); not signed/not imported",
+    "time_verified": false,
+    "calendar_days": 8794,
+    "non_trading_day_announcement_stocks": 1204,
+    "boundary_002538": "FRD 2025-04-30 earlier than CNINFO 2025-05-21; prototype conservatively available 2025-05-22 (needs C2 ruling)",
+    "300208": "announcement 21:42:33 CST -> 2025-05-06 00:00",
+    "paths": [
+      ".planning/2026-12-29-phase2/official-next/c2_available_at_prototype.{json,parquet}"
+    ]
+  },
+  "c3_status": {
+    "done": false,
+    "version_verified": false,
+    "sample": "11 stocks: 25 values match v4, 6 v4 NULL match new true values, 35 not_evaluated",
+    "full_scope": "4,920/4,999 have 2025 annual reports (79 missing, 19 duplicate); 4,939 rows 12.27GiB; 2024 revision-like 183 rows/114 stocks; 2025-26 restatement/trace 977 rows/370 stocks; K=4 header order differs; needs header-aware comparator + streaming/batching + independent reviewer"
+  },
+  "c1_c4_status": {
+    "C1_value_verified": false,
+    "protocol_sample_min_cells": 1296,
+    "v4_review_54_below_min": true,
+    "C4_certified": false,
+    "certified_rows": 0,
+    "C4_extension_columns": "all NULL",
+    "official_financial_exists": false,
+    "C4_loader": "not implemented; candidate must not be read",
+    "C1_full_manual_estimate_hours": "60-180"
+  },
+  "evidence": {
+    "handoff": ".planning/2026-12-29-phase2/official-next/HANDOFF.md",
+    "v5_summary": ".planning/2026-12-29-phase2/official-next/v5_summary.json",
+    "diff": ".planning/2026-12-29-phase2/official-next/v5_vs_v4_diff.json",
+    "scan": ".planning/2026-12-29-phase2/official-next/values_above_scan.json",
+    "review": ".planning/2026-12-29-phase2/reviews/review-official-v5.md",
+    "import_report": ".planning/2026-12-29-phase2/official-v5-import/import-v5.json",
+    "verify_report": ".planning/2026-12-29-phase2/official-v5-import/verify-v5.json",
+    "backup": "C:\\VD-backup-accept\\valuedashboard.PRE-OFFICIAL-CANDIDATE-20261229-153443.duckdb sha b24c4ec3df907a310b6c410c225fbe681183ee736ba583925e5bcc12bf7d6f63"
+  }
+}

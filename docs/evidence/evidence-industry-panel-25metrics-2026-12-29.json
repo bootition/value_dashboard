@@ -2919,6 +2919,15 @@
       "n_industries_changed_set": 0
     }
   },
+  "same_snapshot_member_changes": {
+    "2021_2024_industry_members_same": "19/19 industries each year; differences are pure as-of cutoff vs latest values",
+    "2018_2020_industries_with_different_members": {
+      "2018": 18,
+      "2019": 16,
+      "2020": 17
+    },
+    "source": "review-round2 A/L PASS + diff_A_vs_L_same_snapshot + reports/217 §4"
+  },
   "not_covered": [
     "whole_industry_market_share"
   ],
@@ -2950,7 +2959,7 @@
   ],
   "verification": {
     "industry_scoped_tests": "101 passed (test_industry_screen.py + test_industry_asof_panel.py + test_industry_extra_metrics.py)",
-    "backtest_extra_tests": "172 passed (tests/regression/test_backtest_*.py 16 files)",
+    "backtest_extra_tests": "174 passed (Lead final 2026-12-29 16:55; reviewer independent 174 in 50.50s; tests/regression/test_backtest_*.py 16 files; earlier count 172)",
     "ruff": "All checks passed (changed files)",
     "rework_guards": "RG1–RG10 pass",
     "review": ".planning/2026-12-29-full-completion/reviews/review-round2.md (verdict recorded there)"
