@@ -1,0 +1,67 @@
+{
+  "name": "exploratory_quality_compounder_stock_longhold_10y_early_cohorts",
+  "mode": "research_ab",
+  "rule": {
+    "name": "exploratory_quality_compounder_stock",
+    "match": "all",
+    "conditions": [
+      {"field": "stock.roe", "op": ">=", "value": 0.15},
+      {"field": "stock.ocf_to_net_profit", "op": ">=", "value": 0.8},
+      {"field": "stock.debt_ratio", "op": "<=", "value": 0.6},
+      {"field": "stock.net_margin", "op": ">=", "value": 0.1}
+    ],
+    "eligible": {
+      "include_st": false,
+      "include_suspended": false,
+      "min_listing_years": 1
+    }
+  },
+  "formation": {
+    "frequency": "annual",
+    "start": "2013-01-01",
+    "end": "2016-12-31",
+    "holding_days": 2500
+  },
+  "market": {
+    "taxonomy": "csrc_2012",
+    "level": "L1",
+    "lookback_years": 5,
+    "hurdle": 0.08,
+    "hurdle_basis": "after_tax"
+  },
+  "benchmark_id": "000300",
+  "good_outcome": {
+    "kind": "beat_benchmark"
+  },
+  "thresholds": {
+    "min_A": 20,
+    "min_B": 50,
+    "max_u_ratio": 0.05,
+    "max_unprovable_ratio": 0.01
+  },
+  "execution": {
+    "rights_policy": "decline",
+    "entry_defer_days": 5,
+    "require_limit_data": true,
+    "suspension_action_policy": "bridge_to_next_tradable_bar",
+    "exit_policy": "next_tradable_on_suspension",
+    "exit_defer_max_days": 500,
+    "entry_suspension_defer_days": 90,
+    "bridge_suspended_day_events": true,
+    "settle_suspended_through_delisting": true
+  },
+  "research": {
+    "run_ablation": false,
+    "longhold_10y_exploratory": true,
+    "longhold_10y_early_cohorts": true,
+    "earlier_cohorts_of": "exploratory_quality_compounder_stock_longhold_10y",
+    "frozen_rule_evidence": "app/core/backtest/frozen/exploratory_quality_compounder_stock_v1.json",
+    "frozen_rule_selected_on": "2021-12-31",
+    "early_cohorts_precede_rule_selection": true,
+    "oos_claim": false,
+    "alpha_claim": false,
+    "research_approximate": true,
+    "price_window_note": "default_price_window infers date_from=2012-01-01 and date_to=2030-10-09 from formation 2013-01-01..2016-12-31 and holding_days=2500; do not narrow --price-from above 2012-01-01 or --price-to below the exit window (early formations need prices/status from 2012 onward; 2013 formation 10-year exit lands in 2023).",
+    "design_note": "Approximate 10-year holding A/B exploratory study over the EARLIER formation cohorts 2013-2016. Same quality-compounder rule / eligible / thresholds / execution / benchmark / csrc_2012 L1 market settings (hurdle 0.08 after_tax) as exploratory_quality_compounder_stock_longhold_10y (and the longhold_5y rule); no transaction costs (gross returns only). Formation is annual 2013-01-01..2016-12-31 -> May-first-trading-day cohorts 2013-05-02, 2014-05-05, 2015-05-04 and 2016-05-03 (4 cohorts); holding_days=2500 trading days (~250 trading days/year x 10) -> base exits around May/June 2023 (2013 cohort), May/June 2024 (2014 cohort), May/June 2025 (2015 cohort) and August/September 2026 (2016 cohort, consistent with the published single-cohort longhold_10y run), all observable in the current backtest data through 2026-12-17. The 2017-2020 formations remain intentionally excluded because their 10-year exits fall in 2027-2030 and are not yet observable; this definition does not redefine or overwrite exploratory_quality_compounder_stock_longhold_10y (which remains the published single 2016 cohort). default_price_window infers date_from=2012-01-01 and date_to=2030-10-09 for this definition (vs 2015-01-01 for the single-cohort 2016 definition); the earlier start is required so 2012-2013 prices/status are loaded for the 2013 formation and its 10-year holding window. Loading from 2012 brings 5,483 codes vs 5,481 in the 2015-window runs and therefore produces a different snapshot hash; the 2016 cohort here under the larger window is a cross-check against the published longhold_10y 2016 cohort, not a new independent sample. Readiness probes (DB read-only, planning only): status_known/is_st/tradestatus are non-null for all price rows from 2011 onward (status_source baostock_status_pre2015 for 2011-2014; all 5,483 codes status-known in a 2012+ window); usable annual financial rows at each formation cutoff supply the stock-metric fields for target/prior years (FY2011-2015, fallbacks revenue/total_operating_revenue, net_profit/parent_net_profit, total_equity/total_equity_parent); benchmark 000300 data start 2004, actions start 1990, shares start 1990. The rule is stock-only (no industry.* condition), so the certified-PIT industry-label gate is not engaged for rule evaluation and research.allow_uncertified_industry_scope is NOT set; stock metrics still use the engine's cutoff/PIT candidate selection. No walk_forward split, no rule re-selection, no OOS/roll-forward claim, no alpha claim: the rule is reused from the frozen v1 evidence app/core/backtest/frozen/exploratory_quality_compounder_stock_v1.json whose selected_on is 2021-12-31; all formation dates 2013-2016 precede that selection date, so these cohorts are retrospective/in-sample/backward-looking under a rule frozen later, not out-of-sample evidence. Verdict expected PARTIAL/exploratory (no_walk_forward_split; return_unprovable_ratio_above_threshold is likely given the 2016 10y run's A/B unprovable ratios 1.739%/8.307% and unresolved delisting settlements); the 4 cohorts overlap in calendar holding periods (not iid) and B-side statistics at A=0 are descriptive only. 10-year results here are exploratory only and cannot be called alpha, OOS, or official PIT certification."
+  }
+}
