@@ -61,6 +61,12 @@ const router = createRouter({
       meta: { title: '数据状态' },
     },
     {
+      path: '/industry-research',
+      name: 'industry-research',
+      component: () => import('./views/IndustryResearchPage.vue'),
+      meta: { title: '行业研究' },
+    },
+    {
       path: '/:pathMatch(.*)*',
       name: 'not-found',
       component: () => import('./views/NotFoundPage.vue'),

@@ -57,6 +57,7 @@ const statusTag = computed(() => {
 const menuItems = [
   { label: '筛选', route: '/screening', key: 'screening', icon: 'filter' },
   { label: '指数', route: '/index', key: 'index-dashboard', icon: 'index' },
+  { label: '行业研究', route: '/industry-research', key: 'industry-research', icon: 'index' },
   { label: '自选列表', route: '/watchlist', key: 'watchlist', icon: 'watchlist' },
   { label: '个股详情', route: '/stock', key: 'stock-search', icon: 'stock' },
   { label: '黑名单', route: '/blacklist', key: 'blacklist', icon: 'blacklist' },
