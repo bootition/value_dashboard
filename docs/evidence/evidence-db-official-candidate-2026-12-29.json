@@ -1,0 +1,116 @@
+{
+  "schema": "evidence-db-official-candidate-v1",
+  "created_at": "2026-12-29",
+  "topic": "official 2024 non-financial v4 candidate ledger written into formal DuckDB as backtest.official_financial_candidate (candidate only, certified=false; official_financial not created)",
+  "report": "docs/reports/217_FULL_COMPLETION_2026-12-29.md",
+  "script": "scripts/import_official_financial.py",
+  "import": {
+    "status": "IMPORTED",
+    "action": "import",
+    "wrote_db": true,
+    "made_backup": true,
+    "ledger_sha256": "7fe8b9c529a2c7681dcb6d2e7fd4b5e11427daf469c456c9967d109ee13ef624",
+    "ledger_bytes": 4346268,
+    "ledger_rows": 29994,
+    "total_seconds": 354.39,
+    "timings": {
+      "ledger_load_seconds": 0.41,
+      "existing_state_seconds": 0.6,
+      "main_fingerprint_before_seconds": 0.48,
+      "write_transaction_seconds": 49.85,
+      "checkpoint_seconds": 0.001,
+      "transaction_seconds_excl_checkpoint": 49.82,
+      "post_verify_seconds": 1.26,
+      "total_until_post_verify_seconds": 353.9
+    },
+    "backup": {
+      "backup_path": "D:\\Mr.Q\\掌控经济\\value-dashboard\\data\\backup_accept\\valuedashboard.PRE-OFFICIAL-CANDIDATE-20261229-081015.duckdb",
+      "backup_size_bytes": 31592820736,
+      "reused_existing_backup": false,
+      "sha256_before_write": "f58e9c5bbc044af7cde120015af5e361c6404167e250eb2ae52588fa17443afd"
+    },
+    "main_fingerprint_before": "e83b41fd21e5df2917ba60e3ec0ccb6925286da40c9eb7075326c381d9262ecf",
+    "main_fingerprint_after": "e83b41fd21e5df2917ba60e3ec0ccb6925286da40c9eb7075326c381d9262ecf",
+    "legacy_comparison_before_after": {
+      "unchanged": true,
+      "checked": [
+        "actions",
+        "annual_metric_supplement",
+        "benchmark",
+        "benchmark_price",
+        "benchmark_proxy",
+        "dataset_manifest",
+        "financial",
+        "industry",
+        "industry_panel_history",
+        "industry_panel_manifest",
+        "prices",
+        "securities",
+        "shares",
+        "terminals"
+      ],
+      "missing": [],
+      "changed": [],
+      "extra_present_not_recorded": []
+    },
+    "official_financial_present_before": false,
+    "official_financial_present_after": false,
+    "certified_rows": 0,
+    "candidate_only": true,
+    "c4_loader_reads_candidate": false,
+    "in_txn_verify_status": "PASS",
+    "post_verify_status": "PASS"
+  },
+  "verify_after_import": {
+    "status": "PASS",
+    "read_only": true,
+    "total_seconds": 2.15,
+    "checks_summary": {
+      "n": 22,
+      "ok": 22,
+      "failed": []
+    },
+    "cells": {
+      "expected": 29994,
+      "db": 29994,
+      "missing": [],
+      "extra": [],
+      "duplicate_keys": [],
+      "mismatched": [],
+      "missing_count": 0,
+      "extra_count": 0,
+      "duplicate_key_count": 0,
+      "mismatched_count": 0
+    },
+    "official_financial": {
+      "present_now": false,
+      "type": null,
+      "state": {
+        "present_after": false,
+        "present_before": false
+      },
+      "manifest_flag": "false"
+    },
+    "certified_rows": 0,
+    "candidate_only": true,
+    "c4_loader_reads_candidate": false,
+    "c3_version_restatement_done": false
+  },
+  "import_backtest_db_verify_after_candidate": "PASS (see db-official/import-backtest-verify-after-candidate.json: 11 tables 23,304,194 rows; old main 89 unchanged)",
+  "notes": {
+    "new_objects": [
+      "backtest.official_financial_candidate",
+      "backtest.official_financial_candidate_manifest"
+    ],
+    "official_financial_never_created": true,
+    "candidate_only_trust": "certified=false; C2/C3/C4 not done; not PIT; not full-market; C4 loader must not read candidate",
+    "ledger_extra_column": "c3_watch_update_before tolerated & ignored (metadata); candidate table 69 columns",
+    "backup_retention": "保留；不得无登记删除（backup sha f58e9c5b…）"
+  },
+  "sources": [
+    ".planning/2026-12-29-full-completion/db-official/import-formal-v4.json",
+    ".planning/2026-12-29-full-completion/db-official/verify-formal-v4.json",
+    ".planning/2026-12-29-full-completion/db-official/import-backtest-verify-after-candidate.json",
+    ".planning/2026-12-29-full-completion/db-official/NOTES.md"
+  ]
+}

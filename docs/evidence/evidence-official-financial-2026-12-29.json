@@ -1,0 +1,1244 @@
+{
+  "schema": "evidence-official-financial-candidate-v4",
+  "created_at": "2026-12-29",
+  "topic": "Official CNINFO annual-report PDF extraction (FY2024, SSE/SZSE A non-financial) — v4 non-certified candidate ledger; DB candidate import; v3 independent review FAIL → v4 review PASS candidate-only; C2/C3/C4 not done",
+  "report": "docs/reports/217_FULL_COMPLETION_2026-12-29.md",
+  "phase": "2b_v4_candidate_ledger_imported_as_candidate_only",
+  "scope": {
+    "report_year": 2024,
+    "report_date": "2024-12-31",
+    "market": "SSE/SZSE A (60/68/00/30)",
+    "excluded": "financials (CSRC L1 金融业, 121 stocks) excluded; BSE/B excluded",
+    "universe_source": "selection_all.json canonical originals; 4,999 non-fin stocks / 5,028 annual rows (29 extra rows classified in selection_audit.json)"
+  },
+  "inventory_2024": {
+    "sse_szse_a_annual_reports": {
+      "docs": 5149,
+      "stocks": 5120,
+      "gib": 17.32
+    },
+    "target_pool_5481_minus_annual_docs": {
+      "missing_annual_docs_stocks": 361,
+      "note": "146 current-listed + 215 delisted; not individually reconciled; must not claim 5,149/5,423 as 5,481 coverage"
+    },
+    "nonfin_batch": {
+      "stocks": 4999,
+      "annual_rows": 5028,
+      "excluded": "financials 121 stocks; BSE/B excluded"
+    }
+  },
+  "v3_ledger": {
+    "path": ".planning/2026-12-29-full-completion/official-fin/ledger_2024_nonfin.parquet",
+    "rows": 29994,
+    "stocks": 4999,
+    "nonnull_total": 21767,
+    "null_total": 8227,
+    "auto_author_side": {
+      "nonnull_checked": 21767,
+      "nonnull_ok": 21767,
+      "nonnull_failed": 0,
+      "null_checked": 8103,
+      "null_ok": 8103,
+      "null_failed": 0,
+      "not_applicable_skipped_not_attempted": 10,
+      "pass_rate_nonnull": 1.0,
+      "pass_rate_null": 1.0,
+      "failed_reports": [],
+      "check_scope": "author-side only: quote rebuild from raw txt, value_raw token in quote, unit recompute, column/method/K consistency, page-vs-form-feed; null reason checks. NOT independent review.",
+      "not_attempted_rows_total": 124,
+      "not_attempted_rows_from_fully_failed_reports": 114,
+      "not_attempted_rows_from_partial_reports": 10,
+      "note": "null_checked covers auditable null cells; not_attempted rows belong to failed reports (fully failed reports have no checks; partial reports have their nonnull cells checked)."
+    },
+    "independent_review_verdict": "FAIL",
+    "independent_review_issue": "28 sampled rows 24 correct 4 wrong (300930 lease liability←deferred income; 603808 bond payable←perpetual bond; 002616/300194 extra-token←notes/fragments); wider scan ~195 wrong nonnull/178 stocks (20 extra +170 lease +4 bond +1 short_loan), 160 rows unflagged; 688502 2 false NULL; page 0-based but docs said 1-based; failure 'no text layer' inaccurate; overclaim 'extraction success/100%'; 7 pre-update stocks into C3 watch."
+  },
+  "v4_ledger": {
+    "path": ".planning\\2026-12-29-full-completion\\official-fin\\ledger_2024_nonfin_v4.parquet",
+    "sha256": "7fe8b9c529a2c7681dcb6d2e7fd4b5e11427daf469c456c9967d109ee13ef624",
+    "bytes": 4346268,
+    "rows": 29994,
+    "stocks": 4999,
+    "reports_total": 4999,
+    "extracted_ok_reports": 4978,
+    "extraction_failed_reports": 21,
+    "nonnull_total": 21636,
+    "null_total": 8358,
+    "field_fill_rate_all_cells": 0.7213,
+    "per_field": {
+      "short_loan": {
+        "label": "短期借款",
+        "nonnull": 3933,
+        "null_total": 1066,
+        "missing_reasons": {
+          "current_consolidated_blank": 213,
+          "label_absent_on_face": 19,
+          "label_present_no_values_on_row": 813,
+          "not_attempted": 21
+        }
+      },
+      "long_loan": {
+        "label": "长期借款",
+        "nonnull": 2991,
+        "null_total": 2008,
+        "missing_reasons": {
+          "label_present_no_values_on_row": 1733,
+          "label_absent_on_face": 22,
+          "current_consolidated_blank": 232,
+          "not_attempted": 21
+        }
+      },
+      "bond_payable": {
+        "label": "应付债券",
+        "nonnull": 832,
+        "null_total": 4167,
+        "missing_reasons": {
+          "label_present_no_values_on_row": 3935,
+          "label_absent_on_face": 84,
+          "current_consolidated_blank": 127,
+          "not_attempted": 21
+        }
+      },
+      "noncurrent_liab_1year": {
+        "label": "一年内到期的非流动负债",
+        "nonnull": 4627,
+        "null_total": 372,
+        "missing_reasons": {
+          "not_attempted": 21,
+          "label_absent_on_face": 75,
+          "label_present_no_values_on_row": 207,
+          "current_consolidated_blank": 68,
+          "extra_tokens_ambiguous": 1
+        }
+      },
+      "noncurrent_lease_liability": {
+        "label": "租赁负债",
+        "nonnull": 4290,
+        "null_total": 709,
+        "missing_reasons": {
+          "label_present_no_values_on_row": 474,
+          "not_attempted": 21,
+          "current_consolidated_blank": 209,
+          "label_absent_on_face": 5
+        }
+      },
+      "capex_gross": {
+        "label": "购建固定资产、无形资产和其他长期资产支付的现金",
+        "nonnull": 4963,
+        "null_total": 36,
+        "missing_reasons": {
+          "not_attempted": 19,
+          "current_consolidated_blank": 11,
+          "label_present_no_values_on_row": 6
+        }
+      }
+    },
+    "reports_requiring_manual_review": 1717,
+    "quality_flags": {
+      "non_full_K_selection:page_modal_sparse_row": 1821,
+      "negative_presentation_normalized": 22,
+      "two_sided_bs_layout": 84,
+      "bs_title_missing_content_anchor": 6,
+      "unit_inherited_from_bs": 5,
+      "extract_failed": 126,
+      "extract_error:bs_statement_not_found": 126,
+      "extract_error:cf_statement_not_found": 114,
+      "bs_unqualified_single_statement_title": 234,
+      "quarantine:lookahead_other_account_blocked": 189,
+      "label_variant:购建/购置固定资产（非完整标准长句）": 26,
+      "note_like_prefix_filtered": 15,
+      "fullwidth_comma_normalized": 5,
+      "values_above_label_layout": 24,
+      "split_label_row": 23,
+      "wrapped_evidence_line": 15,
+      "quarantined:extra_tokens_ambiguous": 1
+    },
+    "failure_classification_counts": {
+      "pdf_has_narrative_text_but_face_bs_cf_rows_absent_from_pdftotext": 15,
+      "partial_bs_statement_unrecognized_cf_capex_available": 2,
+      "bs_and_cf_statement_identity_or_layout_unrecognized": 2,
+      "short_or_incomplete_pdf_face_bs_absent": 2
+    },
+    "c3_watch": {
+      "updated_before_titles": [
+        "000042",
+        "000753",
+        "002403",
+        "002738",
+        "300237",
+        "300551",
+        "300937"
+      ],
+      "known_revision_watch_examples": [
+        "600033",
+        "600775",
+        "600189",
+        "603867",
+        "000753",
+        "600884",
+        "600688"
+      ],
+      "scope_note": "C3 must check 2025 comparative columns + all 2024 annual period_excluded versions (206 rows/132 stocks in staging) and 2025-2026 correction announcements; these 7 \"更新前\" originals are valid originals but need later-version review."
+    },
+    "certification_status": {
+      "C1_value_evidence": "author-side auto consistency + targeted author checks only; independent review of v3 was FAIL; v4 is pending independent re-review; value_verified=false, certified=false",
+      "C2_timing": "announcement id/date/time sourced from CNINFO announcement staging; available_at/trading-calendar not computed in this phase",
+      "C3_version_restatement": "NOT performed in Phase 2a (no 2025 comparative/correction reconciliation)",
+      "C4_certified": false,
+      "certified_rows": 0,
+      "claim": "NOT certified; do not treat auto-check pass as independent certification; P panel must not read these rows until C3 + independent review + DB import."
+    },
+    "extractor": {
+      "path": "extractor_v4.py",
+      "version": "official-fin-extractor-v4-2026-12-29",
+      "sha256": "93c866aa20fd2dd94b99d879fbc19c55460f7dd8dc234edd4b17dc79a1a47cea",
+      "parent": ".planning/.../ws-pit-debt-capex-extractor/extract_cninfo_debt_capex.py sha 1ab4dc43…",
+      "notes": "v4 semantic guards: note-decimal/fullwidth-comma tokens, extra-token quarantine, strict BS continuation, values-above/split-label support for 688502/300408, 1-based page, signed reported_value; v3 layout fixes retained; 19/19 regression tests pass; see PHASE2B_FIX_REPORT.md."
+    },
+    "auto_consistency_author_side": {
+      "nonnull_checked": 21636,
+      "nonnull_ok": 21636,
+      "null_checked": 8234,
+      "null_ok": 8234,
+      "check_scope": "author-side only: quote rebuild from raw txt, value_raw token in quote, unit recompute, column/method/K consistency, page-vs-form-feed; null reason checks. NOT independent review."
+    },
+    "v3_wrong_195_remediation": {
+      "v3_wrong_n": 195,
+      "v3_wrong_stocks": 178,
+      "v4_fixed_to_nonnull": 22,
+      "v4_nulled": 173,
+      "v4_null_rows_without_quarantine_flag": [],
+      "note": "from audit_v4.log reviewer_195; all 195 handled (22 corrected nonnull / 173 NULL + quarantine flag + requires_manual_review)"
+    },
+    "semantic_scan": {
+      "nonnull_total": 21636,
+      "extra_tokens_nonnull": 0,
+      "lease_with_递延收益_in_quote": 0,
+      "bond_with_永续债_优先股_in_quote": 0,
+      "short_with_交易性金融负债_in_quote": 0,
+      "other_label_hits_count": 0,
+      "quarantine_rows": 190,
+      "values_above_scope": {
+        "flag_in_ledger_stocks": [
+          "300408",
+          "603557",
+          "603788",
+          "688502"
+        ],
+        "flag_in_ledger_stocks_count": 4,
+        "flag_in_ledger_rows": 24,
+        "flag_in_ledger_nonnull": 16,
+        "flag_in_ledger_null": 8,
+        "semantic_values_above_stocks_unflagged_by_detector": [
+          "603062",
+          "605058",
+          "603895"
+        ],
+        "semantic_values_above_total_at_least": 7,
+        "semantic_values_above_list": [
+          "300408",
+          "603062",
+          "603557",
+          "603788",
+          "603895",
+          "605058",
+          "688502"
+        ],
+        "note": "Ledger/flag actual values-above_label_layout = 4 stocks (300408,603557,603788,688502; 24 rows). Semantically, 603062/605058/603895 also have values-above layout but v4 detection missed them; their rows are blocked by quarantine/wrapped flags. Total values-above layout at least 7 stocks; report must not say total=4."
+      },
+      "flagged_false_null_v4": {
+        "count_rows": 6,
+        "count_stocks": 4,
+        "note": "flagged False NULL: v4 value is NULL, carries quarantine/wrapped or extra_tokens_ambiguous flag and rmr=true; raw/MD&A has recoverable values. Not wrong nonnull; incomplete cells. Must fix before C1/C4/complete-ledger claim.",
+        "rows": [
+          {
+            "stock_code": "603062",
+            "field_name": "short_loan",
+            "v4_value": null,
+            "true_value_unrecovered": 149740023.73,
+            "v4_missing_reason": "label_present_no_values_on_row",
+            "v4_quality_flags": [
+              "wrapped_evidence_line",
+              "quarantine:lookahead_other_account_blocked"
+            ],
+            "v4_requires_manual_review": true,
+            "v4_page": 120,
+            "v4_row_line": 5839,
+            "source_evidence": "MD&A p30 L1491 / BS p120"
+          },
+          {
+            "stock_code": "603062",
+            "field_name": "noncurrent_liab_1year",
+            "v4_value": null,
+            "true_value_unrecovered": 795847.86,
+            "v4_missing_reason": "label_present_no_values_on_row",
+            "v4_quality_flags": [
+              "wrapped_evidence_line",
+              "quarantine:lookahead_other_account_blocked"
+            ],
+            "v4_requires_manual_review": true,
+            "v4_page": 121,
+            "v4_row_line": 5880,
+            "source_evidence": "MD&A p30 L1516 / BS p121"
+          },
+          {
+            "stock_code": "603062",
+            "field_name": "noncurrent_lease_liability",
+            "v4_value": null,
+            "true_value_unrecovered": 1234148.02,
+            "v4_missing_reason": "label_present_no_values_on_row",
+            "v4_quality_flags": [
+              "wrapped_evidence_line",
+              "quarantine:lookahead_other_account_blocked"
+            ],
+            "v4_requires_manual_review": true,
+            "v4_page": 121,
+            "v4_row_line": 5891,
+            "source_evidence": "MD&A p30 L1526 / BS p121"
+          },
+          {
+            "stock_code": "605058",
+            "field_name": "short_loan",
+            "v4_value": null,
+            "true_value_unrecovered": 167780476.23,
+            "v4_missing_reason": "label_present_no_values_on_row",
+            "v4_quality_flags": [
+              "wrapped_evidence_line",
+              "quarantine:lookahead_other_account_blocked"
+            ],
+            "v4_requires_manual_review": true,
+            "v4_page": 105,
+            "v4_row_line": 4580,
+            "source_evidence": "BS p105 L4475 / note L9583"
+          },
+          {
+            "stock_code": "603895",
+            "field_name": "noncurrent_liab_1year",
+            "v4_value": null,
+            "true_value_unrecovered": 82989761.43,
+            "v4_missing_reason": "label_present_no_values_on_row",
+            "v4_quality_flags": [
+              "quarantine:lookahead_other_account_blocked"
+            ],
+            "v4_requires_manual_review": true,
+            "v4_page": 103,
+            "v4_row_line": 4678,
+            "source_evidence": "MD&A p25 L1165 / BS p103"
+          },
+          {
+            "stock_code": "600081",
+            "field_name": "noncurrent_liab_1year",
+            "v4_value": null,
+            "true_value_unrecovered": 9347075.41,
+            "v4_missing_reason": "extra_tokens_ambiguous",
+            "v4_quality_flags": [
+              "quarantined:extra_tokens_ambiguous"
+            ],
+            "v4_requires_manual_review": true,
+            "v4_page": 102,
+            "v4_row_line": 4631,
+            "source_evidence": "MD&A p20 L752 / BS p102"
+          }
+        ]
+      },
+      "five_old_nonnull_to_null_v4": {
+        "count": 5,
+        "note": "4 correct NULL + 1 flagged conservative False NULL (600081); all non-195 extras from v4 stricter guards.",
+        "rows": [
+          {
+            "stock_code": "600081",
+            "field": "noncurrent_liab_1year",
+            "old_value": 9347075.41,
+            "new_missing_reason": "extra_tokens_ambiguous",
+            "new_flags": [
+              "quarantined:extra_tokens_ambiguous"
+            ],
+            "old_method": "row_order_full_K",
+            "reviewer_v4_verdict": "conservative flagged False NULL (true 9,347,075.41; extra_tokens_ambiguous + rmr)"
+          },
+          {
+            "stock_code": "603062",
+            "field": "bond_payable",
+            "old_value": 1234148.02,
+            "new_missing_reason": "label_present_no_values_on_row",
+            "new_flags": [
+              "quarantine:lookahead_other_account_blocked"
+            ],
+            "old_method": "row_order_full_K",
+            "reviewer_v4_verdict": "correct NULL (value was 租赁负债 1,234,148.02 above label; bond line blank)"
+          },
+          {
+            "stock_code": "603557",
+            "field": "long_loan",
+            "old_value": 128671184.79,
+            "new_missing_reason": "label_present_no_values_on_row",
+            "new_flags": [
+              "quarantine:lookahead_other_account_blocked",
+              "values_above_label_layout"
+            ],
+            "old_method": "row_order_full_K",
+            "reviewer_v4_verdict": "correct NULL (value was 应付债券 128,671,184.79 in values-above)"
+          },
+          {
+            "stock_code": "603788",
+            "field": "noncurrent_liab_1year",
+            "old_value": 35908345.01,
+            "new_missing_reason": "label_present_no_values_on_row",
+            "new_flags": [
+              "quarantine:lookahead_other_account_blocked",
+              "values_above_label_layout"
+            ],
+            "old_method": "row_order_full_K",
+            "reviewer_v4_verdict": "correct NULL (value was 其他流动负债 35,908,345.01; v4 short correct)"
+          },
+          {
+            "stock_code": "603895",
+            "field": "noncurrent_liab_1year",
+            "old_value": 15565080.9,
+            "new_missing_reason": "label_present_no_values_on_row",
+            "new_flags": [
+              "quarantine:lookahead_other_account_blocked"
+            ],
+            "old_method": "row_order_full_K",
+            "reviewer_v4_verdict": "correct NULL (value was 其他流动负债 15,565,080.90; true due 82,989,761.43 is flagged False NULL)"
+          }
+        ]
+      },
+      "two_unflagged_new_nonnull_v4": {
+        "count": 2,
+        "rows": [
+          {
+            "stock_code": "000898",
+            "field": "noncurrent_lease_liability",
+            "new_value": 125000000.0,
+            "new_method": "row_order_full_K",
+            "new_flags": [],
+            "old_reason": "label_present_no_values_on_row"
+          },
+          {
+            "stock_code": "600688",
+            "field": "noncurrent_lease_liability",
+            "new_value": 192000.0,
+            "new_method": "row_order_full_K",
+            "new_flags": [],
+            "old_reason": "label_present_no_values_on_row"
+          }
+        ],
+        "reviewer_v4_verification": {
+          "000898": "lease 125,000,000 (百万元; raw p118 租赁负债 六、33 125 2) independently correct",
+          "600688": "lease 192,000 (千元; raw p93 K4 租赁负债 五、30 192 942 54 539; first col consolidated current) independently correct"
+        },
+        "note": "2 newly unflagged nonnull rows in 47 old NULL->new nonnull; both independently verified by reviewer v4 §5; other 45 flagged/rmr."
+      }
+    },
+    "page_index": "1-based (reviewer v4 verified 54 sample rows)",
+    "failure_reclassification": {
+      "counts": {
+        "pdf_has_narrative_text_but_face_bs_cf_rows_absent_from_pdftotext": 15,
+        "partial_bs_statement_unrecognized_cf_capex_available": 2,
+        "bs_and_cf_statement_identity_or_layout_unrecognized": 2,
+        "short_or_incomplete_pdf_face_bs_absent": 2
+      },
+      "note": "15 pdf_has_narrative_text_but_face_rows_absent; 2 identity/layout unrecognized (600685/600749); 2 short/incomplete (600938/601225); 2 partial (000862/605198). v3 failures file lacked classification; v4 errata rewrote failures_2024_nonfin_v4.json with classification (sha f31ae6d7…)"
+    }
+  },
+  "independent_review_v4": {
+    "path": ".planning/2026-12-29-full-completion/reviews/review-official-fin-v4.md",
+    "verdict": "PASS — non-certified candidate only",
+    "facts_verified": "29,994=4,999×6; dup 0; nonnull 21,636/null 8,358; certified/value/time/version all false; old 195 = 22 corrected+173 NULL (all quarantine/rmr; unflagged 0); 24 changed values independently 24/24 correct; 47 old NULL→nonnull = 45 flagged + 2 unflagged (000898 lease, 600688 lease, both verified correct); page 1-based 54/54; semantic scans all 0; 190 quarantine rows all NULL+rmr; 5 old nonnull→null = 4 correct + 600081 conservative flagged False NULL; 300408 author correct (reviewer prior attribution corrected: note 30 lease liability total 22,245,938.29; note 31 provision 1,263,088.05); failure reclassification valid by independent PDF count.",
+    "residual_risks": "6 flagged False NULL rows (603062 short/due/lease, 605058 short, 603895 due, 600081 due) — recoverable value exists, v4 NULL with quarantine/wrapped or extra_tokens_ambiguous + rmr=true; not blocking candidate but fix/disclose before C1/C4; possible unflagged values-above single-line misses not exhaustively scanned; values_above semantic ≥7 stocks (ledger flag actual 4 stocks/24 rows); 2015–2023 not extracted.",
+    "errata": "PHASE2B_FIX_REPORT.md corrected; PHASE2B_ERRATA.json + summary doc keys; failures_v4.json rewritten with classification; ledger/summary core counts unchanged (ledger sha still 7fe8b9c5…)."
+  },
+  "true_restatement_600518_evidence": {
+    "date": "2026-12-29",
+    "purpose": "600518 true-restatement evidence chain (qualitative, not a certification)",
+    "live_query_2020_06_15_20": {
+      "http_status": 200,
+      "elapsed_s": 0.3,
+      "rows": [
+        {
+          "announcement_id": "1207944868",
+          "title": "关于董事会会议的更正公告",
+          "announcement_time_ms": 1592582400000,
+          "adjunct_url": "finalpage/2020-06-20/1207944868.PDF",
+          "adjunct_size": 68
+        },
+        {
+          "announcement_id": "1207944147",
+          "title": "关于选举监事会主席的公告",
+          "announcement_time_ms": 1592582400000,
+          "adjunct_url": "finalpage/2020-06-20/1207944147.PDF",
+          "adjunct_size": 64
+        },
+        {
+          "announcement_id": "1207944146",
+          "title": "关于变更法定代表人的公告",
+          "announcement_time_ms": 1592582400000,
+          "adjunct_url": "finalpage/2020-06-20/1207944146.PDF",
+          "adjunct_size": 67
+        },
+        {
+          "announcement_id": "1207944145",
+          "title": "章程",
+          "announcement_time_ms": 1592582400000,
+          "adjunct_url": "finalpage/2020-06-20/1207944145.PDF",
+          "adjunct_size": 446
+        },
+        {
+          "announcement_id": "1207944144",
+          "title": "关于修订公司章程的公告",
+          "announcement_time_ms": 1592582400000,
+          "adjunct_url": "finalpage/2020-06-20/1207944144.PDF",
+          "adjunct_size": 77
+        },
+        {
+          "announcement_id": "1207944143",
+          "title": "关于选举董事长及补选董事会专门委员会的公告",
+          "announcement_time_ms": 1592582400000,
+          "adjunct_url": "finalpage/2020-06-20/1207944143.PDF",
+          "adjunct_size": 72
+        },
+        {
+          "announcement_id": "1207944142",
+          "title": "第八届董事会2020年度第七次临时会议决议公告",
+          "announcement_time_ms": 1592582400000,
+          "adjunct_url": "finalpage/2020-06-20/1207944142.PDF",
+          "adjunct_size": 75
+        },
+        {
+          "announcement_id": "1207944141",
+          "title": "2020年第二次临时股东大会法律意见",
+          "announcement_time_ms": 1592582400000,
+          "adjunct_url": "finalpage/2020-06-20/1207944141.PDF",
+          "adjunct_size": 438
+        },
+        {
+          "announcement_id": "1207944140",
+          "title": "2020年第二次临时股东大会决议公告",
+          "announcement_time_ms": 1592582400000,
+          "adjunct_url": "finalpage/2020-06-20/1207944140.PDF",
+          "adjunct_size": 386
+        },
+        {
+          "announcement_id": "1207936095",
+          "title": "关于计提资产减值准备的公告",
+          "announcement_time_ms": 1592409600000,
+          "adjunct_url": "finalpage/2020-06-18/1207936095.PDF",
+          "adjunct_size": 105
+        },
+        {
+          "announcement_id": "1207936094",
+          "title": "关于会计政策变更的公告",
+          "announcement_time_ms": 1592409600000,
+          "adjunct_url": "finalpage/2020-06-18/1207936094.PDF",
+          "adjunct_size": 434
+        },
+        {
+          "announcement_id": "1207936093",
+          "title": "立信会计师事务所（特殊普通合伙）关于康美药业2019年度前期会计差错更正专项说明的鉴证报告",
+          "announcement_time_ms": 1592409600000,
+          "adjunct_url": "finalpage/2020-06-18/1207936093.PDF",
+          "adjunct_size": 4433
+        },
+        {
+          "announcement_id": "1207936092",
+          "title": "关于前期会计差错更正的公告",
+          "announcement_time_ms": 1592409600000,
+          "adjunct_url": "finalpage/2020-06-18/1207936092.PDF",
+          "adjunct_size": 469
+        },
+        {
+          "announcement_id": "1207936091",
+          "title": "独立董事关于公司第八届董事会第四次会议相关议案的事前认可意见",
+          "announcement_time_ms": 1592409600000,
+          "adjunct_url": "finalpage/2020-06-18/1207936091.PDF",
+          "adjunct_size": 71
+        },
+        {
+          "announcement_id": "1207936090",
+          "title": "关于2019年度日常关联交易执行情况及2020年度日常关联交易预计的公告",
+          "announcement_time_ms": 1592409600000,
+          "adjunct_url": "finalpage/2020-06-18/1207936090.PDF",
+          "adjunct_size": 279
+        },
+        {
+          "announcement_id": "1207936089",
+          "title": "2019年度企业社会责任报告",
+          "announcement_time_ms": 1592409600000,
+          "adjunct_url": "finalpage/2020-06-18/1207936089.PDF",
+          "adjunct_size": 12241
+        },
+        {
+          "announcement_id": "1207936088",
+          "title": "关于续聘会计师事务所的公告",
+          "announcement_time_ms": 1592409600000,
+          "adjunct_url": "finalpage/2020-06-18/1207936088.PDF",
+          "adjunct_size": 177
+        },
+        {
+          "announcement_id": "1207936087",
+          "title": "内部控制审计报告",
+          "announcement_time_ms": 1592409600000,
+          "adjunct_url": "finalpage/2020-06-18/1207936087.PDF",
+          "adjunct_size": 2807
+        },
+        {
+          "announcement_id": "1207936086",
+          "title": "董事会关于会计师事务所出具否定意见的内部控制审计报告的专项说明",
+          "announcement_time_ms": 1592409600000,
+          "adjunct_url": "finalpage/2020-06-18/1207936086.PDF",
+          "adjunct_size": 183
+        },
+        {
+          "announcement_id": "1207936085",
+          "title": "监事会关于对《董事会关于会计师事务所出具否定意见内部控制审计报告的专项说明》的意见",
+          "announcement_time_ms": 1592409600000,
+          "adjunct_url": "finalpage/2020-06-18/1207936085.PDF",
+          "adjunct_size": 143
+        },
+        {
+          "announcement_id": "1207936084",
+          "title": "董事会审计委员会2019年度履职情况报告",
+          "announcement_time_ms": 1592409600000,
+          "adjunct_url": "finalpage/2020-06-18/1207936084.PDF",
+          "adjunct_size": 246
+        },
+        {
+          "announcement_id": "1207936083",
+          "title": "监事会关于对《董事会关于会计师事务所出具非标审计意见的专项说明》的意见",
+          "announcement_time_ms": 1592409600000,
+          "adjunct_url": "finalpage/2020-06-18/1207936083.PDF",
+          "adjunct_size": 141
+        },
+        {
+          "announcement_id": "1207936082",
+          "title": " 立信会计师事务所（特殊普通合伙）关于康美药业2019年度前期会计差错更正专项说明的鉴证报告",
+          "announcement_time_ms": 1592409600000,
+          "adjunct_url": "finalpage/2020-06-18/1207936082.PDF",
+          "adjunct_size": 4433
+        },
+        {
+          "announcement_id": "1207936081",
+          "title": "立信会计师事务所（特殊普通合伙）关于对康美药业2019年度财务报表发表非标准审计意见",
+          "announcement_time_ms": 1592409600000,
+          "adjunct_url": "finalpage/2020-06-18/1207936081.PDF",
+          "adjunct_size": 3647
+        },
+        {
+          "announcement_id": "1207936080",
+          "title": "独立董事关于公司第八届董事会第四次会议相关议案的独立意见",
+          "announcement_time_ms": 1592409600000,
+          "adjunct_url": "finalpage/2020-06-18/1207936080.PDF",
+          "adjunct_size": 104
+        },
+        {
+          "announcement_id": "1207936079",
+          "title": "董事会关于会计师事务所出具非标审计意见的专项说明",
+          "announcement_time_ms": 1592409600000,
+          "adjunct_url": "finalpage/2020-06-18/1207936079.PDF",
+          "adjunct_size": 203
+        },
+        {
+          "announcement_id": "1207936078",
+          "title": "第八届监事会第四次会议决议公告",
+          "announcement_time_ms": 1592409600000,
+          "adjunct_url": "finalpage/2020-06-18/1207936078.PDF",
+          "adjunct_size": 100
+        },
+        {
+          "announcement_id": "1207936077",
+          "title": "2019年度内部控制评价报告",
+          "announcement_time_ms": 1592409600000,
+          "adjunct_url": "finalpage/2020-06-18/1207936077.PDF",
+          "adjunct_size": 744
+        },
+        {
+          "announcement_id": "1207936076",
+          "title": "2019年度独立董事述职报告",
+          "announcement_time_ms": 1592409600000,
+          "adjunct_url": "finalpage/2020-06-18/1207936076.PDF",
+          "adjunct_size": 130
+        },
+        {
+          "announcement_id": "1207936075",
+          "title": "立信会计师事务所（特殊普通合伙）关于对康美药业控股股东及其他关联方占用资金情况的专项审计说明",
+          "announcement_time_ms": 1592409600000,
+          "adjunct_url": "finalpage/2020-06-18/1207936075.PDF",
+          "adjunct_size": 4547
+        }
+      ],
+      "total": 38
+    },
+    "download_2019_annual": {
+      "announcement_id": "1207936073",
+      "adjunct_url": "finalpage/2020-06-18/1207936073.PDF",
+      "url": "https://static.cninfo.com.cn/finalpage/2020-06-18/1207936073.PDF",
+      "http_status": 200,
+      "elapsed_s": 0.51,
+      "bytes": 6281835,
+      "saved": true,
+      "sha256": "4a9a350bb6c0f4709fe41d378f2b7ecb90eea6a62ed782eefa2a3697d0286f7b"
+    },
+    "convert_2019_annual": {
+      "returncode": 0,
+      "elapsed_s": 2.8,
+      "txt_bytes": 846374,
+      "pages": 338,
+      "txt_sha256": "8c9bb910d08571a0ce3c61b8e288ff3ae56dc0ab35bef58b08c7528715f6dced"
+    },
+    "2019_annual_value_lookup": [
+      {
+        "value": "686,920,707.07",
+        "hits": [
+          {
+            "page": 123,
+            "page_line": 38,
+            "line": "三、营业利润（亏损以“－”号填列）                        -3,869,060,370.94     686,920,707.07"
+          }
+        ],
+        "total_hits": 1
+      },
+      {
+        "value": "374,492,320.97",
+        "hits": [
+          {
+            "page": 6,
+            "page_line": 49,
+            "line": "归属于上市公司        -4,660,675,038.43      374,492,320.97        1,135,188,498.44    -1,344.53      1,416,723,879.75          2,149,836,281.41"
+          },
+          {
+            "page": 123,
+            "page_line": 58,
+            "line": "1.归属于母公司股东的净利润（净亏损以“-”号填列）             -4,660,675,038.43     374,492,320.97"
+          },
+          {
+            "page": 132,
+            "page_line": 48,
+            "line": "（一）综合收益总额                                                                                              1,571,159.71                                 374,492,320.97          376,063,480.68   -4,451,157.55       371,612,323.13"
+          },
+          {
+            "page": 250,
+            "page_line": 30,
+            "line": "加：本期归属于母公司所有者的净利润                     -4,660,675,038.43      374,492,320.97"
+          }
+        ],
+        "total_hits": 4
+      },
+      {
+        "value": "305,616,727.44",
+        "hits": [
+          {
+            "page": 7,
+            "page_line": 19,
+            "line": "2,882,044,986.08     305,616,727.44           -3,191,529,576.31        843.03      -4,840,052,606.46       -4,840,052,606.46"
+          },
+          {
+            "page": 22,
+            "page_line": 32,
+            "line": "经营活动产生的现金流量净额      2,882,044,986.08     305,616,727.44        843.03"
+          },
+          {
+            "page": 27,
+            "page_line": 15,
+            "line": "2,882,044,986.08         305,616,727.44       843.03   购买商品支付的货款较上年同"
+          },
+          {
+            "page": 127,
+            "page_line": 30,
+            "line": "经营活动产生的现金流量净额                        2,882,044,986.08      305,616,727.44"
+          },
+          {
+            "page": 270,
+            "page_line": 11,
+            "line": "经营活动产生的现金流量净额                   2,882,044,986.08      305,616,727.44"
+          }
+        ],
+        "total_hits": 5
+      },
+      {
+        "value": "1,358,770,601.52",
+        "hits": [],
+        "total_hits": 0
+      }
+    ],
+    "2019_annual_context": [
+      {
+        "page": 6,
+        "line_no": 49,
+        "line": "归属于上市公司        -4,660,675,038.43      374,492,320.97        1,135,188,498.44    -1,344.53      1,416,723,879.75          2,149,836,281.41",
+        "header_above": [
+          "(一)      主要会计数据",
+          "单位：元 币种：人民币",
+          "2018年                        本期比上年                         2017年",
+          "主要会计数据            2019年",
+          "调整后                     调整前              同期增减(%)           调整后                       调整前",
+          "营业收入           11,445,545,810.05   17,065,079,139.45       19,356,233,375.88       -32.93     16,173,969,211.76      17,578,618,640.66"
+        ]
+      },
+      {
+        "page": 7,
+        "line_no": 19,
+        "line": "2,882,044,986.08     305,616,727.44           -3,191,529,576.31        843.03      -4,840,052,606.46       -4,840,052,606.46",
+        "header_above": [
+          "归属于上市公司",
+          "股东的扣除非经",
+          "-4,864,889,333.99        336,695,493.06         1,020,992,905.66     -1,544.89       1,343,641,222.62        2,076,753,624.28",
+          "常性损益的净利",
+          "润",
+          "经营活动产生的"
+        ]
+      },
+      {
+        "page": 22,
+        "line_no": 32,
+        "line": "经营活动产生的现金流量净额      2,882,044,986.08     305,616,727.44        843.03",
+        "header_above": [
+          "(一)   主营业务分析",
+          "1. 利润表及现金流量表相关科目变动分析表",
+          "单位:元 币种:人民币",
+          "科目            本期数               上年同期数             变动比例（%）",
+          "营业收入              11,445,545,810.05   17,065,079,139.45       -32.93",
+          "营业成本               9,935,094,405.05   11,619,347,151.87       -14.50",
+          "销售费用               1,119,454,690.25    1,188,221,628.35        -5.79",
+          "管理费用               1,176,535,320.16    1,220,409,693.14        -3.60",
+          "研发费用                110,056,696.79      142,259,557.48        -22.64",
+          "财务费用               2,262,354,380.51    1,887,438,914.98        19.86"
+        ]
+      },
+      {
+        "page": 27,
+        "line_no": 15,
+        "line": "2,882,044,986.08         305,616,727.44       843.03   购买商品支付的货款较上年同",
+        "header_above": [
+          "5. 现金流",
+          "√适用 □不适用",
+          "变动比例",
+          "项目名称           本期数                  上年同期数                              情况说明",
+          "（%）",
+          "变动的原因主要系报告期公司",
+          "经营活动产生的现金"
+        ]
+      },
+      {
+        "page": 123,
+        "line_no": 38,
+        "line": "三、营业利润（亏损以“－”号填列）                        -3,869,060,370.94     686,920,707.07",
+        "header_above": [
+          "汇兑收益（损失以“－”号填列）",
+          "净敞口套期收益（损失以“-”号填列）",
+          "公允价值变动收益（损失以“－”号填列）",
+          "信用减值损失（损失以“-”号填列）                69    -180,861,935.00",
+          "资产减值损失（损失以“-”号填列）                70   -1,126,038,320.40   -238,989,143.67",
+          "资产处置收益（损失以“－”号填列）                71      -19,029,146.92         83,750.99"
+        ]
+      },
+      {
+        "page": 123,
+        "line_no": 58,
+        "line": "1.归属于母公司股东的净利润（净亏损以“-”号填列）             -4,660,675,038.43     374,492,320.97",
+        "header_above": [
+          "减：所得税费用                            74      264,127,648.11     302,440,788.66",
+          "五、净利润（净亏损以“－”号填列）                        -4,655,207,167.83     370,041,163.42",
+          "（一）按经营持续性分类",
+          "1.持续经营净利润（净亏损以“－”号填列）                  -4,655,207,167.83     370,041,163.42",
+          "2.终止经营净利润（净亏损以“－”号填列）",
+          "（二）按所有权归属分类"
+        ]
+      },
+      {
+        "page": 127,
+        "line_no": 30,
+        "line": "经营活动产生的现金流量净额                        2,882,044,986.08      305,616,727.44",
+        "header_above": [
+          "支付利息、手续费及佣金的现金",
+          "支付保单红利的现金",
+          "支付给职工及为职工支付的现金                           893,528,987.65      998,550,711.93",
+          "支付的各项税费                                  537,865,955.71    1,878,060,784.63",
+          "支付其他与经营活动有关的现金                   76    1,030,220,998.44    1,475,523,698.19",
+          "经营活动现金流出小计                           10,790,718,865.61   21,316,104,262.07"
+        ]
+      },
+      {
+        "page": 132,
+        "line_no": 48,
+        "line": "（一）综合收益总额                                                                                              1,571,159.71                                 374,492,320.97          376,063,480.68   -4,451,157.55       371,612,323.13",
+        "header_above": [
+          "其他",
+          "二、本年期初余额         4,974,253,675.00   2,967,700,000.00           11,614,978,443.26   385,985,860.15     -4,349,636.76       1,486,243,559.52        6,311,901,581.",
+          "三、本期增减变动金额（减少以",
+          "-392,000.00                                  36,162,951.50    -2,775,760.15      1,571,159.71          65,978,815.02       -1,085,343,987.68         -979,247,30",
+          "“－”号填列）"
+        ]
+      },
+      {
+        "page": 250,
+        "line_no": 30,
+        "line": "加：本期归属于母公司所有者的净利润                     -4,660,675,038.43      374,492,320.97",
+        "header_above": [
+          "首次执行新金融工具准则调整首次执行当年年初法定盈余公积-26,646,576.27元。",
+          "58、 未分配利润",
+          "√适用 □不适用",
+          "单位：元 币种：人民币",
+          "项目                           本期                   上期",
+          "调整前上期末未分配利润                            5,226,557,593.74    7,727,605,196.17",
+          "调整期初未分配利润合计数（调增+，调减－）                   -373,831,855.39   -1,415,703,614.75",
+          "调整后期初未分配利润                             4,852,725,738.35    6,311,901,581.42"
+        ]
+      },
+      {
+        "page": 270,
+        "line_no": 11,
+        "line": "经营活动产生的现金流量净额                   2,882,044,986.08      305,616,727.44",
+        "header_above": [
+          "财务报表附注",
+          "经营性应收项目的减少（增加以“－”号填列）             956,595,965.91   -2,223,578,551.69",
+          "经营性应付项目的增加（减少以“－”号填列）           1,176,649,284.28    1,323,092,415.03",
+          "其他                              -122,484,915.06         29,429,767.69"
+        ]
+      }
+    ],
+    "2019_annual_statement_headers": [
+      {
+        "page": 116,
+        "line_no": 6,
+        "line": "合并资产负债表",
+        "next_lines": [
+          "2019 年 12 月 31 日",
+          "编制单位: 康美药业股份有限公司",
+          "单位:元 币种:人民币",
+          "",
+          "项目               附注七      2019 年 12 月 31 日    2018 年 12 月 31 日",
+          "",
+          "流动资产：",
+          ""
+        ]
+      },
+      {
+        "page": 122,
+        "line_no": 31,
+        "line": "合并利润表",
+        "next_lines": [
+          "",
+          "2019 年 1—12 月",
+          "单位:元 币种:人民币",
+          "项目                      附注七         2019 年度               2018 年度",
+          "",
+          "一、营业总收入                                        11,445,545,810.05    17,065,079,139.45",
+          "",
+          "其中：营业收入                           59           11,445,545,810.05    17,065,079,139.45"
+        ]
+      },
+      {
+        "page": 126,
+        "line_no": 32,
+        "line": "合并现金流量表",
+        "next_lines": [
+          "2019 年 1—12 月",
+          "单位：元 币种：人民币",
+          "项目                   附注七      2019年度               2018年度",
+          "",
+          "一、经营活动产生的现金流量：",
+          "",
+          "销售商品、提供劳务收到的现金                           13,248,082,956.01    21,037,024,386.50",
+          ""
+        ]
+      },
+      {
+        "page": 142,
+        "line_no": 40,
+        "line": "合并现金流量表，同时对比较报表的相关项目进行调整，视同合并后的报告主",
+        "next_lines": [
+          "体自最终控制方开始控制时点起一直存在。",
+          "因追加投资等原因能够对同一控制下的被投资方实施控制的，视同参与合并的",
+          "",
+          "",
+          "第 139 页",
+          ""
+        ]
+      },
+      {
+        "page": 178,
+        "line_no": 33,
+        "line": "合并资产负债表",
+        "next_lines": [
+          "单位:元 币种:人民币",
+          "项目              2018 年 12 月 31 日     2019 年 1 月 1 日        调整数",
+          "",
+          "流动资产：",
+          "",
+          "货币资金                            1,835,188,172.56   1,835,188,172.56",
+          "",
+          "结算备付金"
+        ]
+      }
+    ],
+    "orig_2018_annual": {
+      "file": "financial-history-600518-orig-2018-annual.txt",
+      "announcement_id": "1206168292",
+      "txt_bytes": 802233,
+      "pages": 253,
+      "pdf_sha256": "9f47aa0dc0a8838ffd21e600d7eca194052d91cf867d8e22a4ba56dee2b9f60a",
+      "lookup": [
+        {
+          "value": "1,358,770,601.52",
+          "total_hits": 1,
+          "hits": [
+            {
+              "page": 113,
+              "line": "三、营业利润（亏损以“－”号填列）                                1,358,770,601.52      2,885,596,576.85"
+            }
+          ]
+        },
+        {
+          "value": "3,191,529,576.31",
+          "total_hits": 5,
+          "hits": [
+            {
+              "page": 6,
+              "line": "-3,191,529,576.31    -4,840,052,606.46     1,842,794,237.84    34.06   -2,304,733,439.35      1,603,189,351.32"
+            },
+            {
+              "page": 29,
+              "line": "经营活动产生的现金流量净额        -3,191,529,576.31   -4,840,052,606.46        34.06"
+            },
+            {
+              "page": 33,
+              "line": "-3,191,529,576.31     -4,840,052,606.46           34.06   销售收到的货款较上年同期增"
+            },
+            {
+              "page": 116,
+              "line": "经营活动产生的现金流量净额                                 -3,191,529,576.31    -4,840,052,606.46"
+            }
+          ]
+        },
+        {
+          "value": "1,135,188,498.44",
+          "total_hits": 5,
+          "hits": [
+            {
+              "page": 6,
+              "line": "1,135,188,498.44     2,149,836,281.41      4,100,926,148.57   -47.20   1,841,878,214.66       3,340,403,640.26"
+            },
+            {
+              "page": 56,
+              "line": "2018 年      0    0.24    0      119,372,680.20    1,135,188,498.44    10.52"
+            },
+            {
+              "page": 114,
+              "line": "1.归属于母公司股东的净利润                            1,135,188,498.44      2,149,836,281.41"
+            },
+            {
+              "page": 118,
+              "line": "（一）综合收益总额                                                                                                     1,559,591.19                                     1,135,188,498.44   -12,587,917.05    1,124,160,172.58"
+            }
+          ]
+        },
+        {
+          "value": "前期会计差错",
+          "total_hits": 1,
+          "hits": [
+            {
+              "page": 238,
+              "line": "1、 前期会计差错更正"
+            }
+          ]
+        },
+        {
+          "value": "追溯调整",
+          "total_hits": 2,
+          "hits": [
+            {
+              "page": 148,
+              "line": "公司对该项会计政策变更采用追溯调整法，对 2017 年度的财务报表列报项目进行追溯调整，"
+            },
+            {
+              "page": 199,
+              "line": "1、由于《企业会计准则》及其相关新规定进行追溯调整，影响期初未分配利润 0.00 元。"
+            }
+          ]
+        },
+        {
+          "value": "调减",
+          "total_hits": 2,
+          "hits": [
+            {
+              "page": 57,
+              "line": "3、调减或"
+            },
+            {
+              "page": 199,
+              "line": "调整期初未分配利润合计数（调增+，调减－）                                                   -1,501,672,883.04"
+            }
+          ]
+        }
+      ]
+    },
+    "correction_2020_06_18": {
+      "file": "financial-history-600518-corr-2020-06-18.txt",
+      "announcement_id": "1207936092",
+      "txt_bytes": 16498,
+      "pages": 7,
+      "pdf_sha256": "4d7134c669b59773a437f6157ddd698243bed547605b11a9aad816be4a3ec751",
+      "lookup": [
+        {
+          "value": "前期会计差错",
+          "total_hits": 4,
+          "hits": [
+            {
+              "page": 1,
+              "line": "关于前期会计差错更正的公告"
+            },
+            {
+              "page": 1,
+              "line": "一、前期会计差错更正的原因"
+            },
+            {
+              "page": 6,
+              "line": "出具了《关于康美药业股份有限公司 2019 年度前期会计差错更正专项说明的鉴"
+            },
+            {
+              "page": 6,
+              "line": "公司 2019 年度前期会计差错更正专项说明的鉴证报告》（信会师报字[2020]第"
+            }
+          ]
+        },
+        {
+          "value": "追溯调整",
+          "total_hits": 3,
+          "hits": [
+            {
+              "page": 1,
+              "line": " 本次会计差错更正涉及对公司2018年度合并财务报表的追溯调整。调减"
+            },
+            {
+              "page": 2,
+              "line": "年度合并财务报表进行了追溯调整，追溯调整对合并财务报表相关科目的影响具"
+            },
+            {
+              "page": 6,
+              "line": "程序符合法律、法规规定，追溯调整过程合法合规。我们同意上述会计差错更正"
+            }
+          ]
+        },
+        {
+          "value": "调减",
+          "total_hits": 3,
+          "hits": [
+            {
+              "page": 1,
+              "line": " 本次会计差错更正涉及对公司2018年度合并财务报表的追溯调整。调减"
+            },
+            {
+              "page": 1,
+              "line": "2,209,455,062.89元，调减归属于母公司所有者的综合收益总额760,684,608.95"
+            },
+            {
+              "page": 1,
+              "line": "货币资金减少，以及入账不及时或错误等原因共调减货币资金 4,013,017.76 元。"
+            }
+          ]
+        }
+      ]
+    },
+    "supplement_2019_05_16": {
+      "file": "financial-history-600518-supp-2019-05-16.txt",
+      "announcement_id": null,
+      "txt_bytes": 4366,
+      "pages": 3,
+      "pdf_sha256": "1dc4ecede7a15f96d1b13d2844cbf57ee66cdafeb9b36a6cae3b9176629b8f21",
+      "lookup": []
+    }
+  },
+  "certification_status": {
+    "C1_value_evidence": "author-side auto + targeted manual only; v3 review FAIL; v4 review PASS only as non-certified candidate; no independent per-value C1 sign-off; value_verified=false",
+    "C2_timing": "not computed (available_at/trading calendar)",
+    "C3_version_restatement": "NOT performed",
+    "C4_certified": false,
+    "certified_rows": 0,
+    "claim": "NOT certified; not PIT; not full-market; backtest/P/C4 must not read candidate"
+  },
+  "candidate_db_import": {
+    "table": "backtest.official_financial_candidate (69 cols = 60 ledger + 8 nullable C4 extension + imported_at) + backtest.official_financial_candidate_manifest",
+    "status": "IMPORTED",
+    "action": "import",
+    "ledger_sha256": "7fe8b9c529a2c7681dcb6d2e7fd4b5e11427daf469c456c9967d109ee13ef624",
+    "ledger_bytes": 4346268,
+    "ledger_rows": 29994,
+    "total_seconds": 354.39,
+    "timings": {
+      "ledger_load_seconds": 0.41,
+      "existing_state_seconds": 0.6,
+      "main_fingerprint_before_seconds": 0.48,
+      "write_transaction_seconds": 49.85,
+      "checkpoint_seconds": 0.001,
+      "transaction_seconds_excl_checkpoint": 49.82,
+      "post_verify_seconds": 1.26,
+      "total_until_post_verify_seconds": 353.9
+    },
+    "backup": {
+      "backup_path": "D:\\Mr.Q\\掌控经济\\value-dashboard\\data\\backup_accept\\valuedashboard.PRE-OFFICIAL-CANDIDATE-20261229-081015.duckdb",
+      "backup_size_bytes": 31592820736,
+      "reused_existing_backup": false,
+      "sha256_before_write": "f58e9c5bbc044af7cde120015af5e361c6404167e250eb2ae52588fa17443afd"
+    },
+    "main_fingerprint_before": "e83b41fd21e5df2917ba60e3ec0ccb6925286da40c9eb7075326c381d9262ecf",
+    "main_fingerprint_after": "e83b41fd21e5df2917ba60e3ec0ccb6925286da40c9eb7075326c381d9262ecf",
+    "official_financial_present_before": false,
+    "official_financial_present_after": false,
+    "certified_rows": 0,
+    "candidate_only": true,
+    "c4_loader_reads_candidate": false,
+    "in_txn_verify_status": "PASS",
+    "post_verify_status": "PASS",
+    "verify_after_import": {
+      "status": "PASS",
+      "total_seconds": 2.15,
+      "checks": {
+        "n": 22,
+        "ok": 22,
+        "failed": []
+      },
+      "cells": {
+        "expected": 29994,
+        "db": 29994,
+        "missing": [],
+        "extra": [],
+        "duplicate_keys": [],
+        "mismatched": [],
+        "missing_count": 0,
+        "extra_count": 0,
+        "duplicate_key_count": 0,
+        "mismatched_count": 0
+      },
+      "official_financial": {
+        "present_now": false,
+        "type": null,
+        "state": {
+          "present_after": false,
+          "present_before": false
+        },
+        "manifest_flag": "false"
+      },
+      "c3_version_restatement_done": false
+    },
+    "note": "v4 ledger adds metadata column c3_watch_update_before; importer tolerates+ignores it (candidate table remains 69 cols); other unknown columns still rejected; import-formal-v4 total 354.39s."
+  },
+  "verification": {
+    "official_importer_tests": "16 passed (tests/regression/test_official_financial_import.py, incl. v4 extra column tolerance); ruff/RG",
+    "candidate_verify_only": "22/22 PASS (read_only, 2.15s)",
+    "import_backtest_db_verify_after": "PASS (11 tables 23,304,194 rows; old main 89 unchanged; extra backtest tables tolerated)"
+  },
+  "sources": [
+    ".planning/2026-12-29-full-completion/official-fin/PHASE2A_REPORT.md",
+    ".planning/2026-12-29-full-completion/official-fin/PHASE2B_FIX_REPORT.md",
+    ".planning/2026-12-29-full-completion/official-fin/PHASE2B_ERRATA.json",
+    ".planning/2026-12-29-full-completion/official-fin/summary_2024_nonfin_v4.json",
+    ".planning/2026-12-29-full-completion/official-fin/ledger_2024_nonfin_v4.parquet",
+    ".planning/2026-12-29-full-completion/official-fin/restatement_600518_evidence.json",
+    ".planning/2026-12-29-full-completion/official-fin/db_schema_suggestion.sql",
+    ".planning/2026-12-29-full-completion/db-official/import-formal-v4.json",
+    ".planning/2026-12-29-full-completion/db-official/verify-formal-v4.json",
+    ".planning/2026-12-29-full-completion/reviews/review-official-fin.md",
+    ".planning/2026-12-29-full-completion/reviews/review-official-fin-v4.md"
+  ]
+}

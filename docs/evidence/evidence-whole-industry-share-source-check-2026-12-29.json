@@ -1,0 +1,49 @@
+{
+  "schema": "evidence-whole-industry-share-source-check-v1",
+  "created_at": "2026-12-29",
+  "topic": "whole_industry_market_share stays not_covered/blocked: free official sources only give 规模以上工业 or census-year 全部工业, not annual 19 CSRC L1 whole-industry revenue",
+  "report": "docs/reports/217_FULL_COMPLETION_2026-12-29.md",
+  "metric": "whole_industry_market_share",
+  "status": "blocked/not_covered (kept)",
+  "FACTS": {
+    "yearbook_2026_C13-02_above_scale_industry_2025": {
+      "source_url": "https://www.stats.gov.cn/sj/ndsj/2026/html/C13-02.jpg",
+      "enterprise_units": 514501,
+      "revenue_yi_yuan": 1370032.5,
+      "scope": "按行业分规模以上工业企业主要指标(2025年); 规模以上=年主营业务收入>=2000万元; 覆盖 采矿业/制造业/电力热力燃气及水生产和供应业 = 3/19 CSRC L1; GB/T 4754 行业大类; JPG"
+    },
+    "census_2023_all_industry": {
+      "source_url": "https://www.stats.gov.cn/sj/pcsj/jjpc/5jp/zk/html/Ba1-A-01.jpg",
+      "enterprise_units": 4235568,
+      "revenue_yi_yuan": 1523817.3,
+      "scope": "第五次全国经济普查年鉴 1-A-1 全部工业企业(2023); 全部工业=规模以上+规模以下; 不含个体户/行政事业; 仅普查年; GB/T"
+    },
+    "census_2018_all_industry": {
+      "source_url": "https://www.stats.gov.cn/sj/pcsj/jjpc/4jp/zk/html/Ba01-A-01.xls",
+      "enterprise_units": 3450649,
+      "revenue_yi_yuan": 1185269.94,
+      "scope": "第四次全国经济普查年鉴 1-A-1 全部工业企业(2018); 同上; xls 200 可解析 (目录 jpg 404)"
+    },
+    "stats_data_query": {
+      "url": "https://data.stats.gov.cn/easyquery.htm?cn=A01",
+      "http": 403,
+      "note": "WAF UrlACL; not bypassed; even if reachable, industrial data is 规上口径"
+    },
+    "csrc_list": {
+      "url": "https://www.csrc.gov.cn/csrc/c100103/common_list.shtml",
+      "http": 200,
+      "note": "上市公司行业分类结果: classification list only, no revenue totals"
+    },
+    "paid_sources_not_used": [
+      "Wind",
+      "CSMAR",
+      "国家数据库(国泰安)"
+    ],
+    "coverage_vs_csrc_l1": "规模以上工业 only 3/19 L1; census all-industry only census years 2018 & 2023; cannot form annual 2018-2024 19-L1 whole-industry denominator"
+  },
+  "conclusion": "Cannot build a non-misleading whole-industry share indicator from free official sources; keep whole_industry_market_share not_covered; CR3/CR5/HHI remain listed-company disclosed-revenue proxies (not whole-industry share). No partial-scope variant indicator added.",
+  "sources": [
+    ".planning/2026-12-29-full-completion/share/RECON.md",
+    ".planning/2026-12-29-full-completion/share/_raw/"
+  ]
+}

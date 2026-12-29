@@ -1,0 +1,103 @@
+{
+  "schema": "evidence-web-integration-v1",
+  "created_at": "2026-12-29",
+  "topic": "read-only Web integration: industry research page + API (reuses industry_screen query logic) + backtest summary endpoint + tracked results_summary.json",
+  "report": "docs/reports/217_FULL_COMPLETION_2026-12-29.md",
+  "route": "/industry-research (name industry-research; menu label 行业研究)",
+  "api": [
+    "GET /api/industry-research/overview",
+    "GET /api/industry-research/year/{target_year}",
+    "GET /api/industry-research/query",
+    "GET /api/industry-research/backtest-summary"
+  ],
+  "source_contract": {
+    "industry_artifact_env": "VD_INDUSTRY_HISTORY_ARTIFACT (default scripts.industry_screen.DEFAULT_ARTIFACT = .planning/2026-12-29-full-completion/industry/industry_history_asof.json)",
+    "backtest_summary_env": "VD_BACKTEST_SUMMARY_PATH (default app/resources/backtest/results_summary.json; schema backtest_results_summary_v1)",
+    "missing_artifact": "HTTP 503 readable message; never fabricates",
+    "bad_artifact": "HTTP 422 trust/validation refusal; detail.error",
+    "missing_summary": "HTTP 200 available=false, message=回测结果摘要尚未生成; no invented numbers",
+    "bad_summary": "HTTP 422 unreadable/invalid/unsupported schema; error detail",
+    "read_only": true,
+    "trust_flags": "all 4 false passed through on every query endpoint + summary trust"
+  },
+  "files": [
+    "app/web/api/industry_research.py",
+    "app/web/main.py (+1 import/+1 include_router)",
+    "frontend/src/views/IndustryResearchPage.vue",
+    "frontend/src/main.ts (+route)",
+    "frontend/src/App.vue (+menu item)",
+    "tests/regression/test_industry_research_api.py",
+    "frontend/tests/component/industry-research-page.test.ts",
+    "app/resources/backtest/results_summary.json (new tracked data file)"
+  ],
+  "frontend_install": {
+    "npm_ci_packages": 302,
+    "seconds": 27.5,
+    "vue": "3.5.40 (strict lock)",
+    "node": "v24.13.0",
+    "note": "worktree node_modules installed from lock; root repo frontend/node_modules was found drifted from lock (vue 3.5.47 vs 3.5.40, naive-ui 2.45.3 vs 2.44.1, vitest 4.1.12 vs 4.1.10, @vue/test-utils 2.6.0 vs 2.4.11, vue-router 4.6.5 vs 4.6.4, vue-tsc 3.4.1 vs 3.3.7, vite 8.4.3 vs 8.1.5, eslint 10.17.0 vs 10.8.0, typescript 6.0.3=lock) → root junction gave 255/257 with pre-existing rule-editor test failing; strict lock install gives 257/257; do not use root node_modules as acceptance dependency."
+  },
+  "checks": {
+    "backend_scoped_pytest": "33 passed for test_industry_research_api.py (1 Starlette/httpx deprecation warning)",
+    "final_backend_rerun": "2026-12-29 16:42–16:43: industry 3 files 101 passed; importers+API 67 passed (panel 18 + official 16 + API 33); 16 backtest test files 173 passed; ruff all changed .py passed",
+    "ruff": "All checks passed (new API, main.py, test files)",
+    "rework_guards": "RG1–RG10 PASS (2026-12-29 final after docs/report 217 landed; check_rework_guards.py exit 0)",
+    "frontend_lint": "pass (Lead final rerun 2026-12-29 16:44; ws-web first run 5.4s)",
+    "frontend_test": "257 passed / 257 (39 test files; Lead final rerun 16:44 56.85s; ws-web 30.1s)",
+    "frontend_build": "pass (Lead final rerun 16:45 8.04s; ws-web 7.8s; vue-tsc+vite+sync-static)",
+    "summary_api_check": "Lead called GET /api/industry-research/backtest-summary via minimal FastAPI+router with real tracked file: 200 available=true runs=7 trust all false; default path resolved"
+  },
+  "results_summary": {
+    "path": "app/resources/backtest/results_summary.json",
+    "sha256": "cab5a5b69115c129db376793e2f49a8edcf4e0802959a261e24bf1c19b1863b1",
+    "bytes": 8377,
+    "schema": "backtest_results_summary_v1",
+    "updated_at": "2026-12-29",
+    "run_keys": [
+      "primary",
+      "extended",
+      "longhold_5y",
+      "longhold_5y_costs",
+      "longhold_10y",
+      "joint_screen",
+      "longhold_5y_ablation"
+    ],
+    "n_runs": 7,
+    "notes_present": true,
+    "generated_by": "Lead 2026-12-29; all numbers from verified run summaries/evidence; no fabricated ablation counts"
+  },
+  "build_artifacts": {
+    "index_html_sha256": "b87833c5b5c109f5dba738b91040f0878b0c190df0b99022b6467e58ec640945",
+    "index_html_worktree_sha256": "fb6d3ecef31918a328ef0b9cce8216e83345389d1ead0648c500746839ba4c4f",
+    "index_html_blob_bytes": 1039,
+    "index_html_worktree_bytes": 1059,
+    "index_html_lines": 20,
+    "line_endings": "committed blob is LF 1039 bytes; Windows worktree checks it out CRLF (core.autocrlf=true) 1059 bytes, both same content; evidence hash above is the committed blob",
+    "index_html_refs_changed": {
+      "js": "assets/index-CUKrUMvJ.js -> assets/index-Bm-_mzfT.js",
+      "css": "assets/index-B_Igvc3j.css -> assets/index-C9XauxpQ.css",
+      "auto_update_progress": "assets/auto-update-progress-BWFU2Txi.js -> assets/auto-update-progress-CXtm4YIh.js"
+    },
+    "new_page_assets": {
+      "js": "IndustryResearchPage-4WHCeqUC.js (14.38 kB)",
+      "css": "IndustryResearchPage-jHINu_FZ.css (3.75 kB)"
+    },
+    "assets_gitignored": true
+  },
+  "rebuild_observation": {
+    "event": "Lead reran npm run build after web commit (16:45) for final verification",
+    "effect": "build+sync-static re-emitted BOM+CRLF into tracked app/web/static/index.html (12/12 diff lines); asset hashes identical; git checkout -- restored the committed file (clean); no content change",
+    "resolution": "restore/normalize the tracked index.html to LF after any build; committed blob sha is canonical; assets/ remain gitignored"
+  },
+  "not_done": [
+    "no browser E2E against full create_app; router-level TestClient only",
+    "no DB-table API reads (artifact file); no auth/write",
+    "page not visually verified in browser; component tests only"
+  ],
+  "sources": [
+    "web/PROGRESS.md",
+    "tests/regression/test_industry_research_api.py",
+    "frontend/tests/component/industry-research-page.test.ts",
+    ".planning/2026-12-29-full-completion/_check_summary_api.py"
+  ]
+}

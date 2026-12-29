@@ -1,0 +1,1405 @@
+{
+  "schema": "evidence-db-panel-history-v1",
+  "created_at": "2026-12-29",
+  "topic": "industry panel history (25-metric A artifact) written into official DuckDB backtest schema; backup/lock/main-unchanged/verify",
+  "report": "docs/reports/217_FULL_COMPLETION_2026-12-29.md",
+  "script": "scripts/import_industry_panel_history.py",
+  "import_command": "uv run --locked python scripts/import_industry_panel_history.py --artifact .planning/2026-12-29-full-completion/industry/industry_history_asof.json --report .planning/2026-12-29-full-completion/db-panel/formal-import.json",
+  "import": {
+    "status": "IMPORTED",
+    "action": "import",
+    "wrote_db": true,
+    "made_backup": true,
+    "write_lease_held": false,
+    "artifact_id": "industry_history_2018_2024_A_asof_uncertified_approx_db",
+    "artifact_sha256": "fa4cf1c81888daa6c76e6a2d605d905b9f32ff659a0258b38631bcf8c2555832",
+    "imported_at": "2026-12-29T06:58:12.676830+00:00",
+    "total_seconds": 125.78,
+    "timings": {
+      "existing_state_seconds": 0.57,
+      "main_fingerprint_before_seconds": 0.5,
+      "write_transaction_seconds": 4.21,
+      "checkpoint_seconds": 0.934,
+      "transaction_seconds_excl_checkpoint": 3.28,
+      "post_verify_seconds": 0.66,
+      "total_until_post_verify_seconds": 125.68
+    },
+    "backup": {
+      "backup_path": "D:\\Mr.Q\\掌控经济\\value-dashboard\\data\\backup_accept\\valuedashboard.PRE-INDUSTRY-PANEL-20261229-065612.duckdb",
+      "backup_size_bytes": 31592820736,
+      "reused_existing_backup": false,
+      "sha256_before_write": "ba7c401474b0fa9517c6a7855088cc9320a581904404a8c9d0008aa4937f3924",
+      "sha256_backup": "ba7c401474b0fa9517c6a7855088cc9320a581904404a8c9d0008aa4937f3924",
+      "hash_match": true,
+      "copy_seconds": 95.94,
+      "hash_seconds": 23.79,
+      "elapsed_seconds": 119.74
+    },
+    "main_fingerprint_before": "e83b41fd21e5df2917ba60e3ec0ccb6925286da40c9eb7075326c381d9262ecf",
+    "main_comparison_before_after": {
+      "equal": true,
+      "object_count_before": 89,
+      "object_count_after": 89,
+      "missing": [],
+      "added": [],
+      "changed": [],
+      "fingerprint_before": "e83b41fd21e5df2917ba60e3ec0ccb6925286da40c9eb7075326c381d9262ecf",
+      "fingerprint_after": "e83b41fd21e5df2917ba60e3ec0ccb6925286da40c9eb7075326c381d9262ecf"
+    },
+    "legacy_comparison_before_after": {
+      "unchanged": true,
+      "checked": [
+        "actions",
+        "annual_metric_supplement",
+        "benchmark",
+        "benchmark_price",
+        "benchmark_proxy",
+        "dataset_manifest",
+        "financial",
+        "industry",
+        "prices",
+        "securities",
+        "shares",
+        "terminals"
+      ],
+      "missing": [],
+      "changed": [],
+      "extra_present_not_recorded": []
+    },
+    "legacy_objects_checked": [
+      "actions",
+      "annual_metric_supplement",
+      "benchmark",
+      "benchmark_price",
+      "benchmark_proxy",
+      "dataset_manifest",
+      "financial",
+      "industry",
+      "prices",
+      "securities",
+      "shares",
+      "terminals"
+    ],
+    "dropped_objects": [],
+    "in_txn_verify_status": "PASS",
+    "post_verify_status": "PASS",
+    "db_size_bytes_before": 31592820736,
+    "db_size_bytes_after": 31592820736,
+    "db_growth_bytes": 0,
+    "exit_code": 0
+  },
+  "verify_after_import": {
+    "status": "PASS",
+    "read_only": true,
+    "cells": {
+      "expected": 3325,
+      "db": 3325,
+      "missing": [],
+      "extra": [],
+      "duplicate_keys": [],
+      "mismatched": [],
+      "missing_count": 0,
+      "extra_count": 0,
+      "duplicate_key_count": 0,
+      "mismatched_count": 0
+    },
+    "checks": [
+      {
+        "name": "backtest_schema_present",
+        "ok": true,
+        "detail": "backtest schema exists"
+      },
+      {
+        "name": "history_table_present",
+        "ok": true,
+        "detail": "backtest.industry_panel_history is a base table"
+      },
+      {
+        "name": "manifest_table_present",
+        "ok": true,
+        "detail": "backtest.industry_panel_manifest is a base table"
+      },
+      {
+        "name": "manifest_keys",
+        "ok": true,
+        "detail": "all 36 required manifest keys present and non-empty"
+      },
+      {
+        "name": "manifest_integrity",
+        "ok": true,
+        "detail": "schema/builder/artifact id+sha/generated_at/trust/counts match artifact and this importer"
+      },
+      {
+        "name": "manifest_sections",
+        "ok": true,
+        "detail": "trust/scope/catalog/not_covered/limitations/provenance/run_artifacts/coverage/year-meta match artifact"
+      },
+      {
+        "name": "manifest_artifact_metadata",
+        "ok": true,
+        "detail": "artifact_meta_json + sha256 match artifact metadata"
+      },
+      {
+        "name": "manifest_imported_at",
+        "ok": true,
+        "detail": "imported_at=2026-12-29T06:58:12.676830+00:00 imported_at_db=2026-12-29 06:58:12.676830"
+      },
+      {
+        "name": "table_schema",
+        "ok": true,
+        "detail": "columns=['artifact_id', 'artifact_sha256', 'generated_at', 'target_year', 'as_of', 'taxonomy', 'taxonomy_version', 'mode', 'industry_code', 'industry_name', 'n_stocks', 'n_financial_valid', 'n_price_valid', 'metric', 'value', 'unit', 'n_effective', 'n_total', 'null_reason', 'status', 'formula_version', 'run_id', 'trust_level', 'imported_at']"
+      },
+      {
+        "name": "row_count",
+        "ok": true,
+        "detail": "db_rows=3325 expected_rows=3325 manifest_cell_count=3325"
+      },
+      {
+        "name": "cells_exact",
+        "ok": true,
+        "detail": "missing=0 extra=0 duplicate_keys=0 mismatched=0",
+        "details": {
+          "missing_count": 0,
+          "extra_count": 0,
+          "duplicate_key_count": 0,
+          "mismatched_count": 0,
+          "mismatched_sample": []
+        }
+      },
+      {
+        "name": "artifact_identity_columns",
+        "ok": true,
+        "detail": "actual=[('industry_history_2018_2024_A_asof_uncertified_approx_db', 'fa4cf1c81888daa6c76e6a2d605d905b9f32ff659a0258b38631bcf8c2555832', '2026-12-29T14:28:07+08:00', 'research_approximate')] expected=[('industry_history_2018_2024_A_asof_uncertified_approx_db', 'fa4cf1c81888daa6c76e6a2d605d905b9f32ff659a0258b38631bcf8c2555832', '2026-12-29T14:28:07+08:00', 'research_approximate')]"
+      },
+      {
+        "name": "imported_at_consistent",
+        "ok": true,
+        "detail": "distinct=['2026-12-29 06:58:12.676830'] manifest_imported_at_db=2026-12-29 06:58:12.676830"
+      },
+      {
+        "name": "table_fingerprint",
+        "ok": true,
+        "detail": "current table content fingerprint == import-time table_fingerprint_json"
+      },
+      {
+        "name": "main_unchanged",
+        "ok": true,
+        "detail": "main objects 89 -> 89; missing=0 added=0 changed=0"
+      },
+      {
+        "name": "legacy_backtest_objects_unchanged",
+        "ok": true,
+        "detail": "checked=12 missing=[] changed=[] extra_current=[]"
+      },
+      {
+        "name": "artifact_file_sha",
+        "ok": true,
+        "detail": "artifact_file_sha256=fa4cf1c81888daa6c76e6a2d605d905b9f32ff659a0258b38631bcf8c2555832 manifest_sha256=fa4cf1c81888daa6c76e6a2d605d905b9f32ff659a0258b38631bcf8c2555832"
+      }
+    ],
+    "failures": [],
+    "main": {
+      "compared": true,
+      "comparison": {
+        "equal": true,
+        "object_count_before": 89,
+        "object_count_after": 89,
+        "missing": [],
+        "added": [],
+        "changed": [],
+        "fingerprint_before": "e83b41fd21e5df2917ba60e3ec0ccb6925286da40c9eb7075326c381d9262ecf",
+        "fingerprint_after": "e83b41fd21e5df2917ba60e3ec0ccb6925286da40c9eb7075326c381d9262ecf"
+      },
+      "current_fingerprint_sha256": "e83b41fd21e5df2917ba60e3ec0ccb6925286da40c9eb7075326c381d9262ecf",
+      "object_count": 89
+    },
+    "legacy": {
+      "compared": true,
+      "comparison": {
+        "unchanged": true,
+        "checked": [
+          "actions",
+          "annual_metric_supplement",
+          "benchmark",
+          "benchmark_price",
+          "benchmark_proxy",
+          "dataset_manifest",
+          "financial",
+          "industry",
+          "prices",
+          "securities",
+          "shares",
+          "terminals"
+        ],
+        "missing": [],
+        "changed": [],
+        "extra_present_not_recorded": []
+      },
+      "current_present": [
+        "actions",
+        "annual_metric_supplement",
+        "benchmark",
+        "benchmark_price",
+        "benchmark_proxy",
+        "dataset_manifest",
+        "financial",
+        "industry",
+        "prices",
+        "securities",
+        "shares",
+        "terminals"
+      ]
+    },
+    "table_fingerprint": {
+      "current": {
+        "rows": 3325,
+        "hash_sum": "30378820538359556449198",
+        "hash_xor": "11481411577029034898",
+        "fingerprint_sha256": "466fb122df16884c0ad5fbdd26bce4dced7032e915f0f3e6b9bfaa6bfe39bdee"
+      },
+      "stored": {
+        "fingerprint_sha256": "466fb122df16884c0ad5fbdd26bce4dced7032e915f0f3e6b9bfaa6bfe39bdee",
+        "hash_sum": "30378820538359556449198",
+        "hash_xor": "11481411577029034898",
+        "rows": 3325
+      }
+    },
+    "elapsed_seconds": 0.89,
+    "exit_code": 0,
+    "checks_summary": {
+      "n": 17,
+      "ok": 17,
+      "failed": []
+    }
+  },
+  "import_backtest_db_verify_after_panel_import": {
+    "status": "PASS",
+    "tables": {
+      "prices": {
+        "db_rows": 17701062,
+        "manifest_rows": 17701062,
+        "source_rows": 17701062,
+        "row_count_ok": true,
+        "manifest_sha256": "b15c20c528cf923fcf6467834941f518f5cdf401ddfd7b97bf43c25efa24bc9f",
+        "source_sha256": "b15c20c528cf923fcf6467834941f518f5cdf401ddfd7b97bf43c25efa24bc9f",
+        "sha256_ok": true,
+        "db_schema": [
+          [
+            "stock_code",
+            "VARCHAR"
+          ],
+          [
+            "date",
+            "DATE"
+          ],
+          [
+            "open",
+            "DOUBLE"
+          ],
+          [
+            "high",
+            "DOUBLE"
+          ],
+          [
+            "low",
+            "DOUBLE"
+          ],
+          [
+            "close",
+            "DOUBLE"
+          ],
+          [
+            "preclose",
+            "DOUBLE"
+          ],
+          [
+            "volume",
+            "DOUBLE"
+          ],
+          [
+            "amount",
+            "DOUBLE"
+          ],
+          [
+            "adjustflag",
+            "VARCHAR"
+          ],
+          [
+            "tradestatus",
+            "INTEGER"
+          ],
+          [
+            "is_st",
+            "INTEGER"
+          ],
+          [
+            "status_known",
+            "BOOLEAN"
+          ],
+          [
+            "status_source",
+            "VARCHAR"
+          ]
+        ],
+        "schema_ok": true,
+        "db_fingerprint_actual": {
+          "rows": 17701062,
+          "hash_sum": "163318912908007580741020239",
+          "hash_xor": "9337147959450578405",
+          "fingerprint_sha256": "c48584e87a6ab359f3297bee7028f5979c2adbde0f4a8f8f8a993e6c7d11fd63"
+        },
+        "db_fingerprint_ok": true
+      },
+      "securities": {
+        "db_rows": 6289,
+        "manifest_rows": 6289,
+        "source_rows": 6289,
+        "row_count_ok": true,
+        "manifest_sha256": "b75860f0a9a2c74d7a7edb4469b6b6a2573033b86363b021b7857468da777ed3",
+        "source_sha256": "b75860f0a9a2c74d7a7edb4469b6b6a2573033b86363b021b7857468da777ed3",
+        "sha256_ok": true,
+        "db_schema": [
+          [
+            "stock_code",
+            "VARCHAR"
+          ],
+          [
+            "name",
+            "VARCHAR"
+          ],
+          [
+            "exchange",
+            "VARCHAR"
+          ],
+          [
+            "listing_date",
+            "DATE"
+          ],
+          [
+            "ipo_date",
+            "DATE"
+          ],
+          [
+            "out_date",
+            "DATE"
+          ],
+          [
+            "bs_name",
+            "VARCHAR"
+          ],
+          [
+            "lifecycle_source",
+            "VARCHAR"
+          ],
+          [
+            "is_listed",
+            "BOOLEAN"
+          ]
+        ],
+        "schema_ok": true,
+        "db_fingerprint_actual": {
+          "rows": 6289,
+          "hash_sum": "57984657039015132495476",
+          "hash_xor": "11440926847294458482",
+          "fingerprint_sha256": "597f0c167217ba52bb8ec0af1d2e2fc13f205c373adcec9e19fdf78f20c9c10e"
+        },
+        "db_fingerprint_ok": true
+      },
+      "actions": {
+        "db_rows": 65158,
+        "manifest_rows": 65158,
+        "source_rows": 65158,
+        "row_count_ok": true,
+        "manifest_sha256": "97d2da72deb847621ac6a6618ac7eba751e9a395037feede86db17e43a038b94",
+        "source_sha256": "97d2da72deb847621ac6a6618ac7eba751e9a395037feede86db17e43a038b94",
+        "sha256_ok": true,
+        "db_schema": [
+          [
+            "stock_code",
+            "VARCHAR"
+          ],
+          [
+            "event_date",
+            "DATE"
+          ],
+          [
+            "cash_per_share",
+            "DOUBLE"
+          ],
+          [
+            "bonus_per_share",
+            "DOUBLE"
+          ],
+          [
+            "transfer_per_share",
+            "DOUBLE"
+          ],
+          [
+            "rights_ratio",
+            "DOUBLE"
+          ],
+          [
+            "rights_price",
+            "DOUBLE"
+          ],
+          [
+            "share_event_class",
+            "VARCHAR"
+          ],
+          [
+            "status",
+            "VARCHAR"
+          ],
+          [
+            "flags",
+            "VARCHAR"
+          ],
+          [
+            "xdxr_fenhong",
+            "DOUBLE"
+          ],
+          [
+            "xdxr_songzhuangu",
+            "DOUBLE"
+          ],
+          [
+            "announcement_date",
+            "TIMESTAMP"
+          ]
+        ],
+        "schema_ok": true,
+        "db_fingerprint_actual": {
+          "rows": 65158,
+          "hash_sum": "598451432420751349544562",
+          "hash_xor": "4558774180812484796",
+          "fingerprint_sha256": "eb1338f96c740dae6e0f6917b51b38c82cb0c06b19a9dc9504c6f92c5c35e322"
+        },
+        "db_fingerprint_ok": true
+      },
+      "terminals": {
+        "db_rows": 706,
+        "manifest_rows": 706,
+        "source_rows": 706,
+        "row_count_ok": true,
+        "manifest_sha256": "a1fe17b9b27077dc092d78776f5f6e372018817c9b61097f82b9221d9dd2d13f",
+        "source_sha256": "a1fe17b9b27077dc092d78776f5f6e372018817c9b61097f82b9221d9dd2d13f",
+        "sha256_ok": true,
+        "db_schema": [
+          [
+            "stock_code",
+            "VARCHAR"
+          ],
+          [
+            "name",
+            "VARCHAR"
+          ],
+          [
+            "listing_date",
+            "DATE"
+          ],
+          [
+            "is_listed",
+            "BOOLEAN"
+          ],
+          [
+            "market_group",
+            "VARCHAR"
+          ],
+          [
+            "price_rows",
+            "BIGINT"
+          ],
+          [
+            "first_price_date",
+            "DATE"
+          ],
+          [
+            "last_price_date",
+            "DATE"
+          ],
+          [
+            "xdxr_rows",
+            "BIGINT"
+          ],
+          [
+            "dividend_rows",
+            "BIGINT"
+          ],
+          [
+            "settlement_status",
+            "VARCHAR"
+          ],
+          [
+            "flags",
+            "VARCHAR"
+          ],
+          [
+            "settlement_type",
+            "VARCHAR"
+          ],
+          [
+            "offer_price",
+            "DOUBLE"
+          ],
+          [
+            "swap_ratio",
+            "DOUBLE"
+          ],
+          [
+            "successor_price",
+            "DOUBLE"
+          ],
+          [
+            "cash_per_old_share",
+            "DOUBLE"
+          ],
+          [
+            "successor_code",
+            "VARCHAR"
+          ]
+        ],
+        "schema_ok": true,
+        "db_fingerprint_actual": {
+          "rows": 706,
+          "hash_sum": "6517723786715895669902",
+          "hash_xor": "12864782439067481740",
+          "fingerprint_sha256": "d4332de8673904b51698541dfc01a6c4ef720e447bd1ea403a3ef9a87d38db75"
+        },
+        "db_fingerprint_ok": true
+      },
+      "financial": {
+        "db_rows": 4936061,
+        "manifest_rows": 4936061,
+        "source_rows": 4936061,
+        "row_count_ok": true,
+        "manifest_sha256": "2b91df5cdb01a5308bf1b465c8f0b887184765e4006341a913dea83e53334531",
+        "source_sha256": "2b91df5cdb01a5308bf1b465c8f0b887184765e4006341a913dea83e53334531",
+        "sha256_ok": true,
+        "db_schema": [
+          [
+            "stock_code",
+            "VARCHAR"
+          ],
+          [
+            "statement",
+            "VARCHAR"
+          ],
+          [
+            "report_date",
+            "DATE"
+          ],
+          [
+            "field_name",
+            "VARCHAR"
+          ],
+          [
+            "value",
+            "DOUBLE"
+          ],
+          [
+            "available_at",
+            "TIMESTAMP"
+          ],
+          [
+            "version_key",
+            "VARCHAR"
+          ],
+          [
+            "announcement_id",
+            "VARCHAR"
+          ],
+          [
+            "revision_kind",
+            "VARCHAR"
+          ],
+          [
+            "certified",
+            "BOOLEAN"
+          ],
+          [
+            "unit",
+            "VARCHAR"
+          ],
+          [
+            "version_order",
+            "BIGINT"
+          ],
+          [
+            "period_end",
+            "DATE"
+          ],
+          [
+            "observation_kind",
+            "VARCHAR"
+          ],
+          [
+            "usable_pit_candidate",
+            "BOOLEAN"
+          ],
+          [
+            "period_report_flag",
+            "VARCHAR"
+          ],
+          [
+            "first_disclosure_status",
+            "VARCHAR"
+          ],
+          [
+            "review_status",
+            "VARCHAR"
+          ],
+          [
+            "ambiguous_same_day",
+            "BOOLEAN"
+          ],
+          [
+            "quarantine_reason",
+            "VARCHAR"
+          ],
+          [
+            "cninfo_matched",
+            "BOOLEAN"
+          ],
+          [
+            "cninfo_time_verified",
+            "BOOLEAN"
+          ],
+          [
+            "cninfo_title_kind",
+            "VARCHAR"
+          ],
+          [
+            "cninfo_period_type",
+            "VARCHAR"
+          ],
+          [
+            "cninfo_revision_only",
+            "BOOLEAN"
+          ],
+          [
+            "cninfo_report_period_mismatch",
+            "BOOLEAN"
+          ],
+          [
+            "cninfo_same_day_annual",
+            "BOOLEAN"
+          ],
+          [
+            "cninfo_earlier_annual",
+            "BOOLEAN"
+          ],
+          [
+            "cninfo_original_annual_exists",
+            "BOOLEAN"
+          ]
+        ],
+        "schema_ok": true,
+        "db_fingerprint_actual": {
+          "rows": 4936061,
+          "hash_sum": "45528116442924670453787826",
+          "hash_xor": "1567675497386686768",
+          "fingerprint_sha256": "39ae3c5a390c470b41ced1f5b98a711aaddcfcf0cbad36cd5b5b7a53bea7f601"
+        },
+        "db_fingerprint_ok": true
+      },
+      "industry": {
+        "db_rows": 302936,
+        "manifest_rows": 302936,
+        "source_rows": 302936,
+        "row_count_ok": true,
+        "manifest_sha256": "966169759a6d554c1c412388a69f0a59c18482733daeeac2ae876da0aa27f6bf",
+        "source_sha256": "966169759a6d554c1c412388a69f0a59c18482733daeeac2ae876da0aa27f6bf",
+        "sha256_ok": true,
+        "db_schema": [
+          [
+            "stock_code",
+            "VARCHAR"
+          ],
+          [
+            "report_date",
+            "TIMESTAMP_NS"
+          ],
+          [
+            "taxonomy",
+            "VARCHAR"
+          ],
+          [
+            "taxonomy_version",
+            "VARCHAR"
+          ],
+          [
+            "level1_code",
+            "VARCHAR"
+          ],
+          [
+            "level1_name",
+            "VARCHAR"
+          ],
+          [
+            "level2_code",
+            "VARCHAR"
+          ],
+          [
+            "level2_name",
+            "VARCHAR"
+          ],
+          [
+            "available_at",
+            "TIMESTAMP_NS"
+          ],
+          [
+            "availability_basis",
+            "VARCHAR"
+          ],
+          [
+            "source",
+            "VARCHAR"
+          ],
+          [
+            "disclosure_source",
+            "VARCHAR"
+          ],
+          [
+            "certified",
+            "BOOLEAN"
+          ],
+          [
+            "label_origin",
+            "VARCHAR"
+          ],
+          [
+            "legacy_indcd",
+            "VARCHAR"
+          ],
+          [
+            "legacy_indcd_name",
+            "VARCHAR"
+          ],
+          [
+            "legacy_same_code",
+            "BOOLEAN"
+          ],
+          [
+            "in_new_scope",
+            "BOOLEAN"
+          ],
+          [
+            "statutory_deadline",
+            "TIMESTAMP_NS"
+          ],
+          [
+            "actual_announcement_at",
+            "TIMESTAMP_NS"
+          ],
+          [
+            "evidence_available_at",
+            "TIMESTAMP_NS"
+          ],
+          [
+            "announcement_evidence_ref",
+            "VARCHAR"
+          ],
+          [
+            "announcement_date",
+            "TIMESTAMP_NS"
+          ],
+          [
+            "announcement_id",
+            "VARCHAR"
+          ],
+          [
+            "first_disclosure_status",
+            "VARCHAR"
+          ],
+          [
+            "evidence_status",
+            "VARCHAR"
+          ],
+          [
+            "evidence_kind",
+            "VARCHAR"
+          ],
+          [
+            "evidence_confidence",
+            "VARCHAR"
+          ],
+          [
+            "evidence_source",
+            "VARCHAR"
+          ],
+          [
+            "evidence_domain",
+            "VARCHAR"
+          ],
+          [
+            "evidence_scope",
+            "VARCHAR"
+          ],
+          [
+            "evidence_quality",
+            "VARCHAR"
+          ],
+          [
+            "evidence_quality_flags",
+            "VARCHAR"
+          ],
+          [
+            "value_quarantined",
+            "BOOLEAN"
+          ],
+          [
+            "evidence_value_usable",
+            "BOOLEAN"
+          ],
+          [
+            "evidence_candidates",
+            "BIGINT"
+          ],
+          [
+            "excluded_candidate_count",
+            "BIGINT"
+          ],
+          [
+            "evidence_conflict",
+            "BOOLEAN"
+          ],
+          [
+            "evidence_earliest_ties",
+            "BIGINT"
+          ],
+          [
+            "evidence_source_file",
+            "VARCHAR"
+          ],
+          [
+            "evidence_source_row_no",
+            "DOUBLE"
+          ],
+          [
+            "evidence_observation_key",
+            "VARCHAR"
+          ],
+          [
+            "evidence_revision_kind",
+            "VARCHAR"
+          ],
+          [
+            "evidence_announcement_source",
+            "VARCHAR"
+          ],
+          [
+            "coverage_gap",
+            "VARCHAR"
+          ],
+          [
+            "certification_stage",
+            "VARCHAR"
+          ]
+        ],
+        "schema_ok": true,
+        "db_fingerprint_actual": {
+          "rows": 302936,
+          "hash_sum": "2792404221174933013486144",
+          "hash_xor": "11639716108307794612",
+          "fingerprint_sha256": "f76b3f50a7348619e65dbeaad041b000b1e2542f18f8a6890e4a7a7be4e633cc"
+        },
+        "db_fingerprint_ok": true
+      },
+      "shares": {
+        "db_rows": 245483,
+        "manifest_rows": 245483,
+        "source_rows": 245483,
+        "row_count_ok": true,
+        "manifest_sha256": "a4fda1dc59ef340228232b4438b84bba4a66230b6bc13db347d875b2aa2e4028",
+        "source_sha256": "a4fda1dc59ef340228232b4438b84bba4a66230b6bc13db347d875b2aa2e4028",
+        "sha256_ok": true,
+        "db_schema": [
+          [
+            "stock_code",
+            "VARCHAR"
+          ],
+          [
+            "effective_date",
+            "DATE"
+          ],
+          [
+            "total_shares",
+            "DOUBLE"
+          ],
+          [
+            "available_at",
+            "TIMESTAMP"
+          ],
+          [
+            "source",
+            "VARCHAR"
+          ],
+          [
+            "availability_basis",
+            "VARCHAR"
+          ]
+        ],
+        "schema_ok": true,
+        "db_fingerprint_actual": {
+          "rows": 245483,
+          "hash_sum": "2268744800429611684002304",
+          "hash_xor": "2238611069982807960",
+          "fingerprint_sha256": "43b8942daeba94b6ba4224924ff6ed3b037818216ed37c00d3b10d47e653e1c7"
+        },
+        "db_fingerprint_ok": true
+      },
+      "benchmark": {
+        "db_rows": 18651,
+        "manifest_rows": 18651,
+        "source_rows": 18651,
+        "row_count_ok": true,
+        "manifest_sha256": "d068e86af1cedab31c4f93333b4aea3e6eaa8d6d167e88d903835e7c99d55427",
+        "source_sha256": "d068e86af1cedab31c4f93333b4aea3e6eaa8d6d167e88d903835e7c99d55427",
+        "sha256_ok": true,
+        "db_schema": [
+          [
+            "index_code",
+            "VARCHAR"
+          ],
+          [
+            "trade_date",
+            "DATE"
+          ],
+          [
+            "open",
+            "DOUBLE"
+          ],
+          [
+            "high",
+            "DOUBLE"
+          ],
+          [
+            "low",
+            "DOUBLE"
+          ],
+          [
+            "close",
+            "DOUBLE"
+          ],
+          [
+            "is_total_return",
+            "BOOLEAN"
+          ],
+          [
+            "is_proxy",
+            "BOOLEAN"
+          ],
+          [
+            "source",
+            "VARCHAR"
+          ],
+          [
+            "proxy_symbol",
+            "VARCHAR"
+          ],
+          [
+            "name",
+            "VARCHAR"
+          ],
+          [
+            "official_tr_code",
+            "VARCHAR"
+          ],
+          [
+            "notes",
+            "VARCHAR"
+          ],
+          [
+            "quality",
+            "VARCHAR"
+          ]
+        ],
+        "schema_ok": true,
+        "db_fingerprint_actual": {
+          "rows": 18651,
+          "hash_sum": "172078526442703998891287",
+          "hash_xor": "7313318543564356157",
+          "fingerprint_sha256": "e9fd932efb31cdd71d9d49529820153b9939563a10814a9fd18d9ee9acde190b"
+        },
+        "db_fingerprint_ok": true
+      },
+      "benchmark_price": {
+        "db_rows": 22677,
+        "manifest_rows": 22677,
+        "source_rows": 22677,
+        "row_count_ok": true,
+        "manifest_sha256": "05c0c761efd2b2c820e8608295bc97f375f34ce5d99a7e29123f1217efb105a6",
+        "source_sha256": "05c0c761efd2b2c820e8608295bc97f375f34ce5d99a7e29123f1217efb105a6",
+        "sha256_ok": true,
+        "db_schema": [
+          [
+            "index_code",
+            "VARCHAR"
+          ],
+          [
+            "trade_date",
+            "DATE"
+          ],
+          [
+            "open",
+            "DOUBLE"
+          ],
+          [
+            "close",
+            "DOUBLE"
+          ],
+          [
+            "source",
+            "VARCHAR"
+          ],
+          [
+            "is_total_return",
+            "BOOLEAN"
+          ],
+          [
+            "name",
+            "VARCHAR"
+          ]
+        ],
+        "schema_ok": true,
+        "db_fingerprint_actual": {
+          "rows": 22677,
+          "hash_sum": "208775020797759836361667",
+          "hash_xor": "5641056529640132007",
+          "fingerprint_sha256": "25794a3593004824274e05f25f5094a6b5d121d90ee26618a5b741c3578735f4"
+        },
+        "db_fingerprint_ok": true
+      },
+      "benchmark_proxy": {
+        "db_rows": 3647,
+        "manifest_rows": 3647,
+        "source_rows": 3647,
+        "row_count_ok": true,
+        "manifest_sha256": "e8161f233552059bfc73731e319fa705deada74492be11ade3477460f4c04a2e",
+        "source_sha256": "e8161f233552059bfc73731e319fa705deada74492be11ade3477460f4c04a2e",
+        "sha256_ok": true,
+        "db_schema": [
+          [
+            "index_code",
+            "VARCHAR"
+          ],
+          [
+            "trade_date",
+            "DATE"
+          ],
+          [
+            "open",
+            "DOUBLE"
+          ],
+          [
+            "high",
+            "DOUBLE"
+          ],
+          [
+            "low",
+            "DOUBLE"
+          ],
+          [
+            "close",
+            "DOUBLE"
+          ],
+          [
+            "is_total_return",
+            "BOOLEAN"
+          ],
+          [
+            "is_proxy",
+            "BOOLEAN"
+          ],
+          [
+            "source",
+            "VARCHAR"
+          ],
+          [
+            "proxy_symbol",
+            "VARCHAR"
+          ],
+          [
+            "name",
+            "VARCHAR"
+          ],
+          [
+            "official_tr_code",
+            "VARCHAR"
+          ],
+          [
+            "notes",
+            "VARCHAR"
+          ],
+          [
+            "quality",
+            "VARCHAR"
+          ]
+        ],
+        "schema_ok": true,
+        "db_fingerprint_actual": {
+          "rows": 3647,
+          "hash_sum": "34328420499754637472857",
+          "hash_xor": "13154149191527070111",
+          "fingerprint_sha256": "5e0d353c5566b4440b82dcd997509deab6eb105b6080d41c10a7fdf8a670c9eb"
+        },
+        "db_fingerprint_ok": true
+      },
+      "annual_metric_supplement": {
+        "db_rows": 1524,
+        "manifest_rows": 1524,
+        "source_rows": 1524,
+        "row_count_ok": true,
+        "manifest_sha256": "b65b629e860ebd2cff727706a7879366878f7fccc3d34f51ca223377211efe1f",
+        "source_sha256": "b65b629e860ebd2cff727706a7879366878f7fccc3d34f51ca223377211efe1f",
+        "sha256_ok": true,
+        "db_schema": [
+          [
+            "stock_code",
+            "VARCHAR"
+          ],
+          [
+            "target_year",
+            "BIGINT"
+          ],
+          [
+            "report_date",
+            "DATE"
+          ],
+          [
+            "pub_date",
+            "DATE"
+          ],
+          [
+            "available_at",
+            "TIMESTAMP_NS"
+          ],
+          [
+            "roe",
+            "DOUBLE"
+          ],
+          [
+            "ocf_to_net_profit",
+            "DOUBLE"
+          ],
+          [
+            "debt_ratio",
+            "DOUBLE"
+          ],
+          [
+            "net_margin",
+            "DOUBLE"
+          ],
+          [
+            "parent_np_est",
+            "DOUBLE"
+          ],
+          [
+            "ocf_est",
+            "DOUBLE"
+          ],
+          [
+            "ocf_method",
+            "VARCHAR"
+          ],
+          [
+            "revenue_est",
+            "DOUBLE"
+          ],
+          [
+            "net_profit_total",
+            "DOUBLE"
+          ],
+          [
+            "eps_ttm",
+            "DOUBLE"
+          ],
+          [
+            "total_share",
+            "DOUBLE"
+          ],
+          [
+            "mb_revenue",
+            "DOUBLE"
+          ],
+          [
+            "cfo_to_np",
+            "DOUBLE"
+          ],
+          [
+            "cfo_to_or",
+            "DOUBLE"
+          ],
+          [
+            "liability_to_asset",
+            "DOUBLE"
+          ],
+          [
+            "source",
+            "VARCHAR"
+          ],
+          [
+            "derivation_version",
+            "VARCHAR"
+          ],
+          [
+            "derivation",
+            "VARCHAR"
+          ]
+        ],
+        "schema_ok": true,
+        "db_fingerprint_actual": {
+          "rows": 1524,
+          "hash_sum": "13847104460020472826508",
+          "hash_xor": "7843549117639759478",
+          "fingerprint_sha256": "f0eaacff4a68f5e13bf72d6160ccb5d172af7cbfe5867c501d4464aa07848b21"
+        },
+        "db_fingerprint_ok": true
+      }
+    },
+    "old_tables": {
+      "compared": true,
+      "comparison": {
+        "equal": true,
+        "object_count_before": 89,
+        "object_count_after": 89,
+        "missing": [],
+        "added": [],
+        "changed": [],
+        "fingerprint_before": "e83b41fd21e5df2917ba60e3ec0ccb6925286da40c9eb7075326c381d9262ecf",
+        "fingerprint_after": "e83b41fd21e5df2917ba60e3ec0ccb6925286da40c9eb7075326c381d9262ecf"
+      },
+      "current_fingerprint_sha256": "e83b41fd21e5df2917ba60e3ec0ccb6925286da40c9eb7075326c381d9262ecf",
+      "object_count": 89
+    },
+    "checks": [
+      {
+        "name": "manifest_present",
+        "ok": true,
+        "detail": "13 key/value rows"
+      },
+      {
+        "name": "manifest_required_keys",
+        "ok": true,
+        "detail": "all 12 keys present"
+      },
+      {
+        "name": "manifest_json_parse",
+        "ok": true,
+        "detail": "parsed 7 JSON values"
+      },
+      {
+        "name": "schema_version",
+        "ok": true,
+        "detail": "got='backtest-schema-v1' expected='backtest-schema-v1'"
+      },
+      {
+        "name": "manifest_metadata",
+        "ok": true,
+        "detail": "builder/imported_at/source staging set"
+      },
+      {
+        "name": "backtest_tables_present",
+        "ok": true,
+        "detail": "all 12 objects present; extra=['industry_panel_history', 'industry_panel_manifest'] (tolerated, not managed by this importer)",
+        "details": {
+          "extra_objects": [
+            "industry_panel_history",
+            "industry_panel_manifest"
+          ]
+        }
+      },
+      {
+        "name": "source_staging_available",
+        "ok": true,
+        "detail": "D:\\Mr.Q\\掌控经济\\value-dashboard\\.agents\\worktrees\\audit-backtest-data-readiness\\.planning\\2026-12-17-backtest-completion\\backtest-staging-supplemented-baostock-actions-sina6-terminals (11 parquet readable)"
+      },
+      {
+        "name": "staging_manifests_validate",
+        "ok": true,
+        "detail": "actions overlay sha and terminal settlement counts verified against parquet"
+      },
+      {
+        "name": "table_schemas_match",
+        "ok": true,
+        "detail": "11 DB tables match stored + live parquet column names/types/order",
+        "details": {
+          "bad_tables": []
+        }
+      },
+      {
+        "name": "source_parquet_sha256",
+        "ok": true,
+        "detail": "manifest sha256 == live staging parquet sha256 for 11 tables",
+        "details": {
+          "bad_tables": []
+        }
+      },
+      {
+        "name": "row_counts_match",
+        "ok": true,
+        "detail": "DB COUNT(*) == manifest row_counts == source parquet rows for 11 tables",
+        "details": {
+          "bad_tables": []
+        }
+      },
+      {
+        "name": "db_content_fingerprint",
+        "ok": true,
+        "detail": "SUM(hash(cols))+BIT_XOR(hash(cols)) for 11 tables equal import-time fingerprint",
+        "details": {
+          "bad_tables": []
+        }
+      },
+      {
+        "name": "source_audit_consistent",
+        "ok": true,
+        "detail": "annual_metric_supplement_file + actions_official_overlay + terminal_settlements equal freshly verified staging manifests"
+      },
+      {
+        "name": "import_verification_flags",
+        "ok": true,
+        "detail": "import-time verification recorded all required checks true"
+      },
+      {
+        "name": "import_verification_per_table",
+        "ok": true,
+        "detail": "import-time per-table rows+schema match recorded"
+      },
+      {
+        "name": "old_tables_unchanged",
+        "ok": true,
+        "detail": "main objects 89 -> 89; missing=0 added=0 changed=0",
+        "details": {
+          "comparison": {
+            "equal": true,
+            "object_count_before": 89,
+            "object_count_after": 89,
+            "missing": [],
+            "added": [],
+            "changed": [],
+            "fingerprint_before": "e83b41fd21e5df2917ba60e3ec0ccb6925286da40c9eb7075326c381d9262ecf",
+            "fingerprint_after": "e83b41fd21e5df2917ba60e3ec0ccb6925286da40c9eb7075326c381d9262ecf"
+          }
+        }
+      }
+    ],
+    "elapsed_seconds": 1.03,
+    "exit_code": 0,
+    "checks_summary": {
+      "n": 16,
+      "ok": 16,
+      "failed": []
+    }
+  },
+  "notes": {
+    "new_objects": [
+      "backtest.industry_panel_history",
+      "backtest.industry_panel_manifest"
+    ],
+    "existing_backtest_objects_unchanged": true,
+    "main_89_objects_unchanged": true,
+    "backup_retention": "保留；未删除（报告/STATUS/KB 登记）",
+    "verification": "scripts/import_industry_panel_history.py 17 checks PASS; scripts/import_backtest_db.py --verify-only PASS (extra tables tolerated)"
+  }
+}

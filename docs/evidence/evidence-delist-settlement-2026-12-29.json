@@ -1,0 +1,567 @@
+{
+  "schema": "evidence-delist-settlement-v1",
+  "created_at": "2026-12-29",
+  "topic": "16 no-cash-compensation delistings / 167 delisted stocks settlement gap: classification, public post-delist quotes, policy simulation (entry-level recompute, NOT engine rerun)",
+  "report": "docs/reports/217_FULL_COMPLETION_2026-12-29.md",
+  "decision": {
+    "adopted": "a_status_quo_keep_UNPROVABLE",
+    "rationale": "No free official cash settlement price; NEEQ/退市板块 only market quotes, not settlement; 4 special cases (swap/cash_offer) would be mis-marked by blanket last-close; 149 unknown needed title-scan; even modelled last-close policies do not clear the B 1% gate (2016/2018 still >1%); no_walk_forward_split is a permanent PARTIAL reason anyway.",
+    "not_adopted": [
+      "blanket last-close mark for all 317",
+      "gap-gated last-close",
+      "cash_offer assumed-exercise fill (deferred; only 5 entries, still >1%)"
+    ],
+    "actions": [
+      "no engine change",
+      "no longhold rerun",
+      "evidence + classification + disclosure only"
+    ]
+  },
+  "longhold_run": {
+    "run_id": "bt-fae446f0d17ac5a8",
+    "verdict": "PARTIAL",
+    "reason_codes": [
+      "no_walk_forward_split",
+      "return_unprovable_ratio_above_threshold"
+    ],
+    "snapshot_hash": "21e65fa5b4334c909f7c1a3a2df7a9642e53823adc13ffa2afdef3fafe011fd9",
+    "totals": {
+      "A": 848,
+      "B": 13606,
+      "U": 66,
+      "E": 2487
+    },
+    "unprovable_total": 439,
+    "unprovable_by_group": {
+      "A": 5,
+      "B": 434
+    },
+    "delist_settlement_missing": {
+      "entries": 317,
+      "unique_codes": 167,
+      "by_group": {
+        "B": 314,
+        "A": 3
+      },
+      "by_cohort_group": {
+        "2016-05-03|B": 29,
+        "2017-05-02|A": 1,
+        "2017-05-02|B": 38,
+        "2018-05-02|A": 1,
+        "2018-05-02|B": 55,
+        "2019-05-06|A": 1,
+        "2019-05-06|B": 91,
+        "2020-05-06|B": 101
+      }
+    },
+    "delisted_entries": {
+      "A": 3,
+      "B": 349
+    },
+    "settled_delisted": {
+      "B": 25,
+      "note": "25 entries; 9 swap codes (000748,600005,600270,000418,600317,600068,600723,002013,600837) = 23 entries + 000666 cash_offer 2 entries"
+    },
+    "delisted_unprovable_other": {
+      "B": {
+        "action_events_partial": 8,
+        "action_events_unresolved_or_skipped": 2
+      }
+    },
+    "threshold": {
+      "max_unprovable_ratio": 0.01,
+      "rule": "both groups A and B must each <= 1%; engine uses max group ratio (event_study.py:959-963)"
+    },
+    "verdict_note": "no_walk_forward_split is a second, permanent reason; even zero UNPROVABLE would leave verdict PARTIAL"
+  },
+  "categories_317": {
+    "verified_no_cash_14_of_16": {
+      "codes": [
+        "000585",
+        "000835",
+        "000861",
+        "000979",
+        "002450",
+        "002505",
+        "300090",
+        "300330",
+        "600074",
+        "600297",
+        "600321",
+        "600656",
+        "603157",
+        "603996"
+      ],
+      "codes_n": 14,
+      "entries_n": 29,
+      "evidence_level": "prior public-notice original-text research (delist-settlement-research-flash.md); 000982 & 002260 absent from 317 (PROVABLE non-delisted in run)"
+    },
+    "title_scan_no_cash_147": {
+      "codes_n": 147,
+      "entries_n": 279,
+      "evidence_level": "title_scan: forced delisting titles (终止上市决定/终止上市公告/退市整理期/摘牌) present; no 现金选择权/换股吸收合并/主动终止上市 title in [out_date-730d, out_date+30d] window",
+      "note": "not original-text verified like the prior 16; all lack settlement price -> stay UNPROVABLE"
+    },
+    "special6_confirmed_non_no_cash": {
+      "codes_n": 6,
+      "entries_n": 9,
+      "swap_merger": [
+        {
+          "stock_code": "000780",
+          "name": "ST平能",
+          "out_date": "2022-01-24",
+          "entries_n": 1,
+          "basis": "龙源电力换股吸收合并平庄能源 (Eastmoney titles 2021-12-20/30, 2022-01-21)"
+        }
+      ],
+      "cash_offer": [
+        {
+          "stock_code": "600705",
+          "name": "中航产融",
+          "out_date": "2025-05-27",
+          "entries_n": 1
+        },
+        {
+          "stock_code": "601028",
+          "name": "玉龙股份",
+          "out_date": "2025-05-27",
+          "entries_n": 1
+        },
+        {
+          "stock_code": "600213",
+          "name": "*ST亚星",
+          "out_date": "2024-10-17",
+          "entries_n": 1
+        },
+        {
+          "stock_code": "600677",
+          "name": "*ST航通",
+          "out_date": "2021-03-18",
+          "entries_n": 4,
+          "offer_price_A": 4.18,
+          "cash_terms_pdf_extracted": true
+        },
+        {
+          "stock_code": "600680",
+          "name": "*ST上普",
+          "out_date": "2019-05-24",
+          "entries_n": 1,
+          "offer_price_A": 6.74,
+          "offer_price_B_USD": 0.416,
+          "cash_terms_pdf_extracted": true
+        }
+      ]
+    },
+    "unclassified": {
+      "codes_n": 0,
+      "entries_n": 0,
+      "note": "all 149 previously-unclassified codes now classified via notice-title scan; see classification_149.json"
+    },
+    "totals": {
+      "codes_n": 167,
+      "entries_n": 317,
+      "check": "14+147+6=167; 29+279+9=317"
+    }
+  },
+  "classification_149": {
+    "method": "title scan: Eastmoney notice API for 127 SZ codes; CNINFO hisAnnouncement query for 22 SH codes that hit Eastmoney HTTP 567; window out_date-730d..out_date+30d; keywords: 终止上市/摘牌/退市整理期/终止上市决定/换股吸收合并/现金选择权/主动终止上市; no PDF bulk; 4 small PDFs for 2 new cash offers",
+    "targets_n": 149,
+    "counts_by_category": {
+      "no_cash_compensation": 147,
+      "cash_offer": 2
+    },
+    "entries_by_category": {
+      "no_cash_compensation": 279,
+      "cash_offer": 5
+    },
+    "evidence_level_counts": {
+      "title_scan": 147,
+      "title_scan+PDF_terms": 2
+    },
+    "scan_sources": {
+      "eastmoney_titles": 127,
+      "cninfo_titles": 22,
+      "eastmoney_http567_fallback": "22 SH codes re-scanned via CNINFO hisAnnouncement query; 600896 retried successfully"
+    }
+  },
+  "new_cash_offer_terms": {
+    "600677": {
+      "name": "*ST航通",
+      "out_date": "2021-03-18",
+      "entries_n": 4,
+      "cohorts": [
+        "2016-05-03",
+        "2017-05-02",
+        "2018-05-02",
+        "2019-05-06"
+      ],
+      "gap_days": 323,
+      "offer_price_A": 4.18,
+      "effective_exercise_A_shares": 196975944,
+      "subject": "除航天科工及限售股股东外的现金选择权股权登记日(2021-02-03)在册全体流通股股东",
+      "apply_period": "2021-02-04~2021-02-08",
+      "apply_code": "706072",
+      "pdf_apply": "https://static.cninfo.com.cn/finalpage/2021-01-29/1209210110.PDF",
+      "pdf_result": "https://static.cninfo.com.cn/finalpage/2021-02-18/1209270021.PDF",
+      "mark_returns": [
+        -0.8365,
+        -0.8072,
+        -0.7298,
+        -0.8009
+      ],
+      "implied_gross_if_cash_offer_filled": [
+        -0.9636,
+        -0.9497,
+        -0.8958,
+        -0.9468
+      ],
+      "terminal_fill": "cash_offer offer_price=4.18 can be filled ONLY under explicit 'assume exercise' policy (same caveat as 000666); exercise is optional/declaration-based, not automatic. If policy rejects assumption -> keep missing.",
+      "swap_or_offer_terms_status": "offer terms extracted (4.18, effective declarations 196,975,944 shares); no ratio needed for cash_offer"
+    },
+    "600680": {
+      "name": "*ST上普",
+      "out_date": "2019-05-24",
+      "entries_n": 1,
+      "cohorts": [
+        "2016-05-03"
+      ],
+      "gap_days": 392,
+      "offer_price_A": 6.74,
+      "offer_price_B_USD": 0.416,
+      "effective_exercise_A_shares": 33393679,
+      "effective_exercise_B_shares": 43440681,
+      "subject": "除中国普天信息产业股份有限公司外的股权登记日在册其他全体股东；A股6.74元/股，B股0.416美元/股",
+      "apply_period": "2019-04-17~2019-04-19",
+      "apply_code_A": "706055",
+      "apply_code_B": "706056",
+      "pdf_apply": "https://static.cninfo.com.cn/finalpage/2019-04-13/1206016903.PDF",
+      "pdf_result": "https://static.cninfo.com.cn/finalpage/2019-04-26/1206102676.PDF",
+      "mark_returns": [
+        -0.837
+      ],
+      "implied_gross_if_cash_offer_filled": [
+        -0.9766
+      ],
+      "terminal_fill": "A-share cash_offer offer_price=6.74 can be filled under explicit 'assume exercise' policy; B-share 0.416 USD is outside A-share run. Exercise optional -> if policy rejects assumption keep missing.",
+      "swap_or_offer_terms_status": "offer terms extracted (A 6.74 / B 0.416 USD; effective A 33,393,679 / B 43,440,681); no ratio needed"
+    },
+    "prior_specials_terms": "000780 swap: ratio / successor price / successor code NOT extracted in this addendum -> keep missing. 600705/601028/600213 cash_offer: offer prices NOT extracted in this addendum (titles confirmed earlier) -> keep missing unless separately pulled. 600677/600680 have offer prices (above)."
+  },
+  "gap_buckets_by_code": {
+    "<=3": 78,
+    "4-7": 16,
+    "8-15": 13,
+    "16-30": 13,
+    "31-60": 34,
+    ">60": 13,
+    "none": 0
+  },
+  "baseline_B_reasons_by_cohort": {
+    "2016-05-03": {
+      "delist_settlement_missing": 29,
+      "action_events_unresolved_or_skipped": 7,
+      "action_events_partial": 20
+    },
+    "2017-05-02": {
+      "delist_settlement_missing": 38,
+      "action_events_partial": 23,
+      "action_events_unresolved_or_skipped": 1
+    },
+    "2018-05-02": {
+      "delist_settlement_missing": 55,
+      "action_events_partial": 18,
+      "price_tail_missing": 10
+    },
+    "2019-05-06": {
+      "delist_settlement_missing": 91,
+      "action_events_partial": 13,
+      "price_tail_missing": 16
+    },
+    "2020-05-06": {
+      "delist_settlement_missing": 101,
+      "action_events_partial": 9,
+      "action_events_unresolved_or_skipped": 1,
+      "price_tail_missing": 2
+    }
+  },
+  "policy_aggregates": {
+    "a_status_quo": {
+      "A_n": 848,
+      "B_n": 13606,
+      "A_valid": 843,
+      "B_valid": 13172,
+      "A_unprovable": 5,
+      "B_unprovable": 434,
+      "B_unprovable_ratio": 0.03189769219462002,
+      "AB_unprovable": 439,
+      "AB_unprovable_ratio": 0.030372215303722153,
+      "median_of_B_medians": -0.06495002538495709,
+      "median_of_B_positive": 0.44202180376610506,
+      "median_of_B_halved": 0.12917079616782293,
+      "median_of_B_delisted": 0.022336140607835956,
+      "median_of_B_density": 0.4056821935910142,
+      "median_of_lift": 1.2037009423833949,
+      "B_valid_coverage": 0.96810230780538,
+      "A_valid_coverage": 0.9941037735849056
+    },
+    "b_all_317_mark": {
+      "A_n": 848,
+      "B_n": 13606,
+      "A_valid": 846,
+      "B_valid": 13486,
+      "A_unprovable": 2,
+      "B_unprovable": 120,
+      "B_unprovable_ratio": 0.008819638394825812,
+      "AB_unprovable": 122,
+      "AB_unprovable_ratio": 0.0084405700844057,
+      "median_of_B_medians": -0.08120076792230746,
+      "median_of_B_positive": 0.42976266837716487,
+      "median_of_B_halved": 0.1539448364336113,
+      "median_of_B_delisted": 0.022336140607835956,
+      "median_of_B_density": 0.39448364336112896,
+      "median_of_lift": 1.2300455572428608,
+      "B_valid_coverage": 0.9911803616051742,
+      "A_valid_coverage": 0.9976415094339622
+    },
+    "b_verified14_only": {
+      "A_n": 848,
+      "B_n": 13606,
+      "A_valid": 843,
+      "B_valid": 13201,
+      "A_unprovable": 5,
+      "B_unprovable": 405,
+      "B_unprovable_ratio": 0.029766279582537115,
+      "AB_unprovable": 410,
+      "AB_unprovable_ratio": 0.028365850283658504,
+      "median_of_B_medians": -0.06596310158850788,
+      "median_of_B_positive": 0.4412928759894459,
+      "median_of_B_halved": 0.13060686015831136,
+      "median_of_B_delisted": 0.022336140607835956,
+      "median_of_B_density": 0.4050131926121372,
+      "median_of_lift": 1.205564833591793,
+      "B_valid_coverage": 0.9702337204174629,
+      "A_valid_coverage": 0.9941037735849056
+    },
+    "c_gap_le_15": {
+      "A_n": 848,
+      "B_n": 13606,
+      "A_valid": 846,
+      "B_valid": 13396,
+      "A_unprovable": 2,
+      "B_unprovable": 210,
+      "B_unprovable_ratio": 0.015434367190945172,
+      "AB_unprovable": 212,
+      "AB_unprovable_ratio": 0.014667220146672202,
+      "median_of_B_medians": -0.07691868363453414,
+      "median_of_B_positive": 0.4334736160569764,
+      "median_of_B_halved": 0.14632567173842667,
+      "median_of_B_delisted": 0.022336140607835956,
+      "median_of_B_density": 0.39786338620912914,
+      "median_of_lift": 1.2202218787413774,
+      "B_valid_coverage": 0.9845656328090548,
+      "A_valid_coverage": 0.9976415094339622
+    },
+    "c_gap_le_30": {
+      "A_n": 848,
+      "B_n": 13606,
+      "A_valid": 846,
+      "B_valid": 13420,
+      "A_unprovable": 2,
+      "B_unprovable": 186,
+      "B_unprovable_ratio": 0.013670439511980008,
+      "AB_unprovable": 188,
+      "AB_unprovable_ratio": 0.013006780130067801,
+      "median_of_B_medians": -0.07832503520390166,
+      "median_of_B_positive": 0.4323538908621246,
+      "median_of_B_halved": 0.14853083629318695,
+      "median_of_B_delisted": 0.022336140607835956,
+      "median_of_B_density": 0.39683564740071037,
+      "median_of_lift": 1.2231871809983432,
+      "B_valid_coverage": 0.98632956048802,
+      "A_valid_coverage": 0.9976415094339622
+    }
+  },
+  "policy_cohort_B_unprovable_ratio": {
+    "a_status_quo": {
+      "2016-05-03": {
+        "B_unprovable_ratio": 0.025145936237090254,
+        "B_unprovable": 56,
+        "B_n": 2227
+      },
+      "2017-05-02": {
+        "B_unprovable_ratio": 0.025801081980857263,
+        "B_unprovable": 62,
+        "B_n": 2403
+      },
+      "2018-05-02": {
+        "B_unprovable_ratio": 0.03039179787623581,
+        "B_unprovable": 83,
+        "B_n": 2731
+      },
+      "2019-05-06": {
+        "B_unprovable_ratio": 0.03813155386081983,
+        "B_unprovable": 120,
+        "B_n": 3147
+      },
+      "2020-05-06": {
+        "B_unprovable_ratio": 0.03647514525500323,
+        "B_unprovable": 113,
+        "B_n": 3098
+      }
+    },
+    "b_all_317_mark": {
+      "2016-05-03": {
+        "B_unprovable_ratio": 0.012123933542882801,
+        "B_unprovable": 27,
+        "B_n": 2227
+      },
+      "2017-05-02": {
+        "B_unprovable_ratio": 0.009987515605493134,
+        "B_unprovable": 24,
+        "B_n": 2403
+      },
+      "2018-05-02": {
+        "B_unprovable_ratio": 0.010252654705236177,
+        "B_unprovable": 28,
+        "B_n": 2731
+      },
+      "2019-05-06": {
+        "B_unprovable_ratio": 0.009215125516364792,
+        "B_unprovable": 29,
+        "B_n": 3147
+      },
+      "2020-05-06": {
+        "B_unprovable_ratio": 0.003873466752743706,
+        "B_unprovable": 12,
+        "B_n": 3098
+      }
+    }
+  },
+  "policy_names_in_table": [
+    "a_status_quo",
+    "b_all_317_mark",
+    "b_all_317_mark_warning",
+    "b_verified14_only",
+    "c_gap_le_15",
+    "c_gap_le_30"
+  ],
+  "recomputed_returns_validation": {
+    "n": 25,
+    "exact": 25,
+    "maxdiff": 0.0
+  },
+  "public_post_delist_quotes": {
+    "conclusion": "Free public 退市板块 (两网及退市公司, NEEQ) market quotes ARE obtainable for at least 3 tested stocks. They are market quotes of tradable shares, NOT a cash settlement price; they start only after relisting (weeks/months after A-share delisting), can be absent at early exit dates, and trade frequency is limited (R中弘1 weekly). No public cash settlement price exists for no-cash forced delistings.",
+    "securities": [
+      {
+        "a_code": "300090",
+        "name": "盛运环保",
+        "out_date": "2020-08-25",
+        "board_code": "400089",
+        "board_name": "盛运5",
+        "quote_id": "0.400089",
+        "first_quote": "2022-06-17 close 0.13",
+        "quote_dates": {
+          "2022-06-24": 0.16,
+          "2023-06-21": 0.56,
+          "2024-06-28": 0.37,
+          "2025-07-04": 0.46
+        },
+        "last_A_close": "2020-08-24 0.12",
+        "mark_returns_in_run": {
+          "2016": -0.9866,
+          "2017": -0.9877,
+          "2019": -0.94,
+          "2020": -0.8737
+        },
+        "illustrative_raw_post_delist_return": {
+          "2017": "(0.16/9.79-1) ~ -98.4%",
+          "2019": "(0.37/2.00-1) = -81.5%",
+          "2020": "(0.46/0.95-1) = -51.6%",
+          "2016": "exit 2021-06-22 before first quote -> unavailable"
+        },
+        "frequency_note": "daily quotes appear in several periods; '5' suffix; volume varies"
+      },
+      {
+        "a_code": "000979",
+        "name": "中弘股份",
+        "out_date": "2018-12-28",
+        "board_code": "400071",
+        "board_name": "R中弘1",
+        "quote_id": "0.400071",
+        "first_quote": "2019-12-06 close 0.23",
+        "quote_dates": {
+          "2022-06-17": 0.15,
+          "2023-06-21": 0.14,
+          "2024-06-28": 0.08,
+          "2025-07-04": 0.09
+        },
+        "last_A_close": "2018-12-27 0.22",
+        "mark_returns_in_run": {
+          "2018": -0.8406
+        },
+        "illustrative_raw_post_delist_return": {
+          "2018": "(0.14/1.38-1) = -89.9%"
+        },
+        "frequency_note": "weekly only (klt=102 weekly bars; dates 2019-12-06, 12-13, 12-20, ...; suffix 1)"
+      },
+      {
+        "a_code": "000861",
+        "name": "海印股份",
+        "out_date": "2024-09-18",
+        "board_code": "400251",
+        "board_name": "海印5",
+        "quote_id": "0.400251",
+        "first_quote": "2024-11-15 close 0.59",
+        "quote_dates": {
+          "2025-07-01": 0.25,
+          "2025-07-04": 0.25
+        },
+        "last_A_close": "2024-08-05 0.62",
+        "mark_returns_in_run": {
+          "2020": -0.7784
+        },
+        "illustrative_raw_post_delist_return": {
+          "2020": "(0.25/2.82-1) = -91.1%"
+        },
+        "frequency_note": "daily quotes from 2024-11-18 onwards in fetched window; suffix 5"
+      }
+    ],
+    "urls": {
+      "eastmoney_suggest": "https://searchapi.eastmoney.com/api/suggest/get?input=<名称>&type=14&token=D43BF722C8E33BDC906FB84D85E326E8",
+      "eastmoney_kline": "https://push2his.eastmoney.com/api/qt/stock/kline/get?secid=0.<400xxx>&fields1=f1,f2,f3&fields2=f51,f52,f53,f54,f55,f56&klt=101|102&fqt=1&beg=YYYYMMDD&end=YYYYMMDD",
+      "eastmoney_quote": "https://push2.eastmoney.com/api/qt/stock/get?secid=0.<400xxx>&fields=f57,f58,f43,f60,f107,f152",
+      "neeq_two_net_delist_page": "https://www.neeq.com.cn/nq/T3-quotationTwo.html (HTTP 200, title 两网及退市公司股票行情)",
+      "neeq_rule": "https://www.neeq.com.cn/other/200030303.html (HTTP 200, title 两网公司及退市公司股票转让办法)",
+      "neeq_quote_api": "POST https://www.neeq.com.cn/nqhqController/nqhq_en.do returned HTTP 500 with posted params (not successfully used); official page exists but actual quotes were proved via Eastmoney"
+    },
+    "availability_caveats": "web_fetch HTTP 200 for Eastmoney suggest/kline; several repeated curl calls hit 'server closed abruptly'/socket interruptions; KB docs/STATUS note push2/push2his host was previously IP-blocked (reports/61) -> usable for spot evidence, not a dependable bulk pipeline without retry/proxy review. web_search tool returned 401 auth failure; evidence gathered via web_fetch/direct HTTP."
+  },
+  "recommendation": {
+    "this_round": "a_status_quo: keep UNPROVABLE for the 317/167; do NOT enable blanket last-close mark; no main longhold rerun needed; add evidence/disclosure docs/STATUS/KB + review",
+    "why": [
+      "167 codes now: 14 prior-verified no_cash (29 entries) + 147 title-scan forced-delist no-cash (279 entries) + 6 special (9 entries: 000780 swap; 600705/601028/600213/600677/600680 cash_offer); no unknown",
+      "blanket b would mis-mark all 9 special entries: 000780 (+206.72% last-close), 601028 (+94.74%), 600213 (-10.42%), 600705 (-1.40%); new cash_offer 600677 (4 entries) last-close marks -83.65/-80.72/-72.98/-80.09% vs cash-offer implied gross -96.36/-94.97/-89.58/-94.68%, 600680 mark -83.70% vs cash-offer implied -97.66%",
+      "corrected no-cash-only b (161 codes/308 entries; excludes 6 special): B unprovable 434->129; per-window 1.3022/1.0404/1.0619/0.9851/0.4842% -> 2016, 2017, 2018 still >1%; total AB 131; verdict remains PARTIAL due to no_walk_forward_split",
+      "b-all still leaves 2016 B 1.2124% and 2018 B 1.0253% >1%; b14 all five >1%; c15/c30 all >1%",
+      "free 退市板块 quotes are market quotes (400089/400071/400251), not cash settlement; delayed start, limited frequency, direction vs last-close not uniform"
+    ],
+    "if_reference_policy_must_be_adopted": "classification now available by title scan for 149 codes (review 147 title-scan status before allowlist); opt-in flag only for confirmed no_cash allowlist (161 codes/308 entries); exclude 6 special codes; fill new cash offers 600677 (4.18) & 600680 (A 6.74) only under explicit 'assume exercise' policy (000666 precedent), else missing; 000780 swap and 600705/601028/600213 need terms/offers not yet extracted -> keep missing; label as modelled sensitivity, not settled, separate run/report + independent review. After corrected b (129 B unprov) and settling new cash offers 5 entries (B 129->124: 27/24/28/30/15 by cohort), remaining threshold work is 5 non-delist fixes in 2016 + 1 in 2018 (then B <=1 in all windows). Without settling new cash offers, corrected b needs 10 more reductions (2016 7, 2017 1, 2018 2).",
+    "other_directions": [
+      "classification of 149 codes completed by title scan (147 no_cash, 2 cash_offer); residual unknown 0; review 147 title-scan status if it is to be used as an allowlist",
+      "fillable new cash_offer TerminalInfo candidates: 600677 offer 4.18 (4 entries), 600680 A offer 6.74 (1 entry), under assumed-exercise policy; if filled+rerun, B unprovable 434->429 (per-window 2.4248/2.5385/3.0026/3.7814/3.6475%), still all >1%",
+      "non-delist UNPROVABLE: B baseline action_events_partial 83, price_tail_missing 28, action_events_unresolved_or_skipped 9; after corrected b + new cash offers remaining B 27/24/28/30/15 -> need 5 fewer in 2016 and 1 fewer in 2018 for B<=1%",
+      "walk_forward split is a separate permanent PARTIAL reason; not solvable by delist policy",
+      "post-delist residual valuation needs new free source (400xxx), 167->board code mapping, action coverage and new engine policy; not a cash settlement price"
+    ],
+    "this_round_note": "unchanged: policy a (keep UNPROVABLE), no engine change, no rerun; add this classification and evidence to reports/STATUS/KB + independent review. 16-code wording is incomplete: use final composition wording: 14 prior-verified no_cash (29 entries) + 147 title-scan forced-delist no-cash (279 entries) + 6 special (9 entries); all 161 no_cash codes/308 entries lack settlement price -> UNPROVABLE.",
+    "report_wording": "已核实(公告原文) no_cash 14 只/29 条 + 公告标题扫描强制退市且无现金选择权/换股/主动退市标题 147 只/279 条 + 特殊 6 只/9 条（000780 换股 1 条；600705/601028/600213/600677/600680 现金选择权 8 条）；无 unknown。所有 161 只 no_cash/308 条仍仅有“无现金补偿/无现金结算价”证据，保持 UNPROVABLE。原“16 条”名单只覆盖本 run 的 14 只/29 条，严重不完整。"
+  },
+  "sources": [
+    ".planning/2026-12-29-full-completion/delist16/RECON.md",
+    ".planning/2026-12-29-full-completion/delist16/numbers.json",
+    ".planning/2026-12-29-full-completion/delist16/policy_aggregates.json",
+    ".planning/2026-12-29-full-completion/delist16/classification_149.{json,csv}",
+    ".planning/2026-12-17-backtest-completion/delist-settlement-research-flash.md"
+  ]
+}
