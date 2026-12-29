@@ -150,6 +150,68 @@ def test_ablation_single_cohort_runs_per_condition():
         assert r["aggregate"]["n_cohorts"] == 1
 
 
+def test_ablation_subruns_inherit_execution_parameters(monkeypatch):
+    """Ablation sub-runs must inherit every execution assumption of the baseline.
+
+    Regression for the 2026-12-29 review must-fix: the recursive call omitted
+    suspension_action_policy/exit_policy/exit_defer_max_days/
+    entry_suspension_defer_days/bridge_suspended_day_events/
+    settle_suspended_through_delisting, so sub-run aggregates were confounded by
+    the defaults (fixed exit / 250 / 0 / False / False) instead of being a pure
+    condition-removal ablation.
+    """
+    import app.core.backtest.event_study as event_study_module
+
+    captured: list[dict] = []
+    original = event_study_module.run_event_study
+
+    def _record(*args, **kwargs):
+        captured.append(kwargs)
+        return original(*args, **kwargs)
+
+    monkeypatch.setattr(event_study_module, "run_event_study", _record)
+    data = make_fixture()
+    payload = event_study_module.run_event_study(
+        data,
+        rule=_rule(),
+        formation_dates=["2019-05-01"],
+        holding_days=40,
+        benchmark_id="BM",
+        run_ablation=True,
+        min_A=2,
+        min_B=2,
+        max_u_ratio=0.05,
+        max_unprovable_ratio=0.05,
+        entry_defer_days=2,
+        require_limit_data=False,
+        rights_policy="decline",
+        suspension_action_policy="bridge_to_next_tradable_bar",
+        exit_policy="next_tradable_on_suspension",
+        exit_defer_max_days=90,
+        entry_suspension_defer_days=90,
+        bridge_suspended_day_events=True,
+        settle_suspended_through_delisting=True,
+    )
+    sub_calls = [kw for kw in captured if kw.get("run_ablation") is False]
+    assert len(sub_calls) == 2 == len(payload["ablation"]["runs"])
+    expected = {
+        "suspension_action_policy": "bridge_to_next_tradable_bar",
+        "exit_policy": "next_tradable_on_suspension",
+        "exit_defer_max_days": 90,
+        "entry_suspension_defer_days": 90,
+        "bridge_suspended_day_events": True,
+        "settle_suspended_through_delisting": True,
+        "entry_defer_days": 2,
+        "require_limit_data": False,
+        "rights_policy": "decline",
+    }
+    for kw in sub_calls:
+        for key, value in expected.items():
+            assert kw[key] == value, key
+        assert kw["run_ablation"] is False
+        assert kw["include_entries"] is False
+
+
 def test_delisted_holding_settled_is_provable_and_unsettled_is_unprovable():
     # S5 在 2019-06-14 退市（B 组，形成日 2019-05-01 仍上市、持有到 exit 约 2019-07-01）
     settled = make_fixture(delisting=("S5", dt.date(2019, 6, 14), True))
