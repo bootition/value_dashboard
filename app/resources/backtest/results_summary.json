@@ -1,0 +1,243 @@
+{
+  "schema": "backtest_results_summary_v1",
+  "updated_at": "2026-12-29",
+  "notes": "研究近似摘要：非官方 PIT 认证、不构成 alpha/OOS/投资建议；只列已落盘 run 的 verdict、A/B/U/E 计数与要点。PARTIAL / INSUFFICIENT_SAMPLE 不是成功结论；primary/extended 的 CERTIFIED 仅指数据门禁通过，且其 OOS lift 反向下行。完整身份/证据见 docs/evidence/evidence-backtest-extras-2026-12-29.json、runs/*.summary.json 与 docs/reports/217。",
+  "runs": [
+    {
+      "key": "primary",
+      "run_id": "bt-a6d230f50db6e4e8",
+      "label": "主回测 2016–2024（9 窗，数据门禁 CERTIFIED）",
+      "verdict": "CERTIFIED",
+      "reason_codes": [],
+      "counts": {
+        "A": 1947,
+        "B": 29339,
+        "U": 74,
+        "E": 4737
+      },
+      "highlights": [
+        {
+          "label": "lift 中位",
+          "value": "1.281119"
+        },
+        {
+          "label": "OOS 3 窗 lift 中位",
+          "value": "0.832679"
+        },
+        {
+          "label": "OOS A 密度 / B 密度",
+          "value": "41.98% / 50.37%"
+        },
+        {
+          "label": "OOS A 胜窗",
+          "value": "1/3"
+        }
+      ],
+      "note": "CERTIFIED 是数据门禁，不是 alpha 证书；OOS 3 窗 lift 0.832679、A 胜 1/3（反向）→ 无 alpha 结论。见 reports/214。"
+    },
+    {
+      "key": "extended",
+      "run_id": "bt-76a83db3c2c8f1e0",
+      "label": "扩展回测 2016–2025（10 窗，数据门禁 CERTIFIED）",
+      "verdict": "CERTIFIED",
+      "reason_codes": [],
+      "counts": {
+        "A": 2121,
+        "B": 33953,
+        "U": 132,
+        "E": 5037
+      },
+      "highlights": [
+        {
+          "label": "lift 中位",
+          "value": "1.183540"
+        },
+        {
+          "label": "OOS 4 窗 lift 中位",
+          "value": "0.814720"
+        },
+        {
+          "label": "OOS A 密度 / B 密度",
+          "value": "39.20% / 48.21%"
+        },
+        {
+          "label": "OOS A 胜窗",
+          "value": "1/4"
+        }
+      ],
+      "note": "CERTIFIED 是数据门禁，不是 alpha 证书；OOS 4 窗 lift 0.814720、A 胜 1/4（反向）→ 无 alpha 结论。见 reports/214。"
+    },
+    {
+      "key": "longhold_5y",
+      "run_id": "bt-fae446f0d17ac5a8",
+      "label": "5 年持有近似（exploratory，5 窗）",
+      "verdict": "PARTIAL",
+      "reason_codes": [
+        "no_walk_forward_split",
+        "return_unprovable_ratio_above_threshold"
+      ],
+      "counts": {
+        "A": 848,
+        "B": 13606,
+        "U": 66,
+        "E": 2487
+      },
+      "highlights": [
+        {
+          "label": "lift 中位",
+          "value": "1.203701"
+        },
+        {
+          "label": "A 密度中位 / B 密度中位",
+          "value": "41.07% / 40.57%"
+        },
+        {
+          "label": "A 中位回报 / B 中位回报",
+          "value": "+4.26% / −6.50%"
+        }
+      ],
+      "note": "exploratory；5 窗重叠非 iid；UNPROVABLE 439/14,454（B 434，退市结算缺口），median/halved 仅 PROVABLE 子样本、低估 B 退市风险；2020 窗反向；不称 OOS/alpha/可信。"
+    },
+    {
+      "key": "longhold_5y_costs",
+      "run_id": "bt-66ff073e2bb15892",
+      "label": "5 年持有 + 交易成本（opt-in）",
+      "verdict": "PARTIAL",
+      "reason_codes": [
+        "no_walk_forward_split",
+        "return_unprovable_ratio_above_threshold"
+      ],
+      "counts": {
+        "A": 848,
+        "B": 13606,
+        "U": 66,
+        "E": 2487
+      },
+      "highlights": [
+        {
+          "label": "lift 中位（net）",
+          "value": "1.205516"
+        },
+        {
+          "label": "A 中位净回报 / B 中位净回报",
+          "value": "+4.05% / −6.68%"
+        },
+        {
+          "label": "A 中位毛回报 / B 中位毛回报",
+          "value": "+4.26% / −6.50%"
+        },
+        {
+          "label": "net 行数 / 全部 net<gross",
+          "value": "14,015 / 是"
+        }
+      ],
+      "note": "成本假设：佣金 0.00025 双边、过户 0.00001 双边、滑点 5bps 双边、印花税仅卖出（2016-01-01..2023-08-27 0.10%；2023-08-28 起 0.05%）；benchmark 未扣成本（good_outcome 用 net 对 gross 000300 TR，保守）；最低 5 元佣金、价格冲击、红利税、融资成本未建模；非 alpha。"
+    },
+    {
+      "key": "longhold_10y",
+      "run_id": "bt-376b38e52165533e",
+      "label": "10 年持有（仅 2016 单 cohort）",
+      "verdict": "PARTIAL",
+      "reason_codes": [
+        "no_walk_forward_split",
+        "return_unprovable_ratio_above_threshold"
+      ],
+      "counts": {
+        "A": 115,
+        "B": 2227,
+        "U": 2,
+        "E": 500
+      },
+      "highlights": [
+        {
+          "label": "lift",
+          "value": "1.653836"
+        },
+        {
+          "label": "A 密度 / B 密度",
+          "value": "28.32% / 16.50%"
+        },
+        {
+          "label": "A 中位 / B 中位",
+          "value": "+8.23% / −17.47%"
+        },
+        {
+          "label": "A/B 不可得率",
+          "value": "1.739% / 8.307%"
+        }
+      ],
+      "note": "单 cohort 非独立；2017–2020 的 10 年 exit 在 2027–2030、数据不可得，未定义；该 run 无成本/net；UNPROVABLE 187（退市结算缺口 150 等）；不称 alpha/OOS。"
+    },
+    {
+      "key": "joint_screen",
+      "run_id": "bt-b2a58b8e99b839b8",
+      "label": "行业四维 × 个股联合筛选（研究近似，8 窗）",
+      "verdict": "PARTIAL / INSUFFICIENT_SAMPLE",
+      "reason_codes": [
+        "uncertified_industry_panel_research_only",
+        "no_walk_forward_split",
+        "insufficient_sample"
+      ],
+      "counts": {
+        "A": 0,
+        "B": 26614,
+        "U": 2,
+        "E": 4368
+      },
+      "highlights": [
+        {
+          "label": "八窗 A",
+          "value": "0"
+        },
+        {
+          "label": "八窗 verdict",
+          "value": "全部 INSUFFICIENT_SAMPLE"
+        },
+        {
+          "label": "B（描述性，非 A 表现）",
+          "value": "26,614"
+        }
+      ],
+      "note": "未认证行业 as-of 研究近似；audit pit_only=false、backtest_eligible=false、industry_scope_mode=asof_uncertified_research；四维阈值（roic>=0.15、vol<=0.15、leader>=0.66、fcf>=0.80）无行业交集 → A=0；2016/2017 另有 ROIC 5y 历史 100% 不可评；非引擎 bug；不做看结果调阈值；B 密度/中位数仅描述、不能当 alpha；D-N1..D-N4 见 reports/217 §9。"
+    },
+    {
+      "key": "longhold_5y_ablation",
+      "run_id": "bt-6126d1c6e7d2d439",
+      "label": "5 年持有消融（base + 4 个去除条件子 run）",
+      "verdict": "PARTIAL",
+      "reason_codes": [
+        "no_walk_forward_split",
+        "return_unprovable_ratio_above_threshold"
+      ],
+      "counts": {
+        "A": 848,
+        "B": 13606,
+        "U": 66,
+        "E": 2487
+      },
+      "highlights": [
+        {
+          "label": "基线 lift / 密度 A / 密度 B",
+          "value": "1.203701 / 41.07% / 40.57%"
+        },
+        {
+          "label": "去 stock.roe：lift / Δ密度 A",
+          "value": "1.214216 / +3.99pp"
+        },
+        {
+          "label": "去 stock.ocf_to_net_profit：lift / Δ密度 A",
+          "value": "1.142536 / +0.70pp"
+        },
+        {
+          "label": "去 stock.debt_ratio：lift / Δ密度 A",
+          "value": "1.188660 / +0.29pp"
+        },
+        {
+          "label": "去 stock.net_margin：lift / Δ密度 A",
+          "value": "1.122613 / +0.21pp"
+        }
+      ],
+      "note": "消融 exploratory（5 窗、同基线；子 run 继承全部执行参数，见 17de7a2 修复，复核 PASS 附录 F）；基线 aggregate 与无成本 longhold_5y 一致；4 个子 run 全部 PARTIAL（同两原因）。仅去 stock.roe 略增 lift/密度 A，其余 3 条件 lift 下降；不构成 alpha，基线仍 UNPROVABLE 比例超阈值。子 run A/B/U/E 计数未在引擎 ablation payload 中提供（仅 aggregate/delta）；详见 reports/217 §9 与 runs/longhold_5y_ablation.summary.json。"
+    }
+  ]
+}
