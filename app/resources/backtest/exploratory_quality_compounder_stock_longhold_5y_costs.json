@@ -1,0 +1,68 @@
+{
+  "name": "exploratory_quality_compounder_stock_longhold_5y_costs",
+  "mode": "research_ab",
+  "rule": {
+    "name": "exploratory_quality_compounder_stock",
+    "match": "all",
+    "conditions": [
+      {"field": "stock.roe", "op": ">=", "value": 0.15},
+      {"field": "stock.ocf_to_net_profit", "op": ">=", "value": 0.8},
+      {"field": "stock.debt_ratio", "op": "<=", "value": 0.6},
+      {"field": "stock.net_margin", "op": ">=", "value": 0.1}
+    ],
+    "eligible": {
+      "include_st": false,
+      "include_suspended": false,
+      "min_listing_years": 1
+    }
+  },
+  "formation": {
+    "frequency": "annual",
+    "start": "2016-01-01",
+    "end": "2020-12-31",
+    "holding_days": 1250
+  },
+  "market": {
+    "taxonomy": "csrc_2012",
+    "level": "L1",
+    "lookback_years": 5,
+    "hurdle": 0.08,
+    "hurdle_basis": "after_tax"
+  },
+  "benchmark_id": "000300",
+  "good_outcome": {
+    "kind": "beat_benchmark"
+  },
+  "thresholds": {
+    "min_A": 20,
+    "min_B": 50,
+    "max_u_ratio": 0.05,
+    "max_unprovable_ratio": 0.01
+  },
+  "execution": {
+    "rights_policy": "decline",
+    "entry_defer_days": 5,
+    "require_limit_data": true,
+    "suspension_action_policy": "bridge_to_next_tradable_bar",
+    "exit_policy": "next_tradable_on_suspension",
+    "exit_defer_max_days": 500,
+    "entry_suspension_defer_days": 90,
+    "bridge_suspended_day_events": true,
+    "settle_suspended_through_delisting": true,
+    "transaction_costs": {
+      "commission_rate": 0.00025,
+      "transfer_fee_rate": 0.00001,
+      "slippage_bps": 5.0,
+      "stamp_duty_sell_schedule": [
+        {"effective_from": "2016-01-01", "rate": 0.001},
+        {"effective_from": "2023-08-28", "rate": 0.0005}
+      ]
+    }
+  },
+  "research": {
+    "run_ablation": false,
+    "longhold_5y_exploratory": true,
+    "transaction_cost_model": true,
+    "design_note": "Approximate 5-year holding A/B exploratory study WITH opt-in event-study transaction costs: same quality-compounder rule / eligible / thresholds / execution / benchmark / csrc_2012 L1 market settings as longhold_5y; formation annual May-first-trading-day 2016-2020 (5 cohorts), holding_days=1250; no walk_forward split, no rule re-selection, no OOS/roll-forward/alpha claim; verdict expected PARTIAL/exploratory. Cost model applies on each PROVABLE A/B entry: buy at entry open and sell at exit close. buy_rate = commission 0.025% (0.00025, both sides) + transfer fee 0.001% (0.00001, both sides) + slippage 5 bps (0.0005, both sides); sell_rate = buy_rate + stamp duty on sell, where stamp duty is 0.10% (0.001) for sell dates 2016-01-01..2023-08-27 and 0.05% (0.0005) from 2023-08-28 (public A-share stamp-duty schedule; 2023-08-28 cut). net_return = (1+gross_return)*(1-buy_rate)*(1-sell_rate)-1. Assumptions/limitations: commission is a simplified flat 0.025% both sides (common online-broker rate; historical rates varied); per-trade minimum CNY 5 commission is NOT modelled; transfer fee is a simplified constant 0.001% both sides (actual public schedule changed over time, e.g. 0.002% before 2022-04-29, not modelled here); slippage is a flat 5 bps each side with no volume/impact model; no dividend/capital-gains tax or financing cost; rates are common public reference values, not broker-specific quotes, research approximation only. Cost rates are applied on the actual dates used by the engine: entry at the (possibly deferred) entry-date open and exit at the (possibly deferred or terminal-settled) exit date; for opt-in suspended-through-delisting swap_merger terminal settlements the exit is a settlement date, not a market close, so applying sell-side rates there is a simplifying assumption. The 000300 total-return benchmark is NOT cost-adjusted, so comparing net stock return with the gross benchmark is conservative. When costs are enabled, good_outcome=beat_benchmark is evaluated on net_return; density/lift therefore use net good_outcome. Per-entry gross_return and the original cohort/aggregate median_return_* keys remain GROSS unchanged; net metrics are added as new keys (per-entry net_return and cost_rates; cohort A/B stats median_return_net/mean_return_net/positive_ratio_net/halved_ratio_net and metrics median_return_A_net etc.; aggregate median_return_A_net_median/median_return_B_net_median/positive_ratio_*_net_median/halved_ratio_*_net_median). U group entries and UNPROVABLE/missing-data A/B entries are not costed (net_return/cost_rates null). warnings include TRANSACTION_COSTS_APPLIED:<rates>; payload.costs and audit record the applied model. Exits 2021-2026; expected PARTIAL reasons include no_walk_forward_split and possibly return_unprovable_ratio_above_threshold, as in the gross 5y run."
+  }
+}

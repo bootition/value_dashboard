@@ -17,6 +17,7 @@
 from __future__ import annotations
 
 import datetime as dt
+import math
 from collections import Counter
 from collections.abc import Iterable, Mapping
 from typing import Any
@@ -276,6 +277,165 @@ def _is_good(
     raise BacktestError(f"unknown good_outcome kind: {kind!r}")
 
 
+TRANSACTION_COSTS_MODEL_VERSION = "event_study_transaction_costs_v1"
+UNCERTIFIED_INDUSTRY_SCOPE_MODE = "asof_uncertified_research"
+UNCERTIFIED_INDUSTRY_WARNING = "UNCERTIFIED_INDUSTRY_MEMBERSHIP_RESEARCH_ONLY"
+UNCERTIFIED_INDUSTRY_REASON = "uncertified_industry_panel_research_only"
+
+
+def _as_rate(value: Any, label: str) -> float:
+    try:
+        out = float(value)
+    except (TypeError, ValueError) as exc:
+        raise BacktestError(f"{label} must be numeric: {value!r}") from exc
+    if not math.isfinite(out) or out < 0.0:
+        raise BacktestError(f"{label} must be finite and >= 0: {value!r}")
+    return out
+
+
+def normalize_transaction_costs(spec: Mapping[str, Any] | None) -> dict[str, Any] | None:
+    """Normalize the opt-in event-study transaction-cost model.
+
+    None / an empty mapping means costs are OFF (legacy payload unchanged).
+    An explicit mapping must carry commission_rate, transfer_fee_rate and
+    slippage_bps plus either stamp_duty_sell (flat) or
+    stamp_duty_sell_schedule ([{effective_from, rate}, ...]).  Per-trade
+    minimum commission is deliberately not modelled (see min_commission_note).
+    """
+    if spec is None:
+        return None
+    if not isinstance(spec, Mapping):
+        raise BacktestError("transaction_costs must be an object or null")
+    if not spec:
+        return None
+    for key in ("commission_rate", "transfer_fee_rate", "slippage_bps"):
+        if key not in spec:
+            raise BacktestError(
+                f"transaction_costs.{key} is required (explicit opt-in cost model)"
+            )
+    commission = _as_rate(spec["commission_rate"], "transaction_costs.commission_rate")
+    transfer = _as_rate(spec["transfer_fee_rate"], "transaction_costs.transfer_fee_rate")
+    slippage_bps = _as_rate(spec["slippage_bps"], "transaction_costs.slippage_bps")
+    if commission >= 1.0 or transfer >= 1.0 or slippage_bps >= 10000.0:
+        raise BacktestError("transaction_costs rates must be < 1 (slippage < 10000 bps)")
+    schedule_raw = spec.get("stamp_duty_sell_schedule")
+    if isinstance(schedule_raw, (list, tuple)) and len(schedule_raw) == 0:
+        schedule_raw = None
+    flat_raw = spec.get("stamp_duty_sell")
+    if schedule_raw is not None and flat_raw is not None:
+        raise BacktestError(
+            "transaction_costs: give either stamp_duty_sell or "
+            "stamp_duty_sell_schedule, not both"
+        )
+    schedule: list[dict[str, Any]] = []
+    flat: float | None = None
+    if schedule_raw is not None:
+        if not isinstance(schedule_raw, (list, tuple)):
+            raise BacktestError("transaction_costs.stamp_duty_sell_schedule must be a list")
+        seen_days: set[dt.date] = set()
+        for idx, entry in enumerate(schedule_raw):
+            if not isinstance(entry, Mapping):
+                raise BacktestError(f"stamp_duty_sell_schedule[{idx}] must be an object")
+            eff = as_date(entry.get("effective_from"))
+            if eff is None:
+                raise BacktestError(
+                    f"stamp_duty_sell_schedule[{idx}].effective_from is required"
+                )
+            if eff in seen_days:
+                raise BacktestError(
+                    f"stamp_duty_sell_schedule has duplicate effective_from {eff}"
+                )
+            seen_days.add(eff)
+            rate = _as_rate(entry.get("rate"), f"stamp_duty_sell_schedule[{idx}].rate")
+            if rate >= 1.0:
+                raise BacktestError(f"stamp_duty_sell_schedule[{idx}].rate must be < 1")
+            schedule.append({"effective_from": eff.isoformat(), "rate": rate})
+        schedule.sort(key=lambda r: r["effective_from"])
+    elif flat_raw is not None:
+        flat = _as_rate(flat_raw, "transaction_costs.stamp_duty_sell")
+        if flat >= 1.0:
+            raise BacktestError("transaction_costs.stamp_duty_sell must be < 1")
+    else:
+        raise BacktestError(
+            "transaction_costs requires stamp_duty_sell or stamp_duty_sell_schedule"
+        )
+    slippage_rate = slippage_bps / 10000.0
+    buy_rate = commission + transfer + slippage_rate
+    return {
+        "enabled": True,
+        "model_version": TRANSACTION_COSTS_MODEL_VERSION,
+        "commission_rate": commission,
+        "transfer_fee_rate": transfer,
+        "slippage_bps": slippage_bps,
+        "slippage_rate": slippage_rate,
+        "stamp_duty_sell": flat,
+        "stamp_duty_sell_schedule": schedule,
+        "buy_rate": buy_rate,
+        "min_commission_modeled": False,
+        "min_commission_note": "not modelled; per-trade minimum commission (e.g. CNY 5) ignored",
+        "benchmark_cost_adjustment": "none; benchmark stays gross total return (conservative comparison)",
+        "good_outcome_basis": "net_return",
+        "gross_fields_unchanged": True,
+        "formula": "net_return=(1+gross_return)*(1-buy_rate)*(1-sell_rate)-1",
+    }
+
+
+def _stamp_duty_sell_rate(costs: Mapping[str, Any], sell_day: dt.date) -> float:
+    """Sell-side stamp duty effective on sell_day (schedule or flat; fail-closed)."""
+    schedule = costs.get("stamp_duty_sell_schedule") or []
+    if schedule:
+        applicable = [
+            r for r in schedule
+            if dt.date.fromisoformat(str(r["effective_from"])) <= sell_day
+        ]
+        if not applicable:
+            raise BacktestError(
+                f"transaction_costs stamp_duty_sell_schedule has no entry effective on {sell_day}; "
+                "refusing to default stamp duty to 0"
+            )
+        return float(applicable[-1]["rate"])
+    flat = costs.get("stamp_duty_sell")
+    if flat is None:
+        raise BacktestError("transaction_costs stamp duty rate missing")
+    return float(flat)
+
+
+def transaction_cost_rates(costs: Mapping[str, Any], sell_day: dt.date) -> dict[str, float]:
+    """Buy (entry open) / sell (exit close) cost rates for one A/B entry."""
+    buy_rate = float(costs["buy_rate"])
+    stamp = _stamp_duty_sell_rate(costs, sell_day)
+    sell_rate = buy_rate + stamp
+    return {
+        "buy_rate": buy_rate,
+        "sell_rate": sell_rate,
+        "commission_rate": float(costs["commission_rate"]),
+        "transfer_fee_rate": float(costs["transfer_fee_rate"]),
+        "slippage_rate": float(costs["slippage_rate"]),
+        "slippage_bps": float(costs["slippage_bps"]),
+        "stamp_duty_sell_rate": stamp,
+        "buy_stamp_duty_rate": 0.0,
+    }
+
+
+def net_return_after_costs(gross_return: float, rates: Mapping[str, float]) -> float:
+    return float(
+        (1.0 + float(gross_return)) * (1.0 - float(rates["buy_rate"]))
+        * (1.0 - float(rates["sell_rate"])) - 1.0
+    )
+
+
+def _transaction_costs_label(costs: Mapping[str, Any]) -> str:
+    schedule = costs.get("stamp_duty_sell_schedule") or []
+    stamp_txt = (
+        ",".join(f"{r['effective_from']}:{r['rate']}" for r in schedule)
+        if schedule else f"flat:{costs.get('stamp_duty_sell')}"
+    )
+    return (
+        f"commission={costs['commission_rate']};transfer={costs['transfer_fee_rate']};"
+        f"slippage_bps={costs['slippage_bps']};stamp_duty_sell={stamp_txt}"
+    )
+
+
 def _counts(counter: Counter[str]) -> dict[str, int]:
     return {k: int(v) for k, v in sorted(counter.items())}
 
@@ -293,26 +453,46 @@ def classify_universe(
     hurdle: float = 0.10,
     hurdle_basis: str = "after_tax",
     panel: dict[str, Any] | None = None,
+    allow_uncertified_industry_scope: bool = False,
 ) -> dict[str, Any]:
-    """在形成日按 PIT 数据把上市股票全集分为 A/B/U/E（并披露未上市/已退市等池外项）。"""
+    """在形成日按 PIT 数据把上市股票全集分为 A/B/U/E（并披露未上市/已退市等池外项）。
+
+    ``allow_uncertified_industry_scope`` is an explicit research-only opt-in:
+    when True and the rule references ``industry.*``, classification uses the
+    mode "A" as-of uncertified panel and ``industry_as_of(certified_only=False)``.
+    Default (False) keeps the strict PIT fail-closed P-panel path unchanged.
+    """
     T = as_date(formation_date)
     if T is None:
         raise BacktestError("formation_date required")
+    if not isinstance(allow_uncertified_industry_scope, bool):
+        raise BacktestError("allow_uncertified_industry_scope must be boolean")
     calendar = data.calendar()
     if not calendar.has(T):
         raise BacktestError(f"formation_date {T} is not a trading day in the data calendar")
     eff_cutoff = _closed_cutoff(T, cutoff)
     norm = normalize_rule(rule)
+    has_industry_conditions = any(c["scope"] == "industry" for c in norm["conditions"])
+    relaxed_industry_scope = bool(
+        allow_uncertified_industry_scope and has_industry_conditions
+    )
     supp_present = bool(data.annual_metric_supplement_manifest().get("present"))
     annual_policy = ANNUAL_METRIC_VALUE_POLICY + (
         "; +baostock_original_derived_fill_missing_target_year_only" if supp_present else ""
     )
     if panel is None:
         panel = compute_industry_panel(
-            data, T, mode="P", taxonomy=taxonomy, level=level, cutoff=eff_cutoff,
+            data, T, mode=("A" if relaxed_industry_scope else "P"),
+            taxonomy=taxonomy, level=level, cutoff=eff_cutoff,
             lookback_years=lookback_years, hurdle=hurdle, hurdle_basis=hurdle_basis,
         )
-    if panel.get("mode") != "P" or not panel.get("backtest_eligible"):
+    if relaxed_industry_scope:
+        if panel.get("mode") != "A" or panel.get("backtest_eligible"):
+            raise FutureDataError(
+                "uncertified-industry research scope requires an as-of mode A panel "
+                "(backtest_eligible=false); PIT P or latest-restated L panel is not accepted"
+            )
+    elif panel.get("mode") != "P" or not panel.get("backtest_eligible"):
         raise FutureDataError("A/B classification requires PIT (P) panel; L/latest_restated is not replayable")
     panel_values: dict[tuple[str, str], dict[str, Any]] = {}
     for row in panel["rows"]:
@@ -392,7 +572,8 @@ def classify_universe(
             continue
         # 规则求值：行业面板 + PIT 股票年度指标
         ind = data.industry_as_of(
-            code, eff_cutoff, taxonomy=taxonomy, level=level, certified_only=True
+            code, eff_cutoff, taxonomy=taxonomy, level=level,
+            certified_only=not relaxed_industry_scope,
         )
         industry_metrics: dict[str, Any] = {}
         ind_code = ind_version = None
@@ -440,7 +621,7 @@ def classify_universe(
         for fld, cls in (e.get("annual_metric_value_sources") or {}).items():
             bucket = value_source_counts.setdefault(str(fld), {})
             bucket[str(cls)] = bucket.get(str(cls), 0) + 1
-    return {
+    result: dict[str, Any] = {
         "formation_date": T.isoformat(),
         "cutoff": eff_cutoff.isoformat(),
         "rule_name": norm["name"],
@@ -473,6 +654,10 @@ def classify_universe(
             "warnings": panel.get("warnings", []),
         },
     }
+    if relaxed_industry_scope:
+        result["industry_scope_mode"] = UNCERTIFIED_INDUSTRY_SCOPE_MODE
+        result["uncertified_industry_research_only"] = True
+    return result
 
 
 # ── 形成日生成 ────────────────────────────────────────────────────────
@@ -538,6 +723,8 @@ def run_event_study(
     rule_selection: Mapping[str, Any] | None = None,
     run_ablation: bool = False,
     include_entries: bool = True,
+    transaction_costs: Mapping[str, Any] | None = None,
+    allow_uncertified_industry_scope: bool = False,
 ) -> dict[str, Any]:
     """运行 A/B/U/E 事件研究（一个或多个形成日）；返回可 JSON 序列化的 payload。"""
     if rights_policy not in ("decline", "subscribe"):
@@ -556,7 +743,18 @@ def run_event_study(
         raise BacktestError("bridge_suspended_day_events must be boolean")
     if not isinstance(settle_suspended_through_delisting, bool):
         raise BacktestError("settle_suspended_through_delisting must be boolean")
+    costs = normalize_transaction_costs(transaction_costs)
+    if not isinstance(allow_uncertified_industry_scope, bool):
+        raise BacktestError("allow_uncertified_industry_scope must be boolean")
     norm = normalize_rule(rule)
+    industry_scope_relaxed = bool(
+        allow_uncertified_industry_scope
+        and any(c["scope"] == "industry" for c in norm["conditions"])
+    )
+    costs_warning = (
+        f"TRANSACTION_COSTS_APPLIED:{_transaction_costs_label(costs)}"
+        if costs is not None else None
+    )
     supp_manifest = data.annual_metric_supplement_manifest()
     supp_present = bool(supp_manifest.get("present"))
     annual_policy = ANNUAL_METRIC_VALUE_POLICY + (
@@ -678,6 +876,7 @@ def run_event_study(
         cls = classify_universe(
             data, T, rule=norm, taxonomy=taxonomy, level=level,
             lookback_years=lookback_years, hurdle=hurdle, hurdle_basis=hurdle_basis,
+            allow_uncertified_industry_scope=allow_uncertified_industry_scope,
         )
         status_gaps = list(cls.get("status_gaps", []))
         counts = cls["counts"]
@@ -759,6 +958,9 @@ def run_event_study(
                     "rights_policy": rights_policy,
                     "benchmark_basis": None,
                 }
+                if costs is not None:
+                    rec["net_return"] = None
+                    rec["cost_rates"] = None
                 if entry_day is not None:
                     exit_day = calendar.shift(entry_day, holding_days - 1)
                     if exit_day is None:
@@ -843,6 +1045,13 @@ def run_event_study(
                             rec["benchmark_return"] = bm.get("return")
                             rec["benchmark_basis"] = bm.get("basis")
                             rec["benchmark_status"] = bm.get("status")
+                            outcome_return = rec["gross_return"]
+                            if costs is not None:
+                                rates = transaction_cost_rates(costs, exit_day)
+                                net = net_return_after_costs(rec["gross_return"], rates)
+                                rec["net_return"] = net
+                                rec["cost_rates"] = rates
+                                outcome_return = net
                             rec["good_outcome"] = None
                             if good_spec["kind"] == "beat_benchmark" and bm.get("basis") != "total_return_index":
                                 rec["benchmark_not_total_return_for_good_outcome"] = True
@@ -853,7 +1062,7 @@ def run_event_study(
                                     else holding_days
                                 )
                                 rec["good_outcome"] = _is_good(
-                                    rec["gross_return"], rec["benchmark_return"],
+                                    outcome_return, rec["benchmark_return"],
                                     effective_holding_days, good_spec,
                                 )
                         else:
@@ -887,7 +1096,7 @@ def run_event_study(
             unprov_reasons = Counter(str(r.get("return_reason") or "unknown") for r in unprov)
             delisted = [r for r in ge if r["delisted_during_hold"]]
             delisted_settled = [r for r in delisted if r.get("settled") is True]
-            return {
+            out: dict[str, Any] = {
                 "n": total,
                 "return_valid_n": len(valid),
                 "return_unprovable_n": len(unprov),
@@ -907,6 +1116,26 @@ def run_event_study(
                 "right_tail": max(rets) if rets else None,
                 "returns": rets,
             }
+            if costs is not None:
+                net_rets = [
+                    float(r["net_return"]) for r in valid if r.get("net_return") is not None
+                ]
+                out.update({
+                    "median_return_net": median(net_rets),
+                    "mean_return_net": mean(net_rets),
+                    "positive_ratio_net": (
+                        (sum(1 for x in net_rets if x > 0) / len(net_rets))
+                        if net_rets else None
+                    ),
+                    "halved_ratio_net": (
+                        (sum(1 for x in net_rets if x <= -0.5) / len(net_rets))
+                        if net_rets else None
+                    ),
+                    "left_tail_net": min(net_rets) if net_rets else None,
+                    "right_tail_net": max(net_rets) if net_rets else None,
+                    "returns_net": net_rets,
+                })
+            return out
 
         sa = _group_stats("A")
         sb = _group_stats("B")
@@ -983,6 +1212,45 @@ def run_event_study(
         else:
             verdict = "CERTIFIED"
 
+        metrics_out: dict[str, Any] = {
+            "density_A": density_a,
+            "density_B": density_b,
+            "base_density_A_plus_B": base_density,
+            "lift_A_vs_base": lift,
+            "ab_density_ratio": ab_ratio,
+            "median_return_A": sa["median_return"],
+            "median_return_B": sb["median_return"],
+            "mean_return_A": sa["mean_return"],
+            "mean_return_B": sb["mean_return"],
+            "positive_ratio_A": sa["positive_ratio"],
+            "positive_ratio_B": sb["positive_ratio"],
+            "halved_ratio_A": sa["halved_ratio"],
+            "halved_ratio_B": sb["halved_ratio"],
+            "delisted_ratio_A": sa["delisted_ratio"],
+            "delisted_ratio_B": sb["delisted_ratio"],
+            "return_valid_coverage_A": (valid_a / nA) if nA else None,
+            "return_valid_coverage_B": (valid_b / nB) if nB else None,
+            "u_ratio": u_ratio,
+            "return_unprovable_ratio_AB": unprov_ratio,
+        }
+        if costs is not None:
+            metrics_out.update({
+                "median_return_A_net": sa.get("median_return_net"),
+                "median_return_B_net": sb.get("median_return_net"),
+                "mean_return_A_net": sa.get("mean_return_net"),
+                "mean_return_B_net": sb.get("mean_return_net"),
+                "positive_ratio_A_net": sa.get("positive_ratio_net"),
+                "positive_ratio_B_net": sb.get("positive_ratio_net"),
+                "halved_ratio_A_net": sa.get("halved_ratio_net"),
+                "halved_ratio_B_net": sb.get("halved_ratio_net"),
+            })
+        if industry_scope_relaxed:
+            if UNCERTIFIED_INDUSTRY_REASON not in reason_codes:
+                reason_codes.append(UNCERTIFIED_INDUSTRY_REASON)
+            # Research approximation: never CERTIFIED, even if every other gate passed.
+            if verdict == "CERTIFIED":
+                verdict = "PARTIAL"
+
         cohort.update({
             "horizon_complete": horizon_complete,
             "unprovable_ratio_ab": unprov_ratio,
@@ -991,29 +1259,9 @@ def run_event_study(
             "unprovable_ratio_max_group": unprov_max_group,
             "sample_ok": sample_ok,
             "sample_thresholds": {"min_A": min_A, "min_B": min_B, "max_u_ratio": max_u_ratio, "max_unprovable_ratio": max_unprovable_ratio},
-            "A": {k: v for k, v in sa.items() if k != "returns"},
-            "B": {k: v for k, v in sb.items() if k != "returns"},
-            "metrics": {
-                "density_A": density_a,
-                "density_B": density_b,
-                "base_density_A_plus_B": base_density,
-                "lift_A_vs_base": lift,
-                "ab_density_ratio": ab_ratio,
-                "median_return_A": sa["median_return"],
-                "median_return_B": sb["median_return"],
-                "mean_return_A": sa["mean_return"],
-                "mean_return_B": sb["mean_return"],
-                "positive_ratio_A": sa["positive_ratio"],
-                "positive_ratio_B": sb["positive_ratio"],
-                "halved_ratio_A": sa["halved_ratio"],
-                "halved_ratio_B": sb["halved_ratio"],
-                "delisted_ratio_A": sa["delisted_ratio"],
-                "delisted_ratio_B": sb["delisted_ratio"],
-                "return_valid_coverage_A": (valid_a / nA) if nA else None,
-                "return_valid_coverage_B": (valid_b / nB) if nB else None,
-                "u_ratio": u_ratio,
-                "return_unprovable_ratio_AB": unprov_ratio,
-            },
+            "A": {k: v for k, v in sa.items() if k not in ("returns", "returns_net")},
+            "B": {k: v for k, v in sb.items() if k not in ("returns", "returns_net")},
+            "metrics": metrics_out,
             "verdict": verdict,
             "reason_codes": reason_codes,
             "window_issues": window_reasons,
@@ -1023,6 +1271,8 @@ def run_event_study(
                 (["PRICE_INDEX_ONLY_BENCHMARK", "NOT_TOTAL_RETURN_COMPARABLE"] if price_index_only else [])
                 + (["LIMIT_DATA_NOT_REQUIRED"] if limit_not_required else [])
                 + ([str(g) for g in status_gaps] if status_gaps else [])
+                + ([costs_warning] if costs_warning else [])
+                + ([UNCERTIFIED_INDUSTRY_WARNING] if industry_scope_relaxed else [])
             ),
             "U": [
                 {"stock_code": e["stock_code"], "reasons": e.get("reasons", [])}
@@ -1033,6 +1283,8 @@ def run_event_study(
                 for e in E_entries
             ],
         })
+        if industry_scope_relaxed:
+            cohort["industry_scope_mode"] = UNCERTIFIED_INDUSTRY_SCOPE_MODE
         if include_entries:
             cohort["entries"] = evaluated
         cohorts.append(cohort)
@@ -1049,7 +1301,7 @@ def run_event_study(
         win_median = sum(1 for c in rows if c["metrics"]["median_return_A"] is not None and c["metrics"]["median_return_B"] is not None and c["metrics"]["median_return_A"] > c["metrics"]["median_return_B"])
         comp_median = sum(1 for c in rows if c["metrics"]["median_return_A"] is not None and c["metrics"]["median_return_B"] is not None)
         verdicts = Counter(c["verdict"] for c in rows)
-        return {
+        out: dict[str, Any] = {
             "n_cohorts": len(rows),
             "verdict_counts": _counts(verdicts),
             "lift_median": median(lifts),
@@ -1065,6 +1317,63 @@ def run_event_study(
             "cohort_overlap_warning": "cohorts may overlap when holding_days spans multiple formation dates; do not treat as iid",
             "verdicts": [c["verdict"] for c in rows],
         }
+        if costs is not None:
+            med_a_net = [
+                c["metrics"].get("median_return_A_net") for c in rows
+                if c["metrics"].get("median_return_A_net") is not None
+            ]
+            med_b_net = [
+                c["metrics"].get("median_return_B_net") for c in rows
+                if c["metrics"].get("median_return_B_net") is not None
+            ]
+            mean_a_net = [
+                c["metrics"].get("mean_return_A_net") for c in rows
+                if c["metrics"].get("mean_return_A_net") is not None
+            ]
+            mean_b_net = [
+                c["metrics"].get("mean_return_B_net") for c in rows
+                if c["metrics"].get("mean_return_B_net") is not None
+            ]
+            pos_a_net = [
+                c["metrics"].get("positive_ratio_A_net") for c in rows
+                if c["metrics"].get("positive_ratio_A_net") is not None
+            ]
+            pos_b_net = [
+                c["metrics"].get("positive_ratio_B_net") for c in rows
+                if c["metrics"].get("positive_ratio_B_net") is not None
+            ]
+            halv_a_net = [
+                c["metrics"].get("halved_ratio_A_net") for c in rows
+                if c["metrics"].get("halved_ratio_A_net") is not None
+            ]
+            halv_b_net = [
+                c["metrics"].get("halved_ratio_B_net") for c in rows
+                if c["metrics"].get("halved_ratio_B_net") is not None
+            ]
+            win_median_net = sum(
+                1 for c in rows
+                if c["metrics"].get("median_return_A_net") is not None
+                and c["metrics"].get("median_return_B_net") is not None
+                and c["metrics"]["median_return_A_net"] > c["metrics"]["median_return_B_net"]
+            )
+            comp_median_net = sum(
+                1 for c in rows
+                if c["metrics"].get("median_return_A_net") is not None
+                and c["metrics"].get("median_return_B_net") is not None
+            )
+            out.update({
+                "median_return_A_net_median": median(med_a_net),
+                "median_return_B_net_median": median(med_b_net),
+                "mean_return_A_net_median": median(mean_a_net),
+                "mean_return_B_net_median": median(mean_b_net),
+                "positive_ratio_A_net_median": median(pos_a_net),
+                "positive_ratio_B_net_median": median(pos_b_net),
+                "halved_ratio_A_net_median": median(halv_a_net),
+                "halved_ratio_B_net_median": median(halv_b_net),
+                "windows_A_median_net_better": win_median_net,
+                "windows_A_median_net_comparable": comp_median_net,
+            })
+        return out
 
     aggregate = _aggregate(cohorts)
     aggregate["scope"] = "all_cohorts_exploratory_including_in_sample_and_straddling"
@@ -1076,6 +1385,7 @@ def run_event_study(
     can_claim_oos = bool(
         wf is not None
         and all_certified
+        and not industry_scope_relaxed
         and selection_verified
         and oos_rows
         and not straddling_rows
@@ -1097,6 +1407,8 @@ def run_event_study(
         "aggregate": _aggregate(in_rows) if in_rows else None,
     }
     overall_reasons: list[str] = []
+    if industry_scope_relaxed:
+        overall_reasons.append(UNCERTIFIED_INDUSTRY_REASON)
     if wf is None:
         overall_reasons.append("no_walk_forward_split")
     else:
@@ -1120,6 +1432,8 @@ def run_event_study(
         overall_verdict = "PARTIAL"
     else:
         overall_verdict = "FAIL"
+    if industry_scope_relaxed and overall_verdict == "CERTIFIED":
+        overall_verdict = "PARTIAL"
     seen: set[str] = set()
     for r in list(overall_reasons):
         if r not in seen:
@@ -1141,6 +1455,10 @@ def run_event_study(
         warnings.append("RULE_SELECTION_EVIDENCE_INVALID")
     if selection_verified and rule_evidence.get("uncommitted_evidence"):
         warnings.append("RULE_SELECTION_UNCOMMITTED_EVIDENCE")
+    if costs_warning and costs_warning not in warnings:
+        warnings.append(costs_warning)
+    if industry_scope_relaxed and UNCERTIFIED_INDUSTRY_WARNING not in warnings:
+        warnings.append(UNCERTIFIED_INDUSTRY_WARNING)
     if entry_defer_days > 0:
         warnings.append(f"ENTRY_DEFERRED_UP_TO_{entry_defer_days}_DAYS")
     if entry_suspension_defer_days > 0:
@@ -1352,8 +1670,46 @@ def run_event_study(
             "require_limit_data": bool(require_limit_data),
             "rule_selection_verified": selection_verified,
             "oos_claimable": can_claim_oos,
+            **(
+                {
+                    "pit_only": False,
+                    "backtest_eligible": False,
+                    "latest_restated_used": False,
+                    "industry_scope_mode": UNCERTIFIED_INDUSTRY_SCOPE_MODE,
+                }
+                if industry_scope_relaxed else {}
+            ),
+            **(
+                {
+                    "transaction_costs_applied": True,
+                    "transaction_costs_model_version": costs["model_version"],
+                    "transaction_costs_good_outcome_basis": "net_return",
+                }
+                if costs is not None else {}
+            ),
         },
     }
+    if costs is not None:
+        payload["costs"] = costs
+    if industry_scope_relaxed:
+        payload["uncertified_industry_scope"] = {
+            "enabled": True,
+            "mode": UNCERTIFIED_INDUSTRY_SCOPE_MODE,
+            "industry_membership": (
+                "as-of labels/financials at formation cutoff via available_at "
+                "(uncertified; certified_only=False)"
+            ),
+            "panel_mode": "A",
+            "pit_certified": False,
+            "backtest_eligible": False,
+            "latest_restated_used": False,
+            "verdict_cap": "PARTIAL",
+            "roll_forward_claim": False,
+            "oos_claim": False,
+            "alpha_claim": False,
+            "warning": UNCERTIFIED_INDUSTRY_WARNING,
+            "reason_code": UNCERTIFIED_INDUSTRY_REASON,
+        }
 
     if run_ablation:
         base_conditions = norm["conditions"]
@@ -1382,6 +1738,8 @@ def run_event_study(
                 max_unprovable_ratio=max_unprovable_ratio,
                 walk_forward=wf, rule_selected_on=None, rule_selection=None,
                 run_ablation=False, include_entries=False,
+                transaction_costs=costs,
+                allow_uncertified_industry_scope=industry_scope_relaxed,
             )
             def _delta(key: str, sub_result: dict[str, Any] = sub) -> float | None:
                 b, s = aggregate.get(key), sub_result["aggregate"].get(key)

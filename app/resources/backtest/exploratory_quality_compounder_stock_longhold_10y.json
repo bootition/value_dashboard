@@ -1,0 +1,58 @@
+{
+  "name": "exploratory_quality_compounder_stock_longhold_10y",
+  "mode": "research_ab",
+  "rule": {
+    "name": "exploratory_quality_compounder_stock",
+    "match": "all",
+    "conditions": [
+      {"field": "stock.roe", "op": ">=", "value": 0.15},
+      {"field": "stock.ocf_to_net_profit", "op": ">=", "value": 0.8},
+      {"field": "stock.debt_ratio", "op": "<=", "value": 0.6},
+      {"field": "stock.net_margin", "op": ">=", "value": 0.1}
+    ],
+    "eligible": {
+      "include_st": false,
+      "include_suspended": false,
+      "min_listing_years": 1
+    }
+  },
+  "formation": {
+    "frequency": "annual",
+    "start": "2016-01-01",
+    "end": "2016-12-31",
+    "holding_days": 2500
+  },
+  "market": {
+    "taxonomy": "csrc_2012",
+    "level": "L1",
+    "lookback_years": 5,
+    "hurdle": 0.08,
+    "hurdle_basis": "after_tax"
+  },
+  "benchmark_id": "000300",
+  "good_outcome": {
+    "kind": "beat_benchmark"
+  },
+  "thresholds": {
+    "min_A": 20,
+    "min_B": 50,
+    "max_u_ratio": 0.05,
+    "max_unprovable_ratio": 0.01
+  },
+  "execution": {
+    "rights_policy": "decline",
+    "entry_defer_days": 5,
+    "require_limit_data": true,
+    "suspension_action_policy": "bridge_to_next_tradable_bar",
+    "exit_policy": "next_tradable_on_suspension",
+    "exit_defer_max_days": 500,
+    "entry_suspension_defer_days": 90,
+    "bridge_suspended_day_events": true,
+    "settle_suspended_through_delisting": true
+  },
+  "research": {
+    "run_ablation": false,
+    "longhold_10y_exploratory": true,
+    "design_note": "Approximate 10-year holding A/B exploratory study: same quality-compounder rule / eligible / thresholds / execution / benchmark / csrc_2012 L1 market settings (hurdle 0.08 after_tax) as longhold_5y. Scope is ONLY the 2016 formation cohort: formation annual 2016-01-01..2016-12-31 -> May-first-trading-day 2016-05-03 (one cohort); holding_days=2500 trading days (~250 trading days/year x 10) -> base exit around May/June 2026, within the available 2016-2026 price window. Why only 2016: the 2017-2020 formation cohorts' 10-year exits fall in 2027-2030 and are not observable with current backtest data (prices through 2026-12-17); defining them now would be horizon-incomplete, so they are intentionally excluded. No walk_forward split, no rule re-selection, no OOS/roll-forward claim, no alpha claim; the rule is reused from the frozen v1 evidence (not re-selected on the 10y window). Verdict expected PARTIAL/exploratory. The 10-year window is data-limited to a single cohort and is not independent evidence of 10-year performance; 10y results, if run, are exploratory only and cannot be called alpha."
+  }
+}

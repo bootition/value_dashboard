@@ -237,6 +237,10 @@ def run_backtest(definition: Mapping[str, Any], data: BacktestData) -> dict[str,
             rule_selected_on=defn["rule_selected_on"],
             rule_selection=defn.get("rule_selection"),
             run_ablation=bool(defn["research"].get("run_ablation", False)),
+            transaction_costs=execution.get("transaction_costs"),
+            allow_uncertified_industry_scope=bool(
+                defn["research"].get("allow_uncertified_industry_scope", False)
+            ),
         )
         verdict = str(payload["overall_verdict"])
         reasons = list(payload.get("reason_codes", []))

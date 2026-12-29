@@ -1,0 +1,70 @@
+{
+  "name": "exploratory_industry4d_quality_compounder_stock_joint_screen",
+  "mode": "research_ab",
+  "rule": {
+    "name": "industry4d_quality_compounder_stock_joint_screen",
+    "match": "all",
+    "conditions": [
+      {"field": "industry.roic_nopat_median_5y", "op": ">=", "value": 0.15},
+      {"field": "industry.profit_growth_volatility", "op": "<=", "value": 0.15},
+      {"field": "industry.leader_top3_stability", "op": ">=", "value": 0.66},
+      {"field": "industry.fcf_to_net_profit", "op": ">=", "value": 0.80},
+      {"field": "stock.roe", "op": ">=", "value": 0.15},
+      {"field": "stock.ocf_to_net_profit", "op": ">=", "value": 0.8},
+      {"field": "stock.debt_ratio", "op": "<=", "value": 0.6},
+      {"field": "stock.net_margin", "op": ">=", "value": 0.1}
+    ],
+    "eligible": {
+      "include_st": false,
+      "include_suspended": false,
+      "min_listing_years": 1
+    }
+  },
+  "formation": {
+    "frequency": "annual",
+    "start": "2016-01-01",
+    "end": "2023-12-31",
+    "holding_days": 250
+  },
+  "market": {
+    "taxonomy": "csrc_2012",
+    "level": "L1",
+    "lookback_years": 5,
+    "hurdle": 0.10,
+    "hurdle_basis": "after_tax"
+  },
+  "benchmark_id": "000300",
+  "good_outcome": {
+    "kind": "beat_benchmark"
+  },
+  "thresholds": {
+    "min_A": 20,
+    "min_B": 50,
+    "max_u_ratio": 0.05,
+    "max_unprovable_ratio": 0.01
+  },
+  "walk_forward": null,
+  "rule_selected_on": null,
+  "rule_selection": null,
+  "execution": {
+    "rights_policy": "decline",
+    "entry_defer_days": 5,
+    "require_limit_data": true,
+    "suspension_action_policy": "bridge_to_next_tradable_bar",
+    "exit_policy": "next_tradable_on_suspension",
+    "exit_defer_max_days": 500,
+    "entry_suspension_defer_days": 90,
+    "bridge_suspended_day_events": true,
+    "settle_suspended_through_delisting": true
+  },
+  "research": {
+    "run_ablation": false,
+    "allow_uncertified_industry_scope": true,
+    "joint_industry4d_stock_screen": true,
+    "research_approximate": true,
+    "official_certified": false,
+    "pit_claimed": false,
+    "alpha_claimed": false,
+    "design_note": "Research-only approximate industry-4-dimension x stock joint screen. Industry conditions (documented four-dimension framework approximated with currently available 5-year panel metrics; thresholds are OUR approximations, not official/validated cutoffs, chosen before this run and not data-dredged): profitability/ROIC quality -> industry.roic_nopat_median_5y >= 0.15 (industry median ROIC(NOPAT) over 5 years); earnings stability -> industry.profit_growth_volatility <= 0.15 (5-year industry aggregate net-profit growth volatility, lower is better); leader/competitive structure stability -> industry.leader_top3_stability >= 0.66 (top-3 revenue leader overlap vs 5 years earlier; 2/3 = 0.666... passes -> at least 2 of 3 leaders stay; the source document's stricter 0% change = 1.0 is NOT used in this operationalization); earnings/cash conversion quality -> industry.fcf_to_net_profit >= 0.80. These four are 5-year operating-metric approximations of the documented four dimensions, not the official financial/industry 10-year definitions and not certified PIT. Stock conditions are the frozen v1 quality-compounder rule: stock.roe >= 0.15, stock.ocf_to_net_profit >= 0.80, stock.debt_ratio <= 0.60, stock.net_margin >= 0.10. Only current 16-metric industry panel fields are referenced (no new 10-year/TTM metrics dependency). Scope: research.allow_uncertified_industry_scope=true switches classification for rules containing industry.* to the mode A as-of uncertified panel: industry_as_of(certified_only=False, allow_latest=False) at formation cutoff (available_at <= formation 15:00; reports/216 same scope), labels/financials are uncertified research approximations (current certified PIT label count = 0), NOT official certified PIT, NOT replayable in the certified PIT sense. Audit records pit_only=false, backtest_eligible=false, latest_restated_used=false, industry_scope_mode=asof_uncertified_research; warnings include UNCERTIFIED_INDUSTRY_MEMBERSHIP_RESEARCH_ONLY; reason_codes include uncertified_industry_panel_research_only; overall and cohort verdicts are capped at PARTIAL (never CERTIFIED) even if other gates pass; no OOS/roll-forward/alpha/investment-advice claim. Default definitions without the opt-in flag remain PIT fail-closed. Formation: annual May-first-trading-day 2016-2023 (8 cohorts; 2016..2023 formation dates -> 250-trading-day holding exits in 2017-2024), csrc_2012 L1 lookback 5 hurdle 0.10 after_tax; formation 2024+ is excluded so no as_of 2025 capco_association taxonomy switch is used. holding_days=250; benchmark 000300 total return; good_outcome=beat_benchmark (good outcome evaluated on gross_return; no transaction costs in this definition); execution opt-in assumptions follow the primary definition (entry defer up to 5 days, entry suspension defer up to 90 days, exit defer up to 500 days, bridge suspended-day corporate actions, settle suspended-through-delisting swap_merger only); no walk_forward split -> expected PARTIAL/exploratory; cohorts overlap (not iid); joint screen is an exploratory selection study only, not alpha and not an official PIT-certified result."
+  }
+}
