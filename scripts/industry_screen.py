@@ -5,7 +5,8 @@
 把 ``app/core/backtest/industry_panel.py::compute_industry_panel`` 按目标年 2018–2024
 （as-of 2019-05-06 … 2025-05-06）逐期计算，汇总成一个可直接查询/筛选的多年度 artifact：
 默认 mode A（逐期 as-of 动态行业成员、未认证近似，``--membership asof``），
-默认 artifact ``.planning/2026-12-28-backtest-next/industry/industry_history_asof.json``；
+默认 artifact ``.planning/2026-12-29-full-completion/industry/industry_history_asof.json``（25 指标扩展版；
+旧 16 指标 D7 artifact 保留在 ``.planning/2026-12-28-backtest-next/industry/industry_history_asof.json``，可用 ``--artifact`` 读取）；
 ``--membership latest`` 为旧 mode L（latest-restated 描述性），未给 ``--output`` 时仍写旧路径
 ``.planning/2026-12-18-backtest-delivery/industry/industry_history.json``（查询端可用 ``--artifact`` 读）。
 本脚本 **只读** artifact；``--build`` 也只读正式库/ staging，把结果写到 planning 文件，不写任何数据库。
@@ -30,7 +31,8 @@
 口径摘要
 --------
 - 目标年 ``target_year`` = as-of 年份 - 1；``--year`` 指目标财年（2018–2024）。
-- 16 个指标直接来自引擎 ``compute_industry_panel``（公式见 ``METRIC_CATALOG``），不另写第二套公式。
+- 25 个指标直接来自引擎 ``compute_industry_panel``（A/L 模式；旧 16 + 新 9，公式见 ``METRIC_CATALOG``），
+  不另写第二套公式；P（认证候选）保持旧 16 指标输出不变。
 - 行业分类（均为 ``certified=False``，非官方认证）：
   * target 2018–2023（as-of 2019–2024）：``csrc_2012``，L1；
   * target 2024（as-of 2025）：``capco_association``，L1（分类体系切换，跨年同比不严格）。
@@ -51,9 +53,14 @@
 - 单位：ratio 是小数（0.10 == 10%）；x 是倍数；percentile 0–100；HHI 0–10000 点；count 为年数。
 - hurdle 默认 0.10（文档“ROIC 大于 10% 占比”）；``roic_hurdle_share`` = 目标年 NOPAT ROIC > hurdle
   的成员占“有有效 ROIC 的成员”的比例（分母为 n_effective，不是 n_total；n_total 仅披露）。
-- 未覆盖（不造数）：行业内个股长期收益率中位数/正收益比例（5/10 年）、10 年日频 PE/PB 分位、
-  10 年龙头稳定性、10 年利润波动、全行业市场份额（CR/HHI 仅是上市公司披露营收代理）、TTM 对齐；
-  逐期 as-of 动态行业成员在 L 中未覆盖，在 A 中由未认证近似覆盖（不再列未覆盖，仍非认证 PIT/不可回测）。
+- 新 9 指标（仅 A/L，研究用近似、非官方认证 PIT、不可回测）：5/10 年个股收益中位数与正收益比例（as-of
+  成员，幸存者偏差；复用 interval_total_return）；PE/PB 10 年日频分位（窗口每日成员中位序列；可用日数
+  <60→null）；10 年龙头稳定性 / 10 年利润波动（与 5y 共用参数化 helper）；TTM 归母净利润同比（Q1+FY−Q1
+  对齐；季报复用 original-first 版本守卫）。
+- 未覆盖（不造数）：新构建只保留全行业市场份额（CR/HHI 仅是上市公司披露营收代理，非全行业真实份额；
+  免费官方仅有规上工业/普查年口径，不能构成 2018–2024 年度 19 个 CSRC L1 全行业分母）；旧 16 指标
+  artifact 自带旧 not_covered 清单仍可读。逐期 as-of 动态行业成员在 L 中仍非 as-of（L 另披露），在 A 中
+  由未认证近似覆盖。
 
 信任契约（任何输出都带）
 ------------------------
@@ -92,7 +99,7 @@ if str(ROOT) not in sys.path:
 SCHEMA_VERSION = "industry_history_v1"
 QUERY_SCHEMA_VERSION = "industry_screen_query_v1"
 
-DEFAULT_ARTIFACT = ROOT / ".planning/2026-12-28-backtest-next/industry/industry_history_asof.json"
+DEFAULT_ARTIFACT = ROOT / ".planning/2026-12-29-full-completion/industry/industry_history_asof.json"
 L_ARTIFACT = ROOT / ".planning/2026-12-18-backtest-delivery/industry/industry_history.json"
 MEMBERSHIPS = ("asof", "latest")
 ASOF_ARTIFACT = DEFAULT_ARTIFACT
@@ -125,7 +132,8 @@ OLD_POLLUTED_ARTIFACT_NOTE = (
     "不得直接用于筛选/回测；本 artifact 由 guard 后重新计算，未复用旧数值。"
 )
 
-#: 16 指标目录（与 industry_panel.INDUSTRY_METRIC_NAMES 同序；label/short 仅展示用）。
+#: 25 指标目录（与 industry_panel.INDUSTRY_METRIC_NAMES 同序；前 16 为旧核心指标，
+#: 后 9 为 2026-12-29 新增的长周期/日频估值/TTM 指标；label/short 仅展示用）。
 METRIC_CATALOG: dict[str, dict[str, str]] = {
     "roic_nopat_median": {
         "label": "行业 ROIC(NOPAT) 中位数",
@@ -255,8 +263,112 @@ METRIC_CATALOG: dict[str, dict[str, str]] = {
         "direction": "neutral",
         "formula": "同上，PB 序列；历史点用各年末原始收盘×最新总股本 / 该年可见原报归母权益；点<3→null",
     },
+    "industry_stock_long_run_return_median_5y": {
+        "label": "行业内个股长期收益率中位数（5 年）",
+        "short": "个股5y收益中位",
+        "unit": "ratio",
+        "dimension": "5_长周期结果与对齐",
+        "direction": "higher_better",
+        "formula": (
+            "as-of 行业成员（该行成员）自 as_of−5 年同月日（非交易日取其后首个交易日）开盘买入持有到 "
+            "as_of 价日收盘的累计总回报（含现金分红/送转/配股 lapse/退市结算；复用 "
+            "interval_total_return rights=decline, bridge_to_next_tradable_bar, "
+            "bridge_suspended_day_events=True），在 PROVABLE 成员上的中位数；起点日未上市"
+            "（listing_date>起点日）/非 PROVABLE/无价不入样；n_effective=0→null。成员为 as-of "
+            "成员（幸存者偏差：窗口内已退市/已移出者不在内）"
+        ),
+    },
+    "industry_stock_long_run_return_median_10y": {
+        "label": "行业内个股长期收益率中位数（10 年）",
+        "short": "个股10y收益中位",
+        "unit": "ratio",
+        "dimension": "5_长周期结果与对齐",
+        "direction": "higher_better",
+        "formula": "同上 N=10；加载窗起点晚于 as_of−10 年锚点→null history_before_loaded_window（不造数）",
+    },
+    "industry_stock_positive_return_share_5y": {
+        "label": "行业内个股正收益比例（5 年）",
+        "short": "个股5y正收益占比",
+        "unit": "ratio",
+        "dimension": "5_长周期结果与对齐",
+        "direction": "higher_better",
+        "formula": "上述 5 年 PROVABLE 成员中 gross_return>0 的比例（分母=n_effective）；0 有效→null；成员为 as-of 成员（幸存者偏差）",
+    },
+    "industry_stock_positive_return_share_10y": {
+        "label": "行业内个股正收益比例（10 年）",
+        "short": "个股10y正收益占比",
+        "unit": "ratio",
+        "dimension": "5_长周期结果与对齐",
+        "direction": "higher_better",
+        "formula": "同上 N=10；加载窗不足起点→null history_before_loaded_window",
+    },
+    "pe_10y_daily_percentile": {
+        "label": "行业 PE 10 年日频历史分位（0–100）",
+        "short": "PE10y日频分位",
+        "unit": "percentile_0_100",
+        "dimension": "5_长周期结果与对齐",
+        "direction": "neutral",
+        "formula": (
+            "窗口（as_of−10 年锚点首个交易日至 as_of 价日）每个交易日：收盘×当日在册总股本"
+            "（day 15:00；A allow_latest=False / L allow_latest=True）÷ 当日可见的最近一年年报归母"
+            "净利润（pnp>0 才入样；年报 l_descriptive original-first，A cutoff / L 最新；最新财年"
+            "不可见/无年报回退前 1–3 财年；最新可见年报 pnp<=0 该日不入样），逐成员 PE 取日频中位；"
+            "百分位=≤as_of 当日日频中位值的日数/可用日数×100（与日频序列同口径，不用旧 pe_median）；"
+            "可用日数<60→null insufficient_daily_history；加载窗不足→history_before_loaded_window"
+        ),
+    },
+    "pb_10y_daily_percentile": {
+        "label": "行业 PB 10 年日频历史分位（0–100）",
+        "short": "PB10y日频分位",
+        "unit": "percentile_0_100",
+        "dimension": "5_长周期结果与对齐",
+        "direction": "neutral",
+        "formula": (
+            "同上 PB：归母权益>0 才入样；按当日可见的最近一年年报归母权益；逐成员 PB 取日频中位；"
+            "百分位=≤as_of 当日日频中位值的日数/可用日数×100"
+        ),
+    },
+    "leader_10y_stability": {
+        "label": "龙头前 3 座次稳定性（10 年前→目标年）",
+        "short": "龙头前3稳定10y",
+        "unit": "ratio",
+        "dimension": "5_长周期结果与对齐",
+        "direction": "neutral",
+        "formula": (
+            "目标年营收前 3 与 target_year−10 营收前 3 名单（同一 as-of 成员口径）交集数/3；"
+            "任一端不足 3 家正营收→null；与 leader_top3_stability 共用参数化 helper（不复制公式）"
+        ),
+    },
+    "profit_volatility_10y": {
+        "label": "10 年利润增长率波动率（9 个相邻年增长率）",
+        "short": "利润增长波动10y",
+        "unit": "ratio",
+        "dimension": "5_长周期结果与对齐",
+        "direction": "lower_better",
+        "formula": (
+            "窗口 target_year−9..target_year（9 个相邻年增长率，base year=target_year−9）；各年可得"
+            "成员净利润求和→行业总利润；相邻年增长率（上一年≤0 不入样并置 null "
+            "nonpositive_profit_base）的标准差(ddof=1)；缺年→null missing_profit_years；与 5y 指标"
+            "共用参数化 helper"
+        ),
+    },
+    "ttm_parent_np_yoy_median": {
+        "label": "TTM 归母净利润同比中位数（Q1+FY−Q1 对齐）",
+        "short": "TTM归母同比中位",
+        "unit": "ratio",
+        "dimension": "5_长周期结果与对齐",
+        "direction": "higher_better",
+        "formula": (
+            "as-of 成员：TTM(as_of)=Q1(as_of年)+FY(目标年)−Q1(目标年)；TTM(一年前)=Q1(目标年)+"
+            "FY(目标年−1)−Q1(目标年−1)；两值都可得且 TTM_prev>0→YoY=TTM/TTM_prev−1；中位数；任一"
+            "所需季报/年报缺失→n_missing_quarter 不入样；季报版本守卫复用 annual_l_latest_allowed"
+            "（pit_candidate_usable + first_disclosure_status/revision_kind original-first）；"
+            "A cutoff=as_of 15:00 / L 无 cutoff 取最新可得"
+        ),
+    },
 }
 METRIC_NAMES: tuple[str, ...] = tuple(METRIC_CATALOG)
+LEGACY_METRIC_NAMES: tuple[str, ...] = METRIC_NAMES[:16]
 _ALLOWED_UNITS = ("ratio", "x", "percentile_0_100", "index_points_0_10000", "count")
 
 DIMENSION_BLOCKS: tuple[tuple[str, tuple[str, ...]], ...] = (
@@ -269,6 +381,11 @@ DIMENSION_BLOCKS: tuple[tuple[str, tuple[str, ...]], ...] = (
      ("capex_to_ocf", "fcf_to_net_profit")),
     ("维度4 · 估值与历史分位（x=倍；percentile 0–100；5 个年末点）",
      ("pe_median", "pb_median", "pe_percentile", "pb_percentile")),
+    ("维度5 · 长周期结果与对齐（5/10 年日频/9 个增长率/TTM；仅 A/L，P 保持旧 16 指标）",
+     ("industry_stock_long_run_return_median_5y", "industry_stock_long_run_return_median_10y",
+      "industry_stock_positive_return_share_5y", "industry_stock_positive_return_share_10y",
+      "pe_10y_daily_percentile", "pb_10y_daily_percentile", "leader_10y_stability",
+      "profit_volatility_10y", "ttm_parent_np_yoy_median")),
 )
 
 UNIT_NOTES = {
@@ -284,53 +401,27 @@ DIRECTION_NOTES = {
     "neutral": "中性（仅描述/排序不表示优劣）",
 }
 
+#: 新构建（A 与 L）仅保留这一项未覆盖；旧 16 指标 artifact 自带旧清单，读端按 artifact 原样展示。
 NOT_COVERED: tuple[dict[str, str], ...] = (
-    {
-        "metric": "industry_stock_long_run_return_median_5y",
-        "label": "行业内个股长期收益率中位数（5 年）",
-        "reason": "未覆盖：引擎 16 指标面板不输出个股长期收益；需行情+公司行动+退市结算的事件研究单独实现，本次未纳入、不填 0。历史分组回测见 D3/D4。",
-    },
-    {
-        "metric": "industry_stock_long_run_return_median_10y",
-        "label": "行业内个股长期收益率中位数（10 年）",
-        "reason": "未覆盖：同上；且本数据/窗口不含 10 年持有期事件研究输出。",
-    },
-    {
-        "metric": "industry_stock_positive_return_share",
-        "label": "行业内个股正收益比例（5/10 年）",
-        "reason": "未覆盖：同上；不填 0、不伪造。",
-    },
-    {
-        "metric": "pe_pb_10y_daily_percentile",
-        "label": "PE/PB 的 10 年日频历史分位",
-        "reason": "仅近似：引擎给出的是 5 年窗口、每年年末 1 个行业 PE/PB 中位点（最多 5 点，<3 点→null）的百分位，不是 10 年日频分位。",
-    },
-    {
-        "metric": "leader_10y_stability",
-        "label": "龙头 10 年座次稳定性",
-        "reason": "仅近似：leader_top3_stability 是目标年 vs 5 年前的前 3 名单重合度，不是 10 年。",
-    },
-    {
-        "metric": "profit_volatility_10y",
-        "label": "10 年利润增长率波动率",
-        "reason": "仅近似：profit_growth_volatility 是 5 年窗口（4 个相邻年增长率）。",
-    },
-    {
-        "metric": "dynamic_asof_industry_membership",
-        "label": "逐期 as-of 动态行业成员（历史分类变迁）",
-        "reason": "未覆盖：L 模式取每 taxonomy 最新标签回填所有年份（latest-restated），不是逐期 as-of 历史成员；动态历史行业分类需 PIT 认证路径（当前 certified=False 全空）。",
-    },
     {
         "metric": "whole_industry_market_share",
         "label": "全行业市场份额",
-        "reason": "不可得：CR3/CR5/HHI 仅用上市公司披露营业收入作代理，不含非上市企业/全行业口径。",
-    },
-    {
-        "metric": "ttm_alignment",
-        "label": "TTM 滚动十二个月对齐",
-        "reason": "未覆盖：年度面板只用年末年度报告（annual period eligible），不使用 TTM；as-of 固定在 5 月 6 日，年报披露期已过，但缺 TTM 利润对齐。",
+        "reason": (
+            "不可得（免费官方仅有：《中国统计年鉴》2018–2024 按行业「规模以上工业企业」营业收入，"
+            "口径 ≥2000万元、仅采矿业/制造业/电力热力燃气及水生产和供应业 3/19 个 CSRC L1、"
+            "GB/T 4754 分类、JPG 源；《中国经济普查年鉴》2018/2023「全部工业企业」或部分行业企业"
+            "法人仅普查年、不含个体户/行政事业、GB/T 分类——不能构成 2018–2024 年度 19 个 CSRC L1 "
+            "全行业分母）。CR3/CR5/HHI 仅上市公司披露营收代理，不是全行业真实份额。"
+        ),
     },
 )
+LEGACY_NOT_COVERED_METRICS: tuple[str, ...] = (
+    "industry_stock_long_run_return_median_5y", "industry_stock_long_run_return_median_10y",
+    "industry_stock_positive_return_share", "pe_pb_10y_daily_percentile",
+    "leader_10y_stability", "profit_volatility_10y", "dynamic_asof_industry_membership",
+    "whole_industry_market_share", "ttm_alignment",
+)
+WHOLE_INDUSTRY_MARKET_SHARE_REASON: str = NOT_COVERED[0]["reason"]
 
 TAXONOMY_SWITCH_NOTE = (
     "target 2018–2023 (as_of 2019–2024) 使用 csrc_2012（L1）；target 2024 (as_of 2025-05-06) "
@@ -397,17 +488,41 @@ LIMITATIONS: tuple[str, ...] = (
     "仅在各年 warnings 记 industry_unknown；不伪造归属。",
     "ROIC/capex/fcf 可能用到非 PIT 的 not_mapped 派生账本（interest_bearing_debt/capex，仅 L 允许读取；"
     "见 non_pit_latest_only_derived_inputs / ledger sha256）；不是官方报表科目映射，不能当 PIT 认证值。",
-    "5 年指标严格：5 年 ROIC 需窗口内每年都有有效观测，缺年→null+missing_periods；利润波动/亏损年数为 5 年窗口"
-    "（行业总利润=可得成员净利润求和，覆盖不全时按可得样本）；不是 10 年。",
+    "5 年指标严格：5 年 ROIC 需窗口内每年都有有效观测，缺年→null+missing_periods；利润波动/亏损年数仍为 5 年"
+    "窗口（行业总利润=可得成员净利润求和，覆盖不全时按可得样本）；10 年利润波动为独立指标 profit_volatility_10y"
+    "（窗口 target−9..target，9 个相邻年增长率，base year=target−9），两者共用同一参数化 helper。",
     "集中度 CR3/CR5/HHI 是上市公司披露营收的行业内份额代理，不是全行业市场份额；leader_top3_stability 为 "
-    "as-of 成员口径下目标年 vs 5 年前前 3 名单重合度。",
-    "估值是近似：PE/PB 用 as-of 价格日原始收盘×最新总股本 / 目标年归母净利润或归母权益（L 取最新股本，"
-    "不是历史时点股本；总股本为全库最新值）；历史分位用 5 个年末点（各年 raw close×最新总股本 / 该年可见原报），"
-    "不是 10 年日频分位；点<3→null；负利润/负权益不入样。",
+    "as-of 成员口径下目标年 vs 5 年前前 3 名单重合度；leader_10y_stability 为 vs 10 年前前 3（同一 as-of 成员"
+    "口径，共用参数化 helper；任一端不足 3 家正营收→null）。",
+    "估值是近似：PE/PB 中位（pe_median/pb_median）用 as-of 价格日原始收盘×最新总股本 / 目标年归母净利润或"
+    "归母权益（L 取最新股本，不是历史时点股本；总股本为全库最新值）；pe_percentile/pb_percentile 仍为 5 个"
+    "年末点历史分位（各年 raw close×最新总股本 / 该年可见原报，点<3→null；负利润/负权益不入样）。"
+    "pe_10y_daily_percentile/pb_10y_daily_percentile 为 10 年日频分位：窗口（as_of−10 年锚点首个交易日至 "
+    "as_of 价日）每个交易日各成员 PE/PB=收盘×当日 15:00 在册总股本/当日可见最近一年年报归母净利润或归母权益"
+    "（pnp>0/权益>0 才入样；年报 l_descriptive original-first，L 无 cutoff 取该财年最新可得；最新财年不可见/无"
+    "年报可回退前 1–3 财年；最新可见年报 pnp/权益≤0 或缺失时该日不入样、不再回退更老正值年），逐成员取日频中位；"
+    "当前值为 as_of 当日日频中位值（与日频序列同口径，不用旧 pe_median/pb_median），百分位=≤当前值的日数/"
+    "可用日数×100；可用日数<60→null insufficient_daily_history；加载窗不足→null history_before_loaded_window。"
+    "仍研究用近似、非官方认证 PIT、不可回测；未做季报/TTM 估值（TTM 仅用于 ttm_parent_np_yoy_median 利润同比）。",
     "ROIC hurdle 默认 0.10（after_tax NOPAT 口径）；roic_hurdle_share 分母为“有有效 ROIC 的成员”，n_total 仅披露。"
     "可用 --build --hurdle 调整；旧样例定义曾用 0.08，本 artifact 按文档“ROIC>10%”用 0.10。",
-    "未覆盖（不造数）：行业个股长期收益中位数/正收益比例、10 年日频估值分位、10 年龙头稳定性、10 年利润波动、"
-    "全行业份额、TTM 对齐、逐期 as-of 动态行业分类；详见 artifact.not_covered。",
+    "长周期指标披露（5/10 年个股收益与正收益比例）：基于 as-of 成员（幸存者偏差：窗口内已退市/已移出者不在"
+    "样本内）；持有期为 as_of−N 年同月日（非交易日取其后首个交易日）开盘买入→as_of 价日收盘；复用 "
+    "interval_total_return(rights=decline, bridge_to_next_tradable_bar, bridge_suspended_day_events=True) "
+    "与 D4 同一实现；起点日未上市/非 PROVABLE（退市结算缺失、公司行动不完整等）/无价不入样，n_effective=0→null；"
+    "details 披露 n_effective/n_total/各排除数/起止日；10y 需加载窗覆盖 as_of−10 年锚点（build 默认 date_from="
+    "min_as_of−10*366−30 天；显式 --date-from 太晚→null history_before_loaded_window，不造数）。",
+    "TTM 对齐披露：ttm_parent_np_yoy_median 只用累计季报 Q1 + 年报 FY；固定 as_of=目标年+1 的 5-06，最新累计"
+    "季报为 as_of 年 Q1（03-31）；TTM(as_of)=Q1(as_of年)+FY(目标年)−Q1(目标年)，TTM(一年前)=Q1(目标年)+"
+    "FY(目标年−1)−Q1(目标年−1)，TTM_prev>0 才入样；缺任一季报/年报→成员不入样（details n_missing_quarter）；"
+    "季报版本守卫复用 annual_l_latest_allowed（original-first 单一谓词；另要求 pit_candidate_usable；"
+    "first_disclosure_status/revision_kind 口径见 details）；季报覆盖 2013 起，早期数据不足时成员不入样；"
+    "L 为同报告期无 cutoff 取最新版，仍非 PIT。",
+    f"全行业市场份额仍不覆盖（A/L 新构建仅保留此项）：{WHOLE_INDUSTRY_MARKET_SHARE_REASON}",
+    "已实现项不再列未覆盖：5/10 年个股收益中位数与正收益比例、PE/PB 10 年日频分位、10 年龙头稳定性、"
+    "10 年利润波动、TTM 对齐均为研究用近似新指标（查看 artifact.metrics_catalog 与 details）；旧 16 指标 "
+    "artifact 保留自身旧 not_covered 清单原样。L 仍为 latest-restated 标签回填（非逐期 as-of 历史成员），"
+    "仍非官方认证 PIT、不可回测、不构成 alpha/投资建议。",
 )
 
 ASOF_LIMITATIONS: tuple[str, ...] = (
@@ -441,18 +556,42 @@ ASOF_LIMITATIONS: tuple[str, ...] = (
     "ROIC/capex/fcf 可能用到非 PIT 的 not_mapped 派生账本（interest_bearing_debt/capex；A 描述性路径允许"
     "读取，但 derived 行同样过滤 available_at <= as_of 15:00；见 non_pit_latest_only_derived_inputs / ledger "
     "sha256）；不是官方报表科目映射，不能当 PIT 认证值。",
-    "5 年指标严格：5 年 ROIC 需窗口内每年都有有效观测，缺年→null+missing_periods；利润波动/亏损年数为 5 年"
-    "窗口（行业总利润=可得成员净利润求和，覆盖不全时按可得样本）；不是 10 年。",
+    "5 年指标严格：5 年 ROIC 需窗口内每年都有有效观测，缺年→null+missing_periods；利润波动/亏损年数仍为 5 年"
+    "窗口（行业总利润=可得成员净利润求和，覆盖不全时按可得样本）；10 年利润波动为独立指标 profit_volatility_10y"
+    "（窗口 target−9..target，9 个相邻年增长率，base year=target−9），两者共用同一参数化 helper。",
     "集中度 CR3/CR5/HHI 是上市公司披露营收的行业内份额代理，不是全行业市场份额；leader_top3_stability 为 "
-    "as-of 成员口径下目标年 vs 5 年前前 3 名单重合度。",
-    "估值是近似：PE/PB 用 as-of 价格日原始收盘×as-of 总股本 / 目标年归母净利润或归母权益（A 取 as-of 股本，"
-    "不是全库最新值）；历史分位用 5 个年末点（各年末 15:00 cutoff 的可见财报×年末股本），不是 10 年日频分位；"
-    "点<3→null；负利润/负权益不入样。",
+    "as-of 成员口径下目标年 vs 5 年前前 3 名单重合度；leader_10y_stability 为 vs 10 年前前 3（同一 as-of 成员"
+    "口径，共用参数化 helper；任一端不足 3 家正营收→null）。",
+    "估值是近似：PE/PB 中位（pe_median/pb_median）用 as-of 价格日原始收盘×as-of 总股本 / 目标年归母净利润或"
+    "归母权益（A 取 as-of 股本，不是全库最新值）；pe_percentile/pb_percentile 仍为 5 个年末点历史分位"
+    "（各年末 15:00 cutoff 可见财报×年末股本，点<3→null；负利润/负权益不入样）。"
+    "pe_10y_daily_percentile/pb_10y_daily_percentile 为 10 年日频分位：窗口（as_of−10 年锚点首个交易日至 "
+    "as_of 价日）每个交易日各成员 PE/PB=收盘×当日 15:00 在册总股本（A total_shares_at(day 15:00, "
+    "allow_latest=False)）/当日可见最近一年年报归母净利润或归母权益（pnp>0/权益>0 才入样；年报 l_descriptive "
+    "original-first + cutoff；最新财年尚未可见/无年报可回退前 1–3 财年；最新可见年报 pnp/权益≤0 或缺失时该日"
+    "不入样、不再回退更老正值年），逐成员取日频中位；当前值为 as_of 当日日频中位值（与日频序列同口径，不用旧 "
+    "pe_median/pb_median），百分位=≤当前值的日数/可用日数×100；可用日数<60→null insufficient_daily_history；"
+    "加载窗不足→null history_before_loaded_window。仍研究用近似、非官方认证 PIT、不可回测；未做季报/TTM 估值"
+    "（TTM 仅用于 ttm_parent_np_yoy_median 利润同比）。",
     "ROIC hurdle 默认 0.10（after_tax NOPAT 口径）；roic_hurdle_share 分母为“有有效 ROIC 的成员”，n_total 仅披露。"
     "可用 --build --hurdle 调整；本 artifact 按文档“ROIC>10%”用 0.10。",
-    "未覆盖（不造数）：行业个股长期收益中位数/正收益比例、10 年日频估值分位、10 年龙头稳定性、10 年利润波动、"
-    "全行业份额、TTM 对齐；详见 artifact.not_covered。逐期 as-of 动态行业成员已由 A 的未认证近似覆盖"
-    "（不再列为未覆盖），但非认证 PIT、不可回测。",
+    "长周期指标披露（5/10 年个股收益与正收益比例）：基于 as-of 成员（幸存者偏差：窗口内已退市/已移出者不在"
+    "样本内）；持有期为 as_of−N 年同月日（非交易日取其后首个交易日）开盘买入→as_of 价日收盘；复用 "
+    "interval_total_return(rights=decline, bridge_to_next_tradable_bar, bridge_suspended_day_events=True) "
+    "与 D4 同一实现；起点日未上市/非 PROVABLE（退市结算缺失、公司行动不完整等）/无价不入样，n_effective=0→null；"
+    "details 披露 n_effective/n_total/各排除数/起止日；10y 需加载窗覆盖 as_of−10 年锚点（build 默认 date_from="
+    "min_as_of−10*366−30 天；显式 --date-from 太晚→null history_before_loaded_window，不造数）。",
+    "TTM 对齐披露：ttm_parent_np_yoy_median 只用累计季报 Q1 + 年报 FY；固定 as_of=目标年+1 的 5-06，最新累计"
+    "季报为 as_of 年 Q1（03-31）；TTM(as_of)=Q1(as_of年)+FY(目标年)−Q1(目标年)，TTM(一年前)=Q1(目标年)+"
+    "FY(目标年−1)−Q1(目标年−1)，TTM_prev>0 才入样；缺任一季报/年报→成员不入样（details n_missing_quarter）；"
+    "季报版本守卫复用 annual_l_latest_allowed（original-first 单一谓词；另要求 pit_candidate_usable；"
+    "first_disclosure_status/revision_kind 口径见 details）；季报覆盖 2013 起，早期数据不足时成员不入样；"
+    "A 按 cutoff=as_of 15:00 可见，口径见 details，仍非 PIT。",
+    f"全行业市场份额仍不覆盖（A/L 新构建仅保留此项）：{WHOLE_INDUSTRY_MARKET_SHARE_REASON}",
+    "已实现项不再列未覆盖：5/10 年个股收益中位数与正收益比例、PE/PB 10 年日频分位、10 年龙头稳定性、"
+    "10 年利润波动、TTM 对齐均为研究用近似新指标（查看 artifact.metrics_catalog 与 details）；旧 16 指标 "
+    "artifact 保留自身旧 not_covered/limitations 原样。逐期 as-of 动态行业成员已由 A 的未认证近似覆盖"
+    "（不再列为未覆盖），但非认证 PIT、不可回测；均不构成 alpha/投资建议。",
 )
 
 
@@ -505,6 +644,11 @@ def _as_of_for_target_year(target_year: int) -> date:
     return date(target_year + 1, DEFAULT_AS_OF_MONTH_DAY[0], DEFAULT_AS_OF_MONTH_DAY[1])
 
 
+def _default_date_from(min_as_of: date, lookback_years: int = 5) -> str:
+    """build 默认价格加载起点：min(as_of) − max(lookback_years,10)*366 − 30 天（10y 指标需回溯 10 年）。"""
+    return (min_as_of - timedelta(days=max(int(lookback_years), 10) * 366 + 30)).isoformat()
+
+
 def _panel_mode_for_membership(membership: str) -> str:
     """asof → A（逐期 as-of 未认证近似）；latest → L（旧 latest-restated 描述性）。"""
     return "A" if membership == "asof" else "L"
@@ -535,11 +679,9 @@ def _artifact_mode(artifact: dict[str, Any]) -> str:
 
 
 def _not_covered_for_membership(membership: str) -> list[dict[str, str]]:
-    """A 已用未认证近似覆盖动态 as-of 成员，不再列该项为未覆盖；L 保留原清单。"""
-    items = [dict(item) for item in NOT_COVERED]
-    if _panel_mode_for_membership(membership) == "A":
-        items = [item for item in items if item.get("metric") != "dynamic_asof_industry_membership"]
-    return items
+    """A/L 新构建（25 指标）只剩全行业市场份额未覆盖；旧 16 指标 artifact 自带旧清单（读取时原样展示）。"""
+    _validate_membership(membership)
+    return [dict(item) for item in NOT_COVERED]
 
 
 def _limitations_for_membership(membership: str) -> list[str]:
@@ -674,9 +816,21 @@ def validate_artifact(artifact: Any) -> dict[str, Any]:
             raise ArtifactError(f"metrics_catalog.{name}.unit={meta['unit']!r} 非法")
         if meta["direction"] not in DIRECTION_NOTES:
             raise ArtifactError(f"metrics_catalog.{name}.direction={meta['direction']!r} 非法")
-    missing_catalog = [m for m in METRIC_NAMES if m not in catalog]
-    if missing_catalog:
-        raise ArtifactError(f"metrics_catalog 缺少引擎 16 指标: {missing_catalog}")
+    missing_legacy = [m for m in LEGACY_METRIC_NAMES if m not in catalog]
+    if missing_legacy:
+        raise ArtifactError(f"metrics_catalog 缺少引擎核心 16 指标: {missing_legacy}")
+    # 新构建（metric_count == len(catalog)）要求行/格覆盖 artifact 自带 catalog 的每个指标；
+    # 旧 16 指标 artifact 仍按自带 catalog 校验（16==16），不强制新 9 项。
+    declared_count = scope.get("metric_count")
+    if declared_count is not None and declared_count != len(catalog):
+        raise ArtifactError(
+            f"artifact.scope.metric_count={declared_count!r} 与 metrics_catalog 指标数 "
+            f"{len(catalog)} 不一致"
+        )
+    if declared_count is not None and declared_count == len(catalog):
+        required_metrics = list(catalog)
+    else:
+        required_metrics = [m for m in LEGACY_METRIC_NAMES if m in catalog]
     years = artifact.get("years")
     if not isinstance(years, dict) or not years:
         raise ArtifactError("artifact.years 缺失或为空")
@@ -732,7 +886,7 @@ def validate_artifact(artifact: Any) -> dict[str, Any]:
                 raise ArtifactError(f"{rwhere}.industry_name 缺失")
             if not isinstance(row.get("metrics"), dict):
                 raise ArtifactError(f"{rwhere}.metrics 缺失")
-            for metric in METRIC_NAMES:
+            for metric in required_metrics:
                 if metric not in row["metrics"]:
                     raise ArtifactError(f"{rwhere}.metrics 缺少 {metric}")
                 _validate_cell(metric, row["metrics"][metric], catalog[metric]["unit"], rwhere)
@@ -861,7 +1015,8 @@ def _require_metric(artifact: dict[str, Any], metric: str | None) -> dict[str, A
         return None
     if metric not in artifact["metrics_catalog"]:
         raise ScreenError(
-            f"未知指标 {metric!r}；可用指标（16 个）: {', '.join(artifact['metrics_catalog'])}"
+            f"未知指标 {metric!r}；可用指标（{len(artifact['metrics_catalog'])} 个，"
+            f"以 artifact 自带 catalog 为准）: {', '.join(artifact['metrics_catalog'])}"
         )
     return artifact["metrics_catalog"][metric]
 
@@ -1222,6 +1377,7 @@ def query_year(artifact: dict[str, Any], year_key: str) -> dict[str, Any]:
         "coverage": cov,
         "label_profile": yobj.get("label_profile"),
         "non_pit_latest_only_derived_inputs": yobj.get("non_pit_latest_only_derived_inputs"),
+        "metrics_catalog": artifact["metrics_catalog"],
     }
 
 
@@ -1425,15 +1581,17 @@ def query_industry(
 
 
 def _null_reason_lines(
-    year_obj: dict[str, Any], metric_names: tuple[str, ...] | list[str], label: str
+    year_obj: dict[str, Any], metric_names: tuple[str, ...] | list[str], label: str,
+    catalog: dict[str, Any] | None = None,
 ) -> list[str]:
+    catalog = catalog or METRIC_CATALOG
     parts: list[str] = []
     for row in year_obj["industries"]:
         code = row["industry_code"]
         for metric in metric_names:
             cell = row["metrics"][metric]
             if cell.get("value") is None:
-                short = METRIC_CATALOG.get(metric, {}).get("short", metric)
+                short = catalog.get(metric, {}).get("short", metric)
                 parts.append(f"{code}·{short}={cell.get('null_reason') or 'uncomputable'}")
     if not parts:
         return []
@@ -1488,7 +1646,7 @@ def render_overview(artifact: dict[str, Any], artifact_path: str | Path,
             f"({((_cov_all.get('cells_ok_rate') or 0) * 100):.1f}%)；null 格 {_cov_all.get('cells_null')}（不填 0）。"
         )
     lines.append("")
-    lines.append("【16 指标可用性（全部年份 × 行业 合计）】")
+    lines.append(f"【{len(result['metrics_catalog'])} 指标可用性（全部年份 × 行业 合计）】")
     cov = result.get("coverage") or {}
     by_metric = cov.get("by_metric") or {}
     rows = []
@@ -1556,7 +1714,7 @@ def render_overview(artifact: dict[str, Any], artifact_path: str | Path,
 
 def render_catalog(result: dict[str, Any]) -> list[str]:
     lines = _banner_lines()
-    lines.append("【指标目录（16 个，均为引擎 industry_panel 输出）】")
+    lines.append(f"【指标目录（{len(result['metrics_catalog'])} 个，均为引擎 industry_panel 输出）】")
     rows = []
     for metric, meta in result["metrics_catalog"].items():
         rows.append([
@@ -1633,18 +1791,24 @@ def render_year(artifact: dict[str, Any], result: dict[str, Any]) -> list[str]:
     if result.get("taxonomy") == "capco_association":
         lines.append("  注意 taxonomy 切换：2024 目标年用 capco_association，与 2018–2023 的 csrc_2012 不可严格同比。")
     lines.append("")
+    artifact_catalog = result.get("metrics_catalog") or artifact["metrics_catalog"]
     for title, dim_metrics in DIMENSION_BLOCKS:
+        present = [m for m in dim_metrics if m in artifact_catalog]
+        if not present:
+            continue
         lines.append(f"【{title}】")
-        headers = ["代码", "行业"] + [METRIC_CATALOG[m]["short"] for m in dim_metrics]
-        aligns = ["left", "left"] + ["right"] * len(dim_metrics)
+        headers = ["代码", "行业"] + [artifact_catalog[m]["short"] for m in present]
+        aligns = ["left", "left"] + ["right"] * len(present)
         rows = []
         for row in result["industries"]:
             rows.append(
                 [row["industry_code"], row["industry_name"]]
-                + [_fmt_cell(row["metrics"][m]) for m in dim_metrics]
+                + [_fmt_cell(row["metrics"][m]) for m in present]
             )
         lines += _render_table(headers, rows, aligns)
-        lines += _null_reason_lines(result, dim_metrics, title.split("（")[0])
+        lines += _null_reason_lines(
+            result, present, title.split("（")[0], artifact_catalog
+        )
         lines.append("")
     lines.append("【覆盖与年度值来源】")
     cov_rows = []
@@ -1666,8 +1830,10 @@ def render_year(artifact: dict[str, Any], result: dict[str, Any]) -> list[str]:
     )
     lines.append("")
     lines.append(
-        "提示: null 单元格不填 0；n_effective 为实际有效样本、n_total 为披露基数；pe/pb 分位基于 5 个年末点，"
-        "不是 10 年日频；行业个股长期收益中位数/正收益比例未覆盖。完整口径见总览或 --json。"
+        "提示: null 单元格不填 0；n_effective 为实际有效样本、n_total 为披露基数；"
+        "pe_percentile/pb_percentile 基于 5 个年末点；pe_10y_daily_percentile/pb_10y_daily_percentile "
+        "基于 10 年日频（可用日数<60→null；加载窗不足→null history_before_loaded_window）；"
+        "A/L 新构建只保留全行业市场份额未覆盖。完整口径见总览或 --json。"
     )
     return lines
 
@@ -1818,10 +1984,11 @@ def render_industry(result: dict[str, Any]) -> list[str]:
     if not history:
         lines.append("无该行业数据行。")
         return lines
+    catalog = result.get("metrics_catalog") or METRIC_CATALOG
     headers = ["指标(metric)", "单位"] + [str(y) for y in years]
     rows: list[list[Any]] = []
-    for metric in METRIC_NAMES:
-        meta = METRIC_CATALOG[metric]
+    for metric in catalog:
+        meta = catalog[metric]
         rows.append(
             [f"{metric} · {meta['short']}", meta["unit"]]
             + [_fmt_cell(h["metrics"][metric]) for h in history]
@@ -1836,18 +2003,18 @@ def render_industry(result: dict[str, Any]) -> list[str]:
     lines += _render_table(headers, rows, ["left", "left"] + ["right"] * len(years))
     null_parts = []
     for h in history:
-        for metric in METRIC_NAMES:
+        for metric in catalog:
             cell = h["metrics"][metric]
             if cell.get("value") is None:
                 null_parts.append(
-                    f"{h['year']}·{METRIC_CATALOG[metric]['short']}={cell.get('null_reason') or 'uncomputable'}"
+                    f"{h['year']}·{catalog[metric]['short']}={cell.get('null_reason') or 'uncomputable'}"
                 )
     if null_parts:
         lines.append("")
         lines.append("空值原因（null 不填 0）: " + "; ".join(null_parts))
     lines.append("")
     lines.append("提示: ratio=小数（0.10=10%）；x=倍；percentile 0–100；HHI 0–10000 点；count=年数。")
-    lines.append("未覆盖: 个股长期收益中位数/正收益比例、10 年日频估值分位等（见总览 not_covered）；本表非投资建议。")
+    lines.append("未覆盖: 全行业市场份额等（见总览 not_covered）；本表非投资建议。")
     return lines
 
 
@@ -2049,11 +2216,12 @@ def _write_json(path: Path, payload: Any) -> None:
 
 def _write_csv(artifact: dict[str, Any], path: Path) -> int:
     path.parent.mkdir(parents=True, exist_ok=True)
+    metric_names = list(artifact["metrics_catalog"])
     fields = [
         "target_year", "as_of", "taxonomy", "taxonomy_version", "industry_code", "industry_name",
         "n_stocks", "n_financial_valid", "n_price_valid", "annual_report_coverage",
         "price_and_shares_coverage",
-    ] + list(METRIC_NAMES) + ["null_reasons"]
+    ] + metric_names + ["null_reasons"]
     written = 0
     with path.open("w", encoding="utf-8-sig", newline="") as handle:
         writer = csv.writer(handle)
@@ -2065,7 +2233,7 @@ def _write_csv(artifact: dict[str, Any], path: Path) -> int:
                 metrics = row["metrics"]
                 nulls = []
                 values: list[str] = []
-                for metric in METRIC_NAMES:
+                for metric in metric_names:
                     cell = metrics[metric]
                     if cell.get("value") is None:
                         values.append("")
@@ -2117,7 +2285,7 @@ def build_history(
     if not isinstance(lookback_years, int) or lookback_years < 1:
         raise ScreenError(f"--lookback-years 必须是正整数，得到 {lookback_years!r}")
     if level != "L1":
-        raise ScreenError(f"--level 目前只支持 L1（L2 未在本次 16 指标面板中产出），得到 {level!r}")
+        raise ScreenError(f"--level 目前只支持 L1（L2 未在本次 25 指标面板中产出），得到 {level!r}")
     membership = _validate_membership(membership)
     panel_mode = _panel_mode_for_membership(membership)
     target_years = sorted(set(years or list(DEFAULT_TARGET_YEARS)))
@@ -2125,7 +2293,8 @@ def build_history(
     taxonomy_by_year = {str(y): _taxonomy_for_as_of(as_of_by_year[str(y)]) for y in target_years}
     min_as_of = min(as_of_by_year.values())
     max_as_of = max(as_of_by_year.values())
-    effective_from = date_from or (min_as_of - timedelta(days=lookback_years * 366 + 30)).isoformat()
+    history_years = max(lookback_years, 10)
+    effective_from = date_from or _default_date_from(min_as_of, lookback_years)
     effective_to = date_to or max_as_of.isoformat()
     output_path = Path(output).expanduser() if output else _default_artifact_for(membership)
     runs_root = Path(runs_dir).expanduser() if runs_dir else output_path.parent / "runs"
@@ -2138,7 +2307,10 @@ def build_history(
     log(f"target_years={target_years}; as_of_by_year={as_of_text}")
     log(f"taxonomy_by_year={taxonomy_by_year}; lookback={lookback_years}; hurdle={hurdle}; level={level}")
     log(f"membership={membership}; panel_mode={panel_mode}; labels={panel_mode} mode")
-    log(f"source={source}; date_from={effective_from}; date_to={effective_to}; output={output_path}")
+    log(
+        f"source={source}; date_from={effective_from}; date_to={effective_to}; "
+        f"lookback={lookback_years}; extended_history_years={history_years}; output={output_path}"
+    )
     t0 = time.time()
     data_source: dict[str, Any] = {
         "source": source,
@@ -2414,6 +2586,27 @@ def build_history(
             "lookback_years": lookback_years,
             "level": level,
             "mode": engine_mode_text,
+            "extended_history_years": 10,
+            "stock_lookback_years": history_years,
+        },
+        "extended_metrics": {
+            "new_metric_count": len(METRIC_NAMES) - len(LEGACY_METRIC_NAMES),
+            "new_metric_names": list(METRIC_NAMES[len(LEGACY_METRIC_NAMES):]),
+            "history_window_default": (
+                "date_from = min_as_of - max(lookback_years,10)*366 - 30 days; "
+                "date_to = max_as_of"
+            ),
+            "history_insufficient_reason": "history_before_loaded_window",
+            "returns_policy": {
+                "rights_policy": "decline",
+                "suspension_action_policy": "bridge_to_next_tradable_bar",
+                "bridge_suspended_day_events": True,
+            },
+            "ttm_guard": (
+                "quarterly_report only; pit_candidate_usable + annual_l_latest_allowed "
+                "(original-first single predicate, also used for annual L reads); "
+                "A cutoff / L no cutoff latest"
+            ),
         },
         "taxonomy_basis": taxonomy_basis,
         "run_artifacts": run_artifacts,
@@ -2456,6 +2649,7 @@ def build_history(
             "membership": membership,
             "panel_formula_version": PANEL_FORMULA_VERSION,
             "metric_count": len(METRIC_NAMES),
+            "extended_history_years": 10,
             "taxonomy_switch_note": taxonomy_switch_note,
             "old_artifact_note": OLD_POLLUTED_ARTIFACT_NOTE,
         },
@@ -2590,7 +2784,8 @@ EPILOG = """\
   * --min/--max 只过滤有值单元；null 不参与比较、不当作 0；阈值排除的 null 行数在结果中披露。
   * ratio 均为小数（0.10=10%）；缺数显示 null+原因（--year 表下方列空值原因；--json 每个 cell 带 null_reason）。
   * 所有输出带信任横幅；artifact 若声称官方认证/PIT/可回测/alpha 或状态矛盾，直接拒绝 exit 2。
-  * 未覆盖：行业个股长期收益中位数/正收益比例、10 年日频估值分位等；见总览 not_covered。不编造、不填 0。
+  * 新构建 25 指标（旧 16 + 新 9）；未覆盖只剩全行业市场份额（规上工业/普查年口径不能构成全行业分母）；
+    见总览 not_covered。5/10 年个股收益、10 年日频估值、10 年龙头/利润波动、TTM 均为研究用近似，不编造、不填 0。
 """
 
 
@@ -2614,17 +2809,17 @@ def _build_parser() -> argparse.ArgumentParser:
         formatter_class=argparse.RawDescriptionHelpFormatter,
     )
     query = parser.add_argument_group("查询/筛选（读 artifact）")
-    query.add_argument("--artifact", default=None, help="industry_history_v1 artifact 路径（默认 planning/2026-12-28-backtest-next/industry/industry_history_asof.json；旧 L 可用 --artifact 指定）")
+    query.add_argument("--artifact", default=None, help="industry_history_v1 artifact 路径（默认 planning/2026-12-29-full-completion/industry/industry_history_asof.json；旧 16 指标 A/L 可用 --artifact 指定）")
     query.add_argument("--year", default=None, help="目标财年（target_year，2018–2024）；as-of = 次年 5 月 6 日")
     query.add_argument("--as-of", dest="as_of", default=None, help="as-of 日期（如 2025-05-06），映射到对应目标年")
-    query.add_argument("--metric", default=None, help="指标名（16 个之一；见 --list-metrics）")
+    query.add_argument("--metric", default=None, help="指标名（artifact 自带 catalog 之一；新构建 25 个；见 --list-metrics）")
     query.add_argument("--min", dest="min_value", type=float, default=None, help="指标下限（含）；只对有值单元生效，null 不参与")
     query.add_argument("--max", dest="max_value", type=float, default=None, help="指标上限（含）；只对有值单元生效，null 不参与")
     query.add_argument("--industry", default=None, help="行业代码（如 C）或名称（如 制造业、唯一子串；多匹配会报错并列候选）")
     query.add_argument("--top", type=int, default=None, help="按 --metric 排序取前 N 名（需 --metric；不给 --year 时默认最新目标年）")
     query.add_argument("--ascending", action="store_true", help="反向排名（取 bottom：higher_better 低→高、lower_better 高→低；仅 --metric 或 --top）")
     query.add_argument("--json", action="store_true", help="结构化 JSON 输出（同样带 trust_banner/trust）")
-    query.add_argument("--list-metrics", action="store_true", help="列出 16 指标及其口径/单位/方向")
+    query.add_argument("--list-metrics", action="store_true", help="列出 artifact 指标目录及其口径/单位/方向（旧 16 / 新 25）")
     query.add_argument("--list-years", action="store_true", help="列出 artifact 中的目标年/as-of/taxonomy/mode")
     build = parser.add_argument_group("重算 artifact（--build；只读 DB/staging，不写 DB）")
     build.add_argument("--build", action="store_true", help="运行 industry_panel 逐期重算并写 artifact（默认 A；不写正式库）")
@@ -2632,12 +2827,12 @@ def _build_parser() -> argparse.ArgumentParser:
     build.add_argument("--source", choices=("db", "staging"), default="db", help="--build 数据源（默认 db：正式库 backtest schema 只读；staging=parquet）")
     build.add_argument("--db-path", default=None, help="--build --source db 的 DuckDB 路径（默认正式库 data/valuedashboard.duckdb）")
     build.add_argument("--staging-dir", default=None, help="--build --source staging 的 staging 目录（默认最新 sina6-terminals staging）")
-    build.add_argument("--output", default=None, help="--build 输出 artifact JSON 路径（默认 asof → planning/2026-12-28-backtest-next/industry/industry_history_asof.json；latest → 旧 planning/2026-12-18-backtest-delivery/industry/industry_history.json）")
+    build.add_argument("--output", default=None, help="--build 输出 artifact JSON 路径（默认 asof → planning/2026-12-29-full-completion/industry/industry_history_asof.json；latest → 旧 planning/2026-12-18-backtest-delivery/industry/industry_history.json）")
     build.add_argument("--years", default=None, help="--build 目标年（默认 2018-2024；支持 2018-2024 或逗号列表）")
     build.add_argument("--hurdle", type=float, default=0.10, help="--build ROIC hurdle（默认 0.10，即 10%%；after_tax）")
     build.add_argument("--lookback-years", type=int, default=5, help="--build 5 年窗口长度（默认 5）")
     build.add_argument("--level", choices=("L1",), default="L1", help="--build 行业层级（目前只支持 L1）")
-    build.add_argument("--date-from", default=None, help="--build 价格加载起始日（默认 = min(as_of) - (lookback*366+30) 天）")
+    build.add_argument("--date-from", default=None, help="--build 价格加载起始日（默认 = min(as_of) - max(lookback,10)*366 - 30 天；10y 指标需回溯 10 年）")
     build.add_argument("--date-to", default=None, help="--build 价格加载截止日（默认 = max(as_of)）")
     build.add_argument("--runs-dir", default=None, help="--build 全量 run 记录目录（默认 <output 目录>/runs）")
     build.add_argument("--write-csv", action="store_true", help="--build 同时写 CSV（默认 <output>.csv，utf-8-sig）")

@@ -8,6 +8,9 @@
 3. 现金转化：capex_to_ocf / fcf_to_net_profit
 4. 估值与结果：pe_median / pb_median / pe_percentile / pb_percentile
    （结果类长期收益在 event_study 中计算，不在本面板混入生意质量）
+5. 长周期结果与对齐（仅 A/L 输出；P 保持旧 16 指标不变）：industry_stock_long_run_return_median_5y/
+   _10y、industry_stock_positive_return_share_5y/_10y、pe_10y_daily_percentile、pb_10y_daily_percentile、
+   leader_10y_stability、profit_volatility_10y、ttm_parent_np_yoy_median（实现在 industry_extra.py）
 
 口径纪律：
 - P：``cutoff`` 必填（默认 as_of 当日 15:00 收盘）；财务/行业/股本均只读
@@ -23,6 +26,9 @@
 - 严格窗口：5 年指标需要窗口内每年都有有效观测，缺年 → None + ``missing_periods``。
 - PE/PB 历史分位：用 as_of 当时行业成员（披露 ``valuation_membership_basis=asof_cohort``）
   与各年末原始价×历史股本、当时可见年度归母净利润；历史点不足 3 个不报分位。
+- 5/10 年收益复用 ``fundamentals.interval_total_return``（与 D4 同一执行假设）；leader/profit-vol
+  的 5y/10y 共用参数化 helper（不复制公式）；PE/PB 10 年日频分位按日频中位序列计算（当前值=
+  as_of 当日日频中位值，非旧 pe_median）；TTM 季报复用 l_descriptive original-first 版本守卫。
 """
 
 from __future__ import annotations
@@ -50,8 +56,13 @@ from app.core.backtest.fundamentals import (
     annual_period_financial_at,
     build_stock_metrics,
 )
+from app.core.backtest.industry_extra import (
+    EXTRA_HISTORY_YEARS,
+    EXTRA_METRIC_NAMES,
+    compute_extra_metrics,
+)
 
-INDUSTRY_METRIC_NAMES: tuple[str, ...] = (
+LEGACY_METRIC_NAMES: tuple[str, ...] = (
     "roic_nopat_median",
     "roic_nopat_median_5y",
     "roic_operating_median_5y",
@@ -69,6 +80,7 @@ INDUSTRY_METRIC_NAMES: tuple[str, ...] = (
     "pe_percentile",
     "pb_percentile",
 )
+INDUSTRY_METRIC_NAMES: tuple[str, ...] = LEGACY_METRIC_NAMES + EXTRA_METRIC_NAMES
 DEFAULT_HURDLE = 0.10
 DEFAULT_LOOKBACK_YEARS = 5
 
@@ -103,6 +115,65 @@ def _year_metric(stock: dict[str, Any], year: int, key: str) -> float | None:
 
 def _year_obs(stock: dict[str, Any], year: int) -> dict[str, Any]:
     return stock.get("annual_obs", {}).get(year) or {}
+
+
+def _leader_top3_stability(
+    group: list[dict[str, Any]], *, old_year: int, cur_pairs: list[tuple[float, str]]
+) -> tuple[float | None, str | None, list[str], list[str]]:
+    """龙头前 3 座次稳定性（参数化 old_year）：目标年前 3 vs old_year 前 3 交集数/3。
+
+    5y（old_year=target-lookback）与 10y（old_year=target-10）共用本实现；任一端不足 3 家→null。
+    """
+    cur_top = [code for _, code in sorted(cur_pairs, key=lambda x: (-x[0], x[1]))[:3]]
+    old_pairs: list[tuple[float, str]] = []
+    for sm in group:
+        year_metrics = sm["years"].get(str(old_year))
+        if year_metrics is None or not year_metrics["available"]:
+            continue
+        rev = _revenue(_year_obs(sm, old_year))
+        if rev is not None and rev > 0:
+            old_pairs.append((rev, sm["stock_code"]))
+    if len(cur_top) == 3 and len(old_pairs) >= 3:
+        old_top = [code for _, code in sorted(old_pairs, key=lambda x: (-x[0], x[1]))[:3]]
+        return len(set(cur_top) & set(old_top)) / 3.0, None, cur_top, old_top
+    reason = (
+        "fewer_than_3_current_leader_revenue"
+        if len(cur_top) < 3
+        else "insufficient_leader_history"
+    )
+    return None, reason, cur_top, []
+
+
+def _profit_volatility(
+    profit_by_year: dict[int, float], *, window_years: list[int]
+) -> tuple[float | None, str | None, int, list[int]]:
+    """行业总利润增长率波动率（参数化窗口）：窗口内相邻年增长率标准差(ddof=1)。
+
+    5y（window=target-4..target，4 个增长率）与 10y（window=target-9..target，9 个增长率）
+    共用本实现；上一年<=0 不入样且整格标 nonpositive_profit_base；缺年→missing_profit_years。
+    """
+    growth_rates: list[float] = []
+    invalid_base = False
+    missing_profit_years: list[int] = []
+    for y in window_years[1:]:
+        cur = profit_by_year.get(y)
+        prev = profit_by_year.get(y - 1)
+        if cur is None or prev is None:
+            missing_profit_years.append(y)
+            continue
+        if prev <= 0:
+            invalid_base = True
+            continue
+        growth_rates.append(cur / prev - 1.0)
+    vol = None
+    reason: str | None = None
+    if invalid_base:
+        reason = "nonpositive_profit_base"
+    elif missing_profit_years or len(growth_rates) < 2:
+        reason = "missing_profit_years"
+    else:
+        vol = stdev(growth_rates, ddof=1)
+    return vol, reason, len(growth_rates), missing_profit_years
 
 
 def _valuation_at(
@@ -155,6 +226,10 @@ def compute_industry_panel(
     allow_latest = mode == "L"
     certified_only = mode == "P"
     asof_uncertified = mode == "A"
+    extra_enabled = mode in ("A", "L")
+    stock_lookback_years = (
+        max(lookback_years, EXTRA_HISTORY_YEARS) if extra_enabled else lookback_years
+    )
     # A uses the L original-first guard (l_descriptive) WITH a cutoff, so the separate
     # not_mapped derived ledger (interest_bearing_debt/capex) is merged and cutoff-filtered.
     financial_latest = mode in ("L", "A")
@@ -198,7 +273,7 @@ def compute_industry_panel(
         stock_industry[code] = (ind.taxonomy_version, str(ind_code), str(ind_name or ""))
         sm = build_stock_metrics(
             data, code, eff_cutoff,
-            target_year=target_year, lookback_years=lookback_years,
+            target_year=target_year, lookback_years=stock_lookback_years,
             certified_only=certified_only, allow_latest=financial_latest,
             annual_policy=annual_policy,
         )
@@ -214,13 +289,24 @@ def compute_industry_panel(
     # consumed from the separate non-PIT ledger (never present in P).
     latest_only_used_fields: dict[str, int] = {}
     latest_only_stocks: set[str] = set()
+    legacy_start_year = target_year - lookback_years
     for sm in members:
         li = sm.get("latest_only_derived_inputs") or {}
-        if li:
-            latest_only_stocks.add(sm["stock_code"])
-            for fs in li.values():
-                for f in fs:
-                    latest_only_used_fields[f] = latest_only_used_fields.get(f, 0) + 1
+        if not li:
+            continue
+        # 额外 10 年财务载入只服务新指标（leader 营收 / 利润波动 / 收益与 TTM）；这些不消费
+        # not_mapped 派生账本（interest_bearing_debt/capex）。派生输入计数/告警只统计旧
+        # 5y 窗口年份，保持旧 16 指标构建的元数据语义不变。
+        legacy_li = {
+            year_key: fields for year_key, fields in li.items()
+            if (not extra_enabled) or int(year_key) >= legacy_start_year
+        }
+        if not legacy_li:
+            continue
+        latest_only_stocks.add(sm["stock_code"])
+        for fs in legacy_li.values():
+            for f in fs:
+                latest_only_used_fields[f] = latest_only_used_fields.get(f, 0) + 1
     latest_only_manifest = data.latest_only_derived_manifest()
 
     rows: list[dict[str, Any]] = []
@@ -341,32 +427,12 @@ def compute_industry_panel(
             "profit_loss_year_count", float(loss_years), unit="count",
             n_effective=len(profit_by_year), n_total=lookback_years,
         )
-        growth_rates: list[float] = []
-        invalid_base = False
-        missing_profit_years: list[int] = []
-        for y in window_years:
-            if y == window_years[0]:
-                continue
-            cur = profit_by_year.get(y)
-            prev = profit_by_year.get(y - 1)
-            if cur is None or prev is None:
-                missing_profit_years.append(y)
-                continue
-            if prev <= 0:
-                invalid_base = True
-                continue
-            growth_rates.append(cur / prev - 1.0)
-        vol = None
-        vol_reason: str | None = None
-        if invalid_base:
-            vol_reason = "nonpositive_profit_base"
-        elif missing_profit_years or len(growth_rates) < 2:
-            vol_reason = "missing_profit_years"
-        else:
-            vol = stdev(growth_rates, ddof=1)
+        vol, vol_reason, n_growth_rates, _missing_growth_years = _profit_volatility(
+            profit_by_year, window_years=window_years
+        )
         metrics["profit_growth_volatility"] = _pm(
             "profit_growth_volatility", vol, unit="ratio",
-            n_effective=len(growth_rates), n_total=max(lookback_years - 1, 0),
+            n_effective=n_growth_rates, n_total=max(lookback_years - 1, 0),
             reason=vol_reason,
         )
 
@@ -403,34 +469,16 @@ def compute_industry_panel(
             "hhi", hhi, unit="index_points_0_10000", n_effective=n_rev, n_total=n_members,
             reason=None if hhi is not None else "no_positive_revenue",
         )
-        # 龙头座次稳定性：最新年 vs 5 年前，同一 as-of 成员口径（披露 basis）
+        # 龙头座次稳定性：最新年 vs 5 年前，同一 as-of 成员口径（披露 basis；与 10y 共用 helper）
         old_year = target_year - lookback_years
-        cur_top = [code for _, code in sorted(rev_pairs, key=lambda x: (-x[0], x[1]))[:3]]
-        old_pairs: list[tuple[float, str]] = []
-        for sm in group:
-            if not sm["years"][str(old_year)]["available"]:
-                continue
-            rev = _revenue(_year_obs(sm, old_year))
-            if rev is not None and rev > 0:
-                old_pairs.append((rev, sm["stock_code"]))
-        if len(cur_top) == 3 and len(old_pairs) >= 3:
-            old_top = [code for _, code in sorted(old_pairs, key=lambda x: (-x[0], x[1]))[:3]]
-            stability = len(set(cur_top) & set(old_top)) / 3.0
-            metrics["leader_top3_stability"] = _pm(
-                "leader_top3_stability", stability, unit="ratio",
-                n_effective=3, n_total=3,
-            )
-        else:
-            old_top = []
-            stability = None
-            metrics["leader_top3_stability"] = _pm(
-                "leader_top3_stability", None, unit="ratio",
-                n_effective=0, n_total=3,
-                reason=(
-                    "fewer_than_3_current_leader_revenue" if len(cur_top) < 3
-                    else "insufficient_leader_history"
-                ),
-            )
+        stability, stability_reason, cur_top, old_top = _leader_top3_stability(
+            group, old_year=old_year, cur_pairs=rev_pairs
+        )
+        metrics["leader_top3_stability"] = _pm(
+            "leader_top3_stability", stability, unit="ratio",
+            n_effective=3 if stability is not None else 0, n_total=3,
+            reason=stability_reason,
+        )
 
         # ── 3. 现金转化 ────────────────────────────────────────────────
         capex_vals: list[float] = []
@@ -594,6 +642,101 @@ def compute_industry_panel(
                 ),
             )
 
+        # ── 5. 长周期结果与对齐（仅 A/L；P 保持旧 16 指标输出）──────────
+        if extra_enabled:
+            # 10 年利润波动：窗口 target-9..target（9 个相邻年增长率），与 5y 共用参数化 helper
+            window_years_10y = list(
+                range(target_year - EXTRA_HISTORY_YEARS + 1, target_year + 1)
+            )
+            profit_by_year_10y: dict[int, float] = {}
+            profit_coverage_10y: dict[int, int] = {}
+            for y in window_years_10y:
+                vals10: list[float] = []
+                for sm in group:
+                    ym10 = sm["years"].get(str(y))
+                    if ym10 is None or not ym10["available"]:
+                        continue
+                    p10 = _net_profit(_year_obs(sm, y))
+                    if p10 is not None:
+                        vals10.append(p10)
+                profit_coverage_10y[y] = len(vals10)
+                if vals10:
+                    profit_by_year_10y[y] = float(sum(vals10))
+            vol10, vol10_reason, n_growth_10, missing10 = _profit_volatility(
+                profit_by_year_10y, window_years=window_years_10y
+            )
+            metrics["profit_volatility_10y"] = _pm(
+                "profit_volatility_10y", vol10, unit="ratio",
+                n_effective=n_growth_10, n_total=max(len(window_years_10y) - 1, 0),
+                reason=vol10_reason,
+            )
+            # 10 年龙头稳定：old_year=target-10，与 5y 共用 helper
+            old_year_10y = target_year - EXTRA_HISTORY_YEARS
+            stability_10, stability_10_reason, _, old_top_10 = _leader_top3_stability(
+                group, old_year=old_year_10y, cur_pairs=rev_pairs
+            )
+            metrics["leader_10y_stability"] = _pm(
+                "leader_10y_stability", stability_10, unit="ratio",
+                n_effective=3 if stability_10 is not None else 0, n_total=3,
+                reason=stability_10_reason,
+            )
+            # 5/10y 个股收益+正收益占比、PE/PB 10y 日频分位、TTM 对齐（industry_extra）
+            extra_metrics, extra_details = compute_extra_metrics(
+                data, group, mode=mode, target_year=target_year, as_of_day=as_of_day,
+                price_day=price_day, eff_cutoff=eff_cutoff,
+            )
+            metrics.update(extra_metrics)
+        ordered_names = INDUSTRY_METRIC_NAMES if extra_enabled else LEGACY_METRIC_NAMES
+        ordered_metrics = {k: metrics[k] for k in ordered_names if k in metrics}
+        details: dict[str, Any] = {
+            "target_year": target_year,
+            "lookback_years": lookback_years,
+            "hurdle": hurdle,
+            "hurdle_basis": hurdle_basis,
+            "window_years": window_years,
+            "annual_metric_value_policy": ANNUAL_METRIC_VALUE_POLICY,
+            "annual_period_eligible": True,
+            "annual_metric_value_source_counts": dict(sorted(panel_source_counts.items())),
+            "coverage": {
+                # 兼容键：annual_report 现按 annual-period 口径（年末 annual_report 或非歧义
+                # 年末 quarterly_report 比较/后续值；express/中期季报/ambiguous 排除）。
+                "annual_report": n_target_valid / n_members if n_members else None,
+                "annual_period_eligible": n_target_valid / n_members if n_members else None,
+                "price_and_shares": n_price_valid / n_members if n_members else None,
+            },
+            "profit_by_year": profit_by_year,
+            "profit_coverage": profit_coverage,
+            "ocf_nonpositive_count": ocf_nonpositive,
+            "net_profit_nonpositive_count": np_nonpositive,
+            "nonpositive_revenue_count": nonpositive_rev,
+            "total_revenue_proxy": total_rev,
+            "leader_top3_current": cur_top,
+            "leader_top3_old_year": old_top,
+            "leader_old_year": old_year,
+            "leader_membership_basis": "asof_cohort",
+            "concentration_basis": "listed_company_disclosed_revenue_proxy",
+            "valuation_membership_basis": "asof_cohort",
+            "valuation_earnings_basis": "latest_annual_parent_net_profit",
+            "hist_pe": hist_pe,
+            "hist_pb": hist_pb,
+            "hist_missing_years": hist_missing_years,
+        }
+        if extra_enabled:
+            details.update({
+                "window_years_10y": window_years_10y,
+                "profit_by_year_10y": profit_by_year_10y,
+                "profit_coverage_10y": profit_coverage_10y,
+                "profit_10y_missing_growth_years": missing10,
+                "profit_volatility_10y_note": (
+                    "window target_year-9..target_year; 9 adjacent-year growth rates; "
+                    "base year target_year-9; industry total profit = sum of available members' "
+                    "net_profit; prior-year<=0 excluded and flagged nonpositive_profit_base"
+                ),
+                "leader_old_year_10y": old_year_10y,
+                "leader_top3_old_year_10y": old_top_10,
+            })
+            details.update(extra_details)
+
         rows.append({
             "as_of_date": as_of_day.isoformat(),
             "mode": mode,
@@ -607,41 +750,9 @@ def compute_industry_panel(
             "n_stocks": n_members,
             "n_financial_valid": n_target_valid,
             "n_price_valid": n_price_valid,
-            "metrics": {k: v.to_dict() for k, v in metrics.items()},
+            "metrics": {k: v.to_dict() for k, v in ordered_metrics.items()},
             "annual_metric_value_source_counts": dict(sorted(panel_source_counts.items())),
-            "details": {
-                "target_year": target_year,
-                "lookback_years": lookback_years,
-                "hurdle": hurdle,
-                "hurdle_basis": hurdle_basis,
-                "window_years": window_years,
-                "annual_metric_value_policy": ANNUAL_METRIC_VALUE_POLICY,
-                "annual_period_eligible": True,
-                "annual_metric_value_source_counts": dict(sorted(panel_source_counts.items())),
-                "coverage": {
-                    # 兼容键：annual_report 现按 annual-period 口径（年末 annual_report 或非歧义
-                    # 年末 quarterly_report 比较/后续值；express/中期季报/ambiguous 排除）。
-                    "annual_report": n_target_valid / n_members if n_members else None,
-                    "annual_period_eligible": n_target_valid / n_members if n_members else None,
-                    "price_and_shares": n_price_valid / n_members if n_members else None,
-                },
-                "profit_by_year": profit_by_year,
-                "profit_coverage": profit_coverage,
-                "ocf_nonpositive_count": ocf_nonpositive,
-                "net_profit_nonpositive_count": np_nonpositive,
-                "nonpositive_revenue_count": nonpositive_rev,
-                "total_revenue_proxy": total_rev,
-                "leader_top3_current": cur_top,
-                "leader_top3_old_year": old_top,
-                "leader_old_year": old_year,
-                "leader_membership_basis": "asof_cohort",
-                "concentration_basis": "listed_company_disclosed_revenue_proxy",
-                "valuation_membership_basis": "asof_cohort",
-                "valuation_earnings_basis": "latest_annual_parent_net_profit",
-                "hist_pe": hist_pe,
-                "hist_pb": hist_pb,
-                "hist_missing_years": hist_missing_years,
-            },
+            "details": details,
             "warnings": (
                 ["latest_restated_view", "backtest_eligible=false"]
                 if mode == "L"

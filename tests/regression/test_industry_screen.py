@@ -24,8 +24,10 @@ from scripts import industry_screen as isc
 ROOT = Path(__file__).resolve().parents[2]
 SCRIPT = ROOT / "scripts/industry_screen.py"
 REAL_ARTIFACT = ROOT / ".planning/2026-12-18-backtest-delivery/industry/industry_history.json"
-REAL_ASOF_ARTIFACT = ROOT / ".planning/2026-12-28-backtest-next/industry/industry_history_asof.json"
-UNITS = {m: meta["unit"] for m, meta in isc.METRIC_CATALOG.items()}
+REAL_ASOF_ARTIFACT = ROOT / ".planning/2026-12-29-full-completion/industry/industry_history_asof.json"
+# 旧 16 指标 fixture（历史 L artifact 模拟）；新 25 指标 fixture/真实 build 另见 test_industry_extra_metrics。
+OLD_METRIC_NAMES = isc.LEGACY_METRIC_NAMES
+UNITS = {m: isc.METRIC_CATALOG[m]["unit"] for m in OLD_METRIC_NAMES}
 BANNER_KEYWORDS = ("研究用近似", "非官方认证", "不构成 alpha", "投资建议")
 
 NAMES = {
@@ -37,7 +39,7 @@ NAMES = {
 
 
 def _values(**overrides: Any) -> dict[str, Any]:
-    base: dict[str, Any] = {m: None for m in isc.METRIC_NAMES}
+    base: dict[str, Any] = {m: None for m in OLD_METRIC_NAMES}
     base.update(overrides)
     return base
 
@@ -59,7 +61,7 @@ def _row(
 ) -> dict[str, Any]:
     reasons = reasons or {}
     metrics: dict[str, Any] = {}
-    for metric in isc.METRIC_NAMES:
+    for metric in OLD_METRIC_NAMES:
         nt = _n_total(metric, n)
         value = values[metric]
         if value is None:
@@ -227,12 +229,22 @@ def _artifact() -> dict[str, Any]:
             "mode": "L", "panel_formula_version": "industry_panel_v1", "metric_count": 16,
             "taxonomy_switch_note": "2023 csrc_2012; 2024 capco_association; L latest-restated",
         },
-        "metrics_catalog": copy.deepcopy(isc.METRIC_CATALOG),
+        "metrics_catalog": {m: copy.deepcopy(isc.METRIC_CATALOG[m]) for m in OLD_METRIC_NAMES},
         "years": years,
+        # 旧 16 指标 L artifact 保留旧 not_covered（读取端原样展示）；新构建见 _not_covered_for_membership。
         "not_covered": [
             {"metric": "industry_stock_long_run_return_median_5y",
              "label": "行业内个股长期收益率中位数（5 年）",
-             "reason": "未覆盖：fixture 不计算；不填 0。"},
+             "reason": "未覆盖：fixture 旧 16 指标清单；不填 0。"},
+            {"metric": "industry_stock_positive_return_share",
+             "label": "行业内个股正收益比例（5/10 年）",
+             "reason": "未覆盖：fixture 旧 16 指标清单；不填 0。"},
+            {"metric": "dynamic_asof_industry_membership",
+             "label": "逐期 as-of 动态行业成员（历史分类变迁）",
+             "reason": "未覆盖：L 旧清单；L 为最新标签回填。"},
+            {"metric": "whole_industry_market_share",
+             "label": "全行业市场份额",
+             "reason": "不可得：fixture 旧清单。"},
         ],
         "limitations": ["研究用近似 / 非官方认证 PIT；L latest-restated；禁止用于回测/alpha/投资建议。"],
         "provenance": {
@@ -435,7 +447,7 @@ def test_year_table_text_and_json(tmp_path: Path, capsys: pytest.CaptureFixture[
     k_roic = by_code["K"]["metrics"]["roic_nopat_median"]
     assert k_roic["value"] is None and k_roic["status"] == "uncomputable"
     assert k_roic["null_reason"] == "no_effective_roic_nopat" and k_roic["unit"] == "ratio"
-    assert set(by_code["K"]["metrics"]) == set(isc.METRIC_NAMES)
+    assert set(by_code["K"]["metrics"]) == set(OLD_METRIC_NAMES)
     assert payload["metric_summary"]["roic_nopat_median"]["ok"] == 2
     assert payload["metric_summary"]["roic_nopat_median"]["null"] == 1
     assert payload["coverage"]["n_stocks_sum"] == 160
@@ -835,7 +847,7 @@ def test_catalog_listings_and_overview_include_banner(
     path = _write(tmp_path, _artifact())
     code, out, err = _run(capsys, "--artifact", str(path), "--list-metrics")
     assert code == 0 and isc.TRUST_BANNER in out
-    for metric in isc.METRIC_NAMES:
+    for metric in OLD_METRIC_NAMES:
         assert metric in out
     assert "ROIC 超过 hurdle 的成员占比" in out and "CR3（上市公司披露营收代理）" in out
     code, out, err = _run(capsys, "--artifact", str(path), "--list-years")
@@ -849,7 +861,7 @@ def test_catalog_listings_and_overview_include_banner(
     for key in isc.TRUST_FALSE_KEYS:
         assert payload["trust"][key] is False
     assert [y["target_year"] for y in payload["years"]] == [2023, 2024]
-    assert set(payload["metrics_catalog"]) == set(isc.METRIC_NAMES)
+    assert set(payload["metrics_catalog"]) == set(OLD_METRIC_NAMES)
     assert payload["coverage"]["n_cells"] == 112
     assert payload["coverage"]["cells_ok"] == 95
     assert payload["coverage"]["cells_null"] == 17
@@ -865,7 +877,7 @@ def test_catalog_listings_and_overview_include_banner(
                "taxonomy 切换与标签口径", "不构成 alpha"):
         assert kw in out
     assert "95/112" in out
-    for metric in isc.METRIC_NAMES:
+    for metric in OLD_METRIC_NAMES:
         assert metric in out
 
 
@@ -976,7 +988,7 @@ def test_real_artifact_schema_and_coverage_if_present() -> None:
         assert yobj["mode"] == "L" and yobj["backtest_eligible"] is False
         assert len(yobj["industries"]) >= 10
         for row in yobj["industries"]:
-            assert set(row["metrics"]) == set(isc.METRIC_NAMES)
+            assert set(row["metrics"]) == set(art["metrics_catalog"])
         lp = yobj.get("label_profile") or {}
         assert lp.get("certified_true_count") == 0 and lp.get("pit_verified_true_count") == 0
     prov = art["provenance"]
@@ -1016,7 +1028,8 @@ def test_real_artifact_cli_year_and_filter_if_present(
     assert payload["label_profile"]["pit_verified_true_count"] == 0
     rows = payload["industries"]
     assert len(rows) >= 10
-    assert all(set(r["metrics"]) == set(isc.METRIC_NAMES) for r in rows)
+    real_catalog = isc.load_artifact(REAL_ARTIFACT)["metrics_catalog"]
+    assert all(set(r["metrics"]) == set(real_catalog) for r in rows)
 
     # 阈值筛选：只取有值且 >= 阈值；null 不参与、不当作 0
     code, payload, err = _json_out(
@@ -1173,7 +1186,7 @@ def _asof_artifact() -> dict[str, Any]:
     return art
 
 
-def test_both_a_and_l_fixtures_pass_validation_and_a_not_covered_differs() -> None:
+def test_both_a_and_l_fixtures_pass_validation_and_new_not_covered_only_whole_share() -> None:
     l_art = _artifact()
     a_art = _asof_artifact()
     assert isc.validate_artifact(l_art) is l_art
@@ -1183,14 +1196,20 @@ def test_both_a_and_l_fixtures_pass_validation_and_a_not_covered_differs() -> No
     assert all(r["mode"] == "A" for y in a_art["years"].values() for r in y["industries"])
     assert a_art["trust"]["backtest_eligible"] is False
     assert a_art["trust"]["pit_claimed"] is False
-    # A 已用未认证近似覆盖动态 as-of 成员 → 不再列为未覆盖；L 保留该项
+    # 新构建（A/L 25 指标）只保留 whole_industry_market_share；旧 16 指标 L artifact 自带旧清单原样保留。
     l_not = {item["metric"] for item in isc._not_covered_for_membership("latest")}
     a_not = {item["metric"] for item in isc._not_covered_for_membership("asof")}
-    assert "dynamic_asof_industry_membership" in l_not
-    assert "dynamic_asof_industry_membership" not in a_not
+    assert l_not == {"whole_industry_market_share"}
+    assert a_not == {"whole_industry_market_share"}
+    assert "dynamic_asof_industry_membership" in {
+        item["metric"] for item in l_art["not_covered"]
+    }
     assert "dynamic_asof_industry_membership" not in {
         item["metric"] for item in a_art["not_covered"]
     }
+    assert {item["metric"] for item in a_art["not_covered"]} == {"whole_industry_market_share"}
+    assert "规模以上工业企业" in isc.WHOLE_INDUSTRY_MARKET_SHARE_REASON
+    assert any("规模以上工业企业" in text for text in a_art["limitations"])
     assert any("certified=False" in item and "pit_verified=False" in item for item in a_art["limitations"])
     assert any("CSMAR Indcd" in item and "滞后" in item for item in a_art["limitations"])
     assert any("不得进入回测" in item for item in a_art["limitations"])
@@ -1399,7 +1418,7 @@ def test_label_profile_latest_keeps_old_latest_restated_behavior() -> None:
 def test_membership_defaults_artifact_paths() -> None:
     assert isc.DEFAULT_ARTIFACT == isc.ASOF_ARTIFACT
     assert isc.DEFAULT_ARTIFACT.name == "industry_history_asof.json"
-    assert "2026-12-28-backtest-next" in str(isc.DEFAULT_ARTIFACT)
+    assert "2026-12-29-full-completion" in str(isc.DEFAULT_ARTIFACT)
     assert isc.L_ARTIFACT.name == "industry_history.json"
     assert "2026-12-18-backtest-delivery" in str(isc.L_ARTIFACT)
     assert isc.DEFAULT_ARTIFACT != isc.L_ARTIFACT
