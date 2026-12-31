@@ -170,7 +170,9 @@ STAGED_COUNT=${STAGED_COUNT:-0}
 # ---------------------------------------------------------------- 2. 留痕（绕过）
 audit_log() { # $1 = 原因
     [ "${VD_HOOK_NO_AUDIT:-0}" = 1 ] && return 0
-    _gd=$(git rev-parse --git-dir 2>/dev/null) || return 0
+    # linked worktree 的 --git-dir 是每个树独立的 `.git/worktrees/<name>`；审计日志应用
+    # 所有 worktree 的公共 git dir，否则删 worktree 会丢记录，README 的 `.git/hook-skips.log` 也对不上。
+    _gd=$(git rev-parse --path-format=absolute --git-common-dir 2>/dev/null) || return 0
     [ -n "$_gd" ] || return 0
     _br=$(git rev-parse --abbrev-ref HEAD 2>/dev/null || printf '?')
     printf '%s\tskipped\tbranch=%s\tstaged=%s\t%s\n' \

@@ -17,7 +17,6 @@
 set -eu
 
 HOOK_DIR_NAME=".githooks"
-HOOK_FILE="pre-commit"
 
 YELLOW="" BOLD="" RESET=""
 if [ -t 1 ]; then YELLOW=$(printf '\033[33m'); BOLD=$(printf '\033[1m'); RESET=$(printf '\033[0m'); fi
@@ -59,7 +58,9 @@ if [ "$ACTION" = "uninstall" ]; then
 fi
 
 # ---------------------------------------------------------------- 安装
-[ -f "$HOOK_DIR_NAME/$HOOK_FILE" ] || die "缺少 $HOOK_DIR_NAME/$HOOK_FILE，无法安装（仓库不完整？）"
+for hook in "$HOOK_DIR_NAME/pre-commit" "$HOOK_DIR_NAME/pre-merge-commit"; do
+    [ -f "$hook" ] || die "缺少 $hook，无法安装（仓库不完整？）"
+done
 
 # 1) 幂等设置 core.hooksPath
 current=$(git config --local --get core.hooksPath 2>/dev/null || true)
@@ -96,7 +97,6 @@ fi
 
 # 3) 可执行位（Windows 上无害，Linux/macOS 必需）
 for hook in "$HOOK_DIR_NAME/pre-commit" "$HOOK_DIR_NAME/pre-merge-commit"; do
-    [ -f "$hook" ] || die "缺少 $hook，无法安装（仓库不完整？）"
     chmod +x "$hook" 2>/dev/null || warn "chmod +x 失败，请在类 Unix 系统上手动执行。"
 done
 

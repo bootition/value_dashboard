@@ -140,6 +140,30 @@ def test_explicit_fail_open_is_logged_for_post_audit(staged_repo: Path) -> None:
     assert "staged=" in body, body
 
 
+def test_linked_worktree_fail_open_logs_to_common_git_dir(
+    staged_repo: Path, tmp_path: Path,
+) -> None:
+    """linked worktree 的 --git-dir 在 .git/worktrees/<name>；审计日志要落公共 .git。"""
+    if SH is None:
+        pytest.skip("pre-commit 是 sh 脚本，需要 Git Bash/sh")
+    worktree = tmp_path / "linked"
+    _run(staged_repo, "git", "worktree", "add", "-q", "-b", "linked-audit", str(worktree))
+    _write_checker(
+        worktree,
+        'print("ModuleNotFoundError: No module named \'missing_dependency\'")\nsys.exit(1)',
+    )
+    _run(worktree, "git", "add", "scripts/check_rework_guards.py")
+    result = _run(worktree, SH, ".githooks/pre-commit", check=False, audit=True)
+    assert result.returncode == 0, result.stdout + result.stderr
+    log = staged_repo / ".git/hook-skips.log"
+    assert log.exists(), "linked worktree 的 fail-open 记录也必须进公共 git dir"
+    assert "fail-open:" in log.read_text(encoding="utf-8")
+    own_git_dir = _run(
+        worktree, "git", "rev-parse", "--path-format=absolute", "--git-dir",
+    ).stdout.strip()
+    assert not (Path(own_git_dir) / "hook-skips.log").exists()
+
+
 def test_project_module_missing_in_index_is_not_environment(staged_repo: Path) -> None:
     """索引删了项目模块 = 代码损坏，不是本机缺第三方依赖。"""
     _write_checker(

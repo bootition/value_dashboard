@@ -55,6 +55,14 @@ def test_dirty_working_tree_warns_with_file_names() -> None:
     assert check.next_step, "必须告诉人下一步做什么"
 
 
+def test_staged_then_modified_and_unmerged_codes_are_dirty() -> None:
+    """porcelain 不是只有 M/A/D 单字母：MM/AM/RM/AA/T/DD 同样是未提交状态（review 实测）。"""
+    for status in ("MM a.py", "AM b.py", "RM c.py", "AA d.py", "T  e.py", "DD f.py"):
+        check = preflight.check_working_tree(status + "\n")
+        assert check.status == preflight.WARN, (status, check)
+    assert preflight.check_working_tree("!! ignored.py\n").status == preflight.PASS
+
+
 def test_missing_git_status_fails_open() -> None:
     """取不到 git 状态不是「仓库脏」的证据，不能因此拦人。"""
     check = preflight.check_working_tree(None)

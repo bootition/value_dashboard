@@ -58,10 +58,6 @@ DEFAULT_WEB_PORT = 8765
 PASS, WARN, BLOCK = "PASS", "WARN", "BLOCK"
 _SEVERITY = {PASS: 0, WARN: 1, BLOCK: 2}
 
-#: `git status --porcelain` 里这些前缀说明有实际内容变化（`??` 未跟踪也算）。
-_DIRTY_PREFIXES = ("M ", " M", "A ", " A", "D ", " D", "R ", " R", "UU", "??")
-
-
 @dataclass
 class Check:
     name: str
@@ -103,7 +99,8 @@ def check_working_tree(porcelain: str | None) -> Check:
         return Check("工作区", WARN, "取不到 git 状态（不是 git 仓库或无权限），降级放行")
     changed = [
         line for line in porcelain.splitlines()
-        if line.strip() and line.startswith(_DIRTY_PREFIXES)
+        # porcelain 的 XY 两列中任一非空格即脏；`!!` 是被忽略文件，不算工作改动。
+        if len(line) >= 2 and line[:2] not in {"  ", "!!"}
     ]
     if not changed:
         return Check("工作区", PASS, "干净")
