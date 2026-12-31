@@ -26,7 +26,7 @@ pwsh -File scripts/install-git-hooks.ps1    # PowerShell（Windows）
 4. 对两个钩子做 `sh -n` 语法自检
 
 > **新克隆必须重跑一次安装**：`core.hooksPath` 写在 `.git/config` 里，不随仓库分发。
-> 两个安装脚本都按**自身所在目录**定位仓库，不按调用者 CWD；从别的 worktree 调用时不会误改/误卸那里的 hooksPath（`reports/221`）。
+> 两个安装脚本都按**自身所在目录**定位仓库，不按调用者 CWD；从别的 worktree 调用时不会误改/误卸那里的 hooksPath（`reports/224`）。
 
 卸载：
 
@@ -59,7 +59,7 @@ bash .githooks/pre-commit; echo exit=$?        # 无暂存内容时应快速 exi
 | 暂存 `scripts/**` 等其它 `.py` | 不 lint（存量债务，见 §8），只打一行提示 | 0 |
 
 `pre-merge-commit` 只做转发、不复制门禁逻辑：两条各自绿的分支在合并时可能组合出违规结果；
-没有这个钩子时 Git 不会对干净合并调用 `pre-commit`（`reports/221`）。
+没有这个钩子时 Git 不会对干净合并调用 `pre-commit`（`reports/224`）。
 被拦后 Git 会保留合并中的 `MERGE_HEAD`（提示 `Not committing merge; use 'git commit' to complete the merge`）：
 用 `git merge --abort` 放弃，或修正暂存并 `git commit`（会再走一次 `pre-commit`）；不是合并已自动回滚。
 
@@ -110,16 +110,16 @@ RG1–RG10 具体是什么，见 `scripts/check_rework_guards.py` 文件头 docs
 
 ## 6. 绕过与 fail-open：都可留痕
 
-1. **推荐**：`SKIP_GATES=1 git commit -m "..."` —— 会打醒目警告，并往 `$GIT_DIR/hook-skips.log` 记一行
+1. **推荐**：`SKIP_GATES=1 git commit -m "..."` —— 会打醒目警告，并往公共 git dir 的 `hook-skips.log` 记一行
    （时间 / 分支 / 暂存文件数 / 原因）。可审计。
 2. `git commit --no-verify` —— git 原生行为，**钩子根本不执行**，因此无法留痕。
 3. **环境性 fail-open**（缺 python/ruff、超时、明确缺依赖）——仍放行，但同样写一行 `fail-open:<原因>` 到
-`hook-skips.log`（`reports/221`）；事后能区分“检查通过”和“检查没跑”。`VD_HOOK_NO_AUDIT=1` 才会关闭留痕。
+`hook-skips.log`（`reports/224`）；事后能区分“检查通过”和“检查没跑”。`VD_HOOK_NO_AUDIT=1` 才会关闭留痕。
 
-查看历史绕过：
+查看历史绕过（linked worktree 也汇总到主仓公共 git dir）：
 
 ```bash
-wc -l .git/hook-skips.log && tail -20 .git/hook-skips.log
+common=$(git rev-parse --git-common-dir); wc -l "$common/hook-skips.log" && tail -20 "$common/hook-skips.log"
 ```
 
 ### 钩子不是 CI 的替代
@@ -167,6 +167,6 @@ wc -l .git/hook-skips.log && tail -20 .git/hook-skips.log
   若对所有暂存 `.py` 硬跑 ruff，改一行脚本就会因旧债误红——那是逼人 `--no-verify` 的经典做法。
   范围外的 `.py` 只提示不拦截；要强制可用 `VD_HOOK_RUFF_ALL=1`，彻底解决应放到 CI 或单独清理批次。
 - **钩子不做「工作区是否干净」检查**：本仓库常有多个 agent 并行改文件，那样会天天误报。
-- **副作用边界**：钩子只读仓库文件 + 写系统临时目录 + 写 `$GIT_DIR/hook-skips.log`，
+- **副作用边界**：钩子只读仓库文件 + 写系统临时目录 + 写公共 git dir 的 `hook-skips.log`，
   **不修改工作区任何文件**。钩子的 uv 调用已带 `--no-sync`，不会为快照新建或同步环境。
 - 建议在 `.gitattributes` 里加一行 `.githooks/* text eol=lf`，从根本上避免 CRLF 事故。

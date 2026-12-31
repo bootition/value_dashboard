@@ -61,11 +61,11 @@ superseded-by: ...        # 可选：被谁取代（相对 docs/ 的路径）
 | 状态唯一权威 | `STATUS.md` — Verdict / 剩余缺口 / 进行中工作 / 当前有效文档表 |
 | 产品需求 | `decisions/01_PRODUCT_REQUIREMENTS_V1.md`（活文档） |
 | 技术约束（历史选型） | `decisions/02_TECH_CONSTRAINTS.md`（historical，仅追溯；当前需求以 `decisions/01` 与 CODE_MAP 为准） |
-| 报告（事件型） | `reports/` — 事件证据，不自动等于当前结论；当前交接综合审计见 `reports/211`、`reports/221`（2026-12-31）；新增前先跑 `session_preflight` 看全仓空闲号，跨分支同号时引用写全文件名 |
+| 报告（事件型） | `reports/` — 事件证据，不自动等于当前结论；当前交接综合审计见 `reports/224_REWORK_REVIEW_AND_MINIMAL_REPAIR_2026-12-31.md`（2026-12-31）；新增前手工核对可见分支的报告号，合入前重编号、跨分支同号时引用写全文件名 |
 | 运行手册 | `runbooks/` — user-first-use、ops-backup-restore、ops-auto-update-retry、ops-data-rebuild、ops-build-release-s1、ops-duckdb-rebuild、ops-knowledge-base（`s0-evidence-preservation` 已 `historical`，仅作 07-22 事故证据口径留档） |
 | 合同 | `contracts/path-isolation-contract.md` |
 
-> 报告编号是仓库级命名空间，不是当前工作树私有：`session_preflight` 现在会 WARN 跨分支同号不同文件（含当前工作区未提交文件）与全仓下一空闲号；不要再按当前目录 `ls` 的 max + 1 取号。
+> **报告编号不是锁。** 2026-12-31 实测两分支都取了 221；`session_preflight` 的报告号检查（随后已回退）未能阻止，反而形成 RG6 之外的第二个解析实现。新增仍需人工核对，合入由 `.githooks/pre-merge-commit` + RG6 拦，后取号者改名；跨分支同号时引用写全文件名。
 
 ## 新文档流程（Checklist）
 

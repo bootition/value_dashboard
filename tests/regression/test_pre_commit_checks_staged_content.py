@@ -125,7 +125,7 @@ def test_explicit_missing_dependency_remains_fail_open(staged_repo: Path) -> Non
 
 
 def test_explicit_fail_open_is_logged_for_post_audit(staged_repo: Path) -> None:
-    """reports/221：fail-open 不是静默跳过；事后要能从 hook-skips.log 区分“没跑”。"""
+    """reports/224：fail-open 不是静默跳过；事后要能从 hook-skips.log 区分“没跑”。"""
     _write_checker(
         staged_repo,
         'print("ModuleNotFoundError: No module named \'missing_dependency\'")\nsys.exit(1)',
@@ -203,7 +203,7 @@ def test_staged_guard_deletion_cannot_skip_checks(staged_repo: Path) -> None:
 
 
 def test_merge_commit_runs_same_gate_and_blocks(staged_repo: Path) -> None:
-    """reports/221：两分支各自绿，合并结果违规；pre-merge-commit 必须跑同一份门禁。"""
+    """reports/224：两分支各自绿，合并结果违规；pre-merge-commit 必须跑同一份门禁。"""
     if SH is None:
         pytest.skip("pre-merge-commit 是 sh 脚本，需要 Git Bash/sh")
     shutil.copy2(ROOT / ".githooks/pre-merge-commit", staged_repo / ".githooks/pre-merge-commit")

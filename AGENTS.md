@@ -122,7 +122,7 @@ uv lock --locked
 
 - 规则：任务书必须写死「最多 N 分钟」「每完成一个文件就落盘」「做不完交现状 + 卡点」；审计/验证任务另须先写死
   用户要的结果、威胁模型/不做清单、审查停止规则（只对范围内影响结论或用户风险的 P0/P1 出 must-fix，P2/nit/新范围记 backlog，一轮无新 P0/P1 即收口）；超时/一轮无 P0/P1 即停，判据类先由主控用 SQL/复现自证，空闲 agent 催一次、无落盘就中断。
-- 为什么：`reports/138` §4（无时间盒导致两小时零落盘）；`reports/221`（跨分支 `212` 的 12 轮 review、`214` 因 review35–41 无限深挖被叫停、`218` 穷尽标题下仍有未做项）。
+- 为什么：`reports/138` §4（无时间盒导致两小时零落盘）；`reports/224_REWORK_REVIEW_AND_MINIMAL_REPAIR_2026-12-31.md`（复核说明：停止规则必要，但 212 的 REJECT/214 的撤回不等于“冒充完成”，A 根因撤回；只保留具体边界证据）。
 
 ### W6 测试范围：定向优先；全量 S1 只走包装器，禁止裸跑
 - 规则：改动 <5 个文件先跑定向用例；全量只在合并前跑**一次**，且必须 `scripts/s1-pytest.ps1 tests/regression`
@@ -150,7 +150,7 @@ uv lock --locked
 - 规则：同时跑多个 agent 时，先按文件/目录划分**互斥的写域**写进任务书（「你只准写这 N 个文件」），
   跨域修改走主控串行合入。**提交只按显式路径**：`git add <file>…` / `git commit -- <file>…`，
   禁止 `git add -A`、`git add .`、`git commit -a`，提交前 `git diff --cached --stat` 核有无跨主题文件混入。
-  **新建模块必须先单独入库**再让别人 `import`；提交钩子审核**索引快照**，worktree 列表读取用 `--porcelain`（`reports/211`）；**新增报告前按全仓（含其他分支与当前工作区）下一空闲号取号**，跨分支同号时引用写全文件名（`reports/221`）。
+  **新建模块必须先单独入库**再让别人 `import`；提交钩子审核**索引快照**，worktree 列表读取用 `--porcelain`（`reports/211_REWORK_COGNITIVE_AND_ARCHITECTURE_AUDIT_2026-12-13.md`）；**报告号是分支私有的**：新增前人工核对可见分支，合入前重编号（后取号者改名），合入点由 pre-merge + RG6 硬拦；跨分支同号时引用写全文件名（`reports/224_REWORK_REVIEW_AND_MINIMAL_REPAIR_2026-12-31.md`）。
 - 为什么：`reports/140` §R9 —— `0024586` 与 `f6e9cd2` 在 `calculator.py`/`update.py` 上重叠 5.5 小时；
   `W1–W7` 原本**没有一条**涉及文件所有权，而静态门禁只能事后抓、管不了同时写。`reports/144` §2 C1/C2
   是同一事故的**被撞方视角**：双方都写了"只改这 N 个文件"、也都按路径 `git add`，仍被对方 `commit -a`

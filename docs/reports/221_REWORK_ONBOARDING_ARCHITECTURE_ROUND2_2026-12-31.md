@@ -1,6 +1,7 @@
 ---
 title: 返工、接手与架构历史第二轮审计：审查边界与分支真相
-status: approved
+status: superseded
+superseded-by: reports/224_REWORK_REVIEW_AND_MINIMAL_REPAIR_2026-12-31.md
 category: reports
 created: 2026-12-31
 last-reviewed: 2026-12-31

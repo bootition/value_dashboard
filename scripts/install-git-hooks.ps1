@@ -52,7 +52,7 @@ $HookNames = @("pre-commit", "pre-merge-commit")
 
 # ---- 定位仓库根（按脚本所在目录，不依赖 CWD） -----------------------------
 # 旧实现先看 CWD 的 git toplevel：从别的 worktree 调用时会对错误仓库设置/卸载 hooksPath，
-# 与 sh 版（始终按脚本目录）不一致。见 reports/221。
+# 与 sh 版（始终按脚本目录）不一致。见 reports/224_REWORK_REVIEW_AND_MINIMAL_REPAIR_2026-12-31.md。
 $repoRoot = [System.IO.Path]::GetFullPath((Join-Path $PSScriptRoot ".."))
 if (-not (Test-Path -LiteralPath $repoRoot)) {
     Stop-WithError "无法定位脚本所在仓库根：$repoRoot"

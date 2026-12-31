@@ -6,9 +6,9 @@
 #   1. 快     ：总预算 ≤10s。只跑「暂存 .py 的 ruff」+「9 组静态护栏」。慢检查一律不进钩子。
 #   2. 准     ：在临时目录导出暂存快照，guards/ruff 都不读工作区。
 #   3. 不锁死 ：明确工具缺失/超时才 fail-open；未知守卫异常绝不能伪装成环境问题。
-#   4. 留痕   ：SKIP_GATES=1 或任何 fail-open 放行都会记到 $GIT_DIR/hook-skips.log。
+#   4. 留痕   ：SKIP_GATES=1 或任何 fail-open 放行都会记到公共 git dir 的 hook-skips.log。
 #
-# 副作用边界：只读仓库文件 + 写系统临时目录 + 写 $GIT_DIR/hook-skips.log。
+# 副作用边界：只读仓库文件 + 写系统临时目录 + 写公共 git dir 的 hook-skips.log。
 #             **不修改工作区任何文件**。
 # =============================================================================
 set -eu
@@ -185,8 +185,8 @@ if [ -n "${SKIP_GATES:-}" ] && [ "${SKIP_GATES}" != 0 ]; then
     printf '%s ============================================================\n' "$TAG" >&2
     say "⚠️  门禁被 SKIP_GATES=${SKIP_GATES} 手动跳过（本次提交未做任何检查）" \
         "WARNING: gates SKIPPED via SKIP_GATES=${SKIP_GATES} (no checks ran)"
-    say "⚠️  这条记录已写入 \$GIT_DIR/hook-skips.log，属于可审计的绕过。" \
-        "WARNING: logged to \$GIT_DIR/hook-skips.log (auditable bypass)."
+    say "⚠️  这条记录已写入公共 git dir 的 hook-skips.log，属于可审计的绕过。" \
+        "WARNING: logged to the common git dir's hook-skips.log (auditable bypass)."
     say "⚠️  补跑一次：uv run --locked --no-sync python scripts/check_rework_guards.py" \
         "Re-run later: uv run --locked --no-sync python scripts/check_rework_guards.py"
     printf '%s ============================================================\n' "$TAG" >&2
