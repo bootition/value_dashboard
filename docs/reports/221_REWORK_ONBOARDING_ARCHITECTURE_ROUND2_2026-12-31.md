@@ -14,7 +14,8 @@ related: reports/211_REWORK_COGNITIVE_AND_ARCHITECTURE_AUDIT_2026-12-13.md
 > 本报告补报 `reports/211`，重点覆盖它之后的 2026-12-13~12-30 返工链、两条未合入分支带来的接手成本，以及
 > 控制缺口。它不声称所有缺陷已消灭，也不把最新分支当当前主线。量化与复算见
 > `docs/evidence/evidence-architecture-rework-2026-12-31.json`、`docs/evidence/evidence-onboarding-2026-12-31.json`；
-> 本次新增控制与验证见 §5、`docs/evidence/evidence-architecture-verification-2026-12-31.json`。
+> 本次新增控制与验证见 §5、`docs/evidence/evidence-architecture-verification-2026-12-31.json`；提交后最终复验见
+> `docs/evidence/evidence-architecture-verification-final-2026-12-31.json`。
 
 > **编号消歧（本报告）**：`reports/211` 指当前分支的 `211_REWORK_COGNITIVE_AND_ARCHITECTURE_AUDIT_2026-12-13.md`；
 > `reports/212` 在 `a3a13ba` 语境指 `212_FIRST_PRINCIPLES_REMEDIATION_2026-12-13.md`、在 `f2a46b8` 语境指
@@ -62,8 +63,9 @@ related: reports/211_REWORK_COGNITIVE_AND_ARCHITECTURE_AUDIT_2026-12-13.md
   相对本地主线 `9e79510`；相对远程默认 `5aaf0ba` 则是当前树差 5、f2a 差 167。并发 `audit-backtest` 在审计期间
   持续前进：13:47 `665a0b4`（220 初版）→14:06 `7cc9924`（交易成本代码）→14:08 `1c7ce03`（220 修订）→
   14:20 `25a9b86`（C4 scope-limited importer/loader 代码）；这些只在本分支本地，`origin/audit-backtest-data-readiness`
-  仍是 `f2a46b8`。滚动统计：审计开始 `--all`=993，取号时=994，定稿前复核=1001（会继续动）；本报告窗口统计
-  冻结 12-30，不复述后续实时 tip（evidence 的 live obs 记录 14:15 的 active=`1c7ce03`/next=222；25a9b86 与 1001 为定稿复核时 git 现测）。
+  仍是 `f2a46b8`。滚动统计：审计开始 `--all`=993，取号时=994，14:22 复核=1001，最终复验（HEAD=`3a3d34b`，含本轮
+  两个后续审计提交）=1003；这些是带时点快照，不复述后续实时 tip（evidence 的 live obs 记录 14:15 的
+  active=`1c7ce03`/next=222；25a9b86 与 1001/1003 为复核时 git 现测）。本报告窗口统计冻结 12-30。
 - **并发 220 的快照（另一分支自述，非本审计独立验收）**：220 初版 `665a0b4`（13:47）、14:08 的 `1c7ce03` 修订称
   C1（v7）与 C2 均已签，C3 2025 年报比较列全量完成但全表 `version_verified` HOLD，C4 未执行，正式库仍是 v5 candidate；
   该报告自述 tracked code 无改动（指 220 提交本身；其后 `7cc9924`/`25a9b86` 另有代码）。历史 FY2015–FY2023 中
@@ -212,9 +214,9 @@ AST 只保留有限形态与真实事故负例；把形态矩阵参数化，删�
   `5aaf0ba` 落后 2）、当前分支 `c3686b0` 633、active 795、fix-first 是 `c3686b0`+181（814）。
   并发线在审计期间持续前进：13:47 `665a0b4`（220 初版）→14:06 `7cc9924`（交易成本代码）→14:08 `1c7ce03`
   （220 修订）→14:20 `25a9b86`（C4 importer/loader 代码）；这些只在本分支本地，`origin/audit-backtest` 仍是
-  `f2a46b8`。取号时 `--all`=994；定稿前复核=1001（会继续动，本报告不复述后续实时 tip）。这些是不同 ref 的口径，
-  不是同一串可服务代码。
-- **分叉状态**：`audit-rework-onboarding-architecture`/本工作树 `c3686b0` 与本地主线 `9e79510` 差 3；`audit-backtest-data-readiness`
+  `f2a46b8`。取号时 `--all`=994；14:22 复核=1001；最终复验（HEAD=`3a3d34b`，含本轮 2 个后续审计提交）=
+  1003。这些是带时点的口径，不是同一串可服务代码，也不复述后续实时 tip。
+- **分叉状态**：审计基线 `c3686b0`（`audit-rework-onboarding-architecture` 的 tip；本工作树在其上只增加控制/文档/删脚本审计提交，不改运行时模块）与本地主线 `9e79510` 差 3；`audit-backtest-data-readiness`
   (`f2a46b8`) 与本地主线差 165 且**不含** 12-13 控制修正；相对远程默认 `5aaf0ba` 则分别为 5 与 167。
   `fix-first-principles-remediation` (`a3a13ba`) 是当前分支后代 +181。
   三者均未合入主线。当前的 `.githooks/pre-commit` 修正、pre-merge 门禁和报告编号工具只在本分支；活跃分支仍用旧控制。
@@ -274,7 +276,8 @@ SQL 证明器的万行范围。**没有发现其他可“今天直接删且不�
 **验证（本次本分支）**：新增 preflight 8 个测试（含采集、工作区未提交号、build_report 接线）、hook 2 个（merge 拦截、
 fail-open 留痕）、安装器 1 个（PowerShell 不按 CWD 找仓库）；连同既有 preflight/预提交/守卫/到期门禁与安装器测试，
 5 个文件 **95 passed**；ruff、`sh -n`（pre-commit、pre-merge-commit、安装脚本）、
-PowerShell 语法解析均通过。完整命令与退出码见 `evidence-architecture-verification-2026-12-31.json`。
+PowerShell 语法解析均通过。过程证据见 `evidence-architecture-verification-2026-12-31.json`；提交后在干净 HEAD=`3a3d34b`
+复验同 9 项全部通过（95 passed）并另存 `evidence-architecture-verification-final-2026-12-31.json`。
 **未做**：不跑全量 S1、不查/写正式数据库、不启动 Web、不把其他分支的修复合入本分支。独立 review 结果与主控处置见 §6。
 
 ## 6. 独立审查、处置与局限
@@ -309,7 +312,8 @@ PowerShell 语法解析均通过。完整命令与退出码见 `evidence-archite
 
 - 本轮量化：`docs/evidence/evidence-architecture-rework-2026-12-31.json`；
   接手测量：`docs/evidence/evidence-onboarding-2026-12-31.json`；
-  控制验证：`docs/evidence/evidence-architecture-verification-2026-12-31.json`。
+  控制验证（过程）：`docs/evidence/evidence-architecture-verification-2026-12-31.json`；
+  最终复验（提交后干净树）：`docs/evidence/evidence-architecture-verification-final-2026-12-31.json`。
 - 当前代码地图：`docs/reference/CODE_MAP.md`；当前状态：`docs/STATUS.md`；文档地图：`docs/README.md`。
 - 前序：`reports/211_REWORK_COGNITIVE_AND_ARCHITECTURE_AUDIT_2026-12-13.md`（当前分支；在 a3a13ba 分支被
   `reports/212_FIRST_PRINCIPLES_REMEDIATION_2026-12-13.md` supersede）；`reports/212_BACKTEST_IMPLEMENTATION_DEEP_DIVE_2026-12-16.md`、
