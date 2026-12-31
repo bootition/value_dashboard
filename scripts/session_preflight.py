@@ -16,7 +16,6 @@
 | 存在其他 worktree | `git worktree list` 多于 1 条 | 同上 + 构建产物互相覆盖（C6） |
 | 别人的 pytest 在跑 | 进程命令行含 `pytest` 且不是本进程树 | 我方 S1 preflight 反复 `Python process state changed`（C3） |
 | 8765 端口被占 | TCP 探测 | `freeze S1`（C4） |
-| 跨分支报告编号冲突 | HEAD、工作区与各分支的 `docs/reports` 文件名 | 211/212 已对应不同报告；新增号须避开工作区与全仓占用（`reports/221`） |
 
 ## 用法
 
@@ -363,133 +362,6 @@ def check_temp_hygiene(stats: dict[str, float] | None = None) -> Check:
     return Check("临时目录", PASS, detail)
 
 
-#: `docs/reports/<NNN>_<slug>.md` 的编号前缀。编号是仓库级命名空间，不是当前工作树私有。
-_REPORT_FILE_RE = re.compile(r"^(\d+)_.+\.md$")
-
-
-def parse_report_number_files(tree_listing: str | None) -> dict[int, set[str]]:
-    """把 `git ls-tree` 输出解析成「报告编号 -> 该编号下的文件名集合」。"""
-    grouped: dict[int, set[str]] = {}
-    if not tree_listing:
-        return grouped
-    for line in tree_listing.splitlines():
-        name = line.strip().rsplit("/", 1)[-1]
-        match = _REPORT_FILE_RE.match(name)
-        if match:
-            grouped.setdefault(int(match.group(1)), set()).add(name)
-    return grouped
-
-
-def collect_worktree_report_files() -> str:
-    """当前工作区（含未跟踪/已暂存）的 reports 文件名，等同 `git ls-files --cached --others`。"""
-    reports_dir = PROJECT_ROOT / "docs/reports"
-    if not reports_dir.is_dir():
-        return ""
-    return "\n".join(
-        f"docs/reports/{path.name}"
-        for path in sorted(reports_dir.glob("*.md"))
-        if path.is_file()
-    )
-
-
-def collect_report_refs() -> dict[str, str] | None:
-    """只读采集 HEAD、工作区与各本地/远端分支的 `docs/reports` 树清单（失败返回 None）。"""
-    refs_text = _run([
-        "git", "for-each-ref", "--format=%(refname:short)\t%(symref)",
-        "refs/heads", "refs/remotes/origin",
-    ])
-    if refs_text is None:
-        return None
-    refs = ["HEAD"]
-    for line in refs_text.splitlines():
-        short, _, symref = line.partition("\t")
-        short, symref = short.strip(), symref.strip()
-        if short and not symref:
-            refs.append(short)
-    refs = ["HEAD", *sorted(set(refs[1:]))]
-    trees: dict[str, str] = {}
-    for ref in refs:
-        listing = _run([
-            "git", "-c", "core.quotePath=false",
-            "ls-tree", "-r", "--name-only", ref, "docs/reports",
-        ])
-        if listing is not None:
-            trees[ref] = listing
-    trees["WORKTREE"] = collect_worktree_report_files()
-    return trees if "HEAD" in trees else None
-
-
-def check_report_number_conflicts(
-    report_trees: dict[str, str] | None,
-) -> Check:
-    """开工前先看仓库级报告编号空间，而不是只看当前工作树的最大号。
-
-    背景（`reports/221`）：211/212 在两条并行分支上各自是不同报告，而 RG6 只扫当前树。
-    本检查只 WARN、不阻断，因为分支可以有意保留旧号；它给的是「哪些号已被别的分支
-    或当前工作区用掉、下一空闲号是多少」与「同号不同文件冲突在哪里」，让新增报告一次取对号。
-    """
-    if report_trees is None:
-        return Check("报告编号", WARN, "取不到跨分支 reports 清单，降级放行")
-    parsed = {
-        ref: parse_report_number_files(listing)
-        for ref, listing in report_trees.items()
-    }
-    current = parsed.get("HEAD", {})
-    worktree = parsed.get("WORKTREE", {})
-    current_numbers = set(current) | set(worktree)
-    current_files = {
-        name for numbered in (current, worktree) for names in numbered.values() for name in names
-    }
-    files_by_number: dict[int, set[str]] = {}
-    refs_by_file: dict[str, set[str]] = {}
-    for ref, numbered in parsed.items():
-        for number, names in numbered.items():
-            for name in names:
-                files_by_number.setdefault(number, set()).add(name)
-                refs_by_file.setdefault(name, set()).add(ref)
-    all_numbers = sorted(files_by_number)
-    if not all_numbers:
-        return Check("报告编号", PASS, "各分支暂无可编号报告")
-
-    collisions: list[str] = []
-    for number in all_numbers:
-        files = files_by_number[number]
-        if len(files) <= 1 or not (files - current_files):
-            continue
-        tags: list[str] = []
-        ordered = sorted(files, key=lambda name: (name in current_files, name))
-        for name in ordered[:2]:
-            if name in current_files:
-                tags.append(f"{name}（当前树）")
-                continue
-            other_refs = sorted(ref for ref in refs_by_file[name] if ref not in {"HEAD", "WORKTREE"})
-            tags.append(f"{name}（{'、'.join(other_refs[:2]) or '其他分支'}）")
-        collisions.append(f"{number}: " + " / ".join(tags))
-
-    global_max = max(all_numbers)
-    current_max = max(current_numbers) if current_numbers else 0
-    next_free = global_max + 1
-    elsewhere = sorted(number for number in all_numbers if number not in current_numbers)
-    if collisions:
-        preview = "；".join(collisions[:3])
-        more = f" 等 {len(collisions)} 组" if len(collisions) > 3 else ""
-        return Check(
-            "报告编号",
-            WARN,
-            f"跨分支同号不同文件：{preview}{more}；全仓（含当前工作区）已用至 {global_max}",
-            f"当前分支/工作区最大 {current_max or '无'}；新增报告从 {next_free} 起取号，引用跨分支同号时写全文件名。"
-            "合并前先重编号/标历史，不能只加 number-collision-note 当作同一证据",
-        )
-    if elsewhere:
-        return Check(
-            "报告编号",
-            WARN,
-            f"其他分支占用当前树没有的编号：{elsewhere[0]}…；全仓已用至 {global_max}",
-            f"当前分支/工作区最大 {current_max or '无'}；新增报告从 {next_free} 起取号，引用跨分支同号时写全文件名",
-        )
-    return Check("报告编号", PASS, f"无跨分支重号；下一空闲编号 {next_free}")
-
-
 def build_report(*, port: int = DEFAULT_WEB_PORT, allow_port: bool = False) -> Report:
     port_check = check_port(port, open_=probe_port(port))
     if allow_port and port_check.status == BLOCK:
@@ -501,7 +373,6 @@ def build_report(*, port: int = DEFAULT_WEB_PORT, allow_port: bool = False) -> R
         port_check,
         check_db_write_lease(),
         check_temp_hygiene(),
-        check_report_number_conflicts(collect_report_refs()),
     ])
 
 
