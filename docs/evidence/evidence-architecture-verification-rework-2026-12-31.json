@@ -1,0 +1,128 @@
+{
+  "schema_version": 1,
+  "generated_at": "2026-12-31T16:40:22+08:00",
+  "generator": ".planning/2026-12-31-audit/run_final_verification.py",
+  "head": "6d931dc27da0ecf72a9f7781ceacb9fbcf2f214d",
+  "repo_snapshot": {
+    "all_refs_commits": 1012,
+    "all_refs_merges": 15,
+    "branch_tips": {
+      "HEAD": "6d931dc",
+      "fix/audit-remediation": "9e79510",
+      "origin/fix/audit-remediation": "5aaf0ba",
+      "audit-backtest-data-readiness": "a2fd6c3",
+      "origin/audit-backtest-data-readiness": "f2a46b8",
+      "fix-first-principles-remediation": "a3a13ba"
+    },
+    "worktree_clean_at_run": true,
+    "evidence_output": "docs/evidence/evidence-architecture-verification-rework-2026-12-31.json",
+    "note": "本文件在 checks 完成之后写入；被验的是 HEAD 干净树，evidence 文件本身不在已验树内"
+  },
+  "diff_ledger": {
+    "code_test_scope": ".githooks + scripts + tests",
+    "previous_audit_head": "6cdd77b",
+    "previous_code_test": {
+      "insertions": 456,
+      "deletions": 124,
+      "net": 332,
+      "files": 11
+    },
+    "current_code_test": {
+      "insertions": 250,
+      "deletions": 139,
+      "net": 111,
+      "files": 11
+    },
+    "code_test_change_since_previous": {
+      "insertions": 75,
+      "deletions": 296,
+      "net": -221,
+      "files": 9
+    },
+    "previous_tracked_all": {
+      "insertions": 4712,
+      "deletions": 152,
+      "net": 4560,
+      "files": 22
+    },
+    "current_tracked_all": {
+      "insertions": 4716,
+      "deletions": 166,
+      "net": 4550,
+      "files": 23
+    },
+    "note": "总账含无法删除的历史证据/报告；新 verification 文件未计入 current_tracked_all"
+  },
+  "not_run": [
+    "full S1",
+    "production web or auto-update",
+    "formal database reads or writes",
+    "frontend build/lint"
+  ],
+  "checks": [
+    {
+      "name": "targeted_regression",
+      "command": "D:\\Mr.Q\\掌控经济\\value-dashboard\\.agents\\worktrees\\dsh-3883efea-07d4\\.venv\\Scripts\\python.exe scripts/scoped_pytest.py tests/regression/test_session_preflight.py tests/regression/test_pre_commit_checks_staged_content.py tests/regression/test_rework_guards.py tests/regression/test_auto_update_due_gate.py tests/regression/test_install_git_hooks_cwd.py -q",
+      "exit_code": 0,
+      "status": "pass",
+      "summary": "90 passed in 51.37s"
+    },
+    {
+      "name": "ruff_changed_python",
+      "command": "D:\\Mr.Q\\掌控经济\\value-dashboard\\.agents\\worktrees\\dsh-3883efea-07d4\\.venv\\Scripts\\python.exe -m ruff check scripts/session_preflight.py tests/regression/test_session_preflight.py tests/regression/test_pre_commit_checks_staged_content.py tests/regression/test_install_git_hooks_cwd.py",
+      "exit_code": 0,
+      "status": "pass",
+      "summary": "All checks passed!"
+    },
+    {
+      "name": "rework_guards",
+      "command": "D:\\Mr.Q\\掌控经济\\value-dashboard\\.agents\\worktrees\\dsh-3883efea-07d4\\.venv\\Scripts\\python.exe scripts/check_rework_guards.py --json",
+      "exit_code": 0,
+      "status": "pass",
+      "summary": "ok=True; findings=0"
+    },
+    {
+      "name": "session_preflight",
+      "command": "D:\\Mr.Q\\掌控经济\\value-dashboard\\.agents\\worktrees\\dsh-3883efea-07d4\\.venv\\Scripts\\python.exe scripts/session_preflight.py --json",
+      "exit_code": 0,
+      "status": "pass",
+      "summary": "status=PASS; non-pass=[]"
+    },
+    {
+      "name": "git_diff_check",
+      "command": "git diff --check",
+      "exit_code": 0,
+      "status": "pass",
+      "summary": "clean"
+    },
+    {
+      "name": "sh_syntax:.githooks/pre-commit",
+      "command": "D:\\Git\\bin\\sh.EXE -n .githooks/pre-commit",
+      "exit_code": 0,
+      "status": "pass",
+      "summary": "ok"
+    },
+    {
+      "name": "sh_syntax:.githooks/pre-merge-commit",
+      "command": "D:\\Git\\bin\\sh.EXE -n .githooks/pre-merge-commit",
+      "exit_code": 0,
+      "status": "pass",
+      "summary": "ok"
+    },
+    {
+      "name": "sh_syntax:scripts/install-git-hooks.sh",
+      "command": "D:\\Git\\bin\\sh.EXE -n scripts/install-git-hooks.sh",
+      "exit_code": 0,
+      "status": "pass",
+      "summary": "ok"
+    },
+    {
+      "name": "powershell_parse:scripts/install-git-hooks.ps1",
+      "command": "\"C:\\Program Files\\PowerShell\\7\\pwsh.EXE\" -NoProfile -Command \"$errors=$null; $tokens=$null; [System.Management.Automation.Language.Parser]::ParseFile((Resolve-Path 'scripts/install-git-hooks.ps1').Path, [ref]$tokens, [ref]$errors) | Out-Null; if (@($errors).Count -gt 0) { $errors; exit 1 }; Write-Output 'PS1_PARSE_OK'; exit 0\"",
+      "exit_code": 0,
+      "status": "pass",
+      "summary": "ok"
+    }
+  ],
+  "all_succeeded": true
+}
