@@ -395,7 +395,7 @@ class SaveResultRequest(BaseModel):
     title: str                         # 标题 (必填, PRD SC14)
     note: str | None = None            # 备注 (可选)
     run_id: str
-    columns: list[str] | None = None
+    columns: list[str | dict[str, Any]] | None = None
 
 
 class ExportCsvRequest(BaseModel):
@@ -552,6 +552,52 @@ def _effective_columns(
     return ()
 
 
+def _normalized_result_columns(columns: Any) -> list[str]:
+    """实际结果行/CSV/溯源使用的字段名；规则 JSON 仍保留原始参数对象。"""
+    from app.core.screening.engine import normalize_columns
+
+    return normalize_columns(columns)
+
+
+def _prepare_run_rule_and_locks(
+    sqlite: Any,
+    rule: dict[str, Any],
+    stored_locks: dict[str, Any],
+    columns: list[str | dict[str, Any]] | None,
+) -> tuple[dict[str, Any], dict[str, Any]]:
+    """Apply one run's column override without mutating the saved rule.
+
+    Saved references keep their immutable artifact locks. References introduced by
+    the override use the latest published artifact, and locks for removed columns
+    are left out. The effective pair must feed execution and the cache key alike.
+    """
+    if columns is None:
+        return rule, stored_locks
+    normalized = _normalized_result_columns(columns)
+    effective_rule = dict(rule)
+    effective_rule["columns"] = []
+    seen_columns: set[str] = set()
+    for raw_column, field in zip(columns, normalized, strict=True):
+        if field in seen_columns:
+            continue
+        seen_columns.add(field)
+        effective_rule["columns"].append(raw_column)
+
+    current_locks = resolve_rule_indicator_locks(sqlite, effective_rule, {})
+    effective_locks = {
+        name: stored_locks.get(name, current)
+        for name, current in current_locks.items()
+    }
+    return effective_rule, effective_locks
+
+
+def _run_locked_indicators_metadata(summary: dict[str, Any], fallback: str) -> str:
+    """CSV 锁元数据优先取运行冻结合照；历史结果没有该键才回退保存规则。"""
+    if "locked_indicators" not in summary:
+        return fallback
+    return json.dumps(summary["locked_indicators"], ensure_ascii=False)
+
+
 def _screening_data_fingerprint(sqlite: Any) -> str | None:
     """数据快照标识：复用筛选就绪指纹，绝不在锁窗口里现算。
 
@@ -654,20 +700,32 @@ def run_screening(req: ScreeningRequest, request: Request) -> dict:
         return _execute_screening(req, request, None)
 
     rule = json.loads(rule_row["rule_json"])
+    try:
+        prepared = _prepare_run_rule_and_locks(
+            request.app.state.sqlite,
+            rule,
+            json.loads(rule_row["locked_indicators"] or "{}"),
+            req.columns,
+        )
+    except ValueError as error:
+        raise HTTPException(status_code=400, detail=str(error)) from error
+    rule, locked_indicators = prepared
     key = _screening_run_key(
         req,
         rule=rule,
-        locked_indicators=json.loads(rule_row["locked_indicators"] or "{}"),
+        locked_indicators=locked_indicators,
         sqlite=request.app.state.sqlite,
     )
     try:
         payload, meta = read_cache.serve(
             request.app.state.duck, key,
-            lambda: _execute_screening(req, request, rule_row),
+            lambda: _execute_screening(req, request, rule_row, prepared=prepared),
         )
     except DuckDBReadLockedError as error:
         # 回放 miss + 主库被写锁挡住 → **快照兜底**（不再直接 409）。
-        served = _run_screening_from_snapshot(req, request, rule_row, lock_error=error)
+        served = _run_screening_from_snapshot(
+            req, request, rule_row, lock_error=error, prepared=prepared,
+        )
         if served is not None:
             return served
         # 连快照都没有 ⇒ 如实报"现在不能跑"，但说人话，
@@ -722,6 +780,7 @@ def _run_screening_from_snapshot(
     rule_row: dict[str, Any],
     *,
     lock_error: Exception,
+    prepared: tuple[dict[str, Any], dict[str, Any]] | None = None,
 ) -> dict | None:
     """回放 miss 时的兜底：把引擎数据源切到筛选快照库，**真跑**这次的条件。
 
@@ -741,7 +800,7 @@ def _run_screening_from_snapshot(
     )
     try:
         payload = _execute_screening(
-            req, request, rule_row, store=store, snapshot_info=store.info,
+            req, request, rule_row, store=store, snapshot_info=store.info, prepared=prepared,
         )
     except HTTPException:
         raise
@@ -767,6 +826,7 @@ def _execute_screening(
     *,
     store: Any = None,
     snapshot_info: dict[str, Any] | None = None,
+    prepared: tuple[dict[str, Any], dict[str, Any]] | None = None,
 ) -> dict:
     """门禁 → 规则 → 引擎 → 落库。返回可直接回放的响应体（不含陈旧标记）。
 
@@ -795,14 +855,17 @@ def _execute_screening(
     rule = json.loads(rule_row["rule_json"])
     # 2026-08-31：结果列可在运行前自由选择；本次运行覆盖保存版本的 columns，
     # 并随 screening_runs.columns_json 持久化，保证屏幕/保存/导出同口径。
-    if req.columns is not None:
-        rule = dict(rule)
-        rule["columns"] = list(dict.fromkeys(req.columns))
     locked_indicators = json.loads(rule_row["locked_indicators"] or "{}")
     from app.core.screening.engine import MaskedFieldError
 
     engine = ScreeningEngine(duck=data_store, sqlite=request.app.state.sqlite)
     try:
+        if prepared is None:
+            rule, locked_indicators = _prepare_run_rule_and_locks(
+                request.app.state.sqlite, rule, locked_indicators, req.columns,
+            )
+        else:
+            rule, locked_indicators = prepared
         result = engine.run(
             rule=rule,
             include_st=req.include_st,
@@ -838,7 +901,7 @@ def _execute_screening(
     )
 
     run_id = str(uuid.uuid4())
-    columns = rule.get("columns", [])
+    columns = _normalized_result_columns(rule.get("columns", []))
     base_pool = {
         "include_st": req.include_st,
         "include_suspended": req.include_suspended,
@@ -946,6 +1009,11 @@ def save_result(req: SaveResultRequest, request: Request) -> dict:
         ).fetchone()
         if run is None:
             raise HTTPException(status_code=400, detail="server screening run not found")
+        try:
+            raw_columns = req.columns if req.columns is not None else json.loads(run["columns_json"] or "[]")
+            columns = _normalized_result_columns(raw_columns)
+        except (ValueError, json.JSONDecodeError) as error:
+            raise HTTPException(status_code=400, detail=str(error)) from error
         # 2026-11-25：规则可以被删除，而运行日志行会**保留**（悬空 rule_id）。
         # 拿这种"规则已被删"的运行记录保存结果会撞 screening_results.rule_id 的
         # 外键 → 500。这里提前拦住并让用户重新跑一次，别再抛 IntegrityError。
@@ -965,7 +1033,7 @@ def save_result(req: SaveResultRequest, request: Request) -> dict:
                 run["rule_id"], run["rule_version"],
                 run["data_date"] or datetime.now(UTC).isoformat(),
                 run["result_json"],
-                json.dumps(req.columns, ensure_ascii=False) if req.columns is not None else run["columns_json"],
+                json.dumps(columns, ensure_ascii=False),
                 run["sort_json"], run["confidence_summary"], run["base_pool_config"],
             ],
         )
@@ -1007,7 +1075,7 @@ def get_saved_result(result_id: str, request: Request) -> dict:
     row["result_json"] = filter_rows(
         row["result_json"], excluded_code_set(sqlite)
     )
-    row["columns_json"] = json.loads(row["columns_json"]) if row.get("columns_json") else []
+    row["columns_json"] = _normalized_result_columns(json.loads(row["columns_json"] or "[]"))
     row["sort_json"] = json.loads(row["sort_json"]) if row.get("sort_json") else []
     return row
 
@@ -1024,7 +1092,7 @@ def export_csv(req: ExportCsvRequest, request: Request) -> dict:
     results = json.loads(record["result_json"])
     # 与 get_saved_result 同口径：导出也不能把黑名单股票漏出去。
     results = filter_rows(results, excluded_code_set(sqlite))
-    columns = json.loads(record["columns_json"])
+    columns = _normalized_result_columns(json.loads(record["columns_json"] or "[]"))
     data_date = record["data_date"]
     rule = sqlite.query(
         "SELECT locked_indicators FROM screening_rules WHERE id = ? AND version = ?",
@@ -1046,6 +1114,7 @@ def export_csv(req: ExportCsvRequest, request: Request) -> dict:
     # 依据 S1 方案 A: 更新窗口内保存的结果导出时显式标注快照口径
     auto_update = bool(summary.get("auto_update_in_progress"))
     data_as_of = summary.get("data_as_of")
+    locked_indicators = _run_locked_indicators_metadata(summary, rule[0]["locked_indicators"])
 
     if not results:
         raise HTTPException(status_code=400, detail="no results to export")
@@ -1066,7 +1135,7 @@ def export_csv(req: ExportCsvRequest, request: Request) -> dict:
     for index, row in enumerate(results):
         writer.writerow(_csv_export_row(
             columns, row, data_date, record["rule_id"], record["rule_version"],
-            rule[0]["locked_indicators"], summary.get("strict_only", False),
+            locked_indicators, summary.get("strict_only", False),
             provenance[index], truncated, auto_update, data_as_of,
         ))
 
@@ -2056,9 +2125,18 @@ def resolve_rule_indicator_locks(
     requested_locks: dict[str, Any],
 ) -> dict[str, dict[str, Any]]:
     """Resolve only current published DSL versions referenced by one rule."""
+    from app.core.screening.engine import normalize_columns
+
     referenced = _collect_rule_fields(rule.get("conditions", {}))
     referenced.update(item.get("field", "") for item in rule.get("sort", []))
-    referenced.update(rule.get("columns", []))
+    raw_columns = rule.get("columns", [])
+    canonical_columns = normalize_columns(raw_columns)
+    # 锁解析必须看调用方选择的 DSL 基名；canonical 后缀名只用于结果与执行。
+    # 仍先走 normalize_columns 保留对象参数校验，且不把原规则 JSON 改写成字符串。
+    referenced.update(
+        raw.get("field", canonical) if isinstance(raw, dict) else canonical
+        for raw, canonical in zip(raw_columns or [], canonical_columns, strict=True)
+    )
     published = {
         row["name"]: row
         for row in sqlite.query(

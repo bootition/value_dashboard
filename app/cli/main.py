@@ -1901,6 +1901,7 @@ def screening_run(
     from app.cli.protocol import make_response
     from app.core.data_quality import screening_readiness
     from app.core.screening.engine import ScreeningEngine
+    from app.web.api.screening import _normalized_result_columns
 
     _, duck, sqlite = _database_context()
     decision = screening_readiness(duck, sqlite)
@@ -1939,7 +1940,7 @@ def screening_run(
            VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)""",
         [
             run_id, rule_id, version, json.dumps(result["results"], ensure_ascii=False, default=str),
-            json.dumps(rule_dict.get("columns", []), ensure_ascii=False),
+            json.dumps(_normalized_result_columns(rule_dict.get("columns", [])), ensure_ascii=False),
             json.dumps(rule_dict.get("sort", []), ensure_ascii=False), result["data_date"],
             json.dumps({"include_st": include_st, "include_suspended": include_suspended, "min_listing_years": min_years}),
             strict_only, json.dumps({
@@ -1966,6 +1967,7 @@ def screening_save(
     Config.load()
     from app.cli.protocol import make_response
     from app.core.data_quality import screening_readiness
+    from app.web.api.screening import _normalized_result_columns
 
     _, duck, sqlite = _database_context()
     decision = screening_readiness(duck, sqlite)
@@ -2005,13 +2007,15 @@ def screening_save(
             # 非 0 退出码：脚本/OpenCode 靠退出码判定这条命令没成功。
             # 事务里尚未 DML，rollback 后运行记录原样保留，用户仍可重跑。
             raise typer.Exit(code=1)
+        stored_columns = _normalized_result_columns(json.loads(run["columns_json"] or "[]"))
         cursor = conn.execute(
             """INSERT INTO screening_results
                (title, rule_id, rule_version, data_date, result_json, columns_json, sort_json,
                 confidence_summary, base_pool_config)
                 VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)""",
             [title, run["rule_id"], run["rule_version"], run["data_date"], run["result_json"],
-              run["columns_json"], run["sort_json"], run["confidence_summary"], run["base_pool_config"]],
+              json.dumps(stored_columns, ensure_ascii=False),
+              run["sort_json"], run["confidence_summary"], run["base_pool_config"]],
         )
         result_id = cursor.lastrowid
         conn.execute("DELETE FROM screening_runs WHERE run_id = ?", [run_id])
@@ -2049,6 +2053,7 @@ _LEGACY_UNIT_FIELDS = frozenset({
 def screening_audit_legacy_unit_rules() -> None:
     """审计 08-13 单位 bug 期间保存的旧规则（技术债 T6）。"""
     from app.cli.protocol import make_response
+    from app.web.api.screening import _normalized_result_columns
 
     def walk_fields(node) -> set[str]:
         fields: set[str] = set()
@@ -2080,7 +2085,7 @@ def screening_audit_legacy_unit_rules() -> None:
             continue
         fields = walk_fields(rule.get("conditions")) | {
             item.get("field", "") for item in (rule.get("sort") or [])
-        } | set(rule.get("columns") or [])
+        } | set(_normalized_result_columns(rule.get("columns") or []))
         hits = sorted(fields & _LEGACY_UNIT_FIELDS)
         if hits:
             affected.append({
@@ -2872,18 +2877,20 @@ def screening_create(
     from app.cli.protocol import make_response
     sqlite = _sqlite_store()
     rule_dict = json.loads(rule)
-    from app.web.api.screening import resolve_rule_indicator_locks
+    from fastapi import HTTPException
+
+    from app.web.api.screening import _validated_rule_payload
     try:
-        locks = resolve_rule_indicator_locks(sqlite, rule_dict, {})
-    except ValueError as error:
-        typer.echo(json.dumps(make_response("screening.create", error_code="E001", error_message=str(error)), ensure_ascii=False))
+        rule_text, locks_text = _validated_rule_payload(sqlite, rule_dict, {})
+    except HTTPException as error:
+        typer.echo(json.dumps(make_response("screening.create", error_code="E001", error_message=str(error.detail)), ensure_ascii=False))
         return
     with sqlite.transaction() as conn:
         existing = conn.execute("SELECT MAX(version) FROM screening_rules WHERE name = ?", [name]).fetchone()[0]
         version = (existing or 0) + 1
         conn.execute(
             "INSERT INTO screening_rules (name, version, rule_json, locked_indicators, status) VALUES (?, ?, ?, ?, 'draft')",
-            [name, version, json.dumps(rule_dict, ensure_ascii=False), json.dumps(locks, ensure_ascii=False)],
+            [name, version, rule_text, locks_text],
         )
     typer.echo(json.dumps(make_response("screening.create", {"status": "ok", "name": name, "version": version}), ensure_ascii=False))
 
@@ -2898,7 +2905,12 @@ def screening_export_csv(
 
     from app.cli.protocol import make_response
     from app.core.data_quality import screening_readiness
-    from app.web.api.screening import _csv_export_header, _csv_export_row, _field_provenance
+    from app.web.api.screening import (
+        _csv_export_header,
+        _csv_export_row,
+        _field_provenance,
+        _run_locked_indicators_metadata,
+    )
     # P2-14：导出只读数据库并写 CSV 文件，不得初始化 schema/接管恢复
     _, duck, sqlite = _database_context(initialize=False)
     decision = screening_readiness(duck, sqlite)
@@ -2918,7 +2930,8 @@ def screening_export_csv(
         typer.echo(json.dumps(make_response("screening.export_csv", {"error": "no results"}), ensure_ascii=False))
         return
 
-    keys = json.loads(record["columns_json"])
+    from app.web.api.screening import _normalized_result_columns
+    keys = _normalized_result_columns(json.loads(record["columns_json"] or "[]"))
     try:
         provenance = _field_provenance(duck, sqlite, results, keys)
     except ValueError as error:
@@ -2955,11 +2968,12 @@ def screening_export_csv(
         # reports/79 方案 A: 与网页导出对齐的快照口径标注
         auto_update = bool(summary.get("auto_update_in_progress"))
         data_as_of = summary.get("data_as_of")
+        locked_indicators = _run_locked_indicators_metadata(summary, rule[0]["locked_indicators"])
         writer.writerow(_csv_export_header(keys, truncated, auto_update))
         for index, row in enumerate(results):
             writer.writerow(_csv_export_row(
                 keys, row, record["data_date"], record["rule_id"], record["rule_version"],
-                rule[0]["locked_indicators"], summary.get("strict_only", False),
+                locked_indicators, summary.get("strict_only", False),
                 provenance[index], truncated, auto_update, data_as_of,
             ))
 
