@@ -313,13 +313,14 @@ def test_cross_branch_report_number_conflicts_warn_with_next_free() -> None:
         "HEAD": _report_tree("211_REWORK.md"),
         "fix-first-principles-remediation": _report_tree("211_REWORK.md", "212_FIRST.md"),
         "audit-backtest-data-readiness": _report_tree(
-            "211_GEMINI.md", "212_BACKTEST.md", "219_STATUS.md",
+            "211_GEMINI.md", "211_THIRD.md", "212_BACKTEST.md", "219_STATUS.md",
         ),
     }
     check = preflight.check_report_number_conflicts(trees)
     assert check.status == preflight.WARN
     assert "211" in check.detail and "212" in check.detail, check
     assert "跨分支同号不同文件" in check.detail
+    assert "211_THIRD" in check.detail, "详情必须优先显示外部冲突文件，不能被当前树副本挤掉"
     assert "220" in check.next_step, "新增报告必须按全仓最大号 +1 取号"
     assert "当前分支/工作区最大 211" in check.next_step
 

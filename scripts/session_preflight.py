@@ -457,7 +457,8 @@ def check_report_number_conflicts(
         if len(files) <= 1 or not (files - current_files):
             continue
         tags: list[str] = []
-        for name in sorted(files)[:2]:
+        ordered = sorted(files, key=lambda name: (name in current_files, name))
+        for name in ordered[:2]:
             if name in current_files:
                 tags.append(f"{name}（当前树）")
                 continue
