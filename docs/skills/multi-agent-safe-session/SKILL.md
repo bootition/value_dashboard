@@ -3,7 +3,7 @@ title: 多会话安全开工（worktree / 端口 / 按路径提交）
 status: approved
 category: skills
 created: 2026-11-22
-last-reviewed: 2026-12-13
+last-reviewed: 2026-12-31
 ---
 
 # SKILL：多会话安全开工
@@ -32,7 +32,7 @@ uv run --locked python scripts/session_preflight.py
 | `WARN` | 0 | 可以开工，但先确认工作区那些改动**不是别人的** |
 | `BLOCK` | 2 | **先处理再动手**，别在别人的活上叠 |
 
-它查四件事，每条对应 `reports/144` 的一个事故：
+它查以下事项；前四条对应 `reports/144` 的四个事故，最后一条对应 `reports/221` 的跨分支重号：
 
 | 检查 | 事故 |
 |---|---|
@@ -40,9 +40,14 @@ uv run --locked python scripts/session_preflight.py
 | 其他 `git worktree` | C1 / C6 构建产物互相覆盖 |
 | 别人的 `pytest` 在跑 | C3 S1 preflight 反复 `Python process state changed` |
 | 8765 被监听 | C4 `freeze S1` |
+| 跨分支报告编号 | 211/212 在两条分支对应不同文件；只看当前树的最大号取号必撞（`reports/221`） |
 
 它还会检查正式库写租约和项目临时根预算。**租约探测不可用是 WARN（未知），不是 PASS（无人占用）。**
 worktree 采集使用 `--porcelain`；不要用依赖列宽的人读输出判断当前私有树。
+
+**报告编号是仓库级命名空间，不是 worktree 私有。** `session_preflight` 会读 HEAD、当前工作区（含未跟踪）与各本地/远端分支的
+`docs/reports`，列出跨分支同号不同文件和全仓下一空闲号。新增报告从该号起取；存在跨分支同号时正文引用写全文件名，
+不要只按当前树 `ls` 的 max + 1；`docs/README.md` 的旧“按文件名取最大空闲”口径已被 `reports/221` 取代。
 
 自己起过服务时：
 
@@ -129,11 +134,15 @@ git push origin <topic-branch>
 ```
 
 主控按主题逐个合、每次合完跑定向用例。不要两个分支同时往同一个文件上合。
+干净合并会触发 `pre-merge-commit`（转发同一份 `pre-commit`，`reports/221`），合并结果不过 RG1–RG10
+就不会生成合并提交；合并前先看我方与对方分支的 `docs/reports` 是否同号不同文件，遇到 `211/212` 这类碰撞先重编号/消歧。
 
 ## 6. 收尾清单
 
 - [ ] `git status` 里**没有自己的**未提交改动
 - [ ] 自己的分支已 `push`，并用 `git ls-remote origin <branch>` 核对远端 SHA 与本地一致
+- [ ] 新增/合并报告已核对全仓下一空闲号；`session_preflight` 的“报告编号”WARN 已处理或记录为已知历史冲突
+- [ ] 合并分支时 `pre-merge-commit` 已实际运行（不是只跑过 `pre-commit`）
 - [ ] 若提交时把别人的文件留在了工作区：**记录在会话总结里**，别假装干净
 - [ ] 结论回写 `docs/`（`.planning/` 是 gitignore 的，放那里新克隆看不到）
 

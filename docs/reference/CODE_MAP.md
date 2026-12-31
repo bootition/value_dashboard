@@ -3,7 +3,7 @@ title: 代码地图（CODE MAP）—— 想改 X 就读 Y
 status: approved
 category: reference
 created: 2026-11-17
-last-reviewed: 2026-12-13
+last-reviewed: 2026-12-31
 ---
 
 # 代码地图
@@ -13,6 +13,9 @@ last-reviewed: 2026-12-13
 >
 > 读法：**先看 §1 的 30 行心智模型，再从 §3 的表里找你今天要改的东西。**
 > §4/§5 在你"看见一个词但不确定它什么意思"的时候查。
+
+> **基线提醒（2026-12-31）**：本图以当前分支 HEAD `c3686b0` 为准；`audit-backtest-data-readiness` 等未合入线
+> 不含在本图能力里（其回测/行业新域与接手成本见 `reports/221` §3），不要按本图找当前树没有的模块。
 
 ---
 
@@ -139,11 +142,12 @@ last-reviewed: 2026-12-13
 
 ## 6. 运行时 vs 维护面（决定你"要不要读"）
 
-当前静态闭包以 `scripts/onboarding_metrics.py --json` / 最新证据为准。下面区分运行时与维护面，不沿用过时数量：
+当前静态闭包以 `scripts/onboarding_metrics.py --json` / 最新证据为准。该脚本只量 `app/`，不量 `scripts/`、tests LOC、
+`app/resources` 的文档/JSON；不要把它当接手成本的完整度量（`reports/221` §3）。下面区分运行时与维护面，不沿用过时数量：
 
 - `quality/null_reason_sweeper.py` 由 `scripts/classify_null_reasons.py` 写、Web 读；**已裁决不迁出**。
 - `ah_metrics.py` 等维护面实现按实际调用链阅读；静态 import 闭包不等于数据生产—消费全链。
-  - `csmar_formulas.py` 已迁至测试支持面，不要重复迁。
+  - `csmar_formulas.py` 已迁至 `tests/support/csmar_field_verdicts.py`，不要重复迁。
 
 > 新人第一周**不要读维护面**。等你要跑数据修复时再按 §3 最后一行进。
 
@@ -164,10 +168,10 @@ last-reviewed: 2026-12-13
 
 **第 1 周（按任务深入）**
 8. `screening/engine.py` + `dsl/`（如果要做指标/筛选）
-9. `codegraph`/import 图：`uv run python scripts/onboarding_metrics.py --compare <baseline>`；当前复核入口为 `reports/211` §3，旧数字只看历史基线
+9. `codegraph`/import 图：`uv run python scripts/onboarding_metrics.py --compare <baseline>`；当前复核入口为 `reports/211` §3、`reports/221` §3，旧数字只看历史基线
 10. **门禁**：`scripts/check_rework_guards.py`（一条命令跑 RG1–RG10）——代码语义与仓库完整性两组
     （编号唯一 / supersede 闭环 / 真相源不引用作废结论 / 测试资产必须入库）；仓库完整性部分在 `scripts/repo_integrity_guards.py`，带基线棘轮 `docs/evidence/repo-integrity-baseline.json`
-11. **提交钩子**：`.githooks/pre-commit`（已装，`core.hooksPath=.githooks`）提交时自动跑上面门禁 + 对暂存快照的 ruff
+11. **提交/合并钩子**：`.githooks/pre-commit` 与 `pre-merge-commit`（同一门禁，干净合并也跑；`reports/221` §5）；提交时跑上面门禁 + 暂存快照 ruff，fail-open 也记 `hook-skips.log`
 12. **写硬数字前**：读 `docs/skills/hard-facts-registry/SKILL.md`（数字必须可复算、只引用不手抄，见 `AGENTS R2`）
 13. 需要历史时再按 §3 查 `docs/reports/NNN`（先看 front-matter；旧 superseded 数字会漂移，别硬抄）；
     要找某个测试测什么，先看 `tests/regression/README.md` 的旧名→新名映射表
@@ -189,8 +193,8 @@ last-reviewed: 2026-12-13
 ## 9. 当前删除决策与后续简化
 
 **先读 `AGENTS.md` 的不要删清单，再查 tests/scripts/spec/runbooks/打包消费者。**
-`reports/136` 已 historical，只能追溯；本次复核见 `reports/211`（last-reviewed 2026-12-13）。
-**本次没有找到新的、已证明安全的现行文件删除项。**
+`reports/136` 已 historical，只能追溯；当前删除决策见 `reports/221` §4（2026-12-31 已删 2 个零引用脚本）与 `reports/211` §4（2026-12-13）。
+**12-31 已删**：`scripts/fix_csv_stock_codes.py`、`scripts/verify_deducted_profit.py`（共 80 行）；其余没有新项可直接删。
 
 - **已移除，勿重复派工**：`_domestic_direct`、预览页、旧公共遮蔽别名、运行时 CSMAR 裁定器及已删的一次性脚本。
 - **当前有真实消费者**：`null_reason_sweeper`（已裁决不迁）、`screening_readiness_cache`（正确性职责）、

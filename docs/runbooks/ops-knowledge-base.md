@@ -3,7 +3,7 @@ title: 运行期硬约束知识库（Ops Knowledge Base）
 status: approved
 category: runbooks
 created: 2026-09-01
-last-reviewed: 2026-12-13
+last-reviewed: 2026-12-31
 supersedes: null
 ---
 
@@ -959,3 +959,14 @@ supersedes: null
 | I-AHCOST | **港股通往返成本比 A 股贵 0.20–0.40pp**（印花税 0.10% 双边 vs 0.05% 单边、交易征费 0.0027%、交易费 0.00565%、结算费 0.002%、汇兑 0.05–0.10%/次）。**以税后优势 3%（福耀那一档）计，需 1.5–6.4 年回本。持有期短于一年的，换 H 基本无意义。** 另有未量化的**汇率风险**：HKD 挂钩 USD，持 H = 承担人民币兑美元波动；人民币升值 5% 足以吃掉福耀 3.2% 与东鹏 9.6% 的税后优势 | `reports/207` §2.3、§5 |
 | I-DPS12M | ⚠️ **股息率必须用「近 12 个月所有派息求和」，不能取最后一笔。** 神华 2026 有 0.98 中期 + 1.03 末期，只取最后一笔会把股息率算成 **1.97%**，实际 **4.05%——低估 51%**。这是 `indicator_snapshot.dps` 的已知缺陷（只捕获最后一次分红事件）。**2026-12-04 复审补充两条**：① `hk_dividends` 会漏掉只在 A 股除息的派息（福耀 2026-09-24 派 1.00 港表就没有），**必须与 A 股 `dividends` 表勾稽取并集**（福耀真值 2.20，不是 1.20）；② **送转必须复权**（东鹏 2026-05-05 是「10 转 3 + 派 2.50」，正确 TTM DPS = 2.50/1.3 + 3.00 = **4.923**，不是 5.50） | `reports/207` §2.1 |
 | I-COVIDBASE | ⚠️ **2020 年不可作 CAGR 基年。** 2020 有疫情免收通行费/停产，基数被人为压低，会造出假增长：**宁沪若用 2020 作基年得出 20.36%/年，而 2024→2025 实际是 232.0 → 202.9 = −12.5%**。规则：**CAGR 基年用 2021 起，且必须同时给「最新一年同比」**——只看多年 CAGR 会漏掉最近的反转 | `reports/207` §3.1、§6 |
+
+## 64. 2026-12-31 工程复审：跨分支报告号、合并门禁与 fail-open 留痕（`reports/221`）
+
+| # | 约束 | 依据 |
+|---|---|---|
+| C-BRANCHBASE | **不存在跨分支的“最新可服务代码”。** 2026-12-31 时主线 `fix/audit-remediation`=`9e79510`、审计工作树=`c3686b0`、回测线=`audit-backtest-data-readiness`（12-30 快照 `f2a46b8`）、修复线=`fix-first-principles-remediation`（`a3a13ba`）；后两者与当前树互不合入。写“当前/最新”必须先标 ref+HEAD；不能把另一分支的报告/代码当当前树能力 | `reports/221` §1、§4；本轮 `evidence-architecture-rework-2026-12-31.json#live_report_number_observation` |
+| C-REPORTID | **报告编号是仓库级命名空间。** 211/212 在不同分支对应不同文件；新增 `docs/reports` 前跑 `session_preflight` 看跨分支与当前工作区冲突和下一空闲号，跨分支同号时引用写全文件名；合并前先重编号/历史消歧，不能只给两份加 `number-collision-note` 当同一证据 | `scripts/session_preflight.py::check_report_number_conflicts`；`tests/regression/test_session_preflight.py` §7；`reports/221` §2.3/§5 |
+| C-MERGEGATE | **干净合并不会触发 `pre-commit`，但会触发 `pre-merge-commit`。** `.githooks/pre-merge-commit` 只转发同一份 `pre-commit`；两分支各自绿、合并结果违规时在生成合并提交前拦下。安装脚本对两个钩子都做 LF/可执行位/语法自检；`--no-verify` 仍是不可留痕的原生绕过 | `.githooks/pre-merge-commit`、`.githooks/README.md`；`tests/regression/test_pre_commit_checks_staged_content.py::test_merge_commit_runs_same_gate_and_blocks` |
+| C-FAILOPENLOG | **环境性 fail-open 与 SKIP_GATES 都留痕。** 缺 python/ruff、超时、明确缺依赖仍放行，但写 `fail-open:<原因>` 到 `$GIT_DIR/hook-skips.log`；`VD_HOOK_NO_AUDIT=1` 才关闭。事后可从日志区分“检查通过”与“检查没跑”；`--no-verify` 无日志 | `.githooks/pre-commit`；`.githooks/README.md` §6；`tests/regression/test_pre_commit_checks_staged_content.py::test_explicit_fail_open_is_logged_for_post_audit` |
+| C-ONBOARD | **`onboarding_metrics.py` 只量 `app/`。** 不覆盖 `scripts/`、tests LOC、`app/resources` 的文档/JSON；分支 `a3a13ba` 的新增成本约 96% 在 scripts/tests，不能据“app 行数没变/单文件变小”宣布接手变简单。当前度量以 `reports/221` §3 与 `docs/evidence/evidence-onboarding-2026-12-31.json` 为准 | `scripts/onboarding_metrics.py`；`reports/221` §3；`docs/evidence/evidence-onboarding-2026-12-31.json` |
+| C-A3A | **`a3a13ba` 已实现 `211` §6 多数项（结果列/Web 初始化锁/`_clean_overrides`/终态与业务健康/StepProgress 等），并在其分支有 `reports/212` 取代同一分支内的 211；但它未合入当前树。** 合入时按显式路径单独摘取并复验，不要在主线按 211 §6 旧待办重新派工 | `git show a3a13ba:docs/reports/212_FIRST_PRINCIPLES_REMEDIATION_2026-12-13.md`；`reports/221` §3/§6 |

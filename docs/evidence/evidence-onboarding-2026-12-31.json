@@ -1,0 +1,155 @@
+{
+  "schema_version": 1,
+  "generated_at": "2026-12-31T14:15:37+08:00",
+  "generator": "manual composition of three raw outputs of scripts/onboarding_metrics.py --json",
+  "reproduction": {
+    "current": "uv run --locked python scripts/onboarding_metrics.py --json",
+    "branch": "git archive <ref> -> 临时目录；python scripts/onboarding_metrics.py --root <临时目录> --json",
+    "note": "分支用 Python tarfile 导出，中文名报告无缺失；原始输出存于 planning 后清理临时目录"
+  },
+  "raw_sources": {
+    "c3686b0": {
+      "ref": "c3686b05e508b306e5c40e551d9d4f9937460489",
+      "path": ".planning/2026-12-31-audit/onboarding-current.json",
+      "sha256": "46bd31f66c3735c44a2f0ecb8866587753fc0cc1a31246b3c2c3c4d51e3007ec",
+      "bytes": 1213,
+      "raw": {
+        "schema_version": 1,
+        "metrics": {
+          "app_files": 135,
+          "app_loc": 86736,
+          "top_file_loc": 5171,
+          "functions_gt_150": 49,
+          "functions_gt_80": 149,
+          "widest_class": "app/core/update.py::IncrementalUpdater",
+          "widest_class_methods": 144,
+          "god_modules": 23,
+          "duplicate_helper_names": 29,
+          "duplicate_helper_defs": 41,
+          "report_refs_in_code": 386,
+          "day1_docs_chars": 284439,
+          "superseded_reports": 61,
+          "total_reports": 210,
+          "stale_approved_docs": 66,
+          "incident_named_tests": 0,
+          "total_test_files": 253,
+          "import_cycles": 4,
+          "closure::app.core.update": "72 modules / 51059 LOC",
+          "closure::app.cli.main": "107 modules / 77483 LOC",
+          "closure::app.web.main": "100 modules / 72044 LOC",
+          "closure::app.core.indicators.calculator": "48 modules / 28894 LOC"
+        },
+        "top_files": [
+          "5171 app/core/update.py",
+          "3599 app/core/indicators/calculator.py",
+          "3351 app/core/storage/schema.py",
+          "3195 app/cli/main.py",
+          "3186 app/core/data_quality.py"
+        ],
+        "duplicate_helpers": [
+          "_to_date ×6",
+          "_now_iso ×4",
+          "_parse_date ×3",
+          "list_rules ×3",
+          "update_rule ×3"
+        ]
+      }
+    },
+    "f2a46b8": {
+      "ref": "f2a46b8adb8e9b406273e7071784ea8e31583735",
+      "path": ".planning/2026-12-31-audit/onboarding-f2a46b8.json",
+      "branch": "audit-backtest-data-readiness（12-30 快照）",
+      "sha256": "98c0d845d214c37d794e6662bf4e80fee3714654d36967f6d729ea9a1cc931ed",
+      "bytes": 1214,
+      "raw": {
+        "schema_version": 1,
+        "metrics": {
+          "app_files": 166,
+          "app_loc": 110752,
+          "top_file_loc": 5174,
+          "functions_gt_150": 73,
+          "functions_gt_80": 200,
+          "widest_class": "app/core/update.py::IncrementalUpdater",
+          "widest_class_methods": 144,
+          "god_modules": 30,
+          "duplicate_helper_names": 53,
+          "duplicate_helper_defs": 74,
+          "report_refs_in_code": 395,
+          "day1_docs_chars": 323222,
+          "superseded_reports": 63,
+          "total_reports": 218,
+          "stale_approved_docs": 67,
+          "incident_named_tests": 0,
+          "total_test_files": 298,
+          "import_cycles": 5,
+          "closure::app.core.update": "72 modules / 51062 LOC",
+          "closure::app.cli.main": "119 modules / 86127 LOC",
+          "closure::app.web.main": "101 modules / 73541 LOC",
+          "closure::app.core.indicators.calculator": "48 modules / 28894 LOC"
+        },
+        "top_files": [
+          "5174 app/core/update.py",
+          "3967 app/core/storage/schema.py",
+          "3599 app/core/indicators/calculator.py",
+          "3198 app/cli/main.py",
+          "3186 app/core/data_quality.py"
+        ],
+        "duplicate_helpers": [
+          "_to_date ×8",
+          "_as_date ×5",
+          "_now_iso ×4",
+          "_num ×3",
+          "normalize_stock_code ×3"
+        ]
+      }
+    },
+    "a3a13ba": {
+      "ref": "a3a13ba77000b25c7216770411bcc9cff092920c",
+      "path": ".planning/2026-12-31-audit/onboarding-a3a13ba.json",
+      "branch": "fix-first-principles-remediation（12-18）",
+      "sha256": "42a5a709fe8f224800bc0ad7b7607f529ad5dce981ba12b84838c35cc6377edf",
+      "bytes": 1213,
+      "raw": {
+        "schema_version": 1,
+        "metrics": {
+          "app_files": 139,
+          "app_loc": 88369,
+          "top_file_loc": 5171,
+          "functions_gt_150": 50,
+          "functions_gt_80": 154,
+          "widest_class": "app/core/update.py::IncrementalUpdater",
+          "widest_class_methods": 144,
+          "god_modules": 23,
+          "duplicate_helper_names": 29,
+          "duplicate_helper_defs": 41,
+          "report_refs_in_code": 389,
+          "day1_docs_chars": 290318,
+          "superseded_reports": 62,
+          "total_reports": 211,
+          "stale_approved_docs": 65,
+          "incident_named_tests": 0,
+          "total_test_files": 279,
+          "import_cycles": 4,
+          "closure::app.core.update": "72 modules / 51175 LOC",
+          "closure::app.cli.main": "109 modules / 78860 LOC",
+          "closure::app.web.main": "102 modules / 73385 LOC",
+          "closure::app.core.indicators.calculator": "48 modules / 28996 LOC"
+        },
+        "top_files": [
+          "5171 app/core/update.py",
+          "3599 app/core/indicators/calculator.py",
+          "3352 app/core/storage/schema.py",
+          "3231 app/cli/main.py",
+          "3186 app/core/data_quality.py"
+        ],
+        "duplicate_helpers": [
+          "_to_date ×6",
+          "_now_iso ×4",
+          "_parse_date ×3",
+          "list_rules ×3",
+          "update_rule ×3"
+        ]
+      }
+    }
+  }
+}

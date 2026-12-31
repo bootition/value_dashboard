@@ -1,0 +1,135 @@
+{
+  "schema_version": 1,
+  "generated_at": "2026-12-31T14:17:12+08:00",
+  "generator": ".planning/2026-12-31-audit/run_final_verification.py (subprocess capture, UTF-8)",
+  "root": "D:\\Mr.Q\\掌控经济\\value-dashboard\\.agents\\worktrees\\dsh-3883efea-07d4",
+  "head": "c3686b05e508b306e5c40e551d9d4f9937460489",
+  "not_run": [
+    "full S1",
+    "production web or auto-update",
+    "formal database reads or writes",
+    "frontend build/lint"
+  ],
+  "checks": [
+    {
+      "name": "targeted_regression",
+      "command": [
+        "D:\\Mr.Q\\掌控经济\\value-dashboard\\.agents\\worktrees\\dsh-3883efea-07d4\\.venv\\Scripts\\python.exe",
+        "scripts/scoped_pytest.py",
+        "tests/regression/test_session_preflight.py",
+        "tests/regression/test_pre_commit_checks_staged_content.py",
+        "tests/regression/test_rework_guards.py",
+        "tests/regression/test_auto_update_due_gate.py",
+        "tests/regression/test_install_git_hooks_cwd.py",
+        "-q"
+      ],
+      "exit_code": 0,
+      "status": "pass",
+      "duration_ms": 42426,
+      "output_tail": "........................................................................ [ 75%]\n.......................                                                  [100%]\n95 passed in 41.41s\n已删除运行根 vd-scoped-yw2o1q_r（耗时 42.0s）\n"
+    },
+    {
+      "name": "ruff_changed_python",
+      "command": [
+        "D:\\Mr.Q\\掌控经济\\value-dashboard\\.agents\\worktrees\\dsh-3883efea-07d4\\.venv\\Scripts\\python.exe",
+        "-m",
+        "ruff",
+        "check",
+        "scripts/session_preflight.py",
+        "tests/regression/test_session_preflight.py",
+        "tests/regression/test_pre_commit_checks_staged_content.py",
+        "tests/regression/test_install_git_hooks_cwd.py"
+      ],
+      "exit_code": 0,
+      "status": "pass",
+      "duration_ms": 182,
+      "output_tail": "All checks passed!\n"
+    },
+    {
+      "name": "rework_guards",
+      "command": [
+        "D:\\Mr.Q\\掌控经济\\value-dashboard\\.agents\\worktrees\\dsh-3883efea-07d4\\.venv\\Scripts\\python.exe",
+        "scripts/check_rework_guards.py",
+        "--json"
+      ],
+      "exit_code": 0,
+      "status": "pass",
+      "duration_ms": 3323,
+      "output_tail": "{\n  \"ok\": true,\n  \"checked\": [\n    \"RG1 时区单源\",\n    \"RG2 状态合并单出口\",\n    \"RG3 单位注册表跨语言一致\",\n    \"RG4 派生域注册表自洽\",\n    \"RG5 规则单一来源\",\n    \"RG6 报告编号唯一 + front-matter 合法\",\n    \"RG7 supersede 双向闭合\",\n    \"RG8 真相源不引用作废结论\",\n    \"RG9 测试资产必须入库\",\n    \"RG10 源码/文档不含 U+FFFD 替换字符\"\n  ],\n  \"findings\": []\n}\n"
+    },
+    {
+      "name": "session_preflight",
+      "command": [
+        "D:\\Mr.Q\\掌控经济\\value-dashboard\\.agents\\worktrees\\dsh-3883efea-07d4\\.venv\\Scripts\\python.exe",
+        "scripts/session_preflight.py",
+        "--json"
+      ],
+      "exit_code": 0,
+      "status": "pass",
+      "duration_ms": 4113,
+      "output_tail": "{\n  \"status\": \"WARN\",\n  \"checks\": [\n    {\n      \"name\": \"工作区\",\n      \"status\": \"WARN\",\n      \"detail\": \"有 21 个未提交改动（.githooks/README.md、.githooks/pre-commit、AGENTS.md、docs/README.md、docs/STATUS.md 等 21 个文件）\",\n      \"next_step\": \"确认是不是你自己的；不是就先提交/询问，别在别人的未完成改动上开工（reports/144 C1）\"\n    },\n    {\n      \"name\": \"worktree\",\n      \"status\": \"PASS\",\n      \"detail\": \"已在私有 worktree 内（W4 已满足）：D:/Mr.Q/掌控经济/value-dashboard/.agents/worktrees/dsh-3883efea-07d4；另有 13 个 worktree（知情即可）\",\n      \"next_step\": \"\"\n    },\n    {\n      \"name\": \"pytest\",\n      \"status\": \"PASS\",\n      \"detail\": \"没有其他 pytest 在跑\",\n      \"next_step\": \"\"\n    },\n    {\n      \"name\": \"端口\",\n      \"status\": \"PASS\",\n      \"detail\": \"8765 空闲\",\n      \"next_step\": \"\"\n    },\n    {\n      \"name\": \"写租约\",\n      \"status\": \"PASS\",\n      \"detail\": \"正式库无人持有写租约\",\n      \"next_step\": \"\"\n    },\n    {\n      \"name\": \"临时目录\",\n      \"status\": \"PASS\",\n      \"detail\": \"%TEMP% 合计 3.9 GB；其中我们造的运行根 0.0 GB / 21 个\",\n      \"next_step\": \"\"\n    },\n    {\n      \"name\": \"报告编号\",\n      \"status\": \"WARN\",\n      \"detail\": \"跨分支同号不同文件：211: 211_GEMINI_INDUSTRY_BACKTEST_DATA_READINESS_2026-12-16.md（audit-backtest-data-readiness、global-markets-expansion） / 211_REWORK_COGNITIVE_AND_ARCHITECTURE_AUDIT_2026-12-13.md（当前树）；212: 212_BACKTEST_IMPLEMENTATION_DEEP_DIVE_2026-12-16.md（audit-backtest-data-readiness、global-markets-expansion） / 212_FIRST_PRINCIPLES_REMEDIATION_2026-12-13.md（fix-first-principles-remediation、origin/fix-first-principles-remediation）；全仓（含当前工作区）已用至 221\",\n      \"next_step\": \"当前分支/工作区最大 221；新增报告从 222 起取号，引用跨分支同号时写全文件名。合并前先重编号/标历史，不能只加 number-collision-note 当作同一证据\"\n    }\n  ]\n}\n"
+    },
+    {
+      "name": "git_diff_check",
+      "command": [
+        "git",
+        "diff",
+        "--check"
+      ],
+      "exit_code": 0,
+      "status": "pass",
+      "duration_ms": 73,
+      "output_tail": ""
+    },
+    {
+      "name": "sh_syntax:.githooks/pre-commit",
+      "command": [
+        "D:\\Git\\bin\\sh.EXE",
+        "-n",
+        ".githooks/pre-commit"
+      ],
+      "exit_code": 0,
+      "status": "pass",
+      "duration_ms": 59,
+      "output_tail": ""
+    },
+    {
+      "name": "sh_syntax:.githooks/pre-merge-commit",
+      "command": [
+        "D:\\Git\\bin\\sh.EXE",
+        "-n",
+        ".githooks/pre-merge-commit"
+      ],
+      "exit_code": 0,
+      "status": "pass",
+      "duration_ms": 50,
+      "output_tail": ""
+    },
+    {
+      "name": "sh_syntax:scripts/install-git-hooks.sh",
+      "command": [
+        "D:\\Git\\bin\\sh.EXE",
+        "-n",
+        "scripts/install-git-hooks.sh"
+      ],
+      "exit_code": 0,
+      "status": "pass",
+      "duration_ms": 51,
+      "output_tail": ""
+    },
+    {
+      "name": "powershell_parse:scripts/install-git-hooks.ps1",
+      "command": [
+        "C:\\Program Files\\PowerShell\\7\\pwsh.EXE",
+        "-NoProfile",
+        "-Command",
+        "$errors=$null; $tokens=$null; [System.Management.Automation.Language.Parser]::ParseFile((Resolve-Path 'scripts/install-git-hooks.ps1').Path, [ref]$tokens, [ref]$errors) | Out-Null; if (@($errors).Count -gt 0) { $errors; exit 1 }; Write-Output 'PS1_PARSE_OK'; exit 0"
+      ],
+      "exit_code": 0,
+      "status": "pass",
+      "duration_ms": 474,
+      "output_tail": "PS1_PARSE_OK\n"
+    }
+  ],
+  "all_succeeded": true
+}
