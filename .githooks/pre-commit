@@ -6,7 +6,7 @@
 #   1. 快     ：总预算 ≤10s。只跑「暂存 .py 的 ruff」+「9 组静态护栏」。慢检查一律不进钩子。
 #   2. 准     ：在临时目录导出暂存快照，guards/ruff 都不读工作区。
 #   3. 不锁死 ：明确工具缺失/超时才 fail-open；未知守卫异常绝不能伪装成环境问题。
-#   4. 留痕   ：SKIP_GATES=1 可绕过，但会打醒目警告并记到 $GIT_DIR/hook-skips.log。
+#   4. 留痕   ：SKIP_GATES=1 或任何 fail-open 放行都会记到 $GIT_DIR/hook-skips.log。
 #
 # 副作用边界：只读仓库文件 + 写系统临时目录 + 写 $GIT_DIR/hook-skips.log。
 #             **不修改工作区任何文件**。
@@ -199,6 +199,7 @@ if [ -z "$TMP_DIR" ]; then
     TMP_DIR="${TMPDIR:-/tmp}/vd-precommit-$$"
     mkdir -p "$TMP_DIR" 2>/dev/null || {
         say "无法创建临时目录，跳过门禁（fail-open）。" "Cannot create temp dir; skipping gates."
+        audit_log "fail-open:no-temp-dir"
         exit 0
     }
 fi
@@ -341,6 +342,7 @@ if [ ! -f "$CHECK_ROOT/scripts/check_rework_guards.py" ]; then
 elif [ -z "$PY_MODE" ]; then
     say "⚠️  未找到 python（uv/python3/python 都没有），跳过护栏检查（fail-open）。" \
         "WARNING: no python interpreter found; skipping guard check."
+    audit_log "fail-open:no-python"
 else
     out="$TMP_DIR/guards.log"
     rc=0
@@ -364,6 +366,7 @@ else
         timeout)
             say "⚠️  护栏检查超时（60s）被跳过，本次放行——这本身是异常，请手动跑：$(guards_cmd)" \
                 "WARNING: guard check timed out (60s); skipped (fail-open). Please run: $(guards_cmd)"
+            audit_log "fail-open:guards-timeout"
             ;;
         *)
             # 工具/环境问题（不是规则失败）：放行，但要说清楚，别让仓库变哑巴锁死。
@@ -373,6 +376,7 @@ else
                 "   Usual cause: unsynced env / missing deps. Fix: uv sync --extra dev"
             say "   然后手动验证一次：$(guards_cmd)" "   Then verify manually: $(guards_cmd)"
             head -n 8 "$out" >&2 2>/dev/null || true
+            audit_log "fail-open:guards-env-rc=$rc"
             ;;
     esac
 fi
@@ -382,6 +386,7 @@ if [ "$N_PY" -gt 0 ]; then
     if [ -z "$RUFF_MODE" ]; then
         say "⚠️  未找到 ruff（uv/全局都没有），跳过 lint（fail-open）。装上：uv sync --extra dev" \
             "WARNING: ruff not found; skipping lint. Fix: uv sync --extra dev"
+        audit_log "fail-open:no-ruff"
     else
         set --
         while IFS= read -r f; do set -- "$@" "$CHECK_ROOT/$f"; done <"$list_py_gate"
@@ -405,11 +410,13 @@ if [ "$N_PY" -gt 0 ]; then
             timeout)
                 say "⚠️  ruff 超时（30s）被跳过，请手动跑：$(ruff_cmd) --fix <文件>" \
                     "WARNING: ruff timed out (30s); please run manually."
+                audit_log "fail-open:ruff-timeout"
                 ;;
             *)
                 say "⚠️  ruff 未能正常启动（rc=$rc），跳过 lint（fail-open）。修：uv sync --extra dev" \
                     "WARNING: ruff failed to start (rc=$rc); skipping lint. Fix: uv sync --extra dev"
                 head -n 8 "$out" >&2 2>/dev/null || true
+                audit_log "fail-open:ruff-env-rc=$rc"
                 ;;
         esac
     fi

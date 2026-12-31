@@ -1,0 +1,10 @@
+#!/bin/sh
+# pre-merge-commit 门禁（reports/221_REWORK_ONBOARDING_ARCHITECTURE_ROUND2_2026-12-31.md）。
+#
+# Git 对干净合并只调用 pre-merge-commit，不调用 pre-commit；只有 pre-commit 时，
+# 两条各自绿的并行分支可以在合并时把 RG1/RG6 违规直接带进历史，下一次普通提交才红。
+# 这里只转发同一份 pre-commit，不复制逻辑：索引快照、异常分类与留痕都只有一个实现。
+set -eu
+
+HOOK_DIR=$(CDPATH= cd -- "$(dirname -- "$0")" && pwd)
+exec "$HOOK_DIR/pre-commit"

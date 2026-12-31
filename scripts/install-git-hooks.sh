@@ -6,11 +6,12 @@
 #   sh scripts/install-git-hooks.sh --uninstall  # 卸载（恢复 git 默认 hooks 目录）
 #   sh scripts/install-git-hooks.sh --help
 #
-# 做的事只有三件：
+# 做的事只有这几件：
 #   1. git config --local core.hooksPath .githooks
-#   2. chmod +x .githooks/pre-commit
+#   2. 给 .githooks 下的 pre-commit / pre-merge-commit 加执行位
 #   3. 把 .githooks/* 的 CRLF 刷成 LF（core.autocrlf=true 时 checkout 会把钩子写成 CRLF，
 #      而 `#!/bin/sh\r` 会让钩子直接起不来 —— 这是 Windows 上最常见的"装了却没生效"）
+#   4. 对两个钩子做 sh -n 语法自检
 # 不碰工作区里的其它文件，不改 .gitignore，不提交任何东西。
 # ============================================================================
 set -eu
@@ -25,7 +26,7 @@ warn() { printf '%s[warn]%s %s\n' "$YELLOW" "$RESET" "$*" >&2; }
 die() { printf '[error] %s\n' "$*" >&2; exit 1; }
 
 usage() {
-    sed -n '2,12p' "$0" | sed 's/^# \{0,1\}//'
+    sed -n '2,15p' "$0" | sed 's/^# \{0,1\}//'
 }
 
 ACTION="install"
@@ -94,21 +95,26 @@ if [ "$fixed_eol" -gt 0 ]; then
 fi
 
 # 3) 可执行位（Windows 上无害，Linux/macOS 必需）
-chmod +x "$HOOK_DIR_NAME/$HOOK_FILE" 2>/dev/null || warn "chmod +x 失败，请在类 Unix 系统上手动执行。"
+for hook in "$HOOK_DIR_NAME/pre-commit" "$HOOK_DIR_NAME/pre-merge-commit"; do
+    [ -f "$hook" ] || die "缺少 $hook，无法安装（仓库不完整？）"
+    chmod +x "$hook" 2>/dev/null || warn "chmod +x 失败，请在类 Unix 系统上手动执行。"
+done
 
 # 4) 语法自检，尽早发现钩子本身写坏了
 if command -v sh >/dev/null 2>&1; then
-    sh -n "$HOOK_DIR_NAME/$HOOK_FILE" || die "钩子语法检查失败，安装中止：$HOOK_DIR_NAME/$HOOK_FILE"
+    for hook in "$HOOK_DIR_NAME/pre-commit" "$HOOK_DIR_NAME/pre-merge-commit"; do
+        sh -n "$hook" || die "钩子语法检查失败，安装中止：$hook"
+    done
 fi
 
 info ""
-info "${BOLD}安装完成${RESET}（钩子会在 git commit 时自动运行，可用 --no-verify 绕过）"
+info "${BOLD}安装完成${RESET}（git commit 与干净合并会运行同一门禁，可用 --no-verify 绕过）"
 info ""
 info "验证方式："
 info "  1) git config --local --get core.hooksPath          # 应输出 .githooks"
-info "  2) sh -n .githooks/pre-commit                        # 应无输出"
+info "  2) sh -n .githooks/pre-commit && sh -n .githooks/pre-merge-commit   # 应无输出"
 info "  3) bash .githooks/pre-commit; echo exit=\$?          # 无暂存内容时快速 exit=0"
-info "  4) 真实触发：随便改一个文件 git add 后 git commit，看是否出现 [pre-commit] 输出"
+info "  4) 真实触发：普通提交走 pre-commit；干净合并走 pre-merge-commit（同一门禁）"
 info ""
 info "钩子做了什么 / 怎么绕过：见 .githooks/README.md"
 info "卸载：sh scripts/install-git-hooks.sh --uninstall"

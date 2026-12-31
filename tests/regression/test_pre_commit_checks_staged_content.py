@@ -15,8 +15,12 @@ SH = shutil.which("sh")
 GIT_PROMPT = {"GIT_TERMINAL_PROMPT": "0", "VD_HOOK_NO_AUDIT": "1"}
 
 
-def _run(repo: Path, *args: str, check: bool = True) -> subprocess.CompletedProcess[str]:
+def _run(
+    repo: Path, *args: str, check: bool = True, audit: bool = False,
+) -> subprocess.CompletedProcess[str]:
     env = {**os.environ, **GIT_PROMPT}
+    if audit:
+        env["VD_HOOK_NO_AUDIT"] = "0"
     env["PATH"] = str(repo / ".tools") + os.pathsep + str(Path(sys.executable).parent) + os.pathsep + env.get("PATH", "")
     env.pop("SKIP_GATES", None)
     return subprocess.run(
@@ -63,9 +67,9 @@ def _stage(repo: Path, *paths: str) -> None:
     _run(repo, "git", "add", "--", *paths)
 
 
-def _hook(repo: Path) -> subprocess.CompletedProcess[str]:
+def _hook(repo: Path, *, audit: bool = False) -> subprocess.CompletedProcess[str]:
     assert SH is not None
-    return _run(repo, SH, ".githooks/pre-commit", check=False)
+    return _run(repo, SH, ".githooks/pre-commit", check=False, audit=audit)
 
 
 def test_hook_reads_bad_index_not_unstaged_fix(staged_repo: Path) -> None:
@@ -120,6 +124,22 @@ def test_explicit_missing_dependency_remains_fail_open(staged_repo: Path) -> Non
     assert "fail-open" in result.stdout + result.stderr
 
 
+def test_explicit_fail_open_is_logged_for_post_audit(staged_repo: Path) -> None:
+    """reports/221：fail-open 不是静默跳过；事后要能从 hook-skips.log 区分“没跑”。"""
+    _write_checker(
+        staged_repo,
+        'print("ModuleNotFoundError: No module named \'missing_dependency\'")\nsys.exit(1)',
+    )
+    _stage(staged_repo, "scripts/check_rework_guards.py")
+    result = _hook(staged_repo, audit=True)
+    assert result.returncode == 0, result.stdout + result.stderr
+    log = staged_repo / ".git/hook-skips.log"
+    assert log.exists(), "环境性放行必须留下记录，不能只打印到 stderr"
+    body = log.read_text(encoding="utf-8")
+    assert "fail-open:" in body, body
+    assert "staged=" in body, body
+
+
 def test_project_module_missing_in_index_is_not_environment(staged_repo: Path) -> None:
     """索引删了项目模块 = 代码损坏，不是本机缺第三方依赖。"""
     _write_checker(
@@ -156,3 +176,46 @@ def test_staged_guard_deletion_cannot_skip_checks(staged_repo: Path) -> None:
     result = _hook(staged_repo)
     assert result.returncode != 0, result.stdout + result.stderr
     assert "缺少反返工检查器" in result.stdout + result.stderr
+
+
+def test_merge_commit_runs_same_gate_and_blocks(staged_repo: Path) -> None:
+    """reports/221：两分支各自绿，合并结果违规；pre-merge-commit 必须跑同一份门禁。"""
+    if SH is None:
+        pytest.skip("pre-merge-commit 是 sh 脚本，需要 Git Bash/sh")
+    shutil.copy2(ROOT / ".githooks/pre-merge-commit", staged_repo / ".githooks/pre-merge-commit")
+    (staged_repo / ".githooks/pre-commit").chmod(0o755)
+    (staged_repo / ".githooks/pre-merge-commit").chmod(0o755)
+    # 让守卫只在“两份文件同时存在”的合并结果上失败：分支各自提交仍然通过。
+    _write_checker(
+        staged_repo,
+        'from pathlib import Path\n'
+        'if Path("docs/a.md").exists() and Path("docs/b.md").exists():\n'
+        '    print("[RG1] docs/a.md:1 both present")\n'
+        '    sys.exit(1)',
+    )
+    _run(staged_repo, "git", "add", "scripts/check_rework_guards.py")
+    _run(staged_repo, "git", "commit", "-qm", "checker expects one branch file")
+    base_branch = _run(staged_repo, "git", "rev-parse", "--abbrev-ref", "HEAD").stdout.strip()
+
+    _run(staged_repo, "git", "checkout", "-qb", "branch-a")
+    (staged_repo / "docs/a.md").write_text("A\n", encoding="utf-8")
+    _run(staged_repo, "git", "add", "docs/a.md")
+    _run(staged_repo, "git", "commit", "-qm", "branch a file")
+
+    _run(staged_repo, "git", "checkout", "-q", base_branch)
+    _run(staged_repo, "git", "checkout", "-qb", "branch-b")
+    (staged_repo / "docs/b.md").write_text("B\n", encoding="utf-8")
+    _run(staged_repo, "git", "add", "docs/b.md")
+    _run(staged_repo, "git", "commit", "-qm", "branch b file")
+    # 合到已有 a 的分支上：合并结果会同时含 a 与 b，才是两条各自绿的线合起来违规。
+    _run(staged_repo, "git", "checkout", "-q", "branch-a")
+
+    _run(staged_repo, "git", "config", "core.hooksPath", ".githooks")
+    result = _run(
+        staged_repo, "git", "merge", "--no-ff", "-q", "-m", "merge-b", "branch-b",
+        check=False,
+    )
+    assert result.returncode != 0, result.stdout + result.stderr
+    assert "both present" in result.stdout + result.stderr
+    merges = _run(staged_repo, "git", "rev-list", "--merges", "--count", "HEAD").stdout.strip()
+    assert merges == "0", "门禁失败时不能先留下合并提交"

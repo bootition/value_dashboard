@@ -1,6 +1,6 @@
-# .githooks — 提交门禁（pre-commit）
+# .githooks — 提交与合并门禁（pre-commit / pre-merge-commit）
 
-**一句话**：`git commit` 时自动跑一次**秒级**静态门禁，把 AGENTS.md 里「靠人记得跑」的检查变成「不用记得」。
+**一句话**：普通提交与干净合并都会自动跑同一次**秒级**静态门禁，把 AGENTS.md 里「靠人记得跑」的检查变成「不用记得」。
 
 背景：本仓库长期**没有 CI、没有 git hook**，9 组静态门禁全靠自觉；`reports/140` 实测的后果是
 `.gitignore` 一行正则把 `tests/regression/fixtures/` 吞了四个月没人发现（新克隆必红）。
@@ -18,13 +18,15 @@ sh scripts/install-git-hooks.sh             # Git Bash / Linux / macOS
 pwsh -File scripts/install-git-hooks.ps1    # PowerShell（Windows）
 ```
 
-两个脚本等价，都只做三件事，且**幂等**（重复跑不报错、不会重复设置）：
+两个脚本等价，都只做这几件事，且**幂等**（重复跑不报错、不会重复设置）：
 
 1. `git config --local core.hooksPath .githooks`
-2. `chmod +x .githooks/pre-commit`（Windows 上不需要，ps1 会跳过）
+2. `chmod +x .githooks/pre-commit .githooks/pre-merge-commit`（Windows 上不需要，ps1 会跳过）
 3. 把 `.githooks/*` 的 CRLF 刷成 LF（见 §7 排障）
+4. 对两个钩子做 `sh -n` 语法自检
 
 > **新克隆必须重跑一次安装**：`core.hooksPath` 写在 `.git/config` 里，不随仓库分发。
+> 两个安装脚本都按**自身所在目录**定位仓库，不按调用者 CWD；从别的 worktree 调用时不会误改/误卸那里的 hooksPath（`reports/221`）。
 
 卸载：
 
@@ -37,9 +39,9 @@ pwsh -File scripts/install-git-hooks.ps1 -Uninstall
 
 ```bash
 git config --local --get core.hooksPath        # 应输出 .githooks
-sh -n .githooks/pre-commit                     # 应无输出
+sh -n .githooks/pre-commit && sh -n .githooks/pre-merge-commit   # 应无输出
 bash .githooks/pre-commit; echo exit=$?        # 无暂存内容时应快速 exit=0
-# 真实触发：随便改一个文件 → git add → git commit，看是否出现 [pre-commit] 输出
+# 真实触发：普通提交走 pre-commit；干净合并走 pre-merge-commit（两者同一门禁）
 ```
 
 ---
@@ -49,13 +51,19 @@ bash .githooks/pre-commit; echo exit=$?        # 无暂存内容时应快速 exi
 | 触发条件 | 跑什么 | 量级 |
 | --- | --- | --- |
 | 暂存区为空 | **什么都不跑**，静默 `exit 0` | ~0.2s |
-| 任意暂存内容 | `git checkout-index --all` 导出暂存快照；`check_rework_guards.py --root <快照>`（RG1–RG10） | ~3s |
-| 暂存 `app/**`、`tests/**`、`conftest.py`、`_pytest_policy.py` 的 `.py` | `uv run --locked ruff check --output-format=concise <只这些文件>` | ~0.3–1s |
+| 普通提交（`git commit`） | `pre-commit`：导出索引快照 → RG1–RG10 + 暂存 `.py` 的 ruff | ~3–5s |
+| 干净合并（`git merge` 产生合并提交） | `pre-merge-commit` 转发到同一份 `pre-commit`；合并结果不合法就在合并前拦下 | 同普通提交 |
+| 暂存 `app/**`、`tests/**`、`conftest.py`、`_pytest_policy.py` 的 `.py` | 只对这些文件跑 `ruff check --output-format=concise` | ~0.3–1s |
 | 暂存 `docs/**/*.md` | **不额外跑**（编号/front-matter/supersede/真相源已由 RG6–RG9 覆盖），只打一行提示 | 0 |
 | 暂存 `frontend/**` | **不跑** lint/test/build，只打一行提示 | 0 |
 | 暂存 `scripts/**` 等其它 `.py` | 不 lint（存量债务，见 §8），只打一行提示 | 0 |
 
-RG1–RG9 具体是什么，见 `scripts/check_rework_guards.py` 文件头 docstring 与 `AGENTS.md` 反返工段落。
+`pre-merge-commit` 只做转发、不复制门禁逻辑：两条各自绿的分支在合并时可能组合出违规结果；
+没有这个钩子时 Git 不会对干净合并调用 `pre-commit`（`reports/221`）。
+被拦后 Git 会保留合并中的 `MERGE_HEAD`（提示 `Not committing merge; use 'git commit' to complete the merge`）：
+用 `git merge --abort` 放弃，或修正暂存并 `git commit`（会再走一次 `pre-commit`）；不是合并已自动回滚。
+
+RG1–RG10 具体是什么，见 `scripts/check_rework_guards.py` 文件头 docstring 与 `AGENTS.md` 反返工段落。
 
 **暂存快照契约**：guards 与 ruff 只读系统临时目录中由 `git checkout-index` 导出的索引树；
 保留 `GIT_DIR` 与 Git 为 `git commit -- <paths>` 提供的 `GIT_INDEX_FILE`，不 stash、不修改工作区。
@@ -100,11 +108,13 @@ RG1–RG9 具体是什么，见 `scripts/check_rework_guards.py` 文件头 docst
 
 ---
 
-## 6. 绕过：可绕过，但留痕
+## 6. 绕过与 fail-open：都可留痕
 
 1. **推荐**：`SKIP_GATES=1 git commit -m "..."` —— 会打醒目警告，并往 `$GIT_DIR/hook-skips.log` 记一行
    （时间 / 分支 / 暂存文件数 / 原因）。可审计。
 2. `git commit --no-verify` —— git 原生行为，**钩子根本不执行**，因此无法留痕。
+3. **环境性 fail-open**（缺 python/ruff、超时、明确缺依赖）——仍放行，但同样写一行 `fail-open:<原因>` 到
+`hook-skips.log`（`reports/221`）；事后能区分“检查通过”和“检查没跑”。`VD_HOOK_NO_AUDIT=1` 才会关闭留痕。
 
 查看历史绕过：
 
@@ -144,7 +154,7 @@ wc -l .git/hook-skips.log && tail -20 .git/hook-skips.log
 - **提交明显变慢或卡住**：首次提交或 `uv.lock` 变更后，`uv run --locked` 会自行同步环境
   （实测全新克隆首次提交会创建 248MB `.venv`，约 6s；`.venv` 在 `.gitignore` 内）。
   建议先手动 `uv sync --extra dev` 再提交；钩子对超时有 30s/60s 兜底，超时会告警并放行。
-- **护栏报 `ModuleNotFoundError`**：环境缺依赖 → 钩子判定为「环境问题」并 fail-open 放行（会告警）。
+- **护栏报 `ModuleNotFoundError`**：环境缺依赖 → 钩子判定为「环境问题」并 fail-open 放行（会告警并写 `hook-skips.log`）。
   `uv sync --extra dev` 后重试。
 - **想看它到底要跑什么**：`VD_HOOK_DRY_RUN=1 bash .githooks/pre-commit`。
 

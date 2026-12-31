@@ -3,11 +3,11 @@
     安装 value-dashboard 的 git hooks（Windows / PowerShell 用；幂等，可重复跑）。
 
 .DESCRIPTION
-    做的事只有三件：
+    做的事只有这几件：
       1. git config --local core.hooksPath .githooks
       2. 把 .githooks/* 的 CRLF 刷成 LF（core.autocrlf=true 时 checkout 会把钩子写成 CRLF，
          而 "#!/bin/sh`r" 会让钩子直接起不来 —— Windows 上最常见的"装了却没生效"）
-      3. 语法自检 sh -n，尽早暴露钩子本身写坏了
+      3. 对 pre-commit 与 pre-merge-commit 做语法自检 sh -n，尽早暴露钩子写坏
     Windows 下不设可执行位（git 在 Windows 上不看 exec bit）；Linux/macOS 请用
     scripts/install-git-hooks.sh。不碰工作区其它文件，不改 .gitignore，不提交任何东西。
 
@@ -48,17 +48,14 @@ function Stop-WithError {
 }
 
 $HookDirName = ".githooks"
-$HookFile = "pre-commit"
+$HookNames = @("pre-commit", "pre-merge-commit")
 
-# ---- 定位仓库根（脚本在哪都能跑，不依赖当前目录） --------------------------
-$repoRoot = $null
-try {
-    $candidate = (& git rev-parse --show-toplevel 2>$null)
-    if ($LASTEXITCODE -eq 0 -and $candidate) { $repoRoot = $candidate.Trim() }
-}
-catch { $repoRoot = $null }
-if (-not $repoRoot) {
-    $repoRoot = [System.IO.Path]::GetFullPath((Join-Path $PSScriptRoot ".."))
+# ---- 定位仓库根（按脚本所在目录，不依赖 CWD） -----------------------------
+# 旧实现先看 CWD 的 git toplevel：从别的 worktree 调用时会对错误仓库设置/卸载 hooksPath，
+# 与 sh 版（始终按脚本目录）不一致。见 reports/221。
+$repoRoot = [System.IO.Path]::GetFullPath((Join-Path $PSScriptRoot ".."))
+if (-not (Test-Path -LiteralPath $repoRoot)) {
+    Stop-WithError "无法定位脚本所在仓库根：$repoRoot"
 }
 Set-Location -LiteralPath $repoRoot
 Write-Info "仓库根：$repoRoot"
@@ -80,9 +77,11 @@ if ($Uninstall) {
 }
 
 # ---- 安装 ----------------------------------------------------------------
-$hookPath = Join-Path $repoRoot (Join-Path $HookDirName $HookFile)
-if (-not (Test-Path -LiteralPath $hookPath)) {
-    Stop-WithError "缺少 $HookDirName/$HookFile，无法安装（仓库不完整？）"
+foreach ($name in $HookNames) {
+    $hookPath = Join-Path $repoRoot (Join-Path $HookDirName $name)
+    if (-not (Test-Path -LiteralPath $hookPath)) {
+        Stop-WithError "缺少 $HookDirName/$name，无法安装（仓库不完整？）"
+    }
 }
 
 # 1) 幂等设置 core.hooksPath
@@ -120,21 +119,23 @@ foreach ($name in @("sh", "bash")) {
     if ($cmd) { $shExe = $cmd.Source; break }
 }
 if ($shExe) {
-    & $shExe -n $hookPath
-    if ($LASTEXITCODE -ne 0) { Stop-WithError "钩子语法检查失败，安装中止：$HookDirName/$HookFile" }
-    Write-Info "语法自检通过：sh -n $HookDirName/$HookFile"
+    foreach ($name in $HookNames) {
+        & $shExe -n (Join-Path $repoRoot (Join-Path $HookDirName $name))
+        if ($LASTEXITCODE -ne 0) { Stop-WithError "钩子语法检查失败，安装中止：$HookDirName/$name" }
+        Write-Info "语法自检通过：sh -n $HookDirName/$name"
+    }
 }
 else {
     Write-WarnLine "PATH 里没有 sh/bash，跳过语法自检（Git Bash 里跑 scripts/install-git-hooks.sh 可补做）。"
 }
 
 Write-Info ""
-Write-Info "安装完成（钩子会在 git commit 时自动运行，可用 --no-verify 绕过）"
+Write-Info "安装完成（git commit 与干净合并会运行同一门禁，可用 --no-verify 绕过）"
 Write-Info ""
 Write-Info "验证方式："
 Write-Info "  1) git config --local --get core.hooksPath          # 应输出 .githooks"
-Write-Info "  2) bash .githooks/pre-commit; echo exit=`$?          # 无暂存内容时快速 exit=0"
-Write-Info "  3) 真实触发：随便改一个文件 git add 后 git commit，看是否出现 [pre-commit] 输出"
+Write-Info "  2) sh -n .githooks/pre-commit; sh -n .githooks/pre-merge-commit"
+Write-Info "  3) 真实触发：普通提交走 pre-commit；干净合并走 pre-merge-commit（同一门禁）"
 Write-Info ""
 Write-Info "钩子做了什么 / 怎么绕过：见 .githooks/README.md"
 Write-Info "卸载：pwsh -File scripts/install-git-hooks.ps1 -Uninstall"
