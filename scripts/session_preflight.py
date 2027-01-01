@@ -189,6 +189,31 @@ def check_worktrees(worktree_list: str | None, *, current_root: str | None = Non
     )
 
 
+def check_git_hooks(info: dict[str, object] | None) -> Check:
+    """自动门禁是否真的武装：只配了 hooksPath 但缺 pre-merge 仍算半装。"""
+    if not info or not info.get("configured"):
+        return Check(
+            "Git钩子", WARN, "core.hooksPath 未配置或读取失败；提交/合并门禁未武装",
+            "安装：sh scripts/install-git-hooks.sh（或 scripts/install-git-hooks.ps1）",
+        )
+    if not info.get("path_matches"):
+        return Check(
+            "Git钩子", WARN,
+            f"core.hooksPath={info.get('configured')!r} 未指向本仓库 .githooks；钩子可能未生效",
+            "安装/重装：sh scripts/install-git-hooks.sh",
+        )
+    missing = [
+        label for label, key in (("pre-commit", "pre_commit"), ("pre-merge-commit", "pre_merge_commit"))
+        if not info.get(key)
+    ]
+    if missing:
+        return Check(
+            "Git钩子", WARN, f"半装：core.hooksPath 指向 .githooks，但缺 {'、'.join(missing)}",
+            "安装/重装：sh scripts/install-git-hooks.sh",
+        )
+    return Check("Git钩子", PASS, "core.hooksPath=.githooks，pre-commit / pre-merge-commit 均存在")
+
+
 def check_port(port: int, *, open_: bool) -> Check:
     """8765 被监听 → S1 包装器会直接 freeze，跑不了全量回归。"""
     if not open_:
@@ -262,6 +287,29 @@ def collect_toplevel() -> str | None:
     """当前所在工作树的根目录（用来判断「我是不是已经在私有 worktree 里」）。"""
     output = _run(["git", "rev-parse", "--show-toplevel"])
     return output.rstrip("\r\n") if output else None
+
+
+def collect_git_hooks() -> dict[str, object] | None:
+    """读取 core.hooksPath 与两个门禁钩子的文件状态；未配置/读取失败返回 None。"""
+    configured = _run(["git", "config", "--get", "core.hooksPath"])
+    if configured is None:
+        return None
+    value = configured.strip()
+    top = collect_toplevel() or str(PROJECT_ROOT)
+    target = Path(value)
+    if not target.is_absolute():
+        target = Path(top) / target
+    expected = Path(top) / ".githooks"
+    try:
+        same = target.resolve() == expected.resolve()
+    except OSError:
+        same = False
+    return {
+        "configured": value,
+        "path_matches": same,
+        "pre_commit": (target / "pre-commit").is_file(),
+        "pre_merge_commit": (target / "pre-merge-commit").is_file(),
+    }
 
 
 def collect_python_processes() -> list[str] | None:
@@ -476,6 +524,7 @@ def build_report(
     return Report(checks=[
         check_working_tree(collect_porcelain()),
         check_worktrees(collect_worktrees(), current_root=collect_toplevel()),
+        check_git_hooks(collect_git_hooks()),
         check_foreign_pytest(collect_python_processes()),
         port_check,
         check_db_write_lease(),

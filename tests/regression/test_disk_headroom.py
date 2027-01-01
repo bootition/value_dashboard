@@ -100,6 +100,13 @@ def test_build_report_actually_attaches_disk_headroom(monkeypatch: pytest.Monkey
         preflight, "check_temp_hygiene",
         lambda stats=None: preflight.Check("临时目录", preflight.PASS, ""),
     )
+    monkeypatch.setattr(
+        preflight, "collect_git_hooks",
+        lambda: {
+            "configured": ".githooks", "path_matches": True,
+            "pre_commit": True, "pre_merge_commit": True,
+        },
+    )
 
     report = preflight.build_report()
     assert report.status == preflight.BLOCK
@@ -142,3 +149,7 @@ def test_s1_wrapper_hygiene_path_is_clean_and_disk_gate_is_present() -> None:
     assert "session_preflight.py" in source
     assert "--disk-only" in source
     assert "--require-bytes" in source
+    assert "$hygieneExit -ne 0" in source
+    assert "temp_hygiene 退出码" in source
+    assert "自动清扫未确认成功" in source
+    assert "[WARN] temp_hygiene 调用失败" in source

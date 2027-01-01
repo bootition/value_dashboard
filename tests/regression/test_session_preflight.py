@@ -195,6 +195,42 @@ def test_worktree_采集使用porcelain且不把元数据算作额外工作树(m
     assert any(command[-1] == "--porcelain" for command in commands)
 
 
+def _hooks(configured: str = ".githooks", *, matches: bool = True,
+           pre_commit: bool = True, pre_merge: bool = True) -> dict[str, object]:
+    return {
+        "configured": configured,
+        "path_matches": matches,
+        "pre_commit": pre_commit,
+        "pre_merge_commit": pre_merge,
+    }
+
+
+def test_git_hooks_ready_passes() -> None:
+    check = preflight.check_git_hooks(_hooks())
+    assert check.status == preflight.PASS
+    assert "pre-commit" in check.detail and "pre-merge-commit" in check.detail
+
+
+def test_git_hooks_unset_or_probe_failure_never_pass(monkeypatch) -> None:  # noqa: ANN001
+    assert preflight.check_git_hooks(None).status == preflight.WARN
+    assert preflight.check_git_hooks(_hooks(configured=None, matches=False)).status == preflight.WARN
+    monkeypatch.setattr(preflight, "_run", lambda _args: None)
+    assert preflight.collect_git_hooks() is None
+    assert preflight.check_git_hooks(preflight.collect_git_hooks()).status == preflight.WARN
+
+
+def test_git_hooks_wrong_path_or_half_install_warns() -> None:
+    wrong = preflight.check_git_hooks(_hooks("hooks", matches=False))
+    assert wrong.status == preflight.WARN
+    assert "未指向本仓库 .githooks" in wrong.detail
+    half = preflight.check_git_hooks(_hooks(pre_merge=False))
+    assert half.status == preflight.WARN
+    assert "半装" in half.detail and "pre-merge-commit" in half.detail
+    assert "install-git-hooks" in half.next_step
+    none = preflight.check_git_hooks(_hooks(pre_commit=False, pre_merge=False))
+    assert none.status == preflight.WARN and "pre-commit" in none.detail
+
+
 # ─── 3. 端口 ───────────────────────────────────────────────────────
 
 

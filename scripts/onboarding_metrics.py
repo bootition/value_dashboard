@@ -20,6 +20,11 @@
 指标口径
 --------
 - `app_loc` / `app_files`：`app/**/*.py` 行数与文件数（不含 __pycache__）
+- `scripts_loc` / `scripts_files`：`scripts/**/*.py` 行数与文件数（这是第二代码库，不能漏算）
+- `tests_regression_loc` / `tests_regression_files`：`tests/regression/*.py` 行数与文件数
+- `frontend_src_loc` / `frontend_src_files`：`frontend/src/**/*.ts|*.vue` 行数与文件数
+- `code_face_files` / `code_face_loc`：app + scripts + regression + frontend/src 的真实代码面合计；
+  只报 app/ 的旧数会漏掉 maintenance/tests/frontend，不能把它当“项目整体”
 - `top_file_loc`：最大单文件行数（前 5 名列在 `top_files`）
 - `functions_gt_150` / `_80`：函数体行数超过阈值的个数（AST，含嵌套）
 - `widest_class`：方法数最多的类（名字 + 方法数 + 行数）
@@ -27,6 +32,7 @@
 - `duplicate_helper_names`：同名顶层函数出现在 >1 个模块的组数（复制粘贴信号）
 - `report_refs_in_code`：`app/` 里 `reports/NNN` 引用次数（"必须读报告才能懂代码"）
 - `day1_docs_chars`：AGENTS/STATUS/README/知识库/PRD/合同的字符数（必读入口）
+- `day1_docs`：上述必读入口逐份字符数（拆分总量，避免只看一个合计数）
 - `superseded_reports`：`docs/reports/` 中已被取代的报告数（新人必须先判断哪些别读）
 - `stale_approved_docs`：`docs/**/*.md` 中 `status: approved` 但 `last-reviewed` 早于
   "北京时间今天 − 60 天" 的份数（`approved` = "可作建议依据"，过期 = 会读到旧结论；
@@ -68,6 +74,7 @@ ENTRY_POINTS = (
     "app.web.main",
     "app.core.indicators.calculator",
 )
+FRONTEND_SOURCE_SUFFIXES = {".ts", ".vue"}
 DAY1_DOCS = (
     "AGENTS.md",
     "docs/STATUS.md",
@@ -83,6 +90,14 @@ DAY1_DOCS = (
 class Metrics:
     app_files: int = 0
     app_loc: int = 0
+    scripts_files: int = 0
+    scripts_loc: int = 0
+    tests_regression_files: int = 0
+    tests_regression_loc: int = 0
+    frontend_src_files: int = 0
+    frontend_src_loc: int = 0
+    code_face_files: int = 0
+    code_face_loc: int = 0
     top_file_loc: int = 0
     top_files: list[str] = field(default_factory=list)
     functions_gt_150: int = 0
@@ -95,6 +110,7 @@ class Metrics:
     duplicate_helper_examples: list[str] = field(default_factory=list)
     report_refs_in_code: int = 0
     day1_docs_chars: int = 0
+    day1_docs: dict[str, int] = field(default_factory=dict)
     superseded_reports: int = 0
     total_reports: int = 0
     stale_approved_docs: int = 0
@@ -197,6 +213,16 @@ def collect(root: pathlib.Path = PROJECT_ROOT) -> Metrics:
         ]
     metrics.god_modules = sum(1 for size, _ in sizes if size > 1000)
 
+    script_files = _py_files(root / "scripts")
+    metrics.scripts_files = len(script_files)
+    metrics.scripts_loc = sum(_loc(path) for path in script_files)
+    frontend_files = sorted(
+        path for path in (root / "frontend/src").rglob("*")
+        if path.is_file() and path.suffix in FRONTEND_SOURCE_SUFFIXES
+    )
+    metrics.frontend_src_files = len(frontend_files)
+    metrics.frontend_src_loc = sum(_loc(path) for path in frontend_files)
+
     duplicate_names: dict[str, list[str]] = collections.defaultdict(list)
     widest = ("", 0, 0)
     for path in app_files:
@@ -243,11 +269,12 @@ def collect(root: pathlib.Path = PROJECT_ROOT) -> Metrics:
         report_refs += len(re.findall(r"reports/\d{1,3}", text))
     metrics.report_refs_in_code = report_refs
 
-    metrics.day1_docs_chars = sum(
-        len((root / rel).read_text(encoding="utf-8"))
+    metrics.day1_docs = {
+        rel: len((root / rel).read_text(encoding="utf-8"))
         for rel in DAY1_DOCS
         if (root / rel).exists()
-    )
+    }
+    metrics.day1_docs_chars = sum(metrics.day1_docs.values())
 
     reports = sorted((root / "docs/reports").glob("*.md"))
     metrics.total_reports = len(reports)
@@ -259,8 +286,18 @@ def collect(root: pathlib.Path = PROJECT_ROOT) -> Metrics:
 
     tests = sorted((root / "tests/regression").glob("*.py"))
     metrics.total_test_files = len(tests)
+    metrics.tests_regression_files = len(tests)
+    metrics.tests_regression_loc = sum(_loc(path) for path in tests)
     metrics.incident_named_tests = sum(
         1 for path in tests if re.match(r"test_(fix\d{8}|p\d)_", path.name)
+    )
+    metrics.code_face_files = (
+        metrics.app_files + metrics.scripts_files
+        + metrics.tests_regression_files + metrics.frontend_src_files
+    )
+    metrics.code_face_loc = (
+        metrics.app_loc + metrics.scripts_loc
+        + metrics.tests_regression_loc + metrics.frontend_src_loc
     )
 
     graph = _import_graph(root, modules)
@@ -332,6 +369,15 @@ def main(argv: list[str] | None = None) -> int:
         ))
     elif not args.compare:
         print(f"app: {metrics.app_files} files / {metrics.app_loc} LOC")
+        print(
+            f"scripts: {metrics.scripts_files} files / {metrics.scripts_loc} LOC；"
+            f"tests/regression: {metrics.tests_regression_files} files / {metrics.tests_regression_loc} LOC；"
+            f"frontend/src: {metrics.frontend_src_files} files / {metrics.frontend_src_loc} LOC"
+        )
+        print(
+            f"代码面合计: {metrics.code_face_files} files / {metrics.code_face_loc} LOC "
+            f"（app 占 {metrics.app_loc}/{metrics.code_face_loc} LOC）"
+        )
         print(f"最大文件: {metrics.top_file_loc} LOC  ({metrics.top_files[0] if metrics.top_files else '-'})")
         for line in metrics.top_files:
             print(f"    {line}")
@@ -341,6 +387,8 @@ def main(argv: list[str] | None = None) -> int:
         print(f"同名顶层函数(跨模块): {metrics.duplicate_helper_names} 组 / 冗余定义 {metrics.duplicate_helper_defs} 份  {metrics.duplicate_helper_examples}")
         print(f"代码里 reports/NNN 引用: {metrics.report_refs_in_code}")
         print(f"Day-1 必读文档: {metrics.day1_docs_chars} chars")
+        for rel, chars in metrics.day1_docs.items():
+            print(f"    {chars:>7}  {rel}")
         print(f"报告: {metrics.superseded_reports}/{metrics.total_reports} superseded")
         print(f"过期 approved 文档: {metrics.stale_approved_docs} 份"
               f"（last-reviewed 早于 {STALE_APPROVED_DAYS} 天前，status 应改 historical 或补复核）")
