@@ -39,6 +39,23 @@ else {
 $runDir = Join-Path $evidenceRoot $runId
 $runRoot = Join-Path ([System.IO.Path]::GetTempPath()) "vd-s1-$runId"
 
+# 2027-01-01（reports/225）：全量 S1 前的卷级硬余量门禁。
+# D 只剩约 3 GB 时旧脚本仍会启动；磁盘探测/空间不足时必须在建任何运行根前拒绝。
+$diskGatePython = Join-Path $projectRoot ".venv\Scripts\python.exe"
+$diskGateScript = Join-Path $PSScriptRoot "session_preflight.py"
+if (-not (Test-Path -LiteralPath $diskGatePython) -or -not (Test-Path -LiteralPath $diskGateScript)) {
+    [Console]::Error.WriteLine("[disk-gate] 缺 .venv Python 或 session_preflight.py；未知不等于安全，拒绝启动全量 S1。")
+    exit 2
+}
+$s1RequiredBytes = 30GB
+$diskGateOutput = @(& $diskGatePython $diskGateScript --disk-only --json --require-bytes $s1RequiredBytes 2>&1)
+$diskGateExit = $LASTEXITCODE
+if ($diskGateExit -ne 0) {
+    [Console]::Error.WriteLine("[disk-gate] 磁盘余量不足或探测失败（exit=$diskGateExit），拒绝启动全量 S1：")
+    $diskGateOutput | ForEach-Object { try { [Console]::Error.WriteLine($_) } catch {} }
+    exit 2
+}
+
 # 2026-11-19 留证加固（本会话实测的缺陷）：一次 27 分钟的全量回归跑出了
 # `1864 passed / 3 skipped / 0 failed / 27:09`，跑完之后 $runDir 里**只有数据库指纹**，
 # passed/failed 计数一个都没有 —— 那个数字只能靠人手抄进 docs/evidence/*.json
@@ -87,18 +104,30 @@ function Invoke-TempHygiene {
     "No space left on device" —— 症状像代码坏了。手搓的运行根（mktemp -d +
     --basetemp）跑完不删，只靠"记得清"必然复发。
     在每次全量开跑前自动回收，就把"清不清"从人的记性里拿掉了。
-    失败一律忽略（fail-open）：清扫不该阻断测试。
+    清扫失败必须显式留痕（不能静默吞掉）；测试结果与清理状态分开报告。
     #>
     try {
         $python = Join-Path $projectRoot ".venv\Scripts\python.exe"
-        if (-not (Test-Path -LiteralPath $python)) { return }
-        $hygiene = Join-Path $projectRoot "scripts	emp_hygiene.py"
-        if (-not (Test-Path -LiteralPath $hygiene)) { return }
+        if (-not (Test-Path -LiteralPath $python)) {
+            [Console]::Error.WriteLine("[WARN] 缺 .venv Python：temp_hygiene 未执行（不是清理成功）")
+            return
+        }
+        $hygiene = Join-Path $projectRoot "scripts\temp_hygiene.py"
+        if (-not (Test-Path -LiteralPath $hygiene)) {
+            [Console]::Error.WriteLine("[WARN] 缺 temp_hygiene.py：自动清扫未执行（不是清理成功）")
+            return
+        }
         # 只清"有主的"（带 .vd-scratch-owner 或 vd-scoped-/vd-run- 前缀）且空闲超过 2 小时
-        & $python $hygiene --older-than-minutes 120 --execute 2>&1 |
-            ForEach-Object { try { [Console]::Error.WriteLine($_) } catch {} }
+        $hygieneOutput = @(& $python $hygiene --older-than-minutes 120 --execute 2>&1)
+        $hygieneExit = $LASTEXITCODE
+        $hygieneOutput | ForEach-Object { try { [Console]::Error.WriteLine($_) } catch {} }
+        if ($hygieneExit -ne 0) {
+            [Console]::Error.WriteLine("[WARN] temp_hygiene 退出码 $hygieneExit；自动清扫未确认成功")
+        }
     }
-    catch {}
+    catch {
+        try { [Console]::Error.WriteLine("[WARN] temp_hygiene 调用失败：$($_.Exception.Message)") } catch {}
+    }
 }
 Invoke-TempHygiene
 $savedEnvironment = @{}

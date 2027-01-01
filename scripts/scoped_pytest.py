@@ -36,7 +36,6 @@ from __future__ import annotations
 import argparse
 import logging
 import os
-import shutil
 import subprocess
 import sys
 import tempfile
@@ -49,6 +48,7 @@ for _entry in (str(PROJECT_ROOT), str(SCRIPTS_DIR)):
     if _entry not in sys.path:
         sys.path.insert(0, _entry)
 
+import session_preflight  # noqa: E402  （磁盘/临时根的卷级硬门禁唯一实现）
 import temp_hygiene  # noqa: E402  （scripts/ 已在 sys.path 上）
 
 logger = logging.getLogger("scoped_pytest")
@@ -78,6 +78,18 @@ def _default_runner(env: dict[str, str], pytest_args: list[str]) -> int:
     return completed.returncode
 
 
+def _disk_headroom_for_scratch(base: Path):
+    """只检查运行根所在卷；靶向测试的全部大写入都落在 `%TEMP%`（reports/225）。"""
+    try:
+        volumes = session_preflight.collect_disk_usage([base])
+    except Exception as error:  # noqa: BLE001 - 测不到余量不能当安全
+        return session_preflight.Check(
+            "磁盘余量", session_preflight.BLOCK,
+            f"临时根所在卷探测失败（{error}）：未知不等于安全",
+        )
+    return session_preflight.check_disk_headroom(volumes)
+
+
 def run_scoped(
     pytest_args: list[str],
     *,
@@ -85,17 +97,27 @@ def run_scoped(
     temp_dir: str | Path | None = None,
     prune_older_than_minutes: float = 120.0,
     keep: bool = False,
+    include_legacy: bool = False,
+    disk_check=None,
 ) -> int:
     """建根 → 跑 → **无论成败都删根**。返回 pytest 退出码。
 
     `runner(env, args) -> int` 可注入（测试用），默认起子进程跑 pytest。
     """
     base = temp_hygiene.temp_root(temp_dir)
+    gate = disk_check or _disk_headroom_for_scratch
+    before_disk = gate(base)
+    if before_disk.status == session_preflight.BLOCK:
+        logger.error("磁盘余量不足，拒绝启动测试：\n%s", before_disk.render())
+        return 2
+    if before_disk.status == session_preflight.WARN:
+        logger.warning("磁盘余量预警：\n%s", before_disk.render())
     # 自愈：先回收历史残留（含上一次被硬杀留下的），再建自己的。
     reclaimed = temp_hygiene.prune(
         base,
         older_than_minutes=prune_older_than_minutes,
         dry_run=False,
+        include_legacy=include_legacy,
         log=logger.info,
     )
     if reclaimed:
@@ -119,8 +141,16 @@ def run_scoped(
     args = ["--basetemp", str(pytest_tmp), *pytest_args]
     runner = runner or _default_runner
     started = time.perf_counter()
+    runner_code: int | None = None
+    runner_raised = False
+    cleanup_failed = False
+    after_blocked = False
     try:
-        return runner(env, args)
+        try:
+            runner_code = runner(env, args)
+        except BaseException:
+            runner_raised = True
+            raise
     finally:
         # ↓ 这一段是**唯一**保证删除的地方：正常返回、异常、KeyboardInterrupt 都会走到。
         elapsed = time.perf_counter() - started
@@ -129,13 +159,36 @@ def run_scoped(
                 "⚠ --keep 指定了保留运行根（调试用）：%s  —— 用完请自己 `rm -rf`", root
             )
         else:
-            with_errors = ""
+            errors: list[str] = []
             try:
                 (root / temp_hygiene.ACTIVE_MARKER).unlink(missing_ok=True)
             except OSError as error:
-                with_errors = f"（删活性标记失败：{error}）"
-            shutil.rmtree(root, ignore_errors=True)
-            logger.info("已删除运行根 %s%s（耗时 %.1fs）", root.name, with_errors, elapsed)
+                errors.append(f"删活性标记失败：{error}")
+            try:
+                # 普通 rmtree(ignore_errors=True) 会静默吞掉只读文件/权限失败，导致
+                # "跑完必删"看起来成功、实际留下整根（reports/225）。
+                temp_hygiene._force_rmtree(root)
+            except OSError as error:
+                errors.append(f"删除失败：{error}")
+            if root.exists():
+                cleanup_failed = True
+                logger.error(
+                    "清理失败：运行根仍存在 %s（耗时 %.1fs）%s",
+                    root, elapsed, "；".join(errors),
+                )
+            else:
+                with_errors = f"（{'；'.join(errors)}）" if errors else ""
+                logger.info("已删除运行根 %s%s（耗时 %.1fs）", root.name, with_errors, elapsed)
+        if not keep and not runner_raised:
+            after_disk = gate(base)
+            if after_disk.status == session_preflight.BLOCK:
+                after_blocked = True
+                logger.error("运行后磁盘余量不足：\n%s", after_disk.render())
+            elif after_disk.status == session_preflight.WARN:
+                logger.warning("运行后磁盘余量预警：\n%s", after_disk.render())
+    if not keep and (cleanup_failed or after_blocked) and runner_code == 0:
+        return 2
+    return runner_code
 
 
 def main(argv: list[str] | None = None) -> int:
@@ -172,6 +225,7 @@ def main(argv: list[str] | None = None) -> int:
         pytest_args,
         prune_older_than_minutes=known.prune_older_than_minutes,
         keep=known.keep,
+        include_legacy=known.include_legacy,
     )
 
 

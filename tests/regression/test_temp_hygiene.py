@@ -21,6 +21,8 @@
 from __future__ import annotations
 
 import importlib.util
+import logging
+import os
 import sys
 import time
 from pathlib import Path
@@ -47,6 +49,11 @@ scoped = _load("scoped_pytest")
 preflight = _load("session_preflight")
 
 
+def _disk_ok(_base: Path):
+    """These unit tests are about cleanup, not the host's current free space."""
+    return preflight.Check("磁盘余量", preflight.PASS, "test stub")
+
+
 # ─── 1. scoped_pytest 必须保证删根 ──────────────────────────────────────────
 
 
@@ -68,7 +75,7 @@ def test_scoped_pytest_deletes_run_root_even_when_runner_raises(tmp_path: Path) 
         raise RuntimeError("测试中途炸了")
 
     with pytest.raises(RuntimeError, match="测试中途炸了"):
-        scoped.run_scoped([], runner=boom, temp_dir=tmp_path)
+        scoped.run_scoped([], runner=boom, temp_dir=tmp_path, disk_check=_disk_ok)
 
     leftovers = [
         p for p in tmp_path.iterdir() if p.name.startswith(scoped.SCRATCH_PREFIX)
@@ -85,7 +92,7 @@ def test_scoped_pytest_deletes_run_root_on_nonzero_exit(tmp_path: Path) -> None:
         assert Path(env["VD_TEST_RUN_ROOT"]).is_dir()
         return 1
 
-    code = scoped.run_scoped([], runner=failing, temp_dir=tmp_path)
+    code = scoped.run_scoped([], runner=failing, temp_dir=tmp_path, disk_check=_disk_ok)
     assert code == 1
     assert [
         p for p in tmp_path.iterdir() if p.name.startswith(scoped.SCRATCH_PREFIX)
@@ -94,7 +101,9 @@ def test_scoped_pytest_deletes_run_root_on_nonzero_exit(tmp_path: Path) -> None:
 
 def test_scoped_pytest_keeps_root_only_when_explicitly_asked(tmp_path: Path) -> None:
     """`--keep` 是调试逃生口，必须显式要；默认永远删。"""
-    scoped.run_scoped([], runner=lambda env, args: 0, temp_dir=tmp_path, keep=True)
+    scoped.run_scoped(
+        [], runner=lambda env, args: 0, temp_dir=tmp_path, keep=True, disk_check=_disk_ok,
+    )
     kept = [p for p in tmp_path.iterdir() if p.name.startswith(scoped.SCRATCH_PREFIX)]
     assert len(kept) == 1, "keep=True 时应当保留运行根（供调试）"
     assert (kept[0] / hygiene.ACTIVE_MARKER).exists(), "保留时活性标记应仍在（防止被误清）"
@@ -113,8 +122,99 @@ def test_scoped_pytest_reclaims_stale_roots_before_running(tmp_path: Path) -> No
     scoped.run_scoped(
         [], runner=lambda env, args: 0, temp_dir=tmp_path,
         prune_older_than_minutes=60,
+        disk_check=_disk_ok,
     )
     assert [p for p in stale if p.exists()] == [], "上次留下的旧根没有被回收"
+
+
+def test_scoped_pytest_removes_readonly_files_not_just_claims_deleted(tmp_path: Path) -> None:
+    """旧实现 `rmtree(ignore_errors=True)` 会把只读残留留整根却报告成功（reports/225）。"""
+    def runner(env, args):  # noqa: ANN001
+        target = Path(env["VD_TEST_RUN_ROOT"]) / "readonly.txt"
+        target.write_text("locked", encoding="utf-8")
+        os.chmod(target, 0o444)
+        return 0
+
+    code = scoped.run_scoped([], runner=runner, temp_dir=tmp_path, disk_check=_disk_ok)
+    assert code == 0
+    assert [
+        p for p in tmp_path.iterdir() if p.name.startswith(scoped.SCRATCH_PREFIX)
+    ] == [], "运行根含只读文件时不能静默留下整根"
+
+
+def test_scoped_pytest_reports_cleanup_failure_and_does_not_claim_pass(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture,
+) -> None:
+    def denied(_path):  # noqa: ANN001
+        raise OSError("cleanup denied")
+
+    monkeypatch.setattr(scoped.temp_hygiene, "_force_rmtree", denied)
+    with caplog.at_level(logging.ERROR, logger="scoped_pytest"):
+        code = scoped.run_scoped(
+            [], runner=lambda env, args: 0, temp_dir=tmp_path, disk_check=_disk_ok,
+        )
+    leftovers = [p for p in tmp_path.iterdir() if p.name.startswith(scoped.SCRATCH_PREFIX)]
+    assert code == 2, "测试成功但清理失败时，入口必须返回失败码"
+    assert len(leftovers) == 1
+    assert "清理失败" in caplog.text
+
+
+def test_scoped_pytest_blocks_before_creating_any_root(tmp_path: Path) -> None:
+    calls: list[str] = []
+
+    def runner(env, args):  # noqa: ANN001
+        calls.append("runner")
+        return 0
+
+    def low_disk(_base):  # noqa: ANN001
+        return preflight.Check("磁盘余量", preflight.BLOCK, "D: low")
+
+    code = scoped.run_scoped(
+        [], runner=runner, temp_dir=tmp_path, disk_check=low_disk,
+    )
+    assert code == 2
+    assert calls == [], "磁盘门禁 BLOCK 时不得启动 pytest"
+    assert [p for p in tmp_path.iterdir() if p.name.startswith(scoped.SCRATCH_PREFIX)] == []
+
+
+def test_scoped_pytest_fails_if_disk_is_too_low_after_run(tmp_path: Path) -> None:
+    checks = iter([
+        preflight.Check("磁盘余量", preflight.PASS, "before"),
+        preflight.Check("磁盘余量", preflight.BLOCK, "after"),
+    ])
+
+    code = scoped.run_scoped(
+        [], runner=lambda env, args: 0, temp_dir=tmp_path,
+        disk_check=lambda _base: next(checks),
+    )
+    assert code == 2, "测试跑完把盘写到低于底线，必须显式失败"
+
+
+def test_scoped_pytest_include_legacy_reclaims_legacy_root(tmp_path: Path) -> None:
+    legacy = tmp_path / "vd-r-legacy-fixture"
+    legacy.mkdir()
+    (legacy / "payload.bin").write_bytes(b"legacy")
+    old = time.time() - 5 * 3600
+    os.utime(legacy, (old, old))
+    os.utime(legacy / "payload.bin", (old, old))
+
+    scoped.run_scoped(
+        [], runner=lambda env, args: 0, temp_dir=tmp_path,
+        include_legacy=True, prune_older_than_minutes=60, disk_check=_disk_ok,
+    )
+    assert not legacy.exists(), "--include-legacy 必须真正传给 prune 才不是死选项"
+
+
+def test_scoped_pytest_main_passes_include_legacy(monkeypatch: pytest.MonkeyPatch) -> None:
+    seen: dict[str, object] = {}
+
+    def fake_run_scoped(*args, **kwargs):  # noqa: ANN002, ANN003, ANN202
+        seen.update(kwargs)
+        return 0
+
+    monkeypatch.setattr(scoped, "run_scoped", fake_run_scoped)
+    assert scoped.main(["--include-legacy", "tests/regression/test_x.py"]) == 0
+    assert seen.get("include_legacy") is True
 
 
 # ─── 2/3. 清扫只认有主的、活着的 ────────────────────────────────────────────

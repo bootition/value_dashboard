@@ -43,9 +43,11 @@ import contextlib
 import json
 import os
 import re
+import shutil
 import socket
 import subprocess
 import sys
+import tempfile
 from dataclasses import dataclass, field
 from pathlib import Path
 
@@ -314,6 +316,101 @@ def check_db_write_lease() -> Check:
 TEMP_SCRATCH_WARN_GB = 5.0
 TEMP_SCRATCH_BLOCK_GB = 15.0
 
+#: 卷级余量硬门禁（`reports/225`：2027-01-01 D 只剩约 3 GB 时本检查却返回 PASS）。
+#: 临时根只覆盖一种泄漏；全盘余量由这里统一判定，探测失败按 BLOCK（未知≠安全）。
+DISK_FREE_WARN_GB = 30.0
+DISK_FREE_BLOCK_GB = 15.0
+
+#: 整个 `%TEMP%` 的预算：owned scratch 再小，别的程序/手搓目录也可能把盘塞满。
+TEMP_TOTAL_WARN_GB = 15.0
+TEMP_TOTAL_BLOCK_GB = 25.0
+
+
+def collect_disk_usage(anchors: list[Path] | None = None) -> dict[str, dict[str, object]]:
+    """按卷汇总真实可用空间；默认覆盖当前仓库与 `%TEMP%` 所在卷。
+
+    anchor 用真实存在的路径而不是拼一个不存在的祖先目录：Windows 上
+    `shutil.disk_usage()` 对不存在的路径会抛 FileNotFoundError（`watch_service.py:294` 同教训）。
+    """
+    if anchors is None:
+        anchors = [PROJECT_ROOT, Path(tempfile.gettempdir())]
+    volumes: dict[str, dict[str, object]] = {}
+    for anchor in anchors:
+        path = Path(anchor)
+        usage = shutil.disk_usage(path)
+        resolved = path.resolve()
+        label = resolved.drive or str(resolved.anchor) or "root"
+        volumes[label] = {
+            "anchor": str(path),
+            "free_bytes": int(usage.free),
+            "total_bytes": int(usage.total),
+        }
+    return volumes
+
+
+def check_disk_headroom(
+    volumes: dict[str, dict[str, object]] | None = None,
+    *,
+    required_bytes: int = 0,
+) -> Check:
+    """卷级硬容量门禁：未知/探测失败一律 BLOCK，不能等磁盘满了靠测试报错才发现。
+
+    `required_bytes` 是某个操作要用的额外余量（调用方应把对象大小与安全余量
+    一起传入）；它只收紧 BLOCK，不会放宽 15 GB 的绝对底线。
+    """
+    if volumes is None:
+        try:
+            volumes = collect_disk_usage()
+        except Exception as error:  # noqa: BLE001 - 测不到余量不能当作安全
+            return Check(
+                "磁盘余量",
+                BLOCK,
+                f"探测失败（{error}）：未知不等于安全",
+                "先修好磁盘探测/路径，再重试；不要绕过磁盘门禁",
+            )
+    if not volumes:
+        return Check("磁盘余量", BLOCK, "没有可检查的卷：未知不等于安全", "先检查磁盘探测路径")
+
+    floor = DISK_FREE_BLOCK_GB * (1024 ** 3)
+    warn = DISK_FREE_WARN_GB * (1024 ** 3)
+    blocked = False
+    warned = False
+    parts: list[str] = []
+    for label, raw in sorted(volumes.items()):
+        try:
+            free = float(raw["free_bytes"])
+            total = float(raw["total_bytes"])
+        except Exception as error:  # noqa: BLE001 - 数值坏了同样是未知
+            return Check(
+                "磁盘余量", BLOCK, f"{label} 读数不可用（{error}）：未知不等于安全",
+                "先修好磁盘探测，再重试",
+            )
+        parts.append(f"{label} 可用 {free / (1024 ** 3):.1f}/{total / (1024 ** 3):.1f} GB")
+        if free < floor or (required_bytes > 0 and free < required_bytes):
+            blocked = True
+        elif free < warn:
+            warned = True
+
+    detail = "；".join(parts)
+    detail += f"。阈值 BLOCK<{DISK_FREE_BLOCK_GB:g} GB / WARN<{DISK_FREE_WARN_GB:g} GB"
+    if required_bytes > 0:
+        detail += f"；本次任务需≥{required_bytes / (1024 ** 3):.1f} GB"
+    if blocked:
+        return Check(
+            "磁盘余量",
+            BLOCK,
+            detail,
+            "先释放/归档旧大件并登记保留依据；禁止自动删有保留期限产物，也不要跳过门禁",
+        )
+    if warned:
+        return Check(
+            "磁盘余量",
+            WARN,
+            detail,
+            "余量已低于预警线：先收尾/归档旧大件，再启动会大量写盘的任务",
+        )
+    return Check("磁盘余量", PASS, detail)
+
 
 def check_temp_hygiene(stats: dict[str, float] | None = None) -> Check:
     """靶向测试/探针留下的临时根不该无限堆积。
@@ -352,14 +449,27 @@ def check_temp_hygiene(stats: dict[str, float] | None = None) -> Check:
         "清理：`uv run --locked python scripts/temp_hygiene.py "
         "--older-than-minutes 60 --execute`（历史手搓的可加 --include-legacy）"
     )
-    if scratch_gb >= TEMP_SCRATCH_BLOCK_GB:
-        return Check("临时目录", BLOCK, detail, f"已超 {TEMP_SCRATCH_BLOCK_GB:g} GB。{hint}")
-    if scratch_gb >= TEMP_SCRATCH_WARN_GB:
-        return Check("临时目录", WARN, detail, f"已超 {TEMP_SCRATCH_WARN_GB:g} GB。{hint}")
+    total_thresholds = (
+        f"（总 TEMP 阈值 BLOCK≥{TEMP_TOTAL_BLOCK_GB:g} GB / WARN≥{TEMP_TOTAL_WARN_GB:g} GB）"
+    )
+    if scratch_gb >= TEMP_SCRATCH_BLOCK_GB or total_gb >= TEMP_TOTAL_BLOCK_GB:
+        return Check(
+            "临时目录", BLOCK, detail + total_thresholds,
+            f"owned scratch 已超 {TEMP_SCRATCH_BLOCK_GB:g} GB 或 TEMP 总量已超 "
+            f"{TEMP_TOTAL_BLOCK_GB:g} GB。{hint}",
+        )
+    if scratch_gb >= TEMP_SCRATCH_WARN_GB or total_gb >= TEMP_TOTAL_WARN_GB:
+        return Check(
+            "临时目录", WARN, detail + total_thresholds,
+            f"owned scratch 已超 {TEMP_SCRATCH_WARN_GB:g} GB 或 TEMP 总量已超 "
+            f"{TEMP_TOTAL_WARN_GB:g} GB。{hint}",
+        )
     return Check("临时目录", PASS, detail)
 
 
-def build_report(*, port: int = DEFAULT_WEB_PORT, allow_port: bool = False) -> Report:
+def build_report(
+    *, port: int = DEFAULT_WEB_PORT, allow_port: bool = False, required_bytes: int = 0,
+) -> Report:
     port_check = check_port(port, open_=probe_port(port))
     if allow_port and port_check.status == BLOCK:
         port_check = Check("端口", WARN, f"{port} 有服务在监听（已声明为自己所起）")
@@ -369,6 +479,7 @@ def build_report(*, port: int = DEFAULT_WEB_PORT, allow_port: bool = False) -> R
         check_foreign_pytest(collect_python_processes()),
         port_check,
         check_db_write_lease(),
+        check_disk_headroom(required_bytes=required_bytes),
         check_temp_hygiene(),
     ])
 
@@ -383,10 +494,27 @@ def main(argv: list[str] | None = None) -> int:
         "--allow-port", action="store_true",
         help="8765 是你自己起的服务：把 BLOCK 降级为 WARN",
     )
+    parser.add_argument(
+        "--disk-only", action="store_true",
+        help="只检查卷级磁盘余量（给包装器/备份入口调用）",
+    )
+    parser.add_argument(
+        "--require-bytes", type=int, default=0,
+        help="本次任务声明的额外磁盘余量（字节，含安全余量）；只收紧门禁",
+    )
     parser.add_argument("--json", action="store_true")
     args = parser.parse_args(argv)
 
-    report = build_report(port=args.port, allow_port=args.allow_port)
+    if args.require_bytes < 0:
+        parser.error("--require-bytes 不能为负")
+    if args.disk_only:
+        report = Report(checks=[
+            check_disk_headroom(required_bytes=args.require_bytes),
+        ])
+    else:
+        report = build_report(
+            port=args.port, allow_port=args.allow_port, required_bytes=args.require_bytes,
+        )
 
     if args.json:
         print(json.dumps({
@@ -403,7 +531,7 @@ def main(argv: list[str] | None = None) -> int:
     print()
     if report.status == BLOCK:
         print("🛑 结论：BLOCK —— 先解决上面带 🛑 的项再动手。")
-        print("   规则出处：AGENTS W4（共享可变状态一律私有化）／reports/144 §2。")
+        print("   规则出处：AGENTS W4（共享资源私有化）／W6（磁盘余量硬门禁）／reports/144、reports/225。")
     elif report.status == WARN:
         print("⚠️  结论：WARN —— 可以开工，但先确认上面 ⚠️ 的项归属。")
     else:
