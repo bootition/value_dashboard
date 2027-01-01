@@ -1,0 +1,426 @@
+{
+  "schema": 1,
+  "title": "项目自身最小化清理与保留边界机器证据（2027-01-02）",
+  "generated_at": "2027-01-02T00:38:49+08:00",
+  "report_file": "docs/reports/227_PROJECT_MINIMAL_SCOPE_AND_CLEANUP_2027-01-02.md",
+  "report_commit": "c7956c0de485a89f9bfc67b0d35265c8acc427cd",
+  "current_head_at_generation": "f4e9e49d1817049890fb8b4c8c3cb38609cb9d57",
+  "user_scope_and_decisions": {
+    "scope": "only value-dashboard project-authored storage; Steam/personal/non-project untouched",
+    "clean_old_delivered_package_2026_09": true,
+    "clean_us_market_local_working_data": true,
+    "keep_audit_backtest_and_c3_scratch": true,
+    "decision_date": "2027-01-02"
+  },
+  "measurements": {
+    "start_baseline": {
+      "project_attribution_approx_GiB": 116.6,
+      "main_tree_GiB": 75.03,
+      "main_top": {
+        ".agents": 34.711,
+        "data": 30.137,
+        "额外资料": 5.352,
+        ".planning": 3.513,
+        ".venv": 0.696,
+        "frontend": 0.39
+      },
+      "outside_d_GiB": 8.502,
+      "c_backup_GiB": 29.423,
+      "c3_scratch_GiB": 3.162,
+      "project_style_temp_GiB": 0.524
+    },
+    "drive_readings": {
+      "before_safe_cleanup": {
+        "C_free_GiB": 92.864,
+        "D_free_GiB": 90.461
+      },
+      "after_safe_cleanup": {
+        "C_free_GiB": 92.867,
+        "D_free_GiB": 91.897,
+        "D_delta_GiB": 1.436
+      },
+      "before_user_approved_deletion": {
+        "C_free_GiB": 92.857,
+        "D_free_GiB": 86.658
+      },
+      "after_user_approved_deletion": {
+        "C_free_GiB": 92.857,
+        "D_free_GiB": 99.253,
+        "D_delta_GiB": 12.595
+      },
+      "final": {
+        "C_free_GiB": 92.857,
+        "C_used_GiB": 206.191,
+        "C_total_GiB": 299.049,
+        "D_free_GiB": 99.253,
+        "D_used_GiB": 553.617,
+        "D_total_GiB": 652.87
+      }
+    },
+    "concurrent_drop_during_wait_GiB": 5.239,
+    "safe_cleanup": {
+      "merged_worktrees_removed": 8,
+      "worktree_physical_sum_GiB": 1.384,
+      "worktree_actual_venv_sum_GiB": 1.239,
+      "branches_removed": 0,
+      "temp_hygiene_old_roots_removed": 9,
+      "temp_hygiene_GiB": "<0.01",
+      "branches_retained_names": [
+        "audit-rework-onboarding-architecture",
+        "finish-refactor-backlog",
+        "fix-data-defects-ebitda",
+        "fix-dsl-unit-dimension",
+        "fix-log-fd-throughput-ui",
+        "fix-quarterly-coverage-fallback",
+        "fix-update-speed-abcd",
+        "midea-round2-duanyongping"
+      ]
+    },
+    "user_approved_deletions": {
+      "old_data_package": {
+        "path": "D:\\Mr.Q\\掌控经济\\value-dashboard\\.planning\\vd-datapackage-2026.09-20260920",
+        "bytes": 1595017866,
+        "files": 35,
+        "gib": 1.485
+      },
+      "us_market_working_data": {
+        "path": "D:\\Mr.Q\\掌控经济\\value-dashboard\\.agents\\worktrees\\us-market-data\\.planning\\2026-12-17-global-market",
+        "bytes": 11903135493,
+        "files": 11132,
+        "gib": 11.086
+      }
+    },
+    "final_project_footprint": {
+      "main_top_GiB": 61.086,
+      "main_top": {
+        "data": 30.14,
+        ".agents": 22.25,
+        "额外资料": 5.35,
+        ".planning": 2.03,
+        ".venv": 0.7,
+        "frontend": 0.39,
+        ".git": 0.08,
+        ".codegraph": 0.06,
+        ".opencode": 0.05
+      },
+      "outside_d_GiB": 8.502,
+      "c_backup_GiB": 29.423,
+      "c3_scratch_GiB": 3.162,
+      "project_attribution_excluding_temp_GiB": 102.173,
+      "temp_hygiene_remaining_project_style_temp_approx_GiB": 0.51,
+      "remaining_worktrees": 6,
+      "remaining_linked_worktrees": [
+        "audit-backtest-data-readiness",
+        "dsh-3883efea-07d4",
+        "fix-first-principles-remediation",
+        "global-markets-expansion",
+        "us-market-data"
+      ]
+    },
+    "raw_staging_uniqueness": {
+      "staging_rows_hashes": 274249,
+      "final_rows_hashes": 164651,
+      "staging_not_in_final": 274249,
+      "final_not_in_staging": 164651,
+      "source": "DuckDB read-only over parquet; reports/126"
+    },
+    "notes": [
+      "D free drop 91.897 -> 86.658 during the 1h39 wait for the user's decision is external concurrent consumption, not caused by this cleanup.",
+      "The safe-cleanup and approved-deletion D deltas are measured drive readouts; main-tree physical sizes measured without following Junctions.",
+      "User chose: clean old package + us-market working data; keep audit-backtest and C3 scratch."
+    ]
+  },
+  "drive_at_generation": {
+    "C": {
+      "free_GiB": 92.865,
+      "used_GiB": 206.184,
+      "total_GiB": 299.049
+    },
+    "D": {
+      "free_GiB": 99.253,
+      "used_GiB": 553.617,
+      "total_GiB": 652.87
+    }
+  },
+  "cleanup_actions": [
+    {
+      "action": "remove merged stale worktrees (Git branches preserved)",
+      "count": 8,
+      "names": [
+        "audit-rework-onboarding-architecture",
+        "finish-refactor-backlog",
+        "fix-data-defects-ebitda",
+        "fix-dsl-unit-dimension",
+        "fix-log-fd-throughput-ui",
+        "fix-quarterly-coverage-fallback",
+        "fix-update-speed-abcd",
+        "midea-round2-duanyongping"
+      ],
+      "physical_GiB": 1.384,
+      "actual_venv_GiB": 1.239,
+      "D_free_delta_GiB": 1.436,
+      "branches_removed": 0
+    },
+    {
+      "action": "delete approved old data package",
+      "path": "D:\\Mr.Q\\掌控经济\\value-dashboard\\.planning\\vd-datapackage-2026.09-20260920",
+      "bytes": 1595017866,
+      "files": 35,
+      "GiB": 1.485,
+      "now_exists": false,
+      "irreversible": true
+    },
+    {
+      "action": "delete approved us-market local working data; branch/worktree/report retained",
+      "path": "D:\\Mr.Q\\掌控经济\\value-dashboard\\.agents\\worktrees\\us-market-data\\.planning\\2026-12-17-global-market",
+      "bytes": 11903135493,
+      "files": 11132,
+      "GiB": 11.086,
+      "now_exists": false
+    },
+    {
+      "action": "temp_hygiene old owned roots",
+      "roots": 9,
+      "GiB": "<0.01",
+      "command": "scripts/temp_hygiene.py --older-than-minutes 60 --include-legacy --execute",
+      "do_not_claim": "general non-owned TEMP was not mass-cleaned"
+    }
+  ],
+  "targets_absent_after_cleanup": {
+    "D:\\Mr.Q\\掌控经济\\value-dashboard\\.planning\\vd-datapackage-2026.09-20260920": true,
+    "D:\\Mr.Q\\掌控经济\\value-dashboard\\.agents\\worktrees\\us-market-data\\.planning\\2026-12-17-global-market": true
+  },
+  "branches_preserved": {
+    "expected": [
+      "audit-rework-onboarding-architecture",
+      "finish-refactor-backlog",
+      "fix-data-defects-ebitda",
+      "fix-dsl-unit-dimension",
+      "fix-log-fd-throughput-ui",
+      "fix-quarterly-coverage-fallback",
+      "fix-update-speed-abcd",
+      "midea-round2-duanyongping"
+    ],
+    "present": [
+      "audit-rework-onboarding-architecture",
+      "finish-refactor-backlog",
+      "fix-data-defects-ebitda",
+      "fix-dsl-unit-dimension",
+      "fix-log-fd-throughput-ui",
+      "fix-quarterly-coverage-fallback",
+      "fix-update-speed-abcd",
+      "midea-round2-duanyongping"
+    ],
+    "count": 8
+  },
+  "worktrees_after": {
+    "count": 6,
+    "entries": [
+      {
+        "path": "D:/Mr.Q/掌控经济/value-dashboard",
+        "branch": "refs/heads/fix/audit-remediation"
+      },
+      {
+        "path": "D:/Mr.Q/掌控经济/value-dashboard/.agents/worktrees/audit-backtest-data-readiness",
+        "branch": "refs/heads/audit-backtest-data-readiness"
+      },
+      {
+        "path": "D:/Mr.Q/掌控经济/value-dashboard/.agents/worktrees/dsh-3883efea-07d4",
+        "branch": "refs/heads/dsh-3883efea-07d4"
+      },
+      {
+        "path": "D:/Mr.Q/掌控经济/value-dashboard/.agents/worktrees/fix-first-principles-remediation",
+        "branch": "refs/heads/fix-first-principles-remediation"
+      },
+      {
+        "path": "D:/Mr.Q/掌控经济/value-dashboard/.agents/worktrees/global-markets-expansion",
+        "branch": "refs/heads/global-markets-expansion"
+      },
+      {
+        "path": "D:/Mr.Q/掌控经济/value-dashboard/.agents/worktrees/us-market-data",
+        "branch": "refs/heads/us-market-validation"
+      }
+    ],
+    "removed_worktree_dirs_absent": {
+      "audit-rework-onboarding-architecture": true,
+      "finish-refactor-backlog": true,
+      "fix-data-defects-ebitda": true,
+      "fix-dsl-unit-dimension": true,
+      "fix-log-fd-throughput-ui": true,
+      "fix-quarterly-coverage-fallback": true,
+      "fix-update-speed-abcd": true,
+      "midea-round2-duanyongping": true
+    }
+  },
+  "retained_assets": {
+    "active_db": {
+      "path": "D:\\Mr.Q\\掌控经济\\value-dashboard\\data\\valuedashboard.duckdb",
+      "exists": true,
+      "bytes": 31592820736
+    },
+    "c_full_backup_dir": {
+      "path": "C:\\VD-backup-accept",
+      "exists": true,
+      "file_count": 1,
+      "files": [
+        {
+          "name": "valuedashboard.PRE-OFFICIAL-CERTIFIED-20261231-063702.duckdb",
+          "bytes": 31592820736
+        }
+      ]
+    },
+    "cold_archive_roots": {
+      "exists": {
+        "D:\\vd-cold-archive": true,
+        "D:\\vd-cold-archive-20261115-r17": true,
+        "D:\\vd-cold-archive-raw-staging": true
+      },
+      "raw_staging_rows": 274249,
+      "final_rows": 164651,
+      "raw_staging_not_in_final": 274249,
+      "final_not_in_staging": 164651,
+      "source": "reports/126; raw-staging-inspection.log"
+    },
+    "extra_material": {
+      "path": "D:\\Mr.Q\\掌控经济\\value-dashboard\\额外资料",
+      "exists": true
+    },
+    "latest_data_package_manifest": {
+      "path": "D:\\Mr.Q\\掌控经济\\value-dashboard\\.planning\\vd-datapackage-2026.11-20261115\\manifest.json",
+      "exists": true
+    },
+    "maintenance_backup_p06": {
+      "path": "D:\\Mr.Q\\掌控经济\\value-dashboard\\.planning\\maintenance-backup-p06-contract-liab-history-20261118_172617",
+      "exists": true
+    },
+    "maintenance_backup_etf": {
+      "path": "D:\\Mr.Q\\掌控经济\\value-dashboard\\.planning\\maintenance-backup-etf-cashflow-20261117_135217",
+      "exists": true
+    },
+    "active_audit_planning_phase2": {
+      "path": "D:\\Mr.Q\\掌控经济\\value-dashboard\\.agents\\worktrees\\audit-backtest-data-readiness\\.planning\\2026-12-29-phase2",
+      "exists": true
+    },
+    "c3_scratch_txt": {
+      "path": "C:\\VD-c3-scratch\\txt",
+      "exists": true,
+      "txt_count": 4996
+    },
+    "shared_main_venv": {
+      "path": "D:\\Mr.Q\\掌控经济\\value-dashboard\\.venv",
+      "exists": true,
+      "file_count": 16634
+    },
+    "shared_main_node_modules": {
+      "path": "D:\\Mr.Q\\掌控经济\\value-dashboard\\frontend\\node_modules",
+      "exists": true
+    }
+  },
+  "retention_check_all_true": true,
+  "validation": {
+    "post_cleanup_asset_health": {
+      "exit_code": 0,
+      "passed": 57,
+      "duration_s": 45.72,
+      "log": ".planning/2027-01-01-project-minimal/asset-health-test.log"
+    },
+    "post_cleanup_preflight": {
+      "exit_code": 0,
+      "status": "PASS",
+      "checks": {
+        "工作区": "PASS",
+        "worktree": "PASS",
+        "Git钩子": "PASS",
+        "pytest": "PASS",
+        "端口": "PASS",
+        "写租约": "PASS",
+        "磁盘余量": "PASS",
+        "临时目录": "PASS"
+      }
+    },
+    "final_checks": {
+      "preflight_exit_code": 0,
+      "preflight_status": "PASS",
+      "guards_exit_code": 0,
+      "guards_ok": true,
+      "asset_health_exit_code": 0,
+      "asset_health_summary": "57 passed in 44.81s",
+      "guard_test_exit_code": 0,
+      "guard_test_summary": "42 passed in 6.40s",
+      "tree_clean_before": true,
+      "full_s1": false,
+      "note": "No full S1; docs/report commit c7956c0; targeted tests after clean commit"
+    },
+    "notes": "No full S1, no formal DB content read/write, no Web, no restore drill."
+  },
+  "independent_review": {
+    "reviewer": "project-cleanup-reviewer",
+    "review_file": ".planning/2027-01-01-project-minimal/independent-review.md",
+    "initial_review": {
+      "reviewed_at": "2027-01-02T00:30:00+08:00",
+      "reviewed_head": "e595bdce4d1dce7e0d621419fb33fe40c4f4ea34",
+      "verdict": {
+        "p0": 0,
+        "p1": 1
+      },
+      "p1_items": [
+        "evidence JSON referenced by report/STATUS did not yet exist at review time",
+        "build_cleanup_evidence.py wrote OUT to the main worktree instead of the current dsh worktree",
+        "build_cleanup_evidence.py depended on independent-review.json and final-checks.json which were absent",
+        "report must be committed before evidence generation; evidence must be committed on dsh branch"
+      ]
+    },
+    "recheck": {
+      "reviewed_at": "2027-01-02T00:37:00+08:00",
+      "review_file": ".planning/2027-01-01-project-minimal/independent-recheck.md",
+      "reviewed_head": "c7956c0de485a89f9bfc67b0d35265c8acc427cd",
+      "verdict": {
+        "p0": 0,
+        "p1": 0
+      },
+      "findings": [
+        "evidence JSON exists in current dsh worktree, parses, report_commit and current_head_at_generation both matched c7956c0 at generation time",
+        "retained_assets 11 items all exist and match actual bytes/counts",
+        "worktrees=6, branches_preserved=8, removed worktree dirs absent, retention checks true",
+        "OUT path fixed to WORKTREE/docs/evidence; both required input JSONs exist; docs/report committed before evidence generation",
+        "no new P0/P1; evidence commit/push remained to be completed when this evidence was generated"
+      ]
+    },
+    "final_verdict": {
+      "p0": 0,
+      "p1": 0
+    },
+    "closure_control": "Initial P1 was an evidence-pipeline closure gap, not a cleanup-action issue. It is closed only by explicitly committing and pushing this evidence on branch dsh-3883efea-07d4 and rechecking the tree. This evidence records the pre-commit generated state and the reviewer's verdict after the pipeline fix.",
+    "confirmed": {
+      "scope_only_project": true,
+      "no_necessary_unique_data_deleted": true,
+      "approved_deletions_absent": true,
+      "retained_data_backup_cold_source_audit_present": true,
+      "raw_staging_unique_disjoint_from_final": true,
+      "deleted_worktrees_branches_retained_and_ancestors": true,
+      "shared_main_venv_and_node_modules_intact": true,
+      "main_worktree_dirty_index_not_touched": true,
+      "current_branch_health_unaffected_by_deletions": true,
+      "no_personal_or_nonproject_deletion": true
+    },
+    "p2_backlog_at_review": [
+      "report arithmetic clarified in 227 and STATUS: action contribution 14.031 vs net D free +8.792 with 5.239 concurrent drop",
+      "us-market skip count corrected to five pytestmark_staging tests plus one conditional skip",
+      "safe/reversible cleanup separated from user-approved two big deletions",
+      "audit-backtest closure/merge trigger added to report",
+      "P2 lingering: report calls the C backup 'only' within the already checked project directory, not a full-disk search",
+      "P2 lingering: report/STATUS/KB still repeat precise numbers; report is 159 lines",
+      "P2 lingering: nine temp root paths were not saved individually; total less than 0.01 GiB",
+      "P2 lingering: report was frozen at c7956c0; subsequent STATUS net-accounting clarification is commit f4e9e49"
+    ]
+  },
+  "not_done": [
+    "audit-backtest local old staging candidates (~7.84 GiB; no direct exact refs per scout) were not deleted while the branch is active",
+    "unmerged fix-first-principles-remediation planning 0.467 GiB and global-markets-expansion planning 0.330 GiB retained",
+    "us-market worktree/venv/branch retained; its local data was removed so branch tests needing staging will skip/rebuild",
+    "project-style TEMP beyond safe owned roots was not mass-cleaned",
+    "main worktree pre-existing dirty app/web/static/index.html was not touched",
+    "no new rule/gate was added in this cleanup",
+    "non-project data (Steam, personal, other software) was out of scope and was not deleted"
+  ]
+}
