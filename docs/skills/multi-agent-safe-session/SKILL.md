@@ -41,8 +41,9 @@ uv run --locked python scripts/session_preflight.py
 | 别人的 `pytest` 在跑 | C3 S1 preflight 反复 `Python process state changed` |
 | 8765 被监听 | C4 `freeze S1` |
 | 磁盘余量不足 | D 只剩约 3 GB 时旧检查仍 PASS；C/D <15 GB BLOCK、<30 GB WARN（`reports/225`） |
+| Git hooks 未武装 / 半装 | 缺 pre-commit 或 pre-merge 时 WARN 并提示安装；只配 hooksPath 不算装好（`reports/226`） |
 
-它还会检查正式库写租约、C/D 卷余量和临时目录预算（自有根或总 TEMP 超限都会报）。
+它还会检查正式库写租约、C/D 卷余量、临时目录预算和 Git hooks 是否武装（未配置/指向别处/半装都会 WARN，不静默通过）。
 **租约探测不可用是 WARN（未知），不是 PASS（无人占用）；磁盘探测不可用是 BLOCK，不能当安全。**
 worktree 采集使用 `--porcelain`；不要用依赖列宽的人读输出判断当前私有树。
 

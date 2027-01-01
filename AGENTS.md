@@ -33,9 +33,9 @@ A股价值投资研究与筛选工具：FastAPI + DuckDB/SQLite + Vue3 前端，
 ### 1. 必读顺序（任何任务开始时）
 1. `docs/reference/CODE_MAP.md` — **代码地图**：想改 X 就读 Y（含 7 本词汇表 + 同名陷阱）
 2. `docs/STATUS.md` — **当前状态唯一权威**（当前裁决、剩余缺口、进行中工作）；`docs/README.md` — 文档地图与生命周期
-4. `docs/runbooks/ops-knowledge-base.md` — **域知识/运行期硬约束**（`D*/S*/E*/I*/C*` 定义处）。**不必通读**：
+3. `docs/runbooks/ops-knowledge-base.md` — **域知识/运行期硬约束**（`D*/S*/E*/I*/C*` 定义处）。**不必通读**：
    改数据/更新/存储/口径前先 `grep -n "<关键词或编号>"` 定位，域事实以它为准
-5. 任务相关代码/文档；做指标/筛选时读 `docs/skills/composite-indicator/SKILL.md`
+4. 任务相关代码/文档；做指标/筛选时读 `docs/skills/composite-indicator/SKILL.md`
 
 ### 2. 文档状态语义（front-matter `status` 字段）
 | 状态 | 含义 | 处理 |
@@ -113,7 +113,8 @@ uv lock --locked
   worktree / 8765 端口 / 别人的 pytest 进程）。BLOCK 就换私有资源：工作树 `git worktree`（本环境可用
   `enter_worktree`）、分支独立、Web 端口按 `web.port` 分配、**全量 S1 只由主控串行跑**（端口与 Python
   进程表是机器级的，worktree 隔不开）；agent 在跑时不重启共享 Web 服务、不写正式库，验证接口只在
-  临时库起临时实例。命令级流程见 `docs/skills/multi-agent-safe-session/SKILL.md`。
+  临时库起临时实例。命令级流程见 `docs/skills/multi-agent-safe-session/SKILL.md`；preflight 还核对 hooks
+  已武装（`core.hooksPath` 指向 `.githooks` 且 `pre-commit`/`pre-merge-commit` 都在；未装/半装 WARN，先跑安装脚本）。
 - 为什么：`reports/144` §2 —— 同工作树两写者一次踩出 6 类冲突：改动被对方 `commit` 吸走两次、5 个历史
   提交因「新模块未入库就被 import」而 `ModuleNotFoundError`、裸 pytest 让 S1 preflight 反复失败、
   8765 被占触发 `freeze S1`、对方中途写文件造出假失败。靠"大家小心"是概率性的，私有化是结构性的。

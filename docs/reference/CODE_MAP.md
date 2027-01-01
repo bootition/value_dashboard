@@ -14,8 +14,9 @@ last-reviewed: 2027-01-01
 > 读法：**先看 §1 的 30 行心智模型，再从 §3 的表里找你今天要改的东西。**
 > §4/§5 在你"看见一个词但不确定它什么意思"的时候查。
 
-> **基线提醒（2026-12-31）**：本图以代码地图基线 `c3686b0` 为准（本轮审计其后的提交只改门禁/preflight/文档并删两个零引用脚本，不改运行时模块图）；
-> `audit-backtest-data-readiness` 等未合入线不含在本图能力里（其回测/行业新域与接手成本见 `reports/224` §3），不要按本图找当前树没有的模块。
+> **基线提醒（2027-01-01 复核）**：本图的运行时模块图以 `c3686b0` 为底；此后当前分支已修改 P0
+> 结果列/Web 初始化锁、产品备份与磁盘控制等 app 文件（见 `reports/225`），模块职责未变，但不要把
+> `reports/211/224` 的旧缺陷状态当当前。`audit-backtest-data-readiness` 等未合入线仍不含在本图能力里。
 
 ---
 
@@ -64,7 +65,8 @@ last-reviewed: 2027-01-01
 | 3 | `app/core/job_status.py` | 状态怎么归并；新状态还要核 controller 日志、前端文案与持久化 |
 | 4 | `app/core/update_steps.py` | **`STEP_ORDER` 是可读步骤清单的唯一来源**（实现顺序由结构测试核对）（每步带 `label`）；`auto_update.py` 的 `STEP_LABELS` 由它派生，不要再手写第二份 |
 
-> 反直觉：`auto_update.py` 只负责**调度与子进程生命周期**，不负责更新内容；内容全在 `update.py`。
+> 反直觉：`auto_update.py` 只负责**调度与子进程生命周期**，不负责更新内容；更新内容分布在
+> `update.py` 与 `update_parts/*.py`，不能只读 `auto_update.py` 就以为看完了。
 
 ### 2.2 指标与筛选
 
@@ -142,8 +144,9 @@ last-reviewed: 2027-01-01
 
 ## 6. 运行时 vs 维护面（决定你"要不要读"）
 
-当前静态闭包以 `scripts/onboarding_metrics.py --json` / 最新证据为准。该脚本只量 `app/`，不量 `scripts/`、tests LOC、
-`app/resources` 的文档/JSON；不要把它当接手成本的完整度量（`reports/224` §3）。下面区分运行时与维护面，不沿用过时数量：
+当前静态闭包以 `scripts/onboarding_metrics.py --json` / 最新证据为准。该脚本现在量 `app/`、`scripts/`、
+`tests/regression`、`frontend/src` 的真实代码面，并给 Day-1 必读文档逐份字数；仍不量 `app/resources`
+的文档/JSON 或非代码资产。不要把 LOC 当完整认知成本（`reports/224` §3、`reports/226`）。下面区分运行时与维护面：
 
 - `quality/null_reason_sweeper.py` 由 `scripts/classify_null_reasons.py` 写、Web 读；**已裁决不迁出**。
 - `ah_metrics.py` 等维护面实现按实际调用链阅读；静态 import 闭包不等于数据生产—消费全链。
@@ -156,10 +159,10 @@ last-reviewed: 2027-01-01
 ## 7. 读法（1 天 / 3 天 / 1 周）
 
 **第 1 天（4 小时，只求能改一个 bug）**
-1. `AGENTS.md`（6 千字，规则与红线）
+1. `AGENTS.md`（约 300 行，规则与红线；先看 §执行纪律、反返工与不要删清单）
 2. 本文件 §1–§3
 3. `core/job_status.py` + `core/update_parts/flow.py::run_incremental_update_flow` 的 `report_step(...)` 序列
-4. 跑一次 `scripts/s1-pytest.ps1 tests/regression`（了解门禁长什么样）
+4. 先跑一个靶向测试 `scripts/scoped_pytest.py`（了解隔离根与清理）；全量 S1 只在合并前由主控串行跑一次（AGENTS W4/W6），不要把它当第 1 天热身
 
 **第 2–3 天（建立"为什么这么多门禁"的直觉）**
 5. `docs/reports/133`（7 类返工根因）+ `docs/reports/117`/`118`（一次真实事故的完整链条）
@@ -168,7 +171,7 @@ last-reviewed: 2027-01-01
 
 **第 1 周（按任务深入）**
 8. `screening/engine.py` + `dsl/`（如果要做指标/筛选）
-9. `codegraph`/import 图：`uv run python scripts/onboarding_metrics.py --compare <baseline>`；当前复核入口为 `reports/211` §3、`reports/224` §3，旧数字只看历史基线
+9. `codegraph`/import 图：`uv run python scripts/onboarding_metrics.py --compare <baseline>`；当前复核入口为 `reports/226` §2，旧数字只看历史基线（211/224 留作追溯）
 10. **门禁**：`scripts/check_rework_guards.py`（一条命令跑 RG1–RG10）——代码语义与仓库完整性两组
     （编号唯一 / supersede 闭环 / 真相源不引用作废结论 / 测试资产必须入库）；仓库完整性部分在 `scripts/repo_integrity_guards.py`，带基线棘轮 `docs/evidence/repo-integrity-baseline.json`
 11. **提交/合并钩子**：`.githooks/pre-commit` 与 `pre-merge-commit`（同一门禁，干净合并也跑；`reports/224` §5）；提交时跑上面门禁 + 暂存快照 ruff，fail-open 也记 `hook-skips.log`
