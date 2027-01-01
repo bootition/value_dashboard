@@ -1,0 +1,318 @@
+{
+  "schema": 1,
+  "title": "P0 闭环、最小备份与磁盘余量门禁的机器证据（2027-01-01）",
+  "generated_at": "2027-01-01T18:18:35+08:00",
+  "branch": "dsh-3883efea-07d4",
+  "code_commits": {
+    "p0_result_column": "3c89a8a6a471c4cceb550fcf59ccbf93f579b612",
+    "p0_web_init_lock": "541a876afd9ad82e176de5ebbcd88f53fc7cd49b",
+    "p0_clean_overrides": "690b7a2983dc5eb0256146f32fb59e94ceca71ca",
+    "disk_gate": "2a7f7790b2d9994d8a40c40e565bc849a7faa4e0",
+    "minimal_backup": "a26fe9fde19ab569e668a9ee1f67f29efde205df",
+    "backup_headroom_guard": "74245969ed96a0427ecb17f7f29080f96bb7896f",
+    "docs_report": "484d2792abfa1763f06ebc2b26e13aa303a673cc"
+  },
+  "declared_thresholds_gib": {
+    "disk_free_block": 15.0,
+    "disk_free_warn": 30.0,
+    "temp_owned_warn": 5.0,
+    "temp_owned_block": 15.0,
+    "temp_total_warn": 15.0,
+    "temp_total_block": 25.0,
+    "s1_required_bytes_gib": 30.0,
+    "source": "scripts/session_preflight.py; scripts/s1-pytest.ps1"
+  },
+  "minimal_policy": {
+    "user_direction": "用户 2027-01-01 要求：备份不要做得过重，按最小可行；此前确认按最小方案办并继续按 goal 完成任务。",
+    "original_requirement": "至少保留最近3套全量备份，每套可带增量链（最初 PRD 基线 40ba9ff；历史技术文档保留原文）",
+    "current_rule": "滚动保留最近 1 套可用全量备份；不再要求 3 套或未实现的增量链。产品 CLI 备份与开发用整库副本分开；开发副本只保留最新经核对可用一份。",
+    "product_code_constant": "app/core/backup/manager.py::FULL_BACKUP_RETENTION=1",
+    "product_backup_headroom_guard": "app/core/backup/manager.py::_backup_headroom_error: required = 2*source_db + max(1GiB, 10%*db) + existing zips; refuse before write",
+    "updated_docs": [
+      "docs/decisions/01_PRODUCT_REQUIREMENTS_V1.md#last-reviewed:2027-01-01",
+      "docs/runbooks/ops-backup-restore.md#last-reviewed:2027-01-01",
+      "docs/runbooks/ops-knowledge-base.md#65",
+      "docs/reference/CODE_MAP.md#clean_overrides"
+    ]
+  },
+  "disk_cleanup": {
+    "authorized_by_user": true,
+    "before_free_bytes": {
+      "C": 68169887744,
+      "D": 3206660096
+    },
+    "after_free_bytes": {
+      "C": 99762708480,
+      "D": 97309577216
+    },
+    "free_delta_bytes": {
+      "C": 31592820736,
+      "D": 94102917120,
+      "total": 125695737856
+    },
+    "before_free_gib": {
+      "C": 63.488155364990234,
+      "D": 2.9864349365234375
+    },
+    "after_free_gib": {
+      "C": 92.91126251220703,
+      "D": 90.62660598754883
+    },
+    "deleted": [
+      {
+        "path": "D:\\Mr.Q\\掌控经济\\value-dashboard\\data\\backup_accept\\valuedashboard.PRE-BACKTEST-20261218.duckdb",
+        "bytes": 30917275648,
+        "mtime_local": "2026-12-18T02:36:21+08:00"
+      },
+      {
+        "path": "D:\\Mr.Q\\掌控经济\\value-dashboard\\data\\backup_accept\\valuedashboard.PRE-INDUSTRY-PANEL-20261229-065612.duckdb",
+        "bytes": 31592820736,
+        "mtime_local": "2026-12-29T14:57:47+08:00"
+      },
+      {
+        "path": "D:\\Mr.Q\\掌控经济\\value-dashboard\\data\\backup_accept\\valuedashboard.PRE-OFFICIAL-CANDIDATE-20261229-081015.duckdb",
+        "bytes": 31592820736,
+        "mtime_local": "2026-12-29T16:14:53+08:00"
+      },
+      {
+        "path": "C:\\VD-backup-accept\\valuedashboard.PRE-OFFICIAL-CANDIDATE-20261229-153443.duckdb",
+        "bytes": 31592820736,
+        "mtime_local": "2026-12-29T23:37:58+08:00"
+      }
+    ],
+    "deleted_total_bytes": 125695737856,
+    "deleted_total_gib": 117.06327819824219,
+    "kept": {
+      "path": "C:\\VD-backup-accept\\valuedashboard.PRE-OFFICIAL-CERTIFIED-20261231-063702.duckdb",
+      "bytes": 31592820736,
+      "mtime_local": "2026-12-31T14:39:18+08:00"
+    },
+    "kept_readonly_verification": {
+      "method": "duckdb.connect(path, read_only=True); SELECT count(*) FROM information_schema.tables; SELECT count(*) FROM stock_meta",
+      "tables": 105,
+      "stock_meta_rows": 6289
+    },
+    "not_touched": [
+      "旧工作树 .planning（audit-backtest 19.76 GiB、us-market 11.09 GiB）",
+      "主 .planning 的交付数据包与维护备份",
+      "C:\\VD-c3-scratch",
+      "C 盘保留的 2026-12-31 最新备份",
+      "额外资料及任何个人/非项目/游戏/视频数据"
+    ],
+    "context_from_audit": {
+      "project_on_d_gib": 171.15,
+      "five_snapshot_total_bytes": 157288558592,
+      "five_snapshot_total_gib": 146.48638534545898,
+      "old_worktree_planning_gib": 30.85,
+      "note": "来自 2027-01-01 00:42-00:57 只读取证；与清理前后自检口径略有取整差异"
+    }
+  },
+  "preflight": {
+    "before_cleanup": {
+      "status": "BLOCK",
+      "checks": [
+        {
+          "name": "工作区",
+          "status": "WARN",
+          "detail": "有 5 个未提交改动（scripts/s1-pytest.ps1、scripts/scoped_pytest.py、scripts/session_preflight.py、tests/regression/test_temp_hygiene.py、tests/regression/test_disk_headroom.py）",
+          "next_step": "确认是不是你自己的；不是就先提交/询问，别在别人的未完成改动上开工（reports/144 C1）"
+        },
+        {
+          "name": "worktree",
+          "status": "PASS",
+          "detail": "已在私有 worktree 内（W4 已满足）：D:/Mr.Q/掌控经济/value-dashboard/.agents/worktrees/dsh-3883efea-07d4；另有 13 个 worktree（知情即可）",
+          "next_step": ""
+        },
+        {
+          "name": "pytest",
+          "status": "PASS",
+          "detail": "没有其他 pytest 在跑",
+          "next_step": ""
+        },
+        {
+          "name": "端口",
+          "status": "PASS",
+          "detail": "8765 空闲",
+          "next_step": ""
+        },
+        {
+          "name": "写租约",
+          "status": "PASS",
+          "detail": "正式库无人持有写租约",
+          "next_step": ""
+        },
+        {
+          "name": "磁盘余量",
+          "status": "BLOCK",
+          "detail": "C: 可用 63.3/299.0 GB；D: 可用 3.0/652.9 GB。阈值 BLOCK<15 GB / WARN<30 GB",
+          "next_step": "先释放/归档旧大件并登记保留依据；禁止自动删有保留期限产物，也不要跳过门禁"
+        },
+        {
+          "name": "临时目录",
+          "status": "PASS",
+          "detail": "%TEMP% 合计 4.2 GB；其中我们造的运行根 0.0 GB / 8 个",
+          "next_step": ""
+        }
+      ]
+    },
+    "after_cleanup": {
+      "status": "WARN",
+      "checks": [
+        {
+          "name": "工作区",
+          "status": "WARN",
+          "detail": "有 15 个未提交改动（AGENTS.md、app/core/backup/manager.py、app/resources/config/default.yaml、config/default.yaml、docs/decisions/01_PRODUCT_REQUIREMENTS_V1.md 等 15 个文件）",
+          "next_step": "确认是不是你自己的；不是就先提交/询问，别在别人的未完成改动上开工（reports/144 C1）"
+        },
+        {
+          "name": "worktree",
+          "status": "PASS",
+          "detail": "已在私有 worktree 内（W4 已满足）：D:/Mr.Q/掌控经济/value-dashboard/.agents/worktrees/dsh-3883efea-07d4；另有 13 个 worktree（知情即可）",
+          "next_step": ""
+        },
+        {
+          "name": "pytest",
+          "status": "PASS",
+          "detail": "没有其他 pytest 在跑",
+          "next_step": ""
+        },
+        {
+          "name": "端口",
+          "status": "PASS",
+          "detail": "8765 空闲",
+          "next_step": ""
+        },
+        {
+          "name": "写租约",
+          "status": "PASS",
+          "detail": "正式库无人持有写租约",
+          "next_step": ""
+        },
+        {
+          "name": "磁盘余量",
+          "status": "PASS",
+          "detail": "C: 可用 92.9/299.0 GB；D: 可用 90.6/652.9 GB。阈值 BLOCK<15 GB / WARN<30 GB",
+          "next_step": ""
+        },
+        {
+          "name": "临时目录",
+          "status": "PASS",
+          "detail": "%TEMP% 合计 4.0 GB；其中我们造的运行根 0.0 GB / 8 个",
+          "next_step": ""
+        }
+      ]
+    },
+    "clean_tree_final": {
+      "status": "PASS",
+      "checks": [
+        {
+          "name": "工作区",
+          "status": "PASS",
+          "detail": "干净",
+          "next_step": ""
+        },
+        {
+          "name": "worktree",
+          "status": "PASS",
+          "detail": "已在私有 worktree 内（W4 已满足）：D:/Mr.Q/掌控经济/value-dashboard/.agents/worktrees/dsh-3883efea-07d4；另有 13 个 worktree（知情即可）",
+          "next_step": ""
+        },
+        {
+          "name": "pytest",
+          "status": "PASS",
+          "detail": "没有其他 pytest 在跑",
+          "next_step": ""
+        },
+        {
+          "name": "端口",
+          "status": "PASS",
+          "detail": "8765 空闲",
+          "next_step": ""
+        },
+        {
+          "name": "写租约",
+          "status": "PASS",
+          "detail": "正式库无人持有写租约",
+          "next_step": ""
+        },
+        {
+          "name": "磁盘余量",
+          "status": "PASS",
+          "detail": "C: 可用 92.9/299.0 GB；D: 可用 90.6/652.9 GB。阈值 BLOCK<15 GB / WARN<30 GB",
+          "next_step": ""
+        },
+        {
+          "name": "临时目录",
+          "status": "PASS",
+          "detail": "%TEMP% 合计 4.0 GB；其中我们造的运行根 0.0 GB / 8 个",
+          "next_step": ""
+        }
+      ]
+    }
+  },
+  "tests": {
+    "targeted_final": {
+      "files": 21,
+      "passed": 212,
+      "duration_s": 68.86,
+      "exit_code": 0,
+      "log": ".planning/2027-01-01-p0-disk/final-targeted-tests.log"
+    },
+    "by_group_recorded": {
+      "P0_result_column_backend_files8": 93,
+      "P0_web_init_files5": 26,
+      "P0_clean_overrides_files3": 15,
+      "disk_cleanup_backup_config_files5": 78,
+      "frontend_component_result_column": 3
+    },
+    "frontend_full": {
+      "files": 39,
+      "tests": 256,
+      "command": "npm run test",
+      "count_scope": "vitest component files only; the command also ran typecheck and root node unit tests and exited 0",
+      "log_retained": false,
+      "exit_code": 0,
+      "duration_s": 53.25,
+      "source": "2027-01-01 job pwsh-898df240d324420c output; deps installed on C then removed"
+    },
+    "ruff_changed_python": "passed (checked changed Python files; see final verification)",
+    "powershell_parse_errors": 0,
+    "guards_final": {
+      "ok": true,
+      "checked": [
+        "RG1 时区单源",
+        "RG2 状态合并单出口",
+        "RG3 单位注册表跨语言一致",
+        "RG4 派生域注册表自洽",
+        "RG5 规则单一来源",
+        "RG6 报告编号唯一 + front-matter 合法",
+        "RG7 supersede 双向闭合",
+        "RG8 真相源不引用作废结论",
+        "RG9 测试资产必须入库",
+        "RG10 源码/文档不含 U+FFFD 替换字符"
+      ],
+      "findings": []
+    },
+    "final_checks": {
+      "preflight_exit_code": 0,
+      "preflight_status": "PASS",
+      "guards_exit_code": 0,
+      "guards_json_ok": true,
+      "ruff_exit_code": 0,
+      "powershell_parse_errors": 0,
+      "rework_guards_test_exit_code": 0,
+      "rework_guards_test_summary": "42 passed in 6.39s"
+    },
+    "full_s1_run": false,
+    "limits": "未跑全量 S1、未写正式库/重建、未启动 Web、未做恢复演练；产品备份轮换只用临时库做定向验证"
+  },
+  "verification_date": "2027-01-01T18:18:35+08:00",
+  "sources": [
+    "git commits 3c89a8a/541a876/690b7a2/2a7f779/a26fe9f",
+    "backup headroom guard commit 7424596",
+    "session_preflight --disk-only --json before cleanup: BLOCK / exit 2",
+    "cleanup command output (file sizes, free bytes before/after)",
+    "duckdb read-only verify: tables=105, stock_meta_rows=6289",
+    "final-targeted-tests.log; frontend job output; guards/ruff outputs"
+  ]
+}
