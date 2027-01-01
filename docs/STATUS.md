@@ -3,7 +3,7 @@ title: 项目当前状态（Single Source of Truth）
 status: approved
 category: decisions
 created: 2026-07-31
-last-reviewed: 2027-01-01
+last-reviewed: 2027-01-02
 ---
 
 # 项目当前状态（单一真相源 / Single Source of Truth）
@@ -24,6 +24,7 @@ last-reviewed: 2027-01-01
 
 | 层面 | 状态 | 依据 |
 |---|---|---|
+| 项目自身最小化清理（2027-01-02） | ✅ **按用户裁定清到最小可行项目边界，非项目数据未动**：清理前项目归属约116.6GiB；移除8个已合入旧worktree（分支保留、真实venv1.239，D+1.43），并按用户“两项都清理”删除旧交付包2026.09（1.485GiB/35文件）与us-market未合并工作数据（11.086GiB/11,132文件；分支/报告/venv保留，后续须重建）；D本轮实测释放14.03GiB。D现free99.253/used553.617GiB（等待期间另有5.24GiB并发消耗，非本轮），C92.857。保留：data30.14（正式库29.42）、唯一C备份29.423、冷库8.502（raw-staging274,249哈希与final164,651不重叠，reports126）、额外资料5.35（CSMAR导入源）、最新数据包2026.11、audit-backtest活跃planning19.764+C3缓存3.162（用户明确保留）。主树61.086GiB，项目归属约102.2GiB（不含TEMP）。**未做/未清**：audit内约7.84GiB旧staging候选、非项目数据、全量S1/正式库/Web；主树既有`index.html`改动未触碰；无新增规则。 | `reports/227_PROJECT_MINIMAL_SCOPE_AND_CLEANUP_2027-01-02.md`；`docs/evidence/evidence-project-minimal-cleanup-2027-01-02.json` |
 | 原始三问复核（2027-01-01） | ⚠️ **返工根因与主要认知/架构瓶颈已复核；补两处小控制，大重构仍未做**：截至审计基线 04db656，近期窗口 328 个非 merge 提交（103 fix、4 次重回滚/撤改、3 次重做）；共同根因确认 4 类（同事实多实现/消费者契约、门禁量错对象、控制只防旧症状+执行器空转、并行多基线/编号/租约），另审计产物膨胀是范围有限的过程成本。已补 Git hooks 武装检查（未配置/半装 WARN，不静默通过）与 s1 清扫失败分支反向断言；`onboarding_metrics` 已量真实代码面（app+scripts+tests/regression+frontend/src）。认知成本未下降：app 86,899 LOC 仅是真实代码面约 218,770 LOC 的约 40%；Day-1 等约 29 万字符、64 份 stale approved；update 入口闭包 51,064 LOC；识别了简化小切片但未大拆。Git：双根、截至审计基线 04db656 全史 1021 commits / 15 merges、0 PR/0 issue/无 CI；无高置信立即安全删除，18 个零消费者脚本分档，top3 候选未删；a3a13ba 的 12-16 临时硬化未合入。**未做**：全量 S1、正式库/Web、数据验收；C3 HOLD/全表 C4 未签/000530 仍未解决 | `reports/226_ORIGINAL_THREE_QUESTIONS_REVIEW_2027-01-01.md`；`docs/evidence/evidence-original-three-questions-2027-01-01.json` |
 | P0 闭环与磁盘最小治理（2027-01-01） | ✅ **三项未修产品 P0 已闭环，磁盘按最小可行清理并立硬门禁**：结果列对象契约、Web 空库初始化共享锁/冲突不就绪、`_clean_overrides.py` 导入安全与预览/双确认/锁/备份修复（`3c89a8a`、`541a876`、`690b7a2`）；P0 定向 93/26/15、全量前端 39 文件 256 passed，总定向 21 文件 **212 passed**。用户裁定旧“至少 3 套完整备份”未评估且不适用单机：产品备份滚动保留 **1 套**；开发副本只保留 C 盘最新一份（只读验证 105 张表 / 6,289 行），删除其余 4 份旧副本，D/C 余量从告急恢复到自检 PASS（字节与清单见 evidence）。新硬门禁检查 C/D 余量（<15GB BLOCK、<30GB WARN、探测失败也 BLOCK），`scoped_pytest`/`s1-pytest.ps1` 同源先查；修复 s1 自动清扫 TAB 断链与 scoped 清理静默失败；产品备份入口峰值余量守卫（`7424596`）已接入。**未做**：全量 S1、正式库写入/重建、Web、恢复演练；旧工作树 `.planning`、个人数据、C3 scratch 保留；数据 C3 HOLD/000530 仍未解决，交 audit-backtest。 | `reports/225_P0_CLOSURE_MINIMAL_BACKUP_AND_DISK_GATE_2027-01-01.md`；`docs/evidence/evidence-p0-disk-minimal-2027-01-01.json` |
 | 第二轮审计与极简返工复核（2026-12-31） | ⚠️ **事实成立，但上一版结论放大，本分支产品 P0 未修**：窗口 360 个非 merge 提交（fix 184）；fix-first 181/144/90；22k AST 重写 48 次；214 §1 证实一次审查范围越界。**撤回**“内部 PASS/认证冒充完成”的根因说法（212 REJECT、214 撤回、220 自述都是反证）；根因改为 1 个已证实边界 + 1 个部分证据假设 + 1 个已证实未解决事实。211/212/我方 221 与并发 221 再次撞号；报告号 preflight 检查未防住、已回退 −271 行；保留 pre-merge、fail-open、安装器修复并修 3 个真实小缺陷；代码/测试口径（`.githooks+scripts+tests`，含删脚本 −80）净增 +332→+111；整仓 tracked 总账未等额下降（见最终验证 evidence），删 2 个零引用脚本 80 行。**（2026-12-31 时点）3 个本分支产品 P0 未修**（ResultColumn 合同、Web 初始化锁、`_clean_overrides.py` 顶层 import 即 DELETE）；2027-01-01 已按 224 的最小范围在本分支闭环，见 reports/225。数据：并发221已执行 C4 scope-limited A，但全表未签/C3 HOLD/000530 开放，交 audit-backtest。靶向 **90 passed**；未跑全量 S1/正式库/Web。 | `reports/224_REWORK_REVIEW_AND_MINIMAL_REPAIR_2026-12-31.md`（2026-12-31）；量化见 raw/onboarding evidence、`docs/evidence/evidence-architecture-verification-rework-2026-12-31.json` |
@@ -78,7 +79,7 @@ last-reviewed: 2027-01-01
 
 ## 进行中的工作
 
-> 以下为交接备注。已写“已收官/已关闭”的事项仅留追溯，不应继续派工；新的高优先剩余项以本表顶部 2027-01-01 `reports/226`（原始三问复核）、`reports/225`（P0/磁盘修复状态）及仍开放的数据项为准；`reports/224`/`reports/211` 的历史结论保留作背景，a3a13ba 三项 P0 已在本分支闭环，其余未整条验收。
+> 以下为交接备注。已写“已收官/已关闭”的事项仅留追溯，不应继续派工；新的高优先剩余项以本表顶部 2027-01-02 `reports/227`（项目自身最小化清理）、2027-01-01 `reports/226`（原始三问复核）、`reports/225`（P0/磁盘修复状态）及仍开放的数据项为准；`reports/224`/`reports/211` 的历史结论保留作背景，a3a13ba 三项 P0 已在本分支闭环，其余未整条验收。
 
 - **第二轮数据修复收尾（2026-11-15，见 `reports/123`；前置 `reports/122`）**：**已收官**——① 冷库 **17 张全部切换完成**（`csmar_risk_factors` 67,193 行已迁；冷库包 `D:/vd-cold-archive-20261115-r17` 17 张 / 4,619,914 行 / 411.4 MB、`--verify-cold` 通过、库内 17 视图 + 0 停车表）；② A+H 口径**已裁决：`total_market_cap` 不切换**（行业口径 = A 价 × 总股本，腾讯实时行情与库内完全一致），H 股市值单列 `h_share_market_cap_cny`，AH 股息率各算各的；③ 除权日隔离区 **8,467 → 4,087** 已逐行闭合、剩余行全部带原因，PDF 解析链已删除、**不再需要 `pypdf`**。**下一步**：B 股派息口径（外币折算）核实；AH 恒等式四态分布统一到一版；剩余 4,087 行若要再降只能换源（CSMAR 派息历史）或人工逐条裁决；`config/asset_reference.yaml` 文件头的“16 张/pending”表述待下次修订（~~2026-11-22 关闭：文件头已改成 17 张、全文无 pending 表述，`grep -n "16 张\|pending" config/asset_reference.yaml` 零命中~~）；另需重启 Web 进程加载本轮新代码。
 - **2026-11-12 修复后残留（`reports/117` §7）**：① tdx/sina/ths/cninfo_funding/capital_history/index_valuation 等适配器尚未迁移到 `error_kind`，靠 manager 兜底（error 非空+空数据仍计熔断）；② 价格全历史写已由"逐股事务"改为"整批事务"，但仍在主线程，下一步应改独立写线程+队列；③ `share_capital_history` 与 `stock_meta` 仍是两条链（history 不写 stock_meta）；④ `refresh_treasury_spreads` 仍刷新全表 `calculated_at`，页面陈旧度必须依赖 `data_age_days`；⑤ `TRADING_CALENDAR_UNAVAILABLE` 仅单次采样，未确证持续性。

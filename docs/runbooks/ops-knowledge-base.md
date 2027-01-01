@@ -3,7 +3,7 @@ title: 运行期硬约束知识库（Ops Knowledge Base）
 status: approved
 category: runbooks
 created: 2026-09-01
-last-reviewed: 2027-01-01
+last-reviewed: 2027-01-02
 supersedes: null
 ---
 
@@ -63,7 +63,7 @@ supersedes: null
 | D24 | **价格表全量替换（`DELETE ... WHERE stock_code=?`）在正式库约 10s+/股**（两表各一次，1,700 万行 + ART 主键），是"整段重拉"模式下真正的瓶颈；正式库 20.2GB（2026-09-04 重建后 7.8GB）高水位继续被推高。数据修复模式请选收盘后执行并预留数小时；常规更新不得走该路径 | reports/114；py-spy 采样 |
 | D25 | **读连接"外部锁"判定必须区分锁属主**：autoupdate 子进程持有 `.value-dashboard.update.lock` 时，其只读连接回退为读写连接会与 Web 进程的只读连接争用文件锁，Windows 报 "Cannot open file ... 另一个程序正在使用此文件"；旧逻辑因 `lock_active=true` 立即抛 `DuckDBReadLockedError`，导致 `_get_latest_financial_report_date` 返回 None（可能触发财务全量重拉）。现由 `update_lock_owned_by_current_process()` 判定属主并退避重试 | reports/115；duckdb_store.py |
 | D14 | 分红融资比为 **A股流通股本口径**：`cumulative_dividend_amount` 用 `circ_shares` 优先，total_shares 中的 H 股不得混入；港股分红未采集即不计入、缺数据返回 NULL。600941 已修正为 34.7% | reports/106；calculator.py |
-| D15 | 2026-09-04 离线重建后主库 7.8GB：`source_audit_archive`（30,039,082 行）与 `raw_response_archive_history` payload 均只存外部 Parquet（`D:\vd-cold-archive`），主库仅空表/元数据；旧库 `valuedashboard.duckdb.old-20260904013322` 已在 2026-11-16 清理（此前按窗口保留），当前不占用 | reports/107、reports/126、reports/225 |
+| D15 | 2026-09-04 离线重建后主库 7.8GB：`source_audit_archive`（30,039,082 行）与 `raw_response_archive_history` payload 均只存外部 Parquet（`D:\vd-cold-archive`），主库仅空表/元数据；旧库 `valuedashboard.duckdb.old-20260904013322` 已在 2026-11-16 清理（此前按窗口保留），当前不占用；**2027-01-02 补记**：`D:\vd-cold-archive-raw-staging` 4 个快照共 274,249 行/哈希与正式分区 164,651 行/哈希完全不重叠，是 reports/126 保存的**唯一原始响应**，不得当“staging 垃圾”删 | reports/107、reports/126、reports/225、reports/227 |
 | D16 | **总股本分红融资比暂不发布**：当前 `dividends`/`funding_events` 只有 A 股数据，用 total_shares（A+H）会出现 600941 825.9% 类错误；待港股分红与港股融资数据源接入后再增加全市场口径字段 | reports/107 |
 | D17 | 外部冷 Parquet 分区规范：`D:\vd-cold-archive\partitioned` 下按 `year=YYYY` 目录，raw_response_archive_history 每 part ≤5,000 行，source_audit_archive 每 part ≤500,000 行；manifest 必须逐 part 记录 rows/sha256，迁移窗口下界必须携带上一游标，避免重复包含 | reports/109；scripts/repartition_cold_archive.py |
 | D20 | **raw_response_archive 轮转记账修复（2026-09-04）**：旧 `_rotate_raw_archive_if_needed` 轮转后活跃 registry 行的 row_count/estimated_bytes/created_at 全部原样保留（UPDATE 打在尚不存在的 TS 名上 + 新行 ON CONFLICT DO NOTHING），5GB/10万行/31天 阈值一旦触发即**每次写入都轮转**；当日实锤 416 个单行 TS 表、同秒两次轮转同名表 Catalog Error 崩溃。修复：活跃行先改名为 TS 名并落终值→插入计数器归零的新活跃行（无 ON CONFLICT，异常让事务显式失败）；表名冲突时加序号。存量 416 表已合并为 `raw_response_archive_merged_20260904`（52,173 行/5.39GB） | reports/110；app/core/storage/duckdb_store.py；.planning/merge_runaway_partitions.py |
