@@ -1,0 +1,240 @@
+{
+  "schema": 1,
+  "title": "原始三问复核（返工/认知成本/Git 架构）机器记录（2027-01-01）",
+  "generated_at": "2027-01-01T19:55:16+08:00",
+  "audit_baseline": "04db656cf9488f54f9e8645fa4b408fd3b44d359",
+  "current_head_at_generation": "a059d6570e7768985227b4d9f6be0f9608e88c20",
+  "report_commit": "a059d6570e7768985227b4d9f6be0f9608e88c20",
+  "code_commit_for_this_review": "d03273d54c41196793a023ed4c0ed8bb73cf1af6",
+  "metrics": {
+    "schema_version": 1,
+    "metrics": {
+      "app_files": 135,
+      "app_loc": 86899,
+      "scripts_files": 96,
+      "scripts_loc": 33249,
+      "tests_regression_files": 260,
+      "tests_regression_loc": 81031,
+      "frontend_src_files": 57,
+      "frontend_src_loc": 17591,
+      "code_face_files": 548,
+      "code_face_loc": 218770,
+      "top_file_loc": 5171,
+      "functions_gt_150": 49,
+      "functions_gt_80": 150,
+      "widest_class": "app/core/update.py::IncrementalUpdater",
+      "widest_class_methods": 144,
+      "god_modules": 23,
+      "duplicate_helper_names": 29,
+      "duplicate_helper_defs": 41,
+      "report_refs_in_code": 392,
+      "day1_docs_chars": 294594,
+      "day1_docs": {
+        "AGENTS.md": 15648,
+        "docs/STATUS.md": 33360,
+        "docs/README.md": 3670,
+        "docs/runbooks/ops-knowledge-base.md": 171144,
+        "docs/reference/CODE_MAP.md": 11658,
+        "docs/decisions/01_PRODUCT_REQUIREMENTS_V1.md": 23654,
+        "docs/contracts/path-isolation-contract.md": 35460
+      },
+      "superseded_reports": 62,
+      "total_reports": 214,
+      "stale_approved_docs": 64,
+      "incident_named_tests": 0,
+      "total_test_files": 260,
+      "import_cycles": 4,
+      "closure::app.core.update": "72 modules / 51064 LOC",
+      "closure::app.cli.main": "107 modules / 77646 LOC",
+      "closure::app.web.main": "100 modules / 72193 LOC",
+      "closure::app.core.indicators.calculator": "48 modules / 28899 LOC"
+    },
+    "top_files": [
+      "5171 app/core/update.py",
+      "3599 app/core/indicators/calculator.py",
+      "3351 app/core/storage/schema.py",
+      "3209 app/cli/main.py",
+      "3186 app/core/data_quality.py"
+    ],
+    "duplicate_helpers": [
+      "_to_date ×6",
+      "_now_iso ×4",
+      "_parse_date ×3",
+      "list_rules ×3",
+      "update_rule ×3"
+    ]
+  },
+  "metrics_command": "python scripts/onboarding_metrics.py --json",
+  "git_history_audit_start": {
+    "all_refs_commits": 1021,
+    "all_refs_merges": 15,
+    "head_04db656_reachable_commits": 652,
+    "main_9e79510_commits": 630,
+    "default_remote_5aaf0ba": "remote default branch is behind local main by 2 commits",
+    "github_prs_all": 0,
+    "github_issues": 0,
+    "github_ci_workflow_exists": false,
+    "merge_commits_are_local_branches_not_pull_requests": true,
+    "unmerged_branches": {
+      "fix-first-principles-remediation": "a3a13ba +184",
+      "audit-backtest-data-readiness": "local a2fd6c3 +174; remote f2a46b8",
+      "global-markets-expansion": "cb6a9aa +24",
+      "us-market-validation": "387dcb8 +31"
+    },
+    "source": "independent git-history-scout at HEAD 04db656; gh api and git"
+  },
+  "rework_window_audit_start": {
+    "range": "2026-11-15T00:00+08:00..04db656",
+    "head_reachable_nonmerge_commits": 328,
+    "by_type": {
+      "fix": 103,
+      "docs": 122,
+      "feat": 46,
+      "perf": 14,
+      "test": 15,
+      "refactor": 13,
+      "chore": 6,
+      "build": 4,
+      "revert_or_Revert": 4,
+      "audit": 1
+    },
+    "fix_breakdown": {
+      "app_frontend": 80,
+      "scripts_githooks_tests_only": 20,
+      "docs_or_evidence": 3
+    },
+    "strict_reverts": [
+      "d320ab4",
+      "b7e888a",
+      "d517d16",
+      "00833cb"
+    ],
+    "lost_then_redone": [
+      "3726e5f",
+      "0b9a1d7",
+      "15886af"
+    ],
+    "p0_extracted_from_a3a": [
+      "3c89a8a",
+      "541a876",
+      "690b7a2"
+    ],
+    "note": "fix count != bug count; 96h co-change not proof of bug rate",
+    "source": "independent bug-retro-scout at HEAD 04db656"
+  },
+  "tests": {
+    "targeted_final": {
+      "files": 22,
+      "passed": 216,
+      "duration_s": 67.98,
+      "exit_code": 0,
+      "log": ".planning/2027-01-01-three-questions/final-targeted-tests.log"
+    },
+    "new_test_files_this_round": [
+      "tests/regression/test_onboarding_metrics_scope.py"
+    ],
+    "hooks_and_scope_tests": "test_session_preflight.py + test_disk_headroom.py + test_onboarding_metrics_scope.py + test_rework_guards.py: 80 passed (run before final 216)",
+    "full_frontend_previous": "225 evidence: vitest 39 files / 256 tests, not re-run this audit",
+    "full_s1_run": false
+  },
+  "independent_review": {
+    "reviewer": "three-question-reviewer",
+    "reviewed_at": "2027-01-01T19:51:34+08:00",
+    "review_file": ".planning/2027-01-01-three-questions/independent-review.md",
+    "verdict": {
+      "p0": 0,
+      "p1": 0
+    },
+    "confirmed": {
+      "three_questions_answered": true,
+      "old_retractions_not_revived": true,
+      "key_numbers_recomputed_match": true,
+      "new_code_d032_checks": true,
+      "test_files_4": "80 passed incl 42 guard tests",
+      "powershell_parse_errors": 0,
+      "no_high_confidence_immediate_safe_removal_missed": true,
+      "no_fabricated_pr_or_ci": true
+    },
+    "p2_backlog": [
+      "hooks check uses is_file only; a POSIX fresh clone may lack executable bit (conditional risk)",
+      "G3 audit-minimal rule not folded into W5 by design",
+      "KB duplicate section headings / old STATUS rows / 64 stale approved docs remain for later editorial cleanup"
+    ],
+    "note": "Final verification fields were intentionally not yet populated at review time; lead must fill after docs/report commit and final clean-tree verification."
+  },
+  "final_checks": {
+    "preflight_exit_code": 0,
+    "preflight_status": "PASS",
+    "guards_exit_code": 0,
+    "guards_ok": true,
+    "ruff_exit_code": 0,
+    "powershell_parse_errors": 0,
+    "targeted_test_exit_code": 0,
+    "targeted_test_summary": "216 passed, 1 warning in 67.98s (0:01:07)",
+    "targeted_files": 22,
+    "guard_test_exit_code": 0,
+    "guard_test_summary": "42 passed in 6.60s"
+  },
+  "final_clean_preflight": {
+    "status": "PASS",
+    "checks": [
+      {
+        "name": "工作区",
+        "status": "PASS",
+        "detail": "干净",
+        "next_step": ""
+      },
+      {
+        "name": "worktree",
+        "status": "PASS",
+        "detail": "已在私有 worktree 内（W4 已满足）：D:/Mr.Q/掌控经济/value-dashboard/.agents/worktrees/dsh-3883efea-07d4；另有 13 个 worktree（知情即可）",
+        "next_step": ""
+      },
+      {
+        "name": "Git钩子",
+        "status": "PASS",
+        "detail": "core.hooksPath=.githooks，pre-commit / pre-merge-commit 均存在",
+        "next_step": ""
+      },
+      {
+        "name": "pytest",
+        "status": "PASS",
+        "detail": "没有其他 pytest 在跑",
+        "next_step": ""
+      },
+      {
+        "name": "端口",
+        "status": "PASS",
+        "detail": "8765 空闲",
+        "next_step": ""
+      },
+      {
+        "name": "写租约",
+        "status": "PASS",
+        "detail": "正式库无人持有写租约",
+        "next_step": ""
+      },
+      {
+        "name": "磁盘余量",
+        "status": "PASS",
+        "detail": "C: 可用 92.8/299.0 GB；D: 可用 90.6/652.9 GB。阈值 BLOCK<15 GB / WARN<30 GB",
+        "next_step": ""
+      },
+      {
+        "name": "临时目录",
+        "status": "PASS",
+        "detail": "%TEMP% 合计 4.0 GB；其中我们造的运行根 0.0 GB / 8 个",
+        "next_step": ""
+      }
+    ]
+  },
+  "limitations": [
+    "No GitHub PRs/issues/CI exist; PR review/comments/approval cannot be audited.",
+    "No full S1, formal DB write/rebuild, Web start, or real newcomer timing this audit.",
+    "No large refactor implemented; only small automation/docs/metrics fixes.",
+    "No reconstruction of top3 zero-consumer scripts; no deletion by this audit.",
+    "a3a13ba whole branch and its 12-16 temp-directory hardening are not in HEAD.",
+    "Data C3 HOLD / full C4 unsigned / 000530 remain unresolved (audit-backtest owner).",
+    "Git/PR facts are audit-start snapshot; commits added by this audit change current counts."
+  ]
+}
