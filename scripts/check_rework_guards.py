@@ -183,7 +183,7 @@ RG1_INSTANT_ALLOWLIST: tuple[tuple[str, str], ...] = (
         "① 备份 ID（`full_YYYYmmdd_HHMMSS_<hex>`）是**目录/文件名**，用本地 naive 时间属命名惯例，"
         "改北京时区会让历史备份产物对不上号；② backup_registry/manifest 的 created_at 用 "
         "`datetime.now(UTC)`，与本条无关。两者口径本来就不同，故分开说明，不合并成一句。"
-        "备份保留策略按**条数**（最近 3 套）而非时间，因此该差异不影响正确性。",
+        "备份保留策略按**条数**（2027-01-01 起滚动保留最近 1 套，`FULL_BACKUP_RETENTION=1`）而非时间，因此该差异不影响正确性。",
     ),
 )
 

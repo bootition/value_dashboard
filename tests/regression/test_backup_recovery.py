@@ -231,6 +231,30 @@ def test_backup_creation_uses_unique_generation_and_keeps_only_the_latest(
     assert len(manager.list_backups()) == 1
 
 
+def test_full_backup_refuses_before_writing_when_target_volume_lacks_headroom(
+    database_paths: DatabasePathSet,
+    duckdb_store: DuckDBStore,
+    sqlite_store: SQLiteStore,
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from types import SimpleNamespace
+
+    _seed_backup_data(duckdb_store, sqlite_store)
+    manager = BackupManager(duck=duckdb_store, sqlite=sqlite_store, paths=database_paths)
+    monkeypatch.setattr(
+        "app.core.backup.manager.shutil.disk_usage",
+        lambda _anchor: SimpleNamespace(free=0, total=1, used=1),
+    )
+    target = tmp_path / "no_headroom"
+    result = manager.create_full_backup(
+        user_password="password", target_dir=str(target),
+    )
+    assert result["status"] == "error"
+    assert "insufficient disk headroom" in result["error"]
+    assert not target.exists(), "余量不足必须在开写任何备份文件前拒绝"
+
+
 def test_personalized_restore_obeys_actual_foreign_key_topology(
     database_paths: DatabasePathSet,
     duckdb_store: DuckDBStore,

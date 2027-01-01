@@ -48,6 +48,10 @@ _MAX_ARCHIVE_UNCOMPRESSED_SIZE = 10 * 1_024 * 1_024 * 1_024
 _MAX_ARCHIVE_COMPRESSION_RATIO = 100
 #: 2027-01-01 用户裁定最小可行：只滚动保留最近 1 套可用完整备份（reports/225）。
 FULL_BACKUP_RETENTION = 1
+#: 写前检查目标卷余量（reports/225）：峰值 = 2×当前库 + 10%库（至少 1 GiB）+ 目标目录已有 zip。
+FULL_BACKUP_PEAK_FACTOR = 2
+FULL_BACKUP_SAFETY_RATIO = 0.10
+FULL_BACKUP_SAFETY_MIN_BYTES = 1 * 1_024 ** 3
 
 
 def recover_pending_restore(paths: DatabasePathSet) -> None:
@@ -346,6 +350,45 @@ class BackupManager:
         with exclusive_maintenance(self._duck.db_path):
             return self._create_full_backup(user_password, target_dir)
 
+    def _backup_headroom_error(self, backup_dir: Path) -> str | None:
+        """Refuse a full backup before writing when its peak target-volume usage cannot fit.
+
+        App/CLI code cannot rely on the dev-only `scripts/session_preflight.py`; this
+        is the product-path physical guard for the same fact (reports/225). Peak
+        estimate is intentionally conservative: two database-size footprints for
+        Parquet export + ZIP, 10% (at least 1 GiB) safety, plus existing zip files
+        in the target directory (rotation happens only after the new archive exists).
+        """
+        try:
+            source_bytes = self._duck.db_path.stat().st_size
+        except OSError as error:
+            return f"cannot size source database for backup headroom check: {error}"
+        safety = max(FULL_BACKUP_SAFETY_MIN_BYTES, int(source_bytes * FULL_BACKUP_SAFETY_RATIO))
+        existing = 0
+        if backup_dir.is_dir():
+            for archive in backup_dir.glob("*.zip"):
+                try:
+                    existing += archive.stat().st_size
+                except OSError:
+                    continue
+        required = source_bytes * FULL_BACKUP_PEAK_FACTOR + safety + existing
+
+        anchor = backup_dir
+        while not anchor.exists() and anchor.parent != anchor:
+            anchor = anchor.parent
+        try:
+            free_bytes = shutil.disk_usage(anchor).free
+        except OSError as error:
+            return f"cannot probe backup target headroom at {anchor}: {error}"
+        if free_bytes < required:
+            return (
+                f"insufficient disk headroom for full backup at {anchor}: "
+                f"free={free_bytes} bytes < required={required} bytes "
+                f"(source={source_bytes}, peak_x{FULL_BACKUP_PEAK_FACTOR}, "
+                f"safety={safety}, existing_zips={existing})"
+            )
+        return None
+
     def _create_full_backup(
         self,
         user_password: str | None = None,
@@ -361,6 +404,9 @@ class BackupManager:
             备份结果, 含 backup_id 和文件清单
         """
         backup_dir = (Path(target_dir) if target_dir else self._backup_dir).resolve()
+        headroom_error = self._backup_headroom_error(backup_dir)
+        if headroom_error:
+            return {"status": "error", "error": headroom_error}
         backup_id = f"full_{datetime.now().strftime('%Y%m%d_%H%M%S')}_{uuid.uuid4().hex[:12]}"
         backup_path = backup_dir / backup_id
         backup_path.mkdir(parents=True, exist_ok=True)
