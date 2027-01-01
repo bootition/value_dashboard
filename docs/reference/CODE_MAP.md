@@ -3,7 +3,7 @@ title: 代码地图（CODE MAP）—— 想改 X 就读 Y
 status: approved
 category: reference
 created: 2026-11-17
-last-reviewed: 2026-12-31
+last-reviewed: 2027-01-01
 ---
 
 # 代码地图
@@ -102,7 +102,7 @@ last-reviewed: 2026-12-31
 | 改库结构 | `storage/schema.py`（DDL + `schema_migrations`） | `docs/STATUS.md` 的 schema 版本、`data_quality` 的 `SCHEMA_DDL_DRIFT` |
 | 改前端页面 | `frontend/src/views/*.vue` + `frontend/src/types/*.ts` + `frontend/src/http.ts` | `npm run build` 会同步到 `app/web/static/`（`sync-static.mjs`），**不要手改 static/** |
 | 加 CLI 命令 | `app/cli/main.py`（Typer 子 app） | 历史命令 snake/kebab 混用，**新增一律 kebab-case，旧名保留兼容** |
-| 跑/修数据 | `scripts/` 下对应的 `repair_*` / `fetch_*` / `import_*`，**不能假设默认 dry-run**；先查入口副作用、备份与单写者协调。`scripts/_clean_overrides.py` 是已确认的反例，禁止 import 验证 | 危险脚本规范见 `scripts/verify_no_dangerous_maintenance.py` |
+| 跑/修数据 | `scripts/` 下对应的 `repair_*` / `fetch_*` / `import_*`，**不能假设默认 dry-run**；先查入口副作用、备份与单写者协调。`scripts/_clean_overrides.py` 已改为默认只读预览、`--execute`+双确认、写锁/备份读回后删除（`reports/225`），import 安全；仍不得对正式库执行 `--execute` | 危险脚本规范见 `scripts/verify_no_dangerous_maintenance.py` |
 | **删任何"看起来多余"的东西** | 本文件 §9 + `AGENTS.md` 不要删清单 | `reports/136` 已 historical；先核当前消费者、事故防线、runbook 和打包路径 |
 | **加一个"全局隐藏某只股票"的机制**（黑名单/白名单/忽略名单） | `app/core/blacklist.py`（排除谓词的**唯一**生成点 `exclusion_condition()`） | 读侧出口清单见 `docs/runbooks/ops-knowledge-base.md` §20；单股端点写进 `stock_detail.py` 的 `_guarded_router`，否则结构性测试会红；**不要**停止抓取，理由见 KB U2 |
 | **加一条「自动拉黑」规则 / 改浮动黑名单口径** | `app/core/floating_blacklist.py`（`PRESET_RULES` 与 `refresh()`） | 规则**禁写绝对日期**（用相对年限/滚动指标，否则第二年就失效），门禁在 `test_floating_blacklist_rules.py`；求值必须 `pool_excludes_floating=False`，否则自筛自；口径裁定见 KB §22 |

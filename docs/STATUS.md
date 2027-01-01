@@ -3,7 +3,7 @@ title: 项目当前状态（Single Source of Truth）
 status: approved
 category: decisions
 created: 2026-07-31
-last-reviewed: 2026-12-31
+last-reviewed: 2027-01-01
 ---
 
 # 项目当前状态（单一真相源 / Single Source of Truth）
@@ -24,7 +24,8 @@ last-reviewed: 2026-12-31
 
 | 层面 | 状态 | 依据 |
 |---|---|---|
-| 第二轮审计与极简返工复核（2026-12-31） | ⚠️ **事实成立，但上一版结论放大，本分支产品 P0 未修**：窗口 360 个非 merge 提交（fix 184）；fix-first 181/144/90；22k AST 重写 48 次；214 §1 证实一次审查范围越界。**撤回**“内部 PASS/认证冒充完成”的根因说法（212 REJECT、214 撤回、220 自述都是反证）；根因改为 1 个已证实边界 + 1 个部分证据假设 + 1 个已证实未解决事实。211/212/我方 221 与并发 221 再次撞号；报告号 preflight 检查未防住、已回退 −271 行；保留 pre-merge、fail-open、安装器修复并修 3 个真实小缺陷；代码/测试口径（`.githooks+scripts+tests`，含删脚本 −80）净增 +332→+111；整仓 tracked 总账未等额下降（见最终验证 evidence），删 2 个零引用脚本 80 行。**3 个本分支产品 P0 未修**（ResultColumn 合同、Web 初始化锁、`_clean_overrides.py` 顶层 import 即 DELETE）；a3a13ba 有实现但未合入，需另开实施，勿称“勿重开=已修”。数据：并发221已执行 C4 scope-limited A，但全表未签/C3 HOLD/000530 开放，交 audit-backtest。靶向 **90 passed**；未跑全量 S1/正式库/Web。 | `reports/224_REWORK_REVIEW_AND_MINIMAL_REPAIR_2026-12-31.md`（2026-12-31）；量化见 raw/onboarding evidence、`docs/evidence/evidence-architecture-verification-rework-2026-12-31.json` |
+| P0 闭环与磁盘最小治理（2027-01-01） | ✅ **三项未修产品 P0 已闭环，磁盘按最小可行清理并立硬门禁**：结果列对象契约、Web 空库初始化共享锁/冲突不就绪、`_clean_overrides.py` 导入安全与预览/双确认/锁/备份修复（`3c89a8a`、`541a876`、`690b7a2`）；P0 定向 93/26/15、全量前端 39 文件 256 passed，总定向 21 文件 **212 passed**。用户裁定旧“至少 3 套完整备份”未评估且不适用单机：产品备份滚动保留 **1 套**；开发副本只保留 C 盘最新一份（只读验证 105 张表 / 6,289 行），删除其余 4 份旧副本，D/C 余量从告急恢复到自检 PASS（字节与清单见 evidence）。新硬门禁检查 C/D 余量（<15GB BLOCK、<30GB WARN、探测失败也 BLOCK），`scoped_pytest`/`s1-pytest.ps1` 同源先查；修复 s1 自动清扫 TAB 断链与 scoped 清理静默失败；产品备份入口峰值余量守卫（`7424596`）已接入。**未做**：全量 S1、正式库写入/重建、Web、恢复演练；旧工作树 `.planning`、个人数据、C3 scratch 保留；数据 C3 HOLD/000530 仍未解决，交 audit-backtest。 | `reports/225_P0_CLOSURE_MINIMAL_BACKUP_AND_DISK_GATE_2027-01-01.md`；`docs/evidence/evidence-p0-disk-minimal-2027-01-01.json` |
+| 第二轮审计与极简返工复核（2026-12-31） | ⚠️ **事实成立，但上一版结论放大，本分支产品 P0 未修**：窗口 360 个非 merge 提交（fix 184）；fix-first 181/144/90；22k AST 重写 48 次；214 §1 证实一次审查范围越界。**撤回**“内部 PASS/认证冒充完成”的根因说法（212 REJECT、214 撤回、220 自述都是反证）；根因改为 1 个已证实边界 + 1 个部分证据假设 + 1 个已证实未解决事实。211/212/我方 221 与并发 221 再次撞号；报告号 preflight 检查未防住、已回退 −271 行；保留 pre-merge、fail-open、安装器修复并修 3 个真实小缺陷；代码/测试口径（`.githooks+scripts+tests`，含删脚本 −80）净增 +332→+111；整仓 tracked 总账未等额下降（见最终验证 evidence），删 2 个零引用脚本 80 行。**（2026-12-31 时点）3 个本分支产品 P0 未修**（ResultColumn 合同、Web 初始化锁、`_clean_overrides.py` 顶层 import 即 DELETE）；2027-01-01 已按 224 的最小范围在本分支闭环，见 reports/225。数据：并发221已执行 C4 scope-limited A，但全表未签/C3 HOLD/000530 开放，交 audit-backtest。靶向 **90 passed**；未跑全量 S1/正式库/Web。 | `reports/224_REWORK_REVIEW_AND_MINIMAL_REPAIR_2026-12-31.md`（2026-12-31）；量化见 raw/onboarding evidence、`docs/evidence/evidence-architecture-verification-rework-2026-12-31.json` |
 | 返工、接手与 Git 架构综合审计（2026-12-13） | ⚠️ **交接口径已修正，通用防返工仍有未闭环风险**：96 小时同文件重合仅是风险筛查，不等于 Bug 数或治理改善；已确认多消费者漏接、业务健康与进程健康混用、验证对象与真实输入不一致、旧裁决滞留等共性。已修 worktree/租约 preflight、到期异常保守整轮、pre-commit 索引快照与守卫异常分类；未宣称所有业务 Bug 或大型对象已解决。后续优先：结果列契约、Web 初始化锁、SQLite 清理脚本入口、终态消费者及业务追平信号。当时没有新的已证明安全的现行文件删除项（2026-12-31 的 `reports/224` 复审删除 2 个零引用脚本 80 行，其余结论不变） | `reports/211`（2026-12-13）；量化见 `docs/evidence/evidence-architecture-rework-2026-12-13.json` |
 | 分红融资比复合指标 | ✅ `dividend_financing_ratio` v2 已发布（百分数口径，含回购注销）；中文名“分红融资比”；Schema v15、buyback_events 回购域、快照字段、DSL/筛选/详情/前端已接入；定向 S1 32 passed、Ruff、前端门禁全绿 | `reports/83`（2026-08-26）；数据前置见 `reports/82` |
 | 国债基准与历史统计 | ✅ 需求与可行性门禁通过：财政部曲线独立域、默认10年期、TTM股息率利差、统计型筛选；不做逐券债券投资、提示或结论 | `reports/68`（2026-08-10） |
@@ -76,11 +77,11 @@ last-reviewed: 2026-12-31
 
 ## 进行中的工作
 
-> 以下为交接备注。已写“已收官/已关闭”的事项仅留追溯，不应继续派工；新的高优先剩余项以本表顶部 2026-12-31 审计 `reports/224` §3/§4 与 `reports/211` §6 为准（a3a13ba 已实现者先合入，别重开）。
+> 以下为交接备注。已写“已收官/已关闭”的事项仅留追溯，不应继续派工；新的高优先剩余项以本表顶部 2027-01-01 `reports/225` 及仍开放的数据项为准；`reports/224`/`reports/211` 的历史结论保留作背景，a3a13ba 三项 P0 已在本分支闭环，其余未整条验收。
 
 - **第二轮数据修复收尾（2026-11-15，见 `reports/123`；前置 `reports/122`）**：**已收官**——① 冷库 **17 张全部切换完成**（`csmar_risk_factors` 67,193 行已迁；冷库包 `D:/vd-cold-archive-20261115-r17` 17 张 / 4,619,914 行 / 411.4 MB、`--verify-cold` 通过、库内 17 视图 + 0 停车表）；② A+H 口径**已裁决：`total_market_cap` 不切换**（行业口径 = A 价 × 总股本，腾讯实时行情与库内完全一致），H 股市值单列 `h_share_market_cap_cny`，AH 股息率各算各的；③ 除权日隔离区 **8,467 → 4,087** 已逐行闭合、剩余行全部带原因，PDF 解析链已删除、**不再需要 `pypdf`**。**下一步**：B 股派息口径（外币折算）核实；AH 恒等式四态分布统一到一版；剩余 4,087 行若要再降只能换源（CSMAR 派息历史）或人工逐条裁决；`config/asset_reference.yaml` 文件头的“16 张/pending”表述待下次修订（~~2026-11-22 关闭：文件头已改成 17 张、全文无 pending 表述，`grep -n "16 张\|pending" config/asset_reference.yaml` 零命中~~）；另需重启 Web 进程加载本轮新代码。
 - **2026-11-12 修复后残留（`reports/117` §7）**：① tdx/sina/ths/cninfo_funding/capital_history/index_valuation 等适配器尚未迁移到 `error_kind`，靠 manager 兜底（error 非空+空数据仍计熔断）；② 价格全历史写已由"逐股事务"改为"整批事务"，但仍在主线程，下一步应改独立写线程+队列；③ `share_capital_history` 与 `stock_meta` 仍是两条链（history 不写 stock_meta）；④ `refresh_treasury_spreads` 仍刷新全表 `calculated_at`，页面陈旧度必须依赖 `data_age_days`；⑤ `TRADING_CALENDAR_UNAVAILABLE` 仅单次采样，未确证持续性。
-- **残留（不阻断）**：全量替换 `DELETE` 在 20.2GB 正式库上仍约 10s+/股（数据修复模式才触发）；`data/valuedashboard.duckdb.old-20260904013322`（43GB）与 `duckdb.tmp/` 仍占用磁盘，按 AGENTS.md 需登记保留依据后再清理。
+- **残留（不阻断）**：全量替换 `DELETE` 在 20.2GB 正式库上仍约 10s+/股（数据修复模式才触发）；`data/valuedashboard.duckdb.old-20260904013322`（43GB）与 `duckdb.tmp/` 已核实于 2026-11-16 清理（reports/126），2027-01-01 复核当前不存在；磁盘清理与最小备份见 reports/225。
 - **待办（长期）**：~~DuckDB 1.5.5 同事务索引 bug 升级评估~~（**2026-11-22 关闭：问题已从根上消除，不需要升级** —— schema v50 把 `DROPPED_SECONDARY_INDEXES` 清单里的二级索引**全删且不再建**（`init_duckdb_schema()` 现在只 DROP 不 CREATE，清单本身是唯一来源），库里已无二级索引可被 `BoundIndex::CreateDeltaIndex` 打中；仓库里剩下的两条索引 DDL 路径也不再与 1.5.5 撞：`drop_useless_secondary_indexes()` 只 DROP、一条一个事务，`reindex_table()` 逐条自动提交（**不在**同一事务里 DROP+CREATE）。**留下来的是一条纪律而不是待办**：不要再建二级索引，真要建必须同时拿齐「真实 `col = 字面量` 查询 + `EXPLAIN ANALYZE` 证明走 Index Scan + A/B 证明 ≥2 倍」三条（依据 `app/core/storage/schema.py` v50 段与 `docs/runbooks/ops-knowledge-base.md` D2；旧说法「EXPLAIN 全 SEQ_SCAN ⇒ 优化器不选索引」**已作废**，1.5.5 会选，那只是普通 `EXPLAIN` 不打印扫描类型）；~~CNINFO 分红 ex_date 剩余 8,467 行核验路径评估~~（**2026-11-15 关闭**：改走结构化源，已降到 4,087 行且全部带原因，见 `reports/123`）；业务概览全量回填（自动更新有界续传中）；融资域正式库全量落库（`reports/82` §6，重启服务后）；沪深300 ERP 指标/卡片（`reports/82` §8 后续迭代）；分红融资比已发布但回购注销口径待补（`reports/83`）；~~**S1 既有失败 2 项待排查**~~（**2026-11-23 关闭**：全量回归实跑 `2101 passed / 0 failed / 3 skipped`，国债 `test_snapshot_ttm_dividend_yield_and_spread` 与 pdf 归档两条均已通过 —— 本条是过时陈述，留着会让下一个人照着白查一轮）。
 
 ## 必读索引

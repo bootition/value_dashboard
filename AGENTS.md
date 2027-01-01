@@ -129,11 +129,11 @@ uv lock --locked
   （服务在跑时 wrapper 按设计拒绝 freeze S1，不得绕过——若原因是别人在跑，见 W4）。
 - **临时根不许手搓**：靶向测试只走 `scripts/scoped_pytest.py <目标>`（`try/finally` 保证删根 + 开跑前
   回收旧残留）；**禁止** `mktemp -d` + `--basetemp` 这种跑完没人删的写法。`reports/149`：`%TEMP%` 这样
-  涨到 **107 GB**，全量回归报 50 个 `No space left on device`（像代码塌了）。超 5 GB `session_preflight`
-  WARN、超 15 GB BLOCK；清理用 `python scripts/temp_hygiene.py -h`。
+  涨到 **107 GB**，全量回归报 50 个 `No space left on device`（像代码塌了）。
+  自有根超 5 GB WARN、超 15 GB BLOCK；总 %TEMP% 超 15/25 GB 亦 WARN/BLOCK；清理用 `python scripts/temp_hygiene.py -h`。**卷级余量同属硬门禁**（`reports/225`）：开工/包装器/全量前查 C、D 真实余量，<15 GB BLOCK、<30 GB WARN（探测失败也 BLOCK），大额备份或导出先用 `session_preflight.py --require-bytes` 声明余量（产品 `vd backup create` 也内置目标卷峰值检查）；**整库备份按最小可行**，只滚动保留最近 1 套可用全量备份（危险操作临时另留一份、验证后轮换），不再要求 3 套或未实现的增量链。
 - 为什么：`reports/138` §1/§6.4 —— 两次全量 57 分钟且失败都与改动无关；**裸跑全量会派生真实的
   `app.web.main` / `data auto-update run` 子进程**（实测留 4 个孤儿进程）。`reports/144` §2 C3：别人的
-  裸 pytest 会让本会话 S1 preflight 反复失败。新增测试按 `test_<域>_<行为>.py` 命名、事故编号进 docstring。
+  裸 pytest 会让本会话 S1 preflight 反复失败。`reports/225`：D 只剩 3 GB 时旧检查仍 PASS，S1 自动清扫路径曾被 TAB 写坏、scoped 清理失败被吞掉，3 套备份硬指标把项目做重。新增测试按 `test_<域>_<行为>.py` 命名、事故编号进 docstring。
 
 ### W7 删除 / 取消跟踪前先 grep 契约测试
 
@@ -187,7 +187,7 @@ uv lock --locked
 1. ✅ 工作区 `git status` 清零（有未提交变更则按主题提交）
 2. ✅ `git push` 到 origin（代理 127.0.0.1:10808；失败必须如实告知，见 §3）
 3. ✅ 按"文档规则 §5"提炼本会话确认的知识到 `docs/runbooks/ops-knowledge-base.md`（或更新其 `last-reviewed`）
-4. ✅ 清实验产物：数据库副本、临时 CSV、调试脚本、`.planning/<本会话>/` 中间文件（有保留期限的先登记）
+4. ✅ 清实验产物：数据库副本、临时 CSV、调试脚本、`.planning/<本会话>/` 中间文件，以及工作树 `.planning` 大件；有保留期限的先登记，整库备份只留最小可用（reports/225）
 5. ✅ 本会话学到的"怎么干活"是否已并入本文件 §执行纪律（**不得**新建 lessons 文档）？证据是否已落 `docs/reports/`？
 
 ## 反返工硬规则（强制，2026-11-17 复盘 `reports/133`）

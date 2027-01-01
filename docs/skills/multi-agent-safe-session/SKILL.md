@@ -3,7 +3,7 @@ title: 多会话安全开工（worktree / 端口 / 按路径提交）
 status: approved
 category: skills
 created: 2026-11-22
-last-reviewed: 2026-12-31
+last-reviewed: 2027-01-01
 ---
 
 # SKILL：多会话安全开工
@@ -32,7 +32,7 @@ uv run --locked python scripts/session_preflight.py
 | `WARN` | 0 | 可以开工，但先确认工作区那些改动**不是别人的** |
 | `BLOCK` | 2 | **先处理再动手**，别在别人的活上叠 |
 
-它查四件事，每条对应 `reports/144` 的一个事故：
+它查以下事项；前四条对应 `reports/144` 的事故，磁盘余量对应 `reports/225`：
 
 | 检查 | 事故 |
 |---|---|
@@ -40,8 +40,10 @@ uv run --locked python scripts/session_preflight.py
 | 其他 `git worktree` | C1 / C6 构建产物互相覆盖 |
 | 别人的 `pytest` 在跑 | C3 S1 preflight 反复 `Python process state changed` |
 | 8765 被监听 | C4 `freeze S1` |
+| 磁盘余量不足 | D 只剩约 3 GB 时旧检查仍 PASS；C/D <15 GB BLOCK、<30 GB WARN（`reports/225`） |
 
-它还会检查正式库写租约和项目临时根预算。**租约探测不可用是 WARN（未知），不是 PASS（无人占用）。**
+它还会检查正式库写租约、C/D 卷余量和临时目录预算（自有根或总 TEMP 超限都会报）。
+**租约探测不可用是 WARN（未知），不是 PASS（无人占用）；磁盘探测不可用是 BLOCK，不能当安全。**
 worktree 采集使用 `--porcelain`；不要用依赖列宽的人读输出判断当前私有树。
 
 **报告编号不是锁。** 2026-12-31 实测两个分支都取了 221，本机 WARN 检查（随后已回退）未能阻止；

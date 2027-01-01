@@ -3,7 +3,7 @@ title: 运行期硬约束知识库（Ops Knowledge Base）
 status: approved
 category: runbooks
 created: 2026-09-01
-last-reviewed: 2026-12-31
+last-reviewed: 2027-01-01
 supersedes: null
 ---
 
@@ -63,7 +63,7 @@ supersedes: null
 | D24 | **价格表全量替换（`DELETE ... WHERE stock_code=?`）在正式库约 10s+/股**（两表各一次，1,700 万行 + ART 主键），是"整段重拉"模式下真正的瓶颈；正式库 20.2GB（2026-09-04 重建后 7.8GB）高水位继续被推高。数据修复模式请选收盘后执行并预留数小时；常规更新不得走该路径 | reports/114；py-spy 采样 |
 | D25 | **读连接"外部锁"判定必须区分锁属主**：autoupdate 子进程持有 `.value-dashboard.update.lock` 时，其只读连接回退为读写连接会与 Web 进程的只读连接争用文件锁，Windows 报 "Cannot open file ... 另一个程序正在使用此文件"；旧逻辑因 `lock_active=true` 立即抛 `DuckDBReadLockedError`，导致 `_get_latest_financial_report_date` 返回 None（可能触发财务全量重拉）。现由 `update_lock_owned_by_current_process()` 判定属主并退避重试 | reports/115；duckdb_store.py |
 | D14 | 分红融资比为 **A股流通股本口径**：`cumulative_dividend_amount` 用 `circ_shares` 优先，total_shares 中的 H 股不得混入；港股分红未采集即不计入、缺数据返回 NULL。600941 已修正为 34.7% | reports/106；calculator.py |
-| D15 | 2026-09-04 离线重建后主库 7.8GB：`source_audit_archive`（30,039,082 行）与 `raw_response_archive_history` payload 均只存外部 Parquet（`D:\vd-cold-archive`），主库仅空表/元数据；旧库 `valuedashboard.duckdb.old-20260904013322` 保留回滚 | reports/107 |
+| D15 | 2026-09-04 离线重建后主库 7.8GB：`source_audit_archive`（30,039,082 行）与 `raw_response_archive_history` payload 均只存外部 Parquet（`D:\vd-cold-archive`），主库仅空表/元数据；旧库 `valuedashboard.duckdb.old-20260904013322` 已在 2026-11-16 清理（此前按窗口保留），当前不占用 | reports/107、reports/126、reports/225 |
 | D16 | **总股本分红融资比暂不发布**：当前 `dividends`/`funding_events` 只有 A 股数据，用 total_shares（A+H）会出现 600941 825.9% 类错误；待港股分红与港股融资数据源接入后再增加全市场口径字段 | reports/107 |
 | D17 | 外部冷 Parquet 分区规范：`D:\vd-cold-archive\partitioned` 下按 `year=YYYY` 目录，raw_response_archive_history 每 part ≤5,000 行，source_audit_archive 每 part ≤500,000 行；manifest 必须逐 part 记录 rows/sha256，迁移窗口下界必须携带上一游标，避免重复包含 | reports/109；scripts/repartition_cold_archive.py |
 | D20 | **raw_response_archive 轮转记账修复（2026-09-04）**：旧 `_rotate_raw_archive_if_needed` 轮转后活跃 registry 行的 row_count/estimated_bytes/created_at 全部原样保留（UPDATE 打在尚不存在的 TS 名上 + 新行 ON CONFLICT DO NOTHING），5GB/10万行/31天 阈值一旦触发即**每次写入都轮转**；当日实锤 416 个单行 TS 表、同秒两次轮转同名表 Catalog Error 崩溃。修复：活跃行先改名为 TS 名并落终值→插入计数器归零的新活跃行（无 ON CONFLICT，异常让事务显式失败）；表名冲突时加序号。存量 416 表已合并为 `raw_response_archive_merged_20260904`（52,173 行/5.39GB） | reports/110；app/core/storage/duckdb_store.py；.planning/merge_runaway_partitions.py |
@@ -969,5 +969,13 @@ supersedes: null
 | C-MERGEGATE | **干净合并不会触发 `pre-commit`，但会触发 `pre-merge-commit`。** `.githooks/pre-merge-commit` 只转发同一份 `pre-commit`；两分支各自绿、合并结果违规时在生成合并提交前拦下。安装脚本对两个钩子都做 LF/可执行位/语法自检；`--no-verify` 仍是不可留痕的原生绕过 | `.githooks/pre-merge-commit`、`.githooks/README.md`；`tests/regression/test_pre_commit_checks_staged_content.py::test_merge_commit_runs_same_gate_and_blocks` |
 | C-FAILOPENLOG | **环境性 fail-open 与 SKIP_GATES 都留痕。** 缺 python/ruff、超时、明确缺依赖仍放行，但写 `fail-open:<原因>` 到 `git-common-dir/hook-skips.log`（linked worktree 也汇总到主仓 `.git`，不会随 worktree 删除丢失）；`VD_HOOK_NO_AUDIT=1` 才关闭。事后可从日志区分“检查通过”与“检查没跑”；`--no-verify` 无日志 | `.githooks/pre-commit`；`.githooks/README.md` §6；`tests/regression/test_pre_commit_checks_staged_content.py` 的 fail-open/linked-worktree 用例 |
 | C-ONBOARD | **`onboarding_metrics.py` 只量 `app/`。** 不覆盖 `scripts/`、tests LOC、`app/resources` 的文档/JSON；分支 `a3a13ba` 的新增成本约 96% 在 scripts/tests，不能据“app 行数没变/单文件变小”宣布接手变简单。当前度量以 `reports/224` §3 与 `docs/evidence/evidence-onboarding-2026-12-31.json` 为准 | `scripts/onboarding_metrics.py`；`reports/224` §3；`docs/evidence/evidence-onboarding-2026-12-31.json` |
-| C-A3A | **`a3a13ba` 有 `211` §6 的多数实现（结果列/Web 初始化锁/`_clean_overrides` 等），但未合入本分支；当前树仍是旧实现，三者为未修产品 P0。** 不是“已修/勿重开”，而是需要另开实施任务按显式路径摘取并复验；数据侧 C3 HOLD/000530 交 audit-backtest owner | `git show a3a13ba:docs/reports/212_FIRST_PRINCIPLES_REMEDIATION_2026-12-13.md`；`reports/224` §2.3/§5 |
+| C-A3A | **`a3a13ba` 整条仍未合入；本分支 2027-01-01 已按显式路径摘取 `7852b54`/`32cf704`/`424dae2` 修复结果列、Web 空库初始化锁、`_clean_overrides` 三项 P0 并分别验证（`reports/225`）。** a3a 的其余项未经整条验收；数据侧 C3 HOLD/000530 交 audit-backtest owner，不把 a3a 整条当已合入 | `git show a3a13ba:docs/reports/212_FIRST_PRINCIPLES_REMEDIATION_2026-12-13.md`；`reports/225`；`reports/224` §2.3/§5 |
 | C-DATA221 | **并发 221（2026-12-31 14:58，`d8c2d09`）已执行 C4 scope-limited A**（仅 `capex_gross`，写 `backtest.official_financial`，独立 Gate/执行后 closure PASS）；但其自述**全表 C4 未签、C3 全表 `version_verified` HOLD、candidate/legacy 仍 v5、2020 `000530 long_loan` 仍开放**。当前分支不代验收、不写库 | `reports/221_THIRD_ROUND_FOLLOWUP_AND_C4_SCOPE_A_2026-12-31.md`；`reports/224` §2.2/§2.3 |
+
+## 65. 2027-01-01 最小备份、卷级余量硬门禁与清理修复（`reports/225`）
+
+| # | 约束 | 依据 |
+|---|---|---|
+| C-DISKHEAD | **卷余量是硬门禁，不是提示。** `session_preflight` 查 C、D 真实余量：<15 GB BLOCK、<30 GB WARN；探测失败/读数不可用按 BLOCK（未知≠安全）；`--require-bytes` 供大额任务声明余量。`scoped_pytest` 查运行根所在卷；全量 `s1-pytest.ps1` 开跑前同源检查并声明 ≥30 GB，未过不建运行根。临时目录：自有根 >5/>15 GB、总 TEMP >15/>25 GB 分别 WARN/BLOCK | `reports/225`；`scripts/session_preflight.py`、`scripts/scoped_pytest.py`、`scripts/s1-pytest.ps1`；`tests/regression/test_disk_headroom.py`、`test_temp_hygiene.py` |
+| C-BACKUPMIN | **备份按最小可行，不再 3 套同留。** 2027-01-01 用户裁定：原“至少 3 套全量备份+增量链”从最初需求沿用、未评估单机容量与真实需求，且与开发时人工副本是两回事。产品 CLI 备份固定 `FULL_BACKUP_RETENTION=1`（滚动只留最近 1 套可用全量备份），不再承诺未实现的增量链；创建前还按目标卷检查峰值余量（2×当前库 + 10%且至少 1 GiB + 目标目录已有 zip），不足返回 error 不落盘。开发用整库副本同样只留最新经核对可用一份，危险操作前可临时另存一份、验证后轮换。已核对并只保留 C 盘 2026-12-31 副本，其余 4 份旧开发副本按用户授权清理 | `reports/225`；`docs/decisions/01_PRODUCT_REQUIREMENTS_V1.md` §18.3/§24；`docs/runbooks/ops-backup-restore.md`；`app/core/backup/manager.py::FULL_BACKUP_RETENTION=1`；`docs/evidence/evidence-p0-disk-minimal-2027-01-01.json` |
+| C-CLEANFAIL | **清理器不能静默吞失败。** `s1-pytest.ps1` 的 `Invoke-TempHygiene` 路径必须是真实存在的 `scripts\temp_hygiene.py`（旧源码里 `\t` 被写成真 TAB，自动清扫长期 no-op）；`scoped_pytest.py` 用可删只读的 `_force_rmtree`，删后核根不存在，清理失败/跑后余量不足都返回失败码；`--include-legacy` 真传到 prune。调用失败显式写 stderr，不得冒充“已清理/测试成功” | `reports/225`；`scripts/s1-pytest.ps1`、`scripts/scoped_pytest.py`；`tests/regression/test_temp_hygiene.py` |
