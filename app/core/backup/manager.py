@@ -3,7 +3,7 @@
 PRD §18.3 要求:
 - AR8: 公共数据可以不加密
 - AR9: 个性化数据必须加密 (复合指标/筛选规则/自选列表/保存结果/人工覆写/用户配置)
-- AR10: 至少保留最近3套全量备份, 每套可带增量链
+- AR10（2027-01-01 最小化）: 滚动保留最近1套可用全量备份; 不再要求3套或未实现的增量链
 - AR11: 个性化备份使用用户口令保护, 并生成单独保管的离线恢复密钥
 - AR12: 所有凭据不得进入备份与导出文件, 且必须采用Windows凭据保护机制存储
 """
@@ -46,6 +46,8 @@ _MAX_ARCHIVE_MEMBERS = 10_000
 _MAX_ARCHIVE_MEMBER_SIZE = 1_024 * 1_024 * 1_024
 _MAX_ARCHIVE_UNCOMPRESSED_SIZE = 10 * 1_024 * 1_024 * 1_024
 _MAX_ARCHIVE_COMPRESSION_RATIO = 100
+#: 2027-01-01 用户裁定最小可行：只滚动保留最近 1 套可用完整备份（reports/225）。
+FULL_BACKUP_RETENTION = 1
 
 
 def recover_pending_restore(paths: DatabasePathSet) -> None:
@@ -254,7 +256,7 @@ class BackupManager:
     PRD §18.3:
     - AR8: 公共数据(价格/财务/PDF)不加密
     - AR9: 个性化数据(规则/自选/覆写/配置)用用户口令加密
-    - AR10: 保留最近3套全量备份
+    - AR10: 滚动保留最近1套可用全量备份（2027-01-01 最小化，见 reports/225）
     - AR11: 生成离线恢复密钥
     - AR12: 凭据用Windows凭据保护
     """
@@ -532,7 +534,7 @@ class BackupManager:
                 ["full", str(zip_path), checksum, user_password is not None],
             )
 
-        # 8. 保留最近3套全量备份 (PRD §18.3 AR10)
+        # 8. 滚动保留最近1套可用全量备份（2027-01-01 最小化；reports/225）
         self._rotate_backups()
 
         logger.info(f"全量备份完成: {zip_path} ({zip_path.stat().st_size} bytes)")
@@ -1037,16 +1039,17 @@ class BackupManager:
         )
 
     def _rotate_backups(self) -> None:
-        """保留最近3套全量备份 (PRD §18.3 AR10)"""
+        """滚动保留最近1套可用全量备份（reports/225 最小化；原 3 套要求作废）。"""
         rows = self._sqlite.query(
-            "SELECT id, path FROM backup_registry WHERE type='full' ORDER BY created_at DESC"
+            "SELECT id, path FROM backup_registry WHERE type='full' "
+            "ORDER BY created_at DESC, id DESC"
         )
 
-        if len(rows) <= 3:
+        if len(rows) <= FULL_BACKUP_RETENTION:
             return
 
         # 删除多余的旧备份
-        for row in rows[3:]:
+        for row in rows[FULL_BACKUP_RETENTION:]:
             path = Path(row["path"])
             if path.exists():
                 path.unlink()

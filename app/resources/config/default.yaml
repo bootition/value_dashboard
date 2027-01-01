@@ -298,9 +298,9 @@ update:
     stale_after_days: 365
 
 backup:
-  # keep_full_backups: 未实现，已移除 —— `app/core/backup/manager.py` 只写不删，
-  #   全仓没有任何轮转/清理/保留天数逻辑读取这个数字；保留策略属破坏性操作
-  #   （会删用户备份），必须单独设计与裁决，不能靠一个没人读的配置充数。
+  # keep_full_backups: 未实现，已移除 —— 它曾是没人读的空配置；现在保留策略
+  #   固定由 `app/core/backup/manager.py::FULL_BACKUP_RETENTION=1` 控制
+  #   （滚动只留最近 1 套可用全量备份；2027-01-01 用户裁定最小可行，reports/225）。
   # encrypt_personal_data: 未实现，已移除 —— 个人数据导出恒走
   #   `Encryptor.encrypt`，且 `create_full_backup()` 在无口令时直接返回
   #   `status=error`（"a password is required to protect personalized data"），

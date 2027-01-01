@@ -212,7 +212,7 @@ def test_restore_maintenance_lock_blocks_other_profile_writes(
     assert isinstance(errors[0], MaintenanceLockError)
 
 
-def test_backup_creation_uses_a_unique_generation_per_request(
+def test_backup_creation_uses_unique_generation_and_keeps_only_the_latest(
     database_paths: DatabasePathSet,
     duckdb_store: DuckDBStore,
     sqlite_store: SQLiteStore,
@@ -225,8 +225,10 @@ def test_backup_creation_uses_a_unique_generation_per_request(
     second = manager.create_full_backup(user_password="password", target_dir=str(tmp_path / "backup"))
 
     assert first["backup_id"] != second["backup_id"]
-    assert Path(first["path"]).is_file()
+    assert first["status"] == second["status"] == "ok"
     assert Path(second["path"]).is_file()
+    assert not Path(first["path"]).exists(), "最小备份只滚动保留最近1套（reports/225）"
+    assert len(manager.list_backups()) == 1
 
 
 def test_personalized_restore_obeys_actual_foreign_key_topology(
